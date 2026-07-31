@@ -1,0 +1,715 @@
+//! History window: the visible slice of one chat as an explicit row list
+//! (`subsystem-message-history.md`). All separator, grouping, divider, and
+//! trimming rules are pure functions here — testable headless, unlike
+//! Unigram's collection-embedded version.
+//!
+//! Invariants maintained after every mutation:
+//! - messages ascending by id; no duplicates;
+//! - a `DateSeparator` precedes the first message of each local day;
+//! - `is_first`/`is_last` attach flags follow the 900-second same-sender rule;
+//! - at most one `UnreadDivider`, never trailing;
+//! - at most `MAX_WINDOW` messages; trimming clears the far-end "loaded" flag.
+
+use crate::types::{Message, MessageId, SendingState};
+
+/// Window cap proven by Unigram (ADR-5).
+pub const MAX_WINDOW: usize = 200;
+
+/// Messages within this many seconds of the same sender attach into one
+/// visual group (`AreTogether`, 900 s).
+const ATTACH_WINDOW_SECS: i64 = 900;
+
+// Variant size skew is fine: the window holds ≤ ~210 rows, and boxing the
+// entry would ripple through every consumer for no measurable gain.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    Message(MessageEntry),
+    /// Date separator; value = local days since Unix epoch.
+    DateSeparator(i64),
+    UnreadDivider,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageEntry {
+    pub message: Message,
+    /// First message of its sender group (renders the sender header).
+    pub is_first: bool,
+    /// Last message of its sender group.
+    pub is_last: bool,
+}
+
+impl Row {
+    pub fn message(&self) -> Option<&Message> {
+        match self {
+            Row::Message(e) => Some(&e.message),
+            _ => None,
+        }
+    }
+
+    pub fn message_id(&self) -> Option<MessageId> {
+        self.message().map(|m| m.id)
+    }
+}
+
+/// Local calendar day for a unix timestamp, using the process time zone.
+pub fn local_day(unix: i64) -> i64 {
+    let offset = local_utc_offset_secs(unix);
+    (unix + offset).div_euclid(86400)
+}
+
+fn local_utc_offset_secs(unix: i64) -> i64 {
+    // libc::localtime_r is the canonical answer without a chrono dependency.
+    let t = unix as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok {
+        tm.tm_gmtoff
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadDirection {
+    Older,
+    Newer,
+}
+
+/// Result of a structural mutation, for the view layer's anchoring logic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowDelta {
+    /// Rows inserted at the front (view must re-anchor).
+    pub prepended: usize,
+    /// Rows appended at the back.
+    pub appended: usize,
+    /// True when rows anywhere were removed/replaced — view rebuild region.
+    pub structural: bool,
+}
+
+#[derive(Default)]
+pub struct HistoryWindow {
+    rows: Vec<Row>,
+    pub oldest_loaded: bool,
+    pub newest_loaded: bool,
+}
+
+impl HistoryWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.message().is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.message_count() == 0
+    }
+
+    pub fn first_message_id(&self) -> Option<MessageId> {
+        self.rows.iter().find_map(Row::message_id)
+    }
+
+    pub fn last_message_id(&self) -> Option<MessageId> {
+        self.rows.iter().rev().find_map(Row::message_id)
+    }
+
+    pub fn contains(&self, id: MessageId) -> bool {
+        self.index_of(id).is_some()
+    }
+
+    pub fn index_of(&self, id: MessageId) -> Option<usize> {
+        self.rows.iter().position(|r| r.message_id() == Some(id))
+    }
+
+    pub fn get_message(&self, id: MessageId) -> Option<&Message> {
+        self.rows
+            .iter()
+            .find_map(|r| r.message().filter(|m| m.id == id))
+    }
+
+    /// Index of the first message row after the unread divider (initial
+    /// focus target; a date separator may sit between them).
+    pub fn first_unread_index(&self) -> Option<usize> {
+        let divider = self.rows.iter().position(|r| *r == Row::UnreadDivider)?;
+        self.rows[divider + 1..]
+            .iter()
+            .position(|r| r.message().is_some())
+            .map(|offset| divider + 1 + offset)
+    }
+
+    /// Builds the initial window from an ascending slice, inserting the
+    /// unread divider per `interaction-invariants.md §6`.
+    pub fn reset_initial(
+        &mut self,
+        mut messages: Vec<Message>,
+        last_read_inbox_message_id: MessageId,
+        oldest_loaded: bool,
+        newest_loaded: bool,
+    ) {
+        messages.sort_by_key(|m| m.id);
+        messages.dedup_by_key(|m| m.id);
+
+        // Divider target: scan newest→oldest over unread; incoming sets the
+        // candidate, outgoing resets it.
+        let mut divider_target: Option<MessageId> = None;
+        if last_read_inbox_message_id != 0 {
+            for m in messages.iter().rev() {
+                if m.id <= last_read_inbox_message_id {
+                    break;
+                }
+                divider_target = if m.is_outgoing { None } else { Some(m.id) };
+            }
+        }
+
+        self.rows.clear();
+        for m in messages {
+            if divider_target == Some(m.id) {
+                self.rows.push(Row::UnreadDivider);
+            }
+            self.rows.push(Row::Message(MessageEntry {
+                message: m,
+                is_first: true,
+                is_last: true,
+            }));
+        }
+        self.oldest_loaded = oldest_loaded;
+        self.newest_loaded = newest_loaded;
+        self.normalize();
+    }
+
+    /// Merges an older slice (any order) before the current window.
+    /// Returns the number of message rows actually inserted after dedup.
+    pub fn prepend_older(&mut self, messages: Vec<Message>, end_reached: bool) -> WindowDelta {
+        let before = self.rows.len();
+        let boundary = self.first_message_id().unwrap_or(MessageId::MAX);
+        let mut fresh: Vec<Message> = messages
+            .into_iter()
+            .filter(|m| m.id < boundary && !self.contains(m.id))
+            .collect();
+        fresh.sort_by_key(|m| m.id);
+        fresh.dedup_by_key(|m| m.id);
+        let inserted = fresh.len();
+        if end_reached {
+            self.oldest_loaded = true;
+        }
+        if inserted == 0 {
+            self.normalize();
+            return WindowDelta {
+                prepended: 0,
+                appended: 0,
+                structural: false,
+            };
+        }
+        let entries: Vec<Row> = fresh
+            .into_iter()
+            .map(|m| {
+                Row::Message(MessageEntry {
+                    message: m,
+                    is_first: true,
+                    is_last: true,
+                })
+            })
+            .collect();
+        self.rows.splice(0..0, entries);
+        self.trim(LoadDirection::Older);
+        self.normalize();
+        let prepended = self.rows.len().saturating_sub(before);
+        WindowDelta {
+            prepended,
+            appended: 0,
+            structural: true,
+        }
+    }
+
+    /// Merges a newer slice after the current window.
+    pub fn append_newer(&mut self, messages: Vec<Message>, end_reached: bool) -> WindowDelta {
+        let boundary = self.last_message_id().unwrap_or(0);
+        let mut fresh: Vec<Message> = messages
+            .into_iter()
+            .filter(|m| m.id > boundary && !self.contains(m.id))
+            .collect();
+        fresh.sort_by_key(|m| m.id);
+        fresh.dedup_by_key(|m| m.id);
+        let inserted = fresh.len();
+        if end_reached {
+            self.newest_loaded = true;
+        }
+        if inserted == 0 {
+            self.normalize();
+            return WindowDelta {
+                prepended: 0,
+                appended: 0,
+                structural: false,
+            };
+        }
+        let before = self.rows.len();
+        for m in fresh {
+            self.rows.push(Row::Message(MessageEntry {
+                message: m,
+                is_first: true,
+                is_last: true,
+            }));
+        }
+        self.trim(LoadDirection::Newer);
+        self.normalize();
+        WindowDelta {
+            prepended: 0,
+            appended: self.rows.len().saturating_sub(before),
+            structural: true,
+        }
+    }
+
+    /// Inserts one live message. Caller must ensure `newest_loaded` — live
+    /// messages are discarded otherwise (`interaction-invariants.md §7`).
+    pub fn push_live(&mut self, message: Message) -> bool {
+        if !self.newest_loaded || self.contains(message.id) {
+            return false;
+        }
+        // Insert in id order scanning from the tail (messages almost always
+        // arrive newest-last, mirroring Unigram's `NextIndexOf`).
+        let mut at = self.rows.len();
+        while at > 0 {
+            if let Some(id) = self.rows[at - 1].message_id() {
+                if id < message.id {
+                    break;
+                }
+            }
+            at -= 1;
+        }
+        // Rows before `at` that are separators belong to the previous block.
+        self.rows.insert(
+            at,
+            Row::Message(MessageEntry {
+                message,
+                is_first: true,
+                is_last: true,
+            }),
+        );
+        self.trim(LoadDirection::Newer);
+        self.normalize();
+        true
+    }
+
+    /// Server-confirmed deletion. Returns indices that were removed
+    /// (pre-removal positions of the message rows).
+    pub fn remove_messages(&mut self, ids: &[MessageId]) -> Vec<usize> {
+        let removed: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.message_id().map(|id| ids.contains(&id)).unwrap_or(false))
+            .map(|(i, _)| i)
+            .collect();
+        if removed.is_empty() {
+            return removed;
+        }
+        self.rows
+            .retain(|r| r.message_id().map(|id| !ids.contains(&id)).unwrap_or(true));
+        self.normalize();
+        removed
+    }
+
+    /// Replaces a provisional message id after send success/failure.
+    pub fn replace_message(&mut self, old_id: MessageId, message: Message) -> bool {
+        let Some(at) = self.index_of(old_id) else {
+            return false;
+        };
+        // Id changes may require repositioning; remove + reinsert in order.
+        self.rows.remove(at);
+        let mut insert_at = self.rows.len();
+        while insert_at > 0 {
+            if let Some(id) = self.rows[insert_at - 1].message_id() {
+                if id < message.id {
+                    break;
+                }
+            }
+            insert_at -= 1;
+        }
+        self.rows.insert(
+            insert_at,
+            Row::Message(MessageEntry {
+                message,
+                is_first: true,
+                is_last: true,
+            }),
+        );
+        self.normalize();
+        true
+    }
+
+    /// Applies edited content/metadata in place.
+    pub fn update_message(&mut self, message: Message) -> bool {
+        let Some(at) = self.index_of(message.id) else {
+            return false;
+        };
+        if let Row::Message(entry) = &mut self.rows[at] {
+            entry.message = message;
+        }
+        true
+    }
+
+    /// Window-cap trimming: drop rows at the edge opposite the load
+    /// direction and clear that edge's "fully loaded" flag (Unigram
+    /// `DialogViewModel.cs:927-942`).
+    fn trim(&mut self, direction: LoadDirection) {
+        let overflow = self.message_count().saturating_sub(MAX_WINDOW);
+        if overflow == 0 {
+            return;
+        }
+        match direction {
+            LoadDirection::Older => {
+                // Trim newest end.
+                let mut dropped = 0;
+                while dropped < overflow {
+                    match self.rows.pop() {
+                        Some(row) => {
+                            if row.message().is_some() {
+                                dropped += 1;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                self.newest_loaded = false;
+            }
+            LoadDirection::Newer => {
+                let mut dropped = 0;
+                let mut cut = 0;
+                for (i, row) in self.rows.iter().enumerate() {
+                    if dropped == overflow {
+                        cut = i;
+                        break;
+                    }
+                    if row.message().is_some() {
+                        dropped += 1;
+                    }
+                    cut = i + 1;
+                }
+                self.rows.drain(0..cut);
+                self.oldest_loaded = false;
+            }
+        }
+    }
+
+    /// Re-establishes separators, divider and attach-flag invariants.
+    /// O(window); the window is ≤ ~200 rows, so a full pass per mutation is
+    /// cheap and eliminates a whole class of incremental-maintenance bugs.
+    fn normalize(&mut self) {
+        // 1. Keep only message rows and (position-preserved) the divider.
+        let mut divider_after: Option<MessageId> = None;
+        {
+            let mut last_msg: Option<MessageId> = None;
+            for row in &self.rows {
+                match row {
+                    Row::Message(e) => last_msg = Some(e.message.id),
+                    Row::UnreadDivider => divider_after = Some(last_msg.unwrap_or(0)),
+                    Row::DateSeparator(_) => {}
+                }
+            }
+        }
+        let messages: Vec<MessageEntry> = self
+            .rows
+            .drain(..)
+            .filter_map(|r| match r {
+                Row::Message(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+
+        // 2. Rebuild with date separators + attach flags.
+        let mut entries: Vec<MessageEntry> = messages;
+        let len = entries.len();
+        for i in 0..len {
+            let attach_prev = i > 0 && are_together(&entries[i - 1].message, &entries[i].message);
+            let attach_next =
+                i + 1 < len && are_together(&entries[i].message, &entries[i + 1].message);
+            entries[i].is_first = !attach_prev;
+            entries[i].is_last = !attach_next;
+        }
+        let mut rebuilt: Vec<Row> = Vec::with_capacity(len + 8);
+        let mut previous_day: Option<i64> = None;
+        for entry in entries {
+            let day = local_day(entry.message.date);
+            if previous_day != Some(day) {
+                rebuilt.push(Row::DateSeparator(day));
+                previous_day = Some(day);
+            }
+            if divider_after == Some(0) {
+                // Divider preceded the first message; keep it after that
+                // message's date separator.
+                rebuilt.push(Row::UnreadDivider);
+                divider_after = None;
+            }
+            let id = entry.message.id;
+            rebuilt.push(Row::Message(entry));
+            if divider_after == Some(id) {
+                rebuilt.push(Row::UnreadDivider);
+                divider_after = None;
+            }
+        }
+
+        // 3. Divider must never trail.
+        while matches!(
+            rebuilt.last(),
+            Some(Row::UnreadDivider) | Some(Row::DateSeparator(_))
+        ) {
+            rebuilt.pop();
+        }
+        self.rows = rebuilt;
+    }
+}
+
+/// Unigram's `AreTogether` core rule: same sender, both plain messages
+/// (service rows always break groups), sent within 900 s, same direction.
+fn are_together(a: &Message, b: &Message) -> bool {
+    if a.is_service || b.is_service {
+        return false;
+    }
+    if a.is_outgoing != b.is_outgoing {
+        return false;
+    }
+    let same_sender = match (a.sender_user_id, b.sender_user_id) {
+        (Some(x), Some(y)) => x == y,
+        _ => match (a.sender_chat_id, b.sender_chat_id) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        },
+    };
+    same_sender && (b.date - a.date).abs() < ATTACH_WINDOW_SECS
+}
+
+/// True when a failed-send row should offer the retry action.
+pub fn is_failed(message: &Message) -> bool {
+    matches!(message.sending_state, SendingState::Failed { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MessageContent;
+
+    fn msg(id: MessageId, date: i64, sender: i64, outgoing: bool) -> Message {
+        Message {
+            id,
+            chat_id: 1,
+            sender_user_id: Some(sender),
+            sender_chat_id: None,
+            date,
+            edit_date: 0,
+            is_outgoing: outgoing,
+            is_channel_post: false,
+            reply_to: None,
+            sending_state: SendingState::Sent,
+            content: MessageContent::Text(crate::types::FormattedText::plain(format!("m{id}"))),
+            is_service: false,
+            content_type: "messageText".into(),
+            forward_origin: None,
+        }
+    }
+
+    const DAY: i64 = 86400;
+    // Noon UTC keeps local_day stable across ±14 h time zones in tests.
+    fn noon(day: i64) -> i64 {
+        day * DAY + 12 * 3600
+    }
+
+    #[test]
+    fn date_separator_between_days() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![msg(1, noon(1), 5, false), msg(2, noon(2), 5, false)],
+            0,
+            true,
+            true,
+        );
+        let seps = w
+            .rows()
+            .iter()
+            .filter(|r| matches!(r, Row::DateSeparator(_)))
+            .count();
+        assert_eq!(seps, 2);
+        assert!(matches!(w.rows()[0], Row::DateSeparator(_)));
+    }
+
+    #[test]
+    fn attach_flags_follow_900s_rule() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![
+                msg(1, noon(1), 5, false),
+                msg(2, noon(1) + 100, 5, false),
+                msg(3, noon(1) + 2000, 5, false), // > 900 s gap → new group
+            ],
+            0,
+            true,
+            true,
+        );
+        let entries: Vec<&MessageEntry> = w
+            .rows()
+            .iter()
+            .filter_map(|r| match r {
+                Row::Message(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert!(entries[0].is_first && !entries[0].is_last);
+        assert!(!entries[1].is_first && entries[1].is_last);
+        assert!(entries[2].is_first && entries[2].is_last);
+    }
+
+    #[test]
+    fn unread_divider_before_oldest_incoming_unread() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![
+                msg(10, noon(1), 5, false),
+                msg(20, noon(1) + 10, 5, false), // first unread
+                msg(30, noon(1) + 20, 5, false),
+            ],
+            10,
+            true,
+            true,
+        );
+        let di = w
+            .rows()
+            .iter()
+            .position(|r| *r == Row::UnreadDivider)
+            .unwrap();
+        assert_eq!(w.rows()[di + 1].message_id(), Some(20));
+        assert_eq!(w.first_unread_index(), Some(di + 1));
+    }
+
+    #[test]
+    fn all_outgoing_unread_no_divider() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![
+                msg(10, noon(1), 5, false),
+                msg(20, noon(1) + 10, 9, true),
+                msg(30, noon(1) + 20, 9, true),
+            ],
+            10,
+            true,
+            true,
+        );
+        assert!(w.rows().iter().all(|r| *r != Row::UnreadDivider));
+    }
+
+    #[test]
+    fn divider_removed_when_trailing() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![msg(10, noon(1), 5, false), msg(20, noon(1) + 10, 5, false)],
+            10,
+            true,
+            true,
+        );
+        assert!(w.rows().contains(&Row::UnreadDivider));
+        w.remove_messages(&[20]);
+        assert!(w.rows().iter().all(|r| *r != Row::UnreadDivider));
+    }
+
+    #[test]
+    fn prepend_dedups_and_orders() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(50, noon(2), 5, false)], 0, false, true);
+        let delta = w.prepend_older(
+            vec![
+                msg(30, noon(1), 5, false),
+                msg(50, noon(2), 5, false),
+                msg(40, noon(1) + 60, 5, false),
+            ],
+            false,
+        );
+        assert!(delta.structural);
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, vec![30, 40, 50]);
+        // duplicate 50 was dropped
+        assert_eq!(w.message_count(), 3);
+    }
+
+    #[test]
+    fn empty_prepend_marks_end() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(50, noon(2), 5, false)], 0, false, true);
+        let delta = w.prepend_older(vec![], true);
+        assert!(w.oldest_loaded);
+        assert_eq!(delta.prepended, 0);
+    }
+
+    #[test]
+    fn window_cap_trims_far_end() {
+        let mut w = HistoryWindow::new();
+        let initial: Vec<Message> = (1000..1200)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        w.reset_initial(initial, 0, false, true);
+        assert_eq!(w.message_count(), 200);
+        assert!(w.newest_loaded);
+        let older: Vec<Message> = (900..950)
+            .map(|i| msg(i, noon(3) + i - 500, 5, false))
+            .collect();
+        w.prepend_older(older, false);
+        assert_eq!(w.message_count(), 200);
+        // Newest end trimmed → flag cleared.
+        assert!(!w.newest_loaded);
+        assert_eq!(w.first_message_id(), Some(900));
+    }
+
+    #[test]
+    fn live_message_only_when_newest_loaded() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(10, noon(1), 5, false)], 0, true, false);
+        assert!(!w.push_live(msg(20, noon(1) + 5, 5, false)));
+        w.newest_loaded = true;
+        assert!(w.push_live(msg(20, noon(1) + 5, 5, false)));
+        assert_eq!(w.last_message_id(), Some(20));
+        // Duplicate rejected.
+        assert!(!w.push_live(msg(20, noon(1) + 5, 5, false)));
+    }
+
+    #[test]
+    fn replace_provisional_id() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(10, noon(1), 5, false)], 0, true, true);
+        let mut pending = msg(9007199254740000, noon(1) + 5, 9, true);
+        pending.sending_state = SendingState::Pending;
+        w.push_live(pending);
+        let confirmed = msg(11, noon(1) + 5, 9, true);
+        assert!(w.replace_message(9007199254740000, confirmed));
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn remove_reports_indices_and_merges_separators() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![
+                msg(1, noon(1), 5, false),
+                msg(2, noon(2), 5, false),
+                msg(3, noon(2) + 9, 5, false),
+            ],
+            0,
+            true,
+            true,
+        );
+        // rows: sep, m1, sep, m2, m3
+        let removed = w.remove_messages(&[2, 3]);
+        assert_eq!(removed.len(), 2);
+        // Day-2 separator must be gone.
+        let seps = w
+            .rows()
+            .iter()
+            .filter(|r| matches!(r, Row::DateSeparator(_)))
+            .count();
+        assert_eq!(seps, 1);
+        assert_eq!(w.message_count(), 1);
+    }
+}

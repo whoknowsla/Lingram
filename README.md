@@ -1,0 +1,59 @@
+# Lingram
+
+A keyboard-first, screen-reader-first Telegram client for Linux
+(Rust + GTK4 + libadwaita + TDLib). Architecture and behavior are derived
+from an in-depth analysis of [Unigram](https://github.com/UnigramDev/Unigram)
+— its TDLib usage patterns, not its Windows implementation.
+
+## Building
+
+Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, and TDLib's
+`libtdjson`.
+
+```sh
+# One-time: build TDLib into the location the workspace expects
+git clone https://github.com/tdlib/td.git third_party/td/src
+cmake -S third_party/td/src -B third_party/td/build -DCMAKE_BUILD_TYPE=Release
+cmake --build third_party/td/build --target tdjson -j$(nproc)
+mkdir -p third_party/td/tdlib-install/lib
+cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
+
+cargo run --release -p tg-gtk
+```
+
+Alternatively point `TDJSON_LIB_DIR` at a directory containing
+`libtdjson.so`.
+
+On first run a `.env` file with development API credentials is created
+automatically, so the project works immediately after cloning. For your own
+deployments, replace the values (see `.env.example`) with credentials from
+<https://my.telegram.org/apps>. Release builds bake credentials from the
+build environment instead (GitHub Actions secrets).
+
+## Keyboard map (chat surface)
+
+| Key | Context | Action |
+|---|---|---|
+| Enter | composer | send |
+| Shift/Ctrl+Enter | composer | newline |
+| Up | empty composer | edit your last message |
+| Escape | composer/history | cancel reply/edit → jump back → focus composer |
+| PageUp / PageDown | composer | focus first/last visible message |
+| r / e | focused message | reply / edit |
+| Delete | focused message | delete (confirmation dialog) |
+| F5 | focused failed message | retry send |
+| Ctrl+C | focused message | copy text |
+| Enter | focused reply message | jump to the quoted original |
+| Ctrl+End | history | jump to newest message |
+
+## Workspace
+
+```
+crates/td-client   tdjson FFI, receive thread, @extra correlation
+crates/tg-core     sessions, store/reducer, history & composer logic (headless)
+crates/tg-summary  narration & preview text (single source, Orca-first)
+crates/tg-gtk      GTK4/libadwaita UI
+```
+
+`IMPLEMENTATION_STATUS.md` tracks feature status and documented divergences
+from the design documents.

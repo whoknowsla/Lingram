@@ -1,0 +1,91 @@
+# Release workflow: builds on tag push, gates on fmt/clippy/tests, and
+# publishes a tarball containing the binary + libtdjson.
+#
+# Credentials: TELEGRAM_API_ID / TELEGRAM_API_HASH come from repository
+# secrets and are baked into the release binary at compile time by the
+# config module (crates/tg-core/src/config.rs). They are exported as env
+# vars only for cargo steps and are never echoed; the local `.env` file is
+# gitignored and therefore never present in CI or in artifacts.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+env:
+  # Stock tdlib/td commit this release links against (see
+  # third_party layout in README). Bump deliberately.
+  TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev gperf cmake ninja-build \
+            zlib1g-dev libssl-dev
+
+      - name: Cache TDLib
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/td/tdlib-install
+          key: tdlib-${{ env.TD_COMMIT }}-${{ runner.os }}
+
+      - name: Build TDLib
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/tdlib/td.git third_party/td/src
+          git -C third_party/td/src checkout "$TD_COMMIT"
+          cmake -S third_party/td/src -B third_party/td/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build third_party/td/build --target tdjson
+          mkdir -p third_party/td/tdlib-install/lib
+          cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Release build (credentials from secrets)
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: cargo build --release -p tg-gtk
+
+      - name: Assemble artifact
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          staging="lingram-${version}-linux-x86_64"
+          mkdir -p "$staging"
+          cp target/release/lingram "$staging/"
+          cp -P third_party/td/tdlib-install/lib/libtdjson.so* "$staging/"
+          cp README.md LICENSE "$staging/" 2>/dev/null || cp README.md "$staging/"
+          tar czf "$staging.tar.gz" "$staging"
+          echo "ARTIFACT=$staging.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ARTIFACT }}
+          generate_release_notes: true

@@ -1,0 +1,18 @@
+//! tg-core: headless domain layer of the Linux Telegram client.
+//!
+//! Compiles and tests without GTK (`rust-architecture.md` workspace rule).
+//! GTK code lives exclusively in `tg-gtk`; this crate owns sessions, the
+//! store/reducer pipeline, history and composer state machines.
+
+pub mod composer;
+pub mod config;
+pub mod events;
+pub mod history;
+pub mod loader;
+mod reducer;
+pub mod session;
+pub mod store;
+pub mod types;
+
+pub use session::{describe_auth_error, runtime, Session};
+pub use td_client::{init_logging as td_init_logging, TdError, TdResult};

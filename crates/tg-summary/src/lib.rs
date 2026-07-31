@@ -1,0 +1,422 @@
+//! tg-summary: the single source of user-facing summary/narration text
+//! (design lesson: one text function per purpose family prevents
+//! visual/spoken divergence — `Common/Automation.cs`).
+//!
+//! Pure functions over `tg-core` types; no GTK, no I/O.
+
+use tg_core::types::{Chat, ChatKind, Draft, Message, MessageContent, SendingState, UserKind};
+
+/// Facts a chat row needs beyond the `Chat` object itself, resolved from the
+/// store by the caller (keeps this crate pure).
+#[derive(Debug, Clone, Default)]
+pub struct ChatRowFacts {
+    /// Interlocutor is a bot (private chats).
+    pub is_bot: bool,
+    /// Interlocutor online (private, non-self).
+    pub is_online: bool,
+    /// This chat is the user's own Saved Messages chat.
+    pub is_saved_messages: bool,
+    /// Display name of the last message's sender ("" when not informative).
+    pub last_sender_name: String,
+    /// Last message was sent by the current user.
+    pub last_is_own: bool,
+}
+
+/// Content summary segment, mirroring `Automation.GetSummary` (text subset;
+/// non-text kinds use their label + caption).
+pub fn content_summary(content: &MessageContent) -> String {
+    match content {
+        MessageContent::Text(t) => t.text.clone(),
+        MessageContent::Other { kind, caption } => {
+            if caption.is_empty() {
+                kind.clone()
+            } else {
+                format!("{kind}, {caption}")
+            }
+        }
+        MessageContent::Unsupported => "Unsupported attachment, update the app".to_owned(),
+    }
+}
+
+/// Chat-list row narration, spoken order per
+/// `accessibility-observations.md §3`, including the documented Linux fix:
+/// drafts are spoken ("Draft: …") when they exist, matching the visual cell.
+pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(10);
+
+    // Identity block.
+    if matches!(chat.kind, ChatKind::Secret { .. }) {
+        parts.push("Secret chat".into());
+    }
+    if facts.is_saved_messages {
+        parts.push("Saved Messages".into());
+    } else {
+        match &chat.kind {
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => {
+                if facts.is_bot {
+                    parts.push(format!("Bot, {}", chat.title));
+                } else {
+                    parts.push(chat.title.clone());
+                }
+            }
+            ChatKind::BasicGroup => parts.push(format!("Group, {}", chat.title)),
+            ChatKind::Supergroup { is_channel: true } => {
+                parts.push(format!("Channel, {}", chat.title));
+            }
+            ChatKind::Supergroup { is_channel: false } => {
+                parts.push(format!("Group, {}", chat.title));
+            }
+        }
+    }
+    if facts.is_online {
+        parts.push("Online".into());
+    }
+
+    // Badges.
+    if chat.unread_count > 0 {
+        parts.push(if chat.unread_count == 1 {
+            "1 new message".into()
+        } else {
+            format!("{} new messages", chat.unread_count)
+        });
+    } else if chat.is_marked_as_unread {
+        parts.push("Marked unread".into());
+    }
+    if chat.unread_mention_count > 0 {
+        parts.push(if chat.unread_mention_count == 1 {
+            "1 mention".into()
+        } else {
+            format!("{} mentions", chat.unread_mention_count)
+        });
+    }
+    if chat.unread_reaction_count > 0 {
+        parts.push("New reactions".into());
+    }
+    if chat.is_muted {
+        parts.push("Notifications muted".into());
+    }
+
+    // Preview: draft wins over last message (Linux fix for Unigram's
+    // visual/spoken divergence); secret chats never speak content.
+    if matches!(chat.kind, ChatKind::Secret { .. }) {
+        // No content for secret chats.
+    } else if let Some(draft) = &chat.draft {
+        parts.push(format!("Draft: {}", trim_preview(&draft.text.text, 80)));
+    } else if let Some(last) = &chat.last_message {
+        let summary = trim_preview(&content_summary(&last.content), 80);
+        if facts.last_is_own {
+            parts.push(format!("From you: {summary}"));
+        } else if facts.last_sender_name.is_empty() {
+            parts.push(summary);
+        } else {
+            parts.push(format!("From {}: {summary}", facts.last_sender_name));
+        }
+    }
+
+    // Date.
+    if let Some(last) = &chat.last_message {
+        parts.push(relative_time(last.date, now_unix));
+    }
+
+    parts.retain(|p| !p.is_empty());
+    parts.join(", ")
+}
+
+/// Facts a message row needs beyond the `Message`, resolved by the caller.
+#[derive(Debug, Clone, Default)]
+pub struct MessageRowFacts {
+    /// Sender display name; empty when not informative (outgoing, 1:1).
+    pub sender_name: String,
+    /// "Replying to {name}" target name (empty = no reply or unresolved).
+    pub reply_sender: String,
+    /// Trimmed reply-target preview (a11y improvement §8.3).
+    pub reply_preview: String,
+    /// Own message already read by the recipient
+    /// (`id <= chat.last_read_outbox_message_id`).
+    pub is_read_by_recipient: bool,
+}
+
+/// Message row narration, composed in Unigram's exact order
+/// (`MessageBubble.GetAutomationName`, `accessibility-observations.md §1`):
+/// sender → unread → reply → forward → content → edited → sending state /
+/// date → read.
+pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(8);
+
+    if !facts.sender_name.is_empty() {
+        parts.push(facts.sender_name.clone());
+    }
+    if msg.is_outgoing
+        && !msg.is_channel_post
+        && !facts.is_read_by_recipient
+        && msg.sending_state == SendingState::Sent
+    {
+        parts.push("Unread".into());
+    }
+    if msg.reply_to.is_some() {
+        let target = if facts.reply_sender.is_empty() {
+            "Replying to message".to_owned()
+        } else {
+            format!("Replying to {}", facts.reply_sender)
+        };
+        if facts.reply_preview.is_empty() {
+            parts.push(target);
+        } else {
+            parts.push(format!(
+                "{target}: {}",
+                trim_preview(&facts.reply_preview, 60)
+            ));
+        }
+    }
+    if let Some(origin) = &msg.forward_origin {
+        if origin.is_empty() {
+            parts.push("Forwarded".into());
+        } else {
+            parts.push(format!("Forwarded from {origin}"));
+        }
+    }
+
+    parts.push(content_summary(&msg.content));
+
+    if msg.edit_date > 0 {
+        parts.push("Edited".into());
+    }
+
+    match &msg.sending_state {
+        SendingState::Pending => parts.push("Sending…".into()),
+        SendingState::Failed { error, .. } => {
+            if error.is_empty() {
+                parts.push("Not sent, retry available".into());
+            } else {
+                parts.push(format!("Not sent: {error}, retry available"));
+            }
+        }
+        SendingState::Sent => {
+            let verb = if msg.is_outgoing { "sent" } else { "received" };
+            parts.push(format!("{verb} {}", relative_time(msg.date, now_unix)));
+        }
+    }
+
+    if msg.is_outgoing && facts.is_read_by_recipient && !msg.is_channel_post {
+        parts.push("Read".into());
+    }
+
+    parts.retain(|p| !p.is_empty());
+    parts.join(", ")
+}
+
+/// Draft-restored announcement (`accessibility-observations.md §6`).
+pub fn draft_restored_announcement(draft: &Draft) -> String {
+    format!("Draft: {}", trim_preview(&draft.text.text, 40))
+}
+
+/// Human date separator text ("Today", "Yesterday", "12 March 2026").
+pub fn date_separator_label(day: i64, now_unix: i64) -> String {
+    let today = tg_core::history::local_day(now_unix);
+    match today - day {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => format_day(day),
+    }
+}
+
+/// Human short time for a same-day timestamp, or a date otherwise.
+pub fn relative_time(unix: i64, now_unix: i64) -> String {
+    if unix <= 0 {
+        return String::new();
+    }
+    let day = tg_core::history::local_day(unix);
+    let today = tg_core::history::local_day(now_unix);
+    match today - day {
+        0 => format!("at {}", format_clock(unix)),
+        1 => format!("yesterday at {}", format_clock(unix)),
+        _ => format_day(day),
+    }
+}
+
+fn format_clock(unix: i64) -> String {
+    let (h, m) = local_hm(unix);
+    format!("{h:02}:{m:02}")
+}
+
+fn local_hm(unix: i64) -> (i64, i64) {
+    let t = unix as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm).is_null() } {
+        return (0, 0);
+    }
+    (i64::from(tm.tm_hour), i64::from(tm.tm_min))
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn format_day(day: i64) -> String {
+    // Reconstruct the calendar date from the local day ordinal via libc.
+    let midday = day * 86400 + 12 * 3600;
+    let t = midday as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm).is_null() } {
+        return String::new();
+    }
+    let month = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("");
+    format!("{} {} {}", tm.tm_mday, month, 1900 + tm.tm_year)
+}
+
+fn trim_preview(text: &str, max_chars: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max_chars).collect();
+        format!("{cut}…")
+    }
+}
+
+/// True for private chats whose interlocutor kind means "Bot" in narration.
+pub fn is_bot_kind(kind: UserKind) -> bool {
+    kind == UserKind::Bot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
+
+    fn text_message(id: i64, text: &str, outgoing: bool) -> Message {
+        Message {
+            id,
+            chat_id: 1,
+            sender_user_id: Some(5),
+            sender_chat_id: None,
+            date: 1_700_000_000,
+            edit_date: 0,
+            is_outgoing: outgoing,
+            is_channel_post: false,
+            reply_to: None,
+            sending_state: SendingState::Sent,
+            content: MessageContent::Text(FormattedText::plain(text)),
+            is_service: false,
+            content_type: "messageText".into(),
+            forward_origin: None,
+        }
+    }
+
+    fn chat(title: &str) -> Chat {
+        Chat {
+            id: 1,
+            kind: ChatKind::Private { user_id: 5 },
+            title: title.into(),
+            positions: Vec::<ChatPosition>::new(),
+            last_message: Some(text_message(9, "hello there", false)),
+            draft: None,
+            unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_read_inbox_message_id: 0,
+            last_read_outbox_message_id: 0,
+            is_marked_as_unread: false,
+            is_muted: false,
+        }
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn chat_row_basic_order() {
+        let mut c = chat("Alice");
+        c.unread_count = 5;
+        c.is_muted = true;
+        let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
+        let name_pos = label.find("Alice").unwrap();
+        let unread_pos = label.find("5 new messages").unwrap();
+        let muted_pos = label.find("Notifications muted").unwrap();
+        let content_pos = label.find("hello there").unwrap();
+        assert!(name_pos < unread_pos && unread_pos < muted_pos && muted_pos < content_pos);
+    }
+
+    #[test]
+    fn chat_row_draft_wins_over_last_message() {
+        let mut c = chat("Alice");
+        c.draft = Some(Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("unfinished thought"),
+        });
+        let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
+        assert!(label.contains("Draft: unfinished thought"));
+        assert!(!label.contains("hello there"));
+    }
+
+    #[test]
+    fn secret_chat_speaks_no_content() {
+        let mut c = chat("Bob");
+        c.kind = ChatKind::Secret { user_id: 5 };
+        let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
+        assert!(label.starts_with("Secret chat"));
+        assert!(!label.contains("hello there"));
+    }
+
+    #[test]
+    fn message_row_reply_and_read_order() {
+        let mut m = text_message(10, "the answer", true);
+        m.reply_to = Some(ReplyTo {
+            chat_id: 1,
+            message_id: 5,
+            quote_text: String::new(),
+        });
+        let facts = MessageRowFacts {
+            sender_name: String::new(),
+            reply_sender: "Alice".into(),
+            reply_preview: "the question".into(),
+            is_read_by_recipient: true,
+        };
+        let label = message_row_label(&m, &facts, NOW);
+        let reply_pos = label.find("Replying to Alice: the question").unwrap();
+        let content_pos = label.find("the answer").unwrap();
+        assert!(reply_pos < content_pos);
+        assert!(label.ends_with("Read"));
+        assert!(!label.starts_with("Unread"));
+    }
+
+    #[test]
+    fn message_row_failed_state() {
+        let mut m = text_message(10, "oops", true);
+        m.sending_state = SendingState::Failed {
+            error: "Network unavailable".into(),
+            can_retry: true,
+        };
+        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+        assert!(label.contains("Not sent: Network unavailable, retry available"));
+    }
+
+    #[test]
+    fn message_row_own_unread() {
+        let m = text_message(10, "sent this", true);
+        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+        assert!(label.contains("Unread"));
+        assert!(!label.ends_with("Read"));
+    }
+
+    #[test]
+    fn date_labels() {
+        let today = tg_core::history::local_day(NOW);
+        assert_eq!(date_separator_label(today, NOW), "Today");
+        assert_eq!(date_separator_label(today - 1, NOW), "Yesterday");
+        assert!(date_separator_label(today - 40, NOW).contains("20"));
+    }
+}
