@@ -22,7 +22,6 @@ pub struct AuthView {
 struct Page {
     root: gtk::Box,
     heading: gtk::Label,
-    entry_row: gtk::Widget,
     error: gtk::Label,
 }
 
@@ -40,6 +39,7 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
     let heading = gtk::Label::builder()
         .label(title)
         .css_classes(["title-2"])
+        .accessible_role(gtk::AccessibleRole::Heading)
         .build();
     let error = gtk::Label::builder()
         .label("")
@@ -60,7 +60,6 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
         Page {
             root,
             heading,
-            entry_row: entry.clone().upcast(),
             error,
         },
         button,
@@ -101,7 +100,12 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
     );
 
     // -- Registration -----------------------------------------------------
-    let reg_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let reg_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
+    reg_box.update_property(&[gtk::accessible::Property::Label("Your name")]);
     let first_entry = gtk::Entry::builder().placeholder_text("First name").build();
     first_entry.update_property(&[gtk::accessible::Property::Label("First name")]);
     let last_entry = gtk::Entry::builder().placeholder_text("Last name").build();
@@ -122,7 +126,12 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         .halign(gtk::Align::Center)
         .spacing(12)
         .build();
-    let spinner = gtk::Spinner::builder().spinning(true).build();
+    // The spinner conveys nothing a screen reader can use; the status label
+    // beside it carries the message.
+    let spinner = gtk::Spinner::builder()
+        .spinning(true)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
     wait_box.append(&spinner);
     wait_box.append(&wait_label);
 
@@ -393,14 +402,6 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
             }
         }
     });
-
-    // Silence unused-field warnings for entries the routing task owns.
-    let _ = (
-        &phone_page.entry_row,
-        &code_page.entry_row,
-        &password_page.entry_row,
-        &reg_page.entry_row,
-    );
 
     AuthView { root: stack }
 }

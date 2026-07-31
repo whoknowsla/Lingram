@@ -27,16 +27,53 @@ ADRs); divergences are listed at the bottom.
 | Online state follows window focus | Done | `tg-gtk/src/{app,chat_view}.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 
-Test suite: 43 unit tests across td-client/tg-core/tg-summary (window
+Test suite: 52 unit tests across td-client/tg-core/tg-summary (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
-event routing, narration order). `cargo clippy --workspace --all-targets`
-is warning-free.
+event routing, narration order, the Escape ladder, service-message text,
+empty-title fallbacks). `cargo clippy --workspace --all-targets` is
+warning-free.
+
+## Accessibility invariants (learned from AT-SPI tree inspection)
+
+These were verified by dumping the live accessible tree; breaking one is a
+silent, screen-reader-only regression, so they are stated here explicitly.
+
+1. **One accessible node per row.** A row's `Label` property is the whole
+   narration from `tg-summary`. Every widget *inside* a row must carry
+   `AccessibleRole::Presentation`, or Orca reads the row narration and then
+   reads each visual label again — which is how a chat row ended up reciting
+   an entire channel post after its own summary.
+2. **Never put `Presentation` on a container that holds meaningful
+   descendants.** In GTK 4 the role removes the *whole subtree*, not just the
+   node; applying it to layout boxes made the sidebar and the conversation
+   pane vanish from the tree entirely. It is used only on decorative leaves.
+3. **A `Status` region's accessible name must stay its live text.** Giving the
+   connection label a fixed name made Orca announce "Connection status"
+   instead of the state that changed.
+4. **Rows must never be nameless.** `chat_display_title` falls back from
+   `chat.title` to the interlocutor's name to "Deleted account"/"Unnamed
+   chat"; TDLib leaves the title empty for deleted accounts, which produced
+   rows that spoke only a message preview and a date.
+5. **Render a bounded window.** TDLib delivers the entire cached chat list as
+   individual position updates; the list materializes `PAGE` rows and grows on
+   scroll. An earlier version compared the insert position against the current
+   row count, which let each insert raise the limit and opened all 295 chats
+   into the accessibility tree at once.
+6. **Escape is bound once, on the window, in the capture phase.** Per-widget
+   handlers only fire when focus happens to sit on that widget, which made the
+   unwind ladder depend on focus drift. The decision itself is pure and tested
+   in `tg_core::interaction`.
 
 ## Verified against a live TDLib
 
 Cold start creates the session DB, negotiates `setTdlibParameters`
-(TDLib 1.8.66), and reaches `authorizationStateWaitPhoneNumber`. Full
-login/messaging needs an interactive account and was not exercised in CI.
+(TDLib 1.8.66), and reaches `authorizationStateWaitPhoneNumber`. On a signed-in
+account the accessible tree was dumped over AT-SPI and confirms: chat rows
+expose exactly the narration and no duplicate text children, message rows and
+date separators are one node each, service messages read as human text, the
+list is capped at one page, and the conversation heading/composer are named.
+Escape's ladder is covered by unit tests and is bound at the window in the
+capture phase; it has not been exercised by a live key press.
 
 ## Credentials
 

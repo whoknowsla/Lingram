@@ -37,7 +37,7 @@ build environment instead (GitHub Actions secrets).
 | Enter | composer | send |
 | Shift/Ctrl+Enter | composer | newline |
 | Up | empty composer | edit your last message |
-| Escape | composer/history | cancel reply/edit → jump back → focus composer |
+| Escape | anywhere in a chat | unwinds one step at a time: cancel reply/edit, then jump back, then leave the history for the composer, then close the conversation |
 | PageUp / PageDown | composer | focus first/last visible message |
 | r / e | focused message | reply / edit |
 | Delete | focused message | delete (confirmation dialog) |

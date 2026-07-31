@@ -8,6 +8,7 @@ pub mod composer;
 pub mod config;
 pub mod events;
 pub mod history;
+pub mod interaction;
 pub mod loader;
 mod reducer;
 pub mod session;

@@ -17,6 +17,7 @@ use glib::clone;
 use tg_core::composer::{Composer, ComposerHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
 use tg_core::history::Row;
+use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::loader::{HistoryLoader, HistoryRequest, PAGE_SIZE};
 use tg_core::types::{Chat, ChatId, Draft, Message, MessageId, SendingState};
 use tg_core::Session;
@@ -58,19 +59,27 @@ struct Inner {
     draft_timer: RefCell<Option<glib::SourceId>>,
     /// Jump-back stack (`RepliesStack`).
     replies_stack: RefCell<Vec<MessageId>>,
+    /// Invoked when the user closes the conversation (Escape at the
+    /// composer with nothing left to unwind).
+    on_close: RefCell<Option<Rc<dyn Fn()>>>,
     /// Unseen count while reading history (newest slice not loaded).
     unseen_below: Cell<u32>,
+    /// A modal dialog is up and owns Escape.
+    dialog_open: Cell<bool>,
     /// Suppress draft mirroring while the app itself writes the buffer.
     programmatic_edit: Cell<bool>,
 }
 
 pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatView {
+    // Heading role: Orca can jump between headings and reads the open
+    // conversation's name without the user hunting for it.
     let title_label = gtk::Label::builder()
-        .label("Select a chat")
+        .label("No conversation open")
         .css_classes(["title-4"])
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .margin_top(6)
         .margin_bottom(6)
+        .accessible_role(gtk::AccessibleRole::Heading)
         .build();
 
     let list = gtk::ListBox::builder()
@@ -104,9 +113,18 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         .left_margin(8)
         .right_margin(8)
         .build();
-    composer_view.update_property(&[gtk::accessible::Property::Label("Message")]);
+    composer_view.update_property(&[
+        gtk::accessible::Property::Label("Message"),
+        gtk::accessible::Property::Description(
+            "Enter sends, Shift+Enter inserts a line break, Escape closes the conversation",
+        ),
+        gtk::accessible::Property::MultiLine(true),
+    ]);
     let composer_frame = gtk::Frame::builder().child(&composer_view).build();
 
+    // NOTE: containers must keep their default role — the Presentation role
+    // removes their entire subtree from the accessibility tree, not just the
+    // node itself. It is used below only on decorative leaf labels.
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
     root.append(&title_label);
     root.append(&scroller);
@@ -131,11 +149,14 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         read_timer: RefCell::new(None),
         draft_timer: RefCell::new(None),
         replies_stack: RefCell::new(Vec::new()),
+        on_close: RefCell::new(None),
+        dialog_open: Cell::new(false),
         unseen_below: Cell::new(0),
         programmatic_edit: Cell::new(false),
     });
 
     wire_scrolling(&inner);
+    wire_escape(&inner);
     wire_composer(&inner);
     wire_history_keys(&inner);
     wire_focus_rescan(&inner);
@@ -151,6 +172,12 @@ impl ChatView {
         open_chat(&self.inner, chat_id);
     }
 
+    /// Registers the "conversation closed" handler (the shell moves focus
+    /// back to the chat list).
+    pub fn connect_close(&self, handler: impl Fn() + 'static) {
+        *self.inner.on_close.borrow_mut() = Some(Rc::new(handler));
+    }
+
     /// Flushes pending state (draft) — call on window close.
     pub fn flush(&self) {
         flush_draft(&self.inner);
@@ -160,6 +187,66 @@ impl ChatView {
 // ---------------------------------------------------------------------------
 // Opening a chat
 // ---------------------------------------------------------------------------
+
+/// Closes the conversation: flush the draft, release the TDLib chat, drop
+/// the subscription, clear the view, and hand focus back to the shell.
+fn close_view(inner: &Rc<Inner>) {
+    let chat_id = inner.chat_id.get();
+    if chat_id == 0 {
+        return;
+    }
+    flush_draft(inner);
+    inner.session.close_chat(chat_id);
+    if let Some(task) = inner.events_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(timer) = inner.read_timer.borrow_mut().take() {
+        timer.remove();
+    }
+    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
+        timer.remove();
+    }
+
+    inner.chat_id.set(0);
+    *inner.loader.borrow_mut() = HistoryLoader::new();
+    *inner.composer.borrow_mut() = Composer::new();
+    inner.keys.borrow_mut().clear();
+    inner.replies_stack.borrow_mut().clear();
+    inner.unseen_below.set(0);
+    while let Some(child) = inner.list.first_child() {
+        inner.list.remove(&child);
+    }
+    sync_header_ui(inner);
+    sync_composer_text(inner);
+    inner.title_label.set_label("No conversation open");
+    inner
+        .list
+        .update_property(&[gtk::accessible::Property::Label("Message history")]);
+
+    // Clone out of the RefCell before calling: the handler moves focus and
+    // may re-enter this controller.
+    let handler = inner.on_close.borrow().clone();
+    if let Some(handler) = handler {
+        handler();
+    }
+    inner.announcer.announce(Class::Info, "Conversation closed");
+}
+
+/// Chat name for the header, with the same empty-title fallbacks the chat
+/// list uses (TDLib leaves `title` blank for deleted accounts).
+fn display_title(inner: &Rc<Inner>, chat: &Chat) -> String {
+    let my_id = inner.session.store.my_id();
+    let mut facts = tg_summary::ChatRowFacts::default();
+    if let tg_core::types::ChatKind::Private { user_id }
+    | tg_core::types::ChatKind::Secret { user_id } = chat.kind
+    {
+        facts.is_saved_messages = user_id == my_id && user_id != 0;
+        if let Some(user) = inner.session.store.user(user_id) {
+            facts.fallback_title = user.full_name();
+        }
+    }
+    tg_summary::chat_display_title(chat, &facts)
+}
 
 fn open_chat(inner: &Rc<Inner>, chat_id: ChatId) {
     let previous = inner.chat_id.get();
@@ -188,7 +275,14 @@ fn open_chat(inner: &Rc<Inner>, chat_id: ChatId) {
     let Some(chat) = inner.session.store.chat(chat_id) else {
         return;
     };
-    inner.title_label.set_label(&chat.title);
+    let title = display_title(inner, &chat);
+    inner.title_label.set_label(&title);
+    // Naming the list itself tells Orca which conversation it just entered.
+    inner
+        .list
+        .update_property(&[gtk::accessible::Property::Label(&format!(
+            "Message history, {title}"
+        ))]);
     inner.session.open_chat(chat_id);
 
     // Draft restore before focus, so the announcement follows focus text.
@@ -304,7 +398,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
         },
         SemanticEvent::ChatUpdated { chat_id: ev_chat } if ev_chat == chat_id => {
             if let Some(chat) = inner.session.store.chat(chat_id) {
-                inner.title_label.set_label(&chat.title);
+                inner.title_label.set_label(&display_title(inner, &chat));
                 // Second-device draft: apply only when composer not dirty.
                 apply_draft_to_ui(inner, chat.draft.as_ref(), true);
             }
@@ -528,6 +622,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                 .css_classes(["dim-label", "caption-heading"])
                 .margin_top(8)
                 .margin_bottom(4)
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .build();
             widget_row.set_child(Some(&label));
             widget_row.set_activatable(false);
@@ -537,6 +632,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
             let label = gtk::Label::builder()
                 .label("Unread messages")
                 .css_classes(["dim-label"])
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .build();
             widget_row.set_child(Some(&label));
             widget_row.set_activatable(false);
@@ -547,6 +643,9 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
             let chat = inner.session.store.chat(inner.chat_id.get());
             let facts = message_facts(inner, msg, chat.as_ref(), entry.is_first);
 
+            // The row is ONE accessible item (its label is the narration);
+            // every label inside is presentation-only so Orca never reads the
+            // visual text a second time.
             let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
             vbox.set_margin_top(4);
             vbox.set_margin_bottom(4);
@@ -558,6 +657,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                     .label(&facts.sender_name)
                     .halign(gtk::Align::Start)
                     .css_classes(["caption-heading"])
+                    .accessible_role(gtk::AccessibleRole::Presentation)
                     .build();
                 vbox.append(&sender);
             }
@@ -574,6 +674,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                     .halign(gtk::Align::Start)
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .css_classes(["dim-label", "caption"])
+                    .accessible_role(gtk::AccessibleRole::Presentation)
                     .build();
                 vbox.append(&reply);
             }
@@ -583,6 +684,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .xalign(0.0)
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .build();
             vbox.append(&body);
 
@@ -610,6 +712,7 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                     gtk::Align::Start
                 })
                 .css_classes(["dim-label", "caption"])
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .build();
             vbox.append(&footer_label);
 
@@ -857,6 +960,68 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 // Composer
 // ---------------------------------------------------------------------------
 
+/// Escape is bound once, on the window, in the capture phase: a controller
+/// attached to an individual widget only sees the key when focus happens to
+/// sit on that widget or a descendant, which made the ladder depend on where
+/// focus had drifted. The decision itself is `tg_core::interaction`.
+fn wire_escape(inner: &Rc<Inner>) {
+    let controller = gtk::EventControllerKey::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    controller.connect_key_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            let context = EscapeContext {
+                chat_open: inner.chat_id.get() != 0,
+                dialog_open: inner.dialog_open.get(),
+                has_composer_header: inner.composer.borrow().header != ComposerHeader::None,
+                focus_in_history: focus_is_in_history(&inner),
+                jump_origin: inner.replies_stack.borrow().last().copied(),
+            };
+            match tg_core::interaction::resolve_escape(context) {
+                EscapeAction::Propagate => glib::Propagation::Proceed,
+                EscapeAction::CancelHeader => {
+                    inner.composer.borrow_mut().cancel_header();
+                    sync_header_ui(&inner);
+                    sync_composer_text(&inner);
+                    inner.composer_view.grab_focus();
+                    inner.announcer.announce(Class::Info, "Cancelled");
+                    glib::Propagation::Stop
+                }
+                EscapeAction::JumpBack(origin) => {
+                    inner.replies_stack.borrow_mut().pop();
+                    jump_to_message(&inner, origin, None);
+                    glib::Propagation::Stop
+                }
+                EscapeAction::FocusComposer => {
+                    inner.composer_view.grab_focus();
+                    glib::Propagation::Stop
+                }
+                EscapeAction::CloseChat => {
+                    close_view(&inner);
+                    glib::Propagation::Stop
+                }
+            }
+        }
+    ));
+    inner.window.add_controller(controller);
+}
+
+/// True when keyboard focus is the history list or one of its rows.
+fn focus_is_in_history(inner: &Rc<Inner>) -> bool {
+    let mut node = gtk::prelude::GtkWindowExt::focus(&inner.window);
+    while let Some(widget) = node {
+        if widget == inner.list.clone().upcast::<gtk::Widget>() {
+            return true;
+        }
+        node = widget.parent();
+    }
+    false
+}
+
 fn wire_composer(inner: &Rc<Inner>) {
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
@@ -891,17 +1056,7 @@ fn wire_composer(inner: &Rc<Inner>) {
                     start_edit_last(&inner);
                     glib::Propagation::Stop
                 }
-                Key::Escape => {
-                    let cancelled = inner.composer.borrow_mut().cancel_header();
-                    if cancelled {
-                        sync_header_ui(&inner);
-                        sync_composer_text(&inner);
-                        inner.announcer.announce(Class::Info, "Cancelled");
-                        glib::Propagation::Stop
-                    } else {
-                        glib::Propagation::Proceed
-                    }
-                }
+                // Escape is handled once, at the window (see wire_escape).
                 Key::Page_Up => {
                     focus_history_edge(&inner, true);
                     glib::Propagation::Stop
@@ -1273,16 +1428,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     }
                     glib::Propagation::Proceed
                 }
-                Key::Escape => {
-                    // Back through the jump stack first, else composer.
-                    let origin = inner.replies_stack.borrow_mut().pop();
-                    if let Some(origin) = origin {
-                        jump_to_message(&inner, origin, None);
-                    } else {
-                        inner.composer_view.grab_focus();
-                    }
-                    glib::Propagation::Stop
-                }
+                // Escape is handled once, at the window (see wire_escape).
                 Key::End if ctrl => {
                     jump_to_present_bottom(&inner);
                     glib::Propagation::Stop
@@ -1375,7 +1521,10 @@ fn delete_flow(inner: &Rc<Inner>, message: Message) {
             }
             dialog.set_default_response(Some("cancel"));
             dialog.set_close_response("cancel");
+            // While the dialog is up it owns Escape (its close response).
+            inner.dialog_open.set(true);
             let response = dialog.choose_future(Some(&inner.window)).await;
+            inner.dialog_open.set(false);
             let revoke = match response.as_str() {
                 "all" => true,
                 "me" => false,

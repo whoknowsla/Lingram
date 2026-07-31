@@ -349,20 +349,80 @@ pub enum MessageContent {
         kind: String,
         caption: String,
     },
+    /// A service event, already rendered as human text ("joined the group").
+    Service(String),
     /// TDLib's own "client too old" marker.
     Unsupported,
 }
 
 impl MessageContent {
     pub fn parse(v: &Value) -> MessageContent {
-        match v["@type"].as_str().unwrap_or("") {
+        let type_name = v["@type"].as_str().unwrap_or("");
+        match type_name {
             "messageText" => MessageContent::Text(FormattedText::parse(&v["text"])),
             "messageUnsupported" => MessageContent::Unsupported,
+            _ if is_service_content(type_name) => MessageContent::Service(service_text(v)),
             other => MessageContent::Other {
                 kind: content_kind_label(other).to_owned(),
                 caption: v["caption"]["text"].as_str().unwrap_or("").to_owned(),
             },
         }
+    }
+}
+
+/// Human text for service events, the counterpart of Unigram's
+/// `MessageService.GetText`. Rendered from the constructor plus the few
+/// fields that carry meaning; the sender prefix is added by the narration
+/// layer, so these read as "Ramazan joined the group".
+fn service_text(v: &Value) -> String {
+    let title = v["title"].as_str().unwrap_or("");
+    match v["@type"].as_str().unwrap_or("") {
+        "messageChatAddMembers" => "added a member".to_owned(),
+        "messageChatDeleteMember" => "removed a member".to_owned(),
+        "messageChatJoinByLink" => "joined the group via invite link".to_owned(),
+        "messageChatJoinByRequest" => "joined the group".to_owned(),
+        "messageChatChangeTitle" => {
+            if title.is_empty() {
+                "changed the name".to_owned()
+            } else {
+                format!("changed the name to {title}")
+            }
+        }
+        "messageChatChangePhoto" => "changed the photo".to_owned(),
+        "messageChatDeletePhoto" => "removed the photo".to_owned(),
+        "messageChatSetTheme" => "changed the theme".to_owned(),
+        "messageChatSetMessageAutoDeleteTime" => "changed the auto-delete timer".to_owned(),
+        "messageChatUpgradeTo" | "messageChatUpgradeFrom" => {
+            "upgraded the group to a supergroup".to_owned()
+        }
+        "messageBasicGroupChatCreate" | "messageSupergroupChatCreate" => {
+            if title.is_empty() {
+                "created the group".to_owned()
+            } else {
+                format!("created the group {title}")
+            }
+        }
+        "messagePinMessage" => "pinned a message".to_owned(),
+        "messageContactRegistered" => "joined Telegram".to_owned(),
+        "messageVideoChatStarted" => "started a video chat".to_owned(),
+        "messageVideoChatEnded" => "ended the video chat".to_owned(),
+        "messageVideoChatScheduled" => "scheduled a video chat".to_owned(),
+        "messageForumTopicCreated" => {
+            if title.is_empty() {
+                "created a topic".to_owned()
+            } else {
+                format!("created the topic {title}")
+            }
+        }
+        "messageForumTopicEdited" => "edited the topic".to_owned(),
+        "messageForumTopicIsClosedToggled" => "changed the topic status".to_owned(),
+        "messageForumTopicIsHiddenToggled" => "changed the topic visibility".to_owned(),
+        "messageScreenshotTaken" => "took a screenshot".to_owned(),
+        "messageExpiredPhoto" => "Photo expired".to_owned(),
+        "messageExpiredVideo" => "Video expired".to_owned(),
+        // TDLib pre-renders this one for the client.
+        "messageCustomServiceAction" => v["text"].as_str().unwrap_or("").to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -655,6 +715,30 @@ mod tests {
     fn unknown_auth_state_is_tolerated() {
         let v = serde_json::json!({"@type": "authorizationStateFuture"});
         assert!(matches!(AuthState::parse(&v), AuthState::Unknown(_)));
+    }
+
+    #[test]
+    fn service_messages_render_as_text() {
+        let joined = serde_json::json!({"@type": "messageContactRegistered"});
+        assert_eq!(
+            MessageContent::parse(&joined),
+            MessageContent::Service("joined Telegram".into())
+        );
+        let renamed = serde_json::json!({
+            "@type": "messageChatChangeTitle", "title": "Team"
+        });
+        assert_eq!(
+            MessageContent::parse(&renamed),
+            MessageContent::Service("changed the name to Team".into())
+        );
+        // TDLib pre-renders custom actions.
+        let custom = serde_json::json!({
+            "@type": "messageCustomServiceAction", "text": "Discussion started"
+        });
+        assert_eq!(
+            MessageContent::parse(&custom),
+            MessageContent::Service("Discussion started".into())
+        );
     }
 
     #[test]

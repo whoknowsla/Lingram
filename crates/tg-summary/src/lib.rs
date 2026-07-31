@@ -20,6 +20,27 @@ pub struct ChatRowFacts {
     pub last_sender_name: String,
     /// Last message was sent by the current user.
     pub last_is_own: bool,
+    /// Name to use when `chat.title` is empty — TDLib leaves it blank for
+    /// deleted accounts and for some not-yet-resolved private chats. Resolved
+    /// by the caller from the interlocutor.
+    pub fallback_title: String,
+}
+
+/// The name to show and speak for a chat. Never empty: a row with no name is
+/// unusable with a screen reader.
+pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
+    if facts.is_saved_messages {
+        return "Saved Messages".to_owned();
+    }
+    for candidate in [chat.title.trim(), facts.fallback_title.trim()] {
+        if !candidate.is_empty() {
+            return candidate.to_owned();
+        }
+    }
+    match chat.kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => "Deleted account".to_owned(),
+        _ => "Unnamed chat".to_owned(),
+    }
 }
 
 /// Content summary segment, mirroring `Automation.GetSummary` (text subset;
@@ -27,6 +48,7 @@ pub struct ChatRowFacts {
 pub fn content_summary(content: &MessageContent) -> String {
     match content {
         MessageContent::Text(t) => t.text.clone(),
+        MessageContent::Service(text) => text.clone(),
         MessageContent::Other { kind, caption } => {
             if caption.is_empty() {
                 kind.clone()
@@ -48,23 +70,24 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
     if matches!(chat.kind, ChatKind::Secret { .. }) {
         parts.push("Secret chat".into());
     }
+    let title = chat_display_title(chat, facts);
     if facts.is_saved_messages {
-        parts.push("Saved Messages".into());
+        parts.push(title);
     } else {
         match &chat.kind {
             ChatKind::Private { .. } | ChatKind::Secret { .. } => {
                 if facts.is_bot {
-                    parts.push(format!("Bot, {}", chat.title));
+                    parts.push(format!("Bot, {title}"));
                 } else {
-                    parts.push(chat.title.clone());
+                    parts.push(title);
                 }
             }
-            ChatKind::BasicGroup => parts.push(format!("Group, {}", chat.title)),
+            ChatKind::BasicGroup => parts.push(format!("Group, {title}")),
             ChatKind::Supergroup { is_channel: true } => {
-                parts.push(format!("Channel, {}", chat.title));
+                parts.push(format!("Channel, {title}"));
             }
             ChatKind::Supergroup { is_channel: false } => {
-                parts.push(format!("Group, {}", chat.title));
+                parts.push(format!("Group, {title}"));
             }
         }
     }
@@ -360,6 +383,40 @@ mod tests {
         let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
         assert!(label.contains("Draft: unfinished thought"));
         assert!(!label.contains("hello there"));
+    }
+
+    #[test]
+    fn empty_title_falls_back_to_user_then_placeholder() {
+        let mut c = chat("");
+        let facts = ChatRowFacts {
+            fallback_title: "Ada Lovelace".into(),
+            ..Default::default()
+        };
+        assert_eq!(chat_display_title(&c, &facts), "Ada Lovelace");
+        assert!(chat_row_label(&c, &facts, NOW).starts_with("Ada Lovelace"));
+
+        // Nothing known at all: never speak an unnamed row.
+        let bare = ChatRowFacts::default();
+        assert_eq!(chat_display_title(&c, &bare), "Deleted account");
+        c.kind = ChatKind::Supergroup { is_channel: true };
+        assert_eq!(chat_display_title(&c, &bare), "Unnamed chat");
+        assert!(chat_row_label(&c, &bare, NOW).starts_with("Channel, Unnamed chat"));
+    }
+
+    #[test]
+    fn present_title_wins_over_fallback() {
+        let c = chat("Alice");
+        let facts = ChatRowFacts {
+            fallback_title: "stale".into(),
+            ..Default::default()
+        };
+        assert_eq!(chat_display_title(&c, &facts), "Alice");
+    }
+
+    #[test]
+    fn service_content_is_spoken_as_human_text() {
+        let content = MessageContent::Service("joined Telegram".into());
+        assert_eq!(content_summary(&content), "joined Telegram");
     }
 
     #[test]

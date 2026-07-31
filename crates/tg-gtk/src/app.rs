@@ -37,8 +37,13 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         .label("")
         .css_classes(["dim-label", "caption"])
         .build();
+    // A status region's accessible name must stay its live text — giving it a
+    // fixed label would make Orca read "Connection status" instead of the
+    // state that just changed.
     connection_label.set_accessible_role(gtk::AccessibleRole::Status);
 
+    // NOTE: never give a container the Presentation role — GTK drops the
+    // whole subtree from the accessibility tree, not just the node.
     let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     sidebar_box.append(&connection_label);
     sidebar_box.append(&chats.root);
@@ -47,6 +52,21 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         .sidebar(&adw::NavigationPage::new(&sidebar_box, "Chats"))
         .content(&adw::NavigationPage::new(&chat_view.root, "Conversation"))
         .build();
+
+    // Escape at the composer closes the conversation and returns the user to
+    // the chat list, where focus lands on the row they came from.
+    {
+        let chats_list = chats.list.clone();
+        let split = split.clone();
+        chat_view.connect_close(move || {
+            split.set_show_content(false);
+            if let Some(row) = chats_list.selected_row() {
+                row.grab_focus();
+            } else {
+                chats_list.grab_focus();
+            }
+        });
+    }
 
     // -- Auth ↔ main routing ----------------------------------------------
     let auth_view = auth::build(session, &announcer);

@@ -4,7 +4,7 @@
 //! place when only content changed, so GTK keeps selection and AT focus
 //! stable.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,6 +27,10 @@ struct Controller {
     list: gtk::ListBox,
     /// Render-order mirror: chat id per ListBox row index.
     order: RefCell<Vec<ChatId>>,
+    /// How many rows may be materialized. TDLib hands us the whole cached
+    /// chat list at once; rendering all of it would put thousands of nodes
+    /// in the accessibility tree for a screen reader to walk.
+    rendered_cap: Cell<usize>,
 }
 
 pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> ChatList {
@@ -46,6 +50,7 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
         session: Arc::clone(session),
         list: list.clone(),
         order: RefCell::new(Vec::new()),
+        rendered_cap: Cell::new(PAGE),
     });
 
     list.connect_row_activated(move |_, row| {
@@ -62,6 +67,7 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
         controller,
         move |adj| {
             if adj.value() + adj.page_size() >= adj.upper() - 200.0 {
+                controller.grow();
                 let target = controller.order.borrow().len() + PAGE;
                 request_chats(&controller, target);
             }
@@ -123,15 +129,39 @@ impl Controller {
             self.list.remove(&child);
         }
         self.order.borrow_mut().clear();
+        let cap = self.rendered_cap.get();
         let ids = self
             .session
             .store
-            .with_chat_list(ChatListKey::Main, |idx| idx.all());
+            .with_chat_list(ChatListKey::Main, |idx| idx.range(0, cap));
         for id in ids {
             if let Some(chat) = self.session.store.chat(id) {
                 let row = self.make_row(&chat);
                 self.list.append(&row);
                 self.order.borrow_mut().push(id);
+            }
+        }
+    }
+
+    /// Materializes the next page of already-known chats (scrolling to the
+    /// bottom), then asks TDLib to extend the list further.
+    fn grow(&self) {
+        let known = self
+            .session
+            .store
+            .with_chat_list(ChatListKey::Main, |idx| idx.len());
+        let rendered = self.order.borrow().len();
+        if rendered >= self.rendered_cap.get() && rendered < known {
+            self.rendered_cap.set(rendered + PAGE);
+            let ids = self.session.store.with_chat_list(ChatListKey::Main, |idx| {
+                idx.range(rendered, self.rendered_cap.get() - rendered)
+            });
+            for id in ids {
+                if let Some(chat) = self.session.store.chat(id) {
+                    let row = self.make_row(&chat);
+                    self.list.append(&row);
+                    self.order.borrow_mut().push(id);
+                }
             }
         }
     }
@@ -231,14 +261,36 @@ impl Controller {
                 }
             }
             None => {
-                // New row: only materialize when it lands inside the
-                // already-rendered window (or directly after it).
+                // New row: materialize only inside the rendered window. The
+                // cap must be read from `rendered_cap`, not from the current
+                // row count — during the initial `loadChats` every cached
+                // chat arrives as its own position update, and comparing
+                // against a count that each insert grows would let the list
+                // ratchet open to the entire account.
+                let cap = self.rendered_cap.get();
                 let rendered = self.order.borrow().len();
-                if target <= rendered {
+                if target <= rendered && target < cap {
                     let row = self.make_row(&chat);
                     self.order.borrow_mut().insert(target, chat_id);
                     self.list.insert(&row, target as i32);
+                    self.trim_to_cap();
                 }
+            }
+        }
+    }
+
+    /// Drops rows that fell past the rendered window after an insert. The
+    /// focused row is never removed under the user.
+    fn trim_to_cap(&self) {
+        let cap = self.rendered_cap.get();
+        while self.order.borrow().len() > cap {
+            let last = self.order.borrow().len() - 1;
+            match self.list.row_at_index(last as i32) {
+                Some(row) if !row.has_focus() => {
+                    self.list.remove(&row);
+                    self.order.borrow_mut().pop();
+                }
+                _ => break,
             }
         }
     }
@@ -267,18 +319,24 @@ impl Controller {
         let facts = self.facts_for(chat);
         let now = now_unix();
 
+        // Children are presentation-only: the row itself is the single
+        // accessible item, otherwise Orca reads the (untrimmed) child labels
+        // a second time after the row narration.
         let title = gtk::Label::builder()
-            .label(&chat.title)
+            .label(tg_summary::chat_display_title(chat, &facts))
             .halign(gtk::Align::Start)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
 
         // Visual preview: draft wins over last message (matches narration).
+        // Capped, not merely ellipsized — a long channel post would otherwise
+        // live in the widget in full.
         let preview_text = if let Some(draft) = &chat.draft {
-            format!("Draft: {}", draft.text.text.replace('\n', " "))
+            one_line(&format!("Draft: {}", draft.text.text))
         } else if let Some(last) = &chat.last_message {
-            tg_summary::content_summary(&last.content).replace('\n', " ")
+            one_line(&tg_summary::content_summary(&last.content))
         } else {
             String::new()
         };
@@ -287,6 +345,7 @@ impl Controller {
             .halign(gtk::Align::Start)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["dim-label"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
 
         let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -305,6 +364,7 @@ impl Controller {
                 .label(chat.unread_count.to_string())
                 .valign(gtk::Align::Center)
                 .css_classes(["badge"])
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .build();
             hbox.append(&badge);
         }
@@ -323,6 +383,9 @@ impl Controller {
             if let Some(user) = self.session.store.user(user_id) {
                 facts.is_bot = user.kind == UserKind::Bot;
                 facts.is_online = user.is_online && user_id != my_id;
+                // TDLib leaves `chat.title` empty for deleted accounts; the
+                // user record still carries whatever name is known.
+                facts.fallback_title = user.full_name();
             }
         }
         if let Some(last) = &chat.last_message {
@@ -339,6 +402,17 @@ impl Controller {
         }
         facts
     }
+}
+
+/// Collapses a message preview to a single short line for display.
+fn one_line(text: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHARS)
+        .collect();
+    flat.trim().to_owned()
 }
 
 fn now_unix() -> i64 {
