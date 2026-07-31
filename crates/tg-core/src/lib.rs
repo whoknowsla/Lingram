@@ -11,6 +11,7 @@ pub mod history;
 pub mod interaction;
 pub mod loader;
 mod reducer;
+pub mod search;
 pub mod session;
 pub mod store;
 pub mod types;

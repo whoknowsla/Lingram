@@ -169,13 +169,6 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
     if !facts.sender_name.is_empty() {
         parts.push(facts.sender_name.clone());
     }
-    if msg.is_outgoing
-        && !msg.is_channel_post
-        && !facts.is_read_by_recipient
-        && msg.sending_state == SendingState::Sent
-    {
-        parts.push("Unread".into());
-    }
     if msg.reply_to.is_some() {
         let target = if facts.reply_sender.is_empty() {
             "Replying to message".to_owned()
@@ -217,11 +210,18 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         SendingState::Sent => {
             let verb = if msg.is_outgoing { "sent" } else { "received" };
             parts.push(format!("{verb} {}", relative_time(msg.date, now_unix)));
+            // Delivery state comes last, after the text and the time.
+            // Unigram instead announces "Unread" up front, before the
+            // message itself (`MessageBubble.xaml.cs:402`), which puts
+            // bookkeeping ahead of content on every unacknowledged message.
+            if msg.is_outgoing && !msg.is_channel_post {
+                parts.push(if facts.is_read_by_recipient {
+                    "Seen".into()
+                } else {
+                    "Not seen".into()
+                });
+            }
         }
-    }
-
-    if msg.is_outgoing && facts.is_read_by_recipient && !msg.is_channel_post {
-        parts.push("Read".into());
     }
 
     parts.retain(|p| !p.is_empty());
@@ -446,8 +446,40 @@ mod tests {
         let reply_pos = label.find("Replying to Alice: the question").unwrap();
         let content_pos = label.find("the answer").unwrap();
         assert!(reply_pos < content_pos);
-        assert!(label.ends_with("Read"));
-        assert!(!label.starts_with("Unread"));
+        assert!(label.ends_with("Seen"));
+    }
+
+    /// Delivery state must never precede the message text.
+    #[test]
+    fn delivery_state_comes_after_content_and_time() {
+        let m = text_message(10, "sent this", true);
+        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+        let content = label.find("sent this").unwrap();
+        let time = label.find("sent at").unwrap();
+        let state = label.find("Not seen").unwrap();
+        assert!(content < time && time < state, "{label}");
+        assert!(label.ends_with("Not seen"));
+
+        let facts = MessageRowFacts {
+            is_read_by_recipient: true,
+            ..Default::default()
+        };
+        let label = message_row_label(&m, &facts, NOW);
+        assert!(label.ends_with("Seen"));
+        assert!(!label.contains("Not seen"));
+    }
+
+    /// Incoming messages and channel posts have no delivery state to report.
+    #[test]
+    fn incoming_and_channel_posts_have_no_delivery_state() {
+        let incoming = text_message(10, "hi", false);
+        let label = message_row_label(&incoming, &MessageRowFacts::default(), NOW);
+        assert!(!label.contains("Seen"));
+
+        let mut post = text_message(11, "announcement", true);
+        post.is_channel_post = true;
+        let label = message_row_label(&post, &MessageRowFacts::default(), NOW);
+        assert!(!label.contains("Seen"));
     }
 
     #[test]
@@ -462,11 +494,12 @@ mod tests {
     }
 
     #[test]
-    fn message_row_own_unread() {
-        let m = text_message(10, "sent this", true);
+    fn pending_and_failed_states_replace_the_delivery_state() {
+        let mut m = text_message(10, "sent this", true);
+        m.sending_state = SendingState::Pending;
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
-        assert!(label.contains("Unread"));
-        assert!(!label.ends_with("Read"));
+        assert!(label.ends_with("Sending…"));
+        assert!(!label.contains("seen"));
     }
 
     #[test]

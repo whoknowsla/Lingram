@@ -199,6 +199,85 @@ impl Session {
         }
     }
 
+    // -- Search ----------------------------------------------------------
+
+    /// Runs the three chat searches Unigram issues and returns them grouped
+    /// (`SearchChatsViewModel.LoadChatsAndContacts*`, `LoadGlobalSearch`).
+    /// Errors in one section never blank the others — a failed global lookup
+    /// still leaves the local matches usable.
+    pub async fn search_chats(&self, query: &str) -> crate::search::RawResults {
+        let query = crate::search::normalize_query(query);
+        if query.is_empty() {
+            return crate::search::RawResults::default();
+        }
+        let (local, on_server, public) = tokio::join!(
+            self.search_call(json!({
+                "@type": "searchChats", "query": query, "limit": 50
+            })),
+            self.search_call(json!({
+                "@type": "searchChatsOnServer", "query": query, "limit": 50
+            })),
+            self.search_call(json!({"@type": "searchPublicChats", "query": query})),
+        );
+        crate::search::RawResults {
+            local,
+            on_server,
+            public,
+        }
+    }
+
+    async fn search_call(&self, request: Value) -> Vec<Chat> {
+        let name = request["@type"].as_str().unwrap_or("?").to_owned();
+        match self.handle.send_raw(request).await {
+            Ok(response) => self.resolve_chats(&response).await,
+            Err(e) => {
+                tracing::debug!(request = %name, error = %e, "chat search failed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Turns a TDLib `chats` response into chat objects.
+    ///
+    /// The ids may name chats the reducer has not applied yet: TDLib sends
+    /// `updateNewChat` before the response, but the update travels through
+    /// the reducer's queue while the response resolves here, so a store miss
+    /// is expected rather than exceptional — fall back to `getChat`.
+    async fn resolve_chats(&self, response: &Value) -> Vec<Chat> {
+        let ids: Vec<ChatId> = response["chat_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let mut chats = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(chat) = self.store.chat(id) {
+                chats.push(chat);
+            } else if let Ok(chat) = self.get_chat(id).await {
+                chats.push(chat);
+            }
+        }
+        chats
+    }
+
+    pub async fn get_chat(&self, chat_id: ChatId) -> TdResult<Chat> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
+            .await?;
+        Ok(Chat::parse(&v))
+    }
+
+    /// Resolves an exact `@username` to a chat, creating the private chat if
+    /// needed so it can be opened and written to.
+    pub async fn search_public_chat(&self, username: &str) -> TdResult<Chat> {
+        let username = crate::search::normalize_query(username);
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "searchPublicChat", "username": username}))
+            .await?;
+        Ok(Chat::parse(&v))
+    }
+
     // -- History ---------------------------------------------------------
 
     /// Executes one `HistoryRequest` from the loader. Returns messages in

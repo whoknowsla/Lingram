@@ -202,7 +202,7 @@ impl ChatKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
     pub id: ChatId,
     pub kind: ChatKind,

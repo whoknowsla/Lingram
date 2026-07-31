@@ -9,6 +9,9 @@ mod app;
 mod auth;
 mod chat_list;
 mod chat_view;
+mod focus;
+mod search;
+mod sounds;
 
 use gtk::prelude::*;
 use tg_core::config::{data_dir, ApiCredentials};

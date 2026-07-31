@@ -22,15 +22,17 @@ ADRs); divergences are listed at the bottom.
 | Delete (properties-driven revoke choice, server-confirmed removal only) | Done | same |
 | Failed send recovery (`resendMessages`, F5, assertive announcement) | Done | same |
 | Drafts (debounced save, flush on close, remote apply when not dirty, draft in chat-list preview + narration) | Done | `tg-core/src/composer.rs`, `tg-gtk` |
+| Chat search: local chats, server title matches, public @usernames (message a stranger) | Done | `tg-core/src/search.rs`, `tg-gtk/src/search.rs` |
+| Send/receive sound cues (Unigram's audio, embedded) | Done | `tg-gtk/src/sounds.rs` |
 | Keyboard-only operation (Enter send, Shift/Ctrl+Enter newline, Up-to-edit, r/e/Delete/F5/Ctrl+C on rows, PageUp/Down composer↔history, Escape unwind, Ctrl+End jump to present) | Done | `tg-gtk/src/chat_view.rs` |
 | Orca accessibility (row narration via tg-summary, `gtk_accessible_announce`, Announcer policy matrix, focus-after-delete rule, draft-restored announcement, connection hysteresis) | Done | `tg-summary`, `tg-gtk/src/announcer.rs` |
 | Online state follows window focus | Done | `tg-gtk/src/{app,chat_view}.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 
-Test suite: 52 unit tests across td-client/tg-core/tg-summary (window
+Test suite: 59 unit tests across td-client/tg-core/tg-summary (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
 event routing, narration order, the Escape ladder, service-message text,
-empty-title fallbacks). `cargo clippy --workspace --all-targets` is
+empty-title fallbacks, search sectioning and query normalization). `cargo clippy --workspace --all-targets` is
 warning-free.
 
 ## Accessibility invariants (learned from AT-SPI tree inspection)
@@ -59,7 +61,14 @@ silent, screen-reader-only regression, so they are stated here explicitly.
    scroll. An earlier version compared the insert position against the current
    row count, which let each insert raise the limit and opened all 295 chats
    into the accessibility tree at once.
-6. **Escape is bound once, on the window, in the capture phase.** Per-widget
+6. **A list is one tab stop.** `gtk::ListBox` puts every row in the focus
+   chain, so Tab walked the chat list row by row. Tab/Shift+Tab are
+   intercepted (`tg-gtk/src/focus.rs`) and move between regions — search,
+   chat list, history, composer — while arrows move within a list. Left and
+   Right are swallowed inside the lists: they reached
+   `adw::NavigationSplitView`, which treats them as pane navigation and so
+   appeared to open the focused chat as if Enter had been pressed.
+7. **Escape is bound once, on the window, in the capture phase.** Per-widget
    handlers only fire when focus happens to sit on that widget, which made the
    unwind ladder depend on focus drift. The decision itself is pure and tested
    in `tg_core::interaction`.
@@ -110,7 +119,13 @@ artifacts.
 7. **Single reused chat controller** (state reset per chat) instead of
    ADR-5's LRU-3 live controllers; scroll-anchor persistence per chat is not
    yet implemented.
-8. **Unigram's modified tdjson is not reproduced** — stock `@extra`
+8. **Delivery state is narrated last, not first.** Unigram announces
+   "Unread" as the *second* segment of an own message, before the reply
+   context and the text itself (`MessageBubble.xaml.cs:402`), while "Read"
+   comes last. This client says the message, then the time, then "Seen" or
+   "Not seen", so content always precedes bookkeeping and the two states are
+   symmetric.
+9. **Unigram's modified tdjson is not reproduced** — stock `@extra`
    correlation, as the lifecycle doc itself mandates.
 
 ## Known gaps (next milestones)

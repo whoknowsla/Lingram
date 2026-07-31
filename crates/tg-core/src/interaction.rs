@@ -10,6 +10,8 @@ use crate::types::MessageId;
 /// conversation is a full surface rather than a pane inside a shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    /// Clear the search query and leave the results.
+    ClearSearch,
     /// Dismiss the composer's reply or edit header.
     CancelHeader,
     /// Return to the message the user jumped from.
@@ -35,10 +37,26 @@ pub struct EscapeContext {
     pub focus_in_history: bool,
     /// Top of the jump-back stack, if any.
     pub jump_origin: Option<MessageId>,
+    /// Keyboard focus is in the search entry or its results.
+    pub focus_in_search: bool,
+    /// A search query is currently entered.
+    pub search_active: bool,
 }
 
 pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
-    if context.dialog_open || !context.chat_open {
+    if context.dialog_open {
+        return EscapeAction::Propagate;
+    }
+    // Searching is its own surface: Escape there abandons the search, and
+    // must not reach past it to close a conversation open behind it.
+    if context.focus_in_search {
+        return if context.search_active {
+            EscapeAction::ClearSearch
+        } else {
+            EscapeAction::Propagate
+        };
+    }
+    if !context.chat_open {
         return EscapeAction::Propagate;
     }
     if context.has_composer_header {
@@ -110,6 +128,36 @@ mod tests {
     #[test]
     fn escape_from_composer_closes_the_conversation() {
         assert_eq!(resolve_escape(open()), EscapeAction::CloseChat);
+    }
+
+    #[test]
+    fn search_owns_escape_while_focused() {
+        // Escape in the search box abandons the search rather than closing
+        // the conversation waiting behind it.
+        let context = EscapeContext {
+            focus_in_search: true,
+            search_active: true,
+            has_composer_header: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::ClearSearch);
+
+        // An empty search box has nothing to clear.
+        let context = EscapeContext {
+            focus_in_search: true,
+            search_active: false,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::Propagate);
+
+        // Searching with no chat open still clears.
+        let context = EscapeContext {
+            chat_open: false,
+            focus_in_search: true,
+            search_active: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::ClearSearch);
     }
 
     /// Escape from the history reaches the same end in two presses and never

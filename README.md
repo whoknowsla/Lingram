@@ -34,6 +34,9 @@ build environment instead (GitHub Actions secrets).
 
 | Key | Context | Action |
 |---|---|---|
+| Ctrl+F / Ctrl+K | anywhere | focus the search box (chats and @usernames) |
+| Down | search box | step into the results |
+| Tab / Shift+Tab | anywhere | move between search, chat list, history and composer — a list is one stop, not one per row |
 | Enter | composer | send |
 | Shift/Ctrl+Enter | composer | newline |
 | Up | empty composer | edit your last message |

@@ -24,6 +24,7 @@ use tg_core::Session;
 use tg_summary::MessageRowFacts;
 
 use crate::announcer::{Announcer, Class};
+use crate::sounds::{Effect, Sounds};
 
 /// Edge threshold for triggering older/newer loads (Unigram's base 800 px).
 const LOAD_THRESHOLD_PX: f64 = 800.0;
@@ -40,6 +41,7 @@ pub struct ChatView {
 struct Inner {
     session: Arc<Session>,
     announcer: Announcer,
+    sounds: Sounds,
     window: gtk::Window,
 
     title_label: gtk::Label,
@@ -134,6 +136,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     let inner = Rc::new(Inner {
         session: Arc::clone(session),
         announcer: announcer.clone(),
+        sounds: Sounds::new(),
         window: window.clone(),
         title_label,
         list: list.clone(),
@@ -156,7 +159,6 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     });
 
     wire_scrolling(&inner);
-    wire_escape(&inner);
     wire_composer(&inner);
     wire_history_keys(&inner);
     wire_focus_rescan(&inner);
@@ -170,6 +172,32 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
 impl ChatView {
     pub fn open(&self, chat_id: ChatId) {
         open_chat(&self.inner, chat_id);
+    }
+
+    /// The message list, for the shell's focus order.
+    pub fn history_widget(&self) -> gtk::Widget {
+        self.inner.list.clone().upcast()
+    }
+
+    /// The message entry, for the shell's focus order.
+    pub fn composer_widget(&self) -> gtk::Widget {
+        self.inner.composer_view.clone().upcast()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner.chat_id.get() != 0
+    }
+
+    /// The conversation's share of the Escape ladder's input. The shell adds
+    /// the search fields and resolves the action, because Escape spans
+    /// surfaces this controller cannot see.
+    pub fn escape_context(&self) -> EscapeContext {
+        escape_context(&self.inner)
+    }
+
+    /// Carries out an Escape action that belongs to the conversation.
+    pub fn perform_escape(&self, action: EscapeAction) {
+        perform_escape(&self.inner, action);
     }
 
     /// Registers the "conversation closed" handler (the shell moves focus
@@ -370,6 +398,10 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                         reconcile(inner, None);
                     }
                 }
+                // Cue only; the row already reads "sent … Not seen".
+                if inner.window.is_active() {
+                    inner.sounds.play(Effect::Sent);
+                }
             }
             HistoryChange::SendFailed {
                 old_id,
@@ -414,6 +446,20 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
     };
     let is_own = message.is_outgoing;
     let newest_loaded = inner.loader.borrow().window.newest_loaded;
+
+    // Incoming cue for the chat on screen, skipped for muted chats and while
+    // the window is in the background (Unigram's PlaySound conditions).
+    if !is_own && inner.window.is_active() {
+        let muted = inner
+            .session
+            .store
+            .chat(chat_id)
+            .map(|c| c.is_muted)
+            .unwrap_or(false);
+        if !muted {
+            inner.sounds.play(Effect::Received);
+        }
+    }
 
     if !newest_loaded {
         if is_own {
@@ -695,11 +741,11 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
             match &msg.sending_state {
                 SendingState::Pending => footer.push_str(" · sending…"),
                 SendingState::Failed { .. } => footer.push_str(" · not sent — press F5 to retry"),
-                SendingState::Sent if msg.is_outgoing => {
+                SendingState::Sent if msg.is_outgoing && !msg.is_channel_post => {
                     footer.push_str(if facts.is_read_by_recipient {
-                        " ✓✓"
+                        " · seen"
                     } else {
-                        " ✓"
+                        " · not seen"
                     });
                 }
                 SendingState::Sent => {}
@@ -964,50 +1010,38 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 /// attached to an individual widget only sees the key when focus happens to
 /// sit on that widget or a descendant, which made the ladder depend on where
 /// focus had drifted. The decision itself is `tg_core::interaction`.
-fn wire_escape(inner: &Rc<Inner>) {
-    let controller = gtk::EventControllerKey::new();
-    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-    controller.connect_key_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, key, _, _| {
-            if key != gtk::gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
-            let context = EscapeContext {
-                chat_open: inner.chat_id.get() != 0,
-                dialog_open: inner.dialog_open.get(),
-                has_composer_header: inner.composer.borrow().header != ComposerHeader::None,
-                focus_in_history: focus_is_in_history(&inner),
-                jump_origin: inner.replies_stack.borrow().last().copied(),
-            };
-            match tg_core::interaction::resolve_escape(context) {
-                EscapeAction::Propagate => glib::Propagation::Proceed,
-                EscapeAction::CancelHeader => {
-                    inner.composer.borrow_mut().cancel_header();
-                    sync_header_ui(&inner);
-                    sync_composer_text(&inner);
-                    inner.composer_view.grab_focus();
-                    inner.announcer.announce(Class::Info, "Cancelled");
-                    glib::Propagation::Stop
-                }
-                EscapeAction::JumpBack(origin) => {
-                    inner.replies_stack.borrow_mut().pop();
-                    jump_to_message(&inner, origin, None);
-                    glib::Propagation::Stop
-                }
-                EscapeAction::FocusComposer => {
-                    inner.composer_view.grab_focus();
-                    glib::Propagation::Stop
-                }
-                EscapeAction::CloseChat => {
-                    close_view(&inner);
-                    glib::Propagation::Stop
-                }
-            }
+fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
+    EscapeContext {
+        chat_open: inner.chat_id.get() != 0,
+        dialog_open: inner.dialog_open.get(),
+        has_composer_header: inner.composer.borrow().header != ComposerHeader::None,
+        focus_in_history: focus_is_in_history(inner),
+        jump_origin: inner.replies_stack.borrow().last().copied(),
+        // Filled in by the shell, which owns the search surface.
+        focus_in_search: false,
+        search_active: false,
+    }
+}
+
+fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
+    match action {
+        EscapeAction::Propagate | EscapeAction::ClearSearch => {}
+        EscapeAction::CancelHeader => {
+            inner.composer.borrow_mut().cancel_header();
+            sync_header_ui(inner);
+            sync_composer_text(inner);
+            inner.composer_view.grab_focus();
+            inner.announcer.announce(Class::Info, "Cancelled");
         }
-    ));
-    inner.window.add_controller(controller);
+        EscapeAction::JumpBack(origin) => {
+            inner.replies_stack.borrow_mut().pop();
+            jump_to_message(inner, origin, None);
+        }
+        EscapeAction::FocusComposer => {
+            inner.composer_view.grab_focus();
+        }
+        EscapeAction::CloseChat => close_view(inner),
+    }
 }
 
 /// True when keyboard focus is the history list or one of its rows.

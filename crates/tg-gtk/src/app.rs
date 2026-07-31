@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use glib::clone;
+use tg_core::interaction::EscapeAction;
 use tg_core::types::{AuthState, ConnectionState};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
-use crate::{auth, chat_list, chat_view};
+use crate::{auth, chat_list, chat_view, focus, search};
 
 pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
     let window = adw::ApplicationWindow::builder()
@@ -42,16 +43,167 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
     // state that just changed.
     connection_label.set_accessible_role(gtk::AccessibleRole::Status);
 
+    // -- Search ------------------------------------------------------------
+    let search = Rc::new(search::build(session, &announcer));
+    {
+        let chat_view = Rc::clone(&chat_view);
+        search.connect_open(move |chat_id| chat_view.open(chat_id));
+    }
+
+    // The results replace the chat list while a query is active, so the
+    // sidebar never presents two lists of chats at once.
+    let sidebar_stack = gtk::Stack::new();
+    sidebar_stack.add_named(&chats.root, Some("chats"));
+    sidebar_stack.add_named(&search.results, Some("results"));
+    {
+        let sidebar_stack = sidebar_stack.clone();
+        search.connect_active(move |active| {
+            sidebar_stack.set_visible_child_name(if active { "results" } else { "chats" });
+        });
+    }
+
     // NOTE: never give a container the Presentation role — GTK drops the
     // whole subtree from the accessibility tree, not just the node.
     let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     sidebar_box.append(&connection_label);
-    sidebar_box.append(&chats.root);
+    sidebar_box.append(&search.entry);
+    sidebar_box.append(&sidebar_stack);
 
     let split = adw::NavigationSplitView::builder()
         .sidebar(&adw::NavigationPage::new(&sidebar_box, "Chats"))
         .content(&adw::NavigationPage::new(&chat_view.root, "Conversation"))
         .build();
+
+    // -- Focus order -------------------------------------------------------
+    // Each list is one tab stop; Tab cycles search → chat list → history →
+    // composer. Without this, Tab walks every chat row one at a time.
+    let visible_sidebar_list = {
+        let sidebar_stack = sidebar_stack.clone();
+        let chats_list = chats.list.clone();
+        let results_list = search.list.clone();
+        move || -> gtk::Widget {
+            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
+                results_list.clone().upcast()
+            } else {
+                chats_list.clone().upcast()
+            }
+        }
+    };
+
+    focus::ignore_horizontal_arrows(&chats.list);
+
+    focus::make_single_tab_stop(
+        &search.entry,
+        {
+            let visible = visible_sidebar_list.clone();
+            move || Some(visible())
+        },
+        {
+            let chat_view = Rc::clone(&chat_view);
+            let visible = visible_sidebar_list.clone();
+            move || {
+                Some(if chat_view.is_open() {
+                    chat_view.composer_widget()
+                } else {
+                    visible()
+                })
+            }
+        },
+    );
+
+    for list in [&chats.list, &search.list] {
+        focus::make_single_tab_stop(
+            list,
+            {
+                let chat_view = Rc::clone(&chat_view);
+                let entry = search.entry.clone();
+                move || {
+                    Some(if chat_view.is_open() {
+                        chat_view.history_widget()
+                    } else {
+                        entry.clone().upcast()
+                    })
+                }
+            },
+            {
+                let entry = search.entry.clone();
+                move || Some(entry.clone().upcast())
+            },
+        );
+    }
+
+    focus::make_single_tab_stop(
+        &chat_view.history_widget(),
+        {
+            let chat_view = Rc::clone(&chat_view);
+            move || Some(chat_view.composer_widget())
+        },
+        {
+            let visible = visible_sidebar_list.clone();
+            move || Some(visible())
+        },
+    );
+
+    // Ctrl+F / Ctrl+K reach the search box from anywhere.
+    {
+        let controller = gtk::EventControllerKey::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let entry = search.entry.clone();
+        controller.connect_key_pressed(move |_, key, _, state| {
+            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            if ctrl && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::k) {
+                entry.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(controller);
+    }
+
+    // -- Escape ------------------------------------------------------------
+    // Bound once, on the window, in the capture phase: a per-widget handler
+    // only fires when focus happens to sit on that widget. The ladder itself
+    // is `tg_core::interaction::resolve_escape`; the shell supplies the
+    // search state because Escape spans both surfaces.
+    {
+        let controller = gtk::EventControllerKey::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let chat_view = Rc::clone(&chat_view);
+        let search = Rc::clone(&search);
+        let window_for_focus: gtk::Window = window.clone().upcast();
+        let chats_list = chats.list.clone();
+        let announcer = announcer.clone();
+        controller.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            let mut context = chat_view.escape_context();
+            context.focus_in_search = focus::is_within(
+                &window_for_focus,
+                &[search.entry.clone().upcast(), search.list.clone().upcast()],
+            );
+            context.search_active = search.has_query();
+
+            match tg_core::interaction::resolve_escape(context) {
+                EscapeAction::Propagate => glib::Propagation::Proceed,
+                EscapeAction::ClearSearch => {
+                    search.reset();
+                    if let Some(row) = chats_list.selected_row() {
+                        row.grab_focus();
+                    } else {
+                        chats_list.grab_focus();
+                    }
+                    announcer.announce(Class::Info, "Search cleared");
+                    glib::Propagation::Stop
+                }
+                action => {
+                    chat_view.perform_escape(action);
+                    glib::Propagation::Stop
+                }
+            }
+        });
+        window.add_controller(controller);
+    }
 
     // Escape at the composer closes the conversation and returns the user to
     // the chat list, where focus lands on the row they came from.

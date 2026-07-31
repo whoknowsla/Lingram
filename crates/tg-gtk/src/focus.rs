@@ -1,0 +1,79 @@
+//! Keyboard focus policy for list surfaces.
+//!
+//! A `gtk::ListBox` puts every row in the window's focus chain, so Tab walks
+//! the rows one by one — 40 tab stops to cross a chat list. The expected
+//! behavior (and what `gtk::ListView` does natively) is that a list is a
+//! *single* tab stop: arrows move within it, Tab leaves it. GTK offers no
+//! switch for this on `ListBox`, so the keys are intercepted here and focus
+//! is moved to explicitly declared neighbours.
+
+use gtk::prelude::*;
+
+/// Makes `widget` behave as one tab stop. `next`/`previous` are resolved when
+/// the key is pressed, so callers can point at widgets whose relevance
+/// changes at runtime (for example the composer only once a chat is open).
+pub fn make_single_tab_stop(
+    widget: &impl IsA<gtk::Widget>,
+    next: impl Fn() -> Option<gtk::Widget> + 'static,
+    previous: impl Fn() -> Option<gtk::Widget> + 'static,
+) {
+    let controller = gtk::EventControllerKey::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    controller.connect_key_pressed(move |_, key, _, state| {
+        use gtk::gdk::Key;
+        let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+        let target = match key {
+            // Shift+Tab arrives as ISO_Left_Tab on X11.
+            Key::ISO_Left_Tab => previous(),
+            Key::Tab | Key::KP_Tab => {
+                if shift {
+                    previous()
+                } else {
+                    next()
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        match target {
+            Some(widget) => {
+                widget.grab_focus();
+                glib::Propagation::Stop
+            }
+            // No neighbour declared: leave GTK's default behavior alone
+            // rather than trapping focus inside the list.
+            None => glib::Propagation::Proceed,
+        }
+    });
+    widget.as_ref().add_controller(controller);
+}
+
+/// True when the window's focus is one of `widgets` or a descendant of one.
+pub fn is_within(window: &gtk::Window, widgets: &[gtk::Widget]) -> bool {
+    let mut node = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(current) = node {
+        if widgets.contains(&current) {
+            return true;
+        }
+        node = current.parent();
+    }
+    false
+}
+
+/// Swallows Left/Right inside a vertical list.
+///
+/// The rows are not expandable and have nothing to the side, but the keys
+/// otherwise reach `adw::NavigationSplitView`, which treats them as
+/// "move between sidebar and content" and so appeared to open the focused
+/// chat as if Enter had been pressed.
+pub fn ignore_horizontal_arrows(widget: &impl IsA<gtk::Widget>) {
+    let controller = gtk::EventControllerKey::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    controller.connect_key_pressed(move |_, key, _, _| {
+        use gtk::gdk::Key;
+        match key {
+            Key::Left | Key::Right | Key::KP_Left | Key::KP_Right => glib::Propagation::Stop,
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    widget.as_ref().add_controller(controller);
+}
