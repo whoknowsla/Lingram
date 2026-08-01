@@ -327,9 +327,11 @@ fn present_audio(parent: &gtk::Window, announcer: &Announcer, title: &str, path:
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
     scale.set_draw_value(false);
     scale.set_sensitive(false);
+    const PLAYER_KEYS: &str =
+        "Left and Right seek, Space plays or pauses, Escape closes the player";
     scale.update_property(&[
         gtk::accessible::Property::Label("Position"),
-        gtk::accessible::Property::Description("Left and Right seek, Space plays or pauses"),
+        gtk::accessible::Property::Description(PLAYER_KEYS),
     ]);
     content.append(&scale);
 

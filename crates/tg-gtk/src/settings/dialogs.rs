@@ -514,17 +514,19 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     name.grab_focus();
 }
 
-/// A field with its own visible label. The label is presentation-only: the
-/// control already carries the name, and two copies would be read twice.
+/// A field with its own visible label, tied to the control by the
+/// `labelled-by` relation — the way GTK documents form fields, rather than
+/// duplicating the text into an accessible label and hiding the visible one.
 fn labelled(text: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let label = gtk::Label::builder()
         .label(text)
         .xalign(0.0)
         .css_classes(["caption-heading"])
-        .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     box_.append(&label);
     box_.append(widget);
+    let accessible: gtk::Accessible = widget.clone().upcast::<gtk::Widget>().into();
+    accessible.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
     box_
 }

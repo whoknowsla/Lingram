@@ -105,7 +105,11 @@ pub fn build(
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
-    list.update_property(&[gtk::accessible::Property::Label("Message history")]);
+    const HISTORY_KEYS: &str = "Up and Down move between messages. r replies, e edits, f forwards, Space selects, Delete deletes, Ctrl+C copies, Ctrl+S saves media, F5 retries a failed send, Enter opens media or the quoted message, Ctrl+End jumps to the newest. The Menu key or Shift+F10 opens all actions for the focused message.";
+    list.update_property(&[
+        gtk::accessible::Property::Label("Message history"),
+        gtk::accessible::Property::Description(HISTORY_KEYS),
+    ]);
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -133,11 +137,14 @@ pub fn build(
         .left_margin(8)
         .right_margin(8)
         .build();
+    // GTK documents HelpText as the home for non-standard keyboard
+    // interactions, but gtk4-rs 0.11 does not bind that property yet, so the
+    // key map goes in Description — which is what Orca reads today anyway.
+    const COMPOSER_KEYS: &str =
+        "Enter sends, Shift+Enter inserts a line break, Page Up and Page Down reach the messages, Escape closes the conversation";
     composer_view.update_property(&[
         gtk::accessible::Property::Label("Message"),
-        gtk::accessible::Property::Description(
-            "Enter sends, Shift+Enter inserts a line break, Escape closes the conversation",
-        ),
+        gtk::accessible::Property::Description(COMPOSER_KEYS),
         gtk::accessible::Property::MultiLine(true),
     ]);
     let composer_frame = gtk::Frame::builder().child(&composer_view).build();
@@ -195,6 +202,7 @@ pub fn build(
                         "Ctrl+Enter sends, Enter inserts a line break, Escape closes the conversation"
                     },
                 )]);
+
         });
     }
 

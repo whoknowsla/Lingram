@@ -40,7 +40,7 @@ ADRs); divergences are listed at the bottom.
 | Announcement verbosity tiers wired to the policy matrix | Done | `tg-gtk/src/announcer.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 
-Test suite: 89 unit tests across td-client/tg-core/tg-summary (window
+Test suite: 95 unit tests across td-client/tg-core/tg-summary (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
 event routing, narration order, the Escape ladder, service-message text,
 empty-title fallbacks, search sectioning and query normalization, media
@@ -105,6 +105,24 @@ silent, screen-reader-only regression, so they are stated here explicitly.
     `gtk::ListBox` binds Space and Return to "activate the cursor row" as
     class-level bindings, which run before bubble-phase controllers — Space
     would open a message instead of ticking its check box.
+
+12. **A role is a promise about the keyboard.** GTK states it plainly: a role
+    commits the widget to the keyboard interaction that role implies. Two
+    places here broke that promise and were rebuilt:
+    - `adw::ComboRow` puts combobox semantics on a *list row* whose popover
+      opens only when the row is activated, so Enter is handled by the list
+      and Alt+Down — the combination every toolkit binds to "open the list" —
+      reaches nothing. Choices now use `gtk::DropDown`, the widget GTK
+      documents for the combobox role.
+    - `AdwActionRow::set_activatable_widget` makes that widget
+      **non-focusable** so the row can be the single tab stop. On a button
+      that is the intended pattern; on a combobox it means the control can
+      never be reached, so choice rows do not use it.
+13. **`GtkDropDown` names itself after its selected item**, overwriting any
+    label property on every change. A stable name comes from the
+    `labelled-by` relation to a real label widget — the same relation GTK
+    documents for form fields, and what the settings dialogs use for their
+    entries.
 
 ## Verified against a live TDLib
 

@@ -19,14 +19,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let labels: Vec<&str> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
     let mut combos = Vec::new();
     for setting in PrivacySetting::ALL {
-        let combo = adw::ComboRow::builder()
-            .title(setting.label())
-            .model(&gtk::StringList::new(&labels))
-            .build();
-        row.add_row(&combo);
+        let (combo_row, combo) = super::choice_row(setting.label(), "Who can see this", &labels, 0);
+        row.add_row(combo_row.widget());
         combo.connect_selected_notify(clone!(
             #[strong]
             ctx,
+            #[strong]
+            combo_row,
             move |combo| {
                 if ctx.syncing.get() {
                     return;
@@ -35,7 +34,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     return;
                 };
                 let ctx2 = Rc::clone(&ctx);
-                let combo = combo.clone();
+                let combo_row = combo_row.clone();
                 run(&ctx, "Privacy updated", async move {
                     // Read first: the per-person exceptions another device set
                     // must survive a change to the broad answer.
@@ -47,7 +46,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     rules.base = base;
                     let result = ctx2.session.set_privacy_rules(setting, &rules).await;
                     if result.is_ok() {
-                        combo.set_subtitle(&rules.describe());
+                        combo_row.set_subtitle(&rules.describe());
                     }
                     result
                 });
@@ -72,10 +71,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             button.connect_clicked(clone!(
                 #[strong]
                 ctx,
-                #[weak]
-                combo,
+                #[strong]
+                combo_row,
                 move |_| {
                     let ctx = Rc::clone(&ctx);
+                    let combo_row = combo_row.clone();
                     glib::spawn_future_local(async move {
                         let rules = ctx.session.privacy_rules(setting).await.unwrap_or_default();
                         let selected = if allow {
@@ -93,11 +93,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             } else {
                                 rules.restricted_users = chosen;
                             }
-                            let combo = combo.clone();
+                            let combo_row = combo_row.clone();
                             run(&ctx2, "Exceptions updated", async move {
                                 let result = ctx3.session.set_privacy_rules(setting, &rules).await;
                                 if result.is_ok() {
-                                    combo.set_subtitle(&rules.describe());
+                                    combo_row.set_subtitle(&rules.describe());
                                 }
                                 result
                             });
@@ -106,7 +106,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 }
             ));
         }
-        combos.push((setting, combo));
+        combos.push((setting, combo, combo_row));
     }
 
     // -- Two-step verification --------------------------------------------
@@ -126,7 +126,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         let password_row = password_row.clone();
         let blocked_header = blocked_header.clone();
         move || {
-            for (setting, combo) in combos.clone() {
+            for (setting, combo, combo_row) in combos.clone() {
                 let ctx = Rc::clone(&ctx);
                 glib::spawn_future_local(async move {
                     let Ok(rules) = ctx.session.privacy_rules(setting).await else {
@@ -138,7 +138,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         .unwrap_or(0) as u32;
                     ctx.quietly(|| {
                         combo.set_selected(index);
-                        combo.set_subtitle(&rules.describe());
+                        combo_row.set_subtitle(&rules.describe());
                     });
                 });
             }

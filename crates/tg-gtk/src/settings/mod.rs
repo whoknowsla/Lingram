@@ -181,6 +181,97 @@ pub(crate) fn button_row(
     (row, button)
 }
 
+/// A setting with a fixed set of answers.
+///
+/// `adw::ComboRow` is deliberately not used: it hangs combobox semantics on a
+/// list row whose popover opens only when the *row* is activated, so Enter is
+/// handled by the list and Alt+Down — the combination every toolkit binds to
+/// "open the list" — reaches nothing at all. `gtk::DropDown` is the widget
+/// GTK documents for the combobox role, and a role is a promise that the
+/// matching keyboard interaction works: Enter, Space and Alt+Down all open
+/// it, arrows move through the options, Escape closes it.
+pub(crate) fn choice_row(
+    title: &str,
+    subtitle: &str,
+    options: &[&str],
+    selected: u32,
+) -> (ChoiceRow, gtk::DropDown) {
+    let drop_down = gtk::DropDown::builder()
+        .model(&gtk::StringList::new(options))
+        .selected(selected)
+        .valign(gtk::Align::Center)
+        .build();
+
+    // The row is built by hand rather than with `adw::ActionRow` +
+    // `set_activatable_widget`, because libadwaita makes a row's activatable
+    // widget non-focusable so the row can be the single tab stop — which
+    // leaves the combobox itself unreachable, and unreachable is exactly why
+    // the old combo rows would not open.
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let caption = gtk::Label::builder()
+        .label(subtitle)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["dim-label", "caption"])
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.append(&label);
+    text.append(&caption);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    row.append(&text);
+    row.append(&drop_down);
+
+    // `GtkDropDown` names itself after the selected item, so a Label property
+    // set here would be overwritten on every change. The `labelled-by`
+    // relation is the documented way to give it a stable name: the screen
+    // reader then reads "Theme, combo box, Follow the system".
+    drop_down.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+    drop_down.update_property(&[gtk::accessible::Property::Description(subtitle)]);
+
+    (
+        ChoiceRow {
+            widget: row,
+            caption,
+        },
+        drop_down,
+    )
+}
+
+/// A choice row, with the caption that doubles as its live summary.
+#[derive(Clone)]
+pub(crate) struct ChoiceRow {
+    widget: gtk::Box,
+    caption: gtk::Label,
+}
+
+impl ChoiceRow {
+    pub fn widget(&self) -> &gtk::Box {
+        &self.widget
+    }
+
+    /// Updates the line under the title (what the current answer means).
+    pub fn set_subtitle(&self, text: &str) {
+        self.caption.set_label(text);
+    }
+}
+
+/// Replaces a drop-down's options, keeping its accessible name.
+pub(crate) fn set_choices(drop_down: &gtk::DropDown, options: &[&str], selected: u32) {
+    drop_down.set_model(Some(&gtk::StringList::new(options)));
+    drop_down.set_selected(selected);
+}
+
 pub(crate) fn destructive_button_row(
     title: &str,
     subtitle: &str,

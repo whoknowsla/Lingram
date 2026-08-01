@@ -3,7 +3,6 @@
 
 use std::rc::Rc;
 
-use adw::prelude::*;
 use glib::clone;
 use tg_core::settings::{AppSettings, ColorScheme, Verbosity};
 
@@ -15,17 +14,16 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let settings = ctx.prefs.get();
 
     let scheme_labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
-    let scheme = adw::ComboRow::builder()
-        .title("Theme")
-        .model(&gtk::StringList::new(&scheme_labels))
-        .selected(
-            ColorScheme::ALL
-                .iter()
-                .position(|s| *s == settings.color_scheme)
-                .unwrap_or(0) as u32,
-        )
-        .build();
-    row.add_row(&scheme);
+    let (scheme_row, scheme) = super::choice_row(
+        "Theme",
+        "Light, dark, or whatever the desktop uses",
+        &scheme_labels,
+        ColorScheme::ALL
+            .iter()
+            .position(|s| *s == settings.color_scheme)
+            .unwrap_or(0) as u32,
+    );
+    row.add_row(scheme_row.widget());
     scheme.connect_selected_notify(clone!(
         #[strong]
         ctx,
@@ -72,18 +70,16 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let settings = ctx.prefs.get();
 
     let verbosity_labels: Vec<&str> = Verbosity::ALL.iter().map(|v| v.label()).collect();
-    let verbosity = adw::ComboRow::builder()
-        .title("Spoken announcements")
-        .subtitle("How much the app says on its own")
-        .model(&gtk::StringList::new(&verbosity_labels))
-        .selected(
-            Verbosity::ALL
-                .iter()
-                .position(|v| *v == settings.verbosity)
-                .unwrap_or(1) as u32,
-        )
-        .build();
-    row.add_row(&verbosity);
+    let (verbosity_row, verbosity) = super::choice_row(
+        "Spoken announcements",
+        "How much the app says on its own",
+        &verbosity_labels,
+        Verbosity::ALL
+            .iter()
+            .position(|v| *v == settings.verbosity)
+            .unwrap_or(1) as u32,
+    );
+    row.add_row(verbosity_row.widget());
     verbosity.connect_selected_notify(clone!(
         #[strong]
         ctx,

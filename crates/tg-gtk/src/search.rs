@@ -57,11 +57,11 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
         .margin_start(6)
         .margin_end(6)
         .build();
+    const SEARCH_KEYS: &str =
+        "Type a name or @username. Down moves to the results, Escape clears the search.";
     entry.update_property(&[
         gtk::accessible::Property::Label("Search chats"),
-        gtk::accessible::Property::Description(
-            "Type a name or @username. Down arrow moves to the results.",
-        ),
+        gtk::accessible::Property::Description(SEARCH_KEYS),
     ]);
 
     let list = gtk::ListBox::builder()

@@ -82,12 +82,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         .iter()
         .map(|(label, _)| *label)
         .collect();
-    let auto_delete = adw::ComboRow::builder()
-        .title("Delete new messages after")
-        .subtitle("Applies to chats you start from now on")
-        .model(&gtk::StringList::new(&delete_labels))
-        .build();
-    row.add_row(&auto_delete);
+    let (auto_delete_row, auto_delete) = super::choice_row(
+        "Delete new messages after",
+        "Applies to chats you start from now on",
+        &delete_labels,
+        0,
+    );
+    row.add_row(auto_delete_row.widget());
     auto_delete.connect_selected_notify(clone!(
         #[strong]
         ctx,
@@ -107,12 +108,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     ));
 
     // -- Language ----------------------------------------------------------
-    let language = adw::ComboRow::builder()
-        .title("Language")
-        .subtitle("Applies to what Telegram sends; this app's own wording is English")
-        .model(&gtk::StringList::new(&[] as &[&str]))
-        .build();
-    row.add_row(&language);
+    let (language_row, language) = super::choice_row(
+        "Language",
+        "Applies to what Telegram sends; this app's own wording is English",
+        &[],
+        0,
+    );
+    row.add_row(language_row.widget());
     let languages: Rc<std::cell::RefCell<Vec<Language>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     language.connect_selected_notify(clone!(
@@ -194,10 +196,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let selected = list.iter().position(|l| l.is_installed).unwrap_or(0) as u32;
                     *languages.borrow_mut() = list;
-                    ctx.quietly(|| {
-                        language.set_model(Some(&gtk::StringList::new(&refs)));
-                        language.set_selected(selected);
-                    });
+                    ctx.quietly(|| super::set_choices(&language, &refs, selected));
                 }
 
                 folder_rows.clear(&row);

@@ -51,7 +51,12 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
         .build();
-    list.update_property(&[gtk::accessible::Property::Label("Chat list")]);
+    const CHAT_LIST_KEYS: &str =
+        "Up and Down move between chats, Enter opens the focused chat, Tab leaves the list";
+    list.update_property(&[
+        gtk::accessible::Property::Label("Chat list"),
+        gtk::accessible::Property::Description(CHAT_LIST_KEYS),
+    ]);
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)

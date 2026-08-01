@@ -50,13 +50,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     ));
 
     let ttl_labels: Vec<&str> = TTL_OPTIONS.iter().map(|(label, _)| *label).collect();
-    let ttl = adw::ComboRow::builder()
-        .title("Log out idle devices")
-        .subtitle("Devices you have not used for this long are signed out")
-        .model(&gtk::StringList::new(&ttl_labels))
-        .selected(1)
-        .build();
-    row.add_row(&ttl);
+    let (ttl_row, ttl) = super::choice_row(
+        "Log out idle devices",
+        "Devices you have not used for this long are signed out",
+        &ttl_labels,
+        1,
+    );
+    row.add_row(ttl_row.widget());
     ttl.connect_selected_notify(clone!(
         #[strong]
         ctx,
