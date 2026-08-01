@@ -12,8 +12,8 @@ Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, and TDLib's
 
 ```sh
 # One-time: build TDLib into the location the workspace expects
-git clone https://github.com/tdlib/td.git third_party/td/src
-cmake -S third_party/td/src -B third_party/td/build -DCMAKE_BUILD_TYPE=Release
+git clone https://github.com/tdlib/td.git third_party/td
+cmake -S third_party/td -B third_party/td/build -DCMAKE_BUILD_TYPE=Release
 cmake --build third_party/td/build --target tdjson -j$(nproc)
 mkdir -p third_party/td/tdlib-install/lib
 cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
