@@ -20,6 +20,17 @@ const PAGE: usize = 40;
 pub struct ChatList {
     pub root: gtk::Widget,
     pub list: gtk::ListBox,
+    controller: Rc<Controller>,
+}
+
+impl ChatList {
+    /// Called once, when the list first has rows in it. The chat list is
+    /// filled asynchronously, so anything that wants to put focus on a row
+    /// has to wait for this rather than for sign-in.
+    pub fn connect_populated(&self, handler: impl Fn() + 'static) {
+        *self.controller.on_populated.borrow_mut() = Some(Rc::new(handler));
+        self.controller.notify_populated();
+    }
 }
 
 struct Controller {
@@ -31,6 +42,8 @@ struct Controller {
     /// chat list at once; rendering all of it would put thousands of nodes
     /// in the accessibility tree for a screen reader to walk.
     rendered_cap: Cell<usize>,
+    on_populated: RefCell<Option<Rc<dyn Fn()>>>,
+    populated: Cell<bool>,
 }
 
 pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> ChatList {
@@ -51,6 +64,8 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
         list: list.clone(),
         order: RefCell::new(Vec::new()),
         rendered_cap: Cell::new(PAGE),
+        on_populated: RefCell::new(None),
+        populated: Cell::new(false),
     });
 
     list.connect_row_activated(move |_, row| {
@@ -103,6 +118,7 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
     ChatList {
         root: scroller.upcast(),
         list,
+        controller,
     }
 }
 
@@ -140,6 +156,19 @@ impl Controller {
                 self.list.append(&row);
                 self.order.borrow_mut().push(id);
             }
+        }
+        self.notify_populated();
+    }
+
+    /// Fires the "first rows are in" callback exactly once.
+    fn notify_populated(&self) {
+        if self.populated.get() || self.order.borrow().is_empty() {
+            return;
+        }
+        let handler = self.on_populated.borrow().clone();
+        if let Some(handler) = handler {
+            self.populated.set(true);
+            handler();
         }
     }
 
@@ -274,6 +303,7 @@ impl Controller {
                     self.order.borrow_mut().insert(target, chat_id);
                     self.list.insert(&row, target as i32);
                     self.trim_to_cap();
+                    self.notify_populated();
                 }
             }
         }

@@ -144,6 +144,27 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         },
     );
 
+    // The chat list fills in asynchronously, so the focus that follows
+    // sign-in lands on an empty list — on the ListBox itself, which leaves
+    // its cursor row unset and makes Up/Down walk straight back out. Move to
+    // the first row as soon as there is one, and only while focus is still
+    // sitting on the list: if the user has already typed into the search box
+    // or opened a chat, leave them alone.
+    {
+        let chats_list = chats.list.clone();
+        let window_for_focus: gtk::Window = window.clone().upcast();
+        chats.connect_populated(move || {
+            let focused = gtk::prelude::GtkWindowExt::focus(&window_for_focus);
+            let on_the_list_itself = focused
+                .as_ref()
+                .map(|w| w == chats_list.upcast_ref::<gtk::Widget>())
+                .unwrap_or(true);
+            if on_the_list_itself {
+                focus::focus_list(&chats_list);
+            }
+        });
+    }
+
     // Ctrl+F / Ctrl+K reach the search box from anywhere.
     {
         let controller = gtk::EventControllerKey::new();
