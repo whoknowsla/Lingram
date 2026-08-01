@@ -4,6 +4,7 @@
 //! GTK code lives exclusively in `tg-gtk`; this crate owns sessions, the
 //! store/reducer pipeline, history and composer state machines.
 
+pub mod account;
 pub mod actions;
 pub mod composer;
 pub mod config;

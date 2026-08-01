@@ -36,7 +36,12 @@ pub fn make_single_tab_stop(
         };
         match target {
             Some(widget) => {
-                widget.grab_focus();
+                // Containers (a view switcher, say) are not focusable
+                // themselves; fall through to their first focusable child so
+                // they can still be a stop in the cycle.
+                if !widget.grab_focus() {
+                    widget.child_focus(gtk::DirectionType::TabForward);
+                }
                 glib::Propagation::Stop
             }
             // No neighbour declared: leave GTK's default behavior alone

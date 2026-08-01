@@ -21,10 +21,10 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use glib::clone;
-use tg_core::settings::{
-    ActiveSession, AppSettings, BlockedSender, ColorScheme, NotificationScope, PrivacyRule,
-    PrivacySetting, Verbosity,
+use tg_core::account::{
+    ActiveSession, BlockedSender, NotificationScope, PrivacyRule, PrivacySetting,
 };
+use tg_core::settings::{AppSettings, ColorScheme, Verbosity};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -383,12 +383,20 @@ fn privacy_group(ctx: &Rc<Ctx>) -> (adw::PreferencesGroup, impl Fn()) {
                 if ctx.syncing.get() {
                     return;
                 }
-                let Some(rule) = PrivacyRule::ALL.get(row.selected() as usize).copied() else {
+                let Some(base) = PrivacyRule::ALL.get(row.selected() as usize).copied() else {
                     return;
                 };
                 let ctx2 = Rc::clone(&ctx);
                 run(&ctx, "Privacy updated", async move {
-                    ctx2.session.set_privacy_rule(setting, rule).await
+                    // Read first: the per-person exceptions another device
+                    // set must survive a change to the broad answer.
+                    let mut rules = ctx2
+                        .session
+                        .privacy_rules(setting)
+                        .await
+                        .unwrap_or_default();
+                    rules.base = base;
+                    ctx2.session.set_privacy_rules(setting, &rules).await
                 });
             }
         ));
@@ -401,14 +409,17 @@ fn privacy_group(ctx: &Rc<Ctx>) -> (adw::PreferencesGroup, impl Fn()) {
             for (setting, row) in rows.clone() {
                 let ctx = Rc::clone(&ctx);
                 glib::spawn_future_local(async move {
-                    let Ok(rule) = ctx.session.privacy_rule(setting).await else {
+                    let Ok(rules) = ctx.session.privacy_rules(setting).await else {
                         return;
                     };
                     let index = PrivacyRule::ALL
                         .iter()
-                        .position(|r| *r == rule)
+                        .position(|r| *r == rules.base)
                         .unwrap_or(0) as u32;
-                    ctx.quietly(|| row.set_selected(index));
+                    ctx.quietly(|| {
+                        row.set_selected(index);
+                        row.set_subtitle(&rules.describe());
+                    });
                 });
             }
         }

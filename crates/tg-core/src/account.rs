@@ -1,0 +1,964 @@
+//! Typed views of the account settings TDLib owns.
+//!
+//! Everything here is server state: another device can change any of it at
+//! any moment, so every value is read back before it is shown and written
+//! straight through when edited — never cached and assumed
+//! (`design-lessons.md`, "read the flags, never hardcode them").
+//!
+//! This crate's own preferences live in `settings.rs` instead.
+
+use serde_json::Value;
+
+use crate::types::UserId;
+
+/// The three notification scopes TDLib exposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationScope {
+    Private,
+    Group,
+    Channel,
+}
+
+impl NotificationScope {
+    pub const ALL: [NotificationScope; 3] = [
+        NotificationScope::Private,
+        NotificationScope::Group,
+        NotificationScope::Channel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NotificationScope::Private => "Private chats",
+            NotificationScope::Group => "Groups",
+            NotificationScope::Channel => "Channels",
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        let name = match self {
+            NotificationScope::Private => "notificationSettingsScopePrivateChats",
+            NotificationScope::Group => "notificationSettingsScopeGroupChats",
+            NotificationScope::Channel => "notificationSettingsScopeChannelChats",
+        };
+        serde_json::json!({ "@type": name })
+    }
+}
+
+/// The parts of `scopeNotificationSettings` this client exposes. The rest of
+/// the object is round-tripped untouched so writing one field cannot silently
+/// reset the others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeSettings {
+    pub mute_for: i64,
+    pub show_preview: bool,
+    pub disable_pinned_message_notifications: bool,
+    pub disable_mention_notifications: bool,
+    /// The response as received, used as the base for the next write.
+    pub raw: Value,
+}
+
+impl Default for ScopeSettings {
+    fn default() -> Self {
+        ScopeSettings {
+            mute_for: 0,
+            show_preview: true,
+            disable_pinned_message_notifications: false,
+            disable_mention_notifications: false,
+            raw: Value::Null,
+        }
+    }
+}
+
+impl ScopeSettings {
+    pub fn parse(v: &Value) -> ScopeSettings {
+        ScopeSettings {
+            mute_for: v["mute_for"].as_i64().unwrap_or(0),
+            show_preview: v["show_preview"].as_bool().unwrap_or(true),
+            disable_pinned_message_notifications: v["disable_pinned_message_notifications"]
+                .as_bool()
+                .unwrap_or(false),
+            disable_mention_notifications: v["disable_mention_notifications"]
+                .as_bool()
+                .unwrap_or(false),
+            raw: v.clone(),
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.mute_for > 0
+    }
+
+    /// Rebuilds the full TDLib object from the last response plus this
+    /// client's edits.
+    pub fn to_json(&self) -> Value {
+        let mut object = match &self.raw {
+            Value::Object(_) => self.raw.clone(),
+            _ => serde_json::json!({
+                "sound_id": 0,
+                "use_default_mute_stories": true,
+                "mute_stories": false,
+                "story_sound_id": 0,
+                "show_story_poster": true,
+            }),
+        };
+        object["@type"] = Value::from("scopeNotificationSettings");
+        object["mute_for"] = Value::from(self.mute_for);
+        object["show_preview"] = Value::from(self.show_preview);
+        object["disable_pinned_message_notifications"] =
+            Value::from(self.disable_pinned_message_notifications);
+        object["disable_mention_notifications"] = Value::from(self.disable_mention_notifications);
+        object
+    }
+}
+
+/// Privacy keys this client offers. TDLib has more; these are the ones with a
+/// meaningful Everybody/Contacts/Nobody answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacySetting {
+    LastSeen,
+    ProfilePhoto,
+    PhoneNumber,
+    Forwards,
+    Calls,
+    ChatInvites,
+    FoundByPhoneNumber,
+    VoiceMessages,
+}
+
+impl PrivacySetting {
+    pub const ALL: [PrivacySetting; 8] = [
+        PrivacySetting::LastSeen,
+        PrivacySetting::ProfilePhoto,
+        PrivacySetting::PhoneNumber,
+        PrivacySetting::Forwards,
+        PrivacySetting::Calls,
+        PrivacySetting::ChatInvites,
+        PrivacySetting::FoundByPhoneNumber,
+        PrivacySetting::VoiceMessages,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PrivacySetting::LastSeen => "Last seen and online",
+            PrivacySetting::ProfilePhoto => "Profile photo",
+            PrivacySetting::PhoneNumber => "Phone number",
+            PrivacySetting::Forwards => "Forwarded messages link back to me",
+            PrivacySetting::Calls => "Calls",
+            PrivacySetting::ChatInvites => "Group and channel invites",
+            PrivacySetting::FoundByPhoneNumber => "Finding me by phone number",
+            PrivacySetting::VoiceMessages => "Voice messages",
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        let name = match self {
+            PrivacySetting::LastSeen => "userPrivacySettingShowStatus",
+            PrivacySetting::ProfilePhoto => "userPrivacySettingShowProfilePhoto",
+            PrivacySetting::PhoneNumber => "userPrivacySettingShowPhoneNumber",
+            PrivacySetting::Forwards => "userPrivacySettingShowLinkInForwardedMessages",
+            PrivacySetting::Calls => "userPrivacySettingAllowCalls",
+            PrivacySetting::ChatInvites => "userPrivacySettingAllowChatInvites",
+            PrivacySetting::FoundByPhoneNumber => "userPrivacySettingAllowFindingByPhoneNumber",
+            PrivacySetting::VoiceMessages => {
+                "userPrivacySettingAllowPrivateVoiceAndVideoNoteMessages"
+            }
+        };
+        serde_json::json!({ "@type": name })
+    }
+}
+
+/// The three broad answers every Telegram client offers, on top of which
+/// per-person exceptions are layered (`PrivacyRules`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrivacyRule {
+    Everybody,
+    #[default]
+    Contacts,
+    Nobody,
+}
+
+impl PrivacyRule {
+    pub const ALL: [PrivacyRule; 3] = [
+        PrivacyRule::Everybody,
+        PrivacyRule::Contacts,
+        PrivacyRule::Nobody,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PrivacyRule::Everybody => "Everybody",
+            PrivacyRule::Contacts => "My contacts",
+            PrivacyRule::Nobody => "Nobody",
+        }
+    }
+
+    /// Reads the leading rule, which is the one that decides the broad
+    /// answer; exceptions follow it in TDLib's list.
+    pub fn parse(rules: &Value) -> PrivacyRule {
+        let first = rules["rules"]
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|rule| rule["@type"].as_str())
+            .unwrap_or("");
+        match first {
+            "userPrivacySettingRuleAllowAll" => PrivacyRule::Everybody,
+            "userPrivacySettingRuleAllowContacts" => PrivacyRule::Contacts,
+            _ => PrivacyRule::Nobody,
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        let rule = match self {
+            PrivacyRule::Everybody => "userPrivacySettingRuleAllowAll",
+            PrivacyRule::Contacts => "userPrivacySettingRuleAllowContacts",
+            PrivacyRule::Nobody => "userPrivacySettingRuleRestrictAll",
+        };
+        serde_json::json!({
+            "@type": "userPrivacySettingRules",
+            "rules": [{ "@type": rule }],
+        })
+    }
+}
+
+/// A privacy setting in full: the broad answer plus the per-person
+/// exceptions layered over it.
+///
+/// TDLib evaluates the rule list in order, so the exceptions must be written
+/// *before* the catch-all — writing them the other way round would make the
+/// catch-all swallow every exception. That ordering is the whole reason this
+/// type exists rather than a bare `Vec<Value>`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrivacyRules {
+    pub base: PrivacyRule,
+    /// People who may always see it, whatever `base` says.
+    pub allowed_users: Vec<UserId>,
+    /// People who may never see it, whatever `base` says.
+    pub restricted_users: Vec<UserId>,
+}
+
+impl PrivacyRules {
+    pub fn parse(v: &Value) -> PrivacyRules {
+        let mut rules = PrivacyRules::default();
+        let Some(list) = v["rules"].as_array() else {
+            return rules;
+        };
+        let mut base_seen = false;
+        for rule in list {
+            let ids = |key: &str| -> Vec<UserId> {
+                rule[key]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default()
+            };
+            match rule["@type"].as_str().unwrap_or("") {
+                "userPrivacySettingRuleAllowUsers" => {
+                    rules.allowed_users.extend(ids("user_ids"));
+                }
+                "userPrivacySettingRuleRestrictUsers" => {
+                    rules.restricted_users.extend(ids("user_ids"));
+                }
+                // The first catch-all decides the broad answer; anything
+                // after it is unreachable for TDLib too.
+                "userPrivacySettingRuleAllowAll" if !base_seen => {
+                    rules.base = PrivacyRule::Everybody;
+                    base_seen = true;
+                }
+                "userPrivacySettingRuleAllowContacts" if !base_seen => {
+                    rules.base = PrivacyRule::Contacts;
+                    base_seen = true;
+                }
+                "userPrivacySettingRuleRestrictAll" if !base_seen => {
+                    rules.base = PrivacyRule::Nobody;
+                    base_seen = true;
+                }
+                _ => {}
+            }
+        }
+        if !base_seen {
+            rules.base = PrivacyRule::Nobody;
+        }
+        rules
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut list = Vec::with_capacity(3);
+        if !self.allowed_users.is_empty() {
+            list.push(serde_json::json!({
+                "@type": "userPrivacySettingRuleAllowUsers",
+                "user_ids": self.allowed_users,
+            }));
+        }
+        if !self.restricted_users.is_empty() {
+            list.push(serde_json::json!({
+                "@type": "userPrivacySettingRuleRestrictUsers",
+                "user_ids": self.restricted_users,
+            }));
+        }
+        list.push(self.base.to_json()["rules"][0].clone());
+        serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
+    }
+
+    /// One line for the row's subtitle: "My contacts, 2 always allowed".
+    pub fn describe(&self) -> String {
+        let mut parts = vec![self.base.label().to_owned()];
+        if !self.allowed_users.is_empty() {
+            parts.push(format!("{} always allowed", self.allowed_users.len()));
+        }
+        if !self.restricted_users.is_empty() {
+            parts.push(format!("{} never allowed", self.restricted_users.len()));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Two-step verification state (`getPasswordState`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PasswordState {
+    pub has_password: bool,
+    pub hint: String,
+    pub has_recovery_email: bool,
+    pub recovery_email_pattern: String,
+}
+
+impl PasswordState {
+    pub fn parse(v: &Value) -> PasswordState {
+        PasswordState {
+            has_password: v["has_password"].as_bool().unwrap_or(false),
+            hint: v["password_hint"].as_str().unwrap_or("").to_owned(),
+            has_recovery_email: v["has_recovery_email_address"].as_bool().unwrap_or(false),
+            recovery_email_pattern: v["login_email_address_pattern"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        if !self.has_password {
+            return "Off — anyone with your login code can sign in".to_owned();
+        }
+        let mut text = "On".to_owned();
+        if !self.hint.is_empty() {
+            text.push_str(&format!(", hint “{}”", self.hint));
+        }
+        text.push_str(if self.has_recovery_email {
+            ", recovery email set"
+        } else {
+            ", no recovery email"
+        });
+        text
+    }
+}
+
+/// A configured proxy (`addedProxy`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEntry {
+    pub id: i64,
+    pub server: String,
+    pub port: i64,
+    pub kind: ProxyKind,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyKind {
+    Socks5 { username: String, password: String },
+    Http { username: String, password: String },
+    Mtproto { secret: String },
+}
+
+impl ProxyKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProxyKind::Socks5 { .. } => "SOCKS5",
+            ProxyKind::Http { .. } => "HTTP",
+            ProxyKind::Mtproto { .. } => "MTProto",
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            ProxyKind::Socks5 { username, password } => serde_json::json!({
+                "@type": "proxyTypeSocks5", "username": username, "password": password,
+            }),
+            ProxyKind::Http { username, password } => serde_json::json!({
+                "@type": "proxyTypeHttp", "username": username, "password": password,
+                "http_only": false,
+            }),
+            ProxyKind::Mtproto { secret } => serde_json::json!({
+                "@type": "proxyTypeMtproto", "secret": secret,
+            }),
+        }
+    }
+
+    fn parse(v: &Value) -> ProxyKind {
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+        match v["@type"].as_str().unwrap_or("") {
+            "proxyTypeHttp" => ProxyKind::Http {
+                username: text("username"),
+                password: text("password"),
+            },
+            "proxyTypeMtproto" => ProxyKind::Mtproto {
+                secret: text("secret"),
+            },
+            _ => ProxyKind::Socks5 {
+                username: text("username"),
+                password: text("password"),
+            },
+        }
+    }
+}
+
+impl ProxyEntry {
+    pub fn parse(v: &Value) -> ProxyEntry {
+        ProxyEntry {
+            id: v["id"].as_i64().unwrap_or(0),
+            server: v["proxy"]["server"].as_str().unwrap_or("").to_owned(),
+            port: v["proxy"]["port"].as_i64().unwrap_or(0),
+            kind: ProxyKind::parse(&v["proxy"]["type"]),
+            is_enabled: v["is_enabled"].as_bool().unwrap_or(false),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "{}:{}, {}{}",
+            self.server,
+            self.port,
+            self.kind.label(),
+            if self.is_enabled { ", in use" } else { "" }
+        )
+    }
+}
+
+/// A chat folder, as listed in settings (`chatFolderInfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFolder {
+    pub id: i64,
+    pub title: String,
+}
+
+impl ChatFolder {
+    pub fn parse(v: &Value) -> ChatFolder {
+        // `name` became a `chatFolderName` object in 1.8.x; older shapes put a
+        // plain string there.
+        let title = v["name"]["text"]["text"]
+            .as_str()
+            .or_else(|| v["name"].as_str())
+            .or_else(|| v["title"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        ChatFolder {
+            id: v["id"].as_i64().unwrap_or(0),
+            title,
+        }
+    }
+}
+
+/// Network kinds TDLib applies auto-download settings to. `None` (no
+/// connection) has no settings worth showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkKind {
+    WiFi,
+    Mobile,
+    Other,
+}
+
+impl NetworkKind {
+    pub const ALL: [NetworkKind; 3] = [NetworkKind::WiFi, NetworkKind::Mobile, NetworkKind::Other];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NetworkKind::WiFi => "Wi-Fi",
+            NetworkKind::Mobile => "Mobile data",
+            NetworkKind::Other => "Other connections",
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        let name = match self {
+            NetworkKind::WiFi => "networkTypeWiFi",
+            NetworkKind::Mobile => "networkTypeMobile",
+            NetworkKind::Other => "networkTypeOther",
+        };
+        serde_json::json!({ "@type": name })
+    }
+}
+
+/// Auto-download rules for one network kind. Unmodelled fields round-trip
+/// untouched, the same rule the notification settings follow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoDownload {
+    pub enabled: bool,
+    pub max_photo_size: i64,
+    pub max_video_size: i64,
+    pub max_other_size: i64,
+    pub preload_large_videos: bool,
+    pub preload_next_audio: bool,
+    pub raw: Value,
+}
+
+impl Default for AutoDownload {
+    fn default() -> Self {
+        AutoDownload {
+            enabled: true,
+            max_photo_size: 10 * 1024 * 1024,
+            max_video_size: 10 * 1024 * 1024,
+            max_other_size: 10 * 1024 * 1024,
+            preload_large_videos: false,
+            preload_next_audio: false,
+            raw: Value::Null,
+        }
+    }
+}
+
+impl AutoDownload {
+    pub fn parse(v: &Value) -> AutoDownload {
+        AutoDownload {
+            enabled: v["is_auto_download_enabled"].as_bool().unwrap_or(false),
+            max_photo_size: v["max_photo_file_size"].as_i64().unwrap_or(0),
+            max_video_size: v["max_video_file_size"].as_i64().unwrap_or(0),
+            max_other_size: v["max_other_file_size"].as_i64().unwrap_or(0),
+            preload_large_videos: v["preload_large_videos"].as_bool().unwrap_or(false),
+            preload_next_audio: v["preload_next_audio"].as_bool().unwrap_or(false),
+            raw: v.clone(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = match &self.raw {
+            Value::Object(_) => self.raw.clone(),
+            _ => serde_json::json!({
+                "video_upload_bitrate": 0,
+                "preload_stories": false,
+                "use_less_data_for_calls": false,
+            }),
+        };
+        object["@type"] = Value::from("autoDownloadSettings");
+        object["is_auto_download_enabled"] = Value::from(self.enabled);
+        object["max_photo_file_size"] = Value::from(self.max_photo_size);
+        object["max_video_file_size"] = Value::from(self.max_video_size);
+        object["max_other_file_size"] = Value::from(self.max_other_size);
+        object["preload_large_videos"] = Value::from(self.preload_large_videos);
+        object["preload_next_audio"] = Value::from(self.preload_next_audio);
+        object
+    }
+}
+
+/// An installed sticker set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerSet {
+    pub id: i64,
+    pub title: String,
+    pub count: i64,
+}
+
+impl StickerSet {
+    pub fn parse(v: &Value) -> StickerSet {
+        StickerSet {
+            id: match &v["id"] {
+                Value::String(s) => s.parse().unwrap_or(0),
+                other => other.as_i64().unwrap_or(0),
+            },
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            count: v["size"].as_i64().unwrap_or(0),
+        }
+    }
+}
+
+/// A language pack offered by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Language {
+    pub id: String,
+    pub name: String,
+    pub native_name: String,
+    pub is_installed: bool,
+}
+
+impl Language {
+    pub fn parse(v: &Value) -> Language {
+        Language {
+            id: v["id"].as_str().unwrap_or("").to_owned(),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            native_name: v["native_name"].as_str().unwrap_or("").to_owned(),
+            is_installed: v["is_installed"].as_bool().unwrap_or(false),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        if self.native_name.is_empty() || self.native_name == self.name {
+            self.name.clone()
+        } else {
+            format!("{} ({})", self.name, self.native_name)
+        }
+    }
+}
+
+/// A website signed in with this Telegram account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSession {
+    pub id: i64,
+    pub domain: String,
+    pub browser: String,
+    pub platform: String,
+    pub location: String,
+}
+
+impl WebSession {
+    pub fn parse(v: &Value) -> WebSession {
+        WebSession {
+            id: match &v["id"] {
+                Value::String(s) => s.parse().unwrap_or(0),
+                other => other.as_i64().unwrap_or(0),
+            },
+            domain: v["domain_name"].as_str().unwrap_or("").to_owned(),
+            browser: v["browser"].as_str().unwrap_or("").to_owned(),
+            platform: v["platform"].as_str().unwrap_or("").to_owned(),
+            location: v["location"].as_str().unwrap_or("").to_owned(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        [
+            self.browser.as_str(),
+            self.platform.as_str(),
+            self.location.as_str(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+/// The auto-delete choices Telegram offers for new chats, in seconds.
+pub const AUTO_DELETE_OPTIONS: [(&str, i64); 4] = [
+    ("Off", 0),
+    ("After 1 day", 86_400),
+    ("After 1 week", 604_800),
+    ("After 1 month", 2_678_400),
+];
+
+/// One logged-in device (TDLib `session`). Named `ActiveSession` so it cannot
+/// be confused with this crate's account `Session`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSession {
+    pub id: i64,
+    pub is_current: bool,
+    pub application_name: String,
+    pub application_version: String,
+    pub device_model: String,
+    pub platform: String,
+    pub system_version: String,
+    pub ip_address: String,
+    pub location: String,
+    pub last_active_date: i64,
+}
+
+impl ActiveSession {
+    pub fn parse(v: &Value) -> ActiveSession {
+        ActiveSession {
+            id: match &v["id"] {
+                Value::String(s) => s.parse().unwrap_or(0),
+                other => other.as_i64().unwrap_or(0),
+            },
+            is_current: v["is_current"].as_bool().unwrap_or(false),
+            application_name: v["application_name"].as_str().unwrap_or("").to_owned(),
+            application_version: v["application_version"].as_str().unwrap_or("").to_owned(),
+            device_model: v["device_model"].as_str().unwrap_or("").to_owned(),
+            platform: v["platform"].as_str().unwrap_or("").to_owned(),
+            system_version: v["system_version"].as_str().unwrap_or("").to_owned(),
+            ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
+            location: v["location"].as_str().unwrap_or("").to_owned(),
+            last_active_date: v["last_active_date"].as_i64().unwrap_or(0),
+        }
+    }
+
+    /// One line naming the device, for a list row's accessible name.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.is_current {
+            parts.push("This device".to_owned());
+        }
+        let app = if self.application_version.is_empty() {
+            self.application_name.clone()
+        } else {
+            format!("{} {}", self.application_name, self.application_version)
+        };
+        if !app.trim().is_empty() {
+            parts.push(app);
+        }
+        let device: Vec<&str> = [self.device_model.as_str(), self.platform.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !device.is_empty() {
+            parts.push(device.join(", "));
+        }
+        if !self.location.is_empty() {
+            parts.push(self.location.clone());
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StorageStats {
+    pub files_size: i64,
+    pub file_count: i64,
+    pub database_size: i64,
+}
+
+impl StorageStats {
+    pub fn parse(v: &Value) -> StorageStats {
+        StorageStats {
+            files_size: v["files_size"].as_i64().unwrap_or(0),
+            file_count: v["file_count"].as_i64().unwrap_or(0),
+            database_size: v["database_size"].as_i64().unwrap_or(0),
+        }
+    }
+
+    pub fn total(&self) -> i64 {
+        self.files_size + self.database_size
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkStats {
+    pub sent: i64,
+    pub received: i64,
+    pub since_date: i64,
+}
+
+impl NetworkStats {
+    pub fn parse(v: &Value) -> NetworkStats {
+        let mut stats = NetworkStats {
+            since_date: v["since_date"].as_i64().unwrap_or(0),
+            ..Default::default()
+        };
+        if let Some(entries) = v["entries"].as_array() {
+            for entry in entries {
+                stats.sent += entry["sent_bytes"].as_i64().unwrap_or(0);
+                stats.received += entry["received_bytes"].as_i64().unwrap_or(0);
+            }
+        }
+        stats
+    }
+}
+
+/// A blocked sender, resolved to a name by the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockedSender {
+    pub user_id: UserId,
+    pub chat_id: i64,
+}
+
+impl BlockedSender {
+    pub fn parse(v: &Value) -> Option<BlockedSender> {
+        match v["@type"].as_str()? {
+            "messageSenderUser" => Some(BlockedSender {
+                user_id: v["user_id"].as_i64().unwrap_or(0),
+                chat_id: 0,
+            }),
+            "messageSenderChat" => Some(BlockedSender {
+                user_id: 0,
+                chat_id: v["chat_id"].as_i64().unwrap_or(0),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        if self.user_id != 0 {
+            serde_json::json!({"@type": "messageSenderUser", "user_id": self.user_id})
+        } else {
+            serde_json::json!({"@type": "messageSenderChat", "chat_id": self.chat_id})
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scope_settings_preserve_unknown_fields_on_write() {
+        let response = serde_json::json!({
+            "@type": "scopeNotificationSettings",
+            "mute_for": 0,
+            "sound_id": 12345,
+            "show_preview": true,
+            "story_sound_id": 999,
+            "disable_pinned_message_notifications": false,
+            "disable_mention_notifications": false,
+        });
+        let mut settings = ScopeSettings::parse(&response);
+        settings.show_preview = false;
+        settings.mute_for = 3600;
+        let written = settings.to_json();
+        // Edited fields changed…
+        assert_eq!(written["show_preview"], serde_json::json!(false));
+        assert_eq!(written["mute_for"], serde_json::json!(3600));
+        // …and everything this client does not model survived.
+        assert_eq!(written["sound_id"], serde_json::json!(12345));
+        assert_eq!(written["story_sound_id"], serde_json::json!(999));
+        assert!(settings.is_muted());
+    }
+
+    #[test]
+    fn privacy_exceptions_are_written_before_the_catch_all() {
+        // TDLib evaluates in order: put the catch-all first and every
+        // exception below it becomes dead.
+        let rules = PrivacyRules {
+            base: PrivacyRule::Contacts,
+            allowed_users: vec![7],
+            restricted_users: vec![9, 11],
+        };
+        let json = rules.to_json();
+        let types: Vec<&str> = json["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["@type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowContacts",
+            ]
+        );
+        assert_eq!(PrivacyRules::parse(&json), rules);
+        assert_eq!(
+            rules.describe(),
+            "My contacts, 1 always allowed, 2 never allowed"
+        );
+    }
+
+    #[test]
+    fn privacy_rules_without_a_catch_all_read_as_nobody() {
+        let json = serde_json::json!({
+            "rules": [{"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [3]}]
+        });
+        let rules = PrivacyRules::parse(&json);
+        assert_eq!(rules.base, PrivacyRule::Nobody);
+        assert_eq!(rules.allowed_users, vec![3]);
+    }
+
+    #[test]
+    fn proxy_round_trips_and_describes_itself() {
+        let response = serde_json::json!({
+            "id": 4, "is_enabled": true,
+            "proxy": {
+                "server": "10.0.0.1", "port": 1080,
+                "type": {"@type": "proxyTypeSocks5", "username": "u", "password": "p"}
+            }
+        });
+        let proxy = ProxyEntry::parse(&response);
+        assert_eq!(proxy.describe(), "10.0.0.1:1080, SOCKS5, in use");
+        assert_eq!(
+            proxy.kind,
+            ProxyKind::Socks5 {
+                username: "u".into(),
+                password: "p".into()
+            }
+        );
+        assert_eq!(proxy.kind.to_json()["@type"], "proxyTypeSocks5");
+    }
+
+    #[test]
+    fn auto_download_preserves_unmodelled_fields() {
+        let response = serde_json::json!({
+            "@type": "autoDownloadSettings",
+            "is_auto_download_enabled": true,
+            "max_photo_file_size": 1000,
+            "max_video_file_size": 2000,
+            "max_other_file_size": 3000,
+            "video_upload_bitrate": 42,
+            "use_less_data_for_calls": true,
+            "preload_large_videos": false,
+            "preload_next_audio": false,
+        });
+        let mut settings = AutoDownload::parse(&response);
+        settings.enabled = false;
+        let written = settings.to_json();
+        assert_eq!(
+            written["is_auto_download_enabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(written["video_upload_bitrate"], serde_json::json!(42));
+        assert_eq!(written["use_less_data_for_calls"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn folder_name_reads_the_current_and_the_older_shape() {
+        let modern = serde_json::json!({
+            "id": 2, "name": {"text": {"text": "Work"}}
+        });
+        assert_eq!(ChatFolder::parse(&modern).title, "Work");
+        let legacy = serde_json::json!({"id": 3, "title": "Family"});
+        assert_eq!(ChatFolder::parse(&legacy).title, "Family");
+    }
+
+    #[test]
+    fn password_state_describes_what_is_missing() {
+        let off = PasswordState::default();
+        assert!(off.describe().starts_with("Off"));
+        let on = PasswordState {
+            has_password: true,
+            hint: "pet".into(),
+            has_recovery_email: false,
+            recovery_email_pattern: String::new(),
+        };
+        assert_eq!(on.describe(), "On, hint “pet”, no recovery email");
+    }
+
+    #[test]
+    fn privacy_rules_map_both_ways() {
+        for rule in PrivacyRule::ALL {
+            let json = rule.to_json();
+            assert_eq!(PrivacyRule::parse(&json), rule);
+        }
+        // Anything this client does not write reads as the safe answer.
+        let exotic = serde_json::json!({
+            "rules": [{"@type": "userPrivacySettingRuleAllowPremiumUsers"}]
+        });
+        assert_eq!(PrivacyRule::parse(&exotic), PrivacyRule::Nobody);
+    }
+
+    #[test]
+    fn session_description_names_the_device() {
+        let session = ActiveSession {
+            id: 7,
+            is_current: true,
+            application_name: "Lingram".into(),
+            application_version: "0.1.0".into(),
+            device_model: "Desktop".into(),
+            platform: "Linux".into(),
+            system_version: "6.9".into(),
+            ip_address: "10.0.0.2".into(),
+            location: "Ankara, Turkey".into(),
+            last_active_date: 0,
+        };
+        assert_eq!(
+            session.describe(),
+            "This device, Lingram 0.1.0, Desktop, Linux, Ankara, Turkey"
+        );
+    }
+
+    #[test]
+    fn network_statistics_sum_every_entry() {
+        let response = serde_json::json!({
+            "since_date": 100,
+            "entries": [
+                {"@type": "networkStatisticsEntryFile", "sent_bytes": 10, "received_bytes": 20},
+                {"@type": "networkStatisticsEntryCall", "sent_bytes": 5, "received_bytes": 1},
+            ]
+        });
+        let stats = NetworkStats::parse(&response);
+        assert_eq!(
+            (stats.sent, stats.received, stats.since_date),
+            (15, 21, 100)
+        );
+    }
+}

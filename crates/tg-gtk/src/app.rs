@@ -140,6 +140,9 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>, prefs: &Pref
 
     focus::ignore_horizontal_arrows(&chats.list);
 
+    // Shift+Tab out of the search box reaches the tab switcher — without
+    // this the tabs sit outside the cycle entirely and the Settings tab can
+    // only be reached with Ctrl+2 or a mouse.
     focus::make_single_tab_stop(
         &search.entry,
         {
@@ -147,15 +150,8 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>, prefs: &Pref
             move || Some(visible())
         },
         {
-            let chat_view = Rc::clone(&chat_view);
-            let visible = visible_sidebar_list.clone();
-            move || {
-                Some(if chat_view.is_open() {
-                    chat_view.composer_widget()
-                } else {
-                    visible()
-                })
-            }
+            let switcher = switcher.clone();
+            move || Some(switcher.clone().upcast())
         },
     );
 
