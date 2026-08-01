@@ -27,22 +27,24 @@ pub enum Effect {
 #[derive(Clone)]
 pub struct Sounds {
     playing: Rc<RefCell<Vec<gtk::MediaFile>>>,
-}
-
-impl Default for Sounds {
-    fn default() -> Self {
-        Self::new()
-    }
+    enabled: Rc<std::cell::Cell<bool>>,
 }
 
 impl Sounds {
-    pub fn new() -> Self {
+    pub fn new(prefs: &crate::prefs::Prefs) -> Self {
+        let enabled = Rc::new(std::cell::Cell::new(true));
+        let follower = Rc::clone(&enabled);
+        prefs.connect_changed(move |settings| follower.set(settings.sound_cues));
         Sounds {
             playing: Rc::new(RefCell::new(Vec::new())),
+            enabled,
         }
     }
 
     pub fn play(&self, effect: Effect) {
+        if !self.enabled.get() {
+            return;
+        }
         let bytes = match effect {
             Effect::Sent => SENT,
             Effect::Received => RECEIVED,

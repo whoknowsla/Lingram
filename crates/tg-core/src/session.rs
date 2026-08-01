@@ -13,6 +13,10 @@ use crate::config::ApiCredentials;
 use crate::events::{EventFilter, EventHub, SemanticEvent};
 use crate::loader::HistoryRequest;
 use crate::reducer::{self, BootstrapConfig, MessageCache, Reducer};
+use crate::settings::{
+    ActiveSession, BlockedSender, NetworkStats, NotificationScope, PrivacyRule, PrivacySetting,
+    ScopeSettings, StorageStats,
+};
 use crate::store::{Store, StoreWriter};
 use crate::types::*;
 
@@ -569,6 +573,212 @@ impl Session {
             "chat_id": chat_id,
             "message_id": message_id,
         }));
+    }
+
+    // -- Settings --------------------------------------------------------
+    //
+    // Every getter reads back from TDLib rather than trusting a local copy:
+    // these are account settings that another device can change at any time
+    // (`design-lessons.md`, "read the flags, never assume them").
+
+    pub async fn get_me(&self) -> TdResult<User> {
+        let v = self.handle.send_raw(json!({"@type": "getMe"})).await?;
+        Ok(User::parse(&v))
+    }
+
+    /// Bio and username live on `userFullInfo`/`usernames`, not on `user`.
+    pub async fn get_my_profile(&self) -> TdResult<(User, String, String)> {
+        let me = self.get_me().await?;
+        let full = self
+            .handle
+            .send_raw(json!({"@type": "getUserFullInfo", "user_id": me.id}))
+            .await?;
+        let bio = full["bio"]["text"].as_str().unwrap_or("").to_owned();
+        let raw_user = self
+            .handle
+            .send_raw(json!({"@type": "getUser", "user_id": me.id}))
+            .await?;
+        let username = raw_user["usernames"]["editable_username"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        Ok((me, bio, username))
+    }
+
+    pub async fn set_name(&self, first_name: &str, last_name: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setName",
+                "first_name": first_name,
+                "last_name": last_name,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn set_bio(&self, bio: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "setBio", "bio": bio}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn set_username(&self, username: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "setUsername", "username": username}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn scope_notification_settings(
+        &self,
+        scope: NotificationScope,
+    ) -> TdResult<ScopeSettings> {
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "getScopeNotificationSettings",
+                "scope": scope.to_json(),
+            }))
+            .await?;
+        Ok(ScopeSettings::parse(&v))
+    }
+
+    pub async fn set_scope_notification_settings(
+        &self,
+        scope: NotificationScope,
+        settings: &ScopeSettings,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setScopeNotificationSettings",
+                "scope": scope.to_json(),
+                "notification_settings": settings.to_json(),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn privacy_rule(&self, setting: PrivacySetting) -> TdResult<PrivacyRule> {
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "getUserPrivacySettingRules",
+                "setting": setting.to_json(),
+            }))
+            .await?;
+        Ok(PrivacyRule::parse(&v))
+    }
+
+    pub async fn set_privacy_rule(
+        &self,
+        setting: PrivacySetting,
+        rule: PrivacyRule,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setUserPrivacySettingRules",
+                "setting": setting.to_json(),
+                "rules": rule.to_json(),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn active_sessions(&self) -> TdResult<Vec<ActiveSession>> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "getActiveSessions"}))
+            .await?;
+        Ok(v["sessions"]
+            .as_array()
+            .map(|list| list.iter().map(ActiveSession::parse).collect())
+            .unwrap_or_default())
+    }
+
+    pub async fn terminate_session(&self, session_id: i64) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "terminateSession", "session_id": session_id}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn terminate_other_sessions(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "terminateAllOtherSessions"}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn blocked_senders(&self) -> TdResult<Vec<BlockedSender>> {
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "getBlockedMessageSenders",
+                "block_list": {"@type": "blockListMain"},
+                "offset": 0,
+                "limit": 100,
+            }))
+            .await?;
+        Ok(v["senders"]
+            .as_array()
+            .map(|list| list.iter().filter_map(BlockedSender::parse).collect())
+            .unwrap_or_default())
+    }
+
+    /// `block_list: null` unblocks (TDLib's own convention).
+    pub async fn unblock_sender(&self, sender: &BlockedSender) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setMessageSenderBlockList",
+                "sender_id": sender.to_json(),
+                "block_list": Value::Null,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn storage_statistics(&self) -> TdResult<StorageStats> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "getStorageStatisticsFast"}))
+            .await?;
+        Ok(StorageStats::parse(&v))
+    }
+
+    /// Clears the media cache. Negative values mean "TDLib's default", which
+    /// is what every Telegram client's "Clear cache" button does.
+    pub async fn clear_cache(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "optimizeStorage",
+                "size": -1,
+                "ttl": -1,
+                "count": -1,
+                "immunity_delay": -1,
+                "file_types": [],
+                "chat_ids": [],
+                "exclude_chat_ids": [],
+                "return_deleted_file_statistics": false,
+                "chat_limit": 0,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn network_statistics(&self) -> TdResult<NetworkStats> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "getNetworkStatistics", "only_current": false}))
+            .await?;
+        Ok(NetworkStats::parse(&v))
+    }
+
+    pub async fn reset_network_statistics(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "resetNetworkStatistics"}))
+            .await
+            .map(drop)
     }
 
     // -- Drafts ----------------------------------------------------------

@@ -13,7 +13,9 @@ mod focus;
 mod forward;
 mod media;
 mod menu;
+mod prefs;
 mod search;
+mod settings;
 mod sounds;
 
 use gtk::prelude::*;
@@ -50,7 +52,10 @@ fn main() -> glib::ExitCode {
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(move |app| {
-        app::build_window(app, &session);
+        // Preferences are per-process, loaded once the GTK main context
+        // exists so listeners can touch widgets.
+        let prefs = prefs::Prefs::load(data_dir());
+        app::build_window(app, &session, &prefs);
     });
     // GTK consumes no CLI arguments here.
     app.run_with_args::<&str>(&[])

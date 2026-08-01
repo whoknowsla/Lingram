@@ -79,9 +79,18 @@ struct Inner {
     programmatic_edit: Cell<bool>,
     /// Multi-select state (`interaction-invariants.md §9`).
     selection: RefCell<Selection>,
+    /// Enter sends (the default) or inserts a newline.
+    send_by_enter: Cell<bool>,
+    /// Report visible messages as read while scrolling.
+    mark_read_on_scroll: Cell<bool>,
 }
 
-pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatView {
+pub fn build(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    prefs: &crate::prefs::Prefs,
+) -> ChatView {
     // Heading role: Orca can jump between headings and reads the open
     // conversation's name without the user hunting for it.
     let title_label = gtk::Label::builder()
@@ -145,7 +154,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     let inner = Rc::new(Inner {
         session: Arc::clone(session),
         announcer: announcer.clone(),
-        sounds: Sounds::new(),
+        sounds: Sounds::new(prefs),
         window: window.clone(),
         title_label,
         list: list.clone(),
@@ -166,7 +175,28 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         unseen_below: Cell::new(0),
         programmatic_edit: Cell::new(false),
         selection: RefCell::new(Selection::default()),
+        send_by_enter: Cell::new(true),
+        mark_read_on_scroll: Cell::new(true),
     });
+
+    {
+        let inner = Rc::clone(&inner);
+        prefs.connect_changed(move |settings| {
+            inner.send_by_enter.set(settings.send_by_enter);
+            inner.mark_read_on_scroll.set(settings.mark_read_on_scroll);
+            // The composer's description doubles as its instructions, so it
+            // has to follow the preference too.
+            inner
+                .composer_view
+                .update_property(&[gtk::accessible::Property::Description(
+                    if settings.send_by_enter {
+                        "Enter sends, Shift+Enter inserts a line break, Escape closes the conversation"
+                    } else {
+                        "Ctrl+Enter sends, Enter inserts a line break, Escape closes the conversation"
+                    },
+                )]);
+        });
+    }
 
     wire_scrolling(&inner);
     wire_composer(&inner);
@@ -269,7 +299,9 @@ fn close_view(inner: &Rc<Inner>) {
     if let Some(handler) = handler {
         handler();
     }
-    inner.announcer.announce(Class::Info, "Conversation closed");
+    inner
+        .announcer
+        .announce(Class::Chatter, "Conversation closed");
 }
 
 /// Chat name for the header, with the same empty-title fallbacks the chat
@@ -1022,7 +1054,7 @@ fn schedule_read_scan(inner: &Rc<Inner>) {
 }
 
 fn run_read_scan(inner: &Rc<Inner>) {
-    if !inner.window.is_active() || inner.chat_id.get() == 0 {
+    if !inner.window.is_active() || inner.chat_id.get() == 0 || !inner.mark_read_on_scroll.get() {
         return;
     }
     let vadj = inner.scroller.vadjustment();
@@ -1106,7 +1138,7 @@ fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
             sync_header_ui(inner);
             sync_composer_text(inner);
             inner.composer_view.grab_focus();
-            inner.announcer.announce(Class::Info, "Cancelled");
+            inner.announcer.announce(Class::Chatter, "Cancelled");
         }
         EscapeAction::JumpBack(origin) => {
             inner.replies_stack.borrow_mut().pop();
@@ -1157,7 +1189,9 @@ fn wire_composer(inner: &Rc<Inner>) {
             let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             match key {
-                Key::Return | Key::KP_Enter if !ctrl && !shift => {
+                // Which of Enter and Ctrl+Enter sends is the user's choice;
+                // Shift+Enter always inserts a line break.
+                Key::Return | Key::KP_Enter if !shift && ctrl != inner.send_by_enter.get() => {
                     submit_composer(&inner);
                     glib::Propagation::Stop
                 }
@@ -1806,7 +1840,7 @@ fn copy_messages(inner: &Rc<Inner>, ids: &[MessageId]) -> bool {
     }
     inner.list.clipboard().set_text(&text.join("\n\n"));
     inner.announcer.announce(
-        Class::Info,
+        Class::Chatter,
         &if ids.len() == 1 {
             "Copied".to_owned()
         } else {
@@ -2091,7 +2125,7 @@ fn copy_link(inner: &Rc<Inner>, message_id: MessageId) {
             match inner.session.message_link(chat_id, message_id).await {
                 Ok(link) if !link.is_empty() => {
                     inner.list.clipboard().set_text(&link);
-                    inner.announcer.announce(Class::Info, "Link copied");
+                    inner.announcer.announce(Class::Chatter, "Link copied");
                 }
                 _ => inner
                     .announcer

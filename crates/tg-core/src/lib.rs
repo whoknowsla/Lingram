@@ -15,6 +15,7 @@ mod reducer;
 pub mod search;
 pub mod selection;
 pub mod session;
+pub mod settings;
 pub mod store;
 pub mod types;
 

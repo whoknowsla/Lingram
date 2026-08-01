@@ -11,9 +11,10 @@ use tg_core::types::{AuthState, ConnectionState};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
-use crate::{auth, chat_list, chat_view, focus, search};
+use crate::prefs::Prefs;
+use crate::{auth, chat_list, chat_view, focus, search, settings};
 
-pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
+pub fn build_window(app: &adw::Application, session: &Arc<Session>, prefs: &Prefs) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Lingram")
@@ -22,10 +23,12 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         .build();
 
     let announcer = Announcer::new(&window);
+    announcer.follow(prefs);
+    apply_appearance(prefs);
 
     // -- Main (post-auth) layout ------------------------------------------
     let gtk_window: gtk::Window = window.clone().upcast();
-    let chat_view = Rc::new(chat_view::build(session, &announcer, &gtk_window));
+    let chat_view = Rc::new(chat_view::build(session, &announcer, &gtk_window, prefs));
 
     let chats = {
         let chat_view = Rc::clone(&chat_view);
@@ -73,6 +76,51 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         .sidebar(&adw::NavigationPage::new(&sidebar_box, "Chats"))
         .content(&adw::NavigationPage::new(&chat_view.root, "Conversation"))
         .build();
+
+    // -- Tabs: Chats | Settings -------------------------------------------
+    // `adw::ViewStack` + `ViewSwitcher` give a real tab list to assistive
+    // technology (roles `tab list`/`tab`), and Ctrl+1 / Ctrl+2 reach them
+    // without hunting for the switcher.
+    let settings_view = settings::build(session, &announcer, prefs, &gtk_window);
+    let tabs = adw::ViewStack::new();
+    tabs.add_titled(&split, Some("chats"), "Chats");
+    tabs.add_titled(&settings_view.root, Some("settings"), "Settings");
+
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&tabs)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+    let switcher_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    switcher_bar.set_halign(gtk::Align::Center);
+    switcher_bar.set_margin_top(4);
+    switcher_bar.set_margin_bottom(4);
+    switcher_bar.append(&switcher);
+
+    let tabbed = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tabbed.append(&switcher_bar);
+    tabbed.append(&tabs);
+    tabs.set_vexpand(true);
+
+    {
+        let controller = gtk::EventControllerKey::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let tabs = tabs.clone();
+        let announcer_for_tabs = announcer.clone();
+        controller.connect_key_pressed(move |_, key, _, state| {
+            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let (name, spoken) = match key {
+                gtk::gdk::Key::_1 | gtk::gdk::Key::KP_1 => ("chats", "Chats"),
+                gtk::gdk::Key::_2 | gtk::gdk::Key::KP_2 => ("settings", "Settings"),
+                _ => return glib::Propagation::Proceed,
+            };
+            tabs.set_visible_child_name(name);
+            announcer_for_tabs.announce(Class::Urgent, spoken);
+            glib::Propagation::Stop
+        });
+        window.add_controller(controller);
+    }
 
     // -- Focus order -------------------------------------------------------
     // Each list is one tab stop; Tab cycles search → chat list → history →
@@ -150,17 +198,30 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
     // the first row as soon as there is one, and only while focus is still
     // sitting on the list: if the user has already typed into the search box
     // or opened a chat, leave them alone.
+    //
+    // GTK's own initial focus goes to the first focusable widget, which is
+    // the search box, so "nothing has really been chosen yet" also covers an
+    // empty search box — the reported symptom was landing in the search box
+    // with no way to arrow into the chats.
     {
         let chats_list = chats.list.clone();
+        let entry = search.entry.clone();
         let window_for_focus: gtk::Window = window.clone().upcast();
+        let announcer_for_focus = announcer.clone();
         chats.connect_populated(move || {
             let focused = gtk::prelude::GtkWindowExt::focus(&window_for_focus);
-            let on_the_list_itself = focused
-                .as_ref()
-                .map(|w| w == chats_list.upcast_ref::<gtk::Widget>())
-                .unwrap_or(true);
-            if on_the_list_itself {
-                focus::focus_list(&chats_list);
+            let claimable = match &focused {
+                None => true,
+                Some(widget) => {
+                    widget == chats_list.upcast_ref::<gtk::Widget>()
+                        || (widget == entry.upcast_ref::<gtk::Widget>() && entry.text().is_empty())
+                }
+            };
+            if claimable && focus::focus_list(&chats_list) {
+                // Say where focus went: at start-up the screen reader may
+                // still have been building its view of the window when the
+                // focus moved, and this is the event that settles it.
+                announcer_for_focus.announce(Class::Info, "Chat list");
             }
         });
     }
@@ -210,7 +271,7 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
                 EscapeAction::ClearSearch => {
                     search.reset();
                     focus::focus_list(&chats_list);
-                    announcer.announce(Class::Info, "Search cleared");
+                    announcer.announce(Class::Chatter, "Search cleared");
                     glib::Propagation::Stop
                 }
                 action => {
@@ -237,7 +298,7 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
     let auth_view = auth::build(session, &announcer);
     let outer = gtk::Stack::new();
     outer.add_named(&auth_view.root, Some("auth"));
-    outer.add_named(&split, Some("main"));
+    outer.add_named(&tabbed, Some("main"));
     window.set_content(Some(&outer));
 
     let mut auth_rx = session.auth_state();
@@ -317,4 +378,29 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
     ));
 
     window.present();
+}
+
+/// Applies the theme and text-size preferences, and keeps applying them as
+/// they change. The font scale is a CSS provider rather than a widget
+/// property so it reaches every message row, including ones built later.
+fn apply_appearance(prefs: &Prefs) {
+    let provider = gtk::CssProvider::new();
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    prefs.connect_changed(move |settings| {
+        adw::StyleManager::default().set_color_scheme(match settings.color_scheme {
+            tg_core::settings::ColorScheme::System => adw::ColorScheme::Default,
+            tg_core::settings::ColorScheme::Light => adw::ColorScheme::ForceLight,
+            tg_core::settings::ColorScheme::Dark => adw::ColorScheme::ForceDark,
+        });
+        provider.load_from_string(&format!(
+            "listbox row {{ font-size: {}%; }}",
+            (settings.font_scale * 100.0).round() as i64
+        ));
+    });
 }

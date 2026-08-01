@@ -270,6 +270,7 @@ pub struct User {
     pub id: UserId,
     pub first_name: String,
     pub last_name: String,
+    pub phone_number: String,
     pub kind: UserKind,
     pub is_online: bool,
 }
@@ -280,6 +281,7 @@ impl User {
             id: v["id"].as_i64().unwrap_or(0),
             first_name: v["first_name"].as_str().unwrap_or("").to_owned(),
             last_name: v["last_name"].as_str().unwrap_or("").to_owned(),
+            phone_number: v["phone_number"].as_str().unwrap_or("").to_owned(),
             kind: match v["type"]["@type"].as_str().unwrap_or("") {
                 "userTypeBot" => UserKind::Bot,
                 "userTypeDeleted" => UserKind::Deleted,

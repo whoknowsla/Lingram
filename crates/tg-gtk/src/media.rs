@@ -6,6 +6,13 @@
 //! player so the transport controls stay inside the accessible focus chain —
 //! a screen-reader user must be able to pause and seek without leaving the
 //! app.
+//!
+//! GStreamer decodes only what its installed plugins cover, and it reports
+//! that asynchronously: a file it cannot decode (AAC without `gst-libav`, for
+//! example) leaves a player that looks fine and does nothing. So every player
+//! here watches `MediaStream::error`, says what went wrong, and hands the
+//! file to the system's media player instead — and that escape hatch is also
+//! a permanent button, not only a failure path.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,7 +27,7 @@ use crate::announcer::{Announcer, Class};
 
 /// Position polling interval for the audio player. Slow enough not to fight
 /// the screen reader, fast enough for a usable slider.
-const TICK_MS: u32 = 500;
+const TICK_MS: u64 = 500;
 
 /// Downloads the message's media if needed and opens the right surface for
 /// it: a picture window, a video window, an audio player, or the system
@@ -78,22 +85,29 @@ pub fn open(
         match kind {
             MediaKind::Photo => present_photo(&parent, &title, path, &caption),
             MediaKind::Video | MediaKind::Animation | MediaKind::VideoNote => {
-                present_video(&parent, &title, path)
+                present_video(&parent, &announcer, &title, path)
             }
-            MediaKind::Audio | MediaKind::Voice => present_audio(&parent, &title, path),
-            MediaKind::Document => {
-                let uri = gio::File::for_path(path).uri();
-                if let Err(e) =
-                    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-                {
-                    tracing::warn!(error = %e, "opening document failed");
-                    announcer.announce(Class::Urgent, "No application can open this document");
-                } else {
-                    announcer.announce(Class::Info, "Opened in the default application");
-                }
-            }
+            MediaKind::Audio | MediaKind::Voice => present_audio(&parent, &announcer, &title, path),
+            MediaKind::Document => open_externally(path, &announcer),
         }
     });
+}
+
+/// Hands the file to whatever the desktop registered for it. This is the
+/// document path, the "Open in media player" button, and the fallback when
+/// GStreamer has no decoder for the format.
+fn open_externally(path: &str, announcer: &Announcer) {
+    let uri = gio::File::for_path(path).uri();
+    match gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+        Ok(()) => announcer.announce(Class::Chatter, "Opened in your default application"),
+        Err(e) => {
+            tracing::warn!(error = %e, "launching the default application failed");
+            announcer.announce(
+                Class::Urgent,
+                "No application on this system can open that file",
+            );
+        }
+    }
 }
 
 /// Copies the message's media out of TDLib's cache to a user-chosen path.
@@ -241,44 +255,46 @@ fn present_photo(parent: &gtk::Window, title: &str, path: &str, caption: &str) {
     picture.grab_focus();
 }
 
-fn present_video(parent: &gtk::Window, title: &str, path: &str) {
+fn present_video(parent: &gtk::Window, announcer: &Announcer, title: &str, path: &str) {
     let (window, content) = shell(parent, title);
 
-    let video = gtk::Video::for_filename(Some(path));
+    let media = gtk::MediaFile::for_filename(path);
+    let video = gtk::Video::new();
+    video.set_media_stream(Some(&media));
     video.set_vexpand(true);
     video.set_autoplay(true);
     video.update_property(&[gtk::accessible::Property::Label(title)]);
     content.append(&video);
 
+    content.append(&external_button(&window, announcer, path));
+    watch_for_failure(&media, &window, announcer, path);
+
     // Space toggles playback wherever focus sits inside the window; handled
     // in the capture phase so a focused control cannot also react to it.
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let stream_source = video.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if matches!(key, gtk::gdk::Key::space | gtk::gdk::Key::KP_Space) {
-            if let Some(stream) = stream_source.media_stream() {
-                if stream.is_playing() {
-                    stream.pause();
-                } else {
-                    stream.play();
-                }
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        media,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if matches!(key, gtk::gdk::Key::space | gtk::gdk::Key::KP_Space) {
+                toggle(&media);
+                return glib::Propagation::Stop;
             }
-            return glib::Propagation::Stop;
+            glib::Propagation::Proceed
         }
-        glib::Propagation::Proceed
-    });
+    ));
     window.add_controller(keys);
 
     window.connect_close_request(glib::clone!(
         #[weak]
-        video,
+        media,
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_| {
-            if let Some(stream) = video.media_stream() {
-                stream.pause();
-            }
+            media.pause();
             glib::Propagation::Proceed
         }
     ));
@@ -287,9 +303,9 @@ fn present_video(parent: &gtk::Window, title: &str, path: &str) {
     video.grab_focus();
 }
 
-fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
+fn present_audio(parent: &gtk::Window, announcer: &Announcer, title: &str, path: &str) {
     let (window, content) = shell(parent, title);
-    window.set_default_size(520, 200);
+    window.set_default_size(520, 240);
 
     let heading = gtk::Label::builder()
         .label(title)
@@ -302,14 +318,15 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
 
     let media = gtk::MediaFile::for_filename(path);
 
-    let play = gtk::Button::builder().label("Pause").build();
-    play.update_property(&[gtk::accessible::Property::Label("Pause")]);
+    let play = gtk::Button::builder().label("Play").build();
+    play.update_property(&[gtk::accessible::Property::Label("Play")]);
     content.append(&play);
 
     // A slider is the one control a screen reader already knows how to
     // announce and drive: Left/Right seek, and its value reads as a position.
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
     scale.set_draw_value(false);
+    scale.set_sensitive(false);
     scale.update_property(&[
         gtk::accessible::Property::Label("Position"),
         gtk::accessible::Property::Description("Left and Right seek, Space plays or pauses"),
@@ -317,31 +334,65 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
-        .label("0:00")
+        .label("Loading…")
         .xalign(0.0)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     content.append(&elapsed);
 
-    // Guards the slider against fighting its own periodic update.
-    let syncing = Rc::new(Cell::new(false));
+    content.append(&external_button(&window, announcer, path));
+    watch_for_failure(&media, &window, announcer, path);
 
-    play.connect_clicked(glib::clone!(
+    // The button follows the stream rather than predicting it: with
+    // GStreamer, `play()` can fail asynchronously, and a label that lies
+    // about the state is worse than no label.
+    media.connect_playing_notify(glib::clone!(
         #[weak]
-        media,
-        move |button| {
-            if media.is_playing() {
-                media.pause();
-                button.set_label("Play");
-                button.update_property(&[gtk::accessible::Property::Label("Play")]);
-            } else {
-                media.play();
-                button.set_label("Pause");
-                button.update_property(&[gtk::accessible::Property::Label("Pause")]);
+        play,
+        move |media| {
+            let label = if media.is_playing() { "Pause" } else { "Play" };
+            play.set_label(label);
+            play.update_property(&[gtk::accessible::Property::Label(label)]);
+        }
+    ));
+
+    // The slider can only be armed once the stream knows its duration, and
+    // only if the format is actually seekable.
+    media.connect_prepared_notify(glib::clone!(
+        #[weak]
+        scale,
+        #[weak]
+        elapsed,
+        #[strong]
+        announcer,
+        move |media| {
+            if !media.is_prepared() {
+                return;
+            }
+            let duration = media.duration() as f64 / 1_000_000.0;
+            if duration > 0.0 {
+                scale.set_range(0.0, duration);
+                scale.set_sensitive(media.is_seekable());
+                elapsed.set_label(&format!(
+                    "0:00 of {}",
+                    tg_summary::format_duration(duration as i64)
+                ));
+                announcer.announce(
+                    Class::Info,
+                    &format!("Playing, {}", tg_summary::format_duration(duration as i64)),
+                );
             }
         }
     ));
 
+    play.connect_clicked(glib::clone!(
+        #[weak]
+        media,
+        move |_| toggle(&media)
+    ));
+
+    // Guards the slider against fighting its own periodic update.
+    let syncing = Rc::new(Cell::new(false));
     scale.connect_change_value(glib::clone!(
         #[weak]
         media,
@@ -350,7 +401,7 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, _, value| {
-            if !syncing.get() {
+            if !syncing.get() && media.is_seekable() {
                 media.seek((value.max(0.0) * 1_000_000.0) as i64);
             }
             glib::Propagation::Proceed
@@ -358,7 +409,7 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
     ));
 
     let tick = glib::timeout_add_local(
-        std::time::Duration::from_millis(TICK_MS as u64),
+        std::time::Duration::from_millis(TICK_MS),
         glib::clone!(
             #[weak]
             media,
@@ -371,6 +422,9 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
             #[upgrade_or]
             glib::ControlFlow::Break,
             move || {
+                if !media.is_prepared() {
+                    return glib::ControlFlow::Continue;
+                }
                 let duration = media.duration() as f64 / 1_000_000.0;
                 let position = media.timestamp() as f64 / 1_000_000.0;
                 if duration > 0.0 && (scale.adjustment().upper() - duration).abs() > 0.5 {
@@ -393,12 +447,12 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(glib::clone!(
         #[weak]
-        play,
+        media,
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, _| {
             if matches!(key, gtk::gdk::Key::space | gtk::gdk::Key::KP_Space) {
-                play.emit_clicked();
+                toggle(&media);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -407,8 +461,10 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
     window.add_controller(keys);
 
     window.connect_close_request(glib::clone!(
-        #[strong]
+        #[weak]
         media,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_| {
             media.pause();
             glib::Propagation::Proceed
@@ -426,4 +482,61 @@ fn present_audio(parent: &gtk::Window, title: &str, path: &str) {
     media.play();
     window.present();
     play.grab_focus();
+}
+
+fn toggle(media: &gtk::MediaFile) {
+    if media.is_playing() {
+        media.pause();
+    } else {
+        media.play();
+    }
+}
+
+/// "Open in your media player" — always present, because GStreamer's plugin
+/// set decides what this app can decode and the user should never be stuck
+/// with a player that cannot play.
+fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .label("Open in your media player")
+        .halign(gtk::Align::Start)
+        .build();
+    button.update_property(&[gtk::accessible::Property::Label(
+        "Open in your media player",
+    )]);
+    let path = path.to_owned();
+    let announcer = announcer.clone();
+    let window = window.clone();
+    button.connect_clicked(move |_| {
+        open_externally(&path, &announcer);
+        window.close();
+    });
+    button
+}
+
+/// GStreamer reports a missing decoder asynchronously, long after `play()`
+/// returned successfully. Without this the window just sits there: a Pause
+/// button that does nothing and a slider that never moves.
+fn watch_for_failure(
+    media: &gtk::MediaFile,
+    window: &gtk::Window,
+    announcer: &Announcer,
+    path: &str,
+) {
+    let path = path.to_owned();
+    let announcer = announcer.clone();
+    let window = window.clone();
+    media.connect_error_notify(move |media| {
+        let Some(error) = media.error() else {
+            return;
+        };
+        tracing::warn!(error = %error, "media playback failed");
+        announcer.announce(
+            Class::Urgent,
+            &format!(
+                "This app cannot play that file: {error}. Opening it in your media player instead."
+            ),
+        );
+        window.close();
+        open_externally(&path, &announcer);
+    });
 }

@@ -33,13 +33,18 @@ ADRs); divergences are listed at the bottom.
 | Keyboard-only operation (Enter send, Shift/Ctrl+Enter newline, Up-to-edit, r/e/Delete/F5/Ctrl+C on rows, PageUp/Down composer↔history, Escape unwind, Ctrl+End jump to present) | Done | `tg-gtk/src/chat_view.rs` |
 | Orca accessibility (row narration via tg-summary, `gtk_accessible_announce`, Announcer policy matrix, focus-after-delete rule, draft-restored announcement, connection hysteresis) | Done | `tg-summary`, `tg-gtk/src/announcer.rs` |
 | Online state follows window focus | Done | `tg-gtk/src/{app,chat_view}.rs` |
+| Tabs (Chats / Settings) as a real AT-SPI tab list, Ctrl+1 / Ctrl+2 | Done | `tg-gtk/src/app.rs` |
+| Settings — profile, notifications per scope, privacy rules, blocked users, storage & network, devices | Done | `tg-core/src/settings.rs`, `tg-gtk/src/settings.rs` |
+| Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
+| Announcement verbosity tiers wired to the policy matrix | Done | `tg-gtk/src/announcer.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 
-Test suite: 81 unit tests across td-client/tg-core/tg-summary (window
+Test suite: 89 unit tests across td-client/tg-core/tg-summary (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
 event routing, narration order, the Escape ladder, service-message text,
 empty-title fallbacks, search sectioning and query normalization, media
-parsing and summaries, the action-menu gating matrix, selection bookkeeping).
+parsing and summaries, the action-menu gating matrix, selection bookkeeping,
+settings persistence and the notification/privacy round trips).
 `cargo clippy --workspace --all-targets` is warning-free.
 
 ## Accessibility invariants (learned from AT-SPI tree inspection)
@@ -88,7 +93,14 @@ silent, screen-reader-only regression, so they are stated here explicitly.
    state, so Orca announces "checked"/"not checked" itself; the visible check
    button is `Presentation` and outside the focus chain. The role is fixed at
    construction, which is why entering or leaving the mode rebuilds the rows.
-10. **The history list needs its key controller in the capture phase.**
+10. **The initial focus must be claimed after the list fills.** GTK gives
+    start-up focus to the first focusable widget — the search box — and the
+    chat list arrives seconds later over the network. Focus is therefore taken
+    when the first rows appear, and only if the user has not chosen otherwise
+    (an empty search box counts as "not chosen"), followed by an announcement
+    so a screen reader that was still building its view of the window sees the
+    landing.
+11. **The history list needs its key controller in the capture phase.**
     `gtk::ListBox` binds Space and Return to "activate the cursor row" as
     class-level bindings, which run before bubble-phase controllers — Space
     would open a message instead of ticking its check box.
@@ -170,6 +182,19 @@ artifacts.
     player, so the transport controls stay inside the accessible focus chain.
     Unigram's LibVLC stack and its streaming-from-partial-download path are
     Windows-specific and are not reproduced; files are played once complete.
+    GStreamer's plugin set therefore decides what plays in-app: a format it
+    cannot decode (AAC without `gst-libav`) reports an asynchronous error,
+    which every player watches for, announces, and answers by handing the
+    file to the system media player. That escape hatch is also a standing
+    button, not only a failure path. Unigram ships its own codec set and has
+    no equivalent problem.
+13. **Settings are a flat page of libadwaita rows**, not Unigram's nested
+    navigation of ~30 pages. One scroll with headed groups is fewer keystrokes
+    for a screen-reader user than a tree of sub-pages, and the rows
+    (`SwitchRow`, `ComboRow`, `EntryRow`) carry their own roles and states.
+    Privacy exceptions per person, themes/backgrounds, auto-download rules,
+    passcode, 2FA setup, proxies, folders, stickers and language packs are not
+    implemented — see the gaps below.
 
 ## Known gaps (next milestones)
 
@@ -179,6 +204,10 @@ artifacts.
   still one row per child.
 - Downloads screen, download progress announcements, streaming playback of a
   partially downloaded file.
+- Settings Unigram has and this does not: per-person privacy exceptions,
+  two-step verification and passcode, proxies, chat folders, themes and
+  backgrounds, auto-download rules, sticker and emoji sets, language packs,
+  auto-delete timers, power saving, web sessions.
 - Notifications (`tg-notify` crate not started; TDLib notification groups
   unconsumed).
 - Multi-account UI, folders, archive.

@@ -34,6 +34,7 @@ build environment instead (GitHub Actions secrets).
 
 | Key | Context | Action |
 |---|---|---|
+| Ctrl+1 / Ctrl+2 | anywhere | switch to the Chats or Settings tab |
 | Ctrl+F / Ctrl+K | anywhere | focus the search box (chats and @usernames) |
 | Down | search box | step into the results |
 | Tab / Shift+Tab | anywhere | move between search, chat list, history and composer — a list is one stop, not one per row |
@@ -64,6 +65,32 @@ messages in an audio player with a seek slider (Left/Right seek, Space plays
 and pauses, Escape closes). Documents open in the system's default
 application. Anything can be written to disk with "Save as…". Files are
 downloaded through TDLib on demand and verified to still exist before use.
+
+Playback uses GTK's GStreamer backend, so **what plays in-app depends on the
+GStreamer plugins installed**. MP3, Ogg/Opus, FLAC and WAV work with a base
+install; AAC (`.m4a`, most Telegram videos) needs `gst-libav`:
+
+```sh
+sudo pacman -S gst-libav        # Arch
+sudo apt install gstreamer1.0-libav   # Debian/Ubuntu
+```
+
+Without a decoder the player says so and hands the file to your system media
+player instead; every player also has an "Open in your media player" button.
+
+## Settings
+
+The second tab. Telegram settings are read from TDLib every time the tab is
+opened and written straight back: profile name, username and bio;
+notifications and message previews per scope; the privacy rules (last seen,
+profile photo, phone number, forwards, calls, invites, findable by phone,
+voice messages); blocked users; storage and network usage with cache
+clearing; active devices with individual and bulk logout.
+
+Local preferences live in `~/.local/share/lingram/settings.json`: sound cues,
+announcement verbosity (quiet / important / verbose), theme, message text
+size, whether Enter or Ctrl+Enter sends, and whether messages are marked read
+while you read them.
 
 ## Workspace
 

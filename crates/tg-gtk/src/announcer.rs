@@ -4,12 +4,15 @@
 //! `accessibility-observations.md §6`: every class has a coalescing window
 //! and a rate limit; duplicates within the window are dropped.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
+use tg_core::settings::Verbosity;
+
+use crate::prefs::Prefs;
 
 /// Announcement class → minimum interval between announcements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,8 +25,12 @@ pub enum Class {
     Incoming,
     /// Send failure / message deleted: assertive, immediate.
     Urgent,
-    /// Draft restored, jump results: polite, immediate but deduped.
+    /// Draft restored, jump results, state the user cannot otherwise see:
+    /// polite, immediate but deduped.
     Info,
+    /// Confirmations of something the user just did and can see the result of
+    /// ("Copied", "Selected"). Only spoken at the verbose tier.
+    Chatter,
 }
 
 impl Class {
@@ -33,7 +40,7 @@ impl Class {
             Class::NewBelow => Duration::from_secs(5),
             Class::Incoming => Duration::from_secs(2),
             Class::Urgent => Duration::ZERO,
-            Class::Info => Duration::from_millis(300),
+            Class::Info | Class::Chatter => Duration::from_millis(300),
         }
     }
 
@@ -42,6 +49,28 @@ impl Class {
             Class::Urgent => gtk::AccessibleAnnouncementPriority::High,
             _ => gtk::AccessibleAnnouncementPriority::Medium,
         }
+    }
+
+    /// The lowest verbosity tier at which this class is still spoken. The
+    /// matrix in `accessibility-observations.md §6` prescribes exactly this:
+    /// the default tier announces new messages, failures, jump results,
+    /// draft restore and connection loss — nothing else.
+    fn min_verbosity(self) -> Verbosity {
+        match self {
+            Class::Urgent => Verbosity::Quiet,
+            Class::Connection | Class::NewBelow | Class::Incoming | Class::Info => {
+                Verbosity::Important
+            }
+            Class::Chatter => Verbosity::Verbose,
+        }
+    }
+}
+
+fn tier(verbosity: Verbosity) -> u8 {
+    match verbosity {
+        Verbosity::Quiet => 0,
+        Verbosity::Important => 1,
+        Verbosity::Verbose => 2,
     }
 }
 
@@ -54,6 +83,7 @@ struct State {
 pub struct Announcer {
     widget: gtk::Widget,
     state: Rc<RefCell<State>>,
+    verbosity: Rc<Cell<Verbosity>>,
 }
 
 impl Announcer {
@@ -63,11 +93,22 @@ impl Announcer {
             state: Rc::new(RefCell::new(State {
                 last: HashMap::new(),
             })),
+            verbosity: Rc::new(Cell::new(Verbosity::default())),
         }
     }
 
-    /// Announces unless the class's rate limit or duplicate filter applies.
+    /// Follows the user's verbosity preference for as long as both live.
+    pub fn follow(&self, prefs: &Prefs) {
+        let verbosity = Rc::clone(&self.verbosity);
+        prefs.connect_changed(move |settings| verbosity.set(settings.verbosity));
+    }
+
+    /// Announces unless the verbosity tier, the class's rate limit, or the
+    /// duplicate filter applies.
     pub fn announce(&self, class: Class, message: &str) {
+        if tier(class.min_verbosity()) > tier(self.verbosity.get()) {
+            return;
+        }
         let now = Instant::now();
         {
             let mut state = self.state.borrow_mut();
