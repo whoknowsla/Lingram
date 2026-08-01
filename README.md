@@ -80,12 +80,20 @@ player instead; every player also has an "Open in your media player" button.
 
 ## Settings
 
-The second tab. Telegram settings are read from TDLib every time the tab is
-opened and written straight back: profile name, username and bio;
-notifications and message previews per scope; the privacy rules (last seen,
-profile photo, phone number, forwards, calls, invites, findable by phone,
-voice messages); blocked users; storage and network usage with cache
-clearing; active devices with individual and bulk logout.
+The second tab (Ctrl+2, or Shift+Tab out of the search box onto the tab
+list). Eight collapsed categories; Enter expands one in place and its values
+load from TDLib right then, because another device can change any of them.
+
+| Category | What is in it |
+|---|---|
+| Account | First and last name, username, bio, phone number, log out |
+| Notifications and sounds | Notifications, message preview and pinned-message alerts per chat type; the send/receive cues |
+| Privacy and security | Eight privacy rules with per-person "always allow"/"never allow" exceptions, two-step verification, blocked people |
+| Data and storage | Cache size and clearing, network use and reset, auto-download per network, default auto-delete timer, language, chat folders, sticker sets |
+| Devices and connections | Signed-in devices with individual and bulk logout, idle-device timeout, connected websites, proxies (SOCKS5/HTTP/MTProto) |
+| Appearance | Theme, message text size |
+| Accessibility and behaviour | Announcement verbosity, which key sends, mark-as-read while reading |
+| About | Version and where the settings file lives |
 
 Local preferences live in `~/.local/share/lingram/settings.json`: sound cues,
 announcement verbosity (quiet / important / verbose), theme, message text

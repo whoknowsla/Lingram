@@ -1,0 +1,233 @@
+//! Privacy and security: who can see what, per-person exceptions, two-step
+//! verification, blocked people.
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use glib::clone;
+use tg_core::account::{BlockedSender, PrivacyRule, PrivacySetting};
+
+use super::dialogs;
+use super::{button_row, category, on_expand, run, Ctx, DynamicRows};
+
+pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
+    let row = category(
+        "Privacy and security",
+        "Who can see you, exceptions, two-step verification, blocked people",
+    );
+
+    let labels: Vec<&str> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
+    let mut combos = Vec::new();
+    for setting in PrivacySetting::ALL {
+        let combo = adw::ComboRow::builder()
+            .title(setting.label())
+            .model(&gtk::StringList::new(&labels))
+            .build();
+        row.add_row(&combo);
+        combo.connect_selected_notify(clone!(
+            #[strong]
+            ctx,
+            move |combo| {
+                if ctx.syncing.get() {
+                    return;
+                }
+                let Some(base) = PrivacyRule::ALL.get(combo.selected() as usize).copied() else {
+                    return;
+                };
+                let ctx2 = Rc::clone(&ctx);
+                let combo = combo.clone();
+                run(&ctx, "Privacy updated", async move {
+                    // Read first: the per-person exceptions another device set
+                    // must survive a change to the broad answer.
+                    let mut rules = ctx2
+                        .session
+                        .privacy_rules(setting)
+                        .await
+                        .unwrap_or_default();
+                    rules.base = base;
+                    let result = ctx2.session.set_privacy_rules(setting, &rules).await;
+                    if result.is_ok() {
+                        combo.set_subtitle(&rules.describe());
+                    }
+                    result
+                });
+            }
+        ));
+
+        // Exceptions live one row below the answer they modify.
+        let (always_row, always) = button_row(
+            &format!("{} — always allow", setting.label()),
+            "People who can see it whatever the answer above says",
+            "Choose…",
+        );
+        let (never_row, never) = button_row(
+            &format!("{} — never allow", setting.label()),
+            "People who can never see it",
+            "Choose…",
+        );
+        row.add_row(&always_row);
+        row.add_row(&never_row);
+
+        for (button, allow) in [(&always, true), (&never, false)] {
+            button.connect_clicked(clone!(
+                #[strong]
+                ctx,
+                #[weak]
+                combo,
+                move |_| {
+                    let ctx = Rc::clone(&ctx);
+                    glib::spawn_future_local(async move {
+                        let rules = ctx.session.privacy_rules(setting).await.unwrap_or_default();
+                        let selected = if allow {
+                            rules.allowed_users.clone()
+                        } else {
+                            rules.restricted_users.clone()
+                        };
+                        let title = if allow { "Always allow" } else { "Never allow" };
+                        let ctx2 = Rc::clone(&ctx);
+                        dialogs::pick_users(&ctx, title, selected, move |chosen| {
+                            let ctx3 = Rc::clone(&ctx2);
+                            let mut rules = rules.clone();
+                            if allow {
+                                rules.allowed_users = chosen;
+                            } else {
+                                rules.restricted_users = chosen;
+                            }
+                            let combo = combo.clone();
+                            run(&ctx2, "Exceptions updated", async move {
+                                let result = ctx3.session.set_privacy_rules(setting, &rules).await;
+                                if result.is_ok() {
+                                    combo.set_subtitle(&rules.describe());
+                                }
+                                result
+                            });
+                        });
+                    });
+                }
+            ));
+        }
+        combos.push((setting, combo));
+    }
+
+    // -- Two-step verification --------------------------------------------
+    let (password_row, password_button) =
+        button_row("Two-step verification", "Reading…", "Change…");
+    row.add_row(&password_row);
+
+    // -- Blocked people ----------------------------------------------------
+    let blocked_header = super::action_row("Blocked people", "Reading…");
+    row.add_row(&blocked_header);
+    let blocked_rows = Rc::new(DynamicRows::default());
+
+    let reload = {
+        let ctx = Rc::clone(ctx);
+        let row = row.clone();
+        let blocked_rows = Rc::clone(&blocked_rows);
+        let password_row = password_row.clone();
+        let blocked_header = blocked_header.clone();
+        move || {
+            for (setting, combo) in combos.clone() {
+                let ctx = Rc::clone(&ctx);
+                glib::spawn_future_local(async move {
+                    let Ok(rules) = ctx.session.privacy_rules(setting).await else {
+                        return;
+                    };
+                    let index = PrivacyRule::ALL
+                        .iter()
+                        .position(|r| *r == rules.base)
+                        .unwrap_or(0) as u32;
+                    ctx.quietly(|| {
+                        combo.set_selected(index);
+                        combo.set_subtitle(&rules.describe());
+                    });
+                });
+            }
+
+            let ctx_password = Rc::clone(&ctx);
+            let password_row = password_row.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(state) = ctx_password.session.password_state().await {
+                    password_row.set_subtitle(&state.describe());
+                }
+            });
+
+            let ctx_blocked = Rc::clone(&ctx);
+            let row = row.clone();
+            let blocked_rows = Rc::clone(&blocked_rows);
+            let blocked_header = blocked_header.clone();
+            glib::spawn_future_local(async move {
+                let Ok(senders) = ctx_blocked.session.blocked_senders().await else {
+                    return;
+                };
+                blocked_rows.clear(&row);
+                blocked_header.set_subtitle(&match senders.len() {
+                    0 => "Nobody is blocked".to_owned(),
+                    1 => "1 person".to_owned(),
+                    n => format!("{n} people"),
+                });
+                for sender in senders {
+                    let entry = blocked_row(&ctx_blocked, &sender).await;
+                    blocked_rows.add(&row, &entry);
+                }
+            });
+        }
+    };
+
+    password_button.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        move |_| {
+            let ctx = Rc::clone(&ctx);
+            glib::spawn_future_local(async move {
+                let has_password = ctx
+                    .session
+                    .password_state()
+                    .await
+                    .map(|state| state.has_password)
+                    .unwrap_or(false);
+                let ctx2 = Rc::clone(&ctx);
+                dialogs::two_step(&ctx, has_password, move || {
+                    // Refresh the subtitle from the server, not from what we
+                    // think we just did.
+                    let ctx3 = Rc::clone(&ctx2);
+                    glib::spawn_future_local(async move {
+                        let _ = ctx3.session.password_state().await;
+                    });
+                });
+            });
+        }
+    ));
+
+    on_expand(&row, reload);
+    row
+}
+
+async fn blocked_row(ctx: &Rc<Ctx>, sender: &BlockedSender) -> adw::ActionRow {
+    let name = if sender.user_id != 0 {
+        ctx.session
+            .store
+            .user(sender.user_id)
+            .map(|u| u.full_name())
+            .unwrap_or_else(|| format!("User {}", sender.user_id))
+    } else {
+        ctx.session
+            .get_chat(sender.chat_id)
+            .await
+            .map(|c| c.title)
+            .unwrap_or_else(|_| format!("Chat {}", sender.chat_id))
+    };
+    let (row, button) = button_row(&name, "Blocked", "Unblock");
+    let sender = sender.clone();
+    button.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        move |_| {
+            let ctx2 = Rc::clone(&ctx);
+            let sender = sender.clone();
+            run(&ctx, "Unblocked", async move {
+                ctx2.session.unblock_sender(&sender).await
+            });
+        }
+    ));
+    row
+}

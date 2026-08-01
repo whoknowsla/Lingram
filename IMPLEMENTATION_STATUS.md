@@ -34,7 +34,8 @@ ADRs); divergences are listed at the bottom.
 | Orca accessibility (row narration via tg-summary, `gtk_accessible_announce`, Announcer policy matrix, focus-after-delete rule, draft-restored announcement, connection hysteresis) | Done | `tg-summary`, `tg-gtk/src/announcer.rs` |
 | Online state follows window focus | Done | `tg-gtk/src/{app,chat_view}.rs` |
 | Tabs (Chats / Settings) as a real AT-SPI tab list, Ctrl+1 / Ctrl+2 | Done | `tg-gtk/src/app.rs` |
-| Settings — profile, notifications per scope, privacy rules, blocked users, storage & network, devices | Done | `tg-core/src/settings.rs`, `tg-gtk/src/settings.rs` |
+| Settings as eight expandable categories, loaded from TDLib on open | Done | `tg-gtk/src/settings/` |
+| Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, language, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
 | Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
 | Announcement verbosity tiers wired to the policy matrix | Done | `tg-gtk/src/announcer.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
@@ -188,13 +189,20 @@ artifacts.
     file to the system media player. That escape hatch is also a standing
     button, not only a failure path. Unigram ships its own codec set and has
     no equivalent problem.
-13. **Settings are a flat page of libadwaita rows**, not Unigram's nested
-    navigation of ~30 pages. One scroll with headed groups is fewer keystrokes
-    for a screen-reader user than a tree of sub-pages, and the rows
-    (`SwitchRow`, `ComboRow`, `EntryRow`) carry their own roles and states.
-    Privacy exceptions per person, themes/backgrounds, auto-download rules,
-    passcode, 2FA setup, proxies, folders, stickers and language packs are not
-    implemented — see the gaps below.
+13. **Settings are eight expandable categories on one page**, not Unigram's
+    nested navigation of ~30 sub-pages: one list to arrow through, Enter to
+    open a category in place, no going back. The category header is a
+    `gtk::Expander` rather than `adw::ExpanderRow` — the libadwaita row puts
+    two expandable nodes with the same name in the accessibility tree (its
+    outer row and its inner header), which breaks the one-node-per-row
+    invariant; a plain expander is a single node with an expanded state.
+    Inside a category the rows are still libadwaita rows, which carry their
+    own labels, roles and states.
+14. **Privacy exceptions are read-modify-write, and order matters.** TDLib
+    evaluates its privacy rule list in order, so the per-person exceptions are
+    written before the catch-all; the reverse order leaves every exception
+    dead. Changing the broad answer re-reads the current rules first, so
+    exceptions set on another device survive.
 
 ## Known gaps (next milestones)
 
@@ -204,10 +212,16 @@ artifacts.
   still one row per child.
 - Downloads screen, download progress announcements, streaming playback of a
   partially downloaded file.
-- Settings Unigram has and this does not: per-person privacy exceptions,
-  two-step verification and passcode, proxies, chat folders, themes and
-  backgrounds, auto-download rules, sticker and emoji sets, language packs,
-  auto-delete timers, power saving, web sessions.
+- Settings Unigram has and this deliberately does not:
+  - **Passcode / passkeys** — Unigram's are Windows Hello-backed. A local app
+    lock needs a vetted KDF dependency and a lock-screen surface; not started.
+  - **Themes and backgrounds** — this client renders text rows, not bubbles on
+    a wallpaper, so `setBackground` would change nothing visible. Light/dark
+    and text size are under Appearance.
+  - **Power saving** — Unigram's setting throttles animations and autoplay;
+    neither exists here.
+  - Chat folders can be created and deleted but not edited, and the chat list
+    does not yet switch between them.
 - Notifications (`tg-notify` crate not started; TDLib notification groups
   unconsumed).
 - Multi-account UI, folders, archive.

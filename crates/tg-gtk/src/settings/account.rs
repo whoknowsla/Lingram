@@ -1,0 +1,163 @@
+//! Account category: the profile other people see, plus logging out.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use glib::clone;
+
+use super::{category, on_expand, run, Ctx};
+
+pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
+    let row = category("Account", "Your name, username, bio and phone number");
+
+    let first = adw::EntryRow::builder()
+        .title("First name")
+        .show_apply_button(true)
+        .build();
+    let last = adw::EntryRow::builder()
+        .title("Last name")
+        .show_apply_button(true)
+        .build();
+    let username = adw::EntryRow::builder()
+        .title("Username")
+        .show_apply_button(true)
+        .build();
+    let bio = adw::EntryRow::builder()
+        .title("Bio")
+        .show_apply_button(true)
+        .build();
+    let phone = super::action_row("Phone number", "—");
+
+    for entry in [&first, &last, &username, &bio] {
+        row.add_row(entry);
+    }
+    row.add_row(&phone);
+
+    // Name is one TDLib call for both halves, so either apply sends both.
+    for entry in [&first, &last] {
+        entry.connect_apply(clone!(
+            #[strong]
+            ctx,
+            #[weak]
+            first,
+            #[weak]
+            last,
+            move |_| {
+                if ctx.syncing.get() {
+                    return;
+                }
+                let (first_name, last_name) = (first.text().to_string(), last.text().to_string());
+                let session = Arc::clone(&ctx.session);
+                run(&ctx, "Name updated", async move {
+                    session.set_name(&first_name, &last_name).await
+                });
+            }
+        ));
+    }
+
+    username.connect_apply(clone!(
+        #[strong]
+        ctx,
+        move |entry| {
+            if ctx.syncing.get() {
+                return;
+            }
+            let value = entry.text().trim().trim_start_matches('@').to_owned();
+            let session = Arc::clone(&ctx.session);
+            run(&ctx, "Username updated", async move {
+                session.set_username(&value).await
+            });
+        }
+    ));
+
+    bio.connect_apply(clone!(
+        #[strong]
+        ctx,
+        move |entry| {
+            if ctx.syncing.get() {
+                return;
+            }
+            let value = entry.text().to_string();
+            let session = Arc::clone(&ctx.session);
+            run(
+                &ctx,
+                "Bio updated",
+                async move { session.set_bio(&value).await },
+            );
+        }
+    ));
+
+    let (logout_row, logout) = super::destructive_button_row(
+        "Log out",
+        "Ends this session and erases the local database",
+        "Log out",
+    );
+    row.add_row(&logout_row);
+    logout.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        move |_| {
+            let ctx = Rc::clone(&ctx);
+            glib::spawn_future_local(async move {
+                if super::confirm(
+                    &ctx,
+                    "Log out?",
+                    "You will need the login code again to come back.",
+                    "Log out",
+                )
+                .await
+                {
+                    ctx.session.logout();
+                }
+            });
+        }
+    ));
+
+    on_expand(
+        &row,
+        clone!(
+            #[strong]
+            ctx,
+            #[weak]
+            first,
+            #[weak]
+            last,
+            #[weak]
+            username,
+            #[weak]
+            bio,
+            #[weak]
+            phone,
+            move || {
+                let ctx = Rc::clone(&ctx);
+                let (first, last, username, bio, phone) = (
+                    first.clone(),
+                    last.clone(),
+                    username.clone(),
+                    bio.clone(),
+                    phone.clone(),
+                );
+                glib::spawn_future_local(async move {
+                    let Ok((me, bio_text, username_text)) = ctx.session.get_my_profile().await
+                    else {
+                        return;
+                    };
+                    ctx.quietly(|| {
+                        first.set_text(&me.first_name);
+                        last.set_text(&me.last_name);
+                        username.set_text(&username_text);
+                        bio.set_text(&bio_text);
+                        phone.set_subtitle(if me.phone_number.is_empty() {
+                            "—"
+                        } else {
+                            me.phone_number.as_str()
+                        });
+                    });
+                });
+            }
+        ),
+    );
+
+    row
+}
