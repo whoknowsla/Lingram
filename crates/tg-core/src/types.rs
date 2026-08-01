@@ -10,6 +10,7 @@ use serde_json::Value;
 pub type ChatId = i64;
 pub type MessageId = i64;
 pub type UserId = i64;
+pub type FileId = i32;
 
 fn i64_field(v: &Value, key: &str) -> i64 {
     match &v[key] {
@@ -339,11 +340,127 @@ pub enum SendingState {
     Failed { error: String, can_retry: bool },
 }
 
+/// A TDLib file as the UI needs it. Files are identified by `id`; the local
+/// path is only meaningful once `is_downloading_completed` is set, and even
+/// then must be re-verified before use (`subsystem-media-files.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileRef {
+    pub id: FileId,
+    /// Known size, or 0 while unknown (then `expected_size` is the estimate).
+    pub size: i64,
+    pub expected_size: i64,
+    pub local_path: String,
+    pub is_downloading_completed: bool,
+    pub downloaded_size: i64,
+}
+
+impl FileRef {
+    pub fn parse(v: &Value) -> FileRef {
+        FileRef {
+            id: v["id"].as_i64().unwrap_or(0) as FileId,
+            size: i64_field(v, "size"),
+            expected_size: i64_field(v, "expected_size"),
+            local_path: v["local"]["path"].as_str().unwrap_or("").to_owned(),
+            is_downloading_completed: v["local"]["is_downloading_completed"]
+                .as_bool()
+                .unwrap_or(false),
+            downloaded_size: i64_field(&v["local"], "downloaded_size"),
+        }
+    }
+
+    /// Best known byte size (TDLib reports `expected_size` until the real one
+    /// is known).
+    pub fn best_size(&self) -> i64 {
+        if self.size > 0 {
+            self.size
+        } else {
+            self.expected_size
+        }
+    }
+
+    /// A path that can be handed to a player/viewer right now.
+    pub fn ready_path(&self) -> Option<&str> {
+        (self.is_downloading_completed && !self.local_path.is_empty())
+            .then_some(self.local_path.as_str())
+    }
+}
+
+/// What a media message can be opened as. Drives the viewer/player choice and
+/// the wording of the "open" action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Photo,
+    Video,
+    Animation,
+    Audio,
+    Voice,
+    VideoNote,
+    Document,
+}
+
+impl MediaKind {
+    /// Verb used in menus and announcements ("Open photo", "Play voice
+    /// message").
+    pub fn open_label(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "Open photo",
+            MediaKind::Video => "Play video",
+            MediaKind::Animation => "Play GIF",
+            MediaKind::Audio => "Play music",
+            MediaKind::Voice => "Play voice message",
+            MediaKind::VideoNote => "Play round message",
+            MediaKind::Document => "Open document",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageContent {
     Text(FormattedText),
+    Photo {
+        caption: String,
+        file: FileRef,
+    },
+    Video {
+        caption: String,
+        file: FileRef,
+        duration: i64,
+        file_name: String,
+    },
+    Animation {
+        caption: String,
+        file: FileRef,
+        duration: i64,
+    },
+    Audio {
+        caption: String,
+        file: FileRef,
+        duration: i64,
+        /// Track title, falling back to the file name.
+        title: String,
+        performer: String,
+    },
+    VoiceNote {
+        caption: String,
+        file: FileRef,
+        duration: i64,
+        is_listened: bool,
+    },
+    VideoNote {
+        file: FileRef,
+        duration: i64,
+        is_listened: bool,
+    },
+    Document {
+        caption: String,
+        file: FileRef,
+        file_name: String,
+    },
+    Sticker {
+        emoji: String,
+    },
     /// Any content this milestone does not render. `kind` is a human label
-    /// derived from the TDLib constructor ("Photo", "Video"…), `caption` the
+    /// derived from the TDLib constructor ("Poll", "Contact"…), `caption` the
     /// attached caption text when present.
     Other {
         kind: String,
@@ -358,16 +475,136 @@ pub enum MessageContent {
 impl MessageContent {
     pub fn parse(v: &Value) -> MessageContent {
         let type_name = v["@type"].as_str().unwrap_or("");
+        let caption = || v["caption"]["text"].as_str().unwrap_or("").to_owned();
         match type_name {
             "messageText" => MessageContent::Text(FormattedText::parse(&v["text"])),
+            "messagePhoto" => MessageContent::Photo {
+                caption: caption(),
+                file: largest_photo_file(&v["photo"]),
+            },
+            "messageVideo" => MessageContent::Video {
+                caption: caption(),
+                file: FileRef::parse(&v["video"]["video"]),
+                duration: v["video"]["duration"].as_i64().unwrap_or(0),
+                file_name: v["video"]["file_name"].as_str().unwrap_or("").to_owned(),
+            },
+            "messageAnimation" => MessageContent::Animation {
+                caption: caption(),
+                file: FileRef::parse(&v["animation"]["animation"]),
+                duration: v["animation"]["duration"].as_i64().unwrap_or(0),
+            },
+            "messageAudio" => {
+                let audio = &v["audio"];
+                let title = audio["title"].as_str().unwrap_or("");
+                let file_name = audio["file_name"].as_str().unwrap_or("");
+                MessageContent::Audio {
+                    caption: caption(),
+                    file: FileRef::parse(&audio["audio"]),
+                    duration: audio["duration"].as_i64().unwrap_or(0),
+                    title: if title.is_empty() { file_name } else { title }.to_owned(),
+                    performer: audio["performer"].as_str().unwrap_or("").to_owned(),
+                }
+            }
+            "messageVoiceNote" => MessageContent::VoiceNote {
+                caption: caption(),
+                file: FileRef::parse(&v["voice_note"]["voice"]),
+                duration: v["voice_note"]["duration"].as_i64().unwrap_or(0),
+                is_listened: v["is_listened"].as_bool().unwrap_or(false),
+            },
+            "messageVideoNote" => MessageContent::VideoNote {
+                file: FileRef::parse(&v["video_note"]["video"]),
+                duration: v["video_note"]["duration"].as_i64().unwrap_or(0),
+                is_listened: v["is_listened"].as_bool().unwrap_or(false),
+            },
+            "messageDocument" => MessageContent::Document {
+                caption: caption(),
+                file: FileRef::parse(&v["document"]["document"]),
+                file_name: v["document"]["file_name"].as_str().unwrap_or("").to_owned(),
+            },
+            "messageSticker" => MessageContent::Sticker {
+                emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
+            },
             "messageUnsupported" => MessageContent::Unsupported,
             _ if is_service_content(type_name) => MessageContent::Service(service_text(v)),
             other => MessageContent::Other {
                 kind: content_kind_label(other).to_owned(),
-                caption: v["caption"]["text"].as_str().unwrap_or("").to_owned(),
+                caption: caption(),
             },
         }
     }
+
+    /// The attached caption, empty when the content carries none.
+    pub fn caption(&self) -> &str {
+        match self {
+            MessageContent::Photo { caption, .. }
+            | MessageContent::Video { caption, .. }
+            | MessageContent::Animation { caption, .. }
+            | MessageContent::Audio { caption, .. }
+            | MessageContent::VoiceNote { caption, .. }
+            | MessageContent::Document { caption, .. }
+            | MessageContent::Other { caption, .. } => caption,
+            _ => "",
+        }
+    }
+
+    /// The playable/viewable file and how to present it, when there is one.
+    pub fn media(&self) -> Option<(MediaKind, &FileRef)> {
+        match self {
+            MessageContent::Photo { file, .. } => Some((MediaKind::Photo, file)),
+            MessageContent::Video { file, .. } => Some((MediaKind::Video, file)),
+            MessageContent::Animation { file, .. } => Some((MediaKind::Animation, file)),
+            MessageContent::Audio { file, .. } => Some((MediaKind::Audio, file)),
+            MessageContent::VoiceNote { file, .. } => Some((MediaKind::Voice, file)),
+            MessageContent::VideoNote { file, .. } => Some((MediaKind::VideoNote, file)),
+            MessageContent::Document { file, .. } => Some((MediaKind::Document, file)),
+            _ => None,
+        }
+    }
+
+    /// Name to propose when saving the media to disk.
+    pub fn suggested_file_name(&self) -> String {
+        let named = match self {
+            MessageContent::Video { file_name, .. }
+            | MessageContent::Document { file_name, .. } => file_name.as_str(),
+            MessageContent::Audio { title, .. } => title.as_str(),
+            _ => "",
+        };
+        if !named.is_empty() {
+            return named.to_owned();
+        }
+        // Fall back to whatever TDLib named the cached file.
+        if let Some((kind, file)) = self.media() {
+            if let Some(name) = std::path::Path::new(&file.local_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+            {
+                if !name.is_empty() {
+                    return name.to_owned();
+                }
+            }
+            return match kind {
+                MediaKind::Photo => "photo.jpg",
+                MediaKind::Video => "video.mp4",
+                MediaKind::Animation => "animation.mp4",
+                MediaKind::Audio => "audio.mp3",
+                MediaKind::Voice => "voice.oga",
+                MediaKind::VideoNote => "round.mp4",
+                MediaKind::Document => "document",
+            }
+            .to_owned();
+        }
+        "file".to_owned()
+    }
+}
+
+/// TDLib orders `photo.sizes` smallest-first; the last entry is the best
+/// quality available and the one a viewer should open.
+fn largest_photo_file(photo: &Value) -> FileRef {
+    photo["sizes"]
+        .as_array()
+        .and_then(|sizes| sizes.last())
+        .map(|s| FileRef::parse(&s["photo"]))
+        .unwrap_or_default()
 }
 
 /// Human text for service events, the counterpart of Unigram's
@@ -514,6 +751,7 @@ pub struct Message {
     pub edit_date: i64,
     pub is_outgoing: bool,
     pub is_channel_post: bool,
+    pub is_pinned: bool,
     pub reply_to: Option<ReplyTo>,
     pub sending_state: SendingState,
     pub content: MessageContent,
@@ -569,6 +807,7 @@ impl Message {
             edit_date: v["edit_date"].as_i64().unwrap_or(0),
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
             is_channel_post: v["is_channel_post"].as_bool().unwrap_or(false),
+            is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
             reply_to,
             sending_state,
             content: MessageContent::parse(&v["content"]),
@@ -653,26 +892,35 @@ impl Draft {
 
 /// Per-message action permissions (TDLib `messageProperties`). Fetched on
 /// demand — never hardcode business rules (design-lessons.md).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageProperties {
     pub can_be_edited: bool,
     pub can_be_deleted_only_for_self: bool,
     pub can_be_deleted_for_all_users: bool,
     pub can_be_replied: bool,
+    pub can_be_forwarded: bool,
+    pub can_be_pinned: bool,
+    pub can_be_saved: bool,
+    pub can_get_link: bool,
 }
 
 impl MessageProperties {
     pub fn parse(v: &Value) -> MessageProperties {
+        let flag = |key: &str| v[key].as_bool().unwrap_or(false);
         MessageProperties {
-            can_be_edited: v["can_be_edited"].as_bool().unwrap_or(false),
-            can_be_deleted_only_for_self: v["can_be_deleted_only_for_self"]
-                .as_bool()
-                .unwrap_or(false),
-            can_be_deleted_for_all_users: v["can_be_deleted_for_all_users"]
-                .as_bool()
-                .unwrap_or(false),
-            can_be_replied: v["can_be_replied"].as_bool().unwrap_or(false),
+            can_be_edited: flag("can_be_edited"),
+            can_be_deleted_only_for_self: flag("can_be_deleted_only_for_self"),
+            can_be_deleted_for_all_users: flag("can_be_deleted_for_all_users"),
+            can_be_replied: flag("can_be_replied"),
+            can_be_forwarded: flag("can_be_forwarded"),
+            can_be_pinned: flag("can_be_pinned"),
+            can_be_saved: flag("can_be_saved"),
+            can_get_link: flag("can_get_link"),
         }
+    }
+
+    pub fn can_be_deleted(&self) -> bool {
+        self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
     }
 }
 
@@ -743,11 +991,11 @@ mod tests {
 
     #[test]
     fn message_content_fallbacks() {
-        let photo = serde_json::json!({"@type": "messagePhoto", "caption": {"text": "hi"}});
+        let poll = serde_json::json!({"@type": "messagePoll", "caption": {"text": "hi"}});
         assert_eq!(
-            MessageContent::parse(&photo),
+            MessageContent::parse(&poll),
             MessageContent::Other {
-                kind: "Photo".into(),
+                kind: "Poll".into(),
                 caption: "hi".into()
             }
         );
@@ -756,6 +1004,78 @@ mod tests {
             MessageContent::parse(&unsupported),
             MessageContent::Unsupported
         );
+    }
+
+    #[test]
+    fn photo_takes_the_largest_size() {
+        let photo = serde_json::json!({
+            "@type": "messagePhoto",
+            "caption": {"text": "beach"},
+            "photo": {"sizes": [
+                {"type": "s", "photo": {"id": 10, "size": 900,
+                    "local": {"path": "", "is_downloading_completed": false}}},
+                {"type": "y", "photo": {"id": 11, "size": 90000,
+                    "local": {"path": "/cache/big.jpg", "is_downloading_completed": true}}},
+            ]}
+        });
+        let content = MessageContent::parse(&photo);
+        let (kind, file) = content.media().expect("photo has a file");
+        assert_eq!(kind, MediaKind::Photo);
+        assert_eq!(file.id, 11);
+        assert_eq!(file.ready_path(), Some("/cache/big.jpg"));
+        assert_eq!(content.caption(), "beach");
+    }
+
+    #[test]
+    fn voice_note_carries_listened_state_and_duration() {
+        let voice = serde_json::json!({
+            "@type": "messageVoiceNote",
+            "is_listened": false,
+            "voice_note": {
+                "duration": 7,
+                "voice": {"id": 3, "expected_size": 4096,
+                    "local": {"path": "", "is_downloading_completed": false}}
+            }
+        });
+        assert_eq!(
+            MessageContent::parse(&voice),
+            MessageContent::VoiceNote {
+                caption: String::new(),
+                file: FileRef {
+                    id: 3,
+                    size: 0,
+                    expected_size: 4096,
+                    local_path: String::new(),
+                    is_downloading_completed: false,
+                    downloaded_size: 0,
+                },
+                duration: 7,
+                is_listened: false,
+            }
+        );
+    }
+
+    #[test]
+    fn suggested_file_name_prefers_the_real_name() {
+        let document = MessageContent::Document {
+            caption: String::new(),
+            file: FileRef {
+                local_path: "/cache/documents/abc.tmp".into(),
+                ..FileRef::default()
+            },
+            file_name: "report.pdf".into(),
+        };
+        assert_eq!(document.suggested_file_name(), "report.pdf");
+
+        // No declared name: fall back to TDLib's cached file name.
+        let photo = MessageContent::Photo {
+            caption: String::new(),
+            file: FileRef {
+                local_path: "/cache/photos/12_34.jpg".into(),
+                ..FileRef::default()
+            },
+        };
+        assert_eq!(photo.suggested_file_name(), "12_34.jpg");
     }
 
     #[test]

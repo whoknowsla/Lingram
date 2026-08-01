@@ -10,6 +10,9 @@ mod auth;
 mod chat_list;
 mod chat_view;
 mod focus;
+mod forward;
+mod media;
+mod menu;
 mod search;
 mod sounds;
 

@@ -14,17 +14,24 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use glib::clone;
+use tg_core::actions::{
+    message_menu, selection_menu, MenuEntry, MessageAction, MessageContext, SelectionAction,
+    SelectionContext,
+};
 use tg_core::composer::{Composer, ComposerHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
 use tg_core::history::Row;
 use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::loader::{HistoryLoader, HistoryRequest, PAGE_SIZE};
-use tg_core::types::{Chat, ChatId, Draft, Message, MessageId, SendingState};
+use tg_core::selection::Selection;
+use tg_core::types::{Chat, ChatId, Draft, Message, MessageId, MessageProperties, SendingState};
 use tg_core::Session;
 use tg_summary::MessageRowFacts;
 
 use crate::announcer::{Announcer, Class};
+use crate::menu::{Anchor, MenuItem, MenuLine};
 use crate::sounds::{Effect, Sounds};
+use crate::{forward, media, menu};
 
 /// Edge threshold for triggering older/newer loads (Unigram's base 800 px).
 const LOAD_THRESHOLD_PX: f64 = 800.0;
@@ -66,10 +73,12 @@ struct Inner {
     on_close: RefCell<Option<Rc<dyn Fn()>>>,
     /// Unseen count while reading history (newest slice not loaded).
     unseen_below: Cell<u32>,
-    /// A modal dialog is up and owns Escape.
+    /// A modal dialog or context menu is up and owns Escape.
     dialog_open: Cell<bool>,
     /// Suppress draft mirroring while the app itself writes the buffer.
     programmatic_edit: Cell<bool>,
+    /// Multi-select state (`interaction-invariants.md §9`).
+    selection: RefCell<Selection>,
 }
 
 pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatView {
@@ -156,11 +165,13 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         dialog_open: Cell::new(false),
         unseen_below: Cell::new(0),
         programmatic_edit: Cell::new(false),
+        selection: RefCell::new(Selection::default()),
     });
 
     wire_scrolling(&inner);
     wire_composer(&inner);
     wire_history_keys(&inner);
+    wire_context_menu(&inner);
     wire_focus_rescan(&inner);
 
     ChatView {
@@ -240,6 +251,7 @@ fn close_view(inner: &Rc<Inner>) {
     *inner.composer.borrow_mut() = Composer::new();
     inner.keys.borrow_mut().clear();
     inner.replies_stack.borrow_mut().clear();
+    inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
     while let Some(child) = inner.list.first_child() {
         inner.list.remove(&child);
@@ -295,6 +307,7 @@ fn open_chat(inner: &Rc<Inner>, chat_id: ChatId) {
     *inner.composer.borrow_mut() = Composer::new();
     inner.keys.borrow_mut().clear();
     inner.replies_stack.borrow_mut().clear();
+    inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
     while let Some(child) = inner.list.first_child() {
         inner.list.remove(&child);
@@ -388,6 +401,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
         } if ev_chat == chat_id => match change {
             HistoryChange::NewMessage(id) => on_new_message(inner, id),
             HistoryChange::SendSucceeded { old_id, new_id } => {
+                inner.selection.borrow_mut().rename(old_id, new_id);
                 if let Some(message) = inner.session.cached_message(chat_id, new_id) {
                     let replaced = inner
                         .loader
@@ -501,6 +515,10 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
 }
 
 fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
+    // The selection must never outlive the messages it names
+    // (`interaction-invariants.md §9`).
+    inner.selection.borrow_mut().retain_existing(ids);
+
     // Focus restoration rule (`interaction-invariants.md §8`): move focus to
     // the adjacent row and announce; never let focus fall to the window.
     let focused_key = current_focus_key(inner);
@@ -652,10 +670,39 @@ fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
 }
 
 fn build_row(inner: &Rc<Inner>, row: &Row) -> gtk::ListBoxRow {
-    let widget_row = gtk::ListBoxRow::new();
+    // In selection mode a message row *is* a check box as far as assistive
+    // technology is concerned, so Orca announces "checked"/"not checked"
+    // without the label having to spell it out. The accessible role is fixed
+    // at construction, which is why entering or leaving selection mode
+    // rebuilds the rows instead of patching them.
+    let selecting = inner.selection.borrow().is_active() && matches!(row, Row::Message(_));
+    let widget_row = if selecting {
+        gtk::ListBoxRow::builder()
+            .accessible_role(gtk::AccessibleRole::Checkbox)
+            .build()
+    } else {
+        gtk::ListBoxRow::new()
+    };
     widget_row.set_widget_name(&row_key(row));
     populate_row(inner, &widget_row, row);
     widget_row
+}
+
+/// Rebuilds every row from scratch, preserving the focused row. Used when a
+/// construction-time property (the accessible role) has to change.
+fn rebuild_rows(inner: &Rc<Inner>) {
+    let focused = current_focus_key(inner);
+    while let Some(child) = inner.list.first_child() {
+        inner.list.remove(&child);
+    }
+    inner.keys.borrow_mut().clear();
+    reconcile(inner, None);
+    if let Some(key) = focused {
+        let index = inner.keys.borrow().iter().position(|k| *k == key);
+        if let Some(row) = index.and_then(|i| inner.list.row_at_index(i as i32)) {
+            row.grab_focus();
+        }
+    }
 }
 
 fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
@@ -762,7 +809,33 @@ fn populate_row(inner: &Rc<Inner>, widget_row: &gtk::ListBoxRow, row: &Row) {
                 .build();
             vbox.append(&footer_label);
 
-            widget_row.set_child(Some(&vbox));
+            let selection = inner.selection.borrow();
+            if selection.is_active() {
+                let checked = selection.contains(msg.id);
+                // Visual affordance only — the row itself carries the check
+                // box semantics, so the button must stay out of the focus
+                // chain and out of the accessibility tree.
+                let check = gtk::CheckButton::builder()
+                    .active(checked)
+                    .can_focus(false)
+                    .can_target(false)
+                    .valign(gtk::Align::Start)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .build();
+                let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                hbox.append(&check);
+                vbox.set_hexpand(true);
+                hbox.append(&vbox);
+                widget_row.set_child(Some(&hbox));
+                widget_row.update_state(&[gtk::accessible::State::Checked(if checked {
+                    gtk::AccessibleTristate::True
+                } else {
+                    gtk::AccessibleTristate::False
+                })]);
+            } else {
+                widget_row.set_child(Some(&vbox));
+            }
+            drop(selection);
             widget_row.set_activatable(true);
             let narration = tg_summary::message_row_label(msg, &facts, now);
             widget_row.update_property(&[gtk::accessible::Property::Label(&narration)]);
@@ -1017,6 +1090,7 @@ fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
         has_composer_header: inner.composer.borrow().header != ComposerHeader::None,
         focus_in_history: focus_is_in_history(inner),
         jump_origin: inner.replies_stack.borrow().last().copied(),
+        selection_active: inner.selection.borrow().is_active(),
         // Filled in by the shell, which owns the search surface.
         focus_in_search: false,
         search_active: false,
@@ -1026,6 +1100,7 @@ fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
 fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
     match action {
         EscapeAction::Propagate | EscapeAction::ClearSearch => {}
+        EscapeAction::ClearSelection => leave_selection(inner),
         EscapeAction::CancelHeader => {
             inner.composer.borrow_mut().cancel_header();
             sync_header_ui(inner);
@@ -1368,26 +1443,39 @@ fn flush_draft(inner: &Rc<Inner>) {
 // ---------------------------------------------------------------------------
 
 fn wire_history_keys(inner: &Rc<Inner>) {
-    // Enter on a row jumps to its reply target.
+    // Enter opens the attached media; on a plain reply it jumps to the
+    // quoted original instead.
     inner.list.connect_row_activated(clone!(
         #[strong]
         inner,
         move |_, row| {
-            if let Some(id) = parse_message_key(&row.widget_name()) {
-                let reply_target = inner
-                    .loader
-                    .borrow()
-                    .window
-                    .get_message(id)
-                    .and_then(|m| m.reply_to.as_ref().map(|r| r.message_id));
-                if let Some(target) = reply_target {
-                    jump_to_message(&inner, target, Some(id));
-                }
+            let Some(id) = parse_message_key(&row.widget_name()) else {
+                return;
+            };
+            let Some(message) = inner.loader.borrow().window.get_message(id).cloned() else {
+                return;
+            };
+            if message.content.media().is_some() {
+                media::open(
+                    &inner.session,
+                    &inner.announcer,
+                    &inner.window,
+                    inner.chat_id.get(),
+                    &message,
+                );
+                return;
+            }
+            if let Some(target) = message.reply_to.as_ref().map(|r| r.message_id) {
+                jump_to_message(&inner, target, Some(id));
             }
         }
     ));
 
+    // Capture phase: `gtk::ListBox` binds Space and Return to "activate the
+    // cursor row" at class level, and class bindings would otherwise run
+    // first — Space would open the message instead of ticking its check box.
     let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
         #[strong]
         inner,
@@ -1404,10 +1492,37 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 .and_then(|row| parse_message_key(&row.widget_name()))
                 .and_then(|id| inner.loader.borrow().window.get_message(id).cloned());
             match key {
-                Key::Delete => {
+                Key::space | Key::KP_Space => {
                     if let Some(message) = message {
-                        delete_flow(&inner, message);
+                        toggle_selection(&inner, message.id);
                         return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                Key::Delete => {
+                    // In selection mode Delete acts on the whole selection,
+                    // which is what the check boxes led the user to expect.
+                    let ids = act_on(&inner, message.as_ref());
+                    if !ids.is_empty() {
+                        delete_flow(&inner, ids);
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                Key::f if !ctrl => {
+                    let ids = act_on(&inner, message.as_ref());
+                    if !ids.is_empty() {
+                        forward_flow(&inner, ids);
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                Key::s if ctrl => {
+                    if let Some(message) = message {
+                        if message.content.media().is_some() {
+                            media::save(&inner.session, &inner.announcer, &inner.window, &message);
+                            return glib::Propagation::Stop;
+                        }
                     }
                     glib::Propagation::Proceed
                 }
@@ -1453,12 +1568,9 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     glib::Propagation::Proceed
                 }
                 Key::c if ctrl => {
-                    if let Some(message) = message {
-                        if let Some(text) = message.text() {
-                            inner.list.clipboard().set_text(text);
-                            inner.announcer.announce(Class::Info, "Copied");
-                            return glib::Propagation::Stop;
-                        }
+                    let ids = act_on(&inner, message.as_ref());
+                    if !ids.is_empty() && copy_messages(&inner, &ids) {
+                        return glib::Propagation::Stop;
                     }
                     glib::Propagation::Proceed
                 }
@@ -1521,30 +1633,39 @@ fn resend(inner: &Rc<Inner>, message_id: MessageId) {
 
 /// Delete flow: TDLib's message properties decide whether "delete for
 /// everyone" is offered; rows disappear only on the server-confirmed
-/// `updateDeleteMessages` (never optimistically).
-fn delete_flow(inner: &Rc<Inner>, message: Message) {
+/// `updateDeleteMessages` (never optimistically). With several messages the
+/// options are intersected — "for everyone" is offered only when it is true
+/// of every one of them, which is how Unigram's popup computes it.
+fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
+    if ids.is_empty() {
+        return;
+    }
     let chat_id = inner.chat_id.get();
     glib::spawn_future_local(clone!(
         #[strong]
         inner,
         async move {
-            let properties = inner
-                .session
-                .get_message_properties(chat_id, message.id)
-                .await
-                .unwrap_or_default();
+            let properties = combined_properties(&inner, chat_id, &ids).await;
             if inner.chat_id.get() != chat_id {
                 return;
             }
-            if !properties.can_be_deleted_only_for_self && !properties.can_be_deleted_for_all_users
-            {
-                inner
-                    .announcer
-                    .announce(Class::Info, "This message cannot be deleted");
+            if !properties.can_be_deleted() {
+                inner.announcer.announce(
+                    Class::Info,
+                    if ids.len() == 1 {
+                        "This message cannot be deleted"
+                    } else {
+                        "These messages cannot be deleted"
+                    },
+                );
                 return;
             }
-            let dialog =
-                adw::AlertDialog::new(Some("Delete message?"), Some("This cannot be undone."));
+            let heading = if ids.len() == 1 {
+                "Delete message?".to_owned()
+            } else {
+                format!("Delete {} messages?", ids.len())
+            };
+            let dialog = adw::AlertDialog::new(Some(&heading), Some("This cannot be undone."));
             dialog.add_response("cancel", "Cancel");
             if properties.can_be_deleted_only_for_self {
                 dialog.add_response("me", "Delete for me");
@@ -1564,16 +1685,446 @@ fn delete_flow(inner: &Rc<Inner>, message: Message) {
                 "me" => false,
                 _ => return,
             };
-            if let Err(e) = inner
-                .session
-                .delete_messages(chat_id, vec![message.id], revoke)
-                .await
-            {
+            if let Err(e) = inner.session.delete_messages(chat_id, ids, revoke).await {
                 inner
                     .announcer
                     .announce(Class::Urgent, &format!("Delete failed: {e}"));
             }
             // Row removal + focus handling happen on updateDeleteMessages.
+        }
+    ));
+}
+
+/// Intersection of `messageProperties` over several messages: an action is
+/// offered only when every message allows it.
+async fn combined_properties(
+    inner: &Rc<Inner>,
+    chat_id: ChatId,
+    ids: &[MessageId],
+) -> MessageProperties {
+    let mut combined: Option<MessageProperties> = None;
+    for id in ids {
+        let properties = inner
+            .session
+            .get_message_properties(chat_id, *id)
+            .await
+            .unwrap_or_default();
+        combined = Some(match combined {
+            None => properties,
+            Some(previous) => MessageProperties {
+                can_be_edited: previous.can_be_edited && properties.can_be_edited,
+                can_be_deleted_only_for_self: previous.can_be_deleted_only_for_self
+                    && properties.can_be_deleted_only_for_self,
+                can_be_deleted_for_all_users: previous.can_be_deleted_for_all_users
+                    && properties.can_be_deleted_for_all_users,
+                can_be_replied: previous.can_be_replied && properties.can_be_replied,
+                can_be_forwarded: previous.can_be_forwarded && properties.can_be_forwarded,
+                can_be_pinned: previous.can_be_pinned && properties.can_be_pinned,
+                can_be_saved: previous.can_be_saved && properties.can_be_saved,
+                can_get_link: previous.can_get_link && properties.can_get_link,
+            },
+        });
+    }
+    combined.unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Selection mode
+// ---------------------------------------------------------------------------
+
+/// The messages an action applies to: the whole selection when selection mode
+/// is on and non-empty, otherwise just the focused message.
+fn act_on(inner: &Rc<Inner>, focused: Option<&Message>) -> Vec<MessageId> {
+    let selection = inner.selection.borrow();
+    if selection.is_active() && !selection.is_empty() {
+        return selection.ids();
+    }
+    drop(selection);
+    focused.map(|m| vec![m.id]).into_iter().flatten().collect()
+}
+
+fn toggle_selection(inner: &Rc<Inner>, id: MessageId) {
+    let was_active = inner.selection.borrow().is_active();
+    let now_selected = inner.selection.borrow_mut().toggle(id);
+    if was_active {
+        // Only the one row changed: patch its check state in place so the
+        // reading position never moves.
+        let key = format!("m:{id}");
+        let index = inner.keys.borrow().iter().position(|k| *k == key);
+        let entry = {
+            let loader = inner.loader.borrow();
+            loader
+                .window
+                .index_of(id)
+                .and_then(|i| loader.window.rows().get(i).cloned())
+        };
+        if let (Some(index), Some(entry)) = (index, entry) {
+            if let Some(row) = inner.list.row_at_index(index as i32) {
+                populate_row(inner, &row, &entry);
+            }
+        }
+    } else {
+        // Entering selection mode changes every row's accessible role.
+        rebuild_rows(inner);
+    }
+    let count = inner.selection.borrow().len();
+    inner.announcer.announce(
+        Class::Info,
+        &format!(
+            "{}, {count} selected",
+            if now_selected {
+                "Selected"
+            } else {
+                "Deselected"
+            }
+        ),
+    );
+}
+
+fn leave_selection(inner: &Rc<Inner>) {
+    if !inner.selection.borrow_mut().clear() {
+        return;
+    }
+    rebuild_rows(inner);
+    inner.announcer.announce(Class::Info, "Selection cleared");
+}
+
+fn copy_messages(inner: &Rc<Inner>, ids: &[MessageId]) -> bool {
+    let loader = inner.loader.borrow();
+    let text: Vec<String> = ids
+        .iter()
+        .filter_map(|id| loader.window.get_message(*id))
+        .map(|message| match message.text() {
+            Some(text) => text.to_owned(),
+            None => tg_summary::content_summary(&message.content),
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    drop(loader);
+    if text.is_empty() {
+        return false;
+    }
+    inner.list.clipboard().set_text(&text.join("\n\n"));
+    inner.announcer.announce(
+        Class::Info,
+        &if ids.len() == 1 {
+            "Copied".to_owned()
+        } else {
+            format!("Copied {} messages", text.len())
+        },
+    );
+    true
+}
+
+fn forward_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
+    let chat_id = inner.chat_id.get();
+    if chat_id == 0 || ids.is_empty() {
+        return;
+    }
+    glib::spawn_future_local(clone!(
+        #[strong]
+        inner,
+        async move {
+            let properties = combined_properties(&inner, chat_id, &ids).await;
+            if inner.chat_id.get() != chat_id {
+                return;
+            }
+            if !properties.can_be_forwarded {
+                inner.announcer.announce(
+                    Class::Info,
+                    if ids.len() == 1 {
+                        "This message cannot be forwarded"
+                    } else {
+                        "These messages cannot be forwarded"
+                    },
+                );
+                return;
+            }
+            leave_selection(&inner);
+            forward::present(
+                &inner.session,
+                &inner.announcer,
+                &inner.window,
+                chat_id,
+                ids,
+            );
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Context menu (Menu key, Shift+F10, right click)
+// ---------------------------------------------------------------------------
+
+fn wire_context_menu(inner: &Rc<Inner>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, key, _, state| {
+            if menu::is_context_menu_key(key, state) {
+                open_context_menu(&inner, None);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    ));
+    inner.list.add_controller(keys);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    click.connect_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, _, x, y| {
+            if let Some(row) = row_at_position(&inner, y) {
+                row.grab_focus();
+            }
+            open_context_menu(&inner, Some((x, y)));
+        }
+    ));
+    inner.list.add_controller(click);
+}
+
+fn row_at_position(inner: &Rc<Inner>, y: f64) -> Option<gtk::ListBoxRow> {
+    inner.list.row_at_y(y as i32)
+}
+
+/// Builds the menu for the current focus, fetching the permissions first so
+/// nothing is offered that TDLib would refuse.
+fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
+    let chat_id = inner.chat_id.get();
+    if chat_id == 0 {
+        return;
+    }
+    let focused_row = inner
+        .list
+        .focus_child()
+        .and_downcast::<gtk::ListBoxRow>()
+        .or_else(|| inner.list.row_at_index(0));
+    let focused = focused_row
+        .as_ref()
+        .and_then(|row| parse_message_key(&row.widget_name()))
+        .and_then(|id| inner.loader.borrow().window.get_message(id).cloned());
+
+    // A populated selection gets the bulk menu; anything else acts on the
+    // focused message.
+    let selection_ids = {
+        let selection = inner.selection.borrow();
+        (selection.is_active() && !selection.is_empty()).then(|| selection.ids())
+    };
+
+    glib::spawn_future_local(clone!(
+        #[strong]
+        inner,
+        async move {
+            let (lines, label) = match &selection_ids {
+                Some(ids) => {
+                    let properties = combined_properties(&inner, chat_id, ids).await;
+                    let has_text = {
+                        let loader = inner.loader.borrow();
+                        ids.iter()
+                            .filter_map(|id| loader.window.get_message(*id))
+                            .any(|m| m.text().is_some() || !m.content.caption().is_empty())
+                    };
+                    let context = SelectionContext {
+                        count: ids.len(),
+                        can_forward_all: properties.can_be_forwarded,
+                        can_delete_all: properties.can_be_deleted(),
+                        can_copy_any: has_text,
+                    };
+                    (
+                        selection_lines(&selection_menu(&context), ids.len()),
+                        format!("Actions for {} selected messages", ids.len()),
+                    )
+                }
+                None => {
+                    let Some(message) = focused.clone() else {
+                        return;
+                    };
+                    let properties = inner
+                        .session
+                        .get_message_properties(chat_id, message.id)
+                        .await
+                        .unwrap_or_default();
+                    let context = MessageContext {
+                        properties,
+                        is_pinned: message.is_pinned,
+                        has_text: message.text().is_some(),
+                        has_caption: !message.content.caption().is_empty(),
+                        media: message.content.media().map(|(kind, _)| kind),
+                        has_reply_target: message.reply_to.is_some(),
+                        sending_state: Some(message.sending_state.clone()),
+                    };
+                    (
+                        message_lines(&message_menu(&context)),
+                        "Message actions".to_owned(),
+                    )
+                }
+            };
+            if inner.chat_id.get() != chat_id || lines.is_empty() {
+                return;
+            }
+
+            let anchor = match point {
+                Some((x, y)) => Anchor::Point(x, y),
+                None => match &focused_row {
+                    Some(row) => Anchor::Widget(row.upcast_ref::<gtk::Widget>()),
+                    None => Anchor::Point(0.0, 0.0),
+                },
+            };
+            // The popover owns Escape while it is up.
+            inner.dialog_open.set(true);
+            let closing = Rc::clone(&inner);
+            let acting = Rc::clone(&inner);
+            let selection_ids = selection_ids.clone();
+            let focused = focused.clone();
+            menu::present(
+                &inner.list,
+                anchor,
+                lines,
+                &label,
+                move |id| match &selection_ids {
+                    Some(ids) => run_selection_action(&acting, id, ids),
+                    None => {
+                        if let Some(message) = &focused {
+                            run_message_action(&acting, id, message);
+                        }
+                    }
+                },
+                move || {
+                    closing.dialog_open.set(false);
+                    // Focus returns to the row the menu was opened from.
+                    if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>()
+                    {
+                        row.grab_focus();
+                    }
+                },
+            );
+        }
+    ));
+}
+
+fn message_lines(entries: &[MenuEntry<MessageAction>]) -> Vec<MenuLine> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                id: action.id().to_owned(),
+                label: action.label(),
+                accelerator: action.accelerator().map(str::to_owned),
+            }),
+        })
+        .collect()
+}
+
+fn selection_lines(entries: &[MenuEntry<SelectionAction>], count: usize) -> Vec<MenuLine> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                id: action.id().to_owned(),
+                label: action.label(count),
+                accelerator: None,
+            }),
+        })
+        .collect()
+}
+
+fn run_message_action(inner: &Rc<Inner>, id: &str, message: &Message) {
+    let chat_id = inner.chat_id.get();
+    match id {
+        "reply" => begin_reply_ui(inner, message),
+        "edit" => begin_edit_ui(inner, message),
+        "show-original" => {
+            if let Some(target) = message.reply_to.as_ref().map(|r| r.message_id) {
+                jump_to_message(inner, target, Some(message.id));
+            }
+        }
+        "forward" => forward_flow(inner, vec![message.id]),
+        "delete" => delete_flow(inner, vec![message.id]),
+        "select" => toggle_selection(inner, message.id),
+        "copy" => {
+            copy_messages(inner, &[message.id]);
+        }
+        "copy-link" => copy_link(inner, message.id),
+        "open-media" => media::open(
+            &inner.session,
+            &inner.announcer,
+            &inner.window,
+            chat_id,
+            message,
+        ),
+        "save-media" => media::save(&inner.session, &inner.announcer, &inner.window, message),
+        "retry" => resend(inner, message.id),
+        "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
+        other => tracing::debug!(action = other, "unhandled message action"),
+    }
+}
+
+fn run_selection_action(inner: &Rc<Inner>, id: &str, ids: &[MessageId]) {
+    match id {
+        "forward-all" => forward_flow(inner, ids.to_vec()),
+        "delete-all" => delete_flow(inner, ids.to_vec()),
+        "copy-all" => {
+            // Unigram leaves selection mode once a bulk copy lands; keeping
+            // the check boxes up after the work is done only adds a step.
+            if copy_messages(inner, ids) {
+                inner.selection.borrow_mut().clear();
+                rebuild_rows(inner);
+            }
+        }
+        "clear-selection" => leave_selection(inner),
+        other => tracing::debug!(action = other, "unhandled selection action"),
+    }
+}
+
+fn copy_link(inner: &Rc<Inner>, message_id: MessageId) {
+    let chat_id = inner.chat_id.get();
+    glib::spawn_future_local(clone!(
+        #[strong]
+        inner,
+        async move {
+            match inner.session.message_link(chat_id, message_id).await {
+                Ok(link) if !link.is_empty() => {
+                    inner.list.clipboard().set_text(&link);
+                    inner.announcer.announce(Class::Info, "Link copied");
+                }
+                _ => inner
+                    .announcer
+                    .announce(Class::Info, "This message has no public link"),
+            }
+        }
+    ));
+}
+
+fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
+    let chat_id = inner.chat_id.get();
+    glib::spawn_future_local(clone!(
+        #[strong]
+        inner,
+        async move {
+            let result = if pin {
+                inner.session.pin_message(chat_id, message_id, false).await
+            } else {
+                inner.session.unpin_message(chat_id, message_id).await
+            };
+            match result {
+                Ok(()) => inner.announcer.announce(
+                    Class::Info,
+                    if pin {
+                        "Message pinned"
+                    } else {
+                        "Message unpinned"
+                    },
+                ),
+                Err(e) => inner
+                    .announcer
+                    .announce(Class::Urgent, &format!("Could not change the pin: {e}")),
+            }
         }
     ));
 }

@@ -42,12 +42,28 @@ build environment instead (GitHub Actions secrets).
 | Up | empty composer | edit your last message |
 | Escape | anywhere in a chat | unwinds one step at a time: cancel reply/edit, then jump back, then leave the history for the composer, then close the conversation |
 | PageUp / PageDown | composer | focus first/last visible message |
+| Menu key / Shift+F10 | focused message | open the actions menu (Windows convention) |
 | r / e | focused message | reply / edit |
-| Delete | focused message | delete (confirmation dialog) |
+| f | focused message or selection | forward to another chat |
+| Delete | focused message or selection | delete (confirmation dialog) |
+| Space | focused message | select / deselect — every row becomes a check box |
 | F5 | focused failed message | retry send |
-| Ctrl+C | focused message | copy text |
+| Ctrl+C | focused message or selection | copy text |
+| Ctrl+S | focused media message | save the file |
+| Enter | focused media message | open the photo, video or voice message |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
+
+Escape unwinds the selection first, then the reply/edit header, then the
+jump-back stack, then the conversation.
+
+### Media
+
+Photos open in a viewer, videos and GIFs in a player, music and voice
+messages in an audio player with a seek slider (Left/Right seek, Space plays
+and pauses, Escape closes). Documents open in the system's default
+application. Anything can be written to disk with "Save as…". Files are
+downloaded through TDLib on demand and verified to still exist before use.
 
 ## Workspace
 

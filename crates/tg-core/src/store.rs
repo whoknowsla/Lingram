@@ -88,11 +88,19 @@ pub struct Store {
     pub(crate) users: RwLock<HashMap<UserId, User>>,
     pub(crate) chat_lists: RwLock<HashMap<ChatListKey, ChatListIndex>>,
     pub(crate) options: RwLock<Options>,
+    /// Latest known state per file id. TDLib treats files as process-wide
+    /// singletons keyed by id (`subsystem-media-files.md`); this mirror lets a
+    /// viewer skip the round trip when the file is already cached.
+    pub(crate) files: RwLock<HashMap<FileId, FileRef>>,
 }
 
 impl Store {
     pub fn chat(&self, id: ChatId) -> Option<Chat> {
         self.chats.read().expect("chats lock").get(&id).cloned()
+    }
+
+    pub fn file(&self, id: FileId) -> Option<FileRef> {
+        self.files.read().expect("files lock").get(&id).cloned()
     }
 
     pub fn user(&self, id: UserId) -> Option<User> {
@@ -196,6 +204,14 @@ impl StoreWriter {
             .set_order(chat_id, position.order)
     }
 
+    pub(crate) fn upsert_file(&self, file: FileRef) {
+        self.store
+            .files
+            .write()
+            .expect("files lock")
+            .insert(file.id, file);
+    }
+
     pub(crate) fn set_option(&self, name: &str, value: &serde_json::Value) {
         let mut options = self.store.options.write().expect("options lock");
         let as_i64 = || {
@@ -219,6 +235,7 @@ impl StoreWriter {
             .write()
             .expect("chat_lists lock")
             .clear();
+        self.store.files.write().expect("files lock").clear();
         *self.store.options.write().expect("options lock") = Options::default();
     }
 }

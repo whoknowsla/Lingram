@@ -443,6 +443,134 @@ impl Session {
             .map(drop)
     }
 
+    /// Forwards messages to another chat. TDLib preserves album grouping and
+    /// re-orders by id itself, so the caller only sorts for determinism
+    /// (`subsystem-message-operations.md`).
+    pub async fn forward_messages(
+        &self,
+        to_chat_id: ChatId,
+        from_chat_id: ChatId,
+        mut message_ids: Vec<MessageId>,
+        send_copy: bool,
+        remove_caption: bool,
+    ) -> TdResult<()> {
+        message_ids.sort_unstable();
+        self.handle
+            .send_raw(json!({
+                "@type": "forwardMessages",
+                "chat_id": to_chat_id,
+                "from_chat_id": from_chat_id,
+                "message_ids": message_ids,
+                "send_copy": send_copy,
+                "remove_caption": remove_caption,
+            }))
+            .await
+            .map(drop)
+    }
+
+    /// Public `t.me` link for a message, available only where
+    /// `messageProperties.can_get_link` says so.
+    pub async fn message_link(&self, chat_id: ChatId, message_id: MessageId) -> TdResult<String> {
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "getMessageLink",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "media_timestamp": 0,
+                "for_album": false,
+                "in_message_thread": false,
+            }))
+            .await?;
+        Ok(v["link"].as_str().unwrap_or("").to_owned())
+    }
+
+    pub async fn pin_message(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        only_for_self: bool,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "pinChatMessage",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "disable_notification": false,
+                "only_for_self": only_for_self,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn unpin_message(&self, chat_id: ChatId, message_id: MessageId) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "unpinChatMessage",
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }))
+            .await
+            .map(drop)
+    }
+
+    // -- Files -----------------------------------------------------------
+
+    pub async fn get_file(&self, file_id: FileId) -> TdResult<FileRef> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "getFile", "file_id": file_id}))
+            .await?;
+        Ok(FileRef::parse(&v))
+    }
+
+    /// Returns a file that exists on disk, downloading it if needed.
+    ///
+    /// Implements Unigram's verify-then-use rule: a file TDLib still calls
+    /// "downloaded" may have been removed behind its back, so the path is
+    /// checked and the stale entry dropped before re-downloading
+    /// (`ClientService.Files.cs:100-130`). The download itself is
+    /// `synchronous`, i.e. the future resolves when the bytes are on disk;
+    /// progress meanwhile arrives as `updateFile` and is mirrored in the
+    /// store.
+    pub async fn ensure_local_file(&self, file_id: FileId) -> TdResult<FileRef> {
+        let current = self.get_file(file_id).await?;
+        if let Some(path) = current.ready_path() {
+            if std::path::Path::new(path).exists() {
+                return Ok(current);
+            }
+            if let Err(e) = self
+                .handle
+                .send_raw(json!({"@type": "deleteFile", "file_id": file_id}))
+                .await
+            {
+                tracing::debug!(error = %e, "deleteFile before re-download failed");
+            }
+        }
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "downloadFile",
+                "file_id": file_id,
+                "priority": 32,
+                "offset": 0,
+                "limit": 0,
+                "synchronous": true,
+            }))
+            .await?;
+        Ok(FileRef::parse(&v))
+    }
+
+    /// Marks voice/video notes as listened, which is what clears the "Not
+    /// played" state in every client.
+    pub fn open_message_content(&self, chat_id: ChatId, message_id: MessageId) {
+        self.spawn_send(json!({
+            "@type": "openMessageContent",
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }));
+    }
+
     // -- Drafts ----------------------------------------------------------
 
     /// Drafts are entirely TDLib/server state (`subsystem-drafts.md`).

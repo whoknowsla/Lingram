@@ -216,6 +216,28 @@ impl Reducer {
                 let online = update["status"]["@type"] == "userStatusOnline";
                 self.writer.with_user_mut(user_id, |u| u.is_online = online);
             }
+            "updateFile" => {
+                // File progress is high-frequency; it updates the mirror but
+                // never publishes an event (the viewer awaits its own
+                // `downloadFile` future instead).
+                self.writer.upsert_file(FileRef::parse(&update["file"]));
+            }
+            "updateMessageIsPinned" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let is_pinned = update["is_pinned"].as_bool().unwrap_or(false);
+                {
+                    let mut cache = self.messages.lock().expect("message cache lock");
+                    if let Some(mut cached) = cache.get(chat_id, message_id) {
+                        cached.is_pinned = is_pinned;
+                        cache.insert(cached);
+                    }
+                }
+                self.hub.publish(SemanticEvent::HistoryChanged {
+                    chat_id,
+                    change: HistoryChange::Edited(message_id),
+                });
+            }
             "updateNewMessage" => {
                 let message = Message::parse(&update["message"]);
                 let chat_id = message.chat_id;

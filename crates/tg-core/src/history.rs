@@ -504,6 +504,7 @@ mod tests {
             edit_date: 0,
             is_outgoing: outgoing,
             is_channel_post: false,
+            is_pinned: false,
             reply_to: None,
             sending_state: SendingState::Sent,
             content: MessageContent::Text(crate::types::FormattedText::plain(format!("m{id}"))),

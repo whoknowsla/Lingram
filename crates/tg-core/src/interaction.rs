@@ -12,6 +12,9 @@ use crate::types::MessageId;
 pub enum EscapeAction {
     /// Clear the search query and leave the results.
     ClearSearch,
+    /// Leave multi-select mode (`interaction-invariants.md §9`: selection
+    /// unwinds before anything else on the chat surface).
+    ClearSelection,
     /// Dismiss the composer's reply or edit header.
     CancelHeader,
     /// Return to the message the user jumped from.
@@ -41,6 +44,8 @@ pub struct EscapeContext {
     pub focus_in_search: bool,
     /// A search query is currently entered.
     pub search_active: bool,
+    /// The history is in multi-select mode.
+    pub selection_active: bool,
 }
 
 pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
@@ -58,6 +63,11 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     }
     if !context.chat_open {
         return EscapeAction::Propagate;
+    }
+    // Selection is the innermost chat-surface state: it must come off before
+    // Escape starts undoing composer headers or closing the conversation.
+    if context.selection_active {
+        return EscapeAction::ClearSelection;
     }
     if context.has_composer_header {
         return EscapeAction::CancelHeader;
@@ -160,16 +170,40 @@ mod tests {
         assert_eq!(resolve_escape(context), EscapeAction::ClearSearch);
     }
 
+    #[test]
+    fn selection_unwinds_before_the_composer_header() {
+        let context = EscapeContext {
+            selection_active: true,
+            has_composer_header: true,
+            focus_in_history: true,
+            jump_origin: Some(3),
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::ClearSelection);
+
+        // …but the search box still owns Escape while it has focus.
+        let context = EscapeContext {
+            selection_active: true,
+            focus_in_search: true,
+            search_active: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::ClearSearch);
+    }
+
     /// Escape from the history reaches the same end in two presses and never
     /// skips a rung.
     #[test]
     fn full_ladder_terminates_in_close() {
         let mut context = EscapeContext {
+            selection_active: true,
             has_composer_header: true,
             focus_in_history: true,
             jump_origin: Some(1),
             ..open()
         };
+        assert_eq!(resolve_escape(context), EscapeAction::ClearSelection);
+        context.selection_active = false;
         assert_eq!(resolve_escape(context), EscapeAction::CancelHeader);
         context.has_composer_header = false;
         assert_eq!(resolve_escape(context), EscapeAction::JumpBack(1));

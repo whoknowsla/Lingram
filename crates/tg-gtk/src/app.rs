@@ -188,11 +188,7 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
                 EscapeAction::Propagate => glib::Propagation::Proceed,
                 EscapeAction::ClearSearch => {
                     search.reset();
-                    if let Some(row) = chats_list.selected_row() {
-                        row.grab_focus();
-                    } else {
-                        chats_list.grab_focus();
-                    }
+                    focus::focus_list(&chats_list);
                     announcer.announce(Class::Info, "Search cleared");
                     glib::Propagation::Stop
                 }
@@ -212,11 +208,7 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
         let split = split.clone();
         chat_view.connect_close(move || {
             split.set_show_content(false);
-            if let Some(row) = chats_list.selected_row() {
-                row.grab_focus();
-            } else {
-                chats_list.grab_focus();
-            }
+            focus::focus_list(&chats_list);
         });
     }
 
@@ -240,7 +232,7 @@ pub fn build_window(app: &adw::Application, session: &Arc<Session>) {
                 if ready {
                     outer_for_auth.set_visible_child_name("main");
                     announcer_for_auth.announce(Class::Info, "Signed in, chat list");
-                    chats_list.grab_focus();
+                    focus::focus_list(&chats_list);
                 } else {
                     outer_for_auth.set_visible_child_name("auth");
                 }

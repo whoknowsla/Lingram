@@ -43,21 +43,194 @@ pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
     }
 }
 
-/// Content summary segment, mirroring `Automation.GetSummary` (text subset;
-/// non-text kinds use their label + caption).
+/// Content summary, mirroring `Automation.GetSummary(details: false)`: the
+/// type label plus the caption. Used for chat-list previews and anywhere a
+/// short line is wanted.
 pub fn content_summary(content: &MessageContent) -> String {
+    compose_summary(content, false)
+}
+
+/// Narration form of the summary — `Automation.GetSummary(details: true)`.
+/// Adds duration, unplayed state and (only while the file is not downloaded)
+/// the size, exactly the extra segments Unigram speaks and does not show.
+pub fn content_details(content: &MessageContent) -> String {
+    compose_summary(content, true)
+}
+
+fn compose_summary(content: &MessageContent, details: bool) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
     match content {
-        MessageContent::Text(t) => t.text.clone(),
-        MessageContent::Service(text) => text.clone(),
-        MessageContent::Other { kind, caption } => {
-            if caption.is_empty() {
-                kind.clone()
-            } else {
-                format!("{kind}, {caption}")
+        MessageContent::Text(t) => return t.text.clone(),
+        MessageContent::Service(text) => return text.clone(),
+        MessageContent::Unsupported => {
+            return "Unsupported attachment, update the app".to_owned();
+        }
+        MessageContent::Photo { caption, file } => {
+            parts.push("Photo".into());
+            push_caption(&mut parts, caption);
+            push_size(&mut parts, details, file);
+        }
+        MessageContent::Video {
+            caption,
+            file,
+            duration,
+            file_name,
+        } => {
+            parts.push("Video".into());
+            push_caption(&mut parts, caption);
+            if details {
+                if !file_name.is_empty() && caption.is_empty() {
+                    parts.push(file_name.clone());
+                }
+                push_duration(&mut parts, *duration);
+                push_size(&mut parts, details, file);
             }
         }
-        MessageContent::Unsupported => "Unsupported attachment, update the app".to_owned(),
+        MessageContent::Animation {
+            caption,
+            file,
+            duration,
+        } => {
+            parts.push("GIF".into());
+            push_caption(&mut parts, caption);
+            if details {
+                push_duration(&mut parts, *duration);
+                push_size(&mut parts, details, file);
+            }
+        }
+        MessageContent::Audio {
+            caption,
+            file,
+            duration,
+            title,
+            performer,
+        } => {
+            parts.push("Music".into());
+            if !title.is_empty() {
+                parts.push(title.clone());
+            }
+            if details && !performer.is_empty() {
+                parts.push(performer.clone());
+            }
+            push_caption(&mut parts, caption);
+            if details {
+                push_duration(&mut parts, *duration);
+                push_size(&mut parts, details, file);
+            }
+        }
+        MessageContent::VoiceNote {
+            caption,
+            file,
+            duration,
+            is_listened,
+        } => {
+            parts.push("Voice message".into());
+            push_caption(&mut parts, caption);
+            if details {
+                if !is_listened {
+                    parts.push("Not played".into());
+                }
+                push_duration(&mut parts, *duration);
+                push_size(&mut parts, details, file);
+            }
+        }
+        MessageContent::VideoNote {
+            file,
+            duration,
+            is_listened,
+        } => {
+            parts.push("Round message".into());
+            if details {
+                if !is_listened {
+                    parts.push("Not played".into());
+                }
+                push_duration(&mut parts, *duration);
+                push_size(&mut parts, details, file);
+            }
+        }
+        MessageContent::Document {
+            caption,
+            file,
+            file_name,
+        } => {
+            parts.push(if file_name.is_empty() {
+                "Document".to_owned()
+            } else {
+                file_name.clone()
+            });
+            push_caption(&mut parts, caption);
+            push_size(&mut parts, details, file);
+        }
+        MessageContent::Sticker { emoji } => {
+            parts.push(if emoji.is_empty() {
+                "Sticker".to_owned()
+            } else {
+                format!("{emoji} Sticker")
+            });
+        }
+        MessageContent::Other { kind, caption } => {
+            parts.push(kind.clone());
+            push_caption(&mut parts, caption);
+        }
     }
+    parts.retain(|p| !p.is_empty());
+    parts.join(", ")
+}
+
+fn push_caption(parts: &mut Vec<String>, caption: &str) {
+    if !caption.is_empty() {
+        parts.push(caption.to_owned());
+    }
+}
+
+fn push_duration(parts: &mut Vec<String>, duration: i64) {
+    if duration > 0 {
+        parts.push(format_duration(duration));
+    }
+}
+
+/// Size is spoken only while the file is still remote — once it is on disk
+/// the number is noise (`accessibility-observations.md §2`).
+fn push_size(parts: &mut Vec<String>, details: bool, file: &tg_core::types::FileRef) {
+    if details && !file.is_downloading_completed {
+        let size = file.best_size();
+        if size > 0 {
+            parts.push(format_size(size));
+        }
+    }
+}
+
+/// "0:07", "1:20", "1:02:03".
+pub fn format_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (h, m, s) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Human byte size with one decimal above the kilobyte.
+pub fn format_size(bytes: i64) -> String {
+    const UNITS: [(&str, f64); 4] = [
+        ("GB", 1_073_741_824.0),
+        ("MB", 1_048_576.0),
+        ("KB", 1024.0),
+        ("bytes", 1.0),
+    ];
+    let value = bytes.max(0) as f64;
+    for (unit, scale) in UNITS {
+        if value >= scale {
+            let scaled = value / scale;
+            return if scale == 1.0 {
+                format!("{bytes} bytes")
+            } else {
+                format!("{scaled:.1} {unit}")
+            };
+        }
+    }
+    "0 bytes".to_owned()
 }
 
 /// Chat-list row narration, spoken order per
@@ -192,8 +365,11 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         }
     }
 
-    parts.push(content_summary(&msg.content));
+    parts.push(content_details(&msg.content));
 
+    if msg.is_pinned {
+        parts.push("Pinned".into());
+    }
     if msg.edit_date > 0 {
         parts.push("Edited".into());
     }
@@ -331,6 +507,7 @@ mod tests {
             edit_date: 0,
             is_outgoing: outgoing,
             is_channel_post: false,
+            is_pinned: false,
             reply_to: None,
             sending_state: SendingState::Sent,
             content: MessageContent::Text(FormattedText::plain(text)),
@@ -500,6 +677,86 @@ mod tests {
         let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
         assert!(label.ends_with("Sending…"));
         assert!(!label.contains("seen"));
+    }
+
+    #[test]
+    fn voice_note_speaks_unplayed_state_and_duration() {
+        let content = MessageContent::VoiceNote {
+            caption: String::new(),
+            file: tg_core::types::FileRef {
+                expected_size: 12_800,
+                ..Default::default()
+            },
+            duration: 7,
+            is_listened: false,
+        };
+        // Preview stays short; narration carries the details.
+        assert_eq!(content_summary(&content), "Voice message");
+        assert_eq!(
+            content_details(&content),
+            "Voice message, Not played, 0:07, 12.5 KB"
+        );
+
+        let played = MessageContent::VoiceNote {
+            caption: String::new(),
+            file: tg_core::types::FileRef {
+                size: 12_800,
+                is_downloading_completed: true,
+                local_path: "/cache/a.oga".into(),
+                ..Default::default()
+            },
+            duration: 65,
+            is_listened: true,
+        };
+        // Downloaded: no size. Played: no "Not played".
+        assert_eq!(content_details(&played), "Voice message, 1:05");
+    }
+
+    #[test]
+    fn media_captions_are_spoken_in_previews_and_narration() {
+        let content = MessageContent::Photo {
+            caption: "at the beach".into(),
+            file: tg_core::types::FileRef {
+                is_downloading_completed: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(content_summary(&content), "Photo, at the beach");
+        assert_eq!(content_details(&content), "Photo, at the beach");
+    }
+
+    #[test]
+    fn documents_lead_with_their_file_name() {
+        let content = MessageContent::Document {
+            caption: String::new(),
+            file: tg_core::types::FileRef {
+                size: 2_202_009,
+                ..Default::default()
+            },
+            file_name: "report.pdf".into(),
+        };
+        assert_eq!(content_summary(&content), "report.pdf");
+        assert_eq!(content_details(&content), "report.pdf, 2.1 MB");
+    }
+
+    #[test]
+    fn duration_and_size_formatting() {
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(9), "0:09");
+        assert_eq!(format_duration(3723), "1:02:03");
+        assert_eq!(format_size(512), "512 bytes");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(5_242_880), "5.0 MB");
+    }
+
+    #[test]
+    fn pinned_state_is_narrated_after_the_content() {
+        let mut m = text_message(10, "important", false);
+        m.is_pinned = true;
+        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+        let content = label.find("important").unwrap();
+        let pinned = label.find("Pinned").unwrap();
+        assert!(content < pinned, "{label}");
     }
 
     #[test]

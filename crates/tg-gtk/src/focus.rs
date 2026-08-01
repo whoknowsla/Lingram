@@ -47,6 +47,19 @@ pub fn make_single_tab_stop(
     widget.as_ref().add_controller(controller);
 }
 
+/// Moves focus onto a list's selected row, or its first row.
+///
+/// `grab_focus()` on a `gtk::ListBox` focuses the box itself and leaves its
+/// cursor row unset; Up/Down then find no cursor to move from, `keynav-failed`
+/// fires, and focus leaves the list instead of walking it. Focusing a row is
+/// what makes arrow navigation work at all.
+pub fn focus_list(list: &gtk::ListBox) -> bool {
+    match list.selected_row().or_else(|| list.row_at_index(0)) {
+        Some(row) => row.grab_focus(),
+        None => list.grab_focus(),
+    }
+}
+
 /// True when the window's focus is one of `widgets` or a descendant of one.
 pub fn is_within(window: &gtk::Window, widgets: &[gtk::Widget]) -> bool {
     let mut node = gtk::prelude::GtkWindowExt::focus(window);
