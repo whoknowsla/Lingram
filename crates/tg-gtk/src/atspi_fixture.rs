@@ -1,0 +1,220 @@
+//! Deterministic, account-free widget tree for automated AT-SPI assertions.
+//!
+//! This is entered only with `LINGRAM_ATSPI_FIXTURE=1`; production startup
+//! never reaches it. It deliberately contains no TDLib client and performs no
+//! network I/O, which makes accessibility checks repeatable in CI.
+
+use adw::prelude::*;
+
+use crate::focus;
+
+pub fn run() -> glib::ExitCode {
+    let app = adw::Application::builder()
+        .application_id("dev.lingram.Lingram.AtspiFixture")
+        .build();
+    app.connect_activate(build);
+    app.run_with_args::<&str>(&[])
+}
+
+fn build(app: &adw::Application) {
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Lingram Accessibility Fixture")
+        .default_width(900)
+        .default_height(650)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let navigation = gtk::Button::with_label("Navigation menu");
+    navigation.update_property(&[gtk::accessible::Property::Label("Navigation menu")]);
+    let search = gtk::Entry::builder().placeholder_text("Search").build();
+    search.update_property(&[gtk::accessible::Property::Label("Search chats")]);
+    let chats = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    chats.update_property(&[
+        gtk::accessible::Property::Label("Chat list"),
+        gtk::accessible::Property::Description(
+            "Use Up and Down to move between chats. Tab leaves the list",
+        ),
+    ]);
+    chats.append(&named_row(
+        "Alice, Online, Hello from the accessibility fixture, 2 unread",
+    ));
+    chats.append(&named_row("Study Group, 12 members, 3 online"));
+    sidebar.append(&navigation);
+    sidebar.append(&search);
+    sidebar.append(&chats);
+    sidebar.set_size_request(300, -1);
+
+    let conversation = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    conversation.set_hexpand(true);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let profile = named_button("Profile photo", "Alice profile photo");
+    let title = named_button("Alice", "Alice, Online");
+    let message_search = gtk::Button::with_label("Search messages");
+    message_search.update_property(&[
+        gtk::accessible::Property::Label("Search messages"),
+        gtk::accessible::Property::Description("Keyboard shortcut Ctrl+F"),
+    ]);
+    header.append(&profile);
+    header.append(&title);
+    header.append(&message_search);
+    conversation.append(&header);
+
+    let history = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    history.update_property(&[
+        gtk::accessible::Property::Label("Message history"),
+        gtk::accessible::Property::Description(
+            "Use Up and Down to read messages. Tab leaves the history",
+        ),
+    ]);
+    history.append(&separator_row("Today"));
+    history.append(&named_row("Alice, 10:15, This is a short message"));
+    history.append(&separator_row("Unread messages"));
+    history.append(&named_row(
+        "You, 10:16, A long message can be opened in the read-only message text dialog",
+    ));
+    let history_scroller = gtk::ScrolledWindow::builder()
+        .child(&history)
+        .focusable(false)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    conversation.append(&history_scroller);
+
+    let poll_heading = gtk::Label::builder()
+        .label("Poll: Tea?")
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    let poll = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    poll.update_property(&[
+        gtk::accessible::Property::Label("Poll answers"),
+        gtk::accessible::Property::Description(
+            "Use Up and Down, Enter or Space to choose, then Tab to Vote",
+        ),
+    ]);
+    poll.append(&poll_row("Yes, 67 percent", true));
+    poll.append(&poll_row("No, 33 percent", false));
+    let vote = gtk::Button::with_label("Vote");
+    vote.update_property(&[gtk::accessible::Property::Label("Vote")]);
+    conversation.append(&poll_heading);
+    conversation.append(&poll);
+    conversation.append(&vote);
+
+    let composer = gtk::TextView::new();
+    composer.update_property(&[
+        gtk::accessible::Property::Label("Message"),
+        gtk::accessible::Property::Description("Type a message"),
+        gtk::accessible::Property::MultiLine(true),
+    ]);
+    conversation.append(&composer);
+    root.append(&sidebar);
+    root.append(&conversation);
+    window.set_content(Some(&root));
+
+    focus::make_single_tab_stop(
+        &chats,
+        {
+            let profile = profile.clone();
+            move || Some(profile.clone().upcast())
+        },
+        {
+            let search = search.clone();
+            move || Some(search.clone().upcast())
+        },
+    );
+    focus::make_single_tab_stop(
+        &history,
+        {
+            let poll = poll.clone();
+            move || Some(focus::list_focus_widget(&poll))
+        },
+        {
+            let message_search = message_search.clone();
+            move || Some(message_search.clone().upcast())
+        },
+    );
+    focus::make_single_tab_stop(
+        &poll,
+        {
+            let vote = vote.clone();
+            move || Some(vote.clone().upcast())
+        },
+        {
+            let history = history.clone();
+            move || Some(focus::list_focus_widget(&history))
+        },
+    );
+
+    window.present();
+    search.grab_focus();
+}
+
+fn named_row(name: &str) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.update_property(&[gtk::accessible::Property::Label(name)]);
+    let visual = gtk::Label::builder()
+        .label(name)
+        .wrap(true)
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    row.set_child(Some(&visual));
+    row
+}
+
+fn named_button(visible: &str, name: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
+    let visual = gtk::Label::builder()
+        .label(visible)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    button.set_child(Some(&visual));
+    button
+}
+
+fn separator_row(name: &str) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::builder()
+        .activatable(false)
+        .selectable(false)
+        .accessible_role(gtk::AccessibleRole::Separator)
+        .build();
+    row.update_property(&[gtk::accessible::Property::Label(name)]);
+    let visual = gtk::Label::builder()
+        .label(name)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    row.set_child(Some(&visual));
+    row
+}
+
+fn poll_row(name: &str, checked: bool) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::builder()
+        .accessible_role(gtk::AccessibleRole::Radio)
+        .build();
+    row.update_property(&[gtk::accessible::Property::Label(name)]);
+    row.update_state(&[gtk::accessible::State::Checked(if checked {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    })]);
+    let visual = gtk::Label::builder()
+        .label(name)
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    row.set_child(Some(&visual));
+    row
+}

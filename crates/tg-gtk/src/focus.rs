@@ -59,10 +59,18 @@ pub fn make_single_tab_stop(
 /// fires, and focus leaves the list instead of walking it. Focusing a row is
 /// what makes arrow navigation work at all.
 pub fn focus_list(list: &gtk::ListBox) -> bool {
-    match list.selected_row().or_else(|| list.row_at_index(0)) {
-        Some(row) => row.grab_focus(),
-        None => list.grab_focus(),
-    }
+    list_focus_widget(list).grab_focus()
+}
+
+/// Returns the concrete row that should represent a list in the Tab cycle.
+/// The list itself is only returned when it is genuinely empty.
+pub fn list_focus_widget(list: &gtk::ListBox) -> gtk::Widget {
+    list.focus_child()
+        .and_downcast::<gtk::ListBoxRow>()
+        .or_else(|| list.selected_row())
+        .or_else(|| list.row_at_index(0))
+        .map(gtk::prelude::Cast::upcast)
+        .unwrap_or_else(|| list.clone().upcast())
 }
 
 /// True when the window's focus is one of `widgets` or a descendant of one.

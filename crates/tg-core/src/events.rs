@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-use crate::types::{ChatId, ChatListKey, MessageId};
+use crate::types::{CallId, ChatId, ChatListKey, FileId, MessageId, NotificationKey};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatListChangeKind {
@@ -40,8 +40,14 @@ pub enum HistoryChange {
     Deleted(Vec<MessageId>),
     /// Content or metadata edited.
     Edited(MessageId),
-    /// Inbox/outbox read watermark moved (row read-state re-render).
-    ReadStateChanged,
+    /// The outbox read watermark moved. Only outgoing messages crossing
+    /// this boundary can change their rendered "seen" state; inbox progress
+    /// belongs to the chat-list/unread model and deliberately emits no
+    /// history-row invalidation.
+    OutboxReadStateChanged {
+        previous: MessageId,
+        current: MessageId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,14 +64,32 @@ pub enum SemanticEvent {
     /// A chat object changed in a way that affects open-chat headers
     /// (title, draft from another device…).
     ChatUpdated { chat_id: ChatId },
+    /// Download progress or readiness changed for a file currently observed
+    /// by a progressive media surface.
+    FileUpdated { file_id: FileId },
+    /// A one-to-one call changed state. Consumers re-read it from `Store`.
+    CallUpdated { call_id: CallId },
+    /// A signaling packet was appended to the bounded store queue.
+    CallSignalingData { call_id: CallId, sequence: u64 },
+    /// One TDLib notification was added, replaced, or removed. Consumers
+    /// re-read it from `Store`; a removed key intentionally has no value.
+    NotificationChanged { key: NotificationKey, removed: bool },
+    /// TDLib replaced the active-notification snapshot during startup or
+    /// reconnect. Consumers suppress the replay and withdraw only these ids.
+    NotificationsSynchronized { removed: Vec<NotificationKey> },
 }
 
 impl SemanticEvent {
-    pub fn chat_id(&self) -> ChatId {
+    pub fn chat_id(&self) -> Option<ChatId> {
         match self {
             SemanticEvent::ChatListChanged { chat_id, .. }
             | SemanticEvent::HistoryChanged { chat_id, .. }
-            | SemanticEvent::ChatUpdated { chat_id } => *chat_id,
+            | SemanticEvent::ChatUpdated { chat_id } => Some(*chat_id),
+            SemanticEvent::FileUpdated { .. }
+            | SemanticEvent::CallUpdated { .. }
+            | SemanticEvent::CallSignalingData { .. }
+            | SemanticEvent::NotificationChanged { .. }
+            | SemanticEvent::NotificationsSynchronized { .. } => None,
         }
     }
 }
@@ -77,6 +101,12 @@ pub enum EventFilter {
     ChatList,
     /// One open chat: its `HistoryChanged` + `ChatUpdated`.
     Chat(ChatId),
+    /// One TDLib file currently displayed or downloaded.
+    File(FileId),
+    /// All one-to-one call state and signaling invalidations.
+    Calls,
+    /// Desktop notification additions, replacements, and removals.
+    Notifications,
     /// Everything (tests, logging).
     All,
 }
@@ -90,11 +120,25 @@ impl EventFilter {
                 SemanticEvent::ChatListChanged { .. } | SemanticEvent::ChatUpdated { .. }
             ),
             EventFilter::Chat(id) => {
-                event.chat_id() == *id
+                event.chat_id() == Some(*id)
                     && matches!(
                         event,
                         SemanticEvent::HistoryChanged { .. } | SemanticEvent::ChatUpdated { .. }
                     )
+            }
+            EventFilter::File(id) => {
+                matches!(event, SemanticEvent::FileUpdated { file_id } if file_id == id)
+            }
+            EventFilter::Calls => matches!(
+                event,
+                SemanticEvent::CallUpdated { .. } | SemanticEvent::CallSignalingData { .. }
+            ),
+            EventFilter::Notifications => {
+                matches!(
+                    event,
+                    SemanticEvent::NotificationChanged { .. }
+                        | SemanticEvent::NotificationsSynchronized { .. }
+                )
             }
         }
     }
@@ -143,6 +187,9 @@ mod tests {
         let hub = EventHub::default();
         let mut list_rx = hub.subscribe(EventFilter::ChatList);
         let mut chat_rx = hub.subscribe(EventFilter::Chat(7));
+        let mut file_rx = hub.subscribe(EventFilter::File(12));
+        let mut call_rx = hub.subscribe(EventFilter::Calls);
+        let mut notification_rx = hub.subscribe(EventFilter::Notifications);
 
         hub.publish(SemanticEvent::HistoryChanged {
             chat_id: 7,
@@ -157,6 +204,11 @@ mod tests {
             chat_id: 8,
             kind: ChatListChangeKind::Moved,
         });
+        hub.publish(SemanticEvent::FileUpdated { file_id: 12 });
+        hub.publish(SemanticEvent::CallUpdated { call_id: 3 });
+        hub.publish(SemanticEvent::NotificationsSynchronized {
+            removed: vec![NotificationKey { group_id: 1, id: 2 }],
+        });
 
         assert!(matches!(
             chat_rx.try_recv().unwrap(),
@@ -166,6 +218,18 @@ mod tests {
         assert!(matches!(
             list_rx.try_recv().unwrap(),
             SemanticEvent::ChatListChanged { chat_id: 8, .. }
+        ));
+        assert!(matches!(
+            file_rx.try_recv().unwrap(),
+            SemanticEvent::FileUpdated { file_id: 12 }
+        ));
+        assert!(matches!(
+            call_rx.try_recv().unwrap(),
+            SemanticEvent::CallUpdated { call_id: 3 }
+        ));
+        assert!(matches!(
+            notification_rx.try_recv().unwrap(),
+            SemanticEvent::NotificationsSynchronized { .. }
         ));
     }
 

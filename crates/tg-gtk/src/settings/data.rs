@@ -8,7 +8,7 @@ use glib::clone;
 use tg_core::account::{Language, NetworkKind, AUTO_DELETE_OPTIONS};
 
 use super::dialogs;
-use super::{action_row, button_row, category, on_expand, run, Ctx, DynamicRows};
+use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -279,6 +279,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         move |_| dialogs::create_folder(&ctx, || {})
     ));
 
-    on_expand(&row, reload);
+    on_open(&row, reload);
     row
 }

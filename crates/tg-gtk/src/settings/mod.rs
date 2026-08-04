@@ -1,21 +1,28 @@
-//! The Settings tab: collapsed categories that expand into their settings.
+//! The Settings tab: a list of categories, each of which opens as its own
+//! page.
 //!
-//! Every category is a `gtk::Expander`, which assistive technology reads as
-//! one control with a collapsed/expanded state — so the page opens as a short
-//! list of eight names rather than a hundred controls to walk past, and each
-//! category is one Enter away.
+//! The categories used to be expanders, which put a hundred controls into one
+//! long page whose length changed under the reading cursor as things opened
+//! and closed. They are now an `adw::NavigationView`: the tab shows a short
+//! list of names, Enter on one pushes a page containing only that category's
+//! settings, and Back — the header button, Escape, or Alt+Left — returns to
+//! the list with focus on the row it was opened from.
 //!
-//! Two rules run through the whole page:
+//! Three rules run through the whole surface:
 //!
 //! * **Server settings are read back, never assumed.** A category loads from
-//!   TDLib each time it is expanded, because another device can change any of
+//!   TDLib each time it is opened, because another device can change any of
 //!   it at any moment (`design-lessons.md`).
 //! * **One accessible control per setting.** Rows are libadwaita rows
-//!   (`SwitchRow`, `ComboRow`, `EntryRow`), which carry their own labels,
-//!   roles and states, so a screen reader reads "Message preview, switch, on"
-//!   without any of it being hand-assembled.
+//!   (`SwitchRow`, `EntryRow`), which carry their own labels, roles and
+//!   states, so a screen reader reads "Message preview, switch, on" without
+//!   any of it being hand-assembled.
+//! * **A setting with a fixed set of answers is a combo box** — see
+//!   `choice_row`, and the note there on why it is not `adw::ComboRow`.
 
 mod account;
+mod audio;
+mod calls;
 mod data;
 mod devices;
 mod dialogs;
@@ -31,16 +38,45 @@ use adw::prelude::*;
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
+use crate::focus;
 use crate::prefs::Prefs;
 
 pub struct Settings {
     pub root: gtk::Widget,
+    inner: Rc<Navigation>,
+}
+
+impl Settings {
+    /// The category list, for the shell's focus order.
+    pub fn list(&self) -> gtk::ListBox {
+        self.inner.list.clone()
+    }
+
+    /// Returns to the category list. `false` when the list is already what is
+    /// showing, so the caller can let Escape carry on to the next rung.
+    pub fn go_back(&self) -> bool {
+        if self.inner.open.borrow().is_none() {
+            return false;
+        }
+        self.inner.view.pop();
+        true
+    }
+}
+
+/// The navigation state of the Settings tab.
+struct Navigation {
+    view: adw::NavigationView,
+    list: gtk::ListBox,
+    /// Tag of the open category page, if any.
+    open: RefCell<Option<String>>,
+    announcer: Announcer,
 }
 
 pub(crate) struct Ctx {
     pub session: Arc<Session>,
     pub announcer: Announcer,
     pub prefs: Prefs,
+    pub audio: crate::audio::Audio,
     pub window: gtk::Window,
     /// True while values are being written into widgets from the server, so
     /// the change handlers do not echo them straight back.
@@ -60,78 +96,177 @@ pub fn build(
     session: &Arc<Session>,
     announcer: &Announcer,
     prefs: &Prefs,
+    audio: &crate::audio::Audio,
     window: &gtk::Window,
+    call_media: Option<&crate::call_native::NativeLibrary>,
 ) -> Settings {
     let ctx = Rc::new(Ctx {
         session: Arc::clone(session),
         announcer: announcer.clone(),
         prefs: prefs.clone(),
+        audio: audio.clone(),
         window: window.clone(),
         syncing: Cell::new(false),
     });
 
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    column.set_margin_top(12);
-    column.set_margin_bottom(12);
-    column.set_margin_start(12);
-    column.set_margin_end(12);
-    for category in [
+    let categories = [
         account::build(&ctx),
         notifications::build(&ctx),
         privacy::build(&ctx),
         data::build(&ctx),
+        audio::build(&ctx),
+        calls::build(&ctx, call_media),
         devices::build(&ctx),
         local::appearance(&ctx),
         local::accessibility(&ctx),
         local::about(),
-    ] {
-        column.append(category.widget());
+    ];
+
+    let view = adw::NavigationView::new();
+
+    // -- The list of categories -------------------------------------------
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label("Settings categories"),
+        gtk::accessible::Property::Description(
+            "Up and Down move between categories, Enter opens one, Escape goes back",
+        ),
+    ]);
+    // Left and Right otherwise reach the navigation split view behind the
+    // tab and look like the row was activated.
+    focus::ignore_horizontal_arrows(&list);
+
+    for category in &categories {
+        list.append(&category.entry_row());
+        view.add(&category.page());
     }
+
+    let list_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list_column.set_margin_top(12);
+    list_column.set_margin_bottom(12);
+    list_column.set_margin_start(12);
+    list_column.set_margin_end(12);
+    list_column.append(&list);
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&column)
+        .child(&list_column)
         .vexpand(true)
         .build();
+    let root_page = adw::NavigationPage::builder()
+        .child(&page_shell(&scroller, "Settings"))
+        .title("Settings")
+        .tag("categories")
+        .build();
+    view.add(&root_page);
+    view.replace(&[root_page]);
+
+    let navigation = Rc::new(Navigation {
+        view: view.clone(),
+        list: list.clone(),
+        open: RefCell::new(None),
+        announcer: announcer.clone(),
+    });
+
+    // Opening a category loads it from the server first, then pushes.
+    let openers: Vec<(String, Rc<dyn Fn()>)> = categories
+        .iter()
+        .map(|category| (category.tag.clone(), category.loader()))
+        .collect();
+    {
+        let navigation = Rc::clone(&navigation);
+        list.connect_row_activated(move |_, row| {
+            let index = row.index();
+            let Some((tag, load)) = openers.get(index as usize) else {
+                return;
+            };
+            load();
+            navigation.view.push_by_tag(tag);
+        });
+    }
+
+    // The page a category lives on is only known to the view; asking it back
+    // is how the shell knows whether Escape has a page to pop.
+    {
+        let navigation = Rc::clone(&navigation);
+        view.connect_visible_page_notify(move |view| {
+            let tag = view
+                .visible_page()
+                .and_then(|page| page.tag())
+                .map(|tag| tag.to_string());
+            let title = view
+                .visible_page()
+                .and_then(|page| page.title().into())
+                .unwrap_or_default();
+            let inside = tag.as_deref().is_some_and(|tag| tag != "categories");
+            let was_inside = navigation.open.borrow().is_some();
+            *navigation.open.borrow_mut() = inside.then(|| tag.clone().unwrap_or_default());
+
+            // Focus lands where the page starts, and the page says its own
+            // name — a screen reader has no other cue that the surface
+            // changed under it.
+            if inside {
+                navigation.announcer.announce(Class::Info, &title);
+            } else if was_inside {
+                focus::focus_list(&navigation.list);
+                navigation.announcer.announce(Class::Info, "Settings");
+            }
+        });
+    }
 
     Settings {
-        root: scroller.upcast(),
+        root: view.upcast(),
+        inner: navigation,
     }
+}
+
+/// Wraps a page's content in a header bar, so every category page carries a
+/// real Back button — reachable by Tab and named by libadwaita — and not only
+/// the Escape shortcut.
+fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarView {
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(content));
+    toolbar
 }
 
 // ---------------------------------------------------------------------------
 // Shared building blocks
 // ---------------------------------------------------------------------------
 
-/// A collapsed category: one accessible control that expands into its
-/// settings.
+/// One settings category: a row in the list, and the page that row opens.
 ///
-/// `adw::ExpanderRow` would be the obvious choice and is *not* used, because
-/// it puts two expandable nodes with the same name into the accessibility
-/// tree — its outer row and its inner header — so a screen reader meets every
-/// category twice. `gtk::Expander` is a single node with an expanded state,
-/// which is what the "one accessible node per row" invariant asks for.
+/// The row is a plain `adw::ActionRow` rather than anything expandable, so
+/// assistive technology meets exactly one node per category with no state to
+/// interpret — the category is a place you go, not a thing that unfolds.
 #[derive(Clone)]
 pub(crate) struct Category {
-    pub expander: gtk::Expander,
+    /// Both the page tag and the row's identity, so activating row *n* opens
+    /// page *n* without either side holding a widget reference.
+    tag: String,
+    title: String,
+    subtitle: String,
     group: adw::PreferencesGroup,
+    /// Loads the category's server state; run each time the page opens.
+    load: Rc<RefCell<Option<Loader>>>,
 }
 
+/// A category's "read this back from the server" closure.
+type Loader = Rc<dyn Fn()>;
+
 pub(crate) fn category(title: &str, subtitle: &str) -> Category {
-    let group = adw::PreferencesGroup::new();
-    let expander = gtk::Expander::builder()
-        .label(title)
-        .child(&group)
-        .margin_top(4)
-        .margin_bottom(4)
-        .build();
-    // The description carries what a subtitle would have said; the label is
-    // the category name alone so it stays short when spoken.
-    expander.update_property(&[
-        gtk::accessible::Property::Label(title),
-        gtk::accessible::Property::Description(subtitle),
-    ]);
-    Category { expander, group }
+    Category {
+        tag: title.to_ascii_lowercase().replace(' ', "-"),
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        group: adw::PreferencesGroup::new(),
+        load: Rc::new(RefCell::new(None)),
+    }
 }
 
 impl Category {
@@ -143,18 +278,82 @@ impl Category {
         self.group.remove(row);
     }
 
-    pub fn widget(&self) -> &gtk::Expander {
-        &self.expander
+    /// The row in the categories list.
+    ///
+    /// Built by hand rather than as an `adw::ActionRow` for the reason every
+    /// row in this app is: libadwaita exposes the title and subtitle as label
+    /// children of the row, so a screen reader reads the row's name and then
+    /// reads both labels again. The row here is one node whose name is the
+    /// whole sentence, and the labels inside it are presentation-only.
+    fn entry_row(&self) -> gtk::ListBoxRow {
+        let title = gtk::Label::builder()
+            .label(&self.title)
+            .xalign(0.0)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let subtitle = gtk::Label::builder()
+            .label(&self.subtitle)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label", "caption"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_margin_top(10);
+        text.set_margin_bottom(10);
+        text.set_margin_start(12);
+        text.set_margin_end(12);
+        text.append(&title);
+        text.append(&subtitle);
+
+        let row = gtk::ListBoxRow::builder()
+            .activatable(true)
+            .child(&text)
+            .build();
+        row.update_property(&[
+            gtk::accessible::Property::Label(&format!("{}. {}", self.title, self.subtitle)),
+            gtk::accessible::Property::Description("Enter opens this category"),
+        ]);
+        row
+    }
+
+    /// The page the row opens.
+    fn page(&self) -> adw::NavigationPage {
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.set_margin_top(12);
+        column.set_margin_bottom(12);
+        column.set_margin_start(12);
+        column.set_margin_end(12);
+        column.append(&self.group);
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&column)
+            .vexpand(true)
+            .build();
+        adw::NavigationPage::builder()
+            .child(&page_shell(&scroller, &self.title))
+            .title(&self.title)
+            .tag(&self.tag)
+            .build()
+    }
+
+    fn loader(&self) -> Loader {
+        match self.load.borrow().clone() {
+            Some(load) => load,
+            None => Rc::new(|| {}),
+        }
     }
 }
 
-/// Loads a category's server state every time it is opened.
-pub(crate) fn on_expand(category: &Category, load: impl Fn() + 'static) {
-    category.expander.connect_expanded_notify(move |expander| {
-        if expander.is_expanded() {
-            load();
-        }
-    });
+/// Registers the reload a category runs every time its page is opened.
+///
+/// Named for what it guarantees rather than for the widget event behind it:
+/// server settings are read back on every visit, never cached and assumed
+/// (`design-lessons.md`).
+pub(crate) fn on_open(category: &Category, load: impl Fn() + 'static) {
+    *category.load.borrow_mut() = Some(Rc::new(load));
 }
 
 pub(crate) fn action_row(title: &str, subtitle: &str) -> adw::ActionRow {

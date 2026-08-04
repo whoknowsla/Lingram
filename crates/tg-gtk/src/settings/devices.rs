@@ -7,7 +7,7 @@ use glib::clone;
 use tg_core::account::ActiveSession;
 
 use super::dialogs;
-use super::{action_row, button_row, category, on_expand, run, Ctx, DynamicRows};
+use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
 
 /// Telegram's own choices for "log out devices that have been idle this long".
 const TTL_OPTIONS: [(&str, i64); 4] = [
@@ -230,7 +230,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         move |_| dialogs::add_proxy(&ctx, || {})
     ));
 
-    on_expand(&row, reload);
+    on_open(&row, reload);
     row
 }
 

@@ -1,0 +1,1277 @@
+//! One-to-one call coordinator and accessible call window.
+//!
+//! Unigram's lifecycle is preserved: one active private call, a separate
+//! incoming/outgoing window, TDLib signaling bridged to tgcalls, and distinct
+//! sounds for ringing/connecting/busy/end/failure. Screen sharing is
+//! deliberately absent.
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use tg_core::events::{EventFilter, SemanticEvent};
+use tg_core::settings::DevicePreference;
+use tg_core::types::{Call, CallDiscardReason, CallId, CallState, UserId};
+use tg_core::Session;
+
+use crate::announcer::{Announcer, Class};
+use crate::call_native::{
+    ConnectionState, DeviceInventory, DeviceKind, Engine, MediaDevice, NativeEvent, NativeLibrary,
+    VideoFrame,
+};
+use crate::prefs::Prefs;
+use crate::sounds::{CallEffect, CallSounds};
+
+pub struct Coordinator {
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    application: adw::Application,
+    parent: gtk::Window,
+    session: Arc<Session>,
+    announcer: Announcer,
+    prefs: Prefs,
+    native: Result<NativeLibrary, String>,
+    sounds: CallSounds,
+    active: RefCell<Option<ActiveCall>>,
+    /// Outgoing requests canceled before `createCall` returned an id.
+    canceled_outgoing: RefCell<std::collections::HashSet<UserId>>,
+    window: RefCell<Option<CallWindow>>,
+    events_task: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+struct ActiveCall {
+    id: CallId,
+    user_id: UserId,
+    is_outgoing: bool,
+    is_video: bool,
+    muted: bool,
+    camera_enabled: bool,
+    microphone: DevicePreference,
+    speaker: DevicePreference,
+    camera: DevicePreference,
+    engine: Option<Engine>,
+    last_signal: u64,
+    connected_at: Option<Instant>,
+    terminal: bool,
+}
+
+impl ActiveCall {
+    fn new(call: &Call, prefs: &Prefs) -> Self {
+        let settings = prefs.get();
+        Self {
+            id: call.id,
+            user_id: call.user_id,
+            is_outgoing: call.is_outgoing,
+            is_video: call.is_video,
+            muted: false,
+            camera_enabled: call.is_video,
+            microphone: settings.audio_input,
+            speaker: settings.audio_output,
+            camera: settings.call_camera,
+            engine: None,
+            last_signal: 0,
+            connected_at: None,
+            terminal: false,
+        }
+    }
+
+    fn pending(user_id: UserId, is_video: bool, prefs: &Prefs) -> Self {
+        let settings = prefs.get();
+        Self {
+            id: 0,
+            user_id,
+            is_outgoing: true,
+            is_video,
+            muted: false,
+            camera_enabled: is_video,
+            microphone: settings.audio_input,
+            speaker: settings.audio_output,
+            camera: settings.call_camera,
+            engine: None,
+            last_signal: 0,
+            connected_at: None,
+            terminal: false,
+        }
+    }
+}
+
+impl Coordinator {
+    pub fn new(
+        application: &adw::Application,
+        parent: &gtk::Window,
+        session: &Arc<Session>,
+        announcer: &Announcer,
+        prefs: &Prefs,
+        audio: &crate::audio::Audio,
+    ) -> Rc<Self> {
+        let native = NativeLibrary::load();
+        if let Err(error) = &native {
+            tracing::warn!(error, "private calls unavailable");
+        }
+        let coordinator = Rc::new(Self {
+            inner: Rc::new(Inner {
+                application: application.clone(),
+                parent: parent.clone(),
+                session: Arc::clone(session),
+                announcer: announcer.clone(),
+                prefs: prefs.clone(),
+                native,
+                sounds: CallSounds::new(audio),
+                active: RefCell::new(None),
+                canceled_outgoing: RefCell::new(std::collections::HashSet::new()),
+                window: RefCell::new(None),
+                events_task: RefCell::new(None),
+            }),
+        });
+        coordinator.subscribe();
+        coordinator.follow_audio_devices(audio);
+        coordinator.poll_native();
+        coordinator.install_main_window_shortcut();
+        coordinator
+    }
+
+    /// Keeps a call on the device the application is set to, for as long as
+    /// the call lasts.
+    ///
+    /// A call is the one thing here that holds a device open for minutes at a
+    /// time, so it is the one thing that cannot resolve its devices once and
+    /// assume they stay true: the user may pick another speaker in Settings
+    /// mid-call, or plug in the headset they meant to use, or unplug the one
+    /// the call is on. Telegram Desktop pushes every change of the resolved
+    /// id into the running instance for exactly this reason
+    /// (`calls_call.cpp`, `Call::setupMediaDevices`) instead of waiting for
+    /// the next call.
+    fn follow_audio_devices(self: &Rc<Self>, audio: &crate::audio::Audio) {
+        let weak = Rc::downgrade(self);
+        let audio = audio.clone();
+        let listener_audio = audio.clone();
+        audio.connect_changed(move || {
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            coordinator.reapply_devices(&listener_audio);
+        });
+    }
+
+    fn reapply_devices(&self, audio: &crate::audio::Audio) {
+        if self.inner.active.borrow().is_none() {
+            return;
+        }
+        // The engine enumerated its devices when it loaded, so a device
+        // attached since then is not in that list and cannot be resolved
+        // from it until it is read again.
+        if let Ok(native) = &self.inner.native {
+            native.refresh_devices();
+        }
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        active.microphone = audio.preference(crate::audio::Direction::Input);
+        active.speaker = audio.preference(crate::audio::Direction::Output);
+        self.push_devices(active);
+    }
+
+    /// Hands the engine the devices the active call should be using now.
+    fn push_devices(&self, active: &mut ActiveCall) {
+        let native = self.inner.native.as_ref().ok();
+        let microphone = selected_device(native, DeviceKind::Microphone, &active.microphone);
+        let speaker = selected_device(native, DeviceKind::Speaker, &active.speaker);
+        let camera = selected_device(native, DeviceKind::Camera, &active.camera);
+        if let Some(engine) = active.engine.as_ref() {
+            engine.set_devices(
+                microphone,
+                speaker,
+                camera,
+                active.is_video,
+                active.camera_enabled,
+            );
+        }
+    }
+
+    pub fn native(&self) -> Option<NativeLibrary> {
+        self.inner.native.as_ref().ok().cloned()
+    }
+
+    pub fn start_outgoing(self: &Rc<Self>, user_id: UserId, is_video: bool) {
+        if self.inner.active.borrow().is_some() {
+            self.inner
+                .announcer
+                .announce(Class::Urgent, "A call is already in progress");
+            if let Some(window) = self.inner.window.borrow().as_ref() {
+                window.window.present();
+            }
+            return;
+        }
+        let protocol = match &self.inner.native {
+            Ok(native) => native.protocol().clone(),
+            Err(error) => {
+                self.inner.announcer.announce(Class::Urgent, error);
+                return;
+            }
+        };
+        self.inner.canceled_outgoing.borrow_mut().remove(&user_id);
+        *self.inner.active.borrow_mut() =
+            Some(ActiveCall::pending(user_id, is_video, &self.inner.prefs));
+        self.ensure_window(user_id, is_video);
+        self.set_status(if is_video {
+            "Starting video call"
+        } else {
+            "Starting voice call"
+        });
+        self.show_outgoing_controls();
+
+        let weak = Rc::downgrade(self);
+        let session = Arc::clone(&self.inner.session);
+        glib::spawn_future_local(async move {
+            match session.create_call(user_id, &protocol, is_video).await {
+                Ok(call_id) if call_id != 0 => {
+                    if let Some(coordinator) = weak.upgrade() {
+                        let canceled = coordinator
+                            .inner
+                            .canceled_outgoing
+                            .borrow()
+                            .contains(&user_id);
+                        if canceled {
+                            let _ = session.discard_call(call_id, false, 0, is_video).await;
+                            coordinator.close();
+                            return;
+                        }
+                        if let Some(active) = coordinator.inner.active.borrow_mut().as_mut() {
+                            if active.user_id == user_id && active.id == 0 {
+                                active.id = call_id;
+                            }
+                        }
+                        if let Some(call) = coordinator.inner.session.store.call(call_id) {
+                            coordinator.apply_call(call);
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if let Some(coordinator) = weak.upgrade() {
+                        coordinator.fail("Telegram did not return a call identifier");
+                    }
+                }
+                Err(error) => {
+                    if let Some(coordinator) = weak.upgrade() {
+                        coordinator.fail(&format!("The call could not be started: {error}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn subscribe(self: &Rc<Self>) {
+        // Subscribe before reading the snapshot: early incoming signaling can
+        // enter the store while the call window is being built without a gap.
+        let mut events = self.inner.session.subscribe(EventFilter::Calls);
+        for call in self.inner.session.store.calls() {
+            if !call.state.is_terminal() {
+                self.apply_call(call);
+            }
+        }
+        let weak = Rc::downgrade(self);
+        let task = glib::spawn_future_local(async move {
+            while let Some(event) = events.recv().await {
+                let Some(coordinator) = weak.upgrade() else {
+                    break;
+                };
+                match event {
+                    SemanticEvent::CallUpdated { call_id } => {
+                        if let Some(call) = coordinator.inner.session.store.call(call_id) {
+                            coordinator.apply_call(call);
+                        }
+                    }
+                    SemanticEvent::CallSignalingData { call_id, .. } => {
+                        coordinator.drain_signaling(call_id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        *self.inner.events_task.borrow_mut() = Some(task);
+    }
+
+    fn install_main_window_shortcut(self: &Rc<Self>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            if is_mute_shortcut(key, state) {
+                if let Some(coordinator) = weak.upgrade() {
+                    if coordinator.inner.active.borrow().is_some() {
+                        coordinator.toggle_mute();
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        self.inner.parent.add_controller(keys);
+    }
+
+    fn apply_call(self: &Rc<Self>, call: Call) {
+        let canceled_before_creation = call.is_outgoing
+            && self
+                .inner
+                .canceled_outgoing
+                .borrow()
+                .contains(&call.user_id);
+        if canceled_before_creation {
+            if call.state.is_terminal() {
+                self.inner
+                    .canceled_outgoing
+                    .borrow_mut()
+                    .remove(&call.user_id);
+                return;
+            }
+            let session = Arc::clone(&self.inner.session);
+            let call_id = call.id;
+            let is_video = call.is_video;
+            glib::spawn_future_local(async move {
+                let _ = session.discard_call(call_id, false, 0, is_video).await;
+            });
+            self.close();
+            return;
+        }
+        let active_identity = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| (active.id, active.user_id));
+        if let Some((active_id, active_user)) = active_identity {
+            let is_pending_outgoing = active_id == 0 && active_user == call.user_id;
+            if active_id != call.id && !is_pending_outgoing {
+                if !call.is_outgoing && !call.state.is_terminal() {
+                    // Unigram declines a second incoming call as busy.
+                    let session = Arc::clone(&self.inner.session);
+                    glib::spawn_future_local(async move {
+                        let _ = session.discard_call(call.id, true, 0, call.is_video).await;
+                    });
+                }
+                return;
+            }
+        } else if call.state.is_terminal() {
+            return;
+        } else {
+            *self.inner.active.borrow_mut() = Some(ActiveCall::new(&call, &self.inner.prefs));
+        }
+
+        {
+            let mut active_ref = self.inner.active.borrow_mut();
+            let Some(active) = active_ref.as_mut() else {
+                return;
+            };
+            active.id = call.id;
+            active.user_id = call.user_id;
+            active.is_outgoing = call.is_outgoing;
+            active.is_video = call.is_video;
+        }
+        self.ensure_window(call.user_id, call.is_video);
+
+        match &call.state {
+            CallState::Pending {
+                is_created,
+                is_received,
+            } => {
+                if call.is_outgoing {
+                    self.show_outgoing_controls();
+                    self.set_status(if *is_received {
+                        "Ringing"
+                    } else if *is_created {
+                        "Waiting for the other person"
+                    } else {
+                        "Requesting call"
+                    });
+                    self.inner.sounds.play(CallEffect::Ringback);
+                } else {
+                    self.show_incoming_controls();
+                    self.set_status(if call.is_video {
+                        "Incoming video call"
+                    } else {
+                        "Incoming voice call"
+                    });
+                    self.inner.sounds.play(CallEffect::Incoming);
+                    self.inner.announcer.announce(
+                        Class::Urgent,
+                        if call.is_video {
+                            "Incoming video call"
+                        } else {
+                            "Incoming voice call"
+                        },
+                    );
+                    // Presenting a separate transient application window is
+                    // GTK's foreground request. On Wayland the compositor has
+                    // the final say about focus stealing.
+                    if let Some(window) = self.inner.window.borrow().as_ref() {
+                        window.window.present();
+                        window.accept.grab_focus();
+                    }
+                }
+            }
+            CallState::ExchangingKeys => {
+                self.inner.sounds.play(CallEffect::Connecting);
+                self.show_outgoing_controls();
+                self.set_status("Exchanging encryption keys");
+            }
+            CallState::Ready { .. } => {
+                self.show_active_controls();
+                self.set_status("Connecting");
+                self.inner.sounds.play(CallEffect::Connecting);
+                self.start_media(&call);
+            }
+            CallState::HangingUp => self.set_status("Ending call"),
+            CallState::Discarded { reason } => self.finish(*reason),
+            CallState::Error { message, .. } => {
+                let message = if message.is_empty() {
+                    "The call failed".to_owned()
+                } else {
+                    format!("The call failed: {message}")
+                };
+                self.fail(&message);
+            }
+            CallState::Unsupported(_) => self.fail("This call state is not supported"),
+        }
+    }
+
+    fn start_media(self: &Rc<Self>, call: &Call) {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        if active.engine.is_some() {
+            drop(active_ref);
+            self.drain_signaling(call.id);
+            return;
+        }
+        let native = match &self.inner.native {
+            Ok(native) => native,
+            Err(error) => {
+                let error = error.clone();
+                drop(active_ref);
+                self.fail(&error);
+                return;
+            }
+        };
+        match native.start(call, &active.microphone, &active.speaker, &active.camera) {
+            Ok(engine) => active.engine = Some(engine),
+            Err(error) => {
+                drop(active_ref);
+                self.fail(&format!("Call media could not start: {error}"));
+                return;
+            }
+        }
+        drop(active_ref);
+        self.drain_signaling(call.id);
+    }
+
+    fn drain_signaling(&self, call_id: CallId) {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        if active.id != call_id || active.engine.is_none() {
+            return;
+        }
+        let signals = self
+            .inner
+            .session
+            .store
+            .call_signals_after(call_id, active.last_signal);
+        let engine = active.engine.as_ref().expect("engine checked");
+        for signal in signals {
+            engine.signal(signal.data);
+            active.last_signal = signal.sequence;
+        }
+    }
+
+    fn poll_native(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(33), move || {
+            let Some(coordinator) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            coordinator.poll_once();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn poll_once(self: &Rc<Self>) {
+        let (events, frames) = {
+            let active_ref = self.inner.active.borrow();
+            let Some(engine) = active_ref
+                .as_ref()
+                .and_then(|active| active.engine.as_ref())
+            else {
+                return;
+            };
+            let mut events = Vec::new();
+            while let Some(event) = engine.try_event() {
+                events.push(event);
+            }
+            (events, engine.take_frames())
+        };
+        for event in events {
+            match event {
+                NativeEvent::Signaling(data) => {
+                    let Some(call_id) = self.inner.active.borrow().as_ref().map(|active| active.id)
+                    else {
+                        continue;
+                    };
+                    let session = Arc::clone(&self.inner.session);
+                    glib::spawn_future_local(async move {
+                        if let Err(error) = session.send_call_signaling_data(call_id, &data).await {
+                            tracing::warn!(error = %error, "call signaling send failed");
+                        }
+                    });
+                }
+                NativeEvent::Connection(ConnectionState::Connecting) => {
+                    self.set_status("Connecting");
+                }
+                NativeEvent::Connection(ConnectionState::Connected) => {
+                    self.inner.sounds.stop();
+                    if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                        active.connected_at.get_or_insert_with(Instant::now);
+                    }
+                    self.set_status("Call connected");
+                    self.inner.announcer.announce(Class::Info, "Call connected");
+                }
+                NativeEvent::Connection(ConnectionState::Failed) => {
+                    self.fail("The call connection failed");
+                    self.discard(true);
+                }
+                NativeEvent::Connection(ConnectionState::Closed) => {
+                    self.set_status("Call ended");
+                }
+                NativeEvent::Error(error) => {
+                    self.fail(&format!("Call media failed: {error}"));
+                    self.discard(true);
+                }
+            }
+        }
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            if let Some(frame) = frames.0 {
+                set_picture_frame(&window.local_video, frame);
+            }
+            if let Some(frame) = frames.1 {
+                set_picture_frame(&window.remote_video, frame);
+            }
+        }
+    }
+
+    fn ensure_window(self: &Rc<Self>, user_id: UserId, is_video: bool) {
+        if self.inner.window.borrow().is_none() {
+            let title = self
+                .inner
+                .session
+                .store
+                .user(user_id)
+                .map(|user| user.full_name())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "Telegram user".into());
+            let inventory = self
+                .inner
+                .native
+                .as_ref()
+                .map(NativeLibrary::devices)
+                .unwrap_or_default();
+            let settings = self.inner.prefs.get();
+            let window = CallWindow::new(
+                &self.inner.application,
+                &self.inner.parent,
+                &title,
+                is_video,
+                &inventory,
+                &settings.audio_input,
+                &settings.audio_output,
+                &settings.call_camera,
+                Rc::downgrade(self),
+            );
+            *self.inner.window.borrow_mut() = Some(window);
+        }
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.set_identity(user_id, is_video, &self.inner.session);
+            window.window.present();
+        }
+    }
+
+    fn accept(self: &Rc<Self>) {
+        let Some(call_id) = self.inner.active.borrow().as_ref().map(|active| active.id) else {
+            return;
+        };
+        let protocol = match &self.inner.native {
+            Ok(native) => native.protocol().clone(),
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
+        self.inner.sounds.stop();
+        self.set_status("Accepting call");
+        self.show_active_controls();
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            if let Err(error) = session.accept_call(call_id, &protocol).await {
+                if let Some(coordinator) = weak.upgrade() {
+                    coordinator.fail(&format!("The call could not be accepted: {error}"));
+                }
+            }
+        });
+    }
+
+    fn discard(&self, disconnected: bool) {
+        let details = self.inner.active.borrow().as_ref().map(|active| {
+            let duration = active
+                .connected_at
+                .map(|started| started.elapsed().as_secs().min(i32::MAX as u64) as i32)
+                .unwrap_or(0);
+            (active.id, duration, active.is_video)
+        });
+        let Some((call_id, duration, is_video)) = details else {
+            return;
+        };
+        self.inner.sounds.stop();
+        if call_id == 0 {
+            if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                active.terminal = true;
+                self.inner
+                    .canceled_outgoing
+                    .borrow_mut()
+                    .insert(active.user_id);
+            }
+            self.set_status("Canceling call");
+            return;
+        }
+        self.set_status("Ending call");
+        let session = Arc::clone(&self.inner.session);
+        glib::spawn_future_local(async move {
+            if let Err(error) = session
+                .discard_call(call_id, disconnected, duration, is_video)
+                .await
+            {
+                tracing::warn!(error = %error, "call discard failed");
+            }
+        });
+    }
+
+    fn toggle_mute(&self) {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        active.muted = !active.muted;
+        if let Some(engine) = active.engine.as_ref() {
+            engine.set_muted(active.muted);
+        }
+        let muted = active.muted;
+        drop(active_ref);
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.mute.set_label(if muted { "Unmute" } else { "Mute" });
+            window.mute.update_property(&[
+                gtk::accessible::Property::Label(if muted {
+                    "Unmute microphone"
+                } else {
+                    "Mute microphone"
+                }),
+                gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+            ]);
+        }
+        let message = if muted {
+            "Microphone muted"
+        } else {
+            "Microphone unmuted"
+        };
+        self.inner.announcer.announce(Class::Info, message);
+    }
+
+    fn toggle_camera(&self) {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        active.camera_enabled = !active.camera_enabled;
+        let enabled = active.camera_enabled;
+        self.push_devices(active);
+        drop(active_ref);
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.camera.set_label(if enabled {
+                "Turn camera off"
+            } else {
+                "Turn camera on"
+            });
+            window.local_video.set_visible(enabled);
+        }
+        self.inner.announcer.announce(
+            Class::Info,
+            if enabled { "Camera on" } else { "Camera off" },
+        );
+    }
+
+    fn update_devices(&self, kind: DeviceKind, preference: DevicePreference) {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
+            return;
+        };
+        match kind {
+            DeviceKind::Microphone => active.microphone = preference,
+            DeviceKind::Speaker => active.speaker = preference,
+            DeviceKind::Camera => active.camera = preference,
+        }
+        self.push_devices(active);
+        drop(active_ref);
+        self.inner
+            .announcer
+            .announce(Class::Info, "Call device changed");
+    }
+
+    fn finish(self: &Rc<Self>, reason: CallDiscardReason) {
+        let connected = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.connected_at.is_some());
+        let outgoing = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.is_outgoing);
+        self.inner.sounds.stop();
+        if outgoing
+            && !connected
+            && matches!(
+                reason,
+                CallDiscardReason::Declined | CallDiscardReason::Missed
+            )
+        {
+            self.inner.sounds.play(CallEffect::Busy);
+            self.set_status("Call declined");
+        } else {
+            self.inner.sounds.play(CallEffect::End);
+            self.set_status(if matches!(reason, CallDiscardReason::Missed) {
+                "Missed call"
+            } else {
+                "Call ended"
+            });
+        }
+        self.mark_terminal_and_close();
+    }
+
+    fn fail(self: &Rc<Self>, message: &str) {
+        self.inner.sounds.stop();
+        self.inner.sounds.play(CallEffect::Failed);
+        self.set_status(message);
+        self.inner.announcer.announce(Class::Urgent, message);
+        self.mark_terminal_and_close();
+    }
+
+    fn mark_terminal_and_close(self: &Rc<Self>) {
+        let call_id = {
+            let mut active_ref = self.inner.active.borrow_mut();
+            let Some(active) = active_ref.as_mut() else {
+                return;
+            };
+            if active.terminal {
+                return;
+            }
+            active.terminal = true;
+            active.engine.take();
+            active.id
+        };
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(1800), move || {
+            if let Some(coordinator) = weak.upgrade() {
+                let still_same = coordinator
+                    .inner
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| active.id == call_id && active.terminal);
+                if still_same {
+                    coordinator.close();
+                }
+            }
+        });
+    }
+
+    fn close(&self) {
+        self.inner.sounds.stop();
+        self.inner.active.borrow_mut().take();
+        if let Some(window) = self.inner.window.borrow_mut().take() {
+            window.window.close();
+        }
+    }
+
+    fn set_status(&self, status: &str) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.status.set_label(status);
+        }
+    }
+
+    fn show_incoming_controls(&self) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.accept.set_visible(true);
+            window.decline.set_visible(true);
+            window.end.set_visible(false);
+            window.mute.set_visible(false);
+            window.camera.set_visible(false);
+            window.devices.set_visible(false);
+        }
+    }
+
+    fn show_outgoing_controls(&self) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.accept.set_visible(false);
+            window.decline.set_visible(false);
+            window.end.set_visible(true);
+            window.mute.set_visible(false);
+            window.camera.set_visible(false);
+            window.devices.set_visible(false);
+        }
+    }
+
+    fn show_active_controls(&self) {
+        let is_video = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.is_video);
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.accept.set_visible(false);
+            window.decline.set_visible(false);
+            window.end.set_visible(true);
+            window.mute.set_visible(true);
+            window.camera.set_visible(is_video);
+            window.devices.set_visible(true);
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(task) = self.events_task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+}
+
+fn selected_device(
+    native: Option<&NativeLibrary>,
+    kind: DeviceKind,
+    preference: &DevicePreference,
+) -> Option<MediaDevice> {
+    native.and_then(|native| native.devices().resolve(kind, preference))
+}
+
+struct CallWindow {
+    window: adw::ApplicationWindow,
+    person: gtk::Label,
+    call_type: gtk::Label,
+    status: gtk::Label,
+    remote_video: gtk::Picture,
+    local_video: gtk::Picture,
+    accept: gtk::Button,
+    decline: gtk::Button,
+    mute: gtk::Button,
+    camera: gtk::Button,
+    end: gtk::Button,
+    devices: gtk::Box,
+}
+
+impl CallWindow {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        application: &adw::Application,
+        parent: &gtk::Window,
+        title: &str,
+        is_video: bool,
+        inventory: &DeviceInventory,
+        microphone: &DevicePreference,
+        speaker: &DevicePreference,
+        camera_preference: &DevicePreference,
+        coordinator: Weak<Coordinator>,
+    ) -> Self {
+        let window = adw::ApplicationWindow::builder()
+            .application(application)
+            .transient_for(parent)
+            .title(format!("Call with {title}"))
+            .default_width(if is_video { 760 } else { 420 })
+            .default_height(if is_video { 600 } else { 380 })
+            .build();
+
+        let person = gtk::Label::builder()
+            .label(title)
+            .css_classes(["title-1"])
+            .wrap(true)
+            .build();
+        person.set_accessible_role(gtk::AccessibleRole::Heading);
+        let call_type = gtk::Label::builder()
+            .label(if is_video { "Video call" } else { "Voice call" })
+            .css_classes(["dim-label"])
+            .build();
+        let status = gtk::Label::builder()
+            .label("Preparing call")
+            .wrap(true)
+            .build();
+        status.set_accessible_role(gtk::AccessibleRole::Status);
+
+        let remote_video = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Contain)
+            .can_shrink(true)
+            .vexpand(true)
+            .visible(is_video)
+            .build();
+        remote_video.update_property(&[
+            gtk::accessible::Property::Label("Remote video"),
+            gtk::accessible::Property::Description("Video from the other call participant"),
+        ]);
+        let local_video = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Contain)
+            .can_shrink(true)
+            .halign(gtk::Align::End)
+            .visible(is_video)
+            .build();
+        local_video.set_size_request(180, 120);
+        local_video.update_property(&[
+            gtk::accessible::Property::Label("Camera preview"),
+            gtk::accessible::Property::Description("Your outgoing camera video"),
+        ]);
+        let videos = gtk::Overlay::new();
+        videos.set_child(Some(&remote_video));
+        videos.add_overlay(&local_video);
+        videos.set_visible(is_video);
+        videos.set_vexpand(is_video);
+
+        let accept = gtk::Button::builder()
+            .label("Accept")
+            .css_classes(["suggested-action"])
+            .build();
+        accept.update_property(&[gtk::accessible::Property::Label("Accept call")]);
+        let decline = gtk::Button::builder()
+            .label("Decline")
+            .css_classes(["destructive-action"])
+            .build();
+        decline.update_property(&[gtk::accessible::Property::Label("Decline call")]);
+        let mute = gtk::Button::builder().label("Mute").visible(false).build();
+        mute.update_property(&[
+            gtk::accessible::Property::Label("Mute microphone"),
+            gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+        ]);
+        let camera = gtk::Button::builder()
+            .label("Turn camera off")
+            .visible(false)
+            .build();
+        camera.update_property(&[gtk::accessible::Property::Label("Turn camera off")]);
+        let end = gtk::Button::builder()
+            .label("End call")
+            .css_classes(["destructive-action"])
+            .visible(false)
+            .build();
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::Center);
+        actions.append(&accept);
+        actions.append(&decline);
+        actions.append(&mute);
+        actions.append(&camera);
+        actions.append(&end);
+
+        let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        devices.set_visible(false);
+        for (kind, label, preference) in [
+            (DeviceKind::Microphone, "Microphone", microphone),
+            (DeviceKind::Speaker, "Speaker", speaker),
+            (DeviceKind::Camera, "Camera", camera_preference),
+        ] {
+            if kind == DeviceKind::Camera && !is_video {
+                continue;
+            }
+            let (row, dropdown, choices) = device_choice(inventory, kind, label, preference);
+            dropdown.connect_selected_notify({
+                let coordinator = coordinator.clone();
+                move |dropdown| {
+                    let Some(coordinator) = coordinator.upgrade() else {
+                        return;
+                    };
+                    let selected = dropdown.selected() as usize;
+                    let preference = choices
+                        .get(selected)
+                        .and_then(Clone::clone)
+                        .map(|device| device.preference())
+                        .unwrap_or_default();
+                    coordinator.update_devices(kind, preference);
+                }
+            });
+            devices.append(&row);
+        }
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_margin_top(18);
+        content.set_margin_bottom(18);
+        content.set_margin_start(18);
+        content.set_margin_end(18);
+        content.append(&person);
+        content.append(&call_type);
+        content.append(&status);
+        content.append(&videos);
+        content.append(&actions);
+        content.append(&devices);
+        window.set_content(Some(&content));
+
+        accept.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.accept();
+                }
+            }
+        });
+        decline.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.discard(false);
+                }
+            }
+        });
+        end.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.discard(false);
+                }
+            }
+        });
+        mute.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.toggle_mute();
+                }
+            }
+        });
+        camera.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.toggle_camera();
+                }
+            }
+        });
+        window.connect_close_request({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    if coordinator
+                        .inner
+                        .active
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| !active.terminal)
+                    {
+                        coordinator.discard(false);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed({
+            let coordinator = coordinator.clone();
+            move |_, key, _, state| {
+                if is_mute_shortcut(key, state) {
+                    if let Some(coordinator) = coordinator.upgrade() {
+                        coordinator.toggle_mute();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(keys);
+
+        Self {
+            window,
+            person,
+            call_type,
+            status,
+            remote_video,
+            local_video,
+            accept,
+            decline,
+            mute,
+            camera,
+            end,
+            devices,
+        }
+    }
+
+    fn set_identity(&self, user_id: UserId, is_video: bool, session: &Session) {
+        let title = session
+            .store
+            .user(user_id)
+            .map(|user| user.full_name())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Telegram user".into());
+        self.person.set_label(&title);
+        self.call_type
+            .set_label(if is_video { "Video call" } else { "Voice call" });
+        self.window.set_title(Some(&format!("Call with {title}")));
+    }
+}
+
+fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+    matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M) && state.contains(modifiers)
+}
+
+fn device_choice(
+    inventory: &DeviceInventory,
+    kind: DeviceKind,
+    label_text: &str,
+    preference: &DevicePreference,
+) -> (gtk::Box, gtk::DropDown, Rc<Vec<Option<MediaDevice>>>) {
+    let mut choices = vec![None];
+    choices.extend(inventory.list(kind).iter().cloned().map(Some));
+    let labels: Vec<String> = std::iter::once("System default".to_owned())
+        .chain(
+            inventory
+                .list(kind)
+                .iter()
+                .map(|device| device.name.clone()),
+        )
+        .collect();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = choices
+        .iter()
+        .position(|choice| {
+            choice
+                .as_ref()
+                .is_some_and(|device| device.id() == preference.id)
+        })
+        .unwrap_or(0) as u32;
+    let label = gtk::Label::builder()
+        .label(label_text)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let dropdown = gtk::DropDown::builder()
+        .model(&gtk::StringList::new(&label_refs))
+        .selected(selected)
+        .build();
+    dropdown.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.append(&label);
+    row.append(&dropdown);
+    (row, dropdown, Rc::new(choices))
+}
+
+fn set_picture_frame(picture: &gtk::Picture, frame: VideoFrame) {
+    let Some((width, height, rgba)) = i420_to_rgba(&frame) else {
+        return;
+    };
+    let bytes = glib::Bytes::from_owned(rgba);
+    let texture = gtk::gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        width as usize * 4,
+    );
+    picture.set_paintable(Some(&texture));
+}
+
+fn i420_to_rgba(frame: &VideoFrame) -> Option<(u16, u16, Vec<u8>)> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let y_size = width.checked_mul(height)?;
+    let uv_size = (width / 2).checked_mul(height / 2)?;
+    if frame.data.len() < y_size.checked_add(uv_size.checked_mul(2)?)? {
+        return None;
+    }
+    let rotation = frame.rotation % 360;
+    let (out_width, out_height) = if matches!(rotation, 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut rgba = vec![0_u8; out_width.checked_mul(out_height)?.checked_mul(4)?];
+    for out_y in 0..out_height {
+        for out_x in 0..out_width {
+            let (x, y) = match rotation {
+                90 => (out_y, height - 1 - out_x),
+                180 => (width - 1 - out_x, height - 1 - out_y),
+                270 => (width - 1 - out_y, out_x),
+                _ => (out_x, out_y),
+            };
+            let yy = frame.data[y * width + x] as i32;
+            let uv_index = (y / 2) * (width / 2) + x / 2;
+            let u = frame.data[y_size + uv_index] as i32 - 128;
+            let v = frame.data[y_size + uv_size + uv_index] as i32 - 128;
+            let c = (yy - 16).max(0);
+            let r = (298 * c + 409 * v + 128) >> 8;
+            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
+            let b = (298 * c + 516 * u + 128) >> 8;
+            let offset = (out_y * out_width + out_x) * 4;
+            rgba[offset] = r.clamp(0, 255) as u8;
+            rgba[offset + 1] = g.clamp(0, 255) as u8;
+            rgba[offset + 2] = b.clamp(0, 255) as u8;
+            rgba[offset + 3] = 255;
+        }
+    }
+    Some((out_width as u16, out_height as u16, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i420_frame_is_copied_to_opaque_rgba() {
+        let frame = VideoFrame {
+            width: 2,
+            height: 2,
+            rotation: 0,
+            data: vec![235, 235, 235, 235, 128, 128],
+        };
+        let (width, height, rgba) = i420_to_rgba(&frame).expect("valid frame");
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn ninety_degree_video_rotation_swaps_dimensions() {
+        let frame = VideoFrame {
+            width: 2,
+            height: 4,
+            rotation: 90,
+            data: vec![128; 12],
+        };
+        let (width, height, _) = i420_to_rgba(&frame).expect("valid frame");
+        assert_eq!((width, height), (4, 2));
+    }
+
+    #[test]
+    fn mute_shortcut_requires_control_and_shift() {
+        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+        assert!(is_mute_shortcut(gtk::gdk::Key::m, both));
+        assert!(is_mute_shortcut(gtk::gdk::Key::M, both));
+        assert!(!is_mute_shortcut(
+            gtk::gdk::Key::m,
+            gtk::gdk::ModifierType::CONTROL_MASK
+        ));
+    }
+}

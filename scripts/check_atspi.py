@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Launch the deterministic Lingram fixture and assert its AT-SPI tree."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi  # noqa: E402
+
+
+WINDOW_NAME = "Lingram Accessibility Fixture"
+
+
+def children(node):
+    for index in range(node.get_child_count()):
+        child = node.get_child_at_index(index)
+        if child is not None:
+            yield child
+
+
+def walk(root):
+    pending = [root]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        try:
+            identity = hash(node)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            yield node
+            pending.extend(children(node))
+        except Exception:
+            # A transient GTK node can disappear while its parent updates.
+            continue
+
+
+def find_fixture(timeout: float = 15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        desktop = Atspi.get_desktop(0)
+        for node in walk(desktop):
+            try:
+                if (node.get_name() or "") == WINDOW_NAME:
+                    return node
+            except Exception:
+                pass
+        time.sleep(0.1)
+    desktop = Atspi.get_desktop(0)
+    visible = []
+    for node in walk(desktop):
+        try:
+            name = node.get_name() or ""
+            if name:
+                visible.append((node.get_role_name(), name))
+        except Exception:
+            pass
+    raise AssertionError(
+        f"AT-SPI window {WINDOW_NAME!r} did not appear; visible nodes: {visible[:30]}"
+    )
+
+
+def state(node, value) -> bool:
+    return node.get_state_set().contains(value)
+
+
+def node_path(node) -> str:
+    parts = []
+    current = node
+    for _ in range(8):
+        try:
+            role = current.get_role_name() or "unknown"
+            name = current.get_name() or "<unnamed>"
+            index = current.get_index_in_parent()
+            parts.append(f"{role}[{index}]:{name}")
+            current = current.get_parent()
+            if current is None:
+                break
+        except Exception:
+            break
+    return " > ".join(reversed(parts))
+
+
+def assert_tree(root) -> None:
+    nodes = list(walk(root))
+    if len(nodes) > 220:
+        raise AssertionError(f"fixture tree is unbounded: {len(nodes)} nodes")
+
+    by_name = {}
+    for node in nodes:
+        name = node.get_name() or ""
+        by_name.setdefault(name, []).append(node)
+        if state(node, Atspi.StateType.FOCUSABLE) and not name.strip():
+            named_descendants = [
+                (descendant.get_role_name(), descendant.get_name())
+                for descendant in walk(node)
+                if (descendant.get_name() or "").strip()
+            ][:8]
+            raise AssertionError(
+                f"focusable {node.get_role_name()!r} has no accessible name; "
+                f"path: {node_path(node)}; named descendants: {named_descendants}"
+            )
+
+    required = [
+        "Navigation menu",
+        "Search chats",
+        "Chat list",
+        "Alice profile photo",
+        "Alice, Online",
+        "Search messages",
+        "Message history",
+        "Poll answers",
+        "Vote",
+        "Message",
+    ]
+    missing = [name for name in required if name not in by_name]
+    if missing:
+        available = sorted(name for name in by_name if name)
+        raise AssertionError(
+            f"required accessible nodes are missing: {missing}; "
+            f"available names: {available}"
+        )
+
+    # Each complete row narration must be one node. A duplicate means a
+    # decorative visual label leaked out of Presentation and Orca will repeat.
+    row_names = [
+        "Alice, Online, Hello from the accessibility fixture, 2 unread",
+        "Study Group, 12 members, 3 online",
+        "Alice, 10:15, This is a short message",
+        "You, 10:16, A long message can be opened in the read-only message text dialog",
+    ]
+    duplicates = {name: len(by_name.get(name, [])) for name in row_names}
+    if any(count != 1 for count in duplicates.values()):
+        raise AssertionError(f"row narrations are not single nodes: {duplicates}")
+
+    radios = [node for node in nodes if node.get_role_name() == "radio button"]
+    if len(radios) != 2:
+        raise AssertionError(f"expected 2 poll radio buttons, found {len(radios)}")
+    checked = [node for node in radios if state(node, Atspi.StateType.CHECKED)]
+    if len(checked) != 1 or not (checked[0].get_name() or "").startswith("Yes"):
+        raise AssertionError("poll checked state does not match its selected answer")
+
+    for name in ("Chat list", "Message history", "Poll answers"):
+        description = by_name[name][0].get_description() or ""
+        if "Tab" not in description:
+            raise AssertionError(f"{name} does not expose its one-tab-stop instruction")
+    search_description = by_name["Search messages"][0].get_description() or ""
+    if "Ctrl+F" not in search_description:
+        raise AssertionError("message search does not expose Ctrl+F")
+
+    print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: check_atspi.py /path/to/lingram", file=sys.stderr)
+        return 2
+    binary = Path(sys.argv[1]).resolve()
+    if not binary.is_file():
+        raise FileNotFoundError(binary)
+
+    env = os.environ.copy()
+    env["GTK_A11Y"] = "atspi"
+    env["LINGRAM_ATSPI_FIXTURE"] = "1"
+    fixture = subprocess.Popen(
+        [str(binary)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        Atspi.init()
+        assert_tree(find_fixture())
+        return 0
+    finally:
+        fixture.terminate()
+        try:
+            _, stderr = fixture.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            fixture.kill()
+            _, stderr = fixture.communicate()
+        if fixture.returncode not in (0, -15) and stderr:
+            print(stderr, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

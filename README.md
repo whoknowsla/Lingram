@@ -7,8 +7,8 @@ from an in-depth analysis of [Unigram](https://github.com/UnigramDev/Unigram)
 
 ## Building
 
-Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, and TDLib's
-`libtdjson`.
+Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, TDLib's
+`libtdjson`, and NTgCalls for private-call media.
 
 ```sh
 # One-time: build TDLib into the location the workspace expects
@@ -17,6 +17,9 @@ cmake -S third_party/td -B third_party/td/build -DCMAKE_BUILD_TYPE=Release
 cmake --build third_party/td/build --target tdjson -j$(nproc)
 mkdir -p third_party/td/tdlib-install/lib
 cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
+
+# One-time: install the pinned Linux tgcalls/WebRTC runtime for calls
+scripts/setup-ntgcalls.sh
 
 cargo run --release -p tg-gtk
 ```
@@ -30,20 +33,36 @@ deployments, replace the values (see `.env.example`) with credentials from
 <https://my.telegram.org/apps>. Release builds bake credentials from the
 build environment instead (GitHub Actions secrets).
 
+Phone-number sign-in is the default authentication path. The phone page also
+offers **Sign in with QR code** as a secondary choice. TDLib-driven email-code
+steps and two-step-password recovery are supported when Telegram requires
+them; QR links are refreshed in place and remain selectable and copyable.
+
 ## Keyboard map (chat surface)
 
 | Key | Context | Action |
 |---|---|---|
 | Ctrl+1 / Ctrl+2 | anywhere | switch to the Chats or Settings tab |
-| Ctrl+F / Ctrl+K | anywhere | focus the search box (chats and @usernames) |
+| Ctrl+F | open conversation | search messages in that conversation |
+| Ctrl+F / Ctrl+K | no open conversation | focus the chat and public-username search box |
+| Ctrl+K | anywhere | focus the chat and public-username search box |
 | Down | search box | step into the results |
-| Tab / Shift+Tab | anywhere | move between search, chat list, history and composer — a list is one stop, not one per row |
+| Tab / Shift+Tab | anywhere | move between navigation menu, chat search, chat list, profile picture, chat name, call actions (in private chats), message search, history, the focused message's reactions (when present), and composer — a list is one stop, not one per row |
+| Shift+Tab | composer | focus the last visible message; further presses reach *Search messages*, *Video call*, *Voice call*, the chat name, then *Profile picture* in a private chat |
+| Enter / Space | Search messages button | open a debounced, paginated search of the current conversation; Enter on a result jumps to that message |
+| Enter / Space | chat name | open Telegram profile/chat information such as username, status, phone (when visible), about text and member count |
+| Enter / Space | Profile picture | open the current chat picture, or announce that no profile picture is available |
+| Enter / Space | Start voice call / Start video call | call the person in the open private chat |
+| Enter / Space | Navigation menu | open the menu; switch between Chats and Archived Chats, or open *Saved Messages* |
 | Enter | composer | send |
 | Shift/Ctrl+Enter | composer | newline |
+| @ | composer, at a word boundary | list people Telegram permits mentioning here; Up/Down chooses and Tab completes without moving focus |
+| / | composer, at a word boundary | list advertised bot commands; Up/Down chooses and Tab completes without moving focus |
 | Up | empty composer | edit your last message |
 | Escape | anywhere in a chat | unwinds one step at a time: cancel reply/edit, then jump back, then leave the history for the composer, then close the conversation |
 | PageUp / PageDown | composer | focus first/last visible message |
-| Menu key / Shift+F10 | focused message | open the actions menu (Windows convention) |
+| Menu key / Shift+F10 | focused message | open the actions menu; *React* opens the message-specific emoji picker |
+| Menu key / Shift+F10 | focused chat | archive/unarchive, pin/unpin, mute/unmute, mark read/unread, or delete the chat |
 | r / e | focused message | reply / edit |
 | f | focused message or selection | forward to another chat |
 | Delete | focused message or selection | delete (confirmation dialog) |
@@ -51,12 +70,72 @@ build environment instead (GitHub Actions secrets).
 | F5 | focused failed message | retry send |
 | Ctrl+C | focused message or selection | copy text |
 | Ctrl+S | focused media message | save the file |
-| Enter | focused media message | open the photo, video or voice message |
+| Ctrl+Enter | focused message | open its text in a read-only view for reading, selecting, and copying |
+| Enter | focused media or poll message | open the media viewer/player or the poll's answer list |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
+| Ctrl+Shift+M | while a call is active, in either Lingram window | mute or unmute the microphone |
 
 Escape unwinds the selection first, then the reply/edit header, then the
 jump-back stack, then the conversation.
+
+Lingram starts on the Chats tab with focus in the chat list. Until a chat is
+chosen, the conversation page is absent: there is no empty history, composer,
+or voice-message button. Closing a conversation removes that page and returns
+focus to the chat list.
+
+Message reactions come from TDLib's live per-message availability response,
+not a hardcoded emoji table. Activate *React* and arrow through the picker;
+Enter adds the chosen emoji, or removes it when you already chose it. Reactions
+are intentionally absent from the message row's ordinary arrow-key narration.
+Tab from that focused message opens a separate Reactions list, where Up/Down
+reads each emoji, its count, and whether you reacted.
+
+The conversation header follows Unigram's action model: the chat name opens
+server-owned profile information, and *Search messages* uses Telegram's in-chat
+search cursor. The title includes the person's online/last-seen status, or a
+group/channel's member and online counts. Active typing, recording, uploading,
+sticker and game actions replace that status; group actions name the people
+involved. The picture opens immediately with the best embedded or cached
+preview, then replaces it in place as TDLib downloads the full-resolution
+current photo. Download progress and cancel/retry are keyboard accessible.
+Only the open chat's small photo is prefetched; Lingram does not bulk-download
+profile-photo history. TDLib keeps downloaded profile photos in its cache, and
+ordinary cache clearing follows Telegram/Unigram policy by excluding that file
+type. Search results form one arrow-navigable list; activate *Load more
+results* to fetch the next page, and activate a message to load its history
+slice and focus it.
+
+Received polls are typed content rather than attachment placeholders. Enter
+on a poll opens one arrow-navigable answer list. Options expose radio-button or
+check-box roles as appropriate, results include percentages and vote counts
+when Telegram permits them, and Tab reaches Vote and Close. Closed polls are
+read-only and quizzes identify known correct answers.
+
+Desktop notifications are sourced from TDLib notification groups for every
+account. Replayed startup/reconnect snapshots, stale alerts, and the chat that
+is currently open in the active window are suppressed. Preview-disabled and
+secret-chat notifications use privacy-safe generic text. Activating an alert
+switches to its account and opens the correct conversation.
+
+### Voice and video calls
+
+Private chats expose *Start voice call* and *Start video call*. Incoming and
+outgoing calls use a separate window containing the person's name, call type,
+live status, accept/decline/end controls, microphone mute, camera toggle, and
+keyboard-operable microphone, speaker and camera choices. An incoming call
+requests the foreground and focuses *Accept call*; compositors that enforce
+Wayland focus-stealing prevention retain final authority over focus.
+
+TDLib carries call state and signaling, while the dynamically loaded
+[NTgCalls](https://github.com/pytgcalls/ntgcalls) library supplies Telegram's
+tgcalls/WebRTC media. The setup script pins its replaceable
+LGPL-3.0-or-later v2.2.5 build and verifies the upstream archive checksum.
+Lingram searches its local
+`third_party/ntgcalls` install, system library paths, or
+`LINGRAM_NTGCALLS_LIB`. Run `scripts/setup-ntgcalls.sh` if call controls report
+that the runtime is unavailable. Screen sharing is intentionally not included.
+Call ringing and transition sounds are Unigram's original six call effects.
 
 ### Media
 
@@ -80,8 +159,8 @@ player instead; every player also has an "Open in your media player" button.
 
 ## Settings
 
-The second tab (Ctrl+2, or Shift+Tab out of the search box onto the tab
-list). Eight collapsed categories; Enter expands one in place and its values
+The second tab (Ctrl+2, or Shift+Tab twice from the search box onto the tab
+list). Ten categories; Enter opens one as its own page and its values
 load from TDLib right then, because another device can change any of them.
 
 | Category | What is in it |
@@ -90,6 +169,8 @@ load from TDLib right then, because another device can change any of them.
 | Notifications and sounds | Notifications, message preview and pinned-message alerts per chat type; the send/receive cues |
 | Privacy and security | Eight privacy rules with per-person "always allow"/"never allow" exceptions, two-step verification, blocked people |
 | Data and storage | Cache size and clearing, network use and reset, auto-download per network, default auto-delete timer, language, chat folders, sticker sets |
+| Audio | The microphone and speaker used everywhere: calls, voice messages, media playback and sound cues |
+| Calls | The camera new video calls use |
 | Devices and connections | Signed-in devices with individual and bulk logout, idle-device timeout, connected websites, proxies (SOCKS5/HTTP/MTProto) |
 | Appearance | Theme, message text size |
 | Accessibility and behaviour | Announcement verbosity, which key sends, mark-as-read while reading |
@@ -97,8 +178,14 @@ load from TDLib right then, because another device can change any of them.
 
 Local preferences live in `~/.local/share/lingram/settings.json`: sound cues,
 announcement verbosity (quiet / important / verbose), theme, message text
-size, whether Enter or Ctrl+Enter sends, and whether messages are marked read
-while you read them.
+size, whether Enter or Ctrl+Enter sends, whether messages are marked read
+while you read them, and the audio devices.
+
+The audio devices are one choice for the whole app, not a call setting.
+Picking a speaker sends calls, voice messages, videos and cues to it; picking
+a microphone records both calls and voice messages through it. A device that
+is unplugged stays on the list, marked "not connected", and playback falls
+back to the system default until it returns.
 
 ## Workspace
 
@@ -111,3 +198,17 @@ crates/tg-gtk      GTK4/libadwaita UI
 
 `IMPLEMENTATION_STATUS.md` tracks feature status and documented divergences
 from the design documents.
+
+## Accessibility regression check
+
+The deterministic AT-SPI fixture needs no Telegram account and sends no
+network requests. On a system with Xvfb, Python GI and AT-SPI installed, run:
+
+```sh
+scripts/check-atspi.sh
+```
+
+It checks required roles, names and states, one-node row narrations, list
+keyboard descriptions, poll checked state, unnamed focusable controls, and a
+bounded tree without injecting keyboard events. The same command runs on pull
+requests in `.github/workflows/accessibility.yml`.

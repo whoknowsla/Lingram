@@ -46,6 +46,75 @@ pub enum ColorScheme {
     Dark,
 }
 
+/// A remembered media device. An empty `id` means "follow the system
+/// default"; the display name is retained so Settings can explain a device
+/// that has since been unplugged without silently discarding the choice.
+///
+/// The id is the identifier the platform itself uses — a PulseAudio node
+/// name, an ALSA PCM such as `hw:1,0`, or a V4L2 path — rather than any one
+/// backend's descriptor. That is what lets a single choice reach every media
+/// backend in the app: GStreamer resolves it as an element property, NTgCalls
+/// as one of its enumerated devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct DevicePreference {
+    pub name: String,
+    pub id: String,
+}
+
+impl DevicePreference {
+    /// True when the user has expressed no preference, so each backend should
+    /// follow whatever the system is currently routing to.
+    pub fn follows_system(&self) -> bool {
+        self.id.is_empty()
+    }
+}
+
+/// Accepts the shape written by versions that stored NTgCalls' opaque
+/// descriptor instead of a plain id, so upgrading does not quietly reset the
+/// user's devices back to the system default.
+impl<'de> Deserialize<'de> for DevicePreference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Stored {
+            name: String,
+            id: String,
+            metadata: String,
+        }
+        let stored = Stored::deserialize(deserializer)?;
+        let id = if stored.id.is_empty() {
+            id_from_legacy_metadata(&stored.metadata)
+        } else {
+            stored.id
+        };
+        Ok(DevicePreference {
+            name: stored.name,
+            id,
+        })
+    }
+}
+
+/// NTgCalls serializes a device descriptor as `{"id": …}` — and, for Linux
+/// cameras in 2.2.5, as the two-item array `["id", …]`. Both appear in
+/// settings files written before devices became an application-wide choice.
+fn id_from_legacy_metadata(metadata: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(metadata) else {
+        return String::new();
+    };
+    let id = match &value {
+        serde_json::Value::Object(fields) => fields.get("id"),
+        serde_json::Value::Array(items)
+            if items.first().and_then(serde_json::Value::as_str) == Some("id") =>
+        {
+            items.get(1)
+        }
+        _ => None,
+    };
+    id.and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 impl ColorScheme {
     pub const ALL: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
 
@@ -56,6 +125,42 @@ impl ColorScheme {
             ColorScheme::Dark => "Dark",
         }
     }
+}
+
+/// The playback rates a voice message steps through, slowest first. Telegram
+/// clients offer 0.5×/1×/1.5×/2×; the quarter steps in between are here
+/// because stepping is the only way a keyboard user reaches a rate at all,
+/// and a four-value ladder is too coarse to tune speech to.
+pub const PLAYBACK_SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+/// Snaps an arbitrary rate to the nearest offered step, so a hand-edited
+/// settings file cannot produce a speed the keyboard cannot get back from.
+pub fn nearest_playback_speed(rate: f64) -> f64 {
+    if !rate.is_finite() {
+        return 1.0;
+    }
+    PLAYBACK_SPEEDS
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (a - rate)
+                .abs()
+                .partial_cmp(&(b - rate).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(1.0)
+}
+
+/// The step above or below `rate`, or `None` at the end of the ladder.
+pub fn step_playback_speed(rate: f64, faster: bool) -> Option<f64> {
+    let current = nearest_playback_speed(rate);
+    let index = PLAYBACK_SPEEDS.iter().position(|s| *s == current)?;
+    let next = if faster {
+        index.checked_add(1)?
+    } else {
+        index.checked_sub(1)?
+    };
+    PLAYBACK_SPEEDS.get(next).copied()
 }
 
 /// Preferences owned by this client. Serialized as JSON; unknown fields are
@@ -76,6 +181,21 @@ pub struct AppSettings {
     pub send_by_enter: bool,
     /// Mark messages as read while scrolling past them.
     pub mark_read_on_scroll: bool,
+    /// The rate a voice message starts playing at; Shift+Left/Right change
+    /// it for the message in hand without changing this default.
+    pub voice_playback_speed: f64,
+    /// The microphone every part of the app records through: calls and voice
+    /// messages alike. A live call can still be switched to another device
+    /// from the call window without altering this preference.
+    #[serde(alias = "call_microphone")]
+    pub audio_input: DevicePreference,
+    /// The speaker every part of the app plays through: calls, voice
+    /// messages, media playback and cues.
+    #[serde(alias = "call_speaker")]
+    pub audio_output: DevicePreference,
+    /// The camera new video calls use. Unlike the two above it has no
+    /// meaning outside a call, so it stays a call preference.
+    pub call_camera: DevicePreference,
 }
 
 impl Default for AppSettings {
@@ -87,6 +207,10 @@ impl Default for AppSettings {
             font_scale: 1.0,
             send_by_enter: true,
             mark_read_on_scroll: true,
+            voice_playback_speed: 1.0,
+            audio_input: DevicePreference::default(),
+            audio_output: DevicePreference::default(),
+            call_camera: DevicePreference::default(),
         }
     }
 }
@@ -102,6 +226,7 @@ impl AppSettings {
             self.font_scale = 1.0;
         }
         self.font_scale = self.font_scale.clamp(min, max);
+        self.voice_playback_speed = nearest_playback_speed(self.voice_playback_speed);
         self
     }
 
@@ -145,6 +270,13 @@ mod tests {
             font_scale: 1.4,
             send_by_enter: false,
             mark_read_on_scroll: false,
+            voice_playback_speed: 1.5,
+            audio_input: DevicePreference {
+                name: "Studio microphone".into(),
+                id: "alsa_input.usb-studio".into(),
+            },
+            audio_output: DevicePreference::default(),
+            call_camera: DevicePreference::default(),
         };
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
@@ -186,5 +318,68 @@ mod tests {
         std::fs::write(AppSettings::path(&dir), r#"{"font_scale": 99.0}"#).expect("write");
         assert_eq!(AppSettings::load(&dir).font_scale, 2.0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_playback_speed_off_the_ladder_snaps_onto_it() {
+        // Otherwise Shift+Left/Right would have nothing to step from.
+        assert_eq!(nearest_playback_speed(1.3), 1.25);
+        assert_eq!(nearest_playback_speed(9.0), 2.0);
+        assert_eq!(nearest_playback_speed(f64::NAN), 1.0);
+
+        let dir = std::env::temp_dir().join(format!("lingram-speed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(AppSettings::path(&dir), r#"{"voice_playback_speed": 3.7}"#).expect("write");
+        assert_eq!(AppSettings::load(&dir).voice_playback_speed, 2.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn call_only_device_choices_survive_becoming_application_wide() {
+        // Files written before this setting applied outside calls carry the
+        // old key and NTgCalls' own descriptor. Losing either would silently
+        // move the user back to the system default.
+        let dir = std::env::temp_dir().join(format!("lingram-devices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            AppSettings::path(&dir),
+            r#"{
+                "call_microphone": {"name": "Headset", "metadata": "{\"is_microphone\":true,\"id\":\"alsa_input.headset\"}"},
+                "call_speaker": {"name": "Speakers", "metadata": "{\"is_microphone\":false,\"id\":\"alsa_output.speakers\"}"},
+                "call_camera": {"name": "Webcam", "metadata": "[\"id\",\"/dev/video0\"]"}
+            }"#,
+        )
+        .expect("write");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.audio_input.name, "Headset");
+        assert_eq!(loaded.audio_input.id, "alsa_input.headset");
+        assert_eq!(loaded.audio_output.id, "alsa_output.speakers");
+        assert_eq!(loaded.call_camera.id, "/dev/video0");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unreadable_device_descriptor_falls_back_to_the_system_default() {
+        let dir = std::env::temp_dir().join(format!("lingram-device-junk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            AppSettings::path(&dir),
+            r#"{"call_speaker": {"name": "Gone", "metadata": "not json"}}"#,
+        )
+        .expect("write");
+
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.audio_output.name, "Gone");
+        assert!(loaded.audio_output.follows_system());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stepping_stops_at_the_ends_of_the_ladder() {
+        assert_eq!(step_playback_speed(1.0, true), Some(1.25));
+        assert_eq!(step_playback_speed(1.0, false), Some(0.75));
+        assert_eq!(step_playback_speed(2.0, true), None);
+        assert_eq!(step_playback_speed(0.25, false), None);
     }
 }

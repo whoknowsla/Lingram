@@ -1,0 +1,478 @@
+//! The Attach menu: send a photo, send a file, create a poll.
+//!
+//! What the menu offers is decided in `tg_core::actions::attach_menu` from
+//! `tg_core::permissions::attach_rights`, so the menu, the Ctrl+Shift+A
+//! shortcut and the button's own visibility cannot disagree about what this
+//! chat allows — the same rule the message context menu follows.
+//!
+//! Two accessibility decisions run through this file:
+//!
+//! * **The file chooser is `gtk::FileDialog`, not a hand-built browser.** It
+//!   is the desktop's own dialog (portal-backed), already known to Orca, and
+//!   already keyboard-complete. Reimplementing it would mean reimplementing
+//!   its accessibility too, worse.
+//! * **The poll dialog refuses rather than warns.** Its Create button is off
+//!   until the poll is valid, and a `Status` label says which problem is in
+//!   the way, so a screen-reader user never sends a poll that TDLib will
+//!   reject after the dialog has already closed.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use gtk::gio;
+use tg_core::actions::{attach_menu, AttachAction, MenuEntry};
+use tg_core::permissions::AttachRights;
+use tg_core::poll::{PollDraft, MAX_OPTION_CHARS, MAX_QUESTION_CHARS, MIN_OPTIONS};
+use tg_core::types::{ChatId, MessageId};
+use tg_core::Session;
+
+use crate::announcer::{Announcer, Class};
+use crate::menu::{self, Anchor, MenuItem, MenuLine};
+
+/// A callback that can call itself once the closure exists: the answer-row
+/// builder appends the next row, and the row it appends must be able to do
+/// the same.
+type SelfReferentialAction = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Everything one attach action needs. Rebuilt per invocation because the
+/// open chat and the composer's reply header both change under it.
+pub struct Ctx {
+    pub session: Arc<Session>,
+    pub window: gtk::Window,
+    pub announcer: Announcer,
+    pub chat_id: ChatId,
+    pub reply_to: Option<MessageId>,
+    /// What this chat allows. Carried here because the send dialog needs it
+    /// too: the compressed/unchanged toggle may only offer a mode the chat
+    /// actually permits.
+    pub rights: AttachRights,
+    /// Tells the chat surface that a modal is up, so Escape belongs to the
+    /// dialog and not to the Escape ladder.
+    pub set_modal: Rc<dyn Fn(bool)>,
+    /// Puts focus back where the user left it once the menu or dialog is
+    /// gone. Focus that silently stays on a destroyed widget is the worst
+    /// outcome here — the user hears nothing at all.
+    pub restore_focus: Rc<dyn Fn()>,
+}
+
+/// Opens the attach menu under `anchor`. Does nothing when the chat allows
+/// no attachment at all, which is also when the button does not exist.
+pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
+    let entries = attach_menu(ctx.rights);
+    if entries.is_empty() {
+        return;
+    }
+    let lines: Vec<MenuLine> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                id: action.id().to_owned(),
+                label: action.label().to_owned(),
+                // The accelerator opens this menu; repeating it on every item
+                // would teach the user that Ctrl+Shift+A picks Photo.
+                accelerator: None,
+            }),
+        })
+        .collect();
+
+    let ctx = Rc::new(ctx);
+    (ctx.set_modal)(true);
+    let on_activate = {
+        let ctx = Rc::clone(&ctx);
+        move |id: &str| {
+            let action = [AttachAction::Photo, AttachAction::File, AttachAction::Poll]
+                .into_iter()
+                .find(|candidate| candidate.id() == id);
+            match action {
+                Some(AttachAction::Photo) => choose_and_send(Rc::clone(&ctx), Kind::Photo),
+                Some(AttachAction::File) => choose_and_send(Rc::clone(&ctx), Kind::File),
+                Some(AttachAction::Poll) => create_poll(Rc::clone(&ctx)),
+                None => {}
+            }
+        }
+    };
+    let on_closed = {
+        let ctx = Rc::clone(&ctx);
+        move || (ctx.set_modal)(false)
+    };
+    menu::present(
+        anchor,
+        Anchor::Widget(anchor),
+        lines,
+        "Attach",
+        on_activate,
+        on_closed,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Photo,
+    File,
+}
+
+impl Kind {
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Photo => "photo",
+            Kind::File => "file",
+        }
+    }
+
+    fn dialog_title(self) -> &'static str {
+        match self {
+            Kind::Photo => "Choose a photo to send",
+            Kind::File => "Choose a file to send",
+        }
+    }
+}
+
+/// Asks for a file, then asks for the caption and the mode before sending.
+///
+/// The two steps are separate dialogs on purpose: `gtk::FileDialog` is the
+/// desktop's own chooser and cannot carry extra fields, and bolting a caption
+/// onto a file name is not something a file chooser is allowed to do. Unigram
+/// splits it the same way — the picker, then `SendFilesPopup` with its
+/// caption box and its "send as file" toggle.
+fn choose_and_send(ctx: Rc<Ctx>, kind: Kind) {
+    let dialog = gtk::FileDialog::builder()
+        .title(kind.dialog_title())
+        .accept_label("Choose")
+        .modal(true)
+        .build();
+    if kind == Kind::Photo {
+        // A named filter beats an extension list: the chooser announces the
+        // filter by this name.
+        let images = gtk::FileFilter::new();
+        images.set_name(Some("Images"));
+        images.add_mime_type("image/*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&images);
+        dialog.set_filters(Some(&filters));
+        dialog.set_default_filter(Some(&images));
+    }
+
+    (ctx.set_modal)(true);
+    let window = ctx.window.clone();
+    dialog.open(Some(&window), gio::Cancellable::NONE, move |result| {
+        (ctx.set_modal)(false);
+        let file = match result {
+            Ok(file) => file,
+            Err(error) => {
+                // Dismissing the chooser is not a failure worth speaking; it
+                // arrives as the same error as a real one.
+                if !error.matches(gtk::DialogError::Dismissed) {
+                    ctx.announcer.announce(
+                        Class::Urgent,
+                        &format!("The {} could not be chosen: {error}", kind.noun()),
+                    );
+                }
+                (ctx.restore_focus)();
+                return;
+            }
+        };
+        let Some(path) = file.path() else {
+            ctx.announcer.announce(
+                Class::Urgent,
+                "That location has no local file this app can upload",
+            );
+            (ctx.restore_focus)();
+            return;
+        };
+        let name = file
+            .basename()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = path.to_string_lossy().into_owned();
+        confirm_and_send(Rc::clone(&ctx), kind, path, name);
+    });
+}
+
+/// True when the name looks like an image. Guessed from the name alone —
+/// `gio::content_type_guess` does no I/O, and the answer only decides whether
+/// to *offer* the compression choice, never what is sent.
+fn looks_like_an_image(file_name: &str) -> bool {
+    let (content_type, _uncertain) =
+        gio::functions::content_type_guess(Some(std::path::Path::new(file_name)), None);
+    content_type.starts_with("image/")
+}
+
+/// The caption and mode dialog. Send stays available with an empty caption —
+/// a caption is optional, and the dialog must not turn "send this file" into
+/// a writing task.
+fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
+    let caption_limit = ctx.session.store.message_caption_length_max();
+
+    let dialog = adw::AlertDialog::new(
+        Some(match kind {
+            Kind::Photo => "Send photo",
+            Kind::File => "Send file",
+        }),
+        Some(&file_name),
+    );
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("send", "Send");
+    dialog.set_response_appearance("send", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("send"));
+    dialog.set_close_response("cancel");
+
+    let caption = adw::EntryRow::builder().title("Caption (optional)").build();
+    let group = adw::PreferencesGroup::new();
+    group.add(&caption);
+
+    // Unigram's `IsFilesSelected` toggle, as one switch row. It is offered
+    // only when the chat permits both modes and the file could plausibly be
+    // compressed; otherwise the mode the user chose in the menu is the only
+    // one available and a dead switch would just be a lie.
+    let can_choose = ctx.rights.photo && ctx.rights.document && looks_like_an_image(&file_name);
+    let as_file = adw::SwitchRow::builder()
+        .title("Send as file")
+        .subtitle("Keeps the original quality instead of compressing it")
+        .active(kind == Kind::File)
+        .visible(can_choose)
+        .build();
+    group.add(&as_file);
+
+    let too_long = gtk::Label::builder()
+        .label("")
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    too_long.set_accessible_role(gtk::AccessibleRole::Status);
+    too_long.set_visible(false);
+
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    form.append(&group);
+    form.append(&too_long);
+    dialog.set_extra_child(Some(&form));
+
+    // TDLib counts a caption in UTF-16 code units and rejects an over-long
+    // one after the dialog has closed, which is unattributable by ear.
+    caption.connect_changed({
+        let dialog = dialog.clone();
+        let too_long = too_long.clone();
+        move |entry| {
+            let length: usize = entry.text().encode_utf16().count();
+            let over = length > caption_limit;
+            too_long.set_label(if over { "The caption is too long" } else { "" });
+            too_long.set_visible(over);
+            dialog.set_response_enabled("send", !over);
+        }
+    });
+
+    (ctx.set_modal)(true);
+    glib::spawn_future_local(async move {
+        let response = dialog.choose_future(Some(&ctx.window)).await;
+        (ctx.set_modal)(false);
+        (ctx.restore_focus)();
+        if response != "send" {
+            return;
+        }
+        let caption = caption.text().to_string();
+        let compressed = if can_choose {
+            !as_file.is_active()
+        } else {
+            kind == Kind::Photo
+        };
+        let noun = if compressed { "photo" } else { "file" };
+        ctx.announcer.announce(
+            Class::Info,
+            &tg_summary::attachment_sending(noun, &file_name),
+        );
+        let result = if compressed {
+            ctx.session
+                .send_photo(ctx.chat_id, ctx.reply_to, &path, &caption)
+                .await
+        } else {
+            ctx.session
+                .send_document(ctx.chat_id, ctx.reply_to, &path, &caption)
+                .await
+        };
+        if let Err(error) = result {
+            ctx.announcer.announce(
+                Class::Urgent,
+                &format!("The {noun} could not be sent: {error}"),
+            );
+        }
+    });
+}
+
+/// The poll composer. One `EntryRow` per answer, plus one spare blank row so
+/// another answer can be typed without hunting for an Add button — the spare
+/// is dropped by `PollDraft::normalized` and never reaches TDLib.
+fn create_poll(ctx: Rc<Ctx>) {
+    let max_options = ctx.session.store.poll_answer_count_max();
+
+    let dialog = adw::AlertDialog::new(Some("Create a poll"), None);
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("create", "Create");
+    dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("create"));
+    dialog.set_close_response("cancel");
+
+    let question = adw::EntryRow::builder().title("Question").build();
+    question.set_max_width_chars(MAX_QUESTION_CHARS as i32);
+    let question_group = adw::PreferencesGroup::new();
+    question_group.add(&question);
+
+    let answers_group = adw::PreferencesGroup::builder().title("Answers").build();
+    let answer_rows: Rc<RefCell<Vec<adw::EntryRow>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let anonymous = adw::SwitchRow::builder()
+        .title("Anonymous")
+        .subtitle("Nobody sees who voted for what")
+        .active(true)
+        .build();
+    let multiple = adw::SwitchRow::builder()
+        .title("Multiple answers")
+        .subtitle("Each person may choose more than one")
+        .active(false)
+        .build();
+    let options_group = adw::PreferencesGroup::new();
+    options_group.add(&anonymous);
+    options_group.add(&multiple);
+
+    // Says what is still missing. A Status role is read when its text
+    // changes without moving focus, which is exactly right for a rule the
+    // user runs into while typing.
+    let problem_label = gtk::Label::builder()
+        .label("")
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    problem_label.set_accessible_role(gtk::AccessibleRole::Status);
+
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    form.append(&question_group);
+    form.append(&answers_group);
+    form.append(&options_group);
+    form.append(&problem_label);
+    dialog.set_extra_child(Some(&form));
+
+    let read_draft = {
+        let question = question.clone();
+        let answer_rows = Rc::clone(&answer_rows);
+        let anonymous = anonymous.clone();
+        let multiple = multiple.clone();
+        move || PollDraft {
+            question: question.text().to_string(),
+            options: answer_rows
+                .borrow()
+                .iter()
+                .map(|row| row.text().to_string())
+                .collect(),
+            anonymous: anonymous.is_active(),
+            multiple_answers: multiple.is_active(),
+        }
+    };
+
+    let revalidate: Rc<dyn Fn()> = {
+        let dialog = dialog.clone();
+        let problem_label = problem_label.clone();
+        let read_draft = read_draft.clone();
+        Rc::new(move || {
+            let text = match read_draft().validate(max_options) {
+                Ok(()) => String::new(),
+                Err(problem) => tg_summary::poll_problem_message(problem).to_owned(),
+            };
+            if problem_label.label() != text {
+                problem_label.set_label(&text);
+            }
+            problem_label.set_visible(!text.is_empty());
+            dialog.set_response_enabled("create", text.is_empty());
+        })
+    };
+
+    // `add_answer_row` needs to call itself when the last row is filled, so
+    // it goes through a cell rather than capturing itself.
+    let add_answer_row: SelfReferentialAction = Rc::new(RefCell::new(None));
+    {
+        let answers_group = answers_group.clone();
+        let answer_rows = Rc::clone(&answer_rows);
+        let revalidate = Rc::clone(&revalidate);
+        let add_again = Rc::clone(&add_answer_row);
+        let adder: Rc<dyn Fn()> = Rc::new(move || {
+            let index = answer_rows.borrow().len();
+            if index >= max_options {
+                return;
+            }
+            let row = adw::EntryRow::builder()
+                .title(format!("Answer {}", index + 1))
+                .build();
+            row.set_max_width_chars(MAX_OPTION_CHARS as i32);
+            row.connect_changed({
+                let revalidate = Rc::clone(&revalidate);
+                let add_again = Rc::clone(&add_again);
+                let answer_rows = Rc::clone(&answer_rows);
+                move |row| {
+                    // Typing into the last row reveals the next empty one, so
+                    // the number of answers grows by typing rather than by
+                    // finding a button.
+                    let is_last = answer_rows
+                        .borrow()
+                        .last()
+                        .map(|last| last == row)
+                        .unwrap_or(false);
+                    if is_last && !row.text().trim().is_empty() {
+                        if let Some(add) = add_again.borrow().clone() {
+                            add();
+                        }
+                    }
+                    revalidate();
+                }
+            });
+            answers_group.add(&row);
+            answer_rows.borrow_mut().push(row);
+        });
+        *add_answer_row.borrow_mut() = Some(Rc::clone(&adder));
+        // Start with the minimum plus the spare, so the shape of the form is
+        // obvious the first time it is read.
+        for _ in 0..MIN_OPTIONS + 1 {
+            adder();
+        }
+    }
+
+    question.connect_changed({
+        let revalidate = Rc::clone(&revalidate);
+        move |_| revalidate()
+    });
+    for row in [&anonymous, &multiple] {
+        row.connect_active_notify({
+            let revalidate = Rc::clone(&revalidate);
+            move |_| revalidate()
+        });
+    }
+    revalidate();
+
+    (ctx.set_modal)(true);
+    glib::spawn_future_local(async move {
+        let response = dialog.choose_future(Some(&ctx.window)).await;
+        (ctx.set_modal)(false);
+        (ctx.restore_focus)();
+        if response != "create" {
+            return;
+        }
+        let draft = read_draft();
+        if let Err(problem) = draft.validate(max_options) {
+            ctx.announcer
+                .announce(Class::Urgent, tg_summary::poll_problem_message(problem));
+            return;
+        }
+        ctx.announcer.announce(Class::Info, "Sending poll");
+        if let Err(error) = ctx
+            .session
+            .send_poll(ctx.chat_id, ctx.reply_to, &draft)
+            .await
+        {
+            ctx.announcer.announce(
+                Class::Urgent,
+                &format!("The poll could not be sent: {error}"),
+            );
+        }
+    });
+}

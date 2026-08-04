@@ -29,10 +29,11 @@ Standing constraints, set by the project owner:
 ```sh
 cargo build                     # debug; binary is target/debug/lingram
 cargo run -p tg-gtk             # or just run the binary
-cargo test --workspace          # 95 tests, all in tg-core/tg-summary/td-client
+cargo test --workspace          # full headless/unit suite
 cargo test -p tg-core <name>    # single test, e.g. privacy_exceptions_are_written_before_the_catch_all
 cargo clippy --workspace --all-targets -- -D warnings   # CI gate; must be clean
 cargo fmt --all                 # CI gate
+scripts/check-atspi.sh          # deterministic widget-tree assertions (needs Xvfb)
 ```
 
 TDLib must exist before anything builds. `.cargo/config.toml` hard-codes the
@@ -51,12 +52,37 @@ authority for every request shape — grep it before writing a new TDLib call
 rather than guessing field names.
 
 Useful env: `LINGRAM_TEST_DC=1` (test data centre), `GTK_A11Y=atspi` (force the
-accessibility bridge on when launching for inspection).
+accessibility bridge on when launching for inspection), and
+`LINGRAM_ATSPI_FIXTURE=1` (account-free deterministic accessibility tree;
+normally entered through `scripts/check-atspi.sh`).
 
 Credentials load from exactly one place: `tg_core::config`. It resolves
 compile-time env (CI secrets) → process env → `.env`, auto-creating `.env` with
 dev defaults so a fresh clone runs. `ApiCredentials`'s `Debug` prints
 `<redacted>`; nothing may log a request payload (td-client logs `@type` only).
+
+## Finding your way around the code
+
+This repository is indexed by **CodeGraph** (`.codegraph/`, a tree-sitter symbol
+graph exposed through the `codegraph_*` MCP tools). Use it for *structural*
+questions instead of grepping and reading whole files — the crates here are
+large (`chat_view.rs` is over 170 KB, `types.rs` and `session.rs` over 80 KB
+each), so a text search returns hundreds of lines where one graph query answers
+the question:
+
+- "Where does this state machine live / what is this symbol?" —
+  `codegraph_search`, or `codegraph_context` for a whole feature area.
+- "Who calls this reducer helper, this `Session` method?" — `codegraph_callers`;
+  the reverse is `codegraph_callees`.
+- "What breaks if I change this signature?" — `codegraph_impact`. Worth running
+  before touching anything in `store.rs`, `reducer.rs`, `events.rs` or
+  `types.rs`, where one type is read by every layer.
+- "Show me these related functions' source at once" — one `codegraph_explore`.
+
+Keep using ripgrep for literal text: TDLib `@type` strings, the `td_api.tl`
+schema (which is not indexed), user-facing strings in `tg-summary`, log lines,
+and GTK action names such as `win.chat-list`. The index trails a file write by
+roughly half a second, so do not re-query it in the same turn as an edit.
 
 ## Architecture
 
@@ -72,10 +98,11 @@ tg-gtk      the only crate that knows GTK exists
 **The update pipeline (ADR-2/3).** TDLib updates land on the receive thread and
 are forwarded to one **reducer task per session** (`tg-core/src/reducer.rs`).
 The reducer is the *sole writer* of `Store`; it applies an update, then publishes
-a **semantic event** (`ChatListChanged`, `HistoryChanged`, `ChatUpdated`) over a
-filtered lossless mpsc. Events carry ids, not payloads — consumers re-read the
-store. This ordering ("cache consistent before events fire") is load-bearing; do
-not publish before writing.
+a **semantic event** (`ChatListChanged`, `HistoryChanged`, `ChatUpdated`, a
+file-id-filtered `FileUpdated`, call events, or notification identifiers) over
+a filtered lossless mpsc. Events carry ids, not payloads — consumers re-read
+the store. This ordering ("cache consistent before events fire") is
+load-bearing; do not publish before writing.
 
 Consequences worth knowing before you touch it:
 
@@ -83,15 +110,17 @@ Consequences worth knowing before you touch it:
   in the gap (`chat_list.rs`, `chat_view.rs` both do this).
 - `Store` writes go through `StoreWriter`, which only the reducer owns. The one
   documented exception is `have_full`, set by the `loadChats` 404 observer.
-- Live-update message payloads are cached (bounded, 2048) so consumers can
-  re-read without a TDLib round trip; misses fall back to `getMessage`.
+- Live-update and loaded-history message payloads are cached (bounded, 2048)
+  so consumers can re-read without a TDLib round trip and `updatePoll` can map
+  a poll id back to visible message ids; misses fall back to `getMessage`.
 
 **Pure decision layers.** Logic that would otherwise hide in widget callbacks
 lives in `tg-core` as pure, tested functions. When adding UI behavior, check
 whether the decision belongs here instead:
 
 - `interaction.rs` — the Escape ladder (`resolve_escape`), an ordered unwind:
-  dialog → search → selection → composer header → jump-back → composer → close.
+  dialog → recording → search → selection → composer header → jump-back →
+  composer → close. A chat with no message box skips the composer rung.
 - `actions.rs` — what the message context menu offers, gated entirely on TDLib's
   `messageProperties`. Also defines the keyboard accelerators, so menu and
   shortcuts cannot drift.
@@ -100,12 +129,238 @@ whether the decision belongs here instead:
   history window (separators, 900 s sender grouping, unread divider), and the
   entity-preserving UTF-16 text split.
 
+- `permissions.rs` — may this user post here (`send_rights`), ported from
+  Unigram's `CanSendBasicMessages`. A chat that refuses messages gets no
+  message box at all; the reason sentence lives in `tg-summary`.
+- `waveform.rs` — Telegram's 5-bit voice-note waveform, plus the base64 TDLib
+  wants for a `bytes` field.
+
+**Accounts.** Up to `tg_core::accounts::MAX_ACCOUNTS` (4, Unigram's cap; TDLib
+itself has none) live side by side. `tg-core/src/accounts.rs` is the registry —
+`accounts.json` plus the numbered database directories it reconciles against,
+with the rule that an unknown directory is *adopted*, never deleted.
+`tg-gtk/src/accounts.rs` owns one `Session` per account: all of them start at
+launch and stay connected, only the account on screen is `online`.
+
+`app.rs` is now a shell over one **surface per account**. Every widget below it
+is built against one `Arc<Session>`, so switching accounts unparents one whole
+surface and parents another — which is also what keeps a background account out
+of the accessibility tree entirely. Two rules fall out of that and are easy to
+break:
+
+- Anything per-account binds to the surface root, not the window: Escape,
+  Ctrl+1/2, Ctrl+F and the `nav.*` places actions. A window-level controller
+  owned by a hidden account keeps firing, and a second account's
+  `win.chat-list` would overwrite the first's. Only `win.switch-account`,
+  `win.add-account`, `app.open-notification`, close and activation are global.
+- A background account must not speak or take focus, so the sign-in,
+  connection-state and chat-list-populated handlers gate on
+  `widget.root().is_some()`.
+
+The navigation menu carries the account radio group and **Add Account**. Signing
+out of one account removes it and switches away; signing out of the last one
+empties the slot and starts a fresh client so the sign-in screen works without
+restarting. The sign-in screen of an account being added gets a Cancel that
+names where it returns to — it replaces the whole shell, so without it the user
+is trapped.
+
+**Authentication.** `WaitPhoneNumber` always renders the phone-number page;
+QR is a secondary button there, never the initial/default mode. QR links update
+the same drawn code in place and remain available in a read-only copyable
+field. Email address/code states and two-step-password recovery are real pages
+driven only by TDLib authorization state. Recovery codes and passwords are
+wrapped in `Zeroizing` values, errors stay inline and are announced urgently,
+and registration passes the current `disable_notification` field required by
+the TDLib schema.
+
+**Desktop notifications.** The reducer mirrors TDLib notification groups and
+items in `Store`; `tg-gtk/src/notifications.rs` is only the GIO renderer.
+`updateActiveNotifications` becomes `NotificationsSynchronized`, never a run
+of new-message alerts, so startup/reconnect snapshots are suppressed. Per-item
+updates are de-duplicated by `(group_id, id)`, removed ids withdraw the desktop
+notification, stale items are cleared through TDLib, and activation carries
+account/chat/message ids. The active visible chat is suppressed; background
+accounts are not. Secret and preview-disabled notifications use generic text.
+
 **Settings** split by ownership: `tg-core/src/settings.rs` is *this client's*
 preferences (persisted JSON, `~/.local/share/lingram/settings.json`);
 `tg-core/src/account.rs` is *server* state TDLib owns. Account values are read
 back from TDLib every time a category is opened and written straight through —
 never cached and assumed, because another device can change them.
 `tg-gtk/src/prefs.rs` broadcasts local preference changes so they apply live.
+
+The Settings tab is an `adw::NavigationView`: a list of ten category rows,
+each pushing its own page. `settings::Category` owns both the row and the
+page; `settings::on_open` registers the reload that runs on every visit. The
+shell gives the Settings tab first refusal on Escape (`Settings::go_back`),
+because otherwise Escape there would reach the chat-surface ladder and close a
+conversation on the other tab.
+
+The Chats tab's `adw::NavigationSplitView` starts with no content page. The
+conversation `NavigationPage` is attached only when a chat is opened and is
+detached again on close, so an idle chat list does not expose a placeholder
+history, composer, or recorder in AT-SPI. Its navigation menu resolves Saved
+Messages through `getMe` + `createPrivateChat` and waits for the reducer's
+preceding `updateNewChat` before opening the returned id.
+
+The same navigation menu switches the ordered chat-list controller between
+Main and Archive. Chat-row context actions are pure decisions in
+`tg-core::actions`; their mutations go through TDLib (`addChatToList`,
+`toggleChatIsPinned`, `setChatNotificationSettings`, the read-counter requests,
+and the type-specific delete/leave flow). Reactions are likewise dynamic:
+`getMessageAvailableReactions` supplies the picker, add/remove requests toggle
+the choice, and `updateMessageInteractionInfo` refreshes the cached message.
+
+**Attach** (`tg-gtk/src/attach.rs`) sends a photo, sends a file, or composes a
+poll. What the menu offers is `tg_core::actions::attach_menu` over
+`tg_core::permissions::attach_rights`, so the menu, the Ctrl+Shift+A shortcut
+and the button's own visibility cannot disagree — a chat that allows none of
+the three has no button and therefore no tab stop. Ctrl+Shift+A is bound on the
+conversation root, which exists only while a chat is open, so it is inert on
+the chat list without checking anything. Tab order is fixed: history (or the
+optional reaction list) → Attach → message box → record button; only the two
+reverse hops are intercepted, because the button is simply the first child of
+the composer box. The poll dialog disables Create until
+`tg_core::poll::PollDraft::validate` passes and names the earliest problem in a
+`Status` label — TDLib's own rejection would arrive after the dialog closed.
+File picking is `gtk::FileDialog`, the desktop's own accessible chooser; it
+cannot carry extra fields, so the caption is a second dialog, the split
+Unigram makes between the picker and `SendFilesPopup`. Photo and File open
+the same chooser and differ only in content type (`inputMessagePhoto`
+compresses and renders inline, `inputMessageDocument` keeps the bytes); the
+send dialog lets that choice be changed with a "Send as file" switch, shown
+only where the chat permits both modes.
+
+Received `messagePoll` content is also typed. Enter on its message opens
+`tg-gtk/src/poll.rs`: one arrow-navigable option list with construction-time
+radio/check-box roles, checked states, results when available, and Vote/Close
+as the next tab stops. `updatePoll` refreshes every cached message carrying the
+poll id, and `setPollAnswer` receives 0-based option positions as required by
+TDLib.
+
+**Bots.** Three pure layers, one surface. `tg-core/src/links.rs` pulls the
+activatable entities out of a message's text (UTF-16 offsets — a bot's "Click
+here" carries its address only in the entity). `tg-core/src/commands.rs` is
+the `/` completion state machine: where a slash starts a command, which
+commands still match, and what the text becomes when one is accepted.
+`tg-core/src/mentions.rs` does the same for `@`; `Session::mention_candidates`
+uses Unigram's scope exactly: `searchChatMembers` with
+`chatMembersFilterMention` in basic groups and non-channel supergroups, recent
+guest bots in every non-secret chat, and no subscriber search in channels.
+Users without a matching username are inserted with a real
+`textEntityTypeMentionName`; GTK text tags keep its UTF-16 entity span attached
+through ordinary edits, and `Composer` keeps the entities through drafts.
+`types.rs` models `ReplyMarkup`, flattening the button grid because a screen
+reader reads one list, not a layout.
+
+Two rules the menu case forces, both learned the hard way. **The markup is
+re-read from the history window at press time**, never taken from the copy on
+screen: a menu bot answers by editing its own message, which replaces every
+callback payload, and pressing a stale one is what Telegram rejects as
+`DATA_INVALID` (TDLib groups that with `MESSAGE_ID_INVALID` and re-fetches the
+message — that is how you tell it apart from a malformed payload). And **a menu
+that changes under the user is rebuilt in place and announced**, because focus
+does not move, so nothing in GTK or AT-SPI marks the change and the screen
+reader keeps reading the old buttons.
+
+The chat surface exposes a message's buttons *and* links as **one** Tab-reached
+region, built exactly like the reaction region (`prepare_focused_bot_items`
+returns `None` to skip the rung). Rows carry real roles — `Button` for menu
+buttons, `Link` for links — so the role says which it is and keeps its keyboard
+promise; the label must not repeat it. Menu buttons come first: they are what a
+bot's message is *for*.
+
+The shared `/` and `@` completion popover is built with `autohide(false)`, so **focus stays in
+the message box** and the user can keep typing. That has a consequence worth
+remembering beyond this feature: **a list driven from a widget that keeps focus
+is silent unless the app speaks it.** Orca does not follow the composer's
+`ActiveDescendant` relation here (tried first, confirmed silent), so every
+selection change is announced through `Class::Navigation` — the announcer class
+that is deliberately exempt from rate limiting, de-duplication and the
+verbosity tier, because each of those would drop an item the user was arrowing
+onto. The completion binds only Up, Down and Tab, and only while showing —
+Enter still sends. It is its own Escape rung above `CloseChat`, or the first
+Escape after typing `/` or `@` would close the conversation.
+
+**Conversation header status** comes from TDLib-owned state in the store:
+`UserPresence`, group member counts, `updateChatOnlineMemberCount`, and the
+per-sender `updateChatAction` map. `tg-summary::conversation_header_status` is
+the single source for both the visible subtitle and the title button's full
+accessible name. Actions replace ordinary presence/counts as in Unigram; they
+do not produce live announcements, matching the project's typing policy.
+Ctrl+F opens the same in-chat search surface as the header button whenever a
+conversation is open; Ctrl+K remains global chat/public-username search.
+
+**Audio devices are the application's, not the call's** (`tg-gtk/src/audio.rs`).
+Settings > Audio holds one microphone and one speaker, and every path that
+plays or records resolves them: calls through NTgCalls, voice-message playback
+and recording and the cues by building the GStreamer element themselves, and
+the video window through the sound server. What is stored is the platform id
+(a PulseAudio node name, or an ALSA PCM without a sound server) rather than any
+one library's descriptor — it is the only name NTgCalls, GStreamer and `pactl`
+share, and `DevicePreference` migrates the older call-only files by reading
+that id back out of NTgCalls' JSON. Three consequences worth knowing:
+
+- The device list comes from a live `gst::DeviceMonitor` with
+  `set_show_all_devices(true)`, because PipeWire's provider *hides* the
+  PulseAudio and ALSA ones and identifies devices by a boot-local object
+  serial, which cannot be persisted. `preferred_backend` then keeps the
+  PulseAudio view, or ALSA where there is no server, and drops monitor
+  sources.
+- A device that is remembered but unplugged stays in the drop-down as "not
+  connected" and playback silently falls back to the system default; dropping
+  it would redraw the user's choice as "System default" with nothing to
+  recognise when the headset comes back.
+- `gtk::MediaFile` (the video window) exposes no device property and libpulse
+  reads no `PULSE_SINK`, so its stream is moved afterwards with `pactl
+  move-sink-input`, restricted to this process's own sink-inputs. Anything
+  else on the machine — including the screen reader — is never touched.
+
+**Voice messages** (`tg-gtk/src/voice.rs`) run on GStreamer directly, not
+`gtk::MediaFile`, because that has no playback rate. `Player` is one stream at
+a time (`playbin` + a forced, speech-tuned `scaletempo`, rate applied as a
+flushing seek); `playbin3` is deliberately avoided because GStreamer 1.28.4
+can abort inside `decodebin3` when voice and short-cue pipelines overlap. The
+cues use the same stable backend instead of `GtkMediaFile`. `Recorder` writes
+Ogg Opus and collects `level` peaks for the waveform. Two
+GStreamer traps are load-bearing: `Bus::add_watch_local` returns a guard whose
+`Drop` removes the watch, and a bus that is being watched cannot also be
+polled — the recorder drops its watch before waiting for end-of-stream.
+
+**Private calls** keep TDLib signaling in `tg-core` and Linux media integration
+in `tg-gtk/src/call_native.rs`. The reducer stores each `updateCall` before a
+`CallUpdated` event and appends `updateNewCallSignalingData` to a bounded,
+sequenced queue before publishing its id-only invalidation. `calls.rs`
+coordinates exactly one active call and owns a separate accessible call
+window. NTgCalls is dynamically loaded and runs entirely on its worker thread;
+native callbacks copy signaling/video buffers before crossing into Rust and
+never touch GTK. Screen-sharing entry points are not loaded or called.
+
+**A call follows the application's device for as long as it lasts.** A call is
+the only thing here that holds a device open for minutes, so it cannot resolve
+once and assume: `Coordinator::follow_audio_devices` re-resolves and re-pushes
+whenever `audio.rs` reports a change — the Settings choice, or the hardware
+behind it appearing or going away — and `NativeLibrary::refresh_devices` re-reads
+NTgCalls' own enumeration first, because that list is a snapshot taken at load
+and a headset plugged in later is not in it. Both are Telegram Desktop's design:
+`Call::setupMediaDevices` pushes every change of the resolved id into the live
+tgcalls instance (`calls_call.cpp`), and `media_audio.cpp` re-enumerates rather
+than trusting a stale list. What is *not* ported is their per-call device
+override (`DeviceIdValueWithFallback(callPlaybackDeviceId, playbackDeviceId)`):
+here there is one application device, and the call window's own drop-downs
+change only the call in hand.
+
+One NTgCalls rule is worth more than its size. **A media description's slots
+name a stream, not a piece of hardware, and which stream depends on the mode.**
+Capturing, the `microphone` slot is this machine's microphone; playing back, it
+is the *other party's* audio, and the descriptor in it only says which local
+device renders them. NTgCalls decides whether to receive audio at all from that
+slot alone (`stream_manager.cpp`, `optimizeSources`:
+`pc->enableAudioIncoming(writers.contains(Microphone) || …)`), so putting the
+speaker in the slot named `speaker` — as its name invites — negotiates a call
+with no incoming audio: the other person hears you, you hear nothing, and
+nothing anywhere reports an error. `audio_device_for` is the one place that
+decision is made, and it is unit-tested.
 
 ## Accessibility architecture
 
@@ -123,7 +378,7 @@ subtree, not just the node. It applied to a layout box once and the whole sideba
 vanished from the accessibility tree.
 
 **`tg-summary` is the single source of user-facing text.** Narration, chat-list
-previews and (eventually) notifications all come from the same functions, so the
+previews and desktop notification bodies all come from the same functions, so the
 spoken and visible versions cannot diverge — Unigram's own design lesson.
 `content_summary` is the short preview form; `content_details` is the narration
 form that adds duration, "Not played", and file size *only while the file is
@@ -156,9 +411,12 @@ bugs in this repo came from breaking it:
   start-up focus to the first focusable widget (the search box) while the list is
   still loading over the network.
 - A list is one tab stop: Tab moves between regions (tab switcher → search →
-  list → history → composer), arrows move within a list, and Left/Right are
-  swallowed inside lists because they otherwise reach
+  list → history → composer → record button), arrows move within a list, and
+  Left/Right are swallowed inside lists because they otherwise reach
   `adw::NavigationSplitView` and look like the row was activated.
+- Never aim a tab stop at a hidden widget. `ChatView::composer_widget` returns
+  `None` in a read-only chat for exactly this reason: `make_single_tab_stop`
+  would otherwise stop the key on a widget that cannot take focus.
 - The history list's key controller runs in the **capture** phase, because
   `gtk::ListBox` binds Space and Return at class level and would otherwise open
   a message instead of ticking its check box.
@@ -167,6 +425,25 @@ bugs in this repo came from breaking it:
 the message rows so they can be constructed with `AccessibleRole::Checkbox` plus
 a `Checked` state — Orca then announces the state itself, and Space really does
 toggle it, keeping the role's promise.
+
+**Space has two meanings in the history, in this order.** On a focused voice
+message with selection mode *off*, it plays or pauses inline (Shift+Left/Right
+step the rate). Everywhere else — and on a voice message once selection mode
+is on, because the rows are check boxes by then — it toggles selection.
+Starting multi-select from a voice message is the context menu's *Select*.
+
+**Reactions are a separate focus region, not part of message narration.** This
+is a deliberate accessibility divergence from Unigram: arrowing through the
+history stays concise. Tab from a message that has reactions reveals one
+bounded list stop; Up/Down reads each emoji and count, Shift+Tab returns to the
+same message, and another Tab continues to the composer. Decorative reaction
+labels are `Presentation`; the list rows carry the complete names.
+
+**A libadwaita row exposes its title and subtitle as label children**, so a
+row whose whole point is to be read (the settings category list) is built by
+hand: one node named with the full sentence, `Presentation` labels inside.
+Rows that exist to hold a control keep using libadwaita — there the control is
+what gets announced.
 
 **Naming:** `GtkDropDown` renames itself after its selected item, so a `Label`
 property never survives; use the `labelled-by` relation to a real label widget.
@@ -194,6 +471,12 @@ Check: roles, `Label`, and the FOCUSABLE / EXPANDABLE / CHECKED states; that a
 row has no duplicate text children; that focus after start-up sits on a chat row.
 A `page tab` exposes a `click` action, so tabs can be switched without synthetic
 key events.
+
+For repeatable structural checks, run `scripts/check-atspi.sh`. It builds an
+account-free fixture under Xvfb and checks required roles, names, checked
+states, list descriptions, duplicate row text, unnamed focusables and the
+bounded node count. The pull-request Accessibility workflow runs the same
+command. This complements rather than replaces a live open-chat Orca pass.
 
 **Do not inject synthetic key presses** (`xdotool` and friends). It steals the
 owner's focus mid-session; they have declined it. This means genuine keyboard

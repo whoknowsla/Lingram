@@ -1,0 +1,75 @@
+//! Call-only media defaults.
+//!
+//! The microphone and speaker used to live here. They are in **Audio** now,
+//! because a device choice that only applied to calls left voice messages
+//! and media playing somewhere else. What is left is the camera: it has no
+//! meaning outside a video call, and unlike the audio devices it is
+//! enumerated by NTgCalls rather than GStreamer, since nothing else in the
+//! app opens a camera.
+
+use std::rc::Rc;
+
+use tg_core::settings::DevicePreference;
+
+use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
+
+use super::{action_row, category, choice_row, Category, Ctx};
+
+pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
+    let category = category("Calls", "The camera new video calls use");
+    let Some(native) = native else {
+        category.add_row(&action_row(
+            "Call media unavailable",
+            "Run scripts/setup-ntgcalls.sh, then restart Lingram",
+        ));
+        return category;
+    };
+    add_camera(ctx, &category, native, &ctx.prefs.get().call_camera);
+    category
+}
+
+fn add_camera(
+    ctx: &Rc<Ctx>,
+    category: &Category,
+    native: &NativeLibrary,
+    preference: &DevicePreference,
+) {
+    let inventory = native.devices();
+    let cameras = inventory.list(DeviceKind::Camera);
+    let mut choices: Vec<Option<MediaDevice>> = vec![None];
+    choices.extend(cameras.iter().cloned().map(Some));
+    let labels: Vec<String> = std::iter::once("System default".to_owned())
+        .chain(cameras.iter().map(|device| device.name.clone()))
+        .collect();
+    let labels_ref: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = choices
+        .iter()
+        .position(|choice| {
+            choice
+                .as_ref()
+                .is_some_and(|device| device.id() == preference.id)
+        })
+        .unwrap_or(0) as u32;
+    let (row, dropdown) = choice_row(
+        "Camera",
+        "The camera new video calls use",
+        &labels_ref,
+        selected,
+    );
+    let choices = Rc::new(choices);
+    dropdown.connect_selected_notify({
+        let ctx = Rc::clone(ctx);
+        move |dropdown| {
+            let preference = choices
+                .get(dropdown.selected() as usize)
+                .and_then(Clone::clone)
+                .map(|device| device.preference())
+                .unwrap_or_default();
+            ctx.prefs
+                .update(|settings| settings.call_camera = preference);
+            ctx.announcer
+                .announce(crate::announcer::Class::Info, "Default call camera saved");
+        }
+    });
+    category.add_row(row.widget());
+}

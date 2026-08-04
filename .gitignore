@@ -3,3 +3,5 @@
 /third_party/
 *.log
 /sessions/
+/.codegraph/
+/.cursor/

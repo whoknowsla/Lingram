@@ -14,7 +14,14 @@ tg-summary = { path = "../tg-summary" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 glib = "0.22"
+# Voice messages need a playback rate and a recorder, neither of which
+# GtkMediaFile exposes; GTK already runs on GStreamer, so this is the same
+# stack rather than a second one.
+gstreamer = { version = "0.25", features = ["v1_20"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+qrcode = { version = "0.14", default-features = false }

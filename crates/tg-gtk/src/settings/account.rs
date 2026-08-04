@@ -6,7 +6,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use glib::clone;
 
-use super::{category, on_expand, run, Ctx};
+use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category("Account", "Your name, username, bio and phone number");
@@ -114,7 +114,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    on_expand(
+    on_open(
         &row,
         clone!(
             #[strong]

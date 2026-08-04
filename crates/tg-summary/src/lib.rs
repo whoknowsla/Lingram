@@ -4,7 +4,17 @@
 //!
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
-use tg_core::types::{Chat, ChatKind, Draft, Message, MessageContent, SendingState, UserKind};
+use tg_core::accounts::AccountRecord;
+use tg_core::commands::BotCommand;
+use tg_core::links::{label_reveals_target, link_host, LinkAction, MessageLink};
+use tg_core::mentions::MentionCandidate;
+use tg_core::permissions::SendRestriction;
+use tg_core::poll::PollProblem;
+use tg_core::types::{ButtonAction, ChatActionKind, MenuButton};
+use tg_core::types::{
+    Chat, ChatKind, ChatProfile, Draft, Message, MessageContent, SendingState, UserKind,
+    UserPresence,
+};
 
 /// Facts a chat row needs beyond the `Chat` object itself, resolved from the
 /// store by the caller (keeps this crate pure).
@@ -55,6 +65,249 @@ pub fn content_summary(content: &MessageContent) -> String {
 /// the size, exactly the extra segments Unigram speaks and does not show.
 pub fn content_details(content: &MessageContent) -> String {
     compose_summary(content, true)
+}
+
+/// Plain text placed in the read-only message-text viewer. Text messages and
+/// media captions keep their exact user-authored text; content without either
+/// falls back to its concise human-readable summary so the viewer is never an
+/// unexplained empty window.
+pub fn selectable_message_text(message: &Message) -> String {
+    if let Some(text) = message.text() {
+        return text.to_owned();
+    }
+    let caption = message.content.caption();
+    if !caption.is_empty() {
+        return caption.to_owned();
+    }
+    content_summary(&message.content)
+}
+
+/// Accessible label for one entry in the focus-only reaction list. Reactions
+/// intentionally do not enter `message_row_label`: arrowing through history
+/// stays concise, while Tab exposes these counted entries on demand.
+pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String {
+    let count = total_count.max(0);
+    let noun = if count == 1 { "reaction" } else { "reactions" };
+    if is_chosen {
+        format!("{emoji}: {count} {noun}, you reacted")
+    } else {
+        format!("{emoji}: {count} {noun}")
+    }
+}
+
+/// Concise, self-contained narration for a hit in the in-chat search dialog.
+/// Reactions and delivery bookkeeping stay out of search results; the user
+/// needs sender, matching content and time before deciding whether to jump.
+pub fn message_search_result_label(msg: &Message, sender_name: &str, now_unix: i64) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if msg.is_outgoing {
+        parts.push("You".to_owned());
+    } else if !sender_name.trim().is_empty() {
+        parts.push(sender_name.trim().to_owned());
+    }
+    parts.push(content_summary(&msg.content));
+    parts.push(relative_time(msg.date, now_unix));
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
+}
+
+/// Label/value rows for the conversation information surface. Empty fields
+/// are privacy decisions made by Telegram and are omitted rather than
+/// announced as misleading placeholders.
+pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, String)> {
+    let mut rows = Vec::with_capacity(8);
+    let type_name = if profile.is_saved_messages {
+        "Saved Messages"
+    } else {
+        match (profile.kind, profile.user_kind) {
+            (_, Some(UserKind::Bot)) => "Bot",
+            (_, Some(UserKind::Deleted)) => "Deleted account",
+            (ChatKind::Secret { .. }, _) => "Secret chat",
+            (ChatKind::Private { .. }, _) => "Person",
+            (ChatKind::BasicGroup, _) | (ChatKind::Supergroup { is_channel: false }, _) => "Group",
+            (ChatKind::Supergroup { is_channel: true }, _) => "Channel",
+        }
+    };
+    rows.push(("Type".to_owned(), type_name.to_owned()));
+
+    if !profile.username.trim().is_empty() {
+        rows.push((
+            "Username".to_owned(),
+            format!("@{}", profile.username.trim_start_matches('@')),
+        ));
+    }
+    if !profile.phone_number.trim().is_empty() {
+        let number = profile.phone_number.trim();
+        rows.push((
+            "Phone".to_owned(),
+            if number.starts_with('+') {
+                number.to_owned()
+            } else {
+                format!("+{number}")
+            },
+        ));
+    }
+    if let Some(presence) = profile.presence {
+        let value = match presence {
+            UserPresence::Online => Some("Online".to_owned()),
+            UserPresence::Offline(timestamp) if timestamp > 0 => {
+                Some(format!("Last seen {}", relative_time(timestamp, now_unix)))
+            }
+            UserPresence::Offline(_) => Some("Offline".to_owned()),
+            UserPresence::Recently => Some("Last seen recently".to_owned()),
+            UserPresence::LastWeek => Some("Last seen within a week".to_owned()),
+            UserPresence::LastMonth => Some("Last seen within a month".to_owned()),
+            UserPresence::Unknown => None,
+        };
+        if let Some(value) = value {
+            rows.push(("Status".to_owned(), value));
+        }
+    }
+    if let Some(count) = profile.member_count.filter(|count| *count >= 0) {
+        let channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+        let singular = if channel { "subscriber" } else { "member" };
+        let plural = if channel { "subscribers" } else { "members" };
+        rows.push((
+            if channel { "Subscribers" } else { "Members" }.to_owned(),
+            if count == 1 {
+                format!("1 {singular}")
+            } else {
+                format!("{count} {plural}")
+            },
+        ));
+    }
+    if profile.is_premium {
+        rows.push(("Account".to_owned(), "Telegram Premium".to_owned()));
+    }
+    if !profile.about.trim().is_empty() {
+        rows.push(("About".to_owned(), profile.about.trim().to_owned()));
+    }
+    if !profile.invite_link.trim().is_empty() {
+        rows.push(("Invite link".to_owned(), profile.invite_link.clone()));
+    }
+    rows
+}
+
+/// The privacy-preserving presence phrase used beside a conversation title.
+pub fn user_presence_label(presence: UserPresence, now_unix: i64) -> String {
+    match presence {
+        UserPresence::Online => "Online".to_owned(),
+        UserPresence::Offline(timestamp) if timestamp > 0 => {
+            let elapsed = now_unix.saturating_sub(timestamp);
+            if elapsed < 60 {
+                "Last seen just now".to_owned()
+            } else if elapsed < 60 * 60 {
+                let minutes = elapsed / 60;
+                if minutes == 1 {
+                    "Last seen 1 minute ago".to_owned()
+                } else {
+                    format!("Last seen {minutes} minutes ago")
+                }
+            } else {
+                format!("Last seen {}", relative_time(timestamp, now_unix))
+            }
+        }
+        UserPresence::Offline(_) => "Offline".to_owned(),
+        UserPresence::Recently => "Last seen recently".to_owned(),
+        UserPresence::LastWeek => "Last seen within a week".to_owned(),
+        UserPresence::LastMonth => "Last seen within a month".to_owned(),
+        UserPresence::Unknown => "Last seen a long time ago".to_owned(),
+    }
+}
+
+/// One resolved transient action: the store owns the action while the caller
+/// resolves its sender id to the first name/title spoken by Unigram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderAction {
+    pub sender: String,
+    pub kind: ChatActionKind,
+}
+
+/// Visible subtitle and accessible status for the conversation header.
+/// Active actions replace presence/member counts, exactly as Unigram's
+/// `UpdateChatActions` hides the ordinary subtitle while they are present.
+pub fn conversation_header_status(
+    kind: ChatKind,
+    user_kind: Option<UserKind>,
+    presence: Option<UserPresence>,
+    member_count: i64,
+    online_member_count: i64,
+    actions: &[HeaderAction],
+    now_unix: i64,
+) -> String {
+    if !actions.is_empty() {
+        return chat_actions_label(kind, actions);
+    }
+    match kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => match user_kind {
+            Some(UserKind::Bot) => "Bot".to_owned(),
+            Some(UserKind::Deleted) => "Deleted account".to_owned(),
+            _ => presence
+                .map(|presence| user_presence_label(presence, now_unix))
+                .unwrap_or_default(),
+        },
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
+            let mut parts = Vec::with_capacity(2);
+            if member_count > 0 {
+                let channel = matches!(kind, ChatKind::Supergroup { is_channel: true });
+                parts.push(match (channel, member_count) {
+                    (true, 1) => "1 subscriber".to_owned(),
+                    (true, count) => format!("{count} subscribers"),
+                    (false, 1) => "1 member".to_owned(),
+                    (false, count) => format!("{count} members"),
+                });
+            }
+            // Unigram suppresses 0 and 1: seeing yourself as the sole online
+            // member adds no useful information.
+            if online_member_count > 1 {
+                parts.push(format!("{online_member_count} online"));
+            }
+            parts.join(", ")
+        }
+    }
+}
+
+fn chat_actions_label(kind: ChatKind, actions: &[HeaderAction]) -> String {
+    let private = matches!(kind, ChatKind::Private { .. } | ChatKind::Secret { .. });
+    if private {
+        return action_phrase(&actions[0].kind);
+    }
+    if actions.len() == 1 {
+        let action = &actions[0];
+        return format!("{} is {}", action.sender, action_phrase(&action.kind));
+    }
+    let first = actions[0].sender.as_str();
+    let second = actions[1].sender.as_str();
+    if actions.len() == 2 {
+        format!("{first}, {second} are typing")
+    } else {
+        format!(
+            "{first}, {second} and {} more are typing",
+            actions.len() - 2
+        )
+    }
+}
+
+fn action_phrase(action: &ChatActionKind) -> String {
+    match action {
+        ChatActionKind::Typing => "typing".to_owned(),
+        ChatActionKind::RecordingVideo => "recording a video".to_owned(),
+        ChatActionKind::UploadingVideo => "sending a video".to_owned(),
+        ChatActionKind::RecordingVoiceNote => "recording a voice message".to_owned(),
+        ChatActionKind::UploadingVoiceNote => "sending a voice message".to_owned(),
+        ChatActionKind::UploadingPhoto => "sending a photo".to_owned(),
+        ChatActionKind::UploadingDocument => "sending a file".to_owned(),
+        ChatActionKind::ChoosingSticker => "choosing a sticker".to_owned(),
+        ChatActionKind::ChoosingLocation => "choosing a location".to_owned(),
+        ChatActionKind::ChoosingContact => "choosing a contact".to_owned(),
+        ChatActionKind::PlayingGame => "playing a game".to_owned(),
+        ChatActionKind::RecordingVideoNote => "recording a video message".to_owned(),
+        ChatActionKind::UploadingVideoNote => "sending a video message".to_owned(),
+        ChatActionKind::WatchingAnimations(emoji) if !emoji.is_empty() => {
+            format!("watching {emoji} animations")
+        }
+        ChatActionKind::WatchingAnimations(_) => "watching an animation".to_owned(),
+    }
 }
 
 fn compose_summary(content: &MessageContent, details: bool) -> String {
@@ -168,6 +421,28 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
                 format!("{emoji} Sticker")
             });
         }
+        MessageContent::Poll(poll) => {
+            let kind = match &poll.kind {
+                tg_core::types::PollKind::Quiz { .. } => "Quiz",
+                tg_core::types::PollKind::Regular if poll.is_anonymous => "Anonymous poll",
+                tg_core::types::PollKind::Regular => "Poll",
+            };
+            parts.push(kind.to_owned());
+            if !poll.question.is_empty() {
+                parts.push(poll.question.clone());
+            }
+            if poll.is_closed {
+                parts.push("Final results".to_owned());
+            }
+            if details && poll.total_voter_count > 0 {
+                let noun = if poll.total_voter_count == 1 {
+                    "vote"
+                } else {
+                    "votes"
+                };
+                parts.push(format!("{} {noun}", poll.total_voter_count));
+            }
+        }
         MessageContent::Other { kind, caption } => {
             parts.push(kind.clone());
             push_caption(&mut parts, caption);
@@ -208,6 +483,38 @@ pub fn format_duration(seconds: i64) -> String {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voice messages
+// ---------------------------------------------------------------------------
+
+/// The rate as it appears in a menu or on a control: "1×", "1.25×".
+pub fn playback_speed_label(rate: f64) -> String {
+    let trimmed = format!("{rate}");
+    format!("{trimmed}×")
+}
+
+/// The rate as it is *said*. "×" is read out by screen readers as anything
+/// from "multiplication sign" to nothing at all, so the spoken form spells
+/// the word and names normal speed rather than reciting "1".
+pub fn playback_speed_announcement(rate: f64) -> String {
+    if (rate - 1.0).abs() < f64::EPSILON {
+        "Speed: normal".to_owned()
+    } else {
+        format!("Speed: {rate} times")
+    }
+}
+
+/// Why a chat has no message box. One sentence, because it is both the
+/// visible text and what the screen reader says on entering the chat.
+pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
+    match restriction {
+        SendRestriction::ChannelReadOnly => "Only admins can post in this channel",
+        SendRestriction::GroupMuted => "Sending messages is turned off in this group",
+        SendRestriction::Restricted => "You are not allowed to send messages here",
+        SendRestriction::NotMember => "Join this chat to send messages",
     }
 }
 
@@ -492,10 +799,299 @@ pub fn is_bot_kind(kind: UserKind) -> bool {
     kind == UserKind::Bot
 }
 
+// -- Bots -----------------------------------------------------------------
+
+/// Accessible name for one entry of a message's link list.
+///
+/// A bot's "Click here" says nothing about where it goes, so the host is
+/// appended — but only when the label does not already contain it, because
+/// "example.com, example.com" is worse than either half. The role on the row
+/// says "link"; this must not repeat that.
+pub fn message_link_label(link: &MessageLink) -> String {
+    match &link.action {
+        LinkAction::Open(url) => {
+            if label_reveals_target(&link.label, url) {
+                link.label.clone()
+            } else {
+                format!("{}, {}", link.label, link_host(url))
+            }
+        }
+        LinkAction::Mention(username) => format!("{username}, open chat"),
+        LinkAction::MentionUser(_) => format!("{}, open chat", link.label),
+        LinkAction::Email(address) => format!("{address}, write mail"),
+        LinkAction::Phone(number) => format!("{number}, call"),
+        LinkAction::Command(command) => format!("{command}, send command"),
+    }
+}
+
+/// Accessible name for one button of a bot menu. The row already carries the
+/// button role, so the name is the button's own text plus — only where the
+/// button does something other than talk to the bot — what it will do.
+pub fn menu_button_label(button: &MenuButton) -> String {
+    match &button.action {
+        ButtonAction::Url(url) => {
+            if label_reveals_target(&button.text, url) {
+                button.text.clone()
+            } else {
+                format!("{}, opens {}", button.text, link_host(url))
+            }
+        }
+        ButtonAction::Copy(_) => format!("{}, copies text", button.text),
+        ButtonAction::User(_) => format!("{}, opens a chat", button.text),
+        ButtonAction::Unsupported(_) => format!("{}, not supported yet", button.text),
+        // A callback or a text button simply does what it says.
+        ButtonAction::Callback(_) | ButtonAction::SendText(_) => button.text.clone(),
+    }
+}
+
+/// Names the bot-menu region so its purpose is clear on arrival, and says how
+/// big it is — a menu of unknown length is one a user has to walk blind.
+pub fn menu_region_label(count: usize) -> String {
+    if count == 1 {
+        "Bot menu, 1 button".to_owned()
+    } else {
+        format!("Bot menu, {count} buttons")
+    }
+}
+
+pub fn links_region_label(count: usize) -> String {
+    if count == 1 {
+        "Links in this message, 1 link".to_owned()
+    } else {
+        format!("Links in this message, {count} links")
+    }
+}
+
+/// One row of the `/` command popup: the command as it would be typed, then
+/// what the bot says it does. Bots often leave the description empty, and an
+/// empty half must not become a trailing comma.
+pub fn bot_command_label(command: &BotCommand) -> String {
+    let description = command.description.trim();
+    if description.is_empty() {
+        command.typed()
+    } else {
+        format!("{}, {description}", command.typed())
+    }
+}
+
+/// One row of the `@` popup: full name and the primary username when one is
+/// available. The row role supplies the list semantics, so the label does
+/// not repeat "user" or "mention".
+pub fn mention_candidate_label(candidate: &MentionCandidate) -> String {
+    let name = candidate.full_name();
+    match candidate.usernames.first() {
+        Some(username) if !username.is_empty() => format!("{name}, @{username}"),
+        _ => name,
+    }
+}
+
+pub fn mention_popup_announcement(matches: usize) -> String {
+    match matches {
+        0 => "No matching people".to_owned(),
+        1 => "1 person, Tab completes the mention".to_owned(),
+        n => format!("{n} people, Up and Down to choose, Tab completes the mention"),
+    }
+}
+
+pub fn mention_selection_announcement(
+    candidate: &MentionCandidate,
+    total: Option<usize>,
+) -> String {
+    let label = mention_candidate_label(candidate);
+    match total {
+        Some(count) => format!("{}. {label}", mention_popup_announcement(count)),
+        None => label,
+    }
+}
+
+/// Spoken when the `/` popup opens or narrows, because the list appears below
+/// the message box where a screen reader has no reason to look.
+pub fn command_popup_announcement(matches: usize) -> String {
+    match matches {
+        0 => "No matching commands".to_owned(),
+        1 => "1 command, Tab completes it".to_owned(),
+        n => format!("{n} commands, Up and Down to choose, Tab completes"),
+    }
+}
+
+/// Spoken when a bot replaces its menu under the user — the case a
+/// button-driven bot creates on every press.
+///
+/// Focus is already inside the menu, so the screen reader has no event of its
+/// own to report: the rows changed, not the focus. One utterance carries that
+/// the menu changed, how big it is now, and what is under the cursor.
+pub fn menu_updated_announcement(count: usize, focused: &str) -> String {
+    let size = if count == 1 {
+        "1 button".to_owned()
+    } else {
+        format!("{count} buttons")
+    };
+    format!("Menu updated, {size}. {focused}")
+}
+
+/// Spoken every time the `/` list's selection moves.
+///
+/// Focus stays in the message box, so the screen reader has no row to read by
+/// itself — this is the only thing the user hears. `total` is set just once,
+/// when the list opens or narrows, so the size is stated without repeating it
+/// on every arrow press.
+pub fn command_selection_announcement(command: &BotCommand, total: Option<usize>) -> String {
+    let label = bot_command_label(command);
+    match total {
+        Some(count) => format!("{}. {label}", command_popup_announcement(count)),
+        None => label,
+    }
+}
+
+/// What a bot answered to a pressed button. An empty answer is not silence:
+/// the press succeeded and the bot chose to reply by other means, and the
+/// user needs to know the button did something.
+pub fn callback_answer_announcement(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        "Sent to the bot".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+// -- Attaching ------------------------------------------------------------
+
+/// Why the poll cannot be created yet. Spoken by the dialog's status line and
+/// shown beside the Create button, so the same sentence covers both.
+pub fn poll_problem_message(problem: PollProblem) -> &'static str {
+    match problem {
+        PollProblem::NoQuestion => "Enter a question before creating the poll",
+        PollProblem::QuestionTooLong => "The question is too long",
+        PollProblem::TooFewOptions => "Enter at least two answers",
+        PollProblem::TooManyOptions => "That is more answers than Telegram allows",
+        PollProblem::OptionTooLong => "One of the answers is too long",
+        PollProblem::DuplicateOption => "Two answers are the same; make them different",
+    }
+}
+
+/// Spoken once an attachment has been handed to TDLib. It says *sending*,
+/// not *sent*: the upload has only started, and the message row's own
+/// delivery state reports the rest.
+pub fn attachment_sending(kind: &str, file_name: &str) -> String {
+    if file_name.is_empty() {
+        format!("Sending {kind}")
+    } else {
+        format!("Sending {kind}, {file_name}")
+    }
+}
+
+/// The Attach button's accessible description: what it opens, and the key
+/// that opens it from anywhere in the conversation.
+pub fn attach_button_description(accelerator_spoken: &str) -> String {
+    format!("Opens the attach menu: photo, file, or a new poll. {accelerator_spoken} opens it from anywhere in this conversation")
+}
+
+// -- Accounts -------------------------------------------------------------
+//
+// The account menu is a set of radio menu items, so the label must not say
+// which one is current: the role already carries that, and baking it in makes
+// a screen reader say "checked" twice. `position` is the 1-based place in the
+// menu, used only when there is no name to say instead.
+
+/// What one account is called in the account menu.
+pub fn account_menu_label(record: &AccountRecord, position: usize) -> String {
+    let ordinal = position + 1;
+    if !record.is_authorized() {
+        return format!("Account {ordinal}, not signed in");
+    }
+    let name = record.name.trim();
+    if name.is_empty() {
+        // Authorized but `getMe` has not answered yet, or the account has no
+        // name at all: the phone number is the only thing that identifies it.
+        if record.phone.is_empty() {
+            format!("Account {ordinal}")
+        } else {
+            format!("Account {ordinal}, {}", record.phone)
+        }
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Spoken when the shell finishes switching accounts. Says the destination
+/// rather than "switched", because the destination is the thing the user
+/// cannot otherwise perceive.
+pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> String {
+    format!("{}, chat list", account_menu_label(record, position))
+}
+
+/// Shown and spoken when the account cap stops another sign-in.
+pub fn accounts_full_message(max_accounts: usize) -> String {
+    format!(
+        "This is the limit of {max_accounts} accounts. Log out of one from its Settings tab before adding another."
+    )
+}
+
+/// The Cancel control on the sign-in screen of an account being added: it
+/// names the account it would return to, so the way out is unambiguous.
+pub fn cancel_new_account_label(returning_to: &AccountRecord, position: usize) -> String {
+    format!(
+        "Cancel and return to {}",
+        account_menu_label(returning_to, position)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
+
+    fn account(user_id: i64, name: &str, phone: &str) -> AccountRecord {
+        AccountRecord {
+            id: 0,
+            user_id,
+            name: name.into(),
+            phone: phone.into(),
+        }
+    }
+
+    /// The menu item is a radio item, so nothing here may claim to be the
+    /// current account — the role says that, and saying it twice is noise.
+    #[test]
+    fn an_account_is_named_by_its_user_never_by_its_state() {
+        let label = account_menu_label(&account(7, "Ada Lovelace", "+15550100"), 0);
+        assert_eq!(label, "Ada Lovelace");
+        assert!(!label.to_lowercase().contains("current"));
+        assert!(!label.to_lowercase().contains("active"));
+    }
+
+    #[test]
+    fn a_nameless_account_falls_back_to_its_place_then_its_number() {
+        assert_eq!(
+            account_menu_label(&account(7, "", "+15550100"), 1),
+            "Account 2, +15550100"
+        );
+        assert_eq!(account_menu_label(&account(7, "  ", ""), 2), "Account 3");
+    }
+
+    /// A slot whose sign-in never finished still has to be reachable and
+    /// distinguishable in the menu, otherwise it cannot be cancelled.
+    #[test]
+    fn an_unsigned_slot_says_so() {
+        assert_eq!(
+            account_menu_label(&account(0, "", ""), 1),
+            "Account 2, not signed in"
+        );
+    }
+
+    #[test]
+    fn switching_announces_the_destination_and_where_focus_lands() {
+        let text = account_switch_announcement(&account(7, "Ada", ""), 0);
+        assert_eq!(text, "Ada, chat list");
+    }
+
+    #[test]
+    fn the_cap_message_names_the_way_out() {
+        let text = accounts_full_message(4);
+        assert!(text.contains('4'));
+        assert!(text.contains("Log out"));
+    }
 
     fn text_message(id: i64, text: &str, outgoing: bool) -> Message {
         Message {
@@ -514,6 +1110,8 @@ mod tests {
             is_service: false,
             content_type: "messageText".into(),
             forward_origin: None,
+            reactions: Vec::new(),
+            reply_markup: Default::default(),
         }
     }
 
@@ -521,7 +1119,11 @@ mod tests {
         Chat {
             id: 1,
             kind: ChatKind::Private { user_id: 5 },
+            supergroup_id: 0,
+            basic_group_id: 0,
             title: title.into(),
+            photo: None,
+            permissions: Default::default(),
             positions: Vec::<ChatPosition>::new(),
             last_message: Some(text_message(9, "hello there", false)),
             draft: None,
@@ -532,10 +1134,49 @@ mod tests {
             last_read_outbox_message_id: 0,
             is_marked_as_unread: false,
             is_muted: false,
+            online_member_count: 0,
+            can_be_deleted_only_for_self: false,
+            can_be_deleted_for_all_users: false,
         }
     }
 
     const NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn search_result_keeps_reactions_and_delivery_state_silent() {
+        let mut message = text_message(9, "needle", false);
+        message.reactions.push(tg_core::types::MessageReaction {
+            reaction_type: tg_core::types::ReactionType::Emoji("👍".into()),
+            total_count: 4,
+            is_chosen: true,
+        });
+        let label = message_search_result_label(&message, "Alice", NOW);
+        assert!(label.starts_with("Alice, needle"));
+        assert!(!label.contains("reaction"));
+        assert!(!label.contains("Not seen"));
+    }
+
+    #[test]
+    fn profile_rows_omit_private_empty_fields() {
+        let profile = ChatProfile {
+            title: "Alice".into(),
+            kind: ChatKind::Private { user_id: 5 },
+            user_kind: Some(UserKind::Regular),
+            is_saved_messages: false,
+            username: "alice".into(),
+            phone_number: String::new(),
+            about: "Hello".into(),
+            presence: Some(UserPresence::Online),
+            is_premium: true,
+            member_count: None,
+            invite_link: String::new(),
+        };
+        let rows = chat_profile_rows(&profile, NOW);
+        assert!(rows.contains(&("Username".into(), "@alice".into())));
+        assert!(rows.contains(&("Status".into(), "Online".into())));
+        assert!(rows.contains(&("Account".into(), "Telegram Premium".into())));
+        assert!(!rows.iter().any(|(name, _)| name == "Phone"));
+    }
 
     #[test]
     fn chat_row_basic_order() {
@@ -594,6 +1235,26 @@ mod tests {
     fn service_content_is_spoken_as_human_text() {
         let content = MessageContent::Service("joined Telegram".into());
         assert_eq!(content_summary(&content), "joined Telegram");
+    }
+
+    #[test]
+    fn selectable_message_text_preserves_authored_text_and_captions() {
+        let message = text_message(10, "first line\nsecond line", false);
+        assert_eq!(selectable_message_text(&message), "first line\nsecond line");
+
+        let mut captioned = message;
+        captioned.content = MessageContent::Photo {
+            caption: "only the caption".into(),
+            file: Default::default(),
+        };
+        assert_eq!(selectable_message_text(&captioned), "only the caption");
+    }
+
+    #[test]
+    fn selectable_message_text_falls_back_for_content_without_text() {
+        let mut message = text_message(10, "discarded", false);
+        message.content = MessageContent::Service("Alice joined".into());
+        assert_eq!(selectable_message_text(&message), "Alice joined");
     }
 
     #[test]
@@ -765,5 +1426,231 @@ mod tests {
         assert_eq!(date_separator_label(today, NOW), "Today");
         assert_eq!(date_separator_label(today - 1, NOW), "Yesterday");
         assert!(date_separator_label(today - 40, NOW).contains("20"));
+    }
+
+    #[test]
+    fn reaction_labels_count_and_identify_my_choice() {
+        assert_eq!(reaction_label("😀", 1, false), "😀: 1 reaction");
+        assert_eq!(
+            reaction_label("👍", 3, true),
+            "👍: 3 reactions, you reacted"
+        );
+    }
+
+    // -- Bots ------------------------------------------------------------
+
+    /// The whole point of the link region: "Click here" alone tells the user
+    /// nothing, so the destination is appended.
+    #[test]
+    fn an_opaque_link_label_gains_its_destination() {
+        let link = MessageLink {
+            label: "Click here".into(),
+            action: LinkAction::Open("https://t.me/example".into()),
+        };
+        assert_eq!(message_link_label(&link), "Click here, t.me");
+    }
+
+    /// …and a label that already is the address does not say it twice.
+    #[test]
+    fn a_self_describing_link_is_left_alone() {
+        let link = MessageLink {
+            label: "https://t.me/example".into(),
+            action: LinkAction::Open("https://t.me/example".into()),
+        };
+        assert_eq!(message_link_label(&link), "https://t.me/example");
+    }
+
+    /// The row carries the button role, so the name must not say "button".
+    #[test]
+    fn a_menu_button_is_named_by_its_own_text() {
+        let button = MenuButton {
+            text: "Subscribe".into(),
+            action: ButtonAction::Callback("ZGF0YQ==".into()),
+        };
+        let label = menu_button_label(&button);
+        assert_eq!(label, "Subscribe");
+        assert!(!label.contains("button"));
+    }
+
+    #[test]
+    fn a_button_that_leaves_telegram_says_where_it_goes() {
+        let button = MenuButton {
+            text: "Open".into(),
+            action: ButtonAction::Url("https://example.com/a".into()),
+        };
+        assert_eq!(menu_button_label(&button), "Open, opens example.com");
+    }
+
+    /// A button this client cannot honour says so rather than doing nothing.
+    #[test]
+    fn an_unsupported_button_admits_it() {
+        let button = MenuButton {
+            text: "Pay".into(),
+            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeBuy".into()),
+        };
+        assert!(menu_button_label(&button).contains("not supported"));
+    }
+
+    #[test]
+    fn a_command_without_a_description_has_no_trailing_comma() {
+        let bare = BotCommand {
+            command: "start".into(),
+            description: String::new(),
+            bot_username: String::new(),
+        };
+        assert_eq!(bot_command_label(&bare), "/start");
+        let described = BotCommand {
+            command: "kick".into(),
+            description: "Remove a member".into(),
+            bot_username: "moderator".into(),
+        };
+        assert_eq!(
+            bot_command_label(&described),
+            "/kick@moderator, Remove a member"
+        );
+    }
+
+    /// An empty answer still confirms the press; silence would read as a
+    /// button that did nothing.
+    #[test]
+    fn a_silent_bot_still_confirms_the_press() {
+        assert_eq!(callback_answer_announcement("   "), "Sent to the bot");
+        assert_eq!(callback_answer_announcement(" Done "), "Done");
+    }
+
+    #[test]
+    fn region_labels_count_what_they_contain() {
+        assert_eq!(menu_region_label(1), "Bot menu, 1 button");
+        assert!(menu_region_label(3).contains("3 buttons"));
+        assert!(links_region_label(1).contains("1 link"));
+        assert!(command_popup_announcement(0).contains("No matching"));
+        assert!(command_popup_announcement(4).contains("4 commands"));
+    }
+
+    /// Focus never leaves the message box, so this string is the only thing
+    /// the user hears when the selection moves — it has to carry the command
+    /// and what it does.
+    #[test]
+    fn a_moved_selection_says_the_command_and_its_description() {
+        let command = BotCommand {
+            command: "kick".into(),
+            description: "Remove a member".into(),
+            bot_username: String::new(),
+        };
+        assert_eq!(
+            command_selection_announcement(&command, None),
+            "/kick, Remove a member"
+        );
+    }
+
+    /// The size is said once, on the same utterance as the first command,
+    /// rather than as a separate event before it.
+    #[test]
+    fn the_opening_utterance_carries_both_the_count_and_the_first_command() {
+        let command = BotCommand {
+            command: "start".into(),
+            description: "Start the bot".into(),
+            bot_username: String::new(),
+        };
+        let text = command_selection_announcement(&command, Some(4));
+        assert!(text.contains("4 commands"), "{text}");
+        assert!(text.contains("/start, Start the bot"), "{text}");
+    }
+
+    #[test]
+    fn mention_rows_name_the_person_and_primary_username() {
+        let candidate = MentionCandidate {
+            user_id: 5,
+            first_name: "Alice".into(),
+            last_name: "Ng".into(),
+            usernames: vec!["alice".into()],
+            is_bot: false,
+        };
+        assert_eq!(mention_candidate_label(&candidate), "Alice Ng, @alice");
+        let opening = mention_selection_announcement(&candidate, Some(3));
+        assert!(opening.contains("3 people"), "{opening}");
+        assert!(opening.contains("Alice Ng, @alice"), "{opening}");
+    }
+
+    #[test]
+    fn private_header_uses_privacy_preserving_presence() {
+        let label = conversation_header_status(
+            ChatKind::Private { user_id: 5 },
+            Some(UserKind::Regular),
+            Some(UserPresence::Recently),
+            0,
+            0,
+            &[],
+            NOW,
+        );
+        assert_eq!(label, "Last seen recently");
+    }
+
+    #[test]
+    fn group_header_combines_members_and_online_people() {
+        let label = conversation_header_status(
+            ChatKind::Supergroup { is_channel: false },
+            None,
+            None,
+            42,
+            7,
+            &[],
+            NOW,
+        );
+        assert_eq!(label, "42 members, 7 online");
+    }
+
+    #[test]
+    fn group_actions_replace_counts_and_name_typists() {
+        let actions = vec![
+            HeaderAction {
+                sender: "Alice".into(),
+                kind: ChatActionKind::Typing,
+            },
+            HeaderAction {
+                sender: "Bob".into(),
+                kind: ChatActionKind::UploadingPhoto,
+            },
+            HeaderAction {
+                sender: "Carol".into(),
+                kind: ChatActionKind::Typing,
+            },
+        ];
+        let label =
+            conversation_header_status(ChatKind::BasicGroup, None, None, 42, 7, &actions, NOW);
+        assert_eq!(label, "Alice, Bob and 1 more are typing");
+    }
+
+    #[test]
+    fn one_group_action_keeps_its_specific_kind() {
+        let actions = [HeaderAction {
+            sender: "Alice".into(),
+            kind: ChatActionKind::RecordingVoiceNote,
+        }];
+        let label =
+            conversation_header_status(ChatKind::BasicGroup, None, None, 42, 7, &actions, NOW);
+        assert_eq!(label, "Alice is recording a voice message");
+    }
+
+    /// Focus does not move when a bot swaps its menu, so this string is the
+    /// only signal the user gets that everything under the cursor changed.
+    #[test]
+    fn a_replaced_menu_announces_its_new_size_and_the_focused_row() {
+        let text = menu_updated_announcement(3, "Balance");
+        assert!(text.starts_with("Menu updated"), "{text}");
+        assert!(text.contains("3 buttons"), "{text}");
+        assert!(text.ends_with("Balance"), "{text}");
+        assert!(menu_updated_announcement(1, "Back").contains("1 button"));
+    }
+
+    /// A callback button with no payload would be rejected by the server, so
+    /// it is refused at parse time and says so rather than failing on press.
+    #[test]
+    fn a_callback_button_without_data_is_marked_unsupported() {
+        let button = MenuButton {
+            text: "Broken".into(),
+            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeCallback".into()),
+        };
+        assert!(menu_button_label(&button).contains("not supported"));
     }
 }

@@ -31,6 +31,17 @@ pub enum Class {
     /// Confirmations of something the user just did and can see the result of
     /// ("Copied", "Selected"). Only spoken at the verbose tier.
     Chatter,
+    /// Where the keyboard just moved, when the screen reader cannot work it
+    /// out for itself — a list driven from a widget that keeps focus, such as
+    /// the composer's `/` command completion.
+    ///
+    /// Exempt from every gate on purpose. Rate-limiting it would swallow
+    /// items during fast arrowing, de-duplicating it would silence a return
+    /// to the row just left, and hiding it at the quiet tier would leave the
+    /// list unreadable rather than merely terse. High priority because an
+    /// arrow key should interrupt the previous item, which is how a screen
+    /// reader reads every other list.
+    Navigation,
 }
 
 impl Class {
@@ -39,14 +50,14 @@ impl Class {
             Class::Connection => Duration::from_secs(10),
             Class::NewBelow => Duration::from_secs(5),
             Class::Incoming => Duration::from_secs(2),
-            Class::Urgent => Duration::ZERO,
+            Class::Urgent | Class::Navigation => Duration::ZERO,
             Class::Info | Class::Chatter => Duration::from_millis(300),
         }
     }
 
     fn priority(self) -> gtk::AccessibleAnnouncementPriority {
         match self {
-            Class::Urgent => gtk::AccessibleAnnouncementPriority::High,
+            Class::Urgent | Class::Navigation => gtk::AccessibleAnnouncementPriority::High,
             _ => gtk::AccessibleAnnouncementPriority::Medium,
         }
     }
@@ -57,7 +68,7 @@ impl Class {
     /// draft restore and connection loss — nothing else.
     fn min_verbosity(self) -> Verbosity {
         match self {
-            Class::Urgent => Verbosity::Quiet,
+            Class::Urgent | Class::Navigation => Verbosity::Quiet,
             Class::Connection | Class::NewBelow | Class::Incoming | Class::Info => {
                 Verbosity::Important
             }

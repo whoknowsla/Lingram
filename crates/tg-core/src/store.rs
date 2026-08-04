@@ -2,7 +2,8 @@
 //! lock-cheap readers, owned clones out. No lock is ever held across an
 //! `.await`; write methods live on `StoreWriter`, which only the reducer owns.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 use crate::types::*;
@@ -80,18 +81,32 @@ impl ChatListIndex {
 pub struct Options {
     pub my_id: UserId,
     pub message_text_length_max: i64,
+    pub poll_answer_count_max: i64,
+    pub message_caption_length_max: i64,
 }
 
 #[derive(Default)]
 pub struct Store {
     pub(crate) chats: RwLock<HashMap<ChatId, Chat>>,
     pub(crate) users: RwLock<HashMap<UserId, User>>,
+    /// Groups and channels, kept for the member status that decides who may
+    /// post (`permissions::send_rights`).
+    pub(crate) supergroups: RwLock<HashMap<i64, Supergroup>>,
+    pub(crate) basic_groups: RwLock<HashMap<i64, BasicGroup>>,
+    /// Transient actions in each open chat, in first-seen sender order.
+    pub(crate) chat_actions: RwLock<HashMap<ChatId, Vec<ChatAction>>>,
     pub(crate) chat_lists: RwLock<HashMap<ChatListKey, ChatListIndex>>,
     pub(crate) options: RwLock<Options>,
     /// Latest known state per file id. TDLib treats files as process-wide
     /// singletons keyed by id (`subsystem-media-files.md`); this mirror lets a
     /// viewer skip the round trip when the file is already cached.
     pub(crate) files: RwLock<HashMap<FileId, FileRef>>,
+    pub(crate) calls: RwLock<HashMap<CallId, Call>>,
+    pub(crate) call_signals: RwLock<HashMap<CallId, VecDeque<CallSignal>>>,
+    pub(crate) next_call_signal_sequence: RwLock<u64>,
+    pub(crate) notification_groups: RwLock<HashMap<i32, (ChatId, NotificationGroupKind)>>,
+    pub(crate) notifications: RwLock<HashMap<NotificationKey, NotificationItem>>,
+    pub(crate) notifications_synchronized: AtomicBool,
 }
 
 impl Store {
@@ -105,6 +120,130 @@ impl Store {
 
     pub fn user(&self, id: UserId) -> Option<User> {
         self.users.read().expect("users lock").get(&id).cloned()
+    }
+
+    pub fn call(&self, id: CallId) -> Option<Call> {
+        self.calls.read().expect("calls lock").get(&id).cloned()
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls
+            .read()
+            .expect("calls lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn notification(&self, key: NotificationKey) -> Option<NotificationItem> {
+        self.notifications
+            .read()
+            .expect("notifications lock")
+            .get(&key)
+            .cloned()
+    }
+
+    pub fn notifications(&self) -> Vec<NotificationItem> {
+        self.notifications
+            .read()
+            .expect("notifications lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn notifications_synchronized(&self) -> bool {
+        self.notifications_synchronized.load(Ordering::Acquire)
+    }
+
+    pub fn call_signals_after(&self, id: CallId, sequence: u64) -> Vec<CallSignal> {
+        self.call_signals
+            .read()
+            .expect("call signals lock")
+            .get(&id)
+            .map(|signals| {
+                signals
+                    .iter()
+                    .filter(|signal| signal.sequence > sequence)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn supergroup(&self, id: i64) -> Option<Supergroup> {
+        self.supergroups
+            .read()
+            .expect("supergroups lock")
+            .get(&id)
+            .cloned()
+    }
+
+    pub fn basic_group(&self, id: i64) -> Option<BasicGroup> {
+        self.basic_groups
+            .read()
+            .expect("basic groups lock")
+            .get(&id)
+            .cloned()
+    }
+
+    pub fn chat_actions(&self, chat_id: ChatId) -> Vec<ChatAction> {
+        self.chat_actions
+            .read()
+            .expect("chat actions lock")
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The user's own standing in a chat, or `None` for private and secret
+    /// chats (and for a group that has not reached the store yet).
+    pub fn member_status(&self, chat: &Chat) -> Option<ChatMemberStatus> {
+        match chat.kind {
+            ChatKind::Supergroup { .. } => self
+                .supergroup(chat.supergroup_id)
+                .map(|group| group.status),
+            ChatKind::BasicGroup => self.basic_group(chat.basic_group_id).map(|g| g.status),
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => None,
+        }
+    }
+
+    /// What the user may send in a chat. Unknown chat → nothing is offered,
+    /// because there is no conversation to write into.
+    pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
+        match self.chat(chat_id) {
+            Some(chat) => {
+                let status = self.member_status(&chat);
+                crate::permissions::send_rights(&chat.kind, chat.permissions, status)
+            }
+            None => crate::permissions::SendRights {
+                text: false,
+                voice: false,
+                restriction: None,
+            },
+        }
+    }
+
+    /// What the Attach menu may offer here. The poll rule needs to know who
+    /// the other party in a private chat is, so it is resolved from the user
+    /// cache rather than guessed.
+    pub fn attach_rights(&self, chat_id: ChatId) -> crate::permissions::AttachRights {
+        let Some(chat) = self.chat(chat_id) else {
+            return crate::permissions::AttachRights::default();
+        };
+        let peer = match chat.kind {
+            crate::types::ChatKind::Private { user_id }
+            | crate::types::ChatKind::Secret { user_id } => crate::permissions::PrivatePeer {
+                is_bot: self
+                    .user(user_id)
+                    .map(|user| user.kind == crate::types::UserKind::Bot)
+                    .unwrap_or(false),
+                is_self: user_id == self.my_id(),
+            },
+            _ => crate::permissions::PrivatePeer::default(),
+        };
+        let status = self.member_status(&chat);
+        crate::permissions::attach_rights(&chat.kind, chat.permissions, status, peer)
     }
 
     pub fn options(&self) -> Options {
@@ -127,6 +266,36 @@ impl Store {
             v as usize
         } else {
             4096
+        }
+    }
+
+    /// Maximum answers TDLib will accept in one poll; the Telegram default
+    /// until `updateOption` says otherwise.
+    pub fn poll_answer_count_max(&self) -> usize {
+        let v = self
+            .options
+            .read()
+            .expect("options lock")
+            .poll_answer_count_max;
+        if v > 0 {
+            v as usize
+        } else {
+            crate::poll::MAX_OPTIONS
+        }
+    }
+
+    /// Max attachment caption length in UTF-16 code units; TDLib's
+    /// non-premium default until the option arrives.
+    pub fn message_caption_length_max(&self) -> usize {
+        let v = self
+            .options
+            .read()
+            .expect("options lock")
+            .message_caption_length_max;
+        if v > 0 {
+            v as usize
+        } else {
+            1024
         }
     }
 
@@ -189,9 +358,67 @@ impl StoreWriter {
             .insert(user.id, user);
     }
 
+    /// Returns whether a *known* group's member status changed. The first
+    /// sighting reports `false`: nothing is watching a group it has not seen,
+    /// and the alternative — a chat scan per group at start-up — is
+    /// quadratic in the size of the account.
+    pub(crate) fn upsert_supergroup(&self, group: Supergroup) -> bool {
+        let mut groups = self.store.supergroups.write().expect("supergroups lock");
+        let changed = groups
+            .get(&group.id)
+            .is_some_and(|previous| previous != &group);
+        groups.insert(group.id, group);
+        changed
+    }
+
+    pub(crate) fn upsert_basic_group(&self, group: BasicGroup) -> bool {
+        let mut groups = self.store.basic_groups.write().expect("basic groups lock");
+        let changed = groups
+            .get(&group.id)
+            .is_some_and(|previous| previous != &group);
+        groups.insert(group.id, group);
+        changed
+    }
+
+    /// Chats matching a predicate, for the rare fan-out from a group change.
+    pub(crate) fn chats_matching(&self, f: impl Fn(&Chat) -> bool) -> Vec<ChatId> {
+        self.store
+            .chats
+            .read()
+            .expect("chats lock")
+            .values()
+            .filter(|chat| f(chat))
+            .map(|chat| chat.id)
+            .collect()
+    }
+
     pub(crate) fn with_user_mut(&self, id: UserId, f: impl FnOnce(&mut User)) {
         if let Some(user) = self.store.users.write().expect("users lock").get_mut(&id) {
             f(user);
+        }
+    }
+
+    /// Applies one `updateChatAction`. `None` is TDLib's cancel constructor.
+    pub(crate) fn set_chat_action(
+        &self,
+        chat_id: ChatId,
+        sender: MessageSender,
+        action: Option<ChatActionKind>,
+    ) {
+        let mut by_chat = self.store.chat_actions.write().expect("chat actions lock");
+        let actions = by_chat.entry(chat_id).or_default();
+        if let Some(index) = actions.iter().position(|entry| entry.sender == sender) {
+            match action {
+                Some(kind) => actions[index].kind = kind,
+                None => {
+                    actions.remove(index);
+                }
+            }
+        } else if let Some(kind) = action {
+            actions.push(ChatAction { sender, kind });
+        }
+        if actions.is_empty() {
+            by_chat.remove(&chat_id);
         }
     }
 
@@ -212,6 +439,97 @@ impl StoreWriter {
             .insert(file.id, file);
     }
 
+    pub(crate) fn upsert_call(&self, call: Call) {
+        self.store
+            .calls
+            .write()
+            .expect("calls lock")
+            .insert(call.id, call);
+    }
+
+    pub(crate) fn push_call_signal(&self, call_id: CallId, data: Vec<u8>) -> u64 {
+        const CAP: usize = 256;
+        let sequence = {
+            let mut next = self
+                .store
+                .next_call_signal_sequence
+                .write()
+                .expect("call signal sequence lock");
+            *next = next.saturating_add(1);
+            *next
+        };
+        let mut all = self.store.call_signals.write().expect("call signals lock");
+        let signals = all.entry(call_id).or_default();
+        signals.push_back(CallSignal { sequence, data });
+        while signals.len() > CAP {
+            signals.pop_front();
+        }
+        sequence
+    }
+
+    pub(crate) fn set_notification_group(
+        &self,
+        group_id: i32,
+        chat_id: ChatId,
+        kind: NotificationGroupKind,
+    ) {
+        self.store
+            .notification_groups
+            .write()
+            .expect("notification groups lock")
+            .insert(group_id, (chat_id, kind));
+    }
+
+    pub(crate) fn notification_group(
+        &self,
+        group_id: i32,
+    ) -> Option<(ChatId, NotificationGroupKind)> {
+        self.store
+            .notification_groups
+            .read()
+            .expect("notification groups lock")
+            .get(&group_id)
+            .copied()
+    }
+
+    pub(crate) fn upsert_notification(&self, item: NotificationItem) {
+        self.store
+            .notifications
+            .write()
+            .expect("notifications lock")
+            .insert(item.key, item);
+    }
+
+    pub(crate) fn remove_notification(&self, key: NotificationKey) {
+        self.store
+            .notifications
+            .write()
+            .expect("notifications lock")
+            .remove(&key);
+    }
+
+    pub(crate) fn reset_notifications(&self) -> Vec<NotificationKey> {
+        self.store
+            .notification_groups
+            .write()
+            .expect("notification groups lock")
+            .clear();
+        let mut notifications = self
+            .store
+            .notifications
+            .write()
+            .expect("notifications lock");
+        let keys = notifications.keys().copied().collect();
+        notifications.clear();
+        keys
+    }
+
+    pub(crate) fn finish_notification_sync(&self) {
+        self.store
+            .notifications_synchronized
+            .store(true, Ordering::Release);
+    }
+
     pub(crate) fn set_option(&self, name: &str, value: &serde_json::Value) {
         let mut options = self.store.options.write().expect("options lock");
         let as_i64 = || {
@@ -223,6 +541,8 @@ impl StoreWriter {
         match name {
             "my_id" => options.my_id = as_i64(),
             "message_text_length_max" => options.message_text_length_max = as_i64(),
+            "poll_answer_count_max" => options.poll_answer_count_max = as_i64(),
+            "message_caption_length_max" => options.message_caption_length_max = as_i64(),
             _ => {}
         }
     }
@@ -231,11 +551,50 @@ impl StoreWriter {
         self.store.chats.write().expect("chats lock").clear();
         self.store.users.write().expect("users lock").clear();
         self.store
+            .supergroups
+            .write()
+            .expect("supergroups lock")
+            .clear();
+        self.store
+            .basic_groups
+            .write()
+            .expect("basic groups lock")
+            .clear();
+        self.store
+            .chat_actions
+            .write()
+            .expect("chat actions lock")
+            .clear();
+        self.store
             .chat_lists
             .write()
             .expect("chat_lists lock")
             .clear();
         self.store.files.write().expect("files lock").clear();
+        self.store.calls.write().expect("calls lock").clear();
+        self.store
+            .call_signals
+            .write()
+            .expect("call signals lock")
+            .clear();
+        self.store
+            .notification_groups
+            .write()
+            .expect("notification groups lock")
+            .clear();
+        self.store
+            .notifications
+            .write()
+            .expect("notifications lock")
+            .clear();
+        self.store
+            .notifications_synchronized
+            .store(false, Ordering::Release);
+        *self
+            .store
+            .next_call_signal_sequence
+            .write()
+            .expect("call signal sequence lock") = 0;
         *self.store.options.write().expect("options lock") = Options::default();
     }
 }
@@ -283,5 +642,63 @@ mod tests {
         }
         assert_eq!(idx.range(0, 3), vec![10, 9, 8]);
         assert_eq!(idx.range(8, 5), vec![2, 1]);
+    }
+
+    #[test]
+    fn call_signaling_queue_is_bounded_and_monotonic() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        for value in 0..300_u16 {
+            writer.push_call_signal(7, value.to_le_bytes().to_vec());
+        }
+        let signals = store.call_signals_after(7, 0);
+        assert_eq!(signals.len(), 256);
+        assert_eq!(signals.first().unwrap().sequence, 45);
+        assert_eq!(signals.last().unwrap().sequence, 300);
+        assert_eq!(store.call_signals_after(7, 298).len(), 2);
+    }
+
+    #[test]
+    fn chat_actions_update_in_place_and_cancel_cleanly() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        let alice = MessageSender::User(1);
+        let bob = MessageSender::User(2);
+        writer.set_chat_action(7, alice, Some(ChatActionKind::Typing));
+        writer.set_chat_action(7, bob, Some(ChatActionKind::Typing));
+        writer.set_chat_action(7, alice, Some(ChatActionKind::UploadingPhoto));
+        assert_eq!(
+            store.chat_actions(7),
+            vec![
+                ChatAction {
+                    sender: alice,
+                    kind: ChatActionKind::UploadingPhoto,
+                },
+                ChatAction {
+                    sender: bob,
+                    kind: ChatActionKind::Typing,
+                },
+            ]
+        );
+        writer.set_chat_action(7, alice, None);
+        writer.set_chat_action(7, bob, None);
+        assert!(store.chat_actions(7).is_empty());
+    }
+
+    #[test]
+    fn notification_sync_distinguishes_an_empty_snapshot_from_not_started() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        assert!(!store.notifications_synchronized());
+        writer.finish_notification_sync();
+        assert!(store.notifications_synchronized());
+        writer.clear();
+        assert!(!store.notifications_synchronized());
     }
 }

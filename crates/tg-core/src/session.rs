@@ -14,9 +14,11 @@ use crate::account::{
     NotificationScope, PasswordState, PrivacyRules, PrivacySetting, ProxyEntry, ProxyKind,
     ScopeSettings, StickerSet, StorageStats, WebSession,
 };
+use crate::commands::BotCommand;
 use crate::config::ApiCredentials;
 use crate::events::{EventFilter, EventHub, SemanticEvent};
 use crate::loader::HistoryRequest;
+use crate::mentions::MentionCandidate;
 use crate::reducer::{self, BootstrapConfig, MessageCache, Reducer};
 use crate::store::{Store, StoreWriter};
 use crate::types::*;
@@ -35,6 +37,10 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
             .expect("tokio runtime")
     })
 }
+
+/// How long [`Session::close`] waits for `authorizationStateClosed` before
+/// giving up on a tidy shutdown.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Session {
     pub store: Arc<Store>,
@@ -141,11 +147,88 @@ impl Session {
             .map(drop)
     }
 
+    pub async fn request_qr_authentication(&self, other_user_ids: &[UserId]) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "requestQrCodeAuthentication",
+                "other_user_ids": other_user_ids,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_email_address(&self, email_address: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setAuthenticationEmailAddress",
+                "email_address": email_address,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_email_code(&self, code: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "checkAuthenticationEmailCode",
+                "code": {
+                    "@type": "emailAddressAuthenticationCode",
+                    "code": code,
+                },
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn resend_authentication_code(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "resendAuthenticationCode", "reason": null}))
+            .await
+            .map(drop)
+    }
+
     pub async fn submit_password(&self, password: Zeroizing<String>) -> TdResult<()> {
         self.handle
             .send_raw(json!({
                 "@type": "checkAuthenticationPassword",
                 "password": &*password,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn request_password_recovery(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "requestAuthenticationPasswordRecovery"}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn check_password_recovery_code(
+        &self,
+        recovery_code: Zeroizing<String>,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "checkAuthenticationPasswordRecoveryCode",
+                "recovery_code": &*recovery_code,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn recover_password(
+        &self,
+        recovery_code: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+        new_hint: &str,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "recoverAuthenticationPassword",
+                "recovery_code": &*recovery_code,
+                "new_password": &*new_password,
+                "new_hint": new_hint,
             }))
             .await
             .map(drop)
@@ -157,6 +240,7 @@ impl Session {
                 "@type": "registerUser",
                 "first_name": first_name,
                 "last_name": last_name,
+                "disable_notification": false,
             }))
             .await
             .map(drop)
@@ -166,6 +250,45 @@ impl Session {
         self.spawn_send(json!({"@type": "logOut"}));
     }
 
+    /// Shuts the TDLib client down and waits for it to let go of the
+    /// database, then drops its update route.
+    ///
+    /// Deleting an account directory before this resolves corrupts the
+    /// database TDLib still has open, so account removal must await it. The
+    /// wait is bounded: a client that never reports `Closed` must not wedge
+    /// the account switch, and the worst case of giving up early is a stale
+    /// directory, not a crash.
+    ///
+    /// The returned future is runtime-agnostic — the work runs on the tg-core
+    /// runtime, so the GTK main loop can await it directly.
+    pub fn close(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let handle = self.handle.clone();
+        let mut auth = self.auth_rx.clone();
+        let task = runtime().spawn(async move {
+            if *auth.borrow_and_update() != AuthState::Closed {
+                if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
+                    tracing::debug!(error = %e, "close request failed");
+                }
+                let closed = async {
+                    while *auth.borrow_and_update() != AuthState::Closed {
+                        if auth.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
+                    tracing::warn!("TDLib client did not report closed in time");
+                }
+            }
+            TdRuntime::global().unregister_client(handle.client_id());
+        });
+        async move {
+            if let Err(e) = task.await {
+                tracing::warn!(error = %e, "close task failed");
+            }
+        }
+    }
+
     /// Window-activation mirror: TDLib "online" follows window focus
     /// (`interaction-invariants.md §11`).
     pub fn set_online(&self, online: bool) {
@@ -173,6 +296,17 @@ impl Session {
             "@type": "setOption",
             "name": "online",
             "value": {"@type": "optionValueBoolean", "value": online},
+        }));
+    }
+
+    /// Removes one TDLib notification after it has become too old to present.
+    /// Normal desktop dismissal is handled by the shell and does not clear
+    /// Telegram's notification state.
+    pub fn remove_notification(&self, key: NotificationKey) {
+        self.spawn_send(json!({
+            "@type": "removeNotification",
+            "notification_group_id": key.group_id,
+            "notification_id": key.id,
         }));
     }
 
@@ -283,6 +417,129 @@ impl Session {
         Ok(Chat::parse(&v))
     }
 
+    /// Loads the server-owned information behind the clickable conversation
+    /// title. This mirrors Unigram's profile navigation while keeping raw
+    /// TDLib objects below the GTK boundary.
+    pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
+        let chat = match self.store.chat(chat_id) {
+            Some(chat) => chat,
+            None => self.get_chat(chat_id).await?,
+        };
+        let is_saved_messages = match chat.kind {
+            ChatKind::Private { user_id } | ChatKind::Secret { user_id } => {
+                user_id != 0 && user_id == self.store.my_id()
+            }
+            _ => false,
+        };
+
+        match chat.kind {
+            ChatKind::Private { user_id } | ChatKind::Secret { user_id } => {
+                let (raw_user, full) = tokio::join!(
+                    self.handle
+                        .send_raw(json!({"@type": "getUser", "user_id": user_id})),
+                    self.handle
+                        .send_raw(json!({"@type": "getUserFullInfo", "user_id": user_id})),
+                );
+                let raw_user = raw_user?;
+                let full = full?;
+                let user = User::parse(&raw_user);
+                Ok(ChatProfile {
+                    title: if chat.title.trim().is_empty() {
+                        user.full_name()
+                    } else {
+                        chat.title.clone()
+                    },
+                    kind: chat.kind,
+                    user_kind: Some(user.kind),
+                    is_saved_messages,
+                    username: primary_username(&raw_user),
+                    phone_number: user.phone_number,
+                    about: full["bio"]["text"].as_str().unwrap_or("").to_owned(),
+                    presence: Some(UserPresence::parse(&raw_user["status"])),
+                    is_premium: user.is_premium,
+                    member_count: None,
+                    invite_link: String::new(),
+                })
+            }
+            ChatKind::BasicGroup => {
+                let (group, full) = tokio::join!(
+                    self.handle.send_raw(json!({
+                        "@type": "getBasicGroup",
+                        "basic_group_id": chat.basic_group_id,
+                    })),
+                    self.handle.send_raw(json!({
+                        "@type": "getBasicGroupFullInfo",
+                        "basic_group_id": chat.basic_group_id,
+                    })),
+                );
+                let group = group?;
+                let full = full?;
+                Ok(ChatProfile {
+                    title: chat.title,
+                    kind: chat.kind,
+                    user_kind: None,
+                    is_saved_messages: false,
+                    username: String::new(),
+                    phone_number: String::new(),
+                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    presence: None,
+                    is_premium: false,
+                    member_count: group["member_count"].as_i64(),
+                    invite_link: invite_link(&full),
+                })
+            }
+            ChatKind::Supergroup { .. } => {
+                let (group, full) = tokio::join!(
+                    self.handle.send_raw(json!({
+                        "@type": "getSupergroup",
+                        "supergroup_id": chat.supergroup_id,
+                    })),
+                    self.handle.send_raw(json!({
+                        "@type": "getSupergroupFullInfo",
+                        "supergroup_id": chat.supergroup_id,
+                    })),
+                );
+                let group = group?;
+                let full = full?;
+                Ok(ChatProfile {
+                    title: chat.title,
+                    kind: chat.kind,
+                    user_kind: None,
+                    is_saved_messages: false,
+                    username: primary_username(&group),
+                    phone_number: String::new(),
+                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    presence: None,
+                    is_premium: false,
+                    member_count: full["member_count"]
+                        .as_i64()
+                        .or_else(|| group["member_count"].as_i64()),
+                    invite_link: invite_link(&full),
+                })
+            }
+        }
+    }
+
+    /// Searches one conversation with TDLib-owned pagination. Secret chats
+    /// use their dedicated string-offset request; every other chat uses the
+    /// `next_from_message_id` returned by `searchChatMessages`.
+    pub async fn search_chat_messages(
+        &self,
+        chat_id: ChatId,
+        query: &str,
+        next: Option<&ChatMessageSearchOffset>,
+        limit: i64,
+    ) -> TdResult<ChatMessageSearchPage> {
+        let chat = match self.store.chat(chat_id) {
+            Some(chat) => chat,
+            None => self.get_chat(chat_id).await?,
+        };
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
+        let request = chat_message_search_request(chat_id, query, secret, next, limit);
+        let response = self.handle.send_raw(request).await?;
+        Ok(parse_chat_message_search_page(&response, secret))
+    }
+
     // -- History ---------------------------------------------------------
 
     /// Executes one `HistoryRequest` from the loader. Returns messages in
@@ -303,7 +560,14 @@ impl Session {
                 "only_local": false,
             }))
             .await?;
-        Ok(parse_messages(&response))
+        let messages = parse_messages(&response);
+        {
+            let mut cache = self.messages.lock().expect("message cache lock");
+            for message in &messages {
+                cache.insert(message.clone());
+            }
+        }
+        Ok(messages)
     }
 
     pub async fn get_message(&self, chat_id: ChatId, message_id: MessageId) -> TdResult<Message> {
@@ -315,7 +579,29 @@ impl Session {
                 "message_id": message_id,
             }))
             .await?;
-        Ok(Message::parse(&v))
+        let message = Message::parse(&v);
+        self.messages
+            .lock()
+            .expect("message cache lock")
+            .insert(message.clone());
+        Ok(message)
+    }
+
+    pub async fn set_poll_answer(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        option_ids: &[i32],
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setPollAnswer",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "option_ids": option_ids,
+            }))
+            .await
+            .map(drop)
     }
 
     pub async fn get_message_properties(
@@ -332,6 +618,108 @@ impl Session {
             }))
             .await?;
         Ok(MessageProperties::parse(&v))
+    }
+
+    /// Available reactions are message-specific and server-controlled. This
+    /// mirrors Unigram's `GetMessageAvailableReactions` flow instead of
+    /// hardcoding Telegram's changing emoji set.
+    pub async fn message_available_reactions(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+    ) -> TdResult<Vec<AvailableReaction>> {
+        let v = self
+            .handle
+            .send_raw(json!({
+                "@type": "getMessageAvailableReactions",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "row_size": 8,
+            }))
+            .await?;
+        let mut reactions = parse_available_reactions(&v);
+
+        // TDLib includes Premium-only entries so clients can advertise them.
+        // Lingram has no promotional purchase surface, therefore this picker
+        // shows only reactions the signed-in account can actually send.
+        if reactions.iter().any(|reaction| reaction.needs_premium) {
+            let premium = match self.store.user(self.store.my_id()) {
+                Some(me) => me.is_premium,
+                None => self.get_me().await.map(|me| me.is_premium).unwrap_or(false),
+            };
+            if !premium {
+                reactions.retain(|reaction| !reaction.needs_premium);
+            }
+        }
+
+        let custom_ids: Vec<i64> = reactions
+            .iter()
+            .filter_map(|reaction| reaction.reaction_type.custom_emoji_id())
+            .collect();
+        if !custom_ids.is_empty() {
+            let labels = self
+                .custom_emoji_labels(custom_ids)
+                .await
+                .unwrap_or_default();
+            for reaction in &mut reactions {
+                if let Some(id) = reaction.reaction_type.custom_emoji_id() {
+                    if let Some(label) = labels.get(&id).filter(|label| !label.is_empty()) {
+                        reaction.label.clone_from(label);
+                    }
+                }
+            }
+        }
+        Ok(reactions)
+    }
+
+    /// Resolves custom reaction identifiers to the Unicode alternative text
+    /// TDLib stores on their stickers.
+    pub async fn custom_emoji_labels(
+        &self,
+        custom_emoji_ids: Vec<i64>,
+    ) -> TdResult<std::collections::HashMap<i64, String>> {
+        if custom_emoji_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let response = self
+            .handle
+            .send_raw(json!({
+                "@type": "getCustomEmojiStickers",
+                "custom_emoji_ids": custom_emoji_ids,
+            }))
+            .await?;
+        let mut labels = std::collections::HashMap::new();
+        if let Some(stickers) = response["stickers"].as_array() {
+            for sticker in stickers {
+                let raw_id = &sticker["full_type"]["custom_emoji_id"];
+                let id = raw_id
+                    .as_i64()
+                    .or_else(|| raw_id.as_str().and_then(|value| value.parse().ok()))
+                    .unwrap_or(0);
+                if id != 0 {
+                    labels.insert(id, sticker["emoji"].as_str().unwrap_or("").to_owned());
+                }
+            }
+        }
+        Ok(labels)
+    }
+
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        reaction_type: &ReactionType,
+        remove: bool,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(message_reaction_request(
+                chat_id,
+                message_id,
+                reaction_type,
+                remove,
+            ))
+            .await
+            .map(drop)
     }
 
     /// TDLib decides read state; the client only reports visibility
@@ -357,6 +745,235 @@ impl Session {
         self.spawn_send(json!({"@type": "closeChat", "chat_id": chat_id}));
     }
 
+    // -- One-to-one calls ------------------------------------------------
+
+    pub async fn create_call(
+        &self,
+        user_id: UserId,
+        protocol: &CallProtocol,
+        is_video: bool,
+    ) -> TdResult<CallId> {
+        let response = self
+            .handle
+            .send_raw(json!({
+                "@type": "createCall",
+                "user_id": user_id,
+                "protocol": protocol.to_json(),
+                "is_video": is_video,
+            }))
+            .await?;
+        Ok(response["id"].as_i64().unwrap_or(0) as CallId)
+    }
+
+    pub async fn accept_call(&self, call_id: CallId, protocol: &CallProtocol) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "acceptCall",
+                "call_id": call_id,
+                "protocol": protocol.to_json(),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn send_call_signaling_data(&self, call_id: CallId, data: &[u8]) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "sendCallSignalingData",
+                "call_id": call_id,
+                "data": crate::waveform::base64(data),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn discard_call(
+        &self,
+        call_id: CallId,
+        disconnected: bool,
+        duration: i32,
+        is_video: bool,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "discardCall",
+                "call_id": call_id,
+                "is_disconnected": disconnected,
+                "invite_link": "",
+                "duration": duration,
+                "is_video": is_video,
+                "connection_id": 0,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn move_chat_to_list(&self, chat_id: ChatId, list: ChatListKey) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "addChatToList",
+                "chat_id": chat_id,
+                "chat_list": list.to_json(),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn set_chat_pinned(
+        &self,
+        chat_id: ChatId,
+        list: ChatListKey,
+        pinned: bool,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "toggleChatIsPinned",
+                "chat_list": list.to_json(),
+                "chat_id": chat_id,
+                "is_pinned": pinned,
+            }))
+            .await
+            .map(drop)
+    }
+
+    /// Preserves every per-chat notification flag while changing only the
+    /// mute duration, as Unigram's notification service does.
+    pub async fn set_chat_muted(&self, chat_id: ChatId, muted: bool) -> TdResult<()> {
+        let chat = self
+            .handle
+            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
+            .await?;
+        let mut settings = chat["notification_settings"].clone();
+        if !settings.is_object() {
+            return Err(TdError::Decode(
+                "getChat returned no notification settings".into(),
+            ));
+        }
+        settings["use_default_mute_for"] = Value::Bool(false);
+        // Unigram uses this long-but-valid duration for "mute indefinitely".
+        settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
+        self.handle
+            .send_raw(json!({
+                "@type": "setChatNotificationSettings",
+                "chat_id": chat_id,
+                "notification_settings": settings,
+            }))
+            .await
+            .map(drop)
+    }
+
+    /// Unigram's chat-list mark command: real unread counters are cleared
+    /// with their dedicated requests; otherwise the manual unread flag is
+    /// toggled.
+    pub async fn toggle_chat_read(&self, chat: &Chat) -> TdResult<()> {
+        let has_counters = chat.unread_count > 0
+            || chat.unread_mention_count > 0
+            || chat.unread_reaction_count > 0;
+        if !has_counters {
+            return self
+                .handle
+                .send_raw(json!({
+                    "@type": "toggleChatIsMarkedAsUnread",
+                    "chat_id": chat.id,
+                    "is_marked_as_unread": !chat.is_marked_as_unread,
+                }))
+                .await
+                .map(drop);
+        }
+        if chat.unread_count > 0 {
+            if let Some(last) = &chat.last_message {
+                self.handle
+                    .send_raw(json!({
+                        "@type": "viewMessages",
+                        "chat_id": chat.id,
+                        "message_ids": [last.id],
+                        "source": {"@type": "messageSourceChatList"},
+                        "force_read": true,
+                    }))
+                    .await?;
+            }
+        }
+        if chat.unread_mention_count > 0 {
+            self.handle
+                .send_raw(json!({"@type": "readAllChatMentions", "chat_id": chat.id}))
+                .await?;
+        }
+        if chat.unread_reaction_count > 0 {
+            self.handle
+                .send_raw(json!({"@type": "readAllChatReactions", "chat_id": chat.id}))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Delete/leave semantics ported from Unigram's `DeleteChat`: group and
+    /// channel rows leave membership before removing history; private chats
+    /// remove their history; secret chats use TDLib's dedicated deletion.
+    pub async fn delete_chat(&self, chat: &Chat) -> TdResult<()> {
+        match chat.kind {
+            ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
+                self.handle
+                    .send_raw(json!({"@type": "leaveChat", "chat_id": chat.id}))
+                    .await?;
+                self.handle
+                    .send_raw(json!({
+                        "@type": "deleteChatHistory",
+                        "chat_id": chat.id,
+                        "remove_from_chat_list": true,
+                        "revoke": false,
+                    }))
+                    .await
+                    .map(drop)
+            }
+            ChatKind::Secret { .. } => self
+                .handle
+                .send_raw(json!({"@type": "deleteChat", "chat_id": chat.id}))
+                .await
+                .map(drop),
+            ChatKind::Private { .. } => self
+                .handle
+                .send_raw(json!({
+                    "@type": "deleteChatHistory",
+                    "chat_id": chat.id,
+                    "remove_from_chat_list": true,
+                    "revoke": false,
+                }))
+                .await
+                .map(drop),
+        }
+    }
+
+    /// Returns the private chat with the signed-in user: Telegram's Saved
+    /// Messages. Subscribe before requesting it because TDLib guarantees
+    /// `updateNewChat` before the response, and the reducer must apply that
+    /// update before GTK is allowed to open the returned identifier.
+    pub async fn saved_messages_chat_id(&self) -> TdResult<ChatId> {
+        let me = self.get_me().await?;
+        if me.id == 0 {
+            return Err(TdError::Decode("getMe returned no user identifier".into()));
+        }
+        let mut events = self.subscribe(EventFilter::ChatList);
+        let response = self
+            .handle
+            .send_raw(create_private_chat_request(me.id))
+            .await?;
+        let chat_id = response["id"]
+            .as_i64()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| {
+                TdError::Decode("createPrivateChat returned no chat identifier".into())
+            })?;
+
+        while self.store.chat(chat_id).is_none() {
+            match events.recv().await {
+                Some(event) if event.chat_id() == Some(chat_id) => {}
+                Some(_) => continue,
+                None => return Err(TdError::ClientClosed),
+            }
+        }
+        Ok(chat_id)
+    }
+
     // -- Messaging -------------------------------------------------------
 
     /// Parses markdown via TDLib `execute` (local, synchronous — the Unigram
@@ -368,6 +985,16 @@ impl Session {
         chat_id: ChatId,
         reply_to: Option<MessageId>,
         text: &str,
+    ) -> TdResult<()> {
+        self.send_formatted_text(chat_id, reply_to, &FormattedText::plain(text))
+            .await
+    }
+
+    pub async fn send_formatted_text(
+        &self,
+        chat_id: ChatId,
+        reply_to: Option<MessageId>,
+        text: &FormattedText,
     ) -> TdResult<()> {
         let formatted = parse_markdown(text);
         let limit = self.store.message_text_length_max();
@@ -397,11 +1024,348 @@ impl Session {
         Ok(())
     }
 
+    /// Sends a recorded voice note from a local file. TDLib uploads from the
+    /// path, so the file must outlive this call — the recorder keeps it in
+    /// the cache directory rather than a temporary that could vanish first.
+    pub async fn send_voice_note(
+        &self,
+        chat_id: ChatId,
+        reply_to: Option<MessageId>,
+        path: &str,
+        duration: i64,
+        waveform: &[u8],
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(voice_note_request(
+                chat_id, reply_to, path, duration, waveform,
+            ))
+            .await
+            .map(drop)
+    }
+
+    /// Sends a local image as a Telegram photo (compressed, shown inline).
+    ///
+    /// Dimensions are left at 0: TDLib reads them from the file, and guessing
+    /// them here would only be a way to get them wrong.
+    pub async fn send_photo(
+        &self,
+        chat_id: ChatId,
+        reply_to: Option<MessageId>,
+        path: &str,
+        caption: &str,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(attachment_request(
+                chat_id,
+                reply_to,
+                json!({
+                    "@type": "inputMessagePhoto",
+                    "photo": {
+                        "@type": "inputPhoto",
+                        "photo": {"@type": "inputFileLocal", "path": path},
+                        "added_sticker_file_ids": [],
+                        "width": 0,
+                        "height": 0,
+                    },
+                    "caption": parse_markdown(&FormattedText::plain(caption)).to_json(),
+                    "show_caption_above_media": false,
+                    "has_spoiler": false,
+                }),
+            ))
+            .await
+            .map(drop)
+    }
+
+    /// Sends a local file as a document — the uncompressed path, which is
+    /// what "File" in the attach menu promises even for an image.
+    pub async fn send_document(
+        &self,
+        chat_id: ChatId,
+        reply_to: Option<MessageId>,
+        path: &str,
+        caption: &str,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(attachment_request(
+                chat_id,
+                reply_to,
+                json!({
+                    "@type": "inputMessageDocument",
+                    "document": {
+                        "@type": "inputDocument",
+                        "document": {"@type": "inputFileLocal", "path": path},
+                        "disable_content_type_detection": false,
+                    },
+                    "caption": parse_markdown(&FormattedText::plain(caption)).to_json(),
+                }),
+            ))
+            .await
+            .map(drop)
+    }
+
+    /// Sends a regular poll. The draft is normalized first, so the blank
+    /// spare option the dialog always keeps never reaches TDLib.
+    pub async fn send_poll(
+        &self,
+        chat_id: ChatId,
+        reply_to: Option<MessageId>,
+        draft: &crate::poll::PollDraft,
+    ) -> TdResult<()> {
+        let draft = draft.normalized();
+        let options: Vec<Value> = draft
+            .options
+            .iter()
+            .map(|text| {
+                json!({
+                    "@type": "inputPollOption",
+                    "text": FormattedText::plain(text.clone()).to_json(),
+                })
+            })
+            .collect();
+        self.handle
+            .send_raw(attachment_request(
+                chat_id,
+                reply_to,
+                json!({
+                    "@type": "inputMessagePoll",
+                    "question": FormattedText::plain(draft.question).to_json(),
+                    "options": options,
+                    "is_anonymous": draft.anonymous,
+                    "allows_multiple_answers": draft.multiple_answers,
+                    // A regular poll whose answers the sender fixed: quizzes
+                    // and user-added options are not offered by this client,
+                    // so nothing here may claim they are.
+                    "type": {"@type": "inputPollTypeRegular", "allow_adding_options": false},
+                    "open_period": 0,
+                    "close_date": 0,
+                    "is_closed": false,
+                }),
+            ))
+            .await
+            .map(drop)
+    }
+
+    // -- Bots ------------------------------------------------------------
+
+    /// The commands the bots in this chat advertise, for the composer's `/`
+    /// completion.
+    ///
+    /// A private chat has one bot and its commands need no `@bot` qualifier.
+    /// A group can have several, and TDLib groups the lists by bot, so each
+    /// command is tagged with the username that disambiguates it — which is
+    /// also what has to be typed for the right bot to receive it.
+    pub async fn bot_commands(&self, chat_id: ChatId) -> TdResult<Vec<BotCommand>> {
+        let Some(chat) = self.store.chat(chat_id) else {
+            return Ok(Vec::new());
+        };
+        match chat.kind {
+            ChatKind::Private { user_id } | ChatKind::Secret { user_id } => {
+                if self.store.user(user_id).map(|u| u.kind) != Some(UserKind::Bot) {
+                    return Ok(Vec::new());
+                }
+                let full = self
+                    .handle
+                    .send_raw(json!({"@type": "getUserFullInfo", "user_id": user_id}))
+                    .await?;
+                Ok(parse_bot_commands(&full["bot_info"]["commands"], ""))
+            }
+            ChatKind::BasicGroup => {
+                let full = self
+                    .handle
+                    .send_raw(json!({
+                        "@type": "getBasicGroupFullInfo",
+                        "basic_group_id": chat.basic_group_id,
+                    }))
+                    .await?;
+                self.group_bot_commands(&full["bot_commands"]).await
+            }
+            ChatKind::Supergroup { .. } => {
+                let full = self
+                    .handle
+                    .send_raw(json!({
+                        "@type": "getSupergroupFullInfo",
+                        "supergroup_id": chat.supergroup_id,
+                    }))
+                    .await?;
+                self.group_bot_commands(&full["bot_commands"]).await
+            }
+        }
+    }
+
+    /// Users offered by Unigram's `@` completion.
+    ///
+    /// Mentionable members are searched only in basic groups and ordinary
+    /// supergroups. Private chats and broadcast channels can still offer the
+    /// account's recently used guest bots; secret chats offer neither.
+    pub async fn mention_candidates(
+        &self,
+        chat_id: ChatId,
+        query: &str,
+    ) -> TdResult<Vec<MentionCandidate>> {
+        let Some(chat) = self.store.chat(chat_id) else {
+            return Ok(Vec::new());
+        };
+        let mut users = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        if !matches!(chat.kind, ChatKind::Secret { .. }) {
+            let top = self
+                .handle
+                .send_raw(json!({
+                    "@type": "getTopChats",
+                    "category": {"@type": "topChatCategoryGuestBots"},
+                    "limit": 10,
+                }))
+                .await;
+            if let Ok(top) = top {
+                if let Some(chat_ids) = top["chat_ids"].as_array() {
+                    for id in chat_ids.iter().filter_map(Value::as_i64) {
+                        let guest_chat = match self.store.chat(id) {
+                            Some(chat) => chat,
+                            None => match self.get_chat(id).await {
+                                Ok(chat) => chat,
+                                Err(_) => continue,
+                            },
+                        };
+                        let user_id = match guest_chat.kind {
+                            ChatKind::Private { user_id } => user_id,
+                            _ => continue,
+                        };
+                        let Some(candidate) = self.mention_candidate(user_id).await else {
+                            continue;
+                        };
+                        if candidate.is_bot
+                            && candidate.matches_query(query)
+                            && seen.insert(candidate.user_id)
+                        {
+                            users.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            chat.kind,
+            ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false }
+        ) {
+            let response = self
+                .handle
+                .send_raw(json!({
+                    "@type": "searchChatMembers",
+                    "chat_id": chat_id,
+                    "query": query,
+                    "limit": 20,
+                    "filter": {
+                        "@type": "chatMembersFilterMention",
+                        "topic_id": null,
+                    },
+                }))
+                .await?;
+            if let Some(members) = response["members"].as_array() {
+                let my_id = self.store.my_id();
+                for member in members {
+                    let sender = &member["member_id"];
+                    if sender["@type"] != "messageSenderUser" {
+                        continue;
+                    }
+                    let user_id = sender["user_id"].as_i64().unwrap_or(0);
+                    if user_id == 0 || user_id == my_id || !seen.insert(user_id) {
+                        continue;
+                    }
+                    if let Some(candidate) = self.mention_candidate(user_id).await {
+                        users.push(candidate);
+                    }
+                }
+            }
+        }
+        Ok(users)
+    }
+
+    async fn mention_candidate(&self, user_id: UserId) -> Option<MentionCandidate> {
+        let user = match self.store.user(user_id) {
+            Some(user) => user,
+            None => self
+                .handle
+                .send_raw(json!({"@type": "getUser", "user_id": user_id}))
+                .await
+                .ok()
+                .map(|raw| User::parse(&raw))?,
+        };
+        Some(MentionCandidate::from(&user))
+    }
+
+    /// Flattens TDLib's per-bot command lists, resolving each bot's username
+    /// so `/kick@moderator` can be typed for the right one.
+    async fn group_bot_commands(&self, lists: &Value) -> TdResult<Vec<BotCommand>> {
+        let Some(lists) = lists.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut commands = Vec::new();
+        for entry in lists {
+            let bot_user_id = entry["bot_user_id"].as_i64().unwrap_or(0);
+            if bot_user_id == 0 {
+                continue;
+            }
+            // A bot without a resolvable username still gets its commands
+            // listed; the completion simply omits the qualifier, which is
+            // correct whenever it is the only bot offering that name.
+            let username = self
+                .handle
+                .send_raw(json!({"@type": "getUser", "user_id": bot_user_id}))
+                .await
+                .ok()
+                .and_then(|user| {
+                    user["usernames"]["editable_username"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            commands.extend(parse_bot_commands(&entry["commands"], &username));
+        }
+        Ok(commands)
+    }
+
+    /// Presses an inline-keyboard callback button and returns whatever the
+    /// bot answers with. TDLib delivers the bot's reply as the response to
+    /// this request, so the shell has something to announce even when the
+    /// bot sends no message at all.
+    pub async fn press_callback_button(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        data: &str,
+    ) -> TdResult<CallbackAnswer> {
+        let answer = self
+            .handle
+            .send_raw(json!({
+                "@type": "getCallbackQueryAnswer",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "payload": {"@type": "callbackQueryPayloadData", "data": data},
+            }))
+            .await?;
+        Ok(CallbackAnswer {
+            text: answer["text"].as_str().unwrap_or("").to_owned(),
+            url: answer["url"].as_str().unwrap_or("").to_owned(),
+        })
+    }
+
     pub async fn edit_text(
         &self,
         chat_id: ChatId,
         message_id: MessageId,
         text: &str,
+    ) -> TdResult<()> {
+        self.edit_formatted_text(chat_id, message_id, &FormattedText::plain(text))
+            .await
+    }
+
+    pub async fn edit_formatted_text(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        text: &FormattedText,
     ) -> TdResult<()> {
         let formatted = parse_markdown(text);
         self.handle
@@ -539,6 +1503,17 @@ impl Session {
     /// progress meanwhile arrives as `updateFile` and is mirrored in the
     /// store.
     pub async fn ensure_local_file(&self, file_id: FileId) -> TdResult<FileRef> {
+        self.ensure_local_file_at_priority(file_id, 32).await
+    }
+
+    /// The same verified download path with an explicit TDLib priority.
+    /// Unigram uses 1 for gallery thumbnails, 16 for automatically loaded
+    /// full photos, and 32 for an explicit retry/download action.
+    pub async fn ensure_local_file_at_priority(
+        &self,
+        file_id: FileId,
+        priority: i64,
+    ) -> TdResult<FileRef> {
         let current = self.get_file(file_id).await?;
         if let Some(path) = current.ready_path() {
             if std::path::Path::new(path).exists() {
@@ -554,16 +1529,24 @@ impl Session {
         }
         let v = self
             .handle
-            .send_raw(json!({
-                "@type": "downloadFile",
-                "file_id": file_id,
-                "priority": 32,
-                "offset": 0,
-                "limit": 0,
-                "synchronous": true,
-            }))
+            .send_raw(download_file_request(file_id, priority, true))
             .await?;
         Ok(FileRef::parse(&v))
+    }
+
+    /// Starts a low-cost background download without waiting for the bytes.
+    /// The conversation header uses this for only its current small photo,
+    /// matching Unigram's priority-1 avatar prefetch.
+    pub fn prefetch_file(&self, file_id: FileId, priority: i64) {
+        if file_id != 0 {
+            self.spawn_send(download_file_request(file_id, priority, false));
+        }
+    }
+
+    pub fn cancel_file_download(&self, file_id: FileId) {
+        if file_id != 0 {
+            self.spawn_send(cancel_file_download_request(file_id));
+        }
     }
 
     /// Marks voice/video notes as listened, which is what clears the "Not
@@ -1114,15 +2097,209 @@ fn parse_messages(response: &Value) -> Vec<Message> {
         .unwrap_or_default()
 }
 
+fn primary_username(v: &Value) -> String {
+    v["usernames"]["active_usernames"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(Value::as_str)
+        .or_else(|| v["usernames"]["editable_username"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn invite_link(v: &Value) -> String {
+    v["invite_link"]["invite_link"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn chat_message_search_request(
+    chat_id: ChatId,
+    query: &str,
+    secret: bool,
+    next: Option<&ChatMessageSearchOffset>,
+    limit: i64,
+) -> Value {
+    let limit = limit.clamp(1, 100);
+    if secret {
+        let offset = match next {
+            Some(ChatMessageSearchOffset::Secret(offset)) => offset.as_str(),
+            _ => "",
+        };
+        json!({
+            "@type": "searchSecretMessages",
+            "chat_id": chat_id,
+            "query": query,
+            "offset": offset,
+            "limit": limit,
+            "filter": null,
+        })
+    } else {
+        let from_message_id = match next {
+            Some(ChatMessageSearchOffset::MessageId(id)) => *id,
+            _ => 0,
+        };
+        json!({
+            "@type": "searchChatMessages",
+            "chat_id": chat_id,
+            "topic_id": null,
+            "query": query,
+            "sender_id": null,
+            "from_message_id": from_message_id,
+            "offset": 0,
+            "limit": limit,
+            "filter": null,
+        })
+    }
+}
+
+fn parse_chat_message_search_page(response: &Value, secret: bool) -> ChatMessageSearchPage {
+    let next = if secret {
+        response["next_offset"]
+            .as_str()
+            .filter(|offset| !offset.is_empty())
+            .map(|offset| ChatMessageSearchOffset::Secret(offset.to_owned()))
+    } else {
+        let id = response["next_from_message_id"].as_i64().unwrap_or(0);
+        (id != 0).then_some(ChatMessageSearchOffset::MessageId(id))
+    };
+    ChatMessageSearchPage {
+        total_count: response["total_count"].as_i64().unwrap_or(-1),
+        messages: parse_messages(response),
+        next,
+    }
+}
+
+/// Wraps one `input_message_content` in a `sendMessage`, carrying the reply
+/// header when there is one. Shared by every attachment so they cannot drift
+/// apart in how a reply is attached.
+fn attachment_request(chat_id: ChatId, reply_to: Option<MessageId>, content: Value) -> Value {
+    let mut request = json!({
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "input_message_content": content,
+    });
+    if let Some(id) = reply_to {
+        request["reply_to"] = json!({
+            "@type": "inputMessageReplyToMessage",
+            "message_id": id,
+        });
+    }
+    request
+}
+
+fn voice_note_request(
+    chat_id: ChatId,
+    reply_to: Option<MessageId>,
+    path: &str,
+    duration: i64,
+    waveform: &[u8],
+) -> Value {
+    let mut request = json!({
+        "@type": "sendMessage",
+        "chat_id": chat_id,
+        "input_message_content": {
+            "@type": "inputMessageVoiceNote",
+            "voice_note": {
+                "@type": "inputVoiceNote",
+                "voice_note": {"@type": "inputFileLocal", "path": path},
+                "duration": duration,
+                "waveform": crate::waveform::base64(waveform),
+            },
+            "caption": {"@type": "formattedText", "text": "", "entities": []},
+        },
+    });
+    if let Some(id) = reply_to {
+        request["reply_to"] = json!({
+            "@type": "inputMessageReplyToMessage",
+            "message_id": id,
+        });
+    }
+    request
+}
+
+fn parse_bot_commands(commands: &Value, bot_username: &str) -> Vec<BotCommand> {
+    commands
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let command = item["command"].as_str().unwrap_or("").trim().to_owned();
+                    // A nameless command cannot be completed or announced.
+                    (!command.is_empty()).then(|| BotCommand {
+                        command,
+                        description: item["description"].as_str().unwrap_or("").to_owned(),
+                        bot_username: bot_username.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn create_private_chat_request(user_id: UserId) -> Value {
+    json!({
+        "@type": "createPrivateChat",
+        "user_id": user_id,
+        "force": false,
+    })
+}
+
+fn message_reaction_request(
+    chat_id: ChatId,
+    message_id: MessageId,
+    reaction_type: &ReactionType,
+    remove: bool,
+) -> Value {
+    if remove {
+        json!({
+            "@type": "removeMessageReaction",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction_type": reaction_type.to_json(),
+        })
+    } else {
+        json!({
+            "@type": "addMessageReaction",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction_type": reaction_type.to_json(),
+            "is_big": false,
+            "update_recent_reactions": true,
+        })
+    }
+}
+
+fn download_file_request(file_id: FileId, priority: i64, synchronous: bool) -> Value {
+    json!({
+        "@type": "downloadFile",
+        "file_id": file_id,
+        "priority": priority.clamp(1, 32),
+        "offset": 0,
+        "limit": 0,
+        "synchronous": synchronous,
+    })
+}
+
+fn cancel_file_download_request(file_id: FileId) -> Value {
+    json!({
+        "@type": "cancelDownloadFile",
+        "file_id": file_id,
+        "only_if_pending": false,
+    })
+}
+
 /// Lenient markdown parse through TDLib; plain text on failure.
-fn parse_markdown(text: &str) -> FormattedText {
+fn parse_markdown(text: &FormattedText) -> FormattedText {
     let request = json!({
         "@type": "parseMarkdown",
-        "text": {"@type": "formattedText", "text": text, "entities": []},
+        "text": text.to_json(),
     });
     match td_client::execute(&request) {
         Ok(v) => FormattedText::parse(&v),
-        Err(_) => FormattedText::plain(text),
+        Err(_) => text.clone(),
     }
 }
 
@@ -1156,5 +2333,188 @@ pub fn describe_auth_error(error: &TdError) -> String {
         "PASSWORD_HASH_INVALID" => "Incorrect password".to_owned(),
         "PHONE_NUMBER_BANNED" => "This phone number is banned".to_owned(),
         other => other.replace('_', " ").to_lowercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_note_request_nests_the_local_file_inside_input_voice_note() {
+        assert_eq!(
+            voice_note_request(42, Some(7), "/tmp/voice.ogg", 3, b"foo"),
+            json!({
+                "@type": "sendMessage",
+                "chat_id": 42,
+                "reply_to": {
+                    "@type": "inputMessageReplyToMessage",
+                    "message_id": 7,
+                },
+                "input_message_content": {
+                    "@type": "inputMessageVoiceNote",
+                    "voice_note": {
+                        "@type": "inputVoiceNote",
+                        "voice_note": {
+                            "@type": "inputFileLocal",
+                            "path": "/tmp/voice.ogg",
+                        },
+                        "duration": 3,
+                        "waveform": "Zm9v",
+                    },
+                    "caption": {
+                        "@type": "formattedText",
+                        "text": "",
+                        "entities": [],
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn saved_messages_uses_the_accurate_private_chat_request() {
+        assert_eq!(
+            create_private_chat_request(42),
+            json!({
+                "@type": "createPrivateChat",
+                "user_id": 42,
+                "force": false,
+            })
+        );
+    }
+
+    #[test]
+    fn markdown_parsing_preserves_named_mentions() {
+        let formatted = FormattedText {
+            text: "Alice says **hello**".into(),
+            entities: json!([{
+                "@type": "textEntity",
+                "offset": 0,
+                "length": 5,
+                "type": {"@type": "textEntityTypeMentionName", "user_id": 42},
+            }]),
+        };
+        let parsed = parse_markdown(&formatted);
+        assert_eq!(parsed.text, "Alice says hello");
+        assert!(parsed.entities.as_array().is_some_and(|entities| {
+            entities.iter().any(|entity| {
+                entity["type"]["@type"] == "textEntityTypeMentionName"
+                    && entity["type"]["user_id"] == 42
+            })
+        }));
+    }
+
+    #[test]
+    fn reaction_requests_use_tdlib_reaction_type_objects() {
+        let reaction = ReactionType::Emoji("👍".into());
+        assert_eq!(
+            message_reaction_request(4, 9, &reaction, false),
+            json!({
+                "@type": "addMessageReaction",
+                "chat_id": 4,
+                "message_id": 9,
+                "reaction_type": {"@type": "reactionTypeEmoji", "emoji": "👍"},
+                "is_big": false,
+                "update_recent_reactions": true,
+            })
+        );
+        assert_eq!(
+            message_reaction_request(4, 9, &reaction, true)["@type"],
+            "removeMessageReaction"
+        );
+    }
+
+    #[test]
+    fn profile_photo_download_requests_use_unigram_priorities() {
+        assert_eq!(
+            download_file_request(7, 1, false),
+            json!({
+                "@type": "downloadFile",
+                "file_id": 7,
+                "priority": 1,
+                "offset": 0,
+                "limit": 0,
+                "synchronous": false,
+            })
+        );
+        assert_eq!(download_file_request(7, 16, true)["priority"], 16);
+        assert_eq!(download_file_request(7, 99, true)["priority"], 32);
+        assert_eq!(
+            cancel_file_download_request(7),
+            json!({
+                "@type": "cancelDownloadFile",
+                "file_id": 7,
+                "only_if_pending": false,
+            })
+        );
+    }
+
+    #[test]
+    fn ordinary_chat_search_uses_tdlibs_message_id_cursor() {
+        let next = ChatMessageSearchOffset::MessageId(900);
+        assert_eq!(
+            chat_message_search_request(42, "needle", false, Some(&next), 500),
+            json!({
+                "@type": "searchChatMessages",
+                "chat_id": 42,
+                "topic_id": null,
+                "query": "needle",
+                "sender_id": null,
+                "from_message_id": 900,
+                "offset": 0,
+                "limit": 100,
+                "filter": null,
+            })
+        );
+    }
+
+    #[test]
+    fn secret_chat_search_preserves_the_opaque_cursor() {
+        let next = ChatMessageSearchOffset::Secret("opaque-next".into());
+        assert_eq!(
+            chat_message_search_request(7, "needle", true, Some(&next), 50),
+            json!({
+                "@type": "searchSecretMessages",
+                "chat_id": 7,
+                "query": "needle",
+                "offset": "opaque-next",
+                "limit": 50,
+                "filter": null,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_chat_search_count_messages_and_next_cursor() {
+        let page = parse_chat_message_search_page(
+            &json!({
+                "total_count": 3,
+                "next_from_message_id": 88,
+                "messages": [{
+                    "id": 99,
+                    "chat_id": 42,
+                    "date": 1,
+                    "content": {"@type": "messageText", "text": {"text": "needle"}},
+                }],
+            }),
+            false,
+        );
+        assert_eq!(page.total_count, 3);
+        assert_eq!(page.messages[0].id, 99);
+        assert_eq!(page.next, Some(ChatMessageSearchOffset::MessageId(88)));
+    }
+
+    #[test]
+    fn primary_username_uses_the_first_active_name() {
+        assert_eq!(
+            primary_username(&json!({
+                "usernames": {
+                    "active_usernames": ["primary", "secondary"],
+                    "editable_username": "editable",
+                }
+            })),
+            "primary"
+        );
     }
 }

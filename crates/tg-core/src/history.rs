@@ -511,6 +511,8 @@ mod tests {
             is_service: false,
             content_type: "messageText".into(),
             forward_origin: None,
+            reactions: Vec::new(),
+            reply_markup: crate::types::ReplyMarkup::default(),
         }
     }
 

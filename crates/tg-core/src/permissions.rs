@@ -1,0 +1,427 @@
+//! Who may write in a chat.
+//!
+//! A read-only channel must not present a message box at all: an edit field
+//! that silently refuses everything typed into it is worse than no field,
+//! and a screen-reader user has no visual cue that it is inert.
+//!
+//! The rule is Unigram's, ported rather than copied
+//! (`TdExtensions.CanSendBasicMessages`, `ClientService.GetChatMemberStatus`):
+//! the chat-wide permissions apply to ordinary members, an administrator of a
+//! *broadcast channel* needs the explicit post right, and anyone who has left
+//! or been banned may not write at all. Private chats have no member status,
+//! so they fall back to the chat permissions exactly as Unigram does.
+
+use crate::types::{ChatKind, ChatMemberStatus, ChatPermissions};
+
+/// Why the message box is missing, in the caller's terms. The user-facing
+/// sentence lives in `tg-summary`, so the spoken and visible wordings cannot
+/// drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendRestriction {
+    /// A broadcast channel the user does not administer.
+    ChannelReadOnly,
+    /// A group whose permissions switch off sending for members.
+    GroupMuted,
+    /// This user in particular was restricted.
+    Restricted,
+    /// Left or banned: not a participant any more.
+    NotMember,
+}
+
+/// What the open chat allows this user to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendRights {
+    pub text: bool,
+    pub voice: bool,
+    /// Set when `text` is false; explains it.
+    pub restriction: Option<SendRestriction>,
+}
+
+impl Default for SendRights {
+    fn default() -> Self {
+        SendRights {
+            text: true,
+            voice: true,
+            restriction: None,
+        }
+    }
+}
+
+/// Resolves the send rights for a chat.
+///
+/// `status` is `None` for private and secret chats, and also whenever the
+/// group behind a chat has not reached the store yet — an unknown group is
+/// treated as an ordinary membership rather than as a refusal, because
+/// hiding the composer on missing data would lock the user out of a chat
+/// they can write in.
+pub fn send_rights(
+    kind: &ChatKind,
+    permissions: ChatPermissions,
+    status: Option<ChatMemberStatus>,
+) -> SendRights {
+    let is_channel = matches!(kind, ChatKind::Supergroup { is_channel: true });
+    let status = status.unwrap_or(ChatMemberStatus::Member);
+
+    let (text, voice) = match status {
+        ChatMemberStatus::Member => (
+            permissions.can_send_basic_messages,
+            permissions.can_send_voice_notes,
+        ),
+        ChatMemberStatus::Administrator { can_post_messages } if is_channel => {
+            (can_post_messages, can_post_messages)
+        }
+        ChatMemberStatus::Creator | ChatMemberStatus::Administrator { .. } => (true, true),
+        ChatMemberStatus::Restricted { permissions } => (
+            permissions.can_send_basic_messages,
+            permissions.can_send_voice_notes,
+        ),
+        ChatMemberStatus::Left | ChatMemberStatus::Banned => (false, false),
+    };
+
+    let restriction = if text {
+        None
+    } else {
+        Some(match status {
+            ChatMemberStatus::Left | ChatMemberStatus::Banned => SendRestriction::NotMember,
+            _ if is_channel => SendRestriction::ChannelReadOnly,
+            ChatMemberStatus::Restricted { .. } => SendRestriction::Restricted,
+            _ => SendRestriction::GroupMuted,
+        })
+    };
+
+    SendRights {
+        text,
+        // Voice is a subset of writing at all: a chat that refuses text
+        // refuses voice notes too, whatever the flag says.
+        voice: text && voice,
+        restriction,
+    }
+}
+
+/// What the attach menu may offer in this chat.
+///
+/// Kept apart from [`SendRights`] because it answers a different question:
+/// `SendRights` decides whether the message box exists at all, this decides
+/// what goes *into* it. Gating mirrors Unigram's attach flyout
+/// (`ChatView.xaml.cs:2010-2051`): one chat permission per entry, and polls
+/// additionally restricted by where a poll is meaningful at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttachRights {
+    pub photo: bool,
+    pub document: bool,
+    pub poll: bool,
+}
+
+impl AttachRights {
+    /// Whether the Attach control should exist. A button whose menu would be
+    /// empty is a tab stop that leads nowhere, so it is not shown at all.
+    pub fn any(self) -> bool {
+        self.photo || self.document || self.poll
+    }
+}
+
+/// The extra facts a *private* chat needs before it may carry a poll.
+/// Groups always may; a one-to-one chat only with a bot or with oneself
+/// (Unigram `ChatView.xaml.cs:2019-2024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrivatePeer {
+    pub is_bot: bool,
+    pub is_self: bool,
+}
+
+pub fn attach_rights(
+    kind: &ChatKind,
+    permissions: ChatPermissions,
+    status: Option<ChatMemberStatus>,
+    peer: PrivatePeer,
+) -> AttachRights {
+    // Nothing may be attached where nothing may be written: the same rule
+    // that makes `voice` a subset of `text` in `send_rights`.
+    if !send_rights(kind, permissions, status).text {
+        return AttachRights::default();
+    }
+    let status = status.unwrap_or(ChatMemberStatus::Member);
+    let effective = match status {
+        // A creator, or an administrator of anything the post right did not
+        // already exclude, is not bound by the chat-wide permissions.
+        ChatMemberStatus::Creator | ChatMemberStatus::Administrator { .. } => {
+            ChatPermissions::default()
+        }
+        ChatMemberStatus::Restricted { permissions } => permissions,
+        _ => permissions,
+    };
+    AttachRights {
+        photo: effective.can_send_photos,
+        document: effective.can_send_documents,
+        poll: effective.can_send_polls && polls_are_meaningful(kind, peer),
+    }
+}
+
+/// Where a poll can exist at all, independently of permissions. A broadcast
+/// channel is excluded for the same reason Unigram excludes it: the poll UI
+/// is a group affordance, and a subscriber list cannot answer one.
+fn polls_are_meaningful(kind: &ChatKind, peer: PrivatePeer) -> bool {
+    match kind {
+        ChatKind::BasicGroup => true,
+        ChatKind::Supergroup { is_channel } => !is_channel,
+        ChatKind::Private { .. } => peer.is_bot || peer.is_self,
+        ChatKind::Secret { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNEL: ChatKind = ChatKind::Supergroup { is_channel: true };
+    const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
+
+    fn private() -> ChatKind {
+        ChatKind::Private { user_id: 7 }
+    }
+
+    #[test]
+    fn private_chats_follow_the_chat_permissions() {
+        let rights = send_rights(&private(), ChatPermissions::default(), None);
+        assert!(rights.text && rights.voice);
+        assert_eq!(rights.restriction, None);
+    }
+
+    #[test]
+    fn a_channel_member_cannot_post() {
+        let rights = send_rights(
+            &CHANNEL,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Member),
+        );
+        assert!(!rights.text);
+        assert!(!rights.voice);
+        assert_eq!(rights.restriction, Some(SendRestriction::ChannelReadOnly));
+    }
+
+    /// The case that motivated this: a channel administrator without the post
+    /// right is as read-only as any subscriber, even though "administrator"
+    /// sounds like it should be enough.
+    #[test]
+    fn a_channel_administrator_needs_the_post_right() {
+        let denied = send_rights(
+            &CHANNEL,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Administrator {
+                can_post_messages: false,
+            }),
+        );
+        assert!(!denied.text);
+        assert_eq!(denied.restriction, Some(SendRestriction::ChannelReadOnly));
+
+        let allowed = send_rights(
+            &CHANNEL,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Administrator {
+                can_post_messages: true,
+            }),
+        );
+        assert!(allowed.text && allowed.voice);
+    }
+
+    /// In a group the same administrator may write regardless of what the
+    /// chat-wide permissions say — the post right is a channel concept.
+    #[test]
+    fn a_group_administrator_writes_despite_group_permissions() {
+        let rights = send_rights(
+            &GROUP,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Administrator {
+                can_post_messages: false,
+            }),
+        );
+        assert!(rights.text && rights.voice);
+    }
+
+    #[test]
+    fn a_muted_group_names_its_own_reason() {
+        let rights = send_rights(
+            &GROUP,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Member),
+        );
+        assert_eq!(rights.restriction, Some(SendRestriction::GroupMuted));
+    }
+
+    #[test]
+    fn an_individually_restricted_user_is_told_so() {
+        let rights = send_rights(
+            &GROUP,
+            ChatPermissions::default(),
+            Some(ChatMemberStatus::Restricted {
+                permissions: ChatPermissions::NONE,
+            }),
+        );
+        assert!(!rights.text);
+        assert_eq!(rights.restriction, Some(SendRestriction::Restricted));
+    }
+
+    #[test]
+    fn leaving_removes_every_right() {
+        for status in [ChatMemberStatus::Left, ChatMemberStatus::Banned] {
+            let rights = send_rights(&GROUP, ChatPermissions::default(), Some(status));
+            assert!(!rights.text && !rights.voice);
+            assert_eq!(rights.restriction, Some(SendRestriction::NotMember));
+        }
+    }
+
+    /// A group that permits text but not voice notes keeps the composer and
+    /// loses only the recorder.
+    #[test]
+    fn voice_can_be_refused_on_its_own() {
+        let rights = send_rights(
+            &GROUP,
+            ChatPermissions {
+                can_send_voice_notes: false,
+                ..ChatPermissions::default()
+            },
+            Some(ChatMemberStatus::Member),
+        );
+        assert!(rights.text);
+        assert!(!rights.voice);
+        assert_eq!(rights.restriction, None);
+    }
+
+    /// An unknown group must not lock the user out.
+    #[test]
+    fn an_unknown_group_is_treated_as_an_ordinary_membership() {
+        let rights = send_rights(&GROUP, ChatPermissions::default(), None);
+        assert!(rights.text && rights.voice);
+    }
+
+    // -- Attach ----------------------------------------------------------
+
+    #[test]
+    fn a_read_only_channel_offers_nothing_to_attach() {
+        let rights = attach_rights(
+            &CHANNEL,
+            ChatPermissions::NONE,
+            Some(ChatMemberStatus::Member),
+            PrivatePeer::default(),
+        );
+        assert_eq!(rights, AttachRights::default());
+        assert!(!rights.any());
+    }
+
+    /// Each entry follows its own chat permission, so a group that allows
+    /// files but not photos offers exactly one of them.
+    #[test]
+    fn each_entry_follows_its_own_permission() {
+        let permissions = ChatPermissions {
+            can_send_photos: false,
+            ..ChatPermissions::default()
+        };
+        let rights = attach_rights(
+            &GROUP,
+            permissions,
+            Some(ChatMemberStatus::Member),
+            PrivatePeer::default(),
+        );
+        assert!(!rights.photo);
+        assert!(rights.document);
+        assert!(rights.poll);
+        assert!(rights.any());
+    }
+
+    #[test]
+    fn a_restricted_member_is_bound_by_their_own_permissions() {
+        let rights = attach_rights(
+            &GROUP,
+            ChatPermissions::default(),
+            Some(ChatMemberStatus::Restricted {
+                permissions: ChatPermissions {
+                    can_send_basic_messages: true,
+                    can_send_voice_notes: false,
+                    can_send_photos: false,
+                    can_send_documents: false,
+                    can_send_polls: false,
+                },
+            }),
+            PrivatePeer::default(),
+        );
+        assert_eq!(rights, AttachRights::default());
+    }
+
+    /// A poll needs somewhere it can be answered: groups always, a private
+    /// chat only with a bot or with oneself, never a channel or secret chat.
+    #[test]
+    fn polls_are_offered_only_where_they_can_be_answered() {
+        let member = Some(ChatMemberStatus::Member);
+        let allowed = ChatPermissions::default();
+        assert!(attach_rights(&GROUP, allowed, member, PrivatePeer::default()).poll);
+        assert!(
+            attach_rights(
+                &ChatKind::BasicGroup,
+                allowed,
+                member,
+                PrivatePeer::default()
+            )
+            .poll
+        );
+        // A channel administrator may post, but not a poll.
+        assert!(
+            !attach_rights(
+                &CHANNEL,
+                allowed,
+                Some(ChatMemberStatus::Administrator {
+                    can_post_messages: true
+                }),
+                PrivatePeer::default(),
+            )
+            .poll
+        );
+        assert!(!attach_rights(&private(), allowed, None, PrivatePeer::default()).poll);
+        assert!(
+            attach_rights(
+                &private(),
+                allowed,
+                None,
+                PrivatePeer {
+                    is_bot: true,
+                    is_self: false
+                },
+            )
+            .poll
+        );
+        assert!(
+            attach_rights(
+                &private(),
+                allowed,
+                None,
+                PrivatePeer {
+                    is_bot: false,
+                    is_self: true
+                },
+            )
+            .poll
+        );
+        assert!(
+            !attach_rights(
+                &ChatKind::Secret { user_id: 7 },
+                allowed,
+                None,
+                PrivatePeer::default(),
+            )
+            .poll
+        );
+    }
+
+    /// Photos and files still work in a one-to-one chat that may not hold a
+    /// poll, so the menu is not all-or-nothing.
+    #[test]
+    fn an_ordinary_private_chat_still_attaches_files() {
+        let rights = attach_rights(
+            &private(),
+            ChatPermissions::default(),
+            None,
+            PrivatePeer::default(),
+        );
+        assert!(rights.photo && rights.document && !rights.poll);
+        assert!(rights.any());
+    }
+}

@@ -10,6 +10,13 @@ use crate::types::MessageId;
 /// conversation is a full surface rather than a pane inside a shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    /// Throw away the voice message being recorded. Innermost of all: a
+    /// recording is running equipment, and Escape is the only key a user
+    /// reaches for to stop something they did not mean to start.
+    CancelRecording,
+    /// Close the bot-command completion list without touching the text that
+    /// is being typed.
+    CloseCompletion,
     /// Clear the search query and leave the results.
     ClearSearch,
     /// Leave multi-select mode (`interaction-invariants.md §9`: selection
@@ -46,11 +53,28 @@ pub struct EscapeContext {
     pub search_active: bool,
     /// The history is in multi-select mode.
     pub selection_active: bool,
+    /// A voice message is being recorded.
+    pub recording: bool,
+    /// The composer's `/` command list is showing. It sits over the message
+    /// box without taking focus, so Escape has to dismiss it before it means
+    /// anything else — otherwise the first Escape after typing `/` closes the
+    /// whole conversation.
+    pub completion_open: bool,
+    /// The chat offers a message box at all. A channel the user cannot post
+    /// in has none, so Escape from the history has nowhere to retreat to and
+    /// closes the conversation instead of appearing to do nothing.
+    pub composer_present: bool,
 }
 
 pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     if context.dialog_open {
         return EscapeAction::Propagate;
+    }
+    if context.recording {
+        return EscapeAction::CancelRecording;
+    }
+    if context.completion_open {
+        return EscapeAction::CloseCompletion;
     }
     // Searching is its own surface: Escape there abandons the search, and
     // must not reach past it to close a conversation open behind it.
@@ -75,7 +99,8 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     if context.focus_in_history {
         return match context.jump_origin {
             Some(origin) => EscapeAction::JumpBack(origin),
-            None => EscapeAction::FocusComposer,
+            None if context.composer_present => EscapeAction::FocusComposer,
+            None => EscapeAction::CloseChat,
         };
     }
     EscapeAction::CloseChat
@@ -88,8 +113,71 @@ mod tests {
     fn open() -> EscapeContext {
         EscapeContext {
             chat_open: true,
+            composer_present: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn recording_is_cancelled_before_every_other_rung() {
+        let context = EscapeContext {
+            recording: true,
+            selection_active: true,
+            has_composer_header: true,
+            focus_in_search: true,
+            search_active: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::CancelRecording);
+
+        // …but a modal dialog still owns Escape, because it is on top.
+        let context = EscapeContext {
+            dialog_open: true,
+            recording: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::Propagate);
+    }
+
+    /// A read-only channel has no message box, so Escape from the history
+    /// must not pretend to move focus into one.
+    #[test]
+    fn without_a_composer_escape_closes_from_the_history() {
+        let context = EscapeContext {
+            focus_in_history: true,
+            composer_present: false,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::CloseChat);
+    }
+
+    /// The completion list is dismissed before Escape means anything else:
+    /// it is showing over the message box, and a user who typed `/` by
+    /// accident must not lose the conversation getting rid of it.
+    #[test]
+    fn the_command_list_is_dismissed_before_the_conversation_closes() {
+        let context = EscapeContext {
+            completion_open: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::CloseCompletion);
+
+        // …and once it is gone the ladder carries on where it left off.
+        assert_eq!(resolve_escape(open()), EscapeAction::CloseChat);
+
+        // Running equipment still wins, and so does a modal dialog.
+        let context = EscapeContext {
+            completion_open: true,
+            recording: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::CancelRecording);
+        let context = EscapeContext {
+            completion_open: true,
+            dialog_open: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::Propagate);
     }
 
     #[test]

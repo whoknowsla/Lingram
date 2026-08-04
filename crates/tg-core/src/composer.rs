@@ -22,9 +22,13 @@ pub enum ComposerHeader {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Composer {
     pub text: String,
+    /// Entities mirrored from rich spans in the GTK buffer. Named mentions
+    /// must survive draft round-trips and edits even though the visible text
+    /// is just the person's name.
+    pub entities: serde_json::Value,
     pub header: ComposerHeader,
     /// True once the user typed since the last draft application/flush;
     /// remote drafts are ignored while dirty (last-writer-wins with local
@@ -35,9 +39,30 @@ pub struct Composer {
     last_saved: Option<Draft>,
 }
 
+impl Default for Composer {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            entities: serde_json::Value::Array(Vec::new()),
+            header: ComposerHeader::None,
+            dirty: false,
+            last_saved: None,
+        }
+    }
+}
+
 impl Composer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The message a send should reply to, if the header says so. An edit
+    /// header names a message too, but replacing one is not replying to it.
+    pub fn reply_to(&self) -> Option<MessageId> {
+        match self.header {
+            ComposerHeader::Reply { message_id, .. } => Some(message_id),
+            _ => None,
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -50,9 +75,21 @@ impl Composer {
 
     /// Mirrors a text change from the widget.
     pub fn set_text_from_user(&mut self, text: String) {
-        if self.text != text {
-            self.text = text;
+        self.set_formatted_text_from_user(FormattedText::plain(text));
+    }
+
+    pub fn set_formatted_text_from_user(&mut self, text: FormattedText) {
+        if self.text != text.text || self.entities != text.entities {
+            self.text = text.text;
+            self.entities = text.entities;
             self.dirty = true;
+        }
+    }
+
+    pub fn formatted_text(&self) -> FormattedText {
+        FormattedText {
+            text: self.text.clone(),
+            entities: self.entities.clone(),
         }
     }
 
@@ -77,6 +114,7 @@ impl Composer {
             original: original.clone(),
         };
         self.text = original.text;
+        self.entities = original.entities;
     }
 
     /// Escape: cancel header. Returns true when something was cancelled.
@@ -87,6 +125,7 @@ impl Composer {
             ComposerHeader::Edit { .. } => {
                 self.header = ComposerHeader::None;
                 self.text.clear();
+                self.entities = serde_json::Value::Array(Vec::new());
                 true
             }
             ComposerHeader::Reply { .. } => {
@@ -100,6 +139,7 @@ impl Composer {
     /// Clears text + header after a successful send/edit submission.
     pub fn clear_after_send(&mut self) {
         self.text.clear();
+        self.entities = serde_json::Value::Array(Vec::new());
         self.header = ComposerHeader::None;
         self.dirty = true;
     }
@@ -112,18 +152,23 @@ impl Composer {
         if self.is_editing() || (remote && self.dirty) {
             return false;
         }
-        let (new_text, new_reply) = match draft {
-            Some(d) => (d.text.text.clone(), d.reply_to_message_id),
-            None => (String::new(), None),
+        let (new_text, new_entities, new_reply) = match draft {
+            Some(d) => (
+                d.text.text.clone(),
+                d.text.entities.clone(),
+                d.reply_to_message_id,
+            ),
+            None => (String::new(), serde_json::Value::Array(Vec::new()), None),
         };
         let current_reply = match &self.header {
             ComposerHeader::Reply { message_id, .. } => Some(*message_id),
             _ => None,
         };
-        if self.text == new_text && current_reply == new_reply {
+        if self.text == new_text && self.entities == new_entities && current_reply == new_reply {
             return false;
         }
         self.text = new_text;
+        self.entities = new_entities;
         self.header = match new_reply {
             // Sender/preview resolved by the controller afterwards.
             Some(id) => ComposerHeader::Reply {
@@ -161,7 +206,7 @@ impl Composer {
         };
         let draft = Draft {
             reply_to_message_id: reply,
-            text: FormattedText::plain(self.text.clone()),
+            text: self.formatted_text(),
         };
         (!draft.is_empty()).then_some(draft)
     }

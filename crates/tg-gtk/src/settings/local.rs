@@ -4,7 +4,9 @@
 use std::rc::Rc;
 
 use glib::clone;
-use tg_core::settings::{AppSettings, ColorScheme, Verbosity};
+use tg_core::settings::{
+    nearest_playback_speed, AppSettings, ColorScheme, Verbosity, PLAYBACK_SPEEDS,
+};
 
 use super::{action_row, category, Category, Ctx};
 use crate::announcer::Class;
@@ -65,7 +67,7 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
 pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let row = category(
         "Accessibility and behaviour",
-        "How much is spoken, which key sends, read receipts",
+        "How much is spoken, which key sends, voice message speed, read receipts",
     );
     let settings = ctx.prefs.get();
 
@@ -107,6 +109,38 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         move |switch| {
             let on = switch.is_active();
             ctx.prefs.update(|settings| settings.send_by_enter = on);
+        }
+    ));
+
+    // The rate a voice message *starts* at. Shift+Left/Right still change the
+    // one in hand; that is deliberately not written back here, because a rate
+    // picked for one long message is not a decision about every future one.
+    let speed_labels: Vec<String> = PLAYBACK_SPEEDS
+        .iter()
+        .map(|s| tg_summary::playback_speed_label(*s))
+        .collect();
+    let speed_refs: Vec<&str> = speed_labels.iter().map(String::as_str).collect();
+    let (speed_row, speed) = super::choice_row(
+        "Voice message speed",
+        "The speed voice messages start playing at; Shift with Left and Right change the one playing",
+        &speed_refs,
+        PLAYBACK_SPEEDS
+            .iter()
+            .position(|s| *s == nearest_playback_speed(settings.voice_playback_speed))
+            .unwrap_or(3) as u32,
+    );
+    row.add_row(speed_row.widget());
+    speed.connect_selected_notify(clone!(
+        #[strong]
+        ctx,
+        move |combo| {
+            let Some(value) = PLAYBACK_SPEEDS.get(combo.selected() as usize).copied() else {
+                return;
+            };
+            ctx.prefs
+                .update(|settings| settings.voice_playback_speed = value);
+            ctx.announcer
+                .announce(Class::Info, &tg_summary::playback_speed_announcement(value));
         }
     ));
 

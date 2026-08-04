@@ -8,14 +8,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use adw::prelude::*;
 use glib::clone;
-use gtk::prelude::*;
+use tg_core::actions::{chat_menu, ChatAction, ChatContext, MenuEntry};
 use tg_core::events::{ChatListChangeKind, EventFilter, SemanticEvent};
 use tg_core::types::{Chat, ChatId, ChatKind, ChatListKey, UserKind};
 use tg_core::Session;
 use tg_summary::ChatRowFacts;
 
+use crate::announcer::{Announcer, Class};
+use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::{focus, menu};
+
 const PAGE: usize = 40;
+type ChatHandler = Rc<dyn Fn(ChatId)>;
 
 pub struct ChatList {
     pub root: gtk::Widget,
@@ -24,6 +30,15 @@ pub struct ChatList {
 }
 
 impl ChatList {
+    pub fn connect_open(&self, handler: impl Fn(ChatId) + 'static) {
+        self.list.connect_row_activated(move |_, row| {
+            let id = row_chat_id(row);
+            if id != 0 {
+                handler(id);
+            }
+        });
+    }
+
     /// Called once, when the list first has rows in it. The chat list is
     /// filled asynchronously, so anything that wants to put focus on a row
     /// has to wait for this rather than for sign-in.
@@ -31,11 +46,22 @@ impl ChatList {
         *self.controller.on_populated.borrow_mut() = Some(Rc::new(handler));
         self.controller.notify_populated();
     }
+
+    pub fn show_list(&self, list: ChatListKey) {
+        Controller::show_list(&self.controller, list);
+    }
+
+    pub fn connect_deleted(&self, handler: impl Fn(ChatId) + 'static) {
+        *self.controller.on_deleted.borrow_mut() = Some(Rc::new(handler));
+    }
 }
 
 struct Controller {
     session: Arc<Session>,
+    announcer: Announcer,
+    window: gtk::Window,
     list: gtk::ListBox,
+    current_list: Cell<ChatListKey>,
     /// Render-order mirror: chat id per ListBox row index.
     order: RefCell<Vec<ChatId>>,
     /// How many rows may be materialized. TDLib hands us the whole cached
@@ -44,15 +70,16 @@ struct Controller {
     rendered_cap: Cell<usize>,
     on_populated: RefCell<Option<Rc<dyn Fn()>>>,
     populated: Cell<bool>,
+    on_deleted: RefCell<Option<ChatHandler>>,
 }
 
-pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> ChatList {
+pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatList {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
         .build();
     const CHAT_LIST_KEYS: &str =
-        "Up and Down move between chats, Enter opens the focused chat, Tab leaves the list";
+        "Up and Down move between chats, Enter opens the focused chat, the Menu key or Shift F10 opens chat actions, Tab leaves the list";
     list.update_property(&[
         gtk::accessible::Property::Label("Chat list"),
         gtk::accessible::Property::Description(CHAT_LIST_KEYS),
@@ -66,19 +93,18 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
 
     let controller = Rc::new(Controller {
         session: Arc::clone(session),
+        announcer: announcer.clone(),
+        window: window.clone(),
         list: list.clone(),
+        current_list: Cell::new(ChatListKey::Main),
         order: RefCell::new(Vec::new()),
         rendered_cap: Cell::new(PAGE),
         on_populated: RefCell::new(None),
         populated: Cell::new(false),
+        on_deleted: RefCell::new(None),
     });
 
-    list.connect_row_activated(move |_, row| {
-        let id = row_chat_id(row);
-        if id != 0 {
-            on_open(id);
-        }
-    });
+    wire_context_menu(&controller);
 
     // Load more when scrolled near the bottom (Layer B incremental load).
     let vadj = scroller.vadjustment();
@@ -111,7 +137,7 @@ pub fn build(session: &Arc<Session>, on_open: impl Fn(ChatId) + 'static) -> Chat
             }
             controller
                 .session
-                .ensure_chat_list(ChatListKey::Main, PAGE)
+                .ensure_chat_list(controller.current_list.get(), PAGE)
                 .await;
             controller.rebuild_from_store();
             while let Some(event) = events.recv().await {
@@ -132,7 +158,7 @@ fn request_chats(controller: &Rc<Controller>, target: usize) {
     glib::spawn_future_local(async move {
         controller
             .session
-            .ensure_chat_list(ChatListKey::Main, target)
+            .ensure_chat_list(controller.current_list.get(), target)
             .await;
         // Arrived chats surface as Moved events; nothing else to do here.
     });
@@ -144,7 +170,272 @@ fn row_chat_id(row: &gtk::ListBoxRow) -> ChatId {
     row.widget_name().parse().unwrap_or(0)
 }
 
+fn wire_context_menu(controller: &Rc<Controller>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(clone!(
+        #[strong]
+        controller,
+        move |_, key, _, state| {
+            if menu::is_context_menu_key(key, state) {
+                open_context_menu(&controller, None);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    ));
+    controller.list.add_controller(keys);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    click.connect_pressed(clone!(
+        #[strong]
+        controller,
+        move |_, _, x, y| {
+            if let Some(row) = controller.list.row_at_y(y as i32) {
+                row.grab_focus();
+                controller.list.select_row(Some(&row));
+            }
+            open_context_menu(&controller, Some((x, y)));
+        }
+    ));
+    controller.list.add_controller(click);
+}
+
+fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
+    let focused = controller
+        .list
+        .focus_child()
+        .and_downcast::<gtk::ListBoxRow>()
+        .or_else(|| controller.list.selected_row())
+        .or_else(|| controller.list.row_at_index(0));
+    let Some(row) = focused else {
+        return;
+    };
+    let chat_id = row_chat_id(&row);
+    let Some(chat) = controller.session.store.chat(chat_id) else {
+        return;
+    };
+    let list = controller.current_list.get();
+    let position = chat.position_in(list);
+    let context = ChatContext {
+        list,
+        is_pinned: position.is_some_and(|position| position.is_pinned),
+        is_muted: chat.is_muted,
+        is_unread: chat.unread_count > 0
+            || chat.unread_mention_count > 0
+            || chat.unread_reaction_count > 0
+            || chat.is_marked_as_unread,
+        can_delete: chat.can_be_deleted(),
+    };
+    let lines = chat_lines(&chat_menu(&context));
+    if lines.is_empty() {
+        return;
+    }
+    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+    let anchor = match point {
+        Some((x, y)) => Anchor::Point(x, y),
+        None => Anchor::Widget(row.upcast_ref()),
+    };
+    let acting = Rc::clone(controller);
+    let closing = Rc::clone(controller);
+    menu::present(
+        &controller.list,
+        anchor,
+        lines,
+        &format!("Actions for {title}"),
+        move |id| run_chat_action(&acting, id, &chat),
+        move || {
+            let index = closing.order.borrow().iter().position(|id| *id == chat_id);
+            if let Some(row) = index.and_then(|index| closing.list.row_at_index(index as i32)) {
+                row.grab_focus();
+            }
+        },
+    );
+}
+
+fn chat_lines(entries: &[MenuEntry<ChatAction>]) -> Vec<MenuLine> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                id: action.id().to_owned(),
+                label: action.label().to_owned(),
+                accelerator: None,
+            }),
+        })
+        .collect()
+}
+
+fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
+    let chat = chat.clone();
+    let list = controller.current_list.get();
+    match id {
+        "archive" | "unarchive" => {
+            let archive = id == "archive";
+            let target = if archive {
+                ChatListKey::Archive
+            } else {
+                ChatListKey::Main
+            };
+            let controller = Rc::clone(controller);
+            glib::spawn_future_local(async move {
+                match controller.session.move_chat_to_list(chat.id, target).await {
+                    Ok(()) => controller.announcer.announce(
+                        Class::Info,
+                        if archive {
+                            "Chat archived"
+                        } else {
+                            "Chat unarchived"
+                        },
+                    ),
+                    Err(error) => controller
+                        .announcer
+                        .announce(Class::Urgent, &format!("Could not move the chat: {error}")),
+                }
+            });
+        }
+        "pin" | "unpin" => {
+            let pin = id == "pin";
+            let controller = Rc::clone(controller);
+            glib::spawn_future_local(async move {
+                match controller.session.set_chat_pinned(chat.id, list, pin).await {
+                    Ok(()) => controller.announcer.announce(
+                        Class::Info,
+                        if pin { "Chat pinned" } else { "Chat unpinned" },
+                    ),
+                    Err(error) => controller.announcer.announce(
+                        Class::Urgent,
+                        &format!("Could not change the chat pin: {error}"),
+                    ),
+                }
+            });
+        }
+        "mute" | "unmute" => {
+            let mute = id == "mute";
+            let controller = Rc::clone(controller);
+            glib::spawn_future_local(async move {
+                match controller.session.set_chat_muted(chat.id, mute).await {
+                    Ok(()) => controller.announcer.announce(
+                        Class::Info,
+                        if mute { "Chat muted" } else { "Chat unmuted" },
+                    ),
+                    Err(error) => controller.announcer.announce(
+                        Class::Urgent,
+                        &format!("Could not change notifications: {error}"),
+                    ),
+                }
+            });
+        }
+        "mark-read" | "mark-unread" => {
+            let mark_read = id == "mark-read";
+            let controller = Rc::clone(controller);
+            glib::spawn_future_local(async move {
+                match controller.session.toggle_chat_read(&chat).await {
+                    Ok(()) => controller.announcer.announce(
+                        Class::Info,
+                        if mark_read {
+                            "Chat marked as read"
+                        } else {
+                            "Chat marked as unread"
+                        },
+                    ),
+                    Err(error) => controller.announcer.announce(
+                        Class::Urgent,
+                        &format!("Could not change the read state: {error}"),
+                    ),
+                }
+            });
+        }
+        "delete" => delete_chat_flow(controller, chat),
+        other => tracing::debug!(action = other, "unhandled chat action"),
+    }
+}
+
+fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
+    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+    let detail = if matches!(
+        chat.kind,
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. }
+    ) {
+        "This also leaves the group or channel. This cannot be undone."
+    } else {
+        "The chat history will be removed from your chat list. This cannot be undone."
+    };
+    let dialog = adw::AlertDialog::new(Some(&format!("Delete {title}?")), Some(detail));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("delete", "Delete chat");
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        if dialog.choose_future(Some(&controller.window)).await != "delete" {
+            return;
+        }
+        let chat = controller.session.get_chat(chat.id).await.unwrap_or(chat);
+        match controller.session.delete_chat(&chat).await {
+            Ok(()) => {
+                controller.announcer.announce(Class::Info, "Chat deleted");
+                if let Some(handler) = controller.on_deleted.borrow().clone() {
+                    handler(chat.id);
+                }
+            }
+            Err(error) => controller.announcer.announce(
+                Class::Urgent,
+                &format!("Could not delete the chat: {error}"),
+            ),
+        }
+    });
+}
+
 impl Controller {
+    fn show_list(controller: &Rc<Controller>, list: ChatListKey) {
+        if controller.current_list.replace(list) == list {
+            focus::focus_list(&controller.list);
+            return;
+        }
+        controller.rendered_cap.set(PAGE);
+        controller
+            .list
+            .update_property(&[gtk::accessible::Property::Label(
+                if list == ChatListKey::Archive {
+                    "Archived chats"
+                } else {
+                    "Chat list"
+                },
+            )]);
+        controller.rebuild_from_store();
+        let controller = Rc::clone(controller);
+        glib::spawn_future_local(async move {
+            controller.session.ensure_chat_list(list, PAGE).await;
+            if controller.current_list.get() != list {
+                return;
+            }
+            controller.rebuild_from_store();
+            if focus::focus_list(&controller.list) && !controller.order.borrow().is_empty() {
+                controller.announcer.announce(
+                    Class::Info,
+                    if list == ChatListKey::Archive {
+                        "Archived chats"
+                    } else {
+                        "Chat list"
+                    },
+                );
+            } else {
+                controller.announcer.announce(
+                    Class::Info,
+                    if list == ChatListKey::Archive {
+                        "No archived chats"
+                    } else {
+                        "No chats"
+                    },
+                );
+            }
+        });
+    }
+
     fn rebuild_from_store(&self) {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
@@ -154,7 +445,7 @@ impl Controller {
         let ids = self
             .session
             .store
-            .with_chat_list(ChatListKey::Main, |idx| idx.range(0, cap));
+            .with_chat_list(self.current_list.get(), |idx| idx.range(0, cap));
         for id in ids {
             if let Some(chat) = self.session.store.chat(id) {
                 let row = self.make_row(&chat);
@@ -183,13 +474,16 @@ impl Controller {
         let known = self
             .session
             .store
-            .with_chat_list(ChatListKey::Main, |idx| idx.len());
+            .with_chat_list(self.current_list.get(), |idx| idx.len());
         let rendered = self.order.borrow().len();
         if rendered >= self.rendered_cap.get() && rendered < known {
             self.rendered_cap.set(rendered + PAGE);
-            let ids = self.session.store.with_chat_list(ChatListKey::Main, |idx| {
-                idx.range(rendered, self.rendered_cap.get() - rendered)
-            });
+            let ids = self
+                .session
+                .store
+                .with_chat_list(self.current_list.get(), |idx| {
+                    idx.range(rendered, self.rendered_cap.get() - rendered)
+                });
             for id in ids {
                 if let Some(chat) = self.session.store.chat(id) {
                     let row = self.make_row(&chat);
@@ -207,7 +501,7 @@ impl Controller {
                 chat_id,
                 kind,
             } => {
-                if list != ChatListKey::Main {
+                if list != self.current_list.get() {
                     return;
                 }
                 match kind {
@@ -217,7 +511,12 @@ impl Controller {
                 }
             }
             SemanticEvent::ChatUpdated { chat_id } => self.refresh_row(chat_id),
-            SemanticEvent::HistoryChanged { .. } => {}
+            SemanticEvent::HistoryChanged { .. }
+            | SemanticEvent::FileUpdated { .. }
+            | SemanticEvent::CallUpdated { .. }
+            | SemanticEvent::CallSignalingData { .. }
+            | SemanticEvent::NotificationChanged { .. }
+            | SemanticEvent::NotificationsSynchronized { .. } => {}
         }
     }
 
@@ -250,7 +549,7 @@ impl Controller {
         let target = self
             .session
             .store
-            .with_chat_list(ChatListKey::Main, |idx| idx.position_of(chat_id));
+            .with_chat_list(self.current_list.get(), |idx| idx.position_of(chat_id));
         let Some(target) = target else {
             self.remove_row(chat_id);
             return;

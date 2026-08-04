@@ -1,0 +1,48 @@
+name: Accessibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
+
+jobs:
+  atspi:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            python3-gi gir1.2-atspi-2.0 at-spi2-core dbus-x11 xvfb \
+            gperf cmake ninja-build zlib1g-dev libssl-dev
+
+      - name: Cache TDLib
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/td/tdlib-install
+          key: tdlib-${{ env.TD_COMMIT }}-${{ runner.os }}
+
+      - name: Build TDLib
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/tdlib/td.git third_party/td/src
+          git -C third_party/td/src checkout "$TD_COMMIT"
+          cmake -S third_party/td/src -B third_party/td/build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build third_party/td/build-ci --target tdjson
+          mkdir -p third_party/td/tdlib-install/lib
+          cp -P third_party/td/build-ci/libtdjson.so* third_party/td/tdlib-install/lib/
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check AT-SPI tree
+        run: scripts/check-atspi.sh

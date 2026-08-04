@@ -11,6 +11,7 @@ pub type ChatId = i64;
 pub type MessageId = i64;
 pub type UserId = i64;
 pub type FileId = i32;
+pub type CallId = i32;
 
 fn i64_field(v: &Value, key: &str) -> i64 {
     match &v[key] {
@@ -35,10 +36,19 @@ pub enum AuthState {
     WaitOtherDeviceConfirmation {
         link: String,
     },
-    WaitEmailAddress,
-    WaitEmailCode,
+    WaitEmailAddress {
+        allow_apple_id: bool,
+        allow_google_id: bool,
+    },
+    WaitEmailCode {
+        pattern: String,
+        length: i64,
+        allow_apple_id: bool,
+        allow_google_id: bool,
+    },
     WaitPassword {
         hint: String,
+        has_recovery_email_address: bool,
         recovery_pattern: String,
     },
     WaitRegistration,
@@ -88,10 +98,24 @@ impl AuthState {
                     link: state["link"].as_str().unwrap_or("").to_owned(),
                 }
             }
-            "authorizationStateWaitEmailAddress" => AuthState::WaitEmailAddress,
-            "authorizationStateWaitEmailCode" => AuthState::WaitEmailCode,
+            "authorizationStateWaitEmailAddress" => AuthState::WaitEmailAddress {
+                allow_apple_id: state["allow_apple_id"].as_bool().unwrap_or(false),
+                allow_google_id: state["allow_google_id"].as_bool().unwrap_or(false),
+            },
+            "authorizationStateWaitEmailCode" => AuthState::WaitEmailCode {
+                pattern: state["code_info"]["email_address_pattern"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                length: state["code_info"]["length"].as_i64().unwrap_or(0),
+                allow_apple_id: state["allow_apple_id"].as_bool().unwrap_or(false),
+                allow_google_id: state["allow_google_id"].as_bool().unwrap_or(false),
+            },
             "authorizationStateWaitPassword" => AuthState::WaitPassword {
                 hint: state["password_hint"].as_str().unwrap_or("").to_owned(),
+                has_recovery_email_address: state["has_recovery_email_address"]
+                    .as_bool()
+                    .unwrap_or(false),
                 recovery_pattern: state["recovery_email_address_pattern"]
                     .as_str()
                     .unwrap_or("")
@@ -127,6 +151,149 @@ impl ConnectionState {
             _ => ConnectionState::Ready,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop notifications
+// ---------------------------------------------------------------------------
+
+/// Stable TDLib notification identity. Notification ids are unique only
+/// inside their notification group, so both values are required when a
+/// desktop notification is updated or withdrawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NotificationKey {
+    pub group_id: i32,
+    pub id: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationGroupKind {
+    Messages,
+    Mentions,
+    SecretChat,
+    Calls,
+    Other,
+}
+
+impl NotificationGroupKind {
+    pub fn parse(v: &Value) -> Self {
+        match v["@type"].as_str().unwrap_or("") {
+            "notificationGroupTypeMessages" => Self::Messages,
+            "notificationGroupTypeMentions" => Self::Mentions,
+            "notificationGroupTypeSecretChat" => Self::SecretChat,
+            "notificationGroupTypeCalls" => Self::Calls,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotificationPayload {
+    Message {
+        message: Box<Message>,
+        show_preview: bool,
+    },
+    PushMessage {
+        message_id: MessageId,
+        sender_name: String,
+        summary: String,
+    },
+    SecretChat,
+    Call,
+    Other,
+}
+
+/// A notification payload mirrored in `Store`. GTK receives only its key in
+/// the semantic event and re-reads this value after the reducer has committed
+/// the update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotificationItem {
+    pub key: NotificationKey,
+    pub chat_id: ChatId,
+    pub date: i64,
+    pub is_silent: bool,
+    pub group_kind: NotificationGroupKind,
+    pub payload: NotificationPayload,
+}
+
+impl NotificationItem {
+    pub fn parse(
+        group_id: i32,
+        chat_id: ChatId,
+        group_kind: NotificationGroupKind,
+        v: &Value,
+    ) -> Self {
+        let payload = match v["type"]["@type"].as_str().unwrap_or("") {
+            "notificationTypeNewMessage" => NotificationPayload::Message {
+                message: Box::new(Message::parse(&v["type"]["message"])),
+                show_preview: v["type"]["show_preview"].as_bool().unwrap_or(false),
+            },
+            "notificationTypeNewPushMessage" => NotificationPayload::PushMessage {
+                message_id: i64_field(&v["type"], "message_id"),
+                sender_name: v["type"]["sender_name"].as_str().unwrap_or("").to_owned(),
+                summary: push_content_summary(&v["type"]["content"]),
+            },
+            "notificationTypeNewSecretChat" => NotificationPayload::SecretChat,
+            "notificationTypeNewCall" => NotificationPayload::Call,
+            _ => NotificationPayload::Other,
+        };
+        Self {
+            key: NotificationKey {
+                group_id,
+                id: v["id"].as_i64().unwrap_or(0) as i32,
+            },
+            chat_id,
+            date: v["date"].as_i64().unwrap_or(0),
+            is_silent: v["is_silent"].as_bool().unwrap_or(false),
+            group_kind,
+            payload,
+        }
+    }
+
+    pub fn message_id(&self) -> MessageId {
+        match &self.payload {
+            NotificationPayload::Message { message, .. } => message.id,
+            NotificationPayload::PushMessage { message_id, .. } => *message_id,
+            _ => 0,
+        }
+    }
+
+    pub fn permits_preview(&self) -> bool {
+        self.group_kind != NotificationGroupKind::SecretChat
+            && matches!(
+                &self.payload,
+                NotificationPayload::Message {
+                    show_preview: true,
+                    ..
+                } | NotificationPayload::PushMessage { .. }
+            )
+    }
+}
+
+fn push_content_summary(v: &Value) -> String {
+    let text = v["text"].as_str().unwrap_or("").trim();
+    if !text.is_empty() {
+        return text.to_owned();
+    }
+    match v["@type"].as_str().unwrap_or("") {
+        "pushMessageContentPhoto" => "Photo",
+        "pushMessageContentVideo" => "Video",
+        "pushMessageContentAnimation" => "GIF",
+        "pushMessageContentAudio" => "Music",
+        "pushMessageContentVoiceNote" => "Voice message",
+        "pushMessageContentVideoNote" => "Round message",
+        "pushMessageContentDocument" => "Document",
+        "pushMessageContentSticker" => "Sticker",
+        "pushMessageContentPoll" => "Poll",
+        "pushMessageContentContact" => "Contact",
+        "pushMessageContentLocation" | "pushMessageContentLiveLocation" => "Location",
+        "pushMessageContentGame" => "Game",
+        "pushMessageContentInvoice" => "Invoice",
+        "pushMessageContentScreenshotTaken" => "Screenshot taken",
+        "pushMessageContentHidden" => "New message",
+        _ => "New message",
+    }
+    .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +345,7 @@ impl ChatPosition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
     Private { user_id: UserId },
     BasicGroup,
@@ -203,11 +370,138 @@ impl ChatKind {
     }
 }
 
+/// What everyone in a chat may send (TDLib `chatPermissions`), narrowed to
+/// the answers this client acts on. Absent permissions read as *allowed*:
+/// a missing object must never be the reason a user cannot write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatPermissions {
+    pub can_send_basic_messages: bool,
+    pub can_send_voice_notes: bool,
+    pub can_send_photos: bool,
+    pub can_send_documents: bool,
+    pub can_send_polls: bool,
+}
+
+impl Default for ChatPermissions {
+    fn default() -> Self {
+        ChatPermissions {
+            can_send_basic_messages: true,
+            can_send_voice_notes: true,
+            can_send_photos: true,
+            can_send_documents: true,
+            can_send_polls: true,
+        }
+    }
+}
+
+impl ChatPermissions {
+    pub fn parse(v: &Value) -> ChatPermissions {
+        if !v.is_object() {
+            return ChatPermissions::default();
+        }
+        ChatPermissions {
+            can_send_basic_messages: v["can_send_basic_messages"].as_bool().unwrap_or(false),
+            can_send_voice_notes: v["can_send_voice_notes"].as_bool().unwrap_or(false),
+            can_send_photos: v["can_send_photos"].as_bool().unwrap_or(false),
+            can_send_documents: v["can_send_documents"].as_bool().unwrap_or(false),
+            can_send_polls: v["can_send_polls"].as_bool().unwrap_or(false),
+        }
+    }
+
+    pub const NONE: ChatPermissions = ChatPermissions {
+        can_send_basic_messages: false,
+        can_send_voice_notes: false,
+        can_send_photos: false,
+        can_send_documents: false,
+        can_send_polls: false,
+    };
+}
+
+/// The user's own standing in a group or channel (TDLib `ChatMemberStatus`),
+/// narrowed to what deciding "may I post here" needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatMemberStatus {
+    Creator,
+    Administrator {
+        can_post_messages: bool,
+    },
+    #[default]
+    Member,
+    Restricted {
+        permissions: ChatPermissions,
+    },
+    Left,
+    Banned,
+}
+
+impl ChatMemberStatus {
+    pub fn parse(v: &Value) -> ChatMemberStatus {
+        match v["@type"].as_str().unwrap_or("") {
+            "chatMemberStatusCreator" => ChatMemberStatus::Creator,
+            "chatMemberStatusAdministrator" => ChatMemberStatus::Administrator {
+                can_post_messages: v["rights"]["can_post_messages"].as_bool().unwrap_or(false),
+            },
+            "chatMemberStatusRestricted" => ChatMemberStatus::Restricted {
+                permissions: ChatPermissions::parse(&v["permissions"]),
+            },
+            "chatMemberStatusLeft" => ChatMemberStatus::Left,
+            "chatMemberStatusBanned" => ChatMemberStatus::Banned,
+            _ => ChatMemberStatus::Member,
+        }
+    }
+}
+
+/// A supergroup or channel, kept only for the member status that decides who
+/// may post. TDLib always delivers `updateSupergroup` before the chat that
+/// refers to it, so the entry exists by the time a chat is opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Supergroup {
+    pub id: i64,
+    pub status: ChatMemberStatus,
+    pub is_channel: bool,
+    pub member_count: i64,
+}
+
+impl Supergroup {
+    pub fn parse(v: &Value) -> Supergroup {
+        Supergroup {
+            id: v["id"].as_i64().unwrap_or(0),
+            status: ChatMemberStatus::parse(&v["status"]),
+            is_channel: v["is_channel"].as_bool().unwrap_or(false),
+            member_count: v["member_count"].as_i64().unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BasicGroup {
+    pub id: i64,
+    pub status: ChatMemberStatus,
+    pub member_count: i64,
+}
+
+impl BasicGroup {
+    pub fn parse(v: &Value) -> BasicGroup {
+        BasicGroup {
+            id: v["id"].as_i64().unwrap_or(0),
+            status: ChatMemberStatus::parse(&v["status"]),
+            member_count: v["member_count"].as_i64().unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
     pub id: ChatId,
     pub kind: ChatKind,
+    /// `chatTypeSupergroup.supergroup_id`, 0 for other kinds.
+    pub supergroup_id: i64,
+    /// `chatTypeBasicGroup.basic_group_id`, 0 for other kinds.
+    pub basic_group_id: i64,
     pub title: String,
+    /// Progressive chat/profile picture sources advertised by TDLib.
+    pub photo: Option<ChatPhoto>,
+    pub permissions: ChatPermissions,
     pub positions: Vec<ChatPosition>,
     pub last_message: Option<Message>,
     pub draft: Option<Draft>,
@@ -219,6 +513,10 @@ pub struct Chat {
     pub is_marked_as_unread: bool,
     /// `notification_settings.mute_for > 0`.
     pub is_muted: bool,
+    /// Live count from `updateChatOnlineMemberCount`; 0 means unknown.
+    pub online_member_count: i64,
+    pub can_be_deleted_only_for_self: bool,
+    pub can_be_deleted_for_all_users: bool,
 }
 
 impl Chat {
@@ -226,7 +524,11 @@ impl Chat {
         Chat {
             id: v["id"].as_i64().unwrap_or(0),
             kind: ChatKind::parse(&v["type"]),
+            supergroup_id: v["type"]["supergroup_id"].as_i64().unwrap_or(0),
+            basic_group_id: v["type"]["basic_group_id"].as_i64().unwrap_or(0),
             title: v["title"].as_str().unwrap_or("").to_owned(),
+            photo: parse_chat_photo(&v["photo"]),
+            permissions: ChatPermissions::parse(&v["permissions"]),
             positions: v["positions"]
                 .as_array()
                 .map(|a| a.iter().map(ChatPosition::parse).collect())
@@ -246,12 +548,47 @@ impl Chat {
             last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
             is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
+            online_member_count: 0,
+            can_be_deleted_only_for_self: v["can_be_deleted_only_for_self"]
+                .as_bool()
+                .unwrap_or(false),
+            can_be_deleted_for_all_users: v["can_be_deleted_for_all_users"]
+                .as_bool()
+                .unwrap_or(false),
         }
     }
 
     pub fn position_in(&self, list: ChatListKey) -> Option<&ChatPosition> {
         self.positions.iter().find(|p| p.list == list)
     }
+
+    pub fn can_be_deleted(&self) -> bool {
+        self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
+    }
+}
+
+/// Extracts progressive sources from a nullable `chatPhotoInfo`. Kept shared
+/// with the reducer because `updateChatPhoto` carries the same shape as
+/// `chat.photo`.
+pub(crate) fn parse_chat_photo(v: &Value) -> Option<ChatPhoto> {
+    let big = FileRef::parse(v.get("big").filter(|file| file.is_object())?);
+    if big.id == 0 {
+        return None;
+    }
+    let small = v
+        .get("small")
+        .filter(|file| file.is_object())
+        .map(FileRef::parse)
+        .unwrap_or_default();
+    let minithumbnail = v["minithumbnail"]["data"]
+        .as_str()
+        .and_then(crate::waveform::decode_base64)
+        .unwrap_or_default();
+    Some(ChatPhoto {
+        small,
+        big,
+        minithumbnail,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -265,14 +602,355 @@ pub enum UserKind {
     Deleted,
 }
 
+/// Presence information shown on a person's profile. TDLib intentionally
+/// uses coarse privacy-preserving buckets when an exact last-seen time isn't
+/// visible, so those remain distinct instead of being guessed into dates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserPresence {
+    Online,
+    Offline(i64),
+    Recently,
+    LastWeek,
+    LastMonth,
+    Unknown,
+}
+
+impl UserPresence {
+    pub fn parse(v: &Value) -> UserPresence {
+        match v["@type"].as_str().unwrap_or("") {
+            "userStatusOnline" => UserPresence::Online,
+            "userStatusOffline" => UserPresence::Offline(v["was_online"].as_i64().unwrap_or(0)),
+            "userStatusRecently" => UserPresence::Recently,
+            "userStatusLastWeek" => UserPresence::LastWeek,
+            "userStatusLastMonth" => UserPresence::LastMonth,
+            _ => UserPresence::Unknown,
+        }
+    }
+}
+
+/// The server-owned facts presented by the clickable conversation title.
+/// GTK decides how to lay these out; this object keeps TDLib JSON out of the
+/// presentation layer and preserves Telegram's privacy-driven empty fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatProfile {
+    pub title: String,
+    pub kind: ChatKind,
+    pub user_kind: Option<UserKind>,
+    pub is_saved_messages: bool,
+    pub username: String,
+    pub phone_number: String,
+    pub about: String,
+    pub presence: Option<UserPresence>,
+    pub is_premium: bool,
+    pub member_count: Option<i64>,
+    pub invite_link: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct User {
     pub id: UserId,
     pub first_name: String,
     pub last_name: String,
     pub phone_number: String,
+    pub usernames: Vec<String>,
     pub kind: UserKind,
     pub is_online: bool,
+    pub presence: UserPresence,
+    pub is_premium: bool,
+}
+
+/// A sender performing a transient action in a conversation header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageSender {
+    User(UserId),
+    Chat(ChatId),
+}
+
+impl MessageSender {
+    pub fn parse(v: &Value) -> Option<Self> {
+        match v["@type"].as_str().unwrap_or("") {
+            "messageSenderUser" => v["user_id"].as_i64().map(Self::User),
+            "messageSenderChat" => v["chat_id"].as_i64().map(Self::Chat),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatActionKind {
+    Typing,
+    RecordingVideo,
+    UploadingVideo,
+    RecordingVoiceNote,
+    UploadingVoiceNote,
+    UploadingPhoto,
+    UploadingDocument,
+    ChoosingSticker,
+    ChoosingLocation,
+    ChoosingContact,
+    PlayingGame,
+    RecordingVideoNote,
+    UploadingVideoNote,
+    WatchingAnimations(String),
+}
+
+impl ChatActionKind {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(match v["@type"].as_str().unwrap_or("") {
+            "chatActionTyping" => Self::Typing,
+            "chatActionRecordingVideo" => Self::RecordingVideo,
+            "chatActionUploadingVideo" => Self::UploadingVideo,
+            "chatActionRecordingVoiceNote" => Self::RecordingVoiceNote,
+            "chatActionUploadingVoiceNote" => Self::UploadingVoiceNote,
+            "chatActionUploadingPhoto" => Self::UploadingPhoto,
+            "chatActionUploadingDocument" => Self::UploadingDocument,
+            "chatActionChoosingSticker" => Self::ChoosingSticker,
+            "chatActionChoosingLocation" => Self::ChoosingLocation,
+            "chatActionChoosingContact" => Self::ChoosingContact,
+            "chatActionStartPlayingGame" => Self::PlayingGame,
+            "chatActionRecordingVideoNote" => Self::RecordingVideoNote,
+            "chatActionUploadingVideoNote" => Self::UploadingVideoNote,
+            "chatActionWatchingAnimations" => {
+                Self::WatchingAnimations(v["emoji"].as_str().unwrap_or("").to_owned())
+            }
+            // `chatActionCancel` removes the sender from the store.
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAction {
+    pub sender: MessageSender,
+    pub kind: ChatActionKind,
+}
+
+// ---------------------------------------------------------------------------
+// One-to-one calls
+// ---------------------------------------------------------------------------
+
+/// Protocol capabilities advertised to TDLib by the native call engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallProtocol {
+    pub udp_p2p: bool,
+    pub udp_reflector: bool,
+    pub min_layer: i32,
+    pub max_layer: i32,
+    pub library_versions: Vec<String>,
+}
+
+impl CallProtocol {
+    pub fn parse(v: &Value) -> Self {
+        Self {
+            udp_p2p: v["udp_p2p"].as_bool().unwrap_or(false),
+            udp_reflector: v["udp_reflector"].as_bool().unwrap_or(false),
+            min_layer: v["min_layer"].as_i64().unwrap_or(65) as i32,
+            max_layer: v["max_layer"].as_i64().unwrap_or(92) as i32,
+            library_versions: v["library_versions"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "@type": "callProtocol",
+            "udp_p2p": self.udp_p2p,
+            "udp_reflector": self.udp_reflector,
+            "min_layer": self.min_layer,
+            "max_layer": self.max_layer,
+            "library_versions": self.library_versions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallServerType {
+    TelegramReflector {
+        peer_tag: Vec<u8>,
+        is_tcp: bool,
+    },
+    Webrtc {
+        username: String,
+        password: String,
+        supports_turn: bool,
+        supports_stun: bool,
+    },
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallServer {
+    pub id: i64,
+    pub ip_address: String,
+    pub ipv6_address: String,
+    pub port: i32,
+    pub kind: CallServerType,
+}
+
+impl CallServer {
+    fn parse(v: &Value) -> Self {
+        let kind = match v["type"]["@type"].as_str().unwrap_or("") {
+            "callServerTypeTelegramReflector" => CallServerType::TelegramReflector {
+                peer_tag: v["type"]["peer_tag"]
+                    .as_str()
+                    .and_then(crate::waveform::decode_base64)
+                    .unwrap_or_default(),
+                is_tcp: v["type"]["is_tcp"].as_bool().unwrap_or(false),
+            },
+            "callServerTypeWebrtc" => CallServerType::Webrtc {
+                username: v["type"]["username"].as_str().unwrap_or("").to_owned(),
+                password: v["type"]["password"].as_str().unwrap_or("").to_owned(),
+                supports_turn: v["type"]["supports_turn"].as_bool().unwrap_or(false),
+                supports_stun: v["type"]["supports_stun"].as_bool().unwrap_or(false),
+            },
+            _ => CallServerType::Unsupported,
+        };
+        Self {
+            id: i64_field(v, "id"),
+            ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
+            ipv6_address: v["ipv6_address"].as_str().unwrap_or("").to_owned(),
+            port: v["port"].as_i64().unwrap_or(0) as i32,
+            kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDiscardReason {
+    Empty,
+    Missed,
+    Declined,
+    Disconnected,
+    HungUp,
+    Upgraded,
+    Unknown,
+}
+
+impl CallDiscardReason {
+    fn parse(v: &Value) -> Self {
+        match v["@type"].as_str().unwrap_or("") {
+            "callDiscardReasonEmpty" => Self::Empty,
+            "callDiscardReasonMissed" => Self::Missed,
+            "callDiscardReasonDeclined" => Self::Declined,
+            "callDiscardReasonDisconnected" => Self::Disconnected,
+            "callDiscardReasonHungUp" => Self::HungUp,
+            "callDiscardReasonUpgradeToGroupCall" => Self::Upgraded,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallState {
+    Pending {
+        is_created: bool,
+        is_received: bool,
+    },
+    ExchangingKeys,
+    Ready {
+        protocol: CallProtocol,
+        servers: Vec<CallServer>,
+        config: String,
+        encryption_key: Vec<u8>,
+        emojis: Vec<String>,
+        allow_p2p: bool,
+        custom_parameters: String,
+    },
+    HangingUp,
+    Discarded {
+        reason: CallDiscardReason,
+    },
+    Error {
+        code: i64,
+        message: String,
+    },
+    Unsupported(String),
+}
+
+impl CallState {
+    fn parse(v: &Value) -> Self {
+        match v["@type"].as_str().unwrap_or("") {
+            "callStatePending" => Self::Pending {
+                is_created: v["is_created"].as_bool().unwrap_or(false),
+                is_received: v["is_received"].as_bool().unwrap_or(false),
+            },
+            "callStateExchangingKeys" => Self::ExchangingKeys,
+            "callStateReady" => Self::Ready {
+                protocol: CallProtocol::parse(&v["protocol"]),
+                servers: v["servers"]
+                    .as_array()
+                    .map(|items| items.iter().map(CallServer::parse).collect())
+                    .unwrap_or_default(),
+                config: v["config"].as_str().unwrap_or("").to_owned(),
+                encryption_key: v["encryption_key"]
+                    .as_str()
+                    .and_then(crate::waveform::decode_base64)
+                    .unwrap_or_default(),
+                emojis: v["emojis"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                allow_p2p: v["allow_p2p"].as_bool().unwrap_or(false),
+                custom_parameters: v["custom_parameters"].as_str().unwrap_or("").to_owned(),
+            },
+            "callStateHangingUp" => Self::HangingUp,
+            "callStateDiscarded" => Self::Discarded {
+                reason: CallDiscardReason::parse(&v["reason"]),
+            },
+            "callStateError" => Self::Error {
+                code: v["error"]["code"].as_i64().unwrap_or(0),
+                message: v["error"]["message"].as_str().unwrap_or("").to_owned(),
+            },
+            other => Self::Unsupported(other.to_owned()),
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Discarded { .. } | Self::Error { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub id: CallId,
+    pub unique_id: i64,
+    pub user_id: UserId,
+    pub is_outgoing: bool,
+    pub is_video: bool,
+    pub state: CallState,
+}
+
+impl Call {
+    pub fn parse(v: &Value) -> Self {
+        Self {
+            id: v["id"].as_i64().unwrap_or(0) as CallId,
+            unique_id: i64_field(v, "unique_id"),
+            user_id: v["user_id"].as_i64().unwrap_or(0),
+            is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
+            is_video: v["is_video"].as_bool().unwrap_or(false),
+            state: CallState::parse(&v["state"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSignal {
+    pub sequence: u64,
+    pub data: Vec<u8>,
 }
 
 impl User {
@@ -282,12 +960,24 @@ impl User {
             first_name: v["first_name"].as_str().unwrap_or("").to_owned(),
             last_name: v["last_name"].as_str().unwrap_or("").to_owned(),
             phone_number: v["phone_number"].as_str().unwrap_or("").to_owned(),
+            usernames: v["usernames"]["active_usernames"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
             kind: match v["type"]["@type"].as_str().unwrap_or("") {
                 "userTypeBot" => UserKind::Bot,
                 "userTypeDeleted" => UserKind::Deleted,
                 _ => UserKind::Regular,
             },
             is_online: v["status"]["@type"] == "userStatusOnline",
+            presence: UserPresence::parse(&v["status"]),
+            is_premium: v["is_premium"].as_bool().unwrap_or(false),
         }
     }
 
@@ -342,6 +1032,121 @@ pub enum SendingState {
     Failed { error: String, can_retry: bool },
 }
 
+/// A reaction identity. Telegram supplies this dynamically per message;
+/// clients must not assume a fixed list of supported emoji.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReactionType {
+    Emoji(String),
+    CustomEmoji(i64),
+    Paid,
+}
+
+impl ReactionType {
+    pub fn parse(v: &Value) -> Option<ReactionType> {
+        match v["@type"].as_str()? {
+            "reactionTypeEmoji" => Some(ReactionType::Emoji(
+                v["emoji"].as_str().unwrap_or("").to_owned(),
+            )),
+            "reactionTypeCustomEmoji" => {
+                Some(ReactionType::CustomEmoji(i64_field(v, "custom_emoji_id")))
+            }
+            "reactionTypePaid" => Some(ReactionType::Paid),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            ReactionType::Emoji(emoji) => {
+                serde_json::json!({"@type": "reactionTypeEmoji", "emoji": emoji})
+            }
+            ReactionType::CustomEmoji(custom_emoji_id) => serde_json::json!({
+                "@type": "reactionTypeCustomEmoji",
+                "custom_emoji_id": custom_emoji_id,
+            }),
+            ReactionType::Paid => serde_json::json!({"@type": "reactionTypePaid"}),
+        }
+    }
+
+    pub fn fallback_label(&self) -> String {
+        match self {
+            ReactionType::Emoji(emoji) => emoji.clone(),
+            ReactionType::CustomEmoji(_) => "Custom emoji".to_owned(),
+            ReactionType::Paid => "⭐".to_owned(),
+        }
+    }
+
+    pub fn custom_emoji_id(&self) -> Option<i64> {
+        match self {
+            ReactionType::CustomEmoji(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageReaction {
+    pub reaction_type: ReactionType,
+    pub total_count: i64,
+    pub is_chosen: bool,
+}
+
+impl MessageReaction {
+    pub(crate) fn parse(v: &Value) -> Option<MessageReaction> {
+        Some(MessageReaction {
+            reaction_type: ReactionType::parse(&v["type"])?,
+            total_count: v["total_count"].as_i64().unwrap_or(0),
+            is_chosen: v["is_chosen"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+/// One item returned by `getMessageAvailableReactions`. `label` is the
+/// actual Unicode emoji, or the custom sticker's emoji alternative resolved
+/// through `getCustomEmojiStickers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableReaction {
+    pub reaction_type: ReactionType,
+    pub label: String,
+    pub needs_premium: bool,
+}
+
+impl AvailableReaction {
+    fn parse(v: &Value) -> Option<AvailableReaction> {
+        let reaction_type = ReactionType::parse(&v["type"])?;
+        Some(AvailableReaction {
+            label: reaction_type.fallback_label(),
+            reaction_type,
+            needs_premium: v["needs_premium"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+/// Merges TDLib's top/recent/popular groups in display order, removing
+/// duplicates. Paid reactions use a separate Stars confirmation flow and
+/// aren't returned by this ordinary emoji picker.
+pub fn parse_available_reactions(v: &Value) -> Vec<AvailableReaction> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for group in ["top_reactions", "recent_reactions", "popular_reactions"] {
+        let Some(items) = v[group].as_array() else {
+            continue;
+        };
+        for item in items {
+            let Some(reaction) = AvailableReaction::parse(item) else {
+                continue;
+            };
+            if matches!(reaction.reaction_type, ReactionType::Paid)
+                || !seen.insert(reaction.reaction_type.clone())
+            {
+                continue;
+            }
+            out.push(reaction);
+        }
+    }
+    out
+}
+
 /// A TDLib file as the UI needs it. Files are identified by `id`; the local
 /// path is only meaningful once `is_downloading_completed` is set, and even
 /// then must be re-verified before use (`subsystem-media-files.md`).
@@ -354,6 +1159,16 @@ pub struct FileRef {
     pub local_path: String,
     pub is_downloading_completed: bool,
     pub downloaded_size: i64,
+}
+
+/// Progressive chat/profile picture sources. Unigram opens the gallery with
+/// the embedded minithumbnail or small file and swaps in `big` when ready;
+/// keeping the three together prevents the UI from blocking on full size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPhoto {
+    pub small: FileRef,
+    pub big: FileRef,
+    pub minithumbnail: Vec<u8>,
 }
 
 impl FileRef {
@@ -416,6 +1231,106 @@ impl MediaKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollOption {
+    pub text: String,
+    pub voter_count: i64,
+    pub vote_percentage: i64,
+    pub is_chosen: bool,
+    pub is_being_chosen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollKind {
+    Regular,
+    Quiz {
+        correct_option_ids: Vec<i32>,
+        explanation: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub options: Vec<PollOption>,
+    pub total_voter_count: i64,
+    pub can_see_results: bool,
+    pub is_anonymous: bool,
+    pub allows_multiple_answers: bool,
+    pub allows_revoting: bool,
+    pub is_closed: bool,
+    /// Empty means voting is permitted. Otherwise this is ready to expose as
+    /// an accessible status rather than leaving a disabled button unexplained.
+    pub vote_restriction: String,
+    pub kind: PollKind,
+}
+
+impl Poll {
+    pub fn parse(v: &Value) -> Self {
+        let kind = if v["type"]["@type"] == "pollTypeQuiz" {
+            PollKind::Quiz {
+                correct_option_ids: v["type"]["correct_option_ids"]
+                    .as_array()
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(Value::as_i64)
+                            .map(|id| id as i32)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                explanation: v["type"]["explanation"]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            }
+        } else {
+            PollKind::Regular
+        };
+        let vote_restriction = match v["vote_restriction_reason"]["@type"].as_str().unwrap_or("") {
+            "pollVoteRestrictionReasonClosed" => "This poll is closed",
+            "pollVoteRestrictionReasonYetUnsent" => "Send the poll before voting",
+            "pollVoteRestrictionReasonScheduled" => "Voting opens after the poll is sent",
+            "pollVoteRestrictionReasonCountryRestricted" => "Voting is unavailable in your country",
+            "pollVoteRestrictionReasonMembershipRequired" => "Join the group before voting",
+            "pollVoteRestrictionReasonOther" => "Voting is unavailable",
+            _ => "",
+        }
+        .to_owned();
+        Self {
+            id: i64_field(v, "id"),
+            question: v["question"]["text"].as_str().unwrap_or("").to_owned(),
+            options: v["options"]
+                .as_array()
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(|option| PollOption {
+                            text: option["text"]["text"].as_str().unwrap_or("").to_owned(),
+                            voter_count: option["voter_count"].as_i64().unwrap_or(0),
+                            vote_percentage: option["vote_percentage"].as_i64().unwrap_or(0),
+                            is_chosen: option["is_chosen"].as_bool().unwrap_or(false),
+                            is_being_chosen: option["is_being_chosen"].as_bool().unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            total_voter_count: v["total_voter_count"].as_i64().unwrap_or(0),
+            can_see_results: v["can_see_results"].as_bool().unwrap_or(false),
+            is_anonymous: v["is_anonymous"].as_bool().unwrap_or(false),
+            allows_multiple_answers: v["allows_multiple_answers"].as_bool().unwrap_or(false),
+            allows_revoting: v["allows_revoting"].as_bool().unwrap_or(false),
+            is_closed: v["is_closed"].as_bool().unwrap_or(false),
+            vote_restriction,
+            kind,
+        }
+    }
+
+    pub fn can_vote(&self) -> bool {
+        !self.is_closed && self.vote_restriction.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageContent {
     Text(FormattedText),
@@ -461,6 +1376,7 @@ pub enum MessageContent {
     Sticker {
         emoji: String,
     },
+    Poll(Poll),
     /// Any content this milestone does not render. `kind` is a human label
     /// derived from the TDLib constructor ("Poll", "Contact"…), `caption` the
     /// attached caption text when present.
@@ -526,6 +1442,7 @@ impl MessageContent {
             "messageSticker" => MessageContent::Sticker {
                 emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
             },
+            "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageUnsupported" => MessageContent::Unsupported,
             _ if is_service_content(type_name) => MessageContent::Service(service_text(v)),
             other => MessageContent::Other {
@@ -762,6 +1679,197 @@ pub struct Message {
     /// constructor name for the summary layer.
     pub content_type: String,
     pub forward_origin: Option<String>,
+    /// Reactions are deliberately kept out of the row narration. The GTK
+    /// layer exposes them as a separate list reached with Tab.
+    pub reactions: Vec<MessageReaction>,
+    /// A bot's menu attached to this message. Kept out of the row narration
+    /// for the same reason reactions are, and exposed as its own focus
+    /// region.
+    pub reply_markup: ReplyMarkup,
+}
+
+/// What activating one button of a bot menu does. Only the kinds this client
+/// can honour are modelled; anything else keeps its TDLib constructor name so
+/// the surface can say *what* it cannot do rather than failing silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ButtonAction {
+    /// Opens a web address. `inlineKeyboardButtonTypeWebApp` lands here too:
+    /// a mini app is a URL, and a browser is a better answer than nothing.
+    Url(String),
+    /// Answers the bot with an opaque payload (`getCallbackQueryAnswer`).
+    /// `data` stays base64 exactly as TDLib gave it.
+    Callback(String),
+    /// Copies text to the clipboard, no round trip.
+    Copy(String),
+    /// Opens a user's chat.
+    User(UserId),
+    /// Sends this text as an ordinary message: what a *reply* keyboard button
+    /// does, and what makes those keyboards work at all.
+    SendText(String),
+    /// Recognised but not actionable here; carries the constructor name.
+    Unsupported(String),
+}
+
+/// What a bot said in reply to a pressed callback button. Either field can
+/// be empty: many buttons answer by editing the message instead, and the
+/// press is then confirmed only by the message changing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallbackAnswer {
+    pub text: String,
+    /// A web address the bot wants opened instead of shown.
+    pub url: String,
+}
+
+/// One button of a bot menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuButton {
+    pub text: String,
+    pub action: ButtonAction,
+}
+
+/// A bot menu, in TDLib's two flavours.
+///
+/// `Inline` hangs off one message and is the common "press a button on this
+/// post" menu. `Keyboard` replaces the user's keyboard for the whole chat and
+/// stays until the bot removes it — its buttons just send their own text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReplyMarkup {
+    #[default]
+    None,
+    Inline(Vec<MenuButton>),
+    Keyboard {
+        buttons: Vec<MenuButton>,
+        /// What the bot suggests the message box is for, if anything.
+        placeholder: String,
+        /// The menu is meant to disappear after one press.
+        one_time: bool,
+    },
+}
+
+impl ReplyMarkup {
+    pub fn buttons(&self) -> &[MenuButton] {
+        match self {
+            ReplyMarkup::None => &[],
+            ReplyMarkup::Inline(buttons) => buttons,
+            ReplyMarkup::Keyboard { buttons, .. } => buttons,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buttons().is_empty()
+    }
+
+    /// Parses `ReplyMarkup`, flattening the rows.
+    ///
+    /// The grid is a visual layout; a screen reader reads one bounded list,
+    /// and preserving empty rows would only add silence to it. Order is
+    /// left-to-right, top-to-bottom — the order the buttons are read in.
+    pub fn parse(v: &Value) -> ReplyMarkup {
+        let rows = |key: &str| -> Vec<Value> {
+            v[key]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row.as_array())
+                        .flatten()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        match v["@type"].as_str().unwrap_or("") {
+            "replyMarkupInlineKeyboard" => ReplyMarkup::Inline(
+                rows("rows")
+                    .iter()
+                    .filter_map(parse_inline_button)
+                    .collect(),
+            ),
+            "replyMarkupShowKeyboard" => ReplyMarkup::Keyboard {
+                buttons: rows("rows")
+                    .iter()
+                    .filter_map(parse_keyboard_button)
+                    .collect(),
+                placeholder: v["input_field_placeholder"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                one_time: v["one_time"].as_bool().unwrap_or(false),
+            },
+            // `replyMarkupRemoveKeyboard` and `replyMarkupForceReply` carry no
+            // buttons; both mean "there is no menu here".
+            _ => ReplyMarkup::None,
+        }
+    }
+}
+
+fn button_text(v: &Value) -> Option<String> {
+    let text = v["text"].as_str().unwrap_or("").trim().to_owned();
+    // A nameless button cannot be announced, so it cannot be offered.
+    (!text.is_empty()).then_some(text)
+}
+
+fn parse_inline_button(v: &Value) -> Option<MenuButton> {
+    let text = button_text(v)?;
+    let kind = v["type"]["@type"].as_str().unwrap_or("");
+    let action = match kind {
+        "inlineKeyboardButtonTypeUrl"
+        | "inlineKeyboardButtonTypeLoginUrl"
+        | "inlineKeyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
+            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+            _ => ButtonAction::Unsupported(kind.to_owned()),
+        },
+        // `data` is a `bytes` field, which the JSON interface base64-encodes
+        // on the way out and base64-decodes on the way back in, so the string
+        // is passed through untouched. An *empty* one would decode to nothing
+        // and the server would reject the press, so it is refused here with a
+        // reason instead of being sent.
+        "inlineKeyboardButtonTypeCallback" | "inlineKeyboardButtonTypeCallbackWithPassword" => {
+            match v["type"]["data"].as_str() {
+                Some(data) if !data.is_empty() => ButtonAction::Callback(data.to_owned()),
+                _ => ButtonAction::Unsupported(kind.to_owned()),
+            }
+        }
+        "inlineKeyboardButtonTypeCopyText" => {
+            ButtonAction::Copy(v["type"]["text"].as_str().unwrap_or("").to_owned())
+        }
+        "inlineKeyboardButtonTypeUser" => match v["type"]["user_id"].as_i64() {
+            Some(user_id) if user_id != 0 => ButtonAction::User(user_id),
+            _ => ButtonAction::Unsupported(kind.to_owned()),
+        },
+        other => ButtonAction::Unsupported(other.to_owned()),
+    };
+    Some(MenuButton { text, action })
+}
+
+fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
+    let text = button_text(v)?;
+    let kind = v["type"]["@type"].as_str().unwrap_or("");
+    let action = match kind {
+        // The ordinary case, and the only one that needs no extra permission
+        // dialog: pressing the button sends its own label.
+        "keyboardButtonTypeText" => ButtonAction::SendText(text.clone()),
+        "keyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
+            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+            _ => ButtonAction::Unsupported(kind.to_owned()),
+        },
+        other => ButtonAction::Unsupported(other.to_owned()),
+    };
+    Some(MenuButton { text, action })
+}
+
+/// Opaque pagination marker for one in-chat message search. Ordinary chats
+/// use a message id while secret chats use TDLib's string offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMessageSearchOffset {
+    MessageId(MessageId),
+    Secret(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessageSearchPage {
+    pub total_count: i64,
+    pub messages: Vec<Message>,
+    pub next: Option<ChatMessageSearchOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -816,6 +1924,23 @@ impl Message {
             is_service: is_service_content(&content_type),
             content_type,
             forward_origin,
+            reactions: v["interaction_info"]["reactions"]["reactions"]
+                .as_array()
+                .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
+                .unwrap_or_default(),
+            reply_markup: ReplyMarkup::parse(&v["reply_markup"]),
+        }
+    }
+
+    /// The message's own formatted text, when it has one.
+    ///
+    /// Only `messageText` carries entities in this model — captions are
+    /// stored as plain strings — so a link inside a photo caption is not
+    /// reachable yet.
+    pub fn formatted_text(&self) -> Option<&FormattedText> {
+        match &self.content {
+            MessageContent::Text(text) => Some(text),
+            _ => None,
         }
     }
 
@@ -927,6 +2052,89 @@ impl MessageProperties {
 }
 
 #[cfg(test)]
+mod reply_markup_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn callback(text: &str, data: Value) -> Value {
+        json!({
+            "text": text,
+            "type": {"@type": "inlineKeyboardButtonTypeCallback", "data": data},
+        })
+    }
+
+    /// The grid is a visual layout; a screen reader reads one list, so the
+    /// rows are flattened in reading order and empty rows disappear.
+    #[test]
+    fn an_inline_keyboard_is_flattened_in_reading_order() {
+        let markup = ReplyMarkup::parse(&json!({
+            "@type": "replyMarkupInlineKeyboard",
+            "rows": [
+                [callback("One", json!("ZGF0YTE=")), callback("Two", json!("ZGF0YTI="))],
+                [],
+                [callback("Three", json!("ZGF0YTM="))],
+            ],
+        }));
+        let texts: Vec<&str> = markup.buttons().iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["One", "Two", "Three"]);
+        assert_eq!(
+            markup.buttons()[0].action,
+            ButtonAction::Callback("ZGF0YTE=".into())
+        );
+    }
+
+    /// An empty payload decodes to nothing and the server rejects the press
+    /// with `DATA_INVALID`, so it never leaves the client.
+    #[test]
+    fn a_callback_button_with_no_payload_is_not_pressable() {
+        for data in [json!(""), Value::Null, json!(7)] {
+            let markup = ReplyMarkup::parse(&json!({
+                "@type": "replyMarkupInlineKeyboard",
+                "rows": [[callback("Broken", data)]],
+            }));
+            assert!(matches!(
+                markup.buttons()[0].action,
+                ButtonAction::Unsupported(_)
+            ));
+        }
+    }
+
+    /// A reply-keyboard button sends its own label; that is the whole of what
+    /// those keyboards do.
+    #[test]
+    fn a_reply_keyboard_button_sends_its_text() {
+        let markup = ReplyMarkup::parse(&json!({
+            "@type": "replyMarkupShowKeyboard",
+            "rows": [[{"text": "Balance", "type": {"@type": "keyboardButtonTypeText"}}]],
+            "one_time": true,
+            "input_field_placeholder": "Choose",
+        }));
+        assert_eq!(
+            markup.buttons()[0].action,
+            ButtonAction::SendText("Balance".into())
+        );
+        assert!(matches!(
+            markup,
+            ReplyMarkup::Keyboard { one_time: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_nameless_button_is_dropped_and_other_markups_carry_no_menu() {
+        let markup = ReplyMarkup::parse(&json!({
+            "@type": "replyMarkupInlineKeyboard",
+            "rows": [[callback("  ", json!("ZGF0YQ=="))]],
+        }));
+        assert!(markup.is_empty());
+        assert_eq!(
+            ReplyMarkup::parse(&json!({"@type": "replyMarkupRemoveKeyboard"})),
+            ReplyMarkup::None
+        );
+        assert_eq!(ReplyMarkup::parse(&Value::Null), ReplyMarkup::None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -962,6 +2170,78 @@ mod tests {
     }
 
     #[test]
+    fn parses_email_and_recovery_auth_details() {
+        let email = serde_json::json!({
+            "@type": "authorizationStateWaitEmailCode",
+            "allow_apple_id": true,
+            "allow_google_id": false,
+            "code_info": {"email_address_pattern": "a***@example.com", "length": 6}
+        });
+        assert_eq!(
+            AuthState::parse(&email),
+            AuthState::WaitEmailCode {
+                pattern: "a***@example.com".into(),
+                length: 6,
+                allow_apple_id: true,
+                allow_google_id: false,
+            }
+        );
+
+        let password = serde_json::json!({
+            "@type": "authorizationStateWaitPassword",
+            "password_hint": "three words",
+            "has_recovery_email_address": true,
+            "recovery_email_address_pattern": "a***@example.com"
+        });
+        assert_eq!(
+            AuthState::parse(&password),
+            AuthState::WaitPassword {
+                hint: "three words".into(),
+                has_recovery_email_address: true,
+                recovery_pattern: "a***@example.com".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn chat_parses_progressive_profile_photo_sources() {
+        let chat = Chat::parse(&serde_json::json!({
+            "id": 42,
+            "title": "Alice",
+            "type": {"@type": "chatTypePrivate", "user_id": 9},
+            "photo": {
+                "@type": "chatPhotoInfo",
+                "small": {
+                    "id": 76,
+                    "size": 20,
+                    "local": {
+                        "path": "",
+                        "is_downloading_completed": false
+                    }
+                },
+                "big": {
+                    "id": 77,
+                    "size": 200,
+                    "local": {
+                        "path": "/cache/profile.jpg",
+                        "is_downloading_completed": true
+                    }
+                },
+                "minithumbnail": {
+                    "width": 8,
+                    "height": 8,
+                    "data": "Zm9v"
+                }
+            }
+        }));
+        let photo = chat.photo.expect("chat has a profile photo");
+        assert_eq!(photo.small.id, 76);
+        assert_eq!(photo.big.id, 77);
+        assert_eq!(photo.big.ready_path(), Some("/cache/profile.jpg"));
+        assert_eq!(photo.minithumbnail, b"foo");
+    }
+
+    #[test]
     fn unknown_auth_state_is_tolerated() {
         let v = serde_json::json!({"@type": "authorizationStateFuture"});
         assert!(matches!(AuthState::parse(&v), AuthState::Unknown(_)));
@@ -992,15 +2272,41 @@ mod tests {
     }
 
     #[test]
-    fn message_content_fallbacks() {
-        let poll = serde_json::json!({"@type": "messagePoll", "caption": {"text": "hi"}});
-        assert_eq!(
-            MessageContent::parse(&poll),
-            MessageContent::Other {
-                kind: "Poll".into(),
-                caption: "hi".into()
+    fn polls_are_typed_and_unknown_content_still_falls_back() {
+        let poll = serde_json::json!({
+            "@type": "messagePoll",
+            "poll": {
+                "id": "77",
+                "question": {"text": "Tea?"},
+                "options": [{
+                    "text": {"text": "Yes"},
+                    "voter_count": 3,
+                    "vote_percentage": 75,
+                    "is_chosen": true,
+                    "is_being_chosen": false
+                }],
+                "total_voter_count": 4,
+                "can_see_results": true,
+                "is_anonymous": true,
+                "allows_multiple_answers": false,
+                "allows_revoting": true,
+                "is_closed": false,
+                "type": {"@type": "pollTypeRegular"}
             }
-        );
+        });
+        let MessageContent::Poll(poll) = MessageContent::parse(&poll) else {
+            panic!("poll wasn't typed");
+        };
+        assert_eq!(poll.id, 77);
+        assert_eq!(poll.question, "Tea?");
+        assert_eq!(poll.options[0].text, "Yes");
+        assert!(poll.options[0].is_chosen);
+
+        let unknown = serde_json::json!({"@type": "messageFutureAttachment"});
+        assert!(matches!(
+            MessageContent::parse(&unknown),
+            MessageContent::Other { .. }
+        ));
         let unsupported = serde_json::json!({"@type": "messageUnsupported"});
         assert_eq!(
             MessageContent::parse(&unsupported),
@@ -1088,5 +2394,131 @@ mod tests {
         };
         let parsed = Draft::parse(&d.to_json());
         assert_eq!(parsed, d);
+    }
+
+    #[test]
+    fn reactions_parse_and_available_groups_are_deduplicated() {
+        let message = Message::parse(&serde_json::json!({
+            "id": 4,
+            "chat_id": 2,
+            "content": {"@type": "messageText", "text": {"text": "hi"}},
+            "interaction_info": {"reactions": {"reactions": [
+                {"type": {"@type": "reactionTypeEmoji", "emoji": "👍"},
+                 "total_count": 3, "is_chosen": true}
+            ]}}
+        }));
+        assert_eq!(
+            message.reactions,
+            vec![MessageReaction {
+                reaction_type: ReactionType::Emoji("👍".into()),
+                total_count: 3,
+                is_chosen: true,
+            }]
+        );
+
+        let available = parse_available_reactions(&serde_json::json!({
+            "top_reactions": [
+                {"type": {"@type": "reactionTypeEmoji", "emoji": "👍"}, "needs_premium": false},
+                {"type": {"@type": "reactionTypeCustomEmoji", "custom_emoji_id": "99"}, "needs_premium": true}
+            ],
+            "recent_reactions": [
+                {"type": {"@type": "reactionTypeEmoji", "emoji": "👍"}, "needs_premium": false}
+            ],
+            "popular_reactions": [
+                {"type": {"@type": "reactionTypePaid"}, "needs_premium": false}
+            ]
+        }));
+        assert_eq!(available.len(), 2);
+        assert_eq!(available[1].reaction_type, ReactionType::CustomEmoji(99));
+    }
+
+    #[test]
+    fn private_call_ready_state_preserves_media_inputs() {
+        let call = Call::parse(&serde_json::json!({
+            "id": 17,
+            "unique_id": "9001",
+            "user_id": 42,
+            "is_outgoing": true,
+            "is_video": true,
+            "state": {
+                "@type": "callStateReady",
+                "protocol": {
+                    "udp_p2p": true,
+                    "udp_reflector": true,
+                    "min_layer": 65,
+                    "max_layer": 92,
+                    "library_versions": ["9.0.0"]
+                },
+                "servers": [{
+                    "id": "8",
+                    "ip_address": "149.154.167.40",
+                    "ipv6_address": "",
+                    "port": 443,
+                    "type": {
+                        "@type": "callServerTypeTelegramReflector",
+                        "peer_tag": "Zm9v",
+                        "is_tcp": false
+                    }
+                }],
+                "config": "{}",
+                "encryption_key": "AQID",
+                "emojis": ["☎️", "🐈"],
+                "allow_p2p": true,
+                "custom_parameters": "{}"
+            }
+        }));
+        assert_eq!(call.id, 17);
+        assert_eq!(call.unique_id, 9001);
+        let CallState::Ready {
+            protocol,
+            servers,
+            encryption_key,
+            allow_p2p,
+            ..
+        } = call.state
+        else {
+            panic!("call should be ready");
+        };
+        assert_eq!(protocol.library_versions, vec!["9.0.0"]);
+        assert_eq!(encryption_key, vec![1, 2, 3]);
+        assert!(allow_p2p);
+        assert!(matches!(
+            &servers[0].kind,
+            CallServerType::TelegramReflector { peer_tag, .. } if peer_tag == b"foo"
+        ));
+    }
+
+    #[test]
+    fn users_keep_active_usernames_and_coarse_presence() {
+        let user = User::parse(&serde_json::json!({
+            "id": 42,
+            "first_name": "Alice",
+            "last_name": "Ng",
+            "usernames": {"active_usernames": ["alice", "alice_work"]},
+            "status": {"@type": "userStatusRecently"},
+            "type": {"@type": "userTypeRegular"}
+        }));
+        assert_eq!(user.usernames, vec!["alice", "alice_work"]);
+        assert_eq!(user.presence, UserPresence::Recently);
+        assert!(!user.is_online);
+    }
+
+    #[test]
+    fn all_supported_chat_actions_are_typed() {
+        assert_eq!(
+            ChatActionKind::parse(&serde_json::json!({"@type": "chatActionTyping"})),
+            Some(ChatActionKind::Typing)
+        );
+        assert_eq!(
+            ChatActionKind::parse(&serde_json::json!({
+                "@type": "chatActionWatchingAnimations",
+                "emoji": "😀"
+            })),
+            Some(ChatActionKind::WatchingAnimations("😀".into()))
+        );
+        assert_eq!(
+            ChatActionKind::parse(&serde_json::json!({"@type": "chatActionCancel"})),
+            None
+        );
     }
 }

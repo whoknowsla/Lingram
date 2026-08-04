@@ -9,12 +9,14 @@
 //! `messageProperties` are derived from `messageProperties` here too, never
 //! hardcoded.
 
-use crate::types::{MediaKind, MessageProperties, SendingState};
+use crate::permissions::AttachRights;
+use crate::types::{ChatListKey, MediaKind, MessageProperties, SendingState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageAction {
     Reply,
     Edit,
+    React,
     /// Jump to the message this one replies to.
     ShowOriginal,
     Pin,
@@ -27,9 +29,70 @@ pub enum MessageAction {
     CopyLink,
     /// Open the attached photo/video/voice note in the viewer.
     OpenMedia(MediaKind),
+    /// Open the poll's accessible option list and voting controls.
+    OpenPoll,
     SaveMedia,
     /// Retry a failed send.
     Retry,
+}
+
+/// What the Attach menu offers. Named for what the user is doing, not for
+/// the TDLib content type: "File" rather than "Document", because the file
+/// manager the entry opens says "file" too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachAction {
+    Photo,
+    File,
+    Poll,
+}
+
+/// Opens the Attach menu from anywhere in an open conversation. Declared
+/// here, beside the menu it opens, for the same reason the message
+/// accelerators are: a shortcut that drifts from its menu entry teaches the
+/// user something untrue.
+pub const ATTACH_ACCELERATOR: &str = "<Control><Shift>a";
+
+impl AttachAction {
+    /// Stable name used as the `GAction` name and in tests.
+    pub fn id(self) -> &'static str {
+        match self {
+            AttachAction::Photo => "attach-photo",
+            AttachAction::File => "attach-file",
+            AttachAction::Poll => "attach-poll",
+        }
+    }
+
+    /// The ellipsis is load-bearing: every one of these opens something else
+    /// before anything is sent.
+    pub fn label(self) -> &'static str {
+        match self {
+            AttachAction::Photo => "Photo\u{2026}",
+            AttachAction::File => "File\u{2026}",
+            AttachAction::Poll => "Create a poll\u{2026}",
+        }
+    }
+}
+
+/// The Attach menu for a chat, in Unigram's order (photo, then file, then
+/// poll — `ChatView.xaml.cs:2027-2051`).
+///
+/// The separator marks the change of kind: everything above it attaches a
+/// file that already exists, below it composes something new.
+pub fn attach_menu(rights: AttachRights) -> Vec<MenuEntry<AttachAction>> {
+    let mut items = Vec::new();
+    if rights.photo {
+        items.push(MenuEntry::Item(AttachAction::Photo));
+    }
+    if rights.document {
+        items.push(MenuEntry::Item(AttachAction::File));
+    }
+    if rights.poll {
+        if !items.is_empty() {
+            items.push(MenuEntry::Separator);
+        }
+        items.push(MenuEntry::Item(AttachAction::Poll));
+    }
+    items
 }
 
 /// Selection-mode actions ("delete all", "forward all").
@@ -39,6 +102,19 @@ pub enum SelectionAction {
     DeleteAll,
     CopyAll,
     ClearSelection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAction {
+    Archive,
+    Unarchive,
+    Pin,
+    Unpin,
+    Mute,
+    Unmute,
+    MarkRead,
+    MarkUnread,
+    Delete,
 }
 
 /// One line of a rendered menu.
@@ -54,6 +130,7 @@ impl MessageAction {
         match self {
             MessageAction::Reply => "reply",
             MessageAction::Edit => "edit",
+            MessageAction::React => "react",
             MessageAction::ShowOriginal => "show-original",
             MessageAction::Pin => "pin",
             MessageAction::Unpin => "unpin",
@@ -63,6 +140,7 @@ impl MessageAction {
             MessageAction::Copy => "copy",
             MessageAction::CopyLink => "copy-link",
             MessageAction::OpenMedia(_) => "open-media",
+            MessageAction::OpenPoll => "open-poll",
             MessageAction::SaveMedia => "save-media",
             MessageAction::Retry => "retry",
         }
@@ -72,6 +150,7 @@ impl MessageAction {
         match self {
             MessageAction::Reply => "Reply".to_owned(),
             MessageAction::Edit => "Edit".to_owned(),
+            MessageAction::React => "React".to_owned(),
             MessageAction::ShowOriginal => "Go to the original message".to_owned(),
             MessageAction::Pin => "Pin".to_owned(),
             MessageAction::Unpin => "Unpin".to_owned(),
@@ -81,6 +160,7 @@ impl MessageAction {
             MessageAction::Copy => "Copy text".to_owned(),
             MessageAction::CopyLink => "Copy link".to_owned(),
             MessageAction::OpenMedia(kind) => kind.open_label().to_owned(),
+            MessageAction::OpenPoll => "Open poll".to_owned(),
             MessageAction::SaveMedia => "Save as…".to_owned(),
             MessageAction::Retry => "Try sending again".to_owned(),
         }
@@ -96,7 +176,7 @@ impl MessageAction {
             MessageAction::Copy => Some("<Control>c"),
             MessageAction::Forward => Some("f"),
             MessageAction::Select => Some("space"),
-            MessageAction::OpenMedia(_) => Some("Return"),
+            MessageAction::OpenMedia(_) | MessageAction::OpenPoll => Some("Return"),
             MessageAction::SaveMedia => Some("<Control>s"),
             MessageAction::Retry => Some("F5"),
             _ => None,
@@ -105,6 +185,40 @@ impl MessageAction {
 
     pub fn is_destructive(self) -> bool {
         matches!(self, MessageAction::Delete)
+    }
+}
+
+impl ChatAction {
+    pub fn id(self) -> &'static str {
+        match self {
+            ChatAction::Archive => "archive",
+            ChatAction::Unarchive => "unarchive",
+            ChatAction::Pin => "pin",
+            ChatAction::Unpin => "unpin",
+            ChatAction::Mute => "mute",
+            ChatAction::Unmute => "unmute",
+            ChatAction::MarkRead => "mark-read",
+            ChatAction::MarkUnread => "mark-unread",
+            ChatAction::Delete => "delete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatAction::Archive => "Archive",
+            ChatAction::Unarchive => "Unarchive",
+            ChatAction::Pin => "Pin to top",
+            ChatAction::Unpin => "Unpin from top",
+            ChatAction::Mute => "Mute notifications",
+            ChatAction::Unmute => "Unmute notifications",
+            ChatAction::MarkRead => "Mark as read",
+            ChatAction::MarkUnread => "Mark as unread",
+            ChatAction::Delete => "Delete chat",
+        }
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(self, ChatAction::Delete)
     }
 }
 
@@ -146,8 +260,21 @@ pub struct MessageContext {
     /// different TDLib call and is out of scope here.
     pub has_caption: bool,
     pub media: Option<MediaKind>,
+    pub has_poll: bool,
     pub has_reply_target: bool,
     pub sending_state: Option<SendingState>,
+    /// True only when `getMessageAvailableReactions` returned at least one
+    /// reaction this account can send.
+    pub can_react: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChatContext {
+    pub list: ChatListKey,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub is_unread: bool,
+    pub can_delete: bool,
 }
 
 /// What the selection as a whole allows.
@@ -171,6 +298,9 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     if context.properties.can_be_edited && context.has_text {
         compose.push(MessageAction::Edit);
     }
+    if context.can_react {
+        compose.push(MessageAction::React);
+    }
     if context.has_reply_target {
         compose.push(MessageAction::ShowOriginal);
     }
@@ -179,6 +309,9 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     // Media group, first among the "do something with it" actions because
     // opening is what the user came for on a photo or a voice message.
     let mut media = Vec::new();
+    if context.has_poll {
+        media.push(MessageAction::OpenPoll);
+    }
     if let Some(kind) = context.media {
         media.push(MessageAction::OpenMedia(kind));
         if context.properties.can_be_saved {
@@ -219,6 +352,49 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     groups.push(copy);
 
     flatten(groups)
+}
+
+/// Context menu for a focused chat row. The current list decides whether
+/// the move action says Archive or Unarchive; all remaining state comes from
+/// TDLib's chat snapshot.
+pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
+    let move_and_pin = match context.list {
+        ChatListKey::Main => vec![
+            ChatAction::Archive,
+            if context.is_pinned {
+                ChatAction::Unpin
+            } else {
+                ChatAction::Pin
+            },
+        ],
+        ChatListKey::Archive => vec![
+            ChatAction::Unarchive,
+            if context.is_pinned {
+                ChatAction::Unpin
+            } else {
+                ChatAction::Pin
+            },
+        ],
+        ChatListKey::Folder(_) => vec![if context.is_pinned {
+            ChatAction::Unpin
+        } else {
+            ChatAction::Pin
+        }],
+    };
+    let state = vec![
+        if context.is_muted {
+            ChatAction::Unmute
+        } else {
+            ChatAction::Mute
+        },
+        if context.is_unread {
+            ChatAction::MarkRead
+        } else {
+            ChatAction::MarkUnread
+        },
+    ];
+    let delete = context.can_delete.then_some(ChatAction::Delete);
+    flatten(vec![move_and_pin, state, delete.into_iter().collect()])
 }
 
 /// Menu shown while messages are selected. Every entry is counted ("Forward
@@ -406,5 +582,95 @@ mod tests {
     #[test]
     fn empty_selection_has_no_menu() {
         assert!(selection_menu(&SelectionContext::default()).is_empty());
+    }
+
+    #[test]
+    fn react_is_offered_only_after_tdlib_returns_available_reactions() {
+        let mut context = MessageContext::default();
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::React));
+        context.can_react = true;
+        assert!(items(&message_menu(&context)).contains(&MessageAction::React));
+    }
+
+    #[test]
+    fn chat_menu_reflects_list_and_server_state() {
+        let menu = chat_menu(&ChatContext {
+            list: ChatListKey::Archive,
+            is_pinned: true,
+            is_muted: true,
+            is_unread: false,
+            can_delete: true,
+        });
+        assert_eq!(
+            items(&menu),
+            vec![
+                ChatAction::Unarchive,
+                ChatAction::Unpin,
+                ChatAction::Unmute,
+                ChatAction::MarkUnread,
+                ChatAction::Delete,
+            ]
+        );
+        assert!(ChatAction::Delete.is_destructive());
+    }
+
+    // -- Attach ----------------------------------------------------------
+
+    #[test]
+    fn the_attach_menu_lists_only_what_the_chat_allows() {
+        let all = AttachRights {
+            photo: true,
+            document: true,
+            poll: true,
+        };
+        assert_eq!(
+            attach_menu(all),
+            vec![
+                MenuEntry::Item(AttachAction::Photo),
+                MenuEntry::Item(AttachAction::File),
+                MenuEntry::Separator,
+                MenuEntry::Item(AttachAction::Poll),
+            ]
+        );
+
+        let files_only = AttachRights {
+            photo: false,
+            document: true,
+            poll: false,
+        };
+        assert_eq!(
+            attach_menu(files_only),
+            vec![MenuEntry::Item(AttachAction::File)]
+        );
+    }
+
+    /// A menu that would open with a separator on top has no separator: the
+    /// rule is "separate two groups", not "always emit one".
+    #[test]
+    fn a_poll_only_menu_has_no_leading_separator() {
+        let poll_only = AttachRights {
+            photo: false,
+            document: false,
+            poll: true,
+        };
+        assert_eq!(
+            attach_menu(poll_only),
+            vec![MenuEntry::Item(AttachAction::Poll)]
+        );
+    }
+
+    /// Nothing allowed means no menu at all, which is what tells the shell
+    /// not to show the button and not to make it a tab stop.
+    #[test]
+    fn no_rights_means_no_menu() {
+        assert!(attach_menu(AttachRights::default()).is_empty());
+        assert!(!AttachRights::default().any());
+    }
+
+    #[test]
+    fn attach_action_ids_are_distinct() {
+        let ids =
+            [AttachAction::Photo, AttachAction::File, AttachAction::Poll].map(AttachAction::id);
+        assert_eq!(ids.len(), std::collections::HashSet::from(ids).len());
     }
 }

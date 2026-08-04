@@ -1,0 +1,351 @@
+//! Accessible poll reader and voting dialog.
+//!
+//! The options are one keyboard region: Up/Down move, Enter or Space chooses,
+//! and Tab leaves for Vote/Close. Rows are constructed with truthful radio or
+//! checkbox roles because GTK accessible roles cannot change at runtime.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use glib::clone;
+use tg_core::types::{ChatId, Message, MessageContent, Poll, PollKind};
+use tg_core::Session;
+
+use crate::announcer::{Announcer, Class};
+use crate::focus;
+
+pub fn present(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    parent: &gtk::Window,
+    chat_id: ChatId,
+    message: &Message,
+    on_close: Rc<dyn Fn()>,
+) {
+    let MessageContent::Poll(poll) = &message.content else {
+        return;
+    };
+    let message_id = message.id;
+    let poll = poll.clone();
+    let can_vote = poll.can_vote()
+        && (poll.allows_revoting || !poll.options.iter().any(|option| option.is_chosen));
+    let window = gtk::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Poll")
+        .default_width(520)
+        .default_height(560)
+        .build();
+    window.update_property(&[gtk::accessible::Property::Modal(true)]);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+    let heading = gtk::Label::builder()
+        .label(&poll.question)
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["title-3"])
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    content.append(&heading);
+
+    let status = gtk::Label::builder()
+        .label(poll_status(&poll, can_vote))
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    content.append(&status);
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label("Poll answers"),
+        gtk::accessible::Property::Description(if can_vote {
+            "Use Up and Down to move, Enter or Space to choose, then Tab to Vote"
+        } else {
+            "Use Up and Down to read the results, then Tab to Close"
+        }),
+    ]);
+
+    let selected = Rc::new(RefCell::new(
+        poll.options
+            .iter()
+            .enumerate()
+            .filter_map(|(index, option)| option.is_chosen.then_some(index as i32))
+            .collect::<BTreeSet<_>>(),
+    ));
+    let initial = selected.borrow().clone();
+    for (index, _) in poll.options.iter().enumerate() {
+        let row = if can_vote {
+            gtk::ListBoxRow::builder()
+                .accessible_role(if poll.allows_multiple_answers {
+                    gtk::AccessibleRole::Checkbox
+                } else {
+                    gtk::AccessibleRole::Radio
+                })
+                .build()
+        } else {
+            gtk::ListBoxRow::new()
+        };
+        row.set_widget_name(&format!("poll-option-{index}"));
+        let label = option_label(&poll, index, !can_vote);
+        row.update_property(&[gtk::accessible::Property::Label(&label)]);
+        if can_vote {
+            set_checked(&row, selected.borrow().contains(&(index as i32)));
+        }
+        let visual = gtk::Label::builder()
+            .label(&label)
+            .wrap(true)
+            .xalign(0.0)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        row.set_child(Some(&visual));
+        list.append(&row);
+    }
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    content.append(&scroller);
+
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .build();
+    let vote = gtk::Button::builder()
+        .label("Vote")
+        .css_classes(["suggested-action"])
+        .sensitive(false)
+        .visible(can_vote)
+        .build();
+    let close = gtk::Button::with_label("Close");
+    buttons.append(&close);
+    buttons.append(&vote);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+
+    list.connect_row_activated(clone!(
+        #[strong]
+        selected,
+        #[strong]
+        vote,
+        #[strong]
+        announcer,
+        #[strong]
+        list,
+        move |_, row| {
+            if !can_vote {
+                return;
+            }
+            let index = row.index();
+            let mut chosen = selected.borrow_mut();
+            if poll.allows_multiple_answers {
+                if !chosen.remove(&index) {
+                    chosen.insert(index);
+                }
+            } else {
+                chosen.clear();
+                chosen.insert(index);
+            }
+            refresh_checked_rows(&list, &chosen);
+            vote.set_sensitive(*chosen != initial);
+            let label = poll
+                .options
+                .get(index as usize)
+                .map(|option| option.text.as_str())
+                .unwrap_or("Answer");
+            let announcement = if chosen.contains(&index) {
+                format!("Selected {label}")
+            } else {
+                format!("Unselected {label}")
+            };
+            announcer.announce(Class::Info, &announcement);
+        }
+    ));
+
+    vote.connect_clicked(clone!(
+        #[strong]
+        session,
+        #[strong]
+        selected,
+        #[strong]
+        announcer,
+        #[strong]
+        window,
+        move |button| {
+            let option_ids: Vec<i32> = selected.borrow().iter().copied().collect();
+            button.set_sensitive(false);
+            let button = button.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let window = window.clone();
+            glib::spawn_future_local(async move {
+                match session
+                    .set_poll_answer(chat_id, message_id, &option_ids)
+                    .await
+                {
+                    Ok(()) => {
+                        announcer.announce(Class::Info, "Vote submitted");
+                        window.close();
+                    }
+                    Err(error) => {
+                        announcer.announce(Class::Urgent, &format!("Vote failed: {error}"));
+                        button.set_sensitive(true);
+                        button.grab_focus();
+                    }
+                }
+            });
+        }
+    ));
+    close.connect_clicked(clone!(
+        #[strong]
+        window,
+        move |_| window.close()
+    ));
+    window.connect_close_request(move |_| {
+        on_close();
+        glib::Propagation::Proceed
+    });
+
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let vote = vote.clone();
+            let close = close.clone();
+            move || {
+                Some(
+                    if vote.is_visible() {
+                        vote.clone()
+                    } else {
+                        close.clone()
+                    }
+                    .upcast(),
+                )
+            }
+        },
+        {
+            let close = close.clone();
+            move || Some(close.clone().upcast())
+        },
+    );
+    focus::ignore_horizontal_arrows(&list);
+    window.present();
+    focus::focus_list(&list);
+}
+
+fn poll_status(poll: &Poll, can_vote: bool) -> String {
+    let mut parts = vec![match &poll.kind {
+        PollKind::Quiz { .. } => "Quiz".to_owned(),
+        PollKind::Regular if poll.is_anonymous => "Anonymous poll".to_owned(),
+        PollKind::Regular => "Public poll".to_owned(),
+    }];
+    let noun = if poll.total_voter_count == 1 {
+        "vote"
+    } else {
+        "votes"
+    };
+    parts.push(format!("{} {noun}", poll.total_voter_count));
+    if poll.is_closed {
+        parts.push("Final results".to_owned());
+    } else if !poll.vote_restriction.is_empty() {
+        parts.push(poll.vote_restriction.clone());
+    } else if !can_vote {
+        parts.push("You already voted".to_owned());
+    }
+    parts.join(", ")
+}
+
+fn option_label(poll: &Poll, index: usize, include_choice_text: bool) -> String {
+    let option = &poll.options[index];
+    let mut parts = vec![option.text.clone()];
+    if poll.can_see_results || poll.is_closed || option.is_chosen {
+        parts.push(format!("{} percent", option.vote_percentage));
+        let noun = if option.voter_count == 1 {
+            "vote"
+        } else {
+            "votes"
+        };
+        parts.push(format!("{} {noun}", option.voter_count));
+    }
+    if option.is_chosen && include_choice_text {
+        parts.push("your choice".to_owned());
+    }
+    if let PollKind::Quiz {
+        correct_option_ids, ..
+    } = &poll.kind
+    {
+        if correct_option_ids.contains(&(index as i32)) {
+            parts.push("correct answer".to_owned());
+        }
+    }
+    parts.join(", ")
+}
+
+fn set_checked(row: &gtk::ListBoxRow, checked: bool) {
+    row.update_state(&[gtk::accessible::State::Checked(if checked {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    })]);
+}
+
+fn refresh_checked_rows(list: &gtk::ListBox, selected: &BTreeSet<i32>) {
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        set_checked(&row, selected.contains(&index));
+        index += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_core::types::PollOption;
+
+    fn poll() -> Poll {
+        Poll {
+            id: 1,
+            question: "Tea?".into(),
+            options: vec![PollOption {
+                text: "Yes".into(),
+                voter_count: 2,
+                vote_percentage: 100,
+                is_chosen: true,
+                is_being_chosen: false,
+            }],
+            total_voter_count: 2,
+            can_see_results: true,
+            is_anonymous: true,
+            allows_multiple_answers: false,
+            allows_revoting: true,
+            is_closed: false,
+            vote_restriction: String::new(),
+            kind: PollKind::Regular,
+        }
+    }
+
+    #[test]
+    fn option_narration_includes_result_and_selection() {
+        assert_eq!(
+            option_label(&poll(), 0, true),
+            "Yes, 100 percent, 2 votes, your choice"
+        );
+    }
+}

@@ -8,7 +8,7 @@ use glib::clone;
 use tg_core::account::{BlockedSender, PrivacyRule, PrivacySetting};
 
 use super::dialogs;
-use super::{button_row, category, on_expand, run, Ctx, DynamicRows};
+use super::{button_row, category, on_open, run, Ctx, DynamicRows};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -198,7 +198,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    on_expand(&row, reload);
+    on_open(&row, reload);
     row
 }
 

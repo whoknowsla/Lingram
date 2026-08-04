@@ -5,18 +5,30 @@
 //! primary input; TDLib errors are shown inline and announced assertively
 //! without moving focus.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use glib::clone;
 use gtk::prelude::*;
+use qrcode::{Color, QrCode};
 use tg_core::types::AuthState;
 use tg_core::{describe_auth_error, Session};
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
 
+/// The way out of an account that is being added. Without it the sign-in
+/// screen is a dead end: it replaces the whole shell, so the navigation menu
+/// that would switch back to the other account is not on screen.
+pub struct Cancel {
+    /// Names the account this returns to (`tg_summary::cancel_new_account_label`).
+    pub label: String,
+    pub run: Rc<dyn Fn()>,
+}
+
 pub struct AuthView {
-    pub root: gtk::Stack,
+    pub root: gtk::Widget,
 }
 
 struct Page {
@@ -66,7 +78,7 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
     )
 }
 
-pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
+pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cancel>) -> AuthView {
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let stack = gtk::Stack::builder()
@@ -82,6 +94,79 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         .build();
     phone_entry.update_property(&[gtk::accessible::Property::Label("Phone number")]);
     let (phone_page, phone_button) = page("Enter your phone number", &phone_entry, "Next");
+    let qr_choice_button = gtk::Button::with_label("Sign in with QR code");
+    qr_choice_button.update_property(&[
+        gtk::accessible::Property::Label("Sign in with QR code"),
+        gtk::accessible::Property::Description(
+            "Secondary sign-in method. Phone number is the default",
+        ),
+    ]);
+    phone_page.root.append(&qr_choice_button);
+
+    // -- QR code ----------------------------------------------------------
+    let qr_code = Rc::new(RefCell::new(None::<QrCode>));
+    let qr_area = gtk::DrawingArea::builder()
+        .content_width(280)
+        .content_height(280)
+        .accessible_role(gtk::AccessibleRole::Img)
+        .build();
+    qr_area.update_property(&[
+        gtk::accessible::Property::Label("Telegram sign-in QR code"),
+        gtk::accessible::Property::Description(
+            "Scan this code from Settings, Devices, Link Desktop Device in Telegram on your phone",
+        ),
+    ]);
+    qr_area.set_draw_func({
+        let qr_code = Rc::clone(&qr_code);
+        move |_, context, width, height| {
+            context.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = context.paint();
+            let qr_code = qr_code.borrow();
+            let Some(code) = qr_code.as_ref() else {
+                return;
+            };
+            let quiet_zone = 4_usize;
+            let size = code.width() + quiet_zone * 2;
+            let scale = f64::from(width.min(height)) / size as f64;
+            let left = (f64::from(width) - scale * size as f64) / 2.0;
+            let top = (f64::from(height) - scale * size as f64) / 2.0;
+            context.set_source_rgb(0.0, 0.0, 0.0);
+            for y in 0..code.width() {
+                for x in 0..code.width() {
+                    if code[(x, y)] == Color::Dark {
+                        context.rectangle(
+                            left + (x + quiet_zone) as f64 * scale,
+                            top + (y + quiet_zone) as f64 * scale,
+                            scale.ceil(),
+                            scale.ceil(),
+                        );
+                    }
+                }
+            }
+            let _ = context.fill();
+        }
+    });
+    let qr_link = gtk::Entry::builder()
+        .editable(false)
+        .width_chars(36)
+        .build();
+    qr_link.update_property(&[gtk::accessible::Property::Label(
+        "QR sign-in link, read only",
+    )]);
+    let qr_group = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    qr_group.append(&qr_area);
+    qr_group.append(&qr_link);
+    let (qr_page, qr_copy_button) = page(
+        "Scan this QR code with Telegram on your phone",
+        &qr_group,
+        "Copy sign-in link",
+    );
+    qr_copy_button.update_property(&[gtk::accessible::Property::Description(
+        "Scan the QR code from Settings, Devices, Link Desktop Device in Telegram on your phone",
+    )]);
 
     // -- Code -------------------------------------------------------------
     let code_entry = gtk::Entry::builder()
@@ -89,6 +174,26 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         .width_chars(12)
         .build();
     let (code_page, code_button) = page("Enter the code", &code_entry, "Sign in");
+    let code_resend_button = gtk::Button::with_label("Resend code");
+    code_page.root.append(&code_resend_button);
+
+    // -- Email ------------------------------------------------------------
+    let email_entry = gtk::Entry::builder()
+        .input_purpose(gtk::InputPurpose::Email)
+        .placeholder_text("name@example.com")
+        .width_chars(32)
+        .build();
+    email_entry.update_property(&[gtk::accessible::Property::Label("Email address")]);
+    let (email_page, email_button) = page("Enter your email address", &email_entry, "Next");
+
+    let email_code_entry = gtk::Entry::builder()
+        .input_purpose(gtk::InputPurpose::Digits)
+        .width_chars(12)
+        .build();
+    let (email_code_page, email_code_button) =
+        page("Enter the email code", &email_code_entry, "Sign in");
+    let email_resend_button = gtk::Button::with_label("Resend email code");
+    email_code_page.root.append(&email_resend_button);
 
     // -- Password ---------------------------------------------------------
     let password_entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
@@ -98,6 +203,42 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         &password_entry,
         "Sign in",
     );
+    let forgot_password_button = gtk::Button::with_label("Forgot password?");
+    password_page.root.append(&forgot_password_button);
+
+    // -- Password recovery ------------------------------------------------
+    let recovery_step = Rc::new(Cell::new(0_u8));
+    let recovery_code = Rc::new(RefCell::new(Zeroizing::new(String::new())));
+    let recovery_code_entry = gtk::Entry::builder()
+        .input_purpose(gtk::InputPurpose::Digits)
+        .width_chars(12)
+        .build();
+    recovery_code_entry
+        .update_property(&[gtk::accessible::Property::Label("Password recovery code")]);
+    let (recovery_code_page, recovery_code_button) =
+        page("Enter the recovery code", &recovery_code_entry, "Next");
+    let recovery_code_back = gtk::Button::with_label("Back to password");
+    recovery_code_page.root.append(&recovery_code_back);
+
+    let reset_group = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
+    reset_group.update_property(&[gtk::accessible::Property::Label("New password details")]);
+    let new_password_entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
+    new_password_entry.update_property(&[gtk::accessible::Property::Label(
+        "New two-step password, leave empty to remove it",
+    )]);
+    let new_hint_entry = gtk::Entry::builder()
+        .placeholder_text("New password hint")
+        .build();
+    new_hint_entry.update_property(&[gtk::accessible::Property::Label("New password hint")]);
+    reset_group.append(&new_password_entry);
+    reset_group.append(&new_hint_entry);
+    let (reset_page, reset_button) = page("Choose a new password", &reset_group, "Recover account");
+    let reset_back = gtk::Button::with_label("Back to password");
+    reset_page.root.append(&reset_back);
 
     // -- Registration -----------------------------------------------------
     let reg_box = gtk::Box::builder()
@@ -137,14 +278,60 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
 
     stack.add_named(&wait_box, Some("wait"));
     stack.add_named(&phone_page.root, Some("phone"));
+    stack.add_named(&qr_page.root, Some("qr"));
     stack.add_named(&code_page.root, Some("code"));
+    stack.add_named(&email_page.root, Some("email"));
+    stack.add_named(&email_code_page.root, Some("email-code"));
     stack.add_named(&password_page.root, Some("password"));
+    stack.add_named(&recovery_code_page.root, Some("recovery-code"));
+    stack.add_named(&reset_page.root, Some("reset-password"));
     stack.add_named(&reg_page.root, Some("register"));
 
     // -- Submit wiring ----------------------------------------------------
     // Each submit disables the input, sends, and either re-enables with an
     // inline+announced error (focus preserved) or lets the next auth state
     // switch the page.
+    qr_choice_button.connect_clicked(clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        phone_page.error,
+        move |button| {
+            button.set_sensitive(false);
+            let button = button.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                match session.request_qr_authentication(&[]).await {
+                    Ok(()) => error_label.set_label(""),
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                        button.set_sensitive(true);
+                        button.grab_focus();
+                    }
+                }
+            });
+        }
+    ));
+    qr_copy_button.connect_clicked(clone!(
+        #[strong]
+        qr_link,
+        #[strong]
+        announcer,
+        move |_| {
+            let link = qr_link.text();
+            if !link.is_empty() {
+                qr_link.clipboard().set_text(&link);
+                announcer.announce(Class::Info, "Sign-in link copied");
+            }
+        }
+    ));
+
     let submit_phone = clone!(
         #[strong]
         session,
@@ -235,6 +422,148 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         move |_| submit_code()
     ));
 
+    let resend_code = clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        code_page.error,
+        move |button: &gtk::Button| {
+            button.set_sensitive(false);
+            let button = button.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                let result = session.resend_authentication_code().await;
+                button.set_sensitive(true);
+                match result {
+                    Ok(()) => announcer.announce(Class::Info, "A new code was requested"),
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                    }
+                }
+            });
+        }
+    );
+    code_resend_button.connect_clicked(move |button| resend_code(button));
+
+    let submit_email = clone!(
+        #[strong]
+        session,
+        #[strong]
+        email_entry,
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        email_page.error,
+        move || {
+            let text = email_entry.text().trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            email_entry.set_sensitive(false);
+            let entry = email_entry.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                entry.set_sensitive(true);
+                if let Err(error) = session.submit_email_address(&text).await {
+                    let text = describe_auth_error(&error);
+                    error_label.set_label(&text);
+                    announcer.announce(Class::Urgent, &text);
+                    entry.grab_focus();
+                } else {
+                    error_label.set_label("");
+                }
+            });
+        }
+    );
+    email_entry.connect_activate(clone!(
+        #[strong]
+        submit_email,
+        move |_| submit_email()
+    ));
+    email_button.connect_clicked(clone!(
+        #[strong]
+        submit_email,
+        move |_| submit_email()
+    ));
+
+    let submit_email_code = clone!(
+        #[strong]
+        session,
+        #[strong]
+        email_code_entry,
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        email_code_page.error,
+        move || {
+            let text = email_code_entry.text().trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            email_code_entry.set_sensitive(false);
+            let entry = email_code_entry.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                entry.set_sensitive(true);
+                if let Err(error) = session.submit_email_code(&text).await {
+                    let text = describe_auth_error(&error);
+                    error_label.set_label(&text);
+                    announcer.announce(Class::Urgent, &text);
+                    entry.grab_focus();
+                } else {
+                    error_label.set_label("");
+                }
+            });
+        }
+    );
+    email_code_entry.connect_activate(clone!(
+        #[strong]
+        submit_email_code,
+        move |_| submit_email_code()
+    ));
+    email_code_button.connect_clicked(clone!(
+        #[strong]
+        submit_email_code,
+        move |_| submit_email_code()
+    ));
+    email_resend_button.connect_clicked(clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        email_code_page.error,
+        move |button| {
+            button.set_sensitive(false);
+            let button = button.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                let result = session.resend_authentication_code().await;
+                button.set_sensitive(true);
+                match result {
+                    Ok(()) => announcer.announce(Class::Info, "A new email code was requested"),
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                    }
+                }
+            });
+        }
+    ));
+
     let submit_password = clone!(
         #[strong]
         session,
@@ -281,6 +610,202 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         #[strong]
         submit_password,
         move |_| submit_password()
+    ));
+
+    forgot_password_button.connect_clicked(clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong]
+        stack,
+        #[strong]
+        recovery_step,
+        #[strong]
+        recovery_code_entry,
+        #[strong(rename_to = error_label)]
+        password_page.error,
+        move |button| {
+            button.set_sensitive(false);
+            let button = button.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let stack = stack.clone();
+            let recovery_step = Rc::clone(&recovery_step);
+            let entry = recovery_code_entry.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                let result = session.request_password_recovery().await;
+                button.set_sensitive(true);
+                match result {
+                    Ok(()) => {
+                        error_label.set_label("");
+                        recovery_step.set(1);
+                        stack.set_visible_child_name("recovery-code");
+                        entry.grab_focus();
+                    }
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                        button.grab_focus();
+                    }
+                }
+            });
+        }
+    ));
+
+    let submit_recovery_code = clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong]
+        stack,
+        #[strong]
+        recovery_step,
+        #[strong]
+        recovery_code,
+        #[strong]
+        recovery_code_entry,
+        #[strong]
+        new_password_entry,
+        #[strong(rename_to = error_label)]
+        recovery_code_page.error,
+        move || {
+            let code = Zeroizing::new(recovery_code_entry.text().trim().to_owned());
+            if code.is_empty() {
+                return;
+            }
+            recovery_code_entry.set_sensitive(false);
+            let retained = Zeroizing::new(code.to_string());
+            let entry = recovery_code_entry.clone();
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let stack = stack.clone();
+            let recovery_step = Rc::clone(&recovery_step);
+            let recovery_code = Rc::clone(&recovery_code);
+            let new_password_entry = new_password_entry.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                let result = session.check_password_recovery_code(code).await;
+                entry.set_sensitive(true);
+                match result {
+                    Ok(()) => {
+                        error_label.set_label("");
+                        entry.set_text("");
+                        *recovery_code.borrow_mut() = retained;
+                        recovery_step.set(2);
+                        stack.set_visible_child_name("reset-password");
+                        new_password_entry.grab_focus();
+                    }
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                        entry.grab_focus();
+                    }
+                }
+            });
+        }
+    );
+    recovery_code_entry.connect_activate(clone!(
+        #[strong]
+        submit_recovery_code,
+        move |_| submit_recovery_code()
+    ));
+    recovery_code_button.connect_clicked(clone!(
+        #[strong]
+        submit_recovery_code,
+        move |_| submit_recovery_code()
+    ));
+
+    let back_to_password = clone!(
+        #[strong]
+        stack,
+        #[strong]
+        recovery_step,
+        #[strong]
+        recovery_code,
+        #[strong]
+        recovery_code_entry,
+        #[strong]
+        password_entry,
+        move || {
+            recovery_step.set(0);
+            recovery_code_entry.set_text("");
+            *recovery_code.borrow_mut() = Zeroizing::new(String::new());
+            stack.set_visible_child_name("password");
+            password_entry.grab_focus();
+        }
+    );
+    recovery_code_back.connect_clicked(clone!(
+        #[strong]
+        back_to_password,
+        move |_| back_to_password()
+    ));
+    reset_back.connect_clicked(clone!(
+        #[strong]
+        back_to_password,
+        move |_| back_to_password()
+    ));
+
+    let submit_reset = clone!(
+        #[strong]
+        session,
+        #[strong]
+        announcer,
+        #[strong]
+        recovery_code,
+        #[strong]
+        new_password_entry,
+        #[strong]
+        new_hint_entry,
+        #[strong(rename_to = error_label)]
+        reset_page.error,
+        move || {
+            let code = Zeroizing::new(recovery_code.borrow().to_string());
+            if code.is_empty() {
+                return;
+            }
+            let password = Zeroizing::new(new_password_entry.text().to_string());
+            let hint = new_hint_entry.text().trim().to_owned();
+            new_password_entry.set_sensitive(false);
+            new_hint_entry.set_sensitive(false);
+            let session = session.clone();
+            let announcer = announcer.clone();
+            let password_entry = new_password_entry.clone();
+            let hint_entry = new_hint_entry.clone();
+            let error_label = error_label.clone();
+            glib::spawn_future_local(async move {
+                let result = session.recover_password(code, password, &hint).await;
+                password_entry.set_sensitive(true);
+                hint_entry.set_sensitive(true);
+                match result {
+                    Ok(()) => {
+                        error_label.set_label("");
+                        password_entry.set_text("");
+                        hint_entry.set_text("");
+                    }
+                    Err(error) => {
+                        let text = describe_auth_error(&error);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                        password_entry.grab_focus();
+                    }
+                }
+            });
+        }
+    );
+    reset_button.connect_clicked(clone!(
+        #[strong]
+        submit_reset,
+        move |_| submit_reset()
+    ));
+    new_hint_entry.connect_activate(clone!(
+        #[strong]
+        submit_reset,
+        move |_| submit_reset()
     ));
 
     let submit_register = clone!(
@@ -337,13 +862,16 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
     let mut auth_rx = session.auth_state();
     let stack_for_watch = stack.clone();
     let code_heading = code_page.heading.clone();
+    let email_code_heading = email_code_page.heading.clone();
     let password_heading = password_page.heading.clone();
+    let recovery_heading = recovery_code_page.heading.clone();
     let wait_label_watch = wait_label.clone();
     glib::spawn_future_local(async move {
         loop {
             let state = auth_rx.borrow_and_update().clone();
             match &state {
                 AuthState::WaitPhoneNumber => {
+                    qr_choice_button.set_sensitive(true);
                     stack_for_watch.set_visible_child_name("phone");
                     phone_entry.grab_focus();
                 }
@@ -359,28 +887,78 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
                     stack_for_watch.set_visible_child_name("code");
                     code_entry.grab_focus();
                 }
-                AuthState::WaitPassword { hint, .. } => {
+                AuthState::WaitPassword {
+                    hint,
+                    has_recovery_email_address,
+                    recovery_pattern,
+                } => {
                     if hint.is_empty() {
                         password_heading.set_label("Enter your two-step verification password");
                     } else {
                         password_heading.set_label(&format!("Enter your password (hint: {hint})"));
                     }
-                    stack_for_watch.set_visible_child_name("password");
-                    password_entry.grab_focus();
+                    forgot_password_button.set_visible(*has_recovery_email_address);
+                    if recovery_step.get() == 1 {
+                        let text = if recovery_pattern.is_empty() {
+                            "Enter the recovery code".to_owned()
+                        } else {
+                            format!("Enter the recovery code sent to {recovery_pattern}")
+                        };
+                        recovery_heading.set_label(&text);
+                        stack_for_watch.set_visible_child_name("recovery-code");
+                        recovery_code_entry.grab_focus();
+                    } else if recovery_step.get() == 2 {
+                        stack_for_watch.set_visible_child_name("reset-password");
+                        new_password_entry.grab_focus();
+                    } else {
+                        stack_for_watch.set_visible_child_name("password");
+                        password_entry.grab_focus();
+                    }
                 }
                 AuthState::WaitRegistration => {
                     stack_for_watch.set_visible_child_name("register");
                     first_entry.grab_focus();
                 }
-                AuthState::WaitOtherDeviceConfirmation { .. } => {
-                    // QR login is post-milestone; phone entry always works.
-                    stack_for_watch.set_visible_child_name("phone");
+                AuthState::WaitOtherDeviceConfirmation { link } => {
+                    qr_link.set_text(link);
+                    match QrCode::new(link.as_bytes()) {
+                        Ok(code) => {
+                            *qr_code.borrow_mut() = Some(code);
+                            qr_page.error.set_label("");
+                            qr_area.queue_draw();
+                        }
+                        Err(_) => {
+                            *qr_code.borrow_mut() = None;
+                            qr_page.error.set_label(
+                                "The QR code could not be drawn. Copy the sign-in link instead.",
+                            );
+                        }
+                    }
+                    let first_show = stack_for_watch.visible_child_name().as_deref() != Some("qr");
+                    stack_for_watch.set_visible_child_name("qr");
+                    if first_show {
+                        qr_copy_button.grab_focus();
+                    }
                 }
-                AuthState::WaitEmailAddress | AuthState::WaitEmailCode => {
-                    wait_label_watch.set_label(
-                        "Email sign-in is not supported yet; use another device to finish",
-                    );
-                    stack_for_watch.set_visible_child_name("wait");
+                AuthState::WaitEmailAddress { .. } => {
+                    stack_for_watch.set_visible_child_name("email");
+                    email_entry.grab_focus();
+                }
+                AuthState::WaitEmailCode {
+                    pattern, length, ..
+                } => {
+                    let text = match (*length > 0, pattern.is_empty()) {
+                        (true, false) => {
+                            format!("Enter the {length}-digit code sent to {pattern}")
+                        }
+                        (true, true) => format!("Enter the {length}-digit email code"),
+                        (false, false) => format!("Enter the code sent to {pattern}"),
+                        (false, true) => "Enter the email code".to_owned(),
+                    };
+                    email_code_heading.set_label(&text);
+                    email_code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
+                    stack_for_watch.set_visible_child_name("email-code");
+                    email_code_entry.grab_focus();
                 }
                 AuthState::Unknown(name) => {
                     wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
@@ -394,7 +972,8 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
                     stack_for_watch.set_visible_child_name("wait");
                 }
                 AuthState::Ready => {
-                    // The app window swaps to the main view; nothing to do.
+                    recovery_step.set(0);
+                    *recovery_code.borrow_mut() = Zeroizing::new(String::new());
                 }
             }
             if auth_rx.changed().await.is_err() {
@@ -403,5 +982,54 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> AuthView {
         }
     });
 
-    AuthView { root: stack }
+    // -- Way out -----------------------------------------------------------
+    // Only an account being *added* has one: the first account has nowhere to
+    // go back to, and offering a Cancel that does nothing is worse than no
+    // Cancel at all.
+    let Some(cancel) = cancel else {
+        return AuthView {
+            root: stack.upcast(),
+        };
+    };
+
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    stack.set_vexpand(true);
+    let button = gtk::Button::builder()
+        .label(&cancel.label)
+        .halign(gtk::Align::Center)
+        .margin_bottom(24)
+        .build();
+    button.update_property(&[
+        gtk::accessible::Property::Label(&cancel.label),
+        gtk::accessible::Property::Description("Escape does the same"),
+    ]);
+    button.connect_clicked({
+        let run = Rc::clone(&cancel.run);
+        move |_| run()
+    });
+    root.append(&stack);
+    root.append(&button);
+
+    // Escape is bound on this subtree rather than on the window: it must only
+    // mean "abandon this sign-in" while the sign-in screen is what is showing,
+    // and the window's Escape ladder belongs to the chat surface.
+    let controller = gtk::EventControllerKey::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    controller.connect_key_pressed({
+        let run = Rc::clone(&cancel.run);
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                run();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    root.add_controller(controller);
+
+    AuthView {
+        root: root.upcast(),
+    }
 }

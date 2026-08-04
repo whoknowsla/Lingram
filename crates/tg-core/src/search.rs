@@ -117,7 +117,11 @@ mod tests {
         Chat {
             id,
             kind: ChatKind::Private { user_id: id },
+            supergroup_id: 0,
+            basic_group_id: 0,
             title: title.into(),
+            photo: None,
+            permissions: Default::default(),
             positions: Vec::new(),
             last_message: None,
             draft: None,
@@ -128,6 +132,9 @@ mod tests {
             last_read_outbox_message_id: 0,
             is_marked_as_unread: false,
             is_muted: false,
+            online_member_count: 0,
+            can_be_deleted_only_for_self: false,
+            can_be_deleted_for_all_users: false,
         }
     }
 

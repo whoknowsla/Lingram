@@ -5,13 +5,19 @@
 //! store/reducer pipeline, history and composer state machines.
 
 pub mod account;
+pub mod accounts;
 pub mod actions;
+pub mod commands;
 pub mod composer;
 pub mod config;
 pub mod events;
 pub mod history;
 pub mod interaction;
+pub mod links;
 pub mod loader;
+pub mod mentions;
+pub mod permissions;
+pub mod poll;
 mod reducer;
 pub mod search;
 pub mod selection;
@@ -19,6 +25,7 @@ pub mod session;
 pub mod settings;
 pub mod store;
 pub mod types;
+pub mod waveform;
 
 pub use session::{describe_auth_error, runtime, Session};
 pub use td_client::{init_logging as td_init_logging, TdError, TdResult};

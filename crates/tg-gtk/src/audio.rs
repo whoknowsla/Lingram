@@ -1,0 +1,524 @@
+//! One microphone and one speaker for the whole application.
+//!
+//! The device a user picks is not a call setting. A blind user who routes
+//! Telegram to a headset means *Telegram*, not "the call part of Telegram" —
+//! a voice message that answers on the laptop speakers while the call it
+//! replies to went to the headset is a bug, not a nuance. So the choice lives
+//! here, once, and every audio path in the app resolves it:
+//!
+//! * calls, through NTgCalls' own device list (`call_native.rs`),
+//! * voice-message playback and recording, and the cues (`voice.rs`,
+//!   `sounds.rs`), by building the sink or source element themselves,
+//! * the video window, which runs on `GtkMediaFile` and exposes no device
+//!   API at all — see `route_foreign_streams`.
+//!
+//! The identifier stored in settings is the platform's own: a PulseAudio node
+//! name, or an ALSA PCM where there is no sound server. That is deliberately
+//! *not* any one library's descriptor, because it is the only name all three
+//! backends above already agree on — it is what `pactl` prints, what
+//! NTgCalls reports, and what GStreamer's `device` property takes.
+
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gtk::gio;
+use gtk::glib;
+use tg_core::settings::DevicePreference;
+
+use crate::prefs::Prefs;
+
+/// How long to keep looking for a stream the app did not open itself. GTK
+/// creates the video window's PulseAudio stream well after `play()` returns,
+/// and how long "well after" is depends on how long the decoder takes.
+const ROUTING_ATTEMPTS: [u64; 4] = [150, 400, 900, 1800];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Input,
+    Output,
+}
+
+impl Direction {
+    fn device_class(self) -> &'static str {
+        match self {
+            Direction::Input => "Audio/Source",
+            Direction::Output => "Audio/Sink",
+        }
+    }
+}
+
+/// One device the user can choose, as GStreamer sees it.
+#[derive(Clone)]
+pub struct AudioDevice {
+    /// The platform identifier, shared with `pactl` and NTgCalls.
+    pub id: String,
+    /// What Settings shows.
+    pub name: String,
+    direction: Direction,
+    /// Kept rather than rebuilt from the id: the device knows which element
+    /// to instantiate and how to configure it, and asking it is the only way
+    /// that stays correct when a machine has no sound server at all.
+    device: gst::Device,
+}
+
+/// The application's audio routing, live.
+#[derive(Clone)]
+pub struct Audio {
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    devices: RefCell<Vec<AudioDevice>>,
+    input: RefCell<DevicePreference>,
+    output: RefCell<DevicePreference>,
+    /// Run when the answer to "which device should I be using?" may have
+    /// changed — either the preference or the hardware behind it.
+    listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// Held for the life of the app: dropping the monitor stops device
+    /// notifications, and dropping the guard removes the watch that applies
+    /// them.
+    monitor: Option<gst::DeviceMonitor>,
+    watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+}
+
+impl Audio {
+    /// Starts watching the system's devices and follows `prefs` from here on.
+    pub fn new(prefs: &Prefs) -> Audio {
+        let audio = Audio {
+            inner: Rc::new(Inner {
+                devices: RefCell::new(Vec::new()),
+                input: RefCell::new(DevicePreference::default()),
+                output: RefCell::new(DevicePreference::default()),
+                listeners: RefCell::new(Vec::new()),
+                monitor: start_monitor(),
+                watch: RefCell::new(None),
+            }),
+        };
+        audio.reload_devices();
+        audio.watch_devices();
+
+        let follower = audio.clone();
+        prefs.connect_changed(move |settings| {
+            let changed = {
+                let mut input = follower.inner.input.borrow_mut();
+                let mut output = follower.inner.output.borrow_mut();
+                let changed = *input != settings.audio_input || *output != settings.audio_output;
+                input.clone_from(&settings.audio_input);
+                output.clone_from(&settings.audio_output);
+                changed
+            };
+            if changed {
+                follower.notify();
+            }
+        });
+        audio
+    }
+
+    /// Runs `listener` whenever the device this app should be using may have
+    /// changed: the user picked another one, or the hardware behind the
+    /// current choice appeared or went away.
+    ///
+    /// Anything holding a device open for a long time — a call above all —
+    /// has to be told, not left on a device that is no longer the answer.
+    /// Telegram Desktop draws the same line: `Calls::Call::setupMediaDevices`
+    /// pushes every change of the resolved id straight into the running
+    /// tgcalls instance rather than waiting for the next call
+    /// (`calls_call.cpp`).
+    pub fn connect_changed(&self, listener: impl Fn() + 'static) {
+        self.inner.listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    fn notify(&self) {
+        // Cloned before calling out: a listener may add another.
+        let listeners = self.inner.listeners.borrow().clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// The devices Settings offers, most useful first.
+    pub fn list(&self, direction: Direction) -> Vec<AudioDevice> {
+        self.inner
+            .devices
+            .borrow()
+            .iter()
+            .filter(|device| device.direction == direction)
+            .cloned()
+            .collect()
+    }
+
+    pub fn preference(&self, direction: Direction) -> DevicePreference {
+        match direction {
+            Direction::Input => self.inner.input.borrow().clone(),
+            Direction::Output => self.inner.output.borrow().clone(),
+        }
+    }
+
+    /// The sink a playback pipeline should use, or `None` for "whatever the
+    /// system is routing to", which is also what a preferred device that is
+    /// no longer plugged in falls back to.
+    pub fn sink(&self) -> Option<gst::Element> {
+        self.element(Direction::Output)
+    }
+
+    /// The source a recording pipeline should use, on the same terms.
+    pub fn source(&self) -> Option<gst::Element> {
+        self.element(Direction::Input)
+    }
+
+    /// Points a `playbin` at the chosen speaker. Kept as one call because
+    /// every pipeline in the app that plays anything needs exactly this.
+    pub fn apply_to_playbin(&self, playbin: &gst::Element) {
+        if let Some(sink) = self.sink() {
+            playbin.set_property("audio-sink", &sink);
+        }
+    }
+
+    fn element(&self, direction: Direction) -> Option<gst::Element> {
+        let preference = self.preference(direction);
+        if preference.follows_system() {
+            return None;
+        }
+        let Some(device) = self
+            .inner
+            .devices
+            .borrow()
+            .iter()
+            .find(|device| device.direction == direction && device.id == preference.id)
+            .cloned()
+        else {
+            tracing::info!(
+                device = %preference.name,
+                "the preferred audio device is not present; using the system default"
+            );
+            return None;
+        };
+        match device.device.create_element(None) {
+            Ok(element) => Some(element),
+            Err(e) => {
+                tracing::warn!(error = %e, device = %device.name, "audio device could not be opened");
+                None
+            }
+        }
+    }
+
+    /// Moves this process's remaining PulseAudio streams onto the chosen
+    /// speaker.
+    ///
+    /// Every pipeline the app builds itself is pointed at the device directly,
+    /// which is exact and takes effect on the first sample. The video window
+    /// is not one of those: it runs on `GtkMediaFile`, whose pipeline is
+    /// private to GTK — there is no property, no signal and no environment
+    /// variable that selects its output device (`PULSE_SINK` is not read by
+    /// libpulse; that was checked, not assumed). Asking the sound server to
+    /// move the stream afterwards is the only mechanism left, and it is the
+    /// same one a user would reach for in their own mixer.
+    ///
+    /// A no-op when the user follows the system default, or when there is no
+    /// PulseAudio-compatible server to ask.
+    pub fn route_foreign_streams(&self) {
+        let sink = self.preference(Direction::Output);
+        if sink.follows_system() {
+            return;
+        }
+        glib::spawn_future_local(async move {
+            for delay in ROUTING_ATTEMPTS {
+                glib::timeout_future(Duration::from_millis(delay)).await;
+                if move_own_streams(&sink.id).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn reload_devices(&self) {
+        let Some(monitor) = self.inner.monitor.as_ref() else {
+            return;
+        };
+        let devices = preferred_backend(
+            monitor
+                .devices()
+                .into_iter()
+                .filter_map(describe)
+                .collect::<Vec<_>>(),
+        );
+        let changed = {
+            let mut held = self.inner.devices.borrow_mut();
+            let changed = held.len() != devices.len()
+                || held
+                    .iter()
+                    .zip(&devices)
+                    .any(|(before, after)| before.id != after.id);
+            *held = devices;
+            changed
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    /// Devices come and go while the app runs — a headset is plugged in, a
+    /// Bluetooth speaker disconnects — and a stale list would offer Settings
+    /// a device that cannot be opened, or hide the one the user just
+    /// attached.
+    fn watch_devices(&self) {
+        let Some(bus) = self.inner.monitor.as_ref().and_then(|m| m.bus().into()) else {
+            return;
+        };
+        let audio = self.clone();
+        let watch = bus.add_watch_local(move |_, message| {
+            if matches!(
+                message.view(),
+                gst::MessageView::DeviceAdded(_)
+                    | gst::MessageView::DeviceRemoved(_)
+                    | gst::MessageView::DeviceChanged(_)
+            ) {
+                audio.reload_devices();
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.inner.watch.borrow_mut() = watch.ok();
+    }
+}
+
+impl AudioDevice {
+    pub fn preference(&self) -> DevicePreference {
+        DevicePreference {
+            name: self.name.clone(),
+            id: self.id.clone(),
+        }
+    }
+}
+
+fn start_monitor() -> Option<gst::DeviceMonitor> {
+    if !crate::voice::ensure_gstreamer() {
+        return None;
+    }
+    let monitor = gst::DeviceMonitor::new();
+    // Without this the monitor reports only PipeWire's view of the machine:
+    // a provider may declare that it *hides* another, and PipeWire's hides
+    // both PulseAudio's and ALSA's. Its devices identify themselves by an
+    // object serial that changes on every boot, so a preference stored from
+    // that list would not survive a restart. Showing the hidden providers as
+    // well is what leaves `preferred_backend` a choice to make.
+    monitor.set_show_all_devices(true);
+    monitor.add_filter(Some(Direction::Input.device_class()), None);
+    monitor.add_filter(Some(Direction::Output.device_class()), None);
+    if let Err(e) = monitor.start() {
+        tracing::warn!(error = %e, "audio devices could not be enumerated");
+        return None;
+    }
+    Some(monitor)
+}
+
+/// Turns a GStreamer device into something that can be stored and shown, or
+/// discards it. A device is only usable here if the element it creates names
+/// its device in a `device` property: that string is the shared identifier,
+/// and without it there is nothing stable to persist.
+fn describe(device: gst::Device) -> Option<AudioDevice> {
+    let class = device.device_class();
+    let direction = if class.contains("Source") {
+        Direction::Input
+    } else {
+        Direction::Output
+    };
+    let element = device.create_element(None).ok()?;
+    element.find_property("device")?;
+    let id = element.property::<Option<String>>("device")?;
+    if id.is_empty() {
+        return None;
+    }
+    if direction == Direction::Input && is_monitor(&id) {
+        return None;
+    }
+    let name = device.display_name().to_string();
+    Some(AudioDevice {
+        id,
+        name: if name.is_empty() {
+            "Audio device".to_owned()
+        } else {
+            name
+        },
+        direction,
+        device,
+    })
+}
+
+/// A monitor source is the sound server playing back what is already going
+/// out. It is a legitimate capture device, but never the one a user means by
+/// "microphone", so it is kept out of the input list.
+fn is_monitor(id: &str) -> bool {
+    id.ends_with(".monitor")
+}
+
+/// One machine reports the same speaker through several providers —
+/// PulseAudio, PipeWire and ALSA all describe it — and listing it three times
+/// would make Settings unreadable and the persisted id ambiguous.
+///
+/// PulseAudio names are the ones to keep: they survive a reboot, they are what
+/// `pactl` and NTgCalls speak, and on a PipeWire system the pulse layer is
+/// present anyway. ALSA is the fallback for a machine with no sound server;
+/// its `hw:` names are then the only ones there are. PipeWire's own provider
+/// is skipped in both cases because it identifies a device by an object
+/// serial that changes on every boot.
+fn preferred_backend(devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    let mut pulse = Vec::new();
+    let mut alsa = Vec::new();
+    for device in devices {
+        match element_factory(&device).as_deref() {
+            Some("pulsesrc") | Some("pulsesink") => pulse.push(device),
+            Some("alsasrc") | Some("alsasink") => alsa.push(device),
+            _ => {}
+        }
+    }
+    let mut chosen = if pulse.is_empty() { alsa } else { pulse };
+    chosen.sort_by_key(|device| device.name.to_lowercase());
+    chosen.dedup_by(|a, b| a.id == b.id);
+    chosen
+}
+
+fn element_factory(device: &AudioDevice) -> Option<String> {
+    let element = device.device.create_element(None).ok()?;
+    let factory = element.factory()?;
+    Some(factory.name().to_string())
+}
+
+/// Asks the sound server to move every playback stream this process owns onto
+/// `sink`. Returns true once at least one stream was moved, which is the
+/// signal to stop looking.
+async fn move_own_streams(sink: &str) -> bool {
+    let Some(json) = pactl(&["-f", "json", "list", "sink-inputs"]).await else {
+        return false;
+    };
+    let mut moved = false;
+    for index in own_stream_indexes(&json, &std::process::id().to_string()) {
+        if pactl(&["move-sink-input", &index.to_string(), sink])
+            .await
+            .is_some()
+        {
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// The sink-input indexes belonging to this process, out of `pactl -f json
+/// list sink-inputs`. Everything else on the machine is somebody else's audio
+/// and must not be touched.
+fn own_stream_indexes(json: &str, pid: &str) -> Vec<u64> {
+    let Ok(streams) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|stream| {
+            stream
+                .get("properties")
+                .and_then(|properties| properties.get("application.process.id"))
+                .and_then(serde_json::Value::as_str)
+                == Some(pid)
+        })
+        .filter_map(|stream| stream.get("index").and_then(serde_json::Value::as_u64))
+        .collect()
+}
+
+/// Runs `pactl` off the main loop. `None` covers every failure — no server,
+/// no `pactl`, a refused move — because each one means the same thing here:
+/// the stream stays where the system put it.
+async fn pactl(arguments: &[&str]) -> Option<String> {
+    let mut argv: Vec<&OsStr> = vec![OsStr::new("pactl")];
+    argv.extend(arguments.iter().map(OsStr::new));
+    let process = gio::Subprocess::newv(
+        &argv,
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .map_err(|e| tracing::debug!(error = %e, "pactl is not available"))
+    .ok()?;
+    let (stdout, _) = process
+        .communicate_utf8_future(None)
+        .await
+        .map_err(|e| tracing::debug!(error = %e, "pactl did not answer"))
+        .ok()?;
+    // `communicate_utf8_future` has already waited for the process, so the
+    // status is settled by now.
+    if process.exit_status() != 0 {
+        return None;
+    }
+    Some(stdout.map(|out| out.to_string()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SINK_INPUTS: &str = r#"[
+        {"index": 53, "properties": {"application.process.id": "3061",
+            "application.name": "speech-dispatcher"}},
+        {"index": 106, "properties": {"application.process.id": "77",
+            "application.name": "lingram"}},
+        {"index": 107, "properties": {"application.name": "no pid at all"}},
+        {"index": 108, "properties": {"application.process.id": "77"}}
+    ]"#;
+
+    #[test]
+    fn only_this_process_streams_are_moved() {
+        // Moving another application's stream would reroute the screen
+        // reader itself, which is the one sound the user cannot lose.
+        assert_eq!(own_stream_indexes(SINK_INPUTS, "77"), vec![106, 108]);
+    }
+
+    #[test]
+    fn unreadable_stream_listings_move_nothing() {
+        assert!(own_stream_indexes("not json", "77").is_empty());
+        assert!(own_stream_indexes("[]", "77").is_empty());
+    }
+
+    #[test]
+    fn every_offered_device_carries_an_id_that_can_be_persisted() {
+        // A device without a stable id would be listed in Settings and then
+        // fail to come back after a restart. Tolerant of a machine with no
+        // sound devices at all, which is what CI is.
+        let Some(monitor) = start_monitor() else {
+            return;
+        };
+        let devices =
+            preferred_backend(monitor.devices().into_iter().filter_map(describe).collect());
+        for device in &devices {
+            assert!(!device.id.is_empty(), "{} has no id", device.name);
+            assert!(!device.name.is_empty());
+            assert!(
+                !(device.direction == Direction::Input && is_monitor(&device.id)),
+                "{} is a monitor offered as a microphone",
+                device.name
+            );
+        }
+        let inputs: Vec<_> = devices
+            .iter()
+            .filter(|d| d.direction == Direction::Input)
+            .map(|d| d.id.clone())
+            .collect();
+        let mut unique = inputs.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            inputs.len(),
+            unique.len(),
+            "the same device is listed twice"
+        );
+    }
+
+    #[test]
+    fn a_monitor_source_is_not_offered_as_a_microphone() {
+        // The rule `describe` applies: a monitor is the sound server playing
+        // back what is already going out, so recording it would send the
+        // user's own output back to whoever they are talking to.
+        assert!(is_monitor("alsa_output.speakers.monitor"));
+        assert!(!is_monitor("alsa_input.headset"));
+    }
+}

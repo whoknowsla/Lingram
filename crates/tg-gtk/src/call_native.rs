@@ -1,0 +1,1398 @@
+//! Linux one-to-one call media through NTgCalls/tgcalls.
+//!
+//! TDLib owns Telegram signaling and call state; this module owns the native
+//! WebRTC media engine. The shared library is loaded at runtime so Lingram can
+//! still start and expose an accessible installation error when it is absent.
+//! All native commands run on a dedicated worker thread. Callback threads copy
+//! their payload before publishing it and never touch GTK.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::{mpsc, Arc, Mutex};
+
+use tg_core::settings::DevicePreference;
+use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
+
+const NTG_DEVICE: i32 = 1 << 3;
+const NTG_EXTERNAL: i32 = 1 << 5;
+const NTG_STREAM_CAPTURE: i32 = 0;
+const NTG_STREAM_PLAYBACK: i32 = 1;
+const NTG_STREAM_CAMERA: i32 = 2;
+const NTG_STATE_CONNECTING: i32 = 0;
+const NTG_STATE_CONNECTED: i32 = 1;
+const NTG_STATE_TIMEOUT: i32 = 2;
+const NTG_STATE_FAILED: i32 = 3;
+const NTG_STATE_CLOSED: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaDevice {
+    pub name: String,
+    /// NTgCalls' backend-specific JSON descriptor. It is opaque to Lingram.
+    pub metadata: String,
+}
+
+impl MediaDevice {
+    /// The platform identifier inside the descriptor — a PulseAudio node
+    /// name, an ALSA PCM, a V4L2 path. This is what Settings persists,
+    /// because it is the one name the rest of the app can also resolve.
+    pub fn id(&self) -> String {
+        device_id(&self.metadata).unwrap_or_default()
+    }
+
+    pub fn preference(&self) -> DevicePreference {
+        DevicePreference {
+            name: self.name.clone(),
+            id: self.id(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeviceInventory {
+    pub microphones: Vec<MediaDevice>,
+    pub speakers: Vec<MediaDevice>,
+    pub cameras: Vec<MediaDevice>,
+}
+
+impl DeviceInventory {
+    pub fn list(&self, kind: DeviceKind) -> &[MediaDevice] {
+        match kind {
+            DeviceKind::Microphone => &self.microphones,
+            DeviceKind::Speaker => &self.speakers,
+            DeviceKind::Camera => &self.cameras,
+        }
+    }
+
+    pub fn resolve(&self, kind: DeviceKind, preference: &DevicePreference) -> Option<MediaDevice> {
+        self.resolve_with_default(kind, preference, system_default_device_id(kind))
+    }
+
+    /// The preference carries the platform's own device id rather than
+    /// NTgCalls' descriptor, because the same choice also has to reach
+    /// GStreamer (`audio.rs`). Matching on the id is what keeps one setting
+    /// meaningful across two media stacks that share nothing else.
+    fn resolve_with_default(
+        &self,
+        kind: DeviceKind,
+        preference: &DevicePreference,
+        system_default: Option<String>,
+    ) -> Option<MediaDevice> {
+        let devices = self.list(kind);
+        if !preference.id.is_empty() {
+            if let Some(device) = devices
+                .iter()
+                .find(|device| device_id(&device.metadata).as_deref() == Some(&preference.id))
+            {
+                return Some(device.clone());
+            }
+        }
+
+        if let Some(default_id) = system_default {
+            if let Some(device) = devices
+                .iter()
+                .find(|device| device_id(&device.metadata).as_deref() == Some(&default_id))
+            {
+                return Some(device.clone());
+            }
+        }
+        // A native ALSA backend has no Pulse server to query. Its
+        // conventional `default` PCM follows the user's ALSA routing even
+        // though hardware enumeration does not include that virtual id.
+        if matches!(kind, DeviceKind::Microphone | DeviceKind::Speaker)
+            && devices
+                .iter()
+                .any(|device| device_id(&device.metadata).is_some_and(|id| id.starts_with("hw:")))
+        {
+            return Some(conventional_default(kind));
+        }
+        // An audio kind never resolves to nothing. Handing the media engine a
+        // null playback device is not "use the system default" — it is no
+        // rendering at all, which sounds exactly like a working call in which
+        // the other person is silent, with no error anywhere to say so.
+        match devices.first() {
+            Some(device) => Some(device.clone()),
+            None if kind != DeviceKind::Camera => Some(conventional_default(kind)),
+            None => None,
+        }
+    }
+}
+
+/// The descriptor for "whatever the system is using", for when enumeration
+/// produced nothing to choose from.
+fn conventional_default(kind: DeviceKind) -> MediaDevice {
+    MediaDevice {
+        name: "System default".into(),
+        metadata: serde_json::json!({
+            "is_microphone": kind == DeviceKind::Microphone,
+            "id": "default",
+        })
+        .to_string(),
+    }
+}
+
+fn system_default_device_id(kind: DeviceKind) -> Option<String> {
+    let command = match kind {
+        DeviceKind::Microphone => "get-default-source",
+        DeviceKind::Speaker => "get-default-sink",
+        DeviceKind::Camera => return None,
+    };
+    let output = std::process::Command::new("pactl")
+        .arg(command)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8(output.stdout).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn device_id(metadata: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(metadata).ok()? {
+        serde_json::Value::Object(values) => values
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::to_owned),
+        // NTgCalls 2.2.5 serializes Linux camera metadata from
+        // `json{{"id", id}}` as this two-item array. Accept it and normalize
+        // before the media engine sees it.
+        serde_json::Value::Array(values)
+            if values.first().and_then(|value| value.as_str()) == Some("id") =>
+        {
+            values.get(1).and_then(|id| id.as_str()).map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+fn normalized_metadata(kind: DeviceKind, metadata: String) -> String {
+    if kind != DeviceKind::Camera {
+        return metadata;
+    }
+    device_id(&metadata)
+        .map(|id| serde_json::json!({"id": id}).to_string())
+        .unwrap_or(metadata)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Failed,
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+pub enum NativeEvent {
+    Signaling(Vec<u8>),
+    Connection(ConnectionState),
+    Error(String),
+}
+
+/// A copied I420 frame. NTgCalls owns callback buffers only for the duration
+/// of the callback, hence the owned `data` here.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    pub width: u16,
+    pub height: u16,
+    pub rotation: u16,
+    pub data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct LatestFrames {
+    local: Option<VideoFrame>,
+    remote: Option<VideoFrame>,
+}
+
+#[derive(Clone)]
+pub struct NativeLibrary {
+    api: Arc<Api>,
+    protocol: CallProtocol,
+    /// Enumeration is a snapshot, and hardware is not: a headset plugged in
+    /// after start-up is invisible to a list read once at load. Telegram
+    /// Desktop re-reads its own list whenever a device fails to open or the
+    /// system reports a change (`media_audio.cpp`, `forceRefresh`); this is
+    /// the same idea with one list behind a lock.
+    devices: Arc<Mutex<DeviceInventory>>,
+}
+
+impl NativeLibrary {
+    pub fn load() -> Result<Self, String> {
+        let api = Arc::new(Api::load()?);
+        let protocol = api.protocol()?;
+        let devices = api.devices()?;
+        // Enumeration is the first thing to check when a call is one-way:
+        // an empty speaker list means the media engine has nowhere to render
+        // the other person, however healthy the connection looks.
+        tracing::info!(
+            microphones = devices.microphones.len(),
+            speakers = devices.speakers.len(),
+            cameras = devices.cameras.len(),
+            "native call devices enumerated"
+        );
+        Ok(Self {
+            api,
+            protocol,
+            devices: Arc::new(Mutex::new(devices)),
+        })
+    }
+
+    pub fn protocol(&self) -> &CallProtocol {
+        &self.protocol
+    }
+
+    pub fn devices(&self) -> DeviceInventory {
+        self.devices.lock().expect("device inventory lock").clone()
+    }
+
+    /// Re-reads the engine's device list. Called when the system's audio
+    /// hardware changes, so a device attached after start-up can still be
+    /// chosen — and so a call already running can move onto it.
+    pub fn refresh_devices(&self) {
+        match self.api.devices() {
+            Ok(devices) => {
+                tracing::info!(
+                    microphones = devices.microphones.len(),
+                    speakers = devices.speakers.len(),
+                    cameras = devices.cameras.len(),
+                    "native call devices re-enumerated"
+                );
+                *self.devices.lock().expect("device inventory lock") = devices;
+            }
+            Err(e) => tracing::warn!(error = %e, "call devices could not be re-enumerated"),
+        }
+    }
+
+    pub fn start(
+        &self,
+        call: &Call,
+        microphone: &DevicePreference,
+        speaker: &DevicePreference,
+        camera: &DevicePreference,
+    ) -> Result<Engine, String> {
+        let CallState::Ready {
+            protocol,
+            servers,
+            encryption_key,
+            allow_p2p,
+            ..
+        } = &call.state
+        else {
+            return Err("The call is not ready for media yet".into());
+        };
+
+        let inventory = self.devices();
+        let config = EngineConfig {
+            user_id: call.user_id,
+            is_outgoing: call.is_outgoing,
+            is_video: call.is_video,
+            camera_enabled: call.is_video,
+            protocol: protocol.clone(),
+            servers: servers.clone(),
+            encryption_key: encryption_key.clone(),
+            allow_p2p: *allow_p2p,
+            microphone: inventory.resolve(DeviceKind::Microphone, microphone),
+            speaker: inventory.resolve(DeviceKind::Speaker, speaker),
+            camera: inventory.resolve(DeviceKind::Camera, camera),
+        };
+        Engine::spawn(Arc::clone(&self.api), config)
+    }
+}
+
+struct EngineConfig {
+    user_id: UserId,
+    is_outgoing: bool,
+    is_video: bool,
+    camera_enabled: bool,
+    protocol: CallProtocol,
+    servers: Vec<tg_core::types::CallServer>,
+    encryption_key: Vec<u8>,
+    allow_p2p: bool,
+    microphone: Option<MediaDevice>,
+    speaker: Option<MediaDevice>,
+    camera: Option<MediaDevice>,
+}
+
+enum Command {
+    Signal(Vec<u8>),
+    Mute(bool),
+    Devices {
+        microphone: Option<MediaDevice>,
+        speaker: Option<MediaDevice>,
+        camera: Option<MediaDevice>,
+        is_video: bool,
+        camera_enabled: bool,
+    },
+    Stop,
+}
+
+pub struct Engine {
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<NativeEvent>,
+    frames: Arc<Mutex<LatestFrames>>,
+}
+
+impl Engine {
+    fn spawn(api: Arc<Api>, config: EngineConfig) -> Result<Self, String> {
+        let (commands_tx, commands_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let frames = Arc::new(Mutex::new(LatestFrames::default()));
+        let callback = Box::new(CallbackContext {
+            events: events_tx.clone(),
+            frames: Arc::clone(&frames),
+        });
+        let callback_ptr = Box::into_raw(callback) as usize;
+        std::thread::Builder::new()
+            .name("lingram-call".into())
+            .spawn(move || {
+                // SAFETY: callback_ptr was made by Box::into_raw above and is
+                // reclaimed exactly once after the native instance is gone.
+                let callback_ptr = callback_ptr as *mut CallbackContext;
+                let result = unsafe { run_engine(&api, &config, commands_rx, callback_ptr) };
+                if let Err(error) = result {
+                    let _ = events_tx.send(NativeEvent::Error(error));
+                }
+                unsafe { drop(Box::from_raw(callback_ptr)) };
+            })
+            .map_err(|error| format!("Could not start the call media thread: {error}"))?;
+
+        Ok(Self {
+            commands: commands_tx,
+            events: events_rx,
+            frames,
+        })
+    }
+
+    pub fn signal(&self, data: Vec<u8>) {
+        let _ = self.commands.send(Command::Signal(data));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.commands.send(Command::Mute(muted));
+    }
+
+    pub fn set_devices(
+        &self,
+        microphone: Option<MediaDevice>,
+        speaker: Option<MediaDevice>,
+        camera: Option<MediaDevice>,
+        is_video: bool,
+        camera_enabled: bool,
+    ) {
+        let _ = self.commands.send(Command::Devices {
+            microphone,
+            speaker,
+            camera,
+            is_video,
+            camera_enabled,
+        });
+    }
+
+    pub fn try_event(&self) -> Option<NativeEvent> {
+        self.events.try_recv().ok()
+    }
+
+    pub fn take_frames(&self) -> (Option<VideoFrame>, Option<VideoFrame>) {
+        let mut frames = self.frames.lock().expect("call frames lock");
+        (frames.local.take(), frames.remote.take())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+    }
+}
+
+struct CallbackContext {
+    events: mpsc::Sender<NativeEvent>,
+    frames: Arc<Mutex<LatestFrames>>,
+}
+
+unsafe fn run_engine(
+    api: &Api,
+    config: &EngineConfig,
+    commands: mpsc::Receiver<Command>,
+    callback: *mut CallbackContext,
+) -> Result<(), String> {
+    let ptr = (api.init)();
+    if ptr == 0 {
+        return Err("The native call engine could not be initialized".into());
+    }
+    let _guard = InstanceGuard { api, ptr };
+
+    check_immediate((api.on_signaling)(ptr, signaling_callback, callback.cast()))?;
+    check_immediate((api.on_connection)(
+        ptr,
+        connection_callback,
+        callback.cast(),
+    ))?;
+    check_immediate((api.on_frames)(ptr, frame_callback, callback.cast()))?;
+
+    wait_async(|future| (api.create_p2p)(ptr, config.user_id, future))?;
+    set_sources(api, ptr, config.user_id, config, NTG_STREAM_CAPTURE)?;
+    set_sources(api, ptr, config.user_id, config, NTG_STREAM_PLAYBACK)?;
+    wait_async(|future| {
+        (api.skip_exchange)(
+            ptr,
+            config.user_id,
+            config.encryption_key.as_ptr(),
+            config.encryption_key.len() as c_int,
+            config.is_outgoing,
+            future,
+        )
+    })?;
+    connect(api, ptr, config)?;
+
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Signal(mut data) => wait_async(|future| {
+                (api.send_signaling)(
+                    ptr,
+                    config.user_id,
+                    data.as_mut_ptr(),
+                    data.len() as c_int,
+                    future,
+                )
+            })?,
+            Command::Mute(muted) => {
+                let function = if muted { api.mute } else { api.unmute };
+                wait_async(|future| function(ptr, config.user_id, future))?;
+            }
+            Command::Devices {
+                microphone,
+                speaker,
+                camera,
+                is_video,
+                camera_enabled,
+            } => {
+                let updated = EngineConfig {
+                    user_id: config.user_id,
+                    is_outgoing: config.is_outgoing,
+                    is_video,
+                    camera_enabled,
+                    protocol: config.protocol.clone(),
+                    servers: config.servers.clone(),
+                    encryption_key: config.encryption_key.clone(),
+                    allow_p2p: config.allow_p2p,
+                    microphone,
+                    speaker,
+                    camera,
+                };
+                set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)?;
+                set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_PLAYBACK)?;
+            }
+            Command::Stop => break,
+        }
+    }
+    let _ = wait_async(|future| (api.stop)(ptr, config.user_id, future));
+    Ok(())
+}
+
+/// The device whose descriptor belongs in the media description's *first
+/// audio slot*, for this stream mode.
+///
+/// The slots in `ntg_media_description_struct` do not name local hardware.
+/// They name a stream, and which stream depends on the mode: capturing, the
+/// `microphone` slot is this machine's microphone; playing back, it is the
+/// **other party's** audio, and the descriptor in it says which local device
+/// renders them. NTgCalls decides whether to receive audio at all from that
+/// slot alone — `stream_manager.cpp`'s `optimizeSources` runs
+/// `pc->enableAudioIncoming(writers.contains(Microphone) || …)` — so putting
+/// the speaker in the `speaker` slot, as its name invites, negotiates a call
+/// with no incoming audio: the other person hears you, you hear nothing, and
+/// nothing reports an error. Its video counterpart was always right, which is
+/// why video calls showed the remote picture while sounding one-way.
+fn audio_device_for(mode: c_int, config: &EngineConfig) -> Option<&MediaDevice> {
+    if mode == NTG_STREAM_PLAYBACK {
+        config.speaker.as_ref()
+    } else {
+        config.microphone.as_ref()
+    }
+}
+
+unsafe fn set_sources(
+    api: &Api,
+    ptr: usize,
+    user_id: UserId,
+    config: &EngineConfig,
+    mode: c_int,
+) -> Result<(), String> {
+    let audio_device = audio_device_for(mode, config);
+    let audio_input = audio_device
+        .map(|device| c_string(&device.metadata))
+        .transpose()?;
+    let camera_input = config
+        .camera
+        .as_ref()
+        .map(|device| c_string(&device.metadata))
+        .transpose()?;
+
+    let mut audio = audio_input.as_ref().map(|input| NtgAudioDescription {
+        media_source: NTG_DEVICE,
+        input: input.as_ptr().cast_mut(),
+        sample_rate: 48_000,
+        channel_count: 2,
+        keep_open: false,
+    });
+    let mut camera = if config.is_video {
+        if mode == NTG_STREAM_CAPTURE {
+            config
+                .camera_enabled
+                .then(|| {
+                    camera_input.as_ref().map(|input| NtgVideoDescription {
+                        media_source: NTG_DEVICE,
+                        input: input.as_ptr().cast_mut(),
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        keep_open: false,
+                    })
+                })
+                .flatten()
+        } else {
+            Some(NtgVideoDescription {
+                media_source: NTG_EXTERNAL,
+                input: ptr::null_mut(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                keep_open: false,
+            })
+        }
+    } else {
+        None
+    };
+    // Which device each direction actually got. Device names are local
+    // hardware, not account data, and this is the only line that can
+    // distinguish "the call is silent" from "the call is playing into a
+    // device that is not the one you are listening to".
+    let direction = if mode == NTG_STREAM_PLAYBACK {
+        "playback"
+    } else {
+        "capture"
+    };
+    match audio_device {
+        Some(device) => tracing::info!(
+            direction,
+            device = %device.name,
+            id = %device.id(),
+            "call audio device"
+        ),
+        None => tracing::warn!(direction, "call audio has no device and will be silent"),
+    }
+
+    let description = NtgMediaDescription {
+        microphone: audio
+            .as_mut()
+            .map_or(ptr::null_mut(), |value| value as *mut _),
+        speaker: ptr::null_mut(),
+        camera: camera
+            .as_mut()
+            .map_or(ptr::null_mut(), |value| value as *mut _),
+        screen: ptr::null_mut(),
+    };
+    wait_async(|future| (api.set_sources)(ptr, user_id, mode, description, future))
+}
+
+unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), String> {
+    struct OwnedServer {
+        ipv4: CString,
+        ipv6: CString,
+        username: CString,
+        password: CString,
+        peer_tag: Vec<u8>,
+        turn: bool,
+        stun: bool,
+        tcp: bool,
+    }
+    let owned: Vec<OwnedServer> = config
+        .servers
+        .iter()
+        .map(|server| {
+            let (username, password, peer_tag, turn, stun, tcp) = match &server.kind {
+                CallServerType::TelegramReflector { peer_tag, is_tcp } => {
+                    ("", "", peer_tag.clone(), false, false, *is_tcp)
+                }
+                CallServerType::Webrtc {
+                    username,
+                    password,
+                    supports_turn,
+                    supports_stun,
+                } => (
+                    username.as_str(),
+                    password.as_str(),
+                    Vec::new(),
+                    *supports_turn,
+                    *supports_stun,
+                    false,
+                ),
+                CallServerType::Unsupported => ("", "", Vec::new(), false, false, false),
+            };
+            Ok(OwnedServer {
+                ipv4: c_string(&server.ip_address)?,
+                ipv6: c_string(&server.ipv6_address)?,
+                username: c_string(username)?,
+                password: c_string(password)?,
+                peer_tag,
+                turn,
+                stun,
+                tcp,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let mut servers: Vec<NtgRtcServer> = config
+        .servers
+        .iter()
+        .zip(&owned)
+        .map(|(server, owned)| NtgRtcServer {
+            id: server.id as u64,
+            ipv4: owned.ipv4.as_ptr().cast_mut(),
+            ipv6: owned.ipv6.as_ptr().cast_mut(),
+            username: owned.username.as_ptr().cast_mut(),
+            password: owned.password.as_ptr().cast_mut(),
+            port: server.port.clamp(0, u16::MAX as i32) as u16,
+            turn: owned.turn,
+            stun: owned.stun,
+            tcp: owned.tcp,
+            peer_tag: owned.peer_tag.as_ptr().cast_mut(),
+            peer_tag_size: owned.peer_tag.len() as c_int,
+        })
+        .collect();
+    let versions: Vec<CString> = config
+        .protocol
+        .library_versions
+        .iter()
+        .map(|version| c_string(version))
+        .collect::<Result<_, _>>()?;
+    let mut version_ptrs: Vec<*mut c_char> = versions
+        .iter()
+        .map(|version| version.as_ptr().cast_mut())
+        .collect();
+    wait_async(|future| {
+        (api.connect_p2p)(
+            ptr,
+            config.user_id,
+            servers.as_mut_ptr(),
+            servers.len() as c_int,
+            version_ptrs.as_mut_ptr(),
+            version_ptrs.len() as c_int,
+            config.allow_p2p,
+            future,
+        )
+    })
+}
+
+fn c_string(value: &str) -> Result<CString, String> {
+    CString::new(value).map_err(|_| "A media device or server name contains a NUL byte".into())
+}
+
+unsafe extern "C" fn async_callback(user_data: *mut c_void) {
+    let sender = Box::from_raw(user_data.cast::<mpsc::Sender<()>>());
+    let _ = sender.send(());
+}
+
+unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let user_data = Box::into_raw(Box::new(tx));
+    let mut error_code = -4;
+    let mut error_message: *mut c_char = ptr::null_mut();
+    let immediate = invoke(NtgAsync {
+        user_data: user_data.cast(),
+        error_code: &mut error_code,
+        error_message: &mut error_message,
+        promise: async_callback,
+    });
+    if immediate != 0 {
+        drop(Box::from_raw(user_data));
+        return Err(format!("Native call engine error {immediate}"));
+    }
+    rx.recv()
+        .map_err(|_| "The native call engine ended an operation unexpectedly".to_owned())?;
+    let message = if error_message.is_null() {
+        String::new()
+    } else {
+        let message = CStr::from_ptr(error_message).to_string_lossy().into_owned();
+        libc::free(error_message.cast());
+        message
+    };
+    if error_code == 0 {
+        Ok(())
+    } else if message.is_empty() {
+        Err(format!("Native call engine error {error_code}"))
+    } else {
+        Err(format!("Native call engine error {error_code}: {message}"))
+    }
+}
+
+fn check_immediate(code: c_int) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("Native call engine error {code}"))
+    }
+}
+
+unsafe extern "C" fn signaling_callback(
+    _ptr: usize,
+    _user_id: i64,
+    data: *mut u8,
+    size: c_int,
+    user_data: *mut c_void,
+) {
+    if data.is_null() || size <= 0 || user_data.is_null() {
+        return;
+    }
+    let context = &*user_data.cast::<CallbackContext>();
+    let data = std::slice::from_raw_parts(data, size as usize).to_vec();
+    let _ = context.events.send(NativeEvent::Signaling(data));
+}
+
+unsafe extern "C" fn connection_callback(
+    _ptr: usize,
+    _user_id: i64,
+    info: NtgNetworkInfo,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    let state = match info.state {
+        NTG_STATE_CONNECTING => ConnectionState::Connecting,
+        NTG_STATE_CONNECTED => ConnectionState::Connected,
+        NTG_STATE_TIMEOUT | NTG_STATE_FAILED => ConnectionState::Failed,
+        NTG_STATE_CLOSED => ConnectionState::Closed,
+        _ => return,
+    };
+    let context = &*user_data.cast::<CallbackContext>();
+    let _ = context.events.send(NativeEvent::Connection(state));
+}
+
+unsafe extern "C" fn frame_callback(
+    _ptr: usize,
+    _user_id: i64,
+    mode: c_int,
+    device: c_int,
+    frames: *mut NtgFrame,
+    size: u64,
+    user_data: *mut c_void,
+) {
+    if device != NTG_STREAM_CAMERA || frames.is_null() || size == 0 || user_data.is_null() {
+        return;
+    }
+    let context = &*user_data.cast::<CallbackContext>();
+    let frames = std::slice::from_raw_parts(frames, size as usize);
+    let Some(frame) = frames
+        .iter()
+        .find(|frame| !frame.data.is_null() && frame.size_data > 0)
+    else {
+        return;
+    };
+    let copied = VideoFrame {
+        width: frame.frame_data.width,
+        height: frame.frame_data.height,
+        rotation: frame.frame_data.rotation,
+        data: std::slice::from_raw_parts(frame.data, frame.size_data as usize).to_vec(),
+    };
+    let mut latest = context.frames.lock().expect("call frames lock");
+    if mode == NTG_STREAM_CAPTURE {
+        latest.local = Some(copied);
+    } else {
+        latest.remote = Some(copied);
+    }
+}
+
+struct InstanceGuard<'a> {
+    api: &'a Api,
+    ptr: usize,
+}
+
+impl Drop for InstanceGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.destroy)(self.ptr);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NtgAsync {
+    user_data: *mut c_void,
+    error_code: *mut c_int,
+    error_message: *mut *mut c_char,
+    promise: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct NtgAudioDescription {
+    media_source: c_int,
+    input: *mut c_char,
+    sample_rate: u32,
+    channel_count: u8,
+    keep_open: bool,
+}
+
+#[repr(C)]
+struct NtgVideoDescription {
+    media_source: c_int,
+    input: *mut c_char,
+    width: i16,
+    height: i16,
+    fps: u8,
+    keep_open: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NtgMediaDescription {
+    microphone: *mut NtgAudioDescription,
+    speaker: *mut NtgAudioDescription,
+    camera: *mut NtgVideoDescription,
+    screen: *mut NtgVideoDescription,
+}
+
+#[repr(C)]
+struct NtgRtcServer {
+    id: u64,
+    ipv4: *mut c_char,
+    ipv6: *mut c_char,
+    username: *mut c_char,
+    password: *mut c_char,
+    port: u16,
+    turn: bool,
+    stun: bool,
+    tcp: bool,
+    peer_tag: *mut u8,
+    peer_tag_size: c_int,
+}
+
+#[repr(C)]
+struct NtgProtocol {
+    min_layer: i32,
+    max_layer: i32,
+    udp_p2p: bool,
+    udp_reflector: bool,
+    library_versions: *mut *mut c_char,
+    library_versions_size: c_int,
+}
+
+#[repr(C)]
+struct NtgDeviceInfo {
+    name: *mut c_char,
+    metadata: *mut c_char,
+}
+
+#[repr(C)]
+struct NtgMediaDevices {
+    microphone: *mut NtgDeviceInfo,
+    size_microphone: c_int,
+    speaker: *mut NtgDeviceInfo,
+    size_speaker: c_int,
+    camera: *mut NtgDeviceInfo,
+    size_camera: c_int,
+    screen: *mut NtgDeviceInfo,
+    size_screen: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NtgNetworkInfo {
+    kind: c_int,
+    state: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NtgFrameData {
+    absolute_capture_timestamp_ms: i64,
+    width: u16,
+    height: u16,
+    rotation: u16,
+}
+
+#[repr(C)]
+struct NtgFrame {
+    ssrc: i64,
+    data: *mut u8,
+    size_data: c_int,
+    frame_data: NtgFrameData,
+}
+
+type FnInit = unsafe extern "C" fn() -> usize;
+type FnDestroy = unsafe extern "C" fn(usize) -> c_int;
+type FnSimple = unsafe extern "C" fn(usize, i64, NtgAsync) -> c_int;
+type FnCreateP2p = FnSimple;
+type FnSkipExchange = unsafe extern "C" fn(usize, i64, *const u8, c_int, bool, NtgAsync) -> c_int;
+type FnConnectP2p = unsafe extern "C" fn(
+    usize,
+    i64,
+    *mut NtgRtcServer,
+    c_int,
+    *mut *mut c_char,
+    c_int,
+    bool,
+    NtgAsync,
+) -> c_int;
+type FnSignaling = unsafe extern "C" fn(usize, i64, *mut u8, c_int, NtgAsync) -> c_int;
+type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
+type FnSetSources = unsafe extern "C" fn(usize, i64, c_int, NtgMediaDescription, NtgAsync) -> c_int;
+type FnDevices = unsafe extern "C" fn(*mut NtgMediaDevices) -> c_int;
+type FnOnSignaling = unsafe extern "C" fn(
+    usize,
+    unsafe extern "C" fn(usize, i64, *mut u8, c_int, *mut c_void),
+    *mut c_void,
+) -> c_int;
+type FnOnConnection = unsafe extern "C" fn(
+    usize,
+    unsafe extern "C" fn(usize, i64, NtgNetworkInfo, *mut c_void),
+    *mut c_void,
+) -> c_int;
+type FnOnFrames = unsafe extern "C" fn(
+    usize,
+    unsafe extern "C" fn(usize, i64, c_int, c_int, *mut NtgFrame, u64, *mut c_void),
+    *mut c_void,
+) -> c_int;
+
+struct Api {
+    handle: *mut c_void,
+    init: FnInit,
+    destroy: FnDestroy,
+    create_p2p: FnCreateP2p,
+    skip_exchange: FnSkipExchange,
+    connect_p2p: FnConnectP2p,
+    send_signaling: FnSignaling,
+    get_protocol: FnProtocol,
+    set_sources: FnSetSources,
+    mute: FnSimple,
+    unmute: FnSimple,
+    stop: FnSimple,
+    get_devices: FnDevices,
+    on_signaling: FnOnSignaling,
+    on_connection: FnOnConnection,
+    on_frames: FnOnFrames,
+}
+
+// The function table is immutable after loading. NTgCalls documents its
+// instances and callbacks as thread-safe; instance use is serialized here.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+impl Api {
+    fn load() -> Result<Self, String> {
+        let candidates = library_candidates();
+        let mut errors = Vec::new();
+        for path in candidates {
+            let path_text = path.to_string_lossy();
+            let Ok(path_c) = CString::new(path_text.as_bytes()) else {
+                continue;
+            };
+            unsafe {
+                libc::dlerror();
+                // The upstream Linux binary statically contains GLib for its
+                // WebRTC device backend and exports those symbols. Without
+                // DEEPBIND its constructors resolve against GTK's process
+                // GLib and try to register fundamental GObject types twice,
+                // aborting before a call starts. Keep the bundled runtime's
+                // internal references in its own symbol scope.
+                let handle = libc::dlopen(
+                    path_c.as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_DEEPBIND,
+                );
+                if handle.is_null() {
+                    errors.push(format!("{}: {}", path.display(), dl_error()));
+                    continue;
+                }
+                let loaded: Result<Self, String> = (|| {
+                    Ok(Self {
+                        handle,
+                        init: symbol(handle, b"ntg_init\0")?,
+                        destroy: symbol(handle, b"ntg_destroy\0")?,
+                        create_p2p: symbol(handle, b"ntg_create_p2p\0")?,
+                        skip_exchange: symbol(handle, b"ntg_skip_exchange\0")?,
+                        connect_p2p: symbol(handle, b"ntg_connect_p2p\0")?,
+                        send_signaling: symbol(handle, b"ntg_send_signaling_data\0")?,
+                        get_protocol: symbol(handle, b"ntg_get_protocol\0")?,
+                        set_sources: symbol(handle, b"ntg_set_stream_sources\0")?,
+                        mute: symbol(handle, b"ntg_mute\0")?,
+                        unmute: symbol(handle, b"ntg_unmute\0")?,
+                        stop: symbol(handle, b"ntg_stop\0")?,
+                        get_devices: symbol(handle, b"ntg_get_media_devices\0")?,
+                        on_signaling: symbol(handle, b"ntg_on_signaling_data\0")?,
+                        on_connection: symbol(handle, b"ntg_on_connection_change\0")?,
+                        on_frames: symbol(handle, b"ntg_on_frames\0")?,
+                    })
+                })();
+                match loaded {
+                    Ok(api) => return Ok(api),
+                    Err(error) => {
+                        libc::dlclose(handle);
+                        errors.push(format!("{}: {error}", path.display()));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "Calling needs libntgcalls.so. Run scripts/setup-ntgcalls.sh, or set LINGRAM_NTGCALLS_LIB. {}",
+            errors.join("; ")
+        ))
+    }
+
+    fn protocol(&self) -> Result<CallProtocol, String> {
+        let mut protocol = NtgProtocol {
+            min_layer: 0,
+            max_layer: 0,
+            udp_p2p: false,
+            udp_reflector: false,
+            library_versions: ptr::null_mut(),
+            library_versions_size: 0,
+        };
+        check_immediate(unsafe { (self.get_protocol)(&mut protocol) })?;
+        let versions =
+            unsafe { copy_string_array(protocol.library_versions, protocol.library_versions_size) };
+        Ok(CallProtocol {
+            udp_p2p: protocol.udp_p2p,
+            udp_reflector: protocol.udp_reflector,
+            min_layer: protocol.min_layer,
+            max_layer: protocol.max_layer,
+            library_versions: versions,
+        })
+    }
+
+    fn devices(&self) -> Result<DeviceInventory, String> {
+        let mut devices = NtgMediaDevices {
+            microphone: ptr::null_mut(),
+            size_microphone: 0,
+            speaker: ptr::null_mut(),
+            size_speaker: 0,
+            camera: ptr::null_mut(),
+            size_camera: 0,
+            screen: ptr::null_mut(),
+            size_screen: 0,
+        };
+        check_immediate(unsafe { (self.get_devices)(&mut devices) })?;
+        unsafe {
+            Ok(DeviceInventory {
+                microphones: copy_devices(
+                    devices.microphone,
+                    devices.size_microphone,
+                    DeviceKind::Microphone,
+                ),
+                speakers: copy_devices(devices.speaker, devices.size_speaker, DeviceKind::Speaker),
+                cameras: copy_devices(devices.camera, devices.size_camera, DeviceKind::Camera),
+            })
+        }
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        unsafe {
+            libc::dlclose(self.handle);
+        }
+    }
+}
+
+fn library_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("LINGRAM_NTGCALLS_LIB") {
+        paths.push(PathBuf::from(path));
+    }
+    paths.push(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/ntgcalls/lib/libntgcalls.so"),
+    );
+    paths.push(PathBuf::from("libntgcalls.so"));
+    paths.push(PathBuf::from("/usr/local/lib/libntgcalls.so"));
+    paths.push(PathBuf::from("/usr/lib/libntgcalls.so"));
+    paths
+}
+
+unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    libc::dlerror();
+    let pointer = libc::dlsym(handle, name.as_ptr().cast());
+    if pointer.is_null() {
+        return Err(dl_error());
+    }
+    Ok(std::mem::transmute_copy(&pointer))
+}
+
+unsafe fn copy_string_array(values: *mut *mut c_char, size: c_int) -> Vec<String> {
+    if values.is_null() || size <= 0 {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(values, size as usize)
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(|value| CStr::from_ptr(*value).to_string_lossy().into_owned())
+        .collect()
+}
+
+unsafe fn copy_devices(
+    values: *mut NtgDeviceInfo,
+    size: c_int,
+    kind: DeviceKind,
+) -> Vec<MediaDevice> {
+    if values.is_null() || size <= 0 {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(values, size as usize)
+        .iter()
+        .map(|device| MediaDevice {
+            name: if device.name.is_null() {
+                "Unnamed device".into()
+            } else {
+                CStr::from_ptr(device.name).to_string_lossy().into_owned()
+            },
+            metadata: normalized_metadata(
+                kind,
+                if device.metadata.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(device.metadata)
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            ),
+        })
+        .collect()
+}
+
+unsafe fn dl_error() -> String {
+    let error = libc::dlerror();
+    if error.is_null() {
+        "unknown dynamic-loader error".into()
+    } else {
+        CStr::from_ptr(error).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_preference_falls_back_to_the_first_available_device() {
+        let inventory = DeviceInventory {
+            microphones: vec![MediaDevice {
+                name: "Default".into(),
+                metadata: r#"{"is_microphone":true,"id":"first"}"#.into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            inventory
+                .resolve(DeviceKind::Microphone, &DevicePreference::default())
+                .unwrap()
+                .metadata,
+            r#"{"is_microphone":true,"id":"first"}"#
+        );
+    }
+
+    #[test]
+    fn missing_persisted_device_falls_back_safely() {
+        let inventory = DeviceInventory {
+            speakers: vec![MediaDevice {
+                name: "Current".into(),
+                metadata: "current".into(),
+            }],
+            ..Default::default()
+        };
+        let preference = DevicePreference {
+            name: "Removed".into(),
+            id: "old".into(),
+        };
+        assert_eq!(
+            inventory
+                .resolve(DeviceKind::Speaker, &preference)
+                .unwrap()
+                .metadata,
+            "current"
+        );
+    }
+
+    #[test]
+    fn automatic_output_uses_the_reported_pulse_default_not_list_order() {
+        let inventory = DeviceInventory {
+            speakers: vec![
+                MediaDevice {
+                    name: "Unused HDMI".into(),
+                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
+                },
+                MediaDevice {
+                    name: "USB headset".into(),
+                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let selected = inventory
+            .resolve_with_default(
+                DeviceKind::Speaker,
+                &DevicePreference::default(),
+                Some("usb".into()),
+            )
+            .expect("default output exists");
+        assert_eq!(selected.name, "USB headset");
+    }
+
+    #[test]
+    fn the_application_wide_device_id_selects_the_matching_call_device() {
+        // Settings stores the platform id, which is all GStreamer and
+        // NTgCalls have in common; a call must still find its own device
+        // from it, or picking a speaker would only affect voice messages.
+        let inventory = DeviceInventory {
+            speakers: vec![
+                MediaDevice {
+                    name: "Unused HDMI".into(),
+                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
+                },
+                MediaDevice {
+                    name: "USB headset".into(),
+                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let selected = inventory
+            .resolve_with_default(
+                DeviceKind::Speaker,
+                &DevicePreference {
+                    name: "USB headset".into(),
+                    id: "usb".into(),
+                },
+                Some("hdmi".into()),
+            )
+            .expect("the chosen device exists");
+        assert_eq!(selected.name, "USB headset");
+    }
+
+    #[test]
+    fn removed_explicit_output_falls_back_to_the_current_system_default() {
+        let inventory = DeviceInventory {
+            speakers: vec![
+                MediaDevice {
+                    name: "Unused HDMI".into(),
+                    metadata: r#"{"is_microphone":false,"id":"hdmi"}"#.into(),
+                },
+                MediaDevice {
+                    name: "USB headset".into(),
+                    metadata: r#"{"is_microphone":false,"id":"usb"}"#.into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let selected = inventory
+            .resolve_with_default(
+                DeviceKind::Speaker,
+                &DevicePreference {
+                    name: "Unplugged headset".into(),
+                    id: "gone".into(),
+                },
+                Some("usb".into()),
+            )
+            .expect("default output exists");
+        assert_eq!(selected.name, "USB headset");
+    }
+
+    #[test]
+    fn ntgcalls_camera_array_metadata_is_normalized_to_an_object() {
+        assert_eq!(
+            normalized_metadata(DeviceKind::Camera, r#"["id","camera-1"]"#.into()),
+            r#"{"id":"camera-1"}"#
+        );
+    }
+
+    #[test]
+    fn playback_routes_the_speaker_into_the_incoming_audio_slot() {
+        // The regression this guards is a call that is audible in one
+        // direction only: NTgCalls enables incoming audio solely on the
+        // strength of the description's first audio slot, so a speaker left
+        // in the slot named after it is silence with no error.
+        let config = EngineConfig {
+            user_id: 1,
+            is_outgoing: true,
+            is_video: false,
+            camera_enabled: false,
+            protocol: CallProtocol {
+                udp_p2p: true,
+                udp_reflector: true,
+                min_layer: 92,
+                max_layer: 92,
+                library_versions: Vec::new(),
+            },
+            servers: Vec::new(),
+            encryption_key: Vec::new(),
+            allow_p2p: true,
+            microphone: Some(MediaDevice {
+                name: "Headset microphone".into(),
+                metadata: r#"{"is_microphone":true,"id":"in"}"#.into(),
+            }),
+            speaker: Some(MediaDevice {
+                name: "Headset".into(),
+                metadata: r#"{"is_microphone":false,"id":"out"}"#.into(),
+            }),
+            camera: None,
+        };
+
+        assert_eq!(
+            audio_device_for(NTG_STREAM_PLAYBACK, &config).map(MediaDevice::id),
+            Some("out".to_owned())
+        );
+        assert_eq!(
+            audio_device_for(NTG_STREAM_CAPTURE, &config).map(MediaDevice::id),
+            Some("in".to_owned())
+        );
+    }
+
+    #[test]
+    #[ignore = "diagnostic: prints this machine's real call devices"]
+    fn probe_ntgcalls_devices() {
+        let native = match NativeLibrary::load() {
+            Ok(native) => native,
+            Err(e) => {
+                eprintln!("LOAD FAILED: {e}");
+                return;
+            }
+        };
+        for (kind, label) in [
+            (DeviceKind::Microphone, "MIC"),
+            (DeviceKind::Speaker, "SPK"),
+            (DeviceKind::Camera, "CAM"),
+        ] {
+            for device in native.devices().list(kind) {
+                eprintln!(
+                    "{label} name={:?} metadata={}",
+                    device.name, device.metadata
+                );
+            }
+        }
+        let dir = std::path::PathBuf::from(std::env::var("HOME").expect("HOME"))
+            .join(".local/share/lingram");
+        let settings = tg_core::settings::AppSettings::load(&dir);
+        eprintln!("PREF-IN  {:?}", settings.audio_input);
+        eprintln!("PREF-OUT {:?}", settings.audio_output);
+        eprintln!(
+            "RESOLVED-MIC {:?}",
+            native
+                .devices()
+                .resolve(DeviceKind::Microphone, &settings.audio_input)
+        );
+        eprintln!(
+            "RESOLVED-SPK {:?}",
+            native
+                .devices()
+                .resolve(DeviceKind::Speaker, &settings.audio_output)
+        );
+    }
+}

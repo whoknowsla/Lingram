@@ -1,0 +1,661 @@
+//! Voice messages: playing one at an adjustable rate, and recording one.
+//!
+//! `gtk::MediaFile` is not used here even though it plays audio, because it
+//! exposes no playback rate — and a voice message that cannot be slowed down
+//! or sped up is the one thing a listener asks for most. GStreamer is the
+//! same stack GTK is already running on, so this is one dependency deeper,
+//! not a second media engine.
+//!
+//! Two rules shape the API:
+//!
+//! * **One voice message plays at a time.** Starting a second stops the
+//!   first, exactly as every Telegram client behaves; the player is owned by
+//!   the conversation, not by a row.
+//! * **Every outcome is spoken.** GStreamer reports a missing decoder, a
+//!   missing microphone and end-of-stream asynchronously, long after the call
+//!   that started them returned. Silence would leave the user pressing keys
+//!   at something that stopped working.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gtk::glib;
+
+use crate::announcer::{Announcer, Class};
+use crate::audio::Audio;
+
+/// Level readings per second while recording; 20 is fine enough for a
+/// hundred-sample waveform up to a five-minute message.
+const LEVEL_HZ: u64 = 20;
+
+/// Initialises GStreamer once per process. Returns false when the library is
+/// unusable, so callers can say so rather than crash.
+pub(crate) fn ensure_gstreamer() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| match gst::init() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "GStreamer could not be initialised");
+            false
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+
+/// What a player is doing, for the caller's own labels and announcements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerState {
+    Idle,
+    Playing,
+    Paused,
+}
+
+type StateHandler = Rc<dyn Fn(PlayerState)>;
+
+/// A single-stream audio player with a playback rate.
+#[derive(Clone)]
+pub struct Player {
+    inner: Rc<PlayerInner>,
+}
+
+struct PlayerInner {
+    pipeline: RefCell<Option<gst::Element>>,
+    announcer: Announcer,
+    /// Read at every `play`, not once here: the user may change the speaker
+    /// in Settings between two voice messages.
+    audio: Audio,
+    /// Identifies what is loaded, so the caller can tell "this message" from
+    /// "some other message" without holding the path.
+    token: RefCell<Option<String>>,
+    rate: Cell<f64>,
+    /// A rate seek refused before preroll is retried on the first
+    /// `AsyncDone`. A successful seek clears this before it can emit its own
+    /// `AsyncDone`, otherwise that completion would start an endless seek
+    /// loop.
+    rate_pending: Cell<bool>,
+    state: Cell<PlayerState>,
+    listeners: RefCell<Vec<StateHandler>>,
+    /// Path handed to the system player if GStreamer cannot decode the file.
+    path: RefCell<String>,
+    /// Dropping this guard removes the bus watch, so it has to be held for
+    /// as long as the stream it belongs to — discarding it would silence
+    /// every late error and the end of the message.
+    watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+}
+
+impl Player {
+    pub fn new(announcer: &Announcer, audio: &Audio) -> Player {
+        Player {
+            inner: Rc::new(PlayerInner {
+                pipeline: RefCell::new(None),
+                announcer: announcer.clone(),
+                audio: audio.clone(),
+                token: RefCell::new(None),
+                rate: Cell::new(1.0),
+                rate_pending: Cell::new(false),
+                state: Cell::new(PlayerState::Idle),
+                listeners: RefCell::new(Vec::new()),
+                path: RefCell::new(String::new()),
+                watch: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// Runs `handler` whenever playback starts, pauses or ends, so a button
+    /// label follows the stream instead of predicting it.
+    pub fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+        self.inner.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    pub fn state(&self) -> PlayerState {
+        self.inner.state.get()
+    }
+
+    /// The token of what is loaded, playing or paused.
+    pub fn token(&self) -> Option<String> {
+        self.inner.token.borrow().clone()
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.inner.rate.get()
+    }
+
+    /// Starts `path` at `rate`. Any previous stream is dropped first.
+    /// Returns false when GStreamer refused to build a pipeline at all.
+    pub fn play(&self, token: &str, path: &str, rate: f64) -> bool {
+        self.stop();
+        if !ensure_gstreamer() {
+            self.inner.announcer.announce(
+                Class::Urgent,
+                "Audio playback is unavailable on this system",
+            );
+            return false;
+        }
+        let Some(pipeline) = build_playbin() else {
+            self.inner.announcer.announce(
+                Class::Urgent,
+                "Audio playback is unavailable on this system",
+            );
+            return false;
+        };
+        let uri = match glib::filename_to_uri(path, None) {
+            Ok(uri) => uri,
+            Err(e) => {
+                tracing::warn!(error = %e, "voice note path is not a valid URI");
+                return false;
+            }
+        };
+        pipeline.set_property("uri", uri.as_str());
+        self.inner.audio.apply_to_playbin(&pipeline);
+        *self.inner.path.borrow_mut() = path.to_owned();
+        *self.inner.token.borrow_mut() = Some(token.to_owned());
+        self.inner.rate.set(rate);
+        self.inner
+            .rate_pending
+            .set((rate - 1.0).abs() > f64::EPSILON);
+
+        self.watch_bus(&pipeline);
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            tracing::warn!("voice note pipeline refused to start");
+            self.inner
+                .announcer
+                .announce(Class::Urgent, "This voice message could not be played");
+            return false;
+        }
+        *self.inner.pipeline.borrow_mut() = Some(pipeline);
+        self.set_state(PlayerState::Playing);
+        true
+    }
+
+    /// Play ↔ pause. Returns the state it settled on.
+    pub fn toggle(&self) -> PlayerState {
+        let pipeline = self.inner.pipeline.borrow().clone();
+        let Some(pipeline) = pipeline else {
+            return PlayerState::Idle;
+        };
+        let (target, state) = match self.inner.state.get() {
+            PlayerState::Playing => (gst::State::Paused, PlayerState::Paused),
+            _ => (gst::State::Playing, PlayerState::Playing),
+        };
+        if pipeline.set_state(target).is_err() {
+            return self.inner.state.get();
+        }
+        self.set_state(state);
+        state
+    }
+
+    /// Applies a new playback rate to the stream in hand, keeping the
+    /// position. A rate change is a seek in GStreamer, and a seek before the
+    /// pipeline knows its position is refused — so an early one is simply
+    /// stored and applied by the next call that succeeds.
+    pub fn set_rate(&self, rate: f64) {
+        self.inner.rate.set(rate);
+        self.inner.rate_pending.set(false);
+        if !self.apply_rate() {
+            self.inner.rate_pending.set(true);
+        }
+    }
+
+    fn apply_rate(&self) -> bool {
+        let pipeline = self.inner.pipeline.borrow().clone();
+        let Some(pipeline) = pipeline else {
+            return false;
+        };
+        let rate = self.inner.rate.get();
+        let position = pipeline
+            .query_position::<gst::ClockTime>()
+            .unwrap_or(gst::ClockTime::ZERO);
+        match pipeline.seek(
+            rate,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set,
+            position,
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "playback rate change was refused");
+                false
+            }
+        }
+    }
+
+    pub fn position(&self) -> Option<f64> {
+        let pipeline = self.inner.pipeline.borrow().clone()?;
+        pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|t| t.seconds_f64())
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        let pipeline = self.inner.pipeline.borrow().clone()?;
+        pipeline
+            .query_duration::<gst::ClockTime>()
+            .map(|t| t.seconds_f64())
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        let Some(position) = self.position() else {
+            return;
+        };
+        let target = (position + seconds).max(0.0);
+        let pipeline = self.inner.pipeline.borrow().clone();
+        let Some(pipeline) = pipeline else {
+            return;
+        };
+        let _ = pipeline.seek(
+            self.inner.rate.get(),
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds((target * 1_000_000_000.0) as u64),
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        );
+    }
+
+    /// Tears the stream down. Safe to call when nothing is playing.
+    pub fn stop(&self) {
+        // The watch goes first: a pipeline torn down under a live watch can
+        // still post messages at a player that no longer has a stream.
+        self.inner.watch.borrow_mut().take();
+        if let Some(pipeline) = self.inner.pipeline.borrow_mut().take() {
+            let _ = pipeline.set_state(gst::State::Null);
+        }
+        *self.inner.token.borrow_mut() = None;
+        self.inner.rate_pending.set(false);
+        self.set_state(PlayerState::Idle);
+    }
+
+    fn set_state(&self, state: PlayerState) {
+        if self.inner.state.get() == state {
+            return;
+        }
+        self.inner.state.set(state);
+        let listeners = self.inner.listeners.borrow().clone();
+        for listener in listeners {
+            listener(state);
+        }
+    }
+
+    /// Watches for the two things that only ever arrive late: the decoder
+    /// giving up, and the stream ending.
+    fn watch_bus(&self, pipeline: &gst::Element) {
+        let Some(bus) = pipeline.bus() else {
+            return;
+        };
+        let player = self.clone();
+        let watch = bus.add_watch_local(move |_, message| {
+            match message.view() {
+                gst::MessageView::Eos(_) => {
+                    player.stop();
+                    player.inner.announcer.announce(Class::Info, "Finished");
+                }
+                gst::MessageView::Error(error) => {
+                    let text = error.error().to_string();
+                    tracing::warn!(error = %text, "voice playback failed");
+                    let path = player.inner.path.borrow().clone();
+                    player.stop();
+                    player.inner.announcer.announce(
+                        Class::Urgent,
+                        &format!("This app cannot play that audio: {text}"),
+                    );
+                    // The system's player has plug-ins this build may not.
+                    crate::media::open_externally(&path, &player.inner.announcer);
+                }
+                gst::MessageView::AsyncDone(_) => {
+                    // The first point a seek is accepted: apply any rate the
+                    // caller asked for before the pipeline was ready. Consume
+                    // the retry before seeking: that successful seek emits
+                    // another AsyncDone and must not trigger itself forever.
+                    retry_pending_rate(&player.inner.rate_pending, || player.apply_rate());
+                }
+                _ => {}
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.inner.watch.borrow_mut() = watch.ok();
+    }
+}
+
+fn retry_pending_rate(pending: &Cell<bool>, apply: impl FnOnce() -> bool) {
+    if pending.replace(false) && !apply() {
+        pending.set(true);
+    }
+}
+
+fn build_playbin() -> Option<gst::Element> {
+    let playbin = build_stable_playbin()?;
+    // Make the filter compulsory. Without this flag playbin may bypass it,
+    // which turns a 1.5× voice message higher-pitched as well as faster.
+    playbin.set_property_from_str("flags", "audio+soft-volume+force-filters");
+    if let Ok(scaletempo) = gst::ElementFactory::make("scaletempo").build() {
+        // Spend a little more CPU matching adjacent speech windows than the
+        // general-purpose defaults. Voice notes are short and intelligibility
+        // matters more here than minimum latency.
+        scaletempo.set_property("stride", 20u32);
+        scaletempo.set_property("overlap", 0.5f64);
+        scaletempo.set_property("search", 30u32);
+        playbin.set_property("audio-filter", &scaletempo);
+    }
+    if let Ok(fakesink) = gst::ElementFactory::make("fakesink").build() {
+        playbin.set_property("video-sink", &fakesink);
+    }
+    Some(playbin)
+}
+
+/// `playbin3` in GStreamer 1.28.4 can abort the whole process in
+/// `mq_slot_handle_stream_start` when short cue and voice pipelines overlap.
+/// The mature playbin uses decodebin rather than decodebin3, supports the
+/// same rate seeks and filters, and fails through the bus instead of an
+/// assertion.
+pub(crate) fn build_stable_playbin() -> Option<gst::Element> {
+    ensure_gstreamer()
+        .then(|| gst::ElementFactory::make("playbin").build().ok())
+        .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+
+/// A finished recording, ready to be sent.
+pub struct Recording {
+    pub path: String,
+    pub duration: i64,
+    /// Telegram's packed 5-bit waveform.
+    pub waveform: Vec<u8>,
+}
+
+/// Records one Ogg Opus voice note.
+///
+/// Opus in Ogg is what Telegram voice notes are; anything else is accepted by
+/// the server but shows up on other clients as a file attachment rather than
+/// a playable voice message.
+pub struct Recorder {
+    pipeline: gst::Pipeline,
+    path: PathBuf,
+    started: std::time::Instant,
+    levels: Rc<RefCell<Vec<f64>>>,
+    /// Held for the life of the recording; see `finish` for why it is
+    /// dropped before the end-of-stream is awaited.
+    watch: Option<gst::bus::BusWatchGuard>,
+}
+
+impl Recorder {
+    /// Builds and starts a recorder. `Err` carries a sentence fit to be
+    /// announced as-is.
+    pub fn start(directory: &std::path::Path, audio: &Audio) -> Result<Recorder, String> {
+        if !ensure_gstreamer() {
+            return Err("Recording is unavailable on this system".to_owned());
+        }
+        std::fs::create_dir_all(directory)
+            .map_err(|e| format!("Could not prepare the recording folder: {e}"))?;
+        sweep_old_recordings(directory);
+        let path = directory.join(format!(
+            "voice-{}.ogg",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let location = path.to_string_lossy().into_owned();
+
+        // The source is built separately from the rest of the chain so the
+        // chosen microphone arrives as an element property rather than as a
+        // device name pasted into a launch string, which would have to be
+        // quoted correctly for every id a sound server can produce.
+        let source = audio.source().map_or_else(
+            || {
+                gst::ElementFactory::make("autoaudiosrc")
+                    .build()
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "no audio source element is installed");
+                        "This system has no working audio recorder".to_owned()
+                    })
+            },
+            Ok,
+        )?;
+
+        let encoder = build_encoder(&location)?;
+        let pipeline = gst::Pipeline::new();
+        pipeline
+            .add_many([&source, encoder.upcast_ref::<gst::Element>()])
+            .and_then(|()| source.link(&encoder))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "recording pipeline could not be linked");
+                "This system has no working audio recorder".to_owned()
+            })?;
+
+        let levels = Rc::new(RefCell::new(Vec::new()));
+        let watch = pipeline.bus().and_then(|bus| {
+            let levels = Rc::clone(&levels);
+            bus.add_watch_local(move |_, message| {
+                if let gst::MessageView::Element(element) = message.view() {
+                    if let Some(structure) = element.structure() {
+                        if structure.name() == "level" {
+                            if let Some(peak) = peak_of(structure) {
+                                levels.borrow_mut().push(peak);
+                            }
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            })
+            .ok()
+        });
+
+        pipeline.set_state(gst::State::Playing).map_err(|e| {
+            tracing::warn!(error = %e, "recorder refused to start");
+            "The microphone could not be started".to_owned()
+        })?;
+
+        Ok(Recorder {
+            pipeline,
+            path,
+            started: std::time::Instant::now(),
+            levels,
+            watch,
+        })
+    }
+
+    /// Finishes the file cleanly. Ogg needs its end-of-stream written before
+    /// the file is closed — without it the file is truncated and other
+    /// clients refuse to play it — so this sends EOS and waits for the muxer
+    /// to acknowledge it.
+    ///
+    /// The level watch is dropped first, deliberately: a bus can be *either*
+    /// watched or polled, and a watch swallows the very message this is
+    /// waiting for. With the watch gone the wait is milliseconds; the timeout
+    /// only exists so a wedged encoder cannot freeze the window.
+    pub fn finish(mut self) -> Result<Recording, String> {
+        let duration = self.started.elapsed().as_secs_f64();
+        self.watch.take();
+        self.pipeline.send_event(gst::event::Eos::new());
+        if let Some(bus) = self.pipeline.bus() {
+            let _ = bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(2),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
+
+        let waveform = tg_core::waveform::pack(&self.levels.borrow());
+        let path = self.path.to_string_lossy().into_owned();
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if meta.len() > 0 => Ok(Recording {
+                path,
+                duration: duration.round().max(1.0) as i64,
+                waveform,
+            }),
+            _ => {
+                let _ = std::fs::remove_file(&self.path);
+                Err("Nothing was recorded".to_owned())
+            }
+        }
+    }
+
+    /// Throws the recording away, file and all.
+    pub fn cancel(self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Everything downstream of the microphone: the waveform tap, the Opus
+/// encoder Telegram voice notes are made of, and the file.
+///
+/// `level` sits in the middle purely to gather the waveform other clients
+/// draw; it passes the audio through untouched.
+fn build_encoder(location: &str) -> Result<gst::Bin, String> {
+    let description = format!(
+        "audioconvert ! audioresample \
+         ! audio/x-raw,channels=1,rate=48000 \
+         ! level interval={interval} \
+         ! opusenc bitrate=32000 \
+         ! oggmux ! filesink location=\"{location}\"",
+        interval = 1_000_000_000 / LEVEL_HZ,
+    );
+    gst::parse::bin_from_description(&description, true).map_err(|e| {
+        tracing::warn!(error = %e, "recording pipeline could not be built");
+        "This system has no working audio recorder".to_owned()
+    })
+}
+
+/// Converts the loudest channel's peak (dBFS, ≤ 0) into 0.0..=1.0.
+fn peak_of(structure: &gst::StructureRef) -> Option<f64> {
+    let peaks = structure.get::<gst::List>("peak").ok()?;
+    let loudest = peaks
+        .iter()
+        .filter_map(|value| value.get::<f64>().ok())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !loudest.is_finite() {
+        return None;
+    }
+    // -60 dBFS is silence for speech; anything quieter is noise floor.
+    Some(((loudest + 60.0) / 60.0).clamp(0.0, 1.0))
+}
+
+/// Where recordings are kept until TDLib has uploaded them. Deliberately the
+/// cache directory and not a temporary file: TDLib uploads from the path
+/// given to it, so the file has to outlive the send call.
+pub fn recording_directory() -> PathBuf {
+    glib::user_cache_dir().join("lingram").join("voice")
+}
+
+/// Sent recordings cannot be deleted straight away — TDLib may still be
+/// uploading from the path — so yesterday's are cleared when the next one
+/// starts. A day is well past any upload that is still going to succeed.
+fn sweep_old_recordings(directory: &std::path::Path) {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified.elapsed().map(|age| age > KEEP).unwrap_or(false))
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_rate_retry_is_not_repeated_by_its_own_completion() {
+        let pending = Cell::new(true);
+        let attempts = Cell::new(0);
+
+        retry_pending_rate(&pending, || {
+            attempts.set(attempts.get() + 1);
+            true
+        });
+        // A successful flushing seek emits AsyncDone. Handling that event
+        // again must not issue a second seek.
+        retry_pending_rate(&pending, || {
+            attempts.set(attempts.get() + 1);
+            true
+        });
+
+        assert_eq!(attempts.get(), 1);
+        assert!(!pending.get());
+    }
+
+    #[test]
+    fn refused_rate_retry_stays_pending_for_the_next_preroll_event() {
+        let pending = Cell::new(true);
+        retry_pending_rate(&pending, || false);
+        assert!(pending.get());
+    }
+
+    #[test]
+    fn stable_player_does_not_use_the_crashing_playbin3_backend() {
+        let player = build_stable_playbin().expect("playbin is installed");
+        assert_eq!(player.factory().expect("factory").name(), "playbin");
+    }
+
+    #[test]
+    fn the_recording_chain_still_writes_a_playable_file_without_its_source() {
+        // The microphone is now a separate element so the chosen device can
+        // be set as a property rather than pasted into a launch string. This
+        // proves the rest of the chain still links to an arbitrary source and
+        // produces a non-empty Ogg — with a test tone, never the microphone.
+        assert!(ensure_gstreamer(), "GStreamer is required for this test");
+        let path = std::env::temp_dir().join(format!("lingram-encoder-{}.ogg", std::process::id()));
+        let location = path.to_string_lossy().into_owned();
+
+        let source = gst::ElementFactory::make("audiotestsrc")
+            .property("num-buffers", 20i32)
+            .build()
+            .expect("audiotestsrc is installed");
+        let encoder = build_encoder(&location).expect("the encoder chain builds");
+        let pipeline = gst::Pipeline::new();
+        pipeline
+            .add_many([&source, encoder.upcast_ref::<gst::Element>()])
+            .expect("elements are added");
+        source.link(&encoder).expect("source links to the encoder");
+
+        let bus = pipeline.bus().expect("pipeline bus");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("the recorder starts");
+        let message = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let _ = pipeline.set_state(gst::State::Null);
+
+        match message.as_deref().map(gst::MessageRef::view) {
+            Some(gst::MessageView::Error(error)) => panic!("recording failed: {}", error.error()),
+            None => panic!("the recording never finished"),
+            _ => {}
+        }
+        let written = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        std::fs::remove_file(&path).ok();
+        assert!(written > 0, "the recording is empty");
+    }
+
+    #[test]
+    fn voice_player_installs_a_tuned_pitch_preserving_filter() {
+        let player = build_playbin().expect("voice playbin is available");
+        let filter = player
+            .property::<Option<gst::Element>>("audio-filter")
+            .expect("scaletempo is installed");
+        assert_eq!(filter.factory().expect("factory").name(), "scaletempo");
+        assert_eq!(filter.property::<u32>("stride"), 20);
+        assert_eq!(filter.property::<f64>("overlap"), 0.5);
+        assert_eq!(filter.property::<u32>("search"), 30);
+    }
+}

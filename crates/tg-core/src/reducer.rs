@@ -4,7 +4,7 @@
 //! (`ClientService.OnResult`) without running subscriber code on the receive
 //! thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -27,7 +27,7 @@ pub struct MessageCache {
 const MESSAGE_CACHE_CAP: usize = 2048;
 
 impl MessageCache {
-    fn insert(&mut self, message: Message) {
+    pub(crate) fn insert(&mut self, message: Message) {
         let key = (message.chat_id, message.id);
         if self.by_id.insert(key, message).is_none() {
             self.order.push_back(key);
@@ -45,6 +45,20 @@ impl MessageCache {
 
     pub fn get(&self, chat_id: ChatId, message_id: MessageId) -> Option<Message> {
         self.by_id.get(&(chat_id, message_id)).cloned()
+    }
+
+    fn update_poll(&mut self, poll: &Poll) -> Vec<(ChatId, MessageId)> {
+        let mut changed = Vec::new();
+        for ((chat_id, message_id), message) in &mut self.by_id {
+            let MessageContent::Poll(current) = &mut message.content else {
+                continue;
+            };
+            if current.id == poll.id && current != poll {
+                *current = poll.clone();
+                changed.push((*chat_id, *message_id));
+            }
+        }
+        changed
     }
 }
 
@@ -86,6 +100,21 @@ impl Reducer {
                 let state = ConnectionState::parse(&update["state"]);
                 self.connection_tx.send_replace(state);
             }
+            "updateActiveNotifications" => self.apply_active_notifications(update),
+            "updateNotificationGroup" => self.apply_notification_group(update),
+            "updateNotification" => {
+                let group_id = update["notification_group_id"].as_i64().unwrap_or(0) as i32;
+                if let Some((chat_id, kind)) = self.writer.notification_group(group_id) {
+                    let item =
+                        NotificationItem::parse(group_id, chat_id, kind, &update["notification"]);
+                    let key = item.key;
+                    self.writer.upsert_notification(item);
+                    self.hub.publish(SemanticEvent::NotificationChanged {
+                        key,
+                        removed: false,
+                    });
+                }
+            }
             "updateOption" => {
                 let name = update["name"].as_str().unwrap_or("");
                 self.writer.set_option(name, &update["value"]);
@@ -96,11 +125,25 @@ impl Reducer {
                 let positions = chat.positions.clone();
                 self.writer.upsert_chat(chat);
                 self.apply_positions(chat_id, &positions);
+                // A newly discovered chat can have no list position yet
+                // (Saved Messages before its first message is the common
+                // case). Publish after the store write so a requester waiting
+                // to open that chat can re-read a consistent object even
+                // though there was no ChatListChanged event to emit.
+                self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
             }
             "updateChatTitle" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let title = update["title"].as_str().unwrap_or("").to_owned();
                 if self.writer.with_chat_mut(chat_id, |c| c.title = title) {
+                    self.publish_row_updated(chat_id);
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
+            "updateChatPhoto" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let photo = crate::types::parse_chat_photo(&update["photo"]);
+                if self.writer.with_chat_mut(chat_id, |c| c.photo = photo) {
                     self.publish_row_updated(chat_id);
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
@@ -158,25 +201,39 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let last_read = update["last_read_inbox_message_id"].as_i64().unwrap_or(0);
                 let unread = update["unread_count"].as_i64().unwrap_or(0);
-                self.writer.with_chat_mut(chat_id, |c| {
+                let previous = self
+                    .writer
+                    .store
+                    .chat(chat_id)
+                    .map(|chat| (chat.last_read_inbox_message_id, chat.unread_count));
+                let updated = self.writer.with_chat_mut(chat_id, |c| {
                     c.last_read_inbox_message_id = last_read;
                     c.unread_count = unread;
                 });
-                self.publish_row_updated(chat_id);
-                self.hub.publish(SemanticEvent::HistoryChanged {
-                    chat_id,
-                    change: HistoryChange::ReadStateChanged,
-                });
+                if updated && previous != Some((last_read, unread)) {
+                    self.publish_row_updated(chat_id);
+                }
             }
             "updateChatReadOutbox" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let last_read = update["last_read_outbox_message_id"].as_i64().unwrap_or(0);
-                self.writer
+                let previous = self
+                    .writer
+                    .store
+                    .chat(chat_id)
+                    .map(|chat| chat.last_read_outbox_message_id);
+                let updated = self
+                    .writer
                     .with_chat_mut(chat_id, |c| c.last_read_outbox_message_id = last_read);
-                self.hub.publish(SemanticEvent::HistoryChanged {
-                    chat_id,
-                    change: HistoryChange::ReadStateChanged,
-                });
+                if updated && previous.is_some_and(|previous| previous != last_read) {
+                    self.hub.publish(SemanticEvent::HistoryChanged {
+                        chat_id,
+                        change: HistoryChange::OutboxReadStateChanged {
+                            previous: previous.unwrap_or(0),
+                            current: last_read,
+                        },
+                    });
+                }
             }
             "updateChatUnreadMentionCount" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -208,19 +265,115 @@ impl Reducer {
                     .with_chat_mut(chat_id, |c| c.is_marked_as_unread = marked);
                 self.publish_row_updated(chat_id);
             }
+            "updateChatPermissions" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let permissions = ChatPermissions::parse(&update["permissions"]);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.permissions = permissions)
+                {
+                    // The open conversation re-reads its send rights here:
+                    // losing the right to write must take the message box
+                    // away while the chat is on screen, not at the next open.
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             "updateUser" => {
-                self.writer.upsert_user(User::parse(&update["user"]));
+                let user = User::parse(&update["user"]);
+                let user_id = user.id;
+                self.writer.upsert_user(user);
+                self.publish_user_chat_updated(user_id);
+            }
+            // Groups arrive before the chats that refer to them, and carry the
+            // member status "may I post here" is decided from.
+            "updateSupergroup" => {
+                let group = Supergroup::parse(&update["supergroup"]);
+                let id = group.id;
+                if self.writer.upsert_supergroup(group) {
+                    self.publish_group_chat_updated(|c| {
+                        matches!(c.kind, ChatKind::Supergroup { .. }) && c.supergroup_id == id
+                    });
+                }
+            }
+            "updateBasicGroup" => {
+                let group = BasicGroup::parse(&update["basic_group"]);
+                let id = group.id;
+                if self.writer.upsert_basic_group(group) {
+                    self.publish_group_chat_updated(|c| {
+                        matches!(c.kind, ChatKind::BasicGroup) && c.basic_group_id == id
+                    });
+                }
             }
             "updateUserStatus" => {
                 let user_id = update["user_id"].as_i64().unwrap_or(0);
-                let online = update["status"]["@type"] == "userStatusOnline";
-                self.writer.with_user_mut(user_id, |u| u.is_online = online);
+                let presence = UserPresence::parse(&update["status"]);
+                self.writer.with_user_mut(user_id, |user| {
+                    user.is_online = presence == UserPresence::Online;
+                    user.presence = presence;
+                });
+                self.publish_user_chat_updated(user_id);
+            }
+            "updateChatOnlineMemberCount" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let count = update["online_member_count"].as_i64().unwrap_or(0);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.online_member_count = count)
+                {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
+            "updateChatAction" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                // Lingram currently displays the chat-wide history rather
+                // than a forum topic. Do not put another topic's activity in
+                // this header.
+                if !update["topic_id"].is_object() {
+                    if let Some(sender) = MessageSender::parse(&update["sender_id"]) {
+                        let action = ChatActionKind::parse(&update["action"]);
+                        self.writer.set_chat_action(chat_id, sender, action);
+                        self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                    }
+                }
             }
             "updateFile" => {
-                // File progress is high-frequency; it updates the mirror but
-                // never publishes an event (the viewer awaits its own
-                // `downloadFile` future instead).
-                self.writer.upsert_file(FileRef::parse(&update["file"]));
+                let file = FileRef::parse(&update["file"]);
+                let file_id = file.id;
+                self.writer.upsert_file(file);
+                // Filtered file subscribers let progressive viewers update
+                // in place without sending this high-frequency stream to
+                // chat and history consumers.
+                self.hub.publish(SemanticEvent::FileUpdated { file_id });
+            }
+            "updatePoll" => {
+                let poll = Poll::parse(&update["poll"]);
+                let changed = self
+                    .messages
+                    .lock()
+                    .expect("message cache lock")
+                    .update_poll(&poll);
+                for (chat_id, message_id) in changed {
+                    self.hub.publish(SemanticEvent::HistoryChanged {
+                        chat_id,
+                        change: HistoryChange::Edited(message_id),
+                    });
+                }
+            }
+            "updateCall" => {
+                let call = Call::parse(&update["call"]);
+                let call_id = call.id;
+                self.writer.upsert_call(call);
+                self.hub.publish(SemanticEvent::CallUpdated { call_id });
+            }
+            "updateNewCallSignalingData" => {
+                let call_id = update["call_id"].as_i64().unwrap_or(0) as CallId;
+                let data = update["data"]
+                    .as_str()
+                    .and_then(crate::waveform::decode_base64)
+                    .unwrap_or_default();
+                let sequence = self.writer.push_call_signal(call_id, data);
+                self.hub
+                    .publish(SemanticEvent::CallSignalingData { call_id, sequence });
             }
             "updateMessageIsPinned" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -230,6 +383,25 @@ impl Reducer {
                     let mut cache = self.messages.lock().expect("message cache lock");
                     if let Some(mut cached) = cache.get(chat_id, message_id) {
                         cached.is_pinned = is_pinned;
+                        cache.insert(cached);
+                    }
+                }
+                self.hub.publish(SemanticEvent::HistoryChanged {
+                    chat_id,
+                    change: HistoryChange::Edited(message_id),
+                });
+            }
+            "updateMessageInteractionInfo" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let reactions = update["interaction_info"]["reactions"]["reactions"]
+                    .as_array()
+                    .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
+                    .unwrap_or_default();
+                {
+                    let mut cache = self.messages.lock().expect("message cache lock");
+                    if let Some(mut cached) = cache.get(chat_id, message_id) {
+                        cached.reactions = reactions;
                         cache.insert(cached);
                     }
                 }
@@ -344,6 +516,63 @@ impl Reducer {
             .insert(message);
     }
 
+    fn apply_active_notifications(&self, update: &Value) {
+        let old = self.writer.reset_notifications();
+        let mut current = HashSet::new();
+        if let Some(groups) = update["groups"].as_array() {
+            for group in groups {
+                let group_id = group["id"].as_i64().unwrap_or(0) as i32;
+                let chat_id = group["chat_id"].as_i64().unwrap_or(0);
+                let kind = NotificationGroupKind::parse(&group["type"]);
+                self.writer.set_notification_group(group_id, chat_id, kind);
+                if let Some(notifications) = group["notifications"].as_array() {
+                    for notification in notifications {
+                        let item = NotificationItem::parse(group_id, chat_id, kind, notification);
+                        current.insert(item.key);
+                        self.writer.upsert_notification(item);
+                    }
+                }
+            }
+        }
+        let removed = old
+            .into_iter()
+            .filter(|key| !current.contains(key))
+            .collect();
+        self.writer.finish_notification_sync();
+        self.hub
+            .publish(SemanticEvent::NotificationsSynchronized { removed });
+    }
+
+    fn apply_notification_group(&self, update: &Value) {
+        let group_id = update["notification_group_id"].as_i64().unwrap_or(0) as i32;
+        let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+        let kind = NotificationGroupKind::parse(&update["type"]);
+        self.writer.set_notification_group(group_id, chat_id, kind);
+
+        if let Some(ids) = update["removed_notification_ids"].as_array() {
+            for id in ids {
+                let key = NotificationKey {
+                    group_id,
+                    id: id.as_i64().unwrap_or(0) as i32,
+                };
+                self.writer.remove_notification(key);
+                self.hub
+                    .publish(SemanticEvent::NotificationChanged { key, removed: true });
+            }
+        }
+        if let Some(notifications) = update["added_notifications"].as_array() {
+            for notification in notifications {
+                let item = NotificationItem::parse(group_id, chat_id, kind, notification);
+                let key = item.key;
+                self.writer.upsert_notification(item);
+                self.hub.publish(SemanticEvent::NotificationChanged {
+                    key,
+                    removed: false,
+                });
+            }
+        }
+    }
+
     /// Applies positions to the ordered indexes and publishes
     /// Moved/Removed per affected list. Returns whether anything reordered.
     fn apply_positions(&self, chat_id: ChatId, positions: &[ChatPosition]) -> bool {
@@ -363,6 +592,28 @@ impl Reducer {
             }
         }
         changed
+    }
+
+    /// Tells every chat backed by a group whose status just changed to
+    /// re-read it — the open conversation decides from it whether it may
+    /// still show a message box.
+    fn publish_group_chat_updated(&self, matches: impl Fn(&Chat) -> bool) {
+        for chat_id in self.writer.chats_matching(matches) {
+            self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+        }
+    }
+
+    fn publish_user_chat_updated(&self, user_id: UserId) {
+        for chat_id in self.writer.chats_matching(|chat| {
+            matches!(
+                chat.kind,
+                ChatKind::Private { user_id: id } | ChatKind::Secret { user_id: id }
+                    if id == user_id
+            )
+        }) {
+            self.publish_row_updated(chat_id);
+            self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+        }
     }
 
     /// Publishes an in-place row refresh for every list the chat is in.
@@ -414,6 +665,11 @@ impl Reducer {
             "@type": "setOption",
             "name": "use_pfs",
             "value": {"@type": "optionValueBoolean", "value": true},
+        }));
+        self.handle.send_detached(json!({
+            "@type": "setOption",
+            "name": "notification_group_count_max",
+            "value": {"@type": "optionValueInteger", "value": 25},
         }));
         self.handle.send_detached(json!({
             "@type": "setTdlibParameters",

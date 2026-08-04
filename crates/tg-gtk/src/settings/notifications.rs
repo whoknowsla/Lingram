@@ -5,7 +5,7 @@ use std::rc::Rc;
 use glib::clone;
 use tg_core::account::NotificationScope;
 
-use super::{category, on_expand, run, Ctx};
+use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -83,7 +83,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    on_expand(
+    on_open(
         &row,
         clone!(
             #[strong]
