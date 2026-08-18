@@ -200,6 +200,8 @@ mod tests {
             is_outgoing: false,
             is_channel_post: false,
             is_pinned: false,
+            topic: None,
+            reply_info: None,
             reply_to: None,
             sending_state: SendingState::Sent,
             content: MessageContent::Text(FormattedText::plain("x")),

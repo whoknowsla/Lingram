@@ -37,6 +37,161 @@ pub struct MessageLink {
     pub action: LinkAction,
 }
 
+/// The Telegram-internal destinations Lingram can act on today.
+///
+/// TDLib, rather than URL-shape guesses, decides which kind a `t.me`/`tg:`
+/// link represents. Keeping the narrowed result here means GTK never needs to
+/// inspect raw TDLib JSON and an unimplemented deep link stays in the app
+/// instead of accidentally falling through to a browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramLink {
+    PublicChat {
+        username: String,
+        draft_text: String,
+        open_profile: bool,
+    },
+    ChatInvite {
+        invite_link: String,
+    },
+    Message {
+        url: String,
+    },
+    Unsupported {
+        kind: String,
+    },
+}
+
+impl TelegramLink {
+    pub fn parse(v: &Value) -> TelegramLink {
+        let kind = v["@type"].as_str().unwrap_or("");
+        match kind {
+            "internalLinkTypePublicChat" => {
+                let username = v["chat_username"].as_str().unwrap_or("").to_owned();
+                if username.is_empty() {
+                    TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    }
+                } else {
+                    TelegramLink::PublicChat {
+                        username,
+                        draft_text: v["draft_text"].as_str().unwrap_or("").to_owned(),
+                        open_profile: v["open_profile"].as_bool().unwrap_or(false),
+                    }
+                }
+            }
+            "internalLinkTypeChatInvite" => {
+                let invite_link = v["invite_link"].as_str().unwrap_or("").to_owned();
+                if invite_link.is_empty() {
+                    TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    }
+                } else {
+                    TelegramLink::ChatInvite { invite_link }
+                }
+            }
+            "internalLinkTypeMessage" => {
+                let url = v["url"].as_str().unwrap_or("").to_owned();
+                if url.is_empty() {
+                    TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    }
+                } else {
+                    TelegramLink::Message { url }
+                }
+            }
+            _ => TelegramLink::Unsupported {
+                kind: kind.to_owned(),
+            },
+        }
+    }
+}
+
+/// Destination returned by `getMessageLinkInfo`. A topic-only link can have
+/// no message, so `message_id == 0` still carries a useful chat destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageLinkTarget {
+    pub chat_id: i64,
+    pub message_id: i64,
+}
+
+impl MessageLinkTarget {
+    pub fn parse(v: &Value) -> MessageLinkTarget {
+        MessageLinkTarget {
+            chat_id: v["chat_id"].as_i64().unwrap_or(0),
+            message_id: v["message"]["id"].as_i64().unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteChatKind {
+    Group,
+    Channel,
+}
+
+/// The useful, privacy-safe part of TDLib's `chatInviteLinkInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatInvite {
+    /// Non-zero when this account can already open the chat.
+    pub chat_id: i64,
+    pub kind: InviteChatKind,
+    pub title: String,
+    pub description: String,
+    pub member_count: i64,
+    pub creates_join_request: bool,
+    /// Paid subscription links need a payment surface Lingram does not yet
+    /// have. A previously paid subscription with `can_reuse` remains joinable.
+    pub requires_subscription: bool,
+}
+
+impl ChatInvite {
+    pub fn parse(v: &Value) -> ChatInvite {
+        let subscription = &v["subscription_info"];
+        ChatInvite {
+            chat_id: v["chat_id"].as_i64().unwrap_or(0),
+            kind: if v["type"]["@type"].as_str() == Some("inviteLinkChatTypeChannel") {
+                InviteChatKind::Channel
+            } else {
+                InviteChatKind::Group
+            },
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            description: v["description"].as_str().unwrap_or("").to_owned(),
+            member_count: v["member_count"].as_i64().unwrap_or(0),
+            creates_join_request: v["creates_join_request"].as_bool().unwrap_or(false),
+            requires_subscription: subscription.is_object()
+                && !subscription["can_reuse"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
+/// Result variants Lingram can surface after `joinChat` or
+/// `joinChatByInviteLink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatJoin {
+    Joined(i64),
+    RequestSent,
+    ApprovalRequired,
+    Declined,
+    Unsupported(String),
+}
+
+impl ChatJoin {
+    pub fn parse(v: &Value) -> ChatJoin {
+        let kind = v["@type"].as_str().unwrap_or("");
+        match kind {
+            "chatJoinResultSuccess" => v["chat_id"]
+                .as_i64()
+                .filter(|id| *id != 0)
+                .map(ChatJoin::Joined)
+                .unwrap_or_else(|| ChatJoin::Unsupported(kind.to_owned())),
+            "chatJoinResultRequestSent" => ChatJoin::RequestSent,
+            "chatJoinResultGuardBotApprovalRequired" => ChatJoin::ApprovalRequired,
+            "chatJoinResultDeclined" => ChatJoin::Declined,
+            _ => ChatJoin::Unsupported(kind.to_owned()),
+        }
+    }
+}
+
 /// Extracts the activatable entities from a message's text, in the order they
 /// appear.
 ///
@@ -112,6 +267,71 @@ pub fn link_host(url: &str) -> String {
 pub fn label_reveals_target(label: &str, url: &str) -> bool {
     let host = link_host(url);
     label.contains(&host) || host.is_empty()
+}
+
+/// True for Telegram application links, matching the public hosts Telegram
+/// uses for `t.me` links plus the native `tg:` scheme.
+///
+/// `telegram.org` and `telegra.ph` are ordinary web content and deliberately
+/// stay external. Host boundaries are checked so `t.me.example.org` cannot be
+/// mistaken for Telegram.
+pub fn is_telegram_link(target: &str) -> bool {
+    let target = target.trim();
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("tg:") {
+        return true;
+    }
+
+    let authority = if lower.starts_with("https://") {
+        &target[8..]
+    } else if lower.starts_with("http://") {
+        &target[7..]
+    } else if lower.starts_with("//") {
+        &target[2..]
+    } else if lower.contains("://") {
+        return false;
+    } else if lower
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|authority| authority.contains(':'))
+    {
+        // A scheme other than `tg:` (for example `mailto:`), not a written
+        // out Telegram host. Telegram's public application links do not need
+        // an explicit port.
+        return false;
+    } else {
+        target
+    };
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    ["t.me", "telegram.me", "telegram.dog"]
+        .iter()
+        .any(|telegram_host| host == *telegram_host || host.ends_with(&format!(".{telegram_host}")))
+}
+
+/// Gives TDLib an absolute form even when Telegram marked a written-out
+/// `t.me/name` entity without a scheme.
+pub fn normalized_telegram_link(target: &str) -> Option<String> {
+    if !is_telegram_link(target) {
+        return None;
+    }
+    let target = target.trim();
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("tg:") || lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(target.to_owned())
+    } else if let Some(rest) = target.strip_prefix("//") {
+        Some(format!("https://{rest}"))
+    } else {
+        Some(format!("https://{target}"))
+    }
 }
 
 #[cfg(test)]
@@ -260,5 +480,108 @@ mod tests {
         assert_eq!(link_host("example.com"), "example.com");
         assert!(label_reveals_target("https://t.me/x", "https://t.me/x"));
         assert!(!label_reveals_target("Click here", "https://t.me/x"));
+    }
+
+    #[test]
+    fn telegram_application_links_are_recognized_without_host_spoofing() {
+        for link in [
+            "https://t.me/example",
+            "http://telegram.me/joinchat/example",
+            "telegram.dog/example",
+            "https://www.t.me/example",
+            "tg://resolve?domain=example",
+        ] {
+            assert!(is_telegram_link(link), "{link}");
+        }
+        for link in [
+            "https://t.me.example.org/example",
+            "https://example.org/?next=t.me/example",
+            "https://telegram.org/blog",
+            "mailto:user@t.me",
+        ] {
+            assert!(!is_telegram_link(link), "{link}");
+        }
+        assert_eq!(
+            normalized_telegram_link("t.me/example"),
+            Some("https://t.me/example".into())
+        );
+    }
+
+    #[test]
+    fn tdlib_internal_links_are_narrowed_to_supported_destinations() {
+        assert_eq!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypePublicChat",
+                "chat_username": "example",
+                "draft_text": "hello",
+                "open_profile": true,
+            })),
+            TelegramLink::PublicChat {
+                username: "example".into(),
+                draft_text: "hello".into(),
+                open_profile: true,
+            }
+        );
+        assert_eq!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeChatInvite",
+                "invite_link": "https://t.me/+hash",
+            })),
+            TelegramLink::ChatInvite {
+                invite_link: "https://t.me/+hash".into(),
+            }
+        );
+        assert_eq!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeMessage",
+                "url": "https://t.me/example/42",
+            })),
+            TelegramLink::Message {
+                url: "https://t.me/example/42".into(),
+            }
+        );
+        assert!(matches!(
+            TelegramLink::parse(&json!({"@type": "internalLinkTypeStickerSet"})),
+            TelegramLink::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn invite_information_and_join_results_keep_the_ui_decisions() {
+        let invite = ChatInvite::parse(&json!({
+            "@type": "chatInviteLinkInfo",
+            "chat_id": 0,
+            "type": {"@type": "inviteLinkChatTypeChannel"},
+            "title": "News",
+            "description": "Daily updates",
+            "member_count": 42,
+            "creates_join_request": true,
+            "subscription_info": null,
+        }));
+        assert_eq!(invite.kind, InviteChatKind::Channel);
+        assert_eq!(invite.title, "News");
+        assert_eq!(invite.member_count, 42);
+        assert!(invite.creates_join_request);
+        assert!(!invite.requires_subscription);
+
+        assert_eq!(
+            ChatJoin::parse(&json!({"@type": "chatJoinResultSuccess", "chat_id": 7})),
+            ChatJoin::Joined(7)
+        );
+        assert_eq!(
+            ChatJoin::parse(&json!({"@type": "chatJoinResultRequestSent"})),
+            ChatJoin::RequestSent
+        );
+        assert_eq!(
+            MessageLinkTarget::parse(&json!({
+                "@type": "messageLinkInfo",
+                "chat_id": 5,
+                "message": {"id": 9},
+            })),
+            MessageLinkTarget {
+                chat_id: 5,
+                message_id: 9,
+            }
+        );
     }
 }

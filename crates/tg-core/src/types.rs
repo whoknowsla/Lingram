@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub type ChatId = i64;
 pub type MessageId = i64;
+pub type MessageThreadId = i64;
 pub type UserId = i64;
 pub type FileId = i32;
 pub type CallId = i32;
@@ -347,10 +348,20 @@ impl ChatPosition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
-    Private { user_id: UserId },
+    Private {
+        user_id: UserId,
+    },
     BasicGroup,
-    Supergroup { is_channel: bool },
-    Secret { user_id: UserId },
+    Supergroup {
+        is_channel: bool,
+    },
+    Secret {
+        user_id: UserId,
+        /// `chatTypeSecret.secret_chat_id`, the key into `Store::secret_chat`.
+        /// A secret chat's state, encryption key and layer hang off this id,
+        /// not off the chat id.
+        secret_chat_id: SecretChatId,
+    },
 }
 
 impl ChatKind {
@@ -362,10 +373,75 @@ impl ChatKind {
             },
             "chatTypeSecret" => ChatKind::Secret {
                 user_id: v["user_id"].as_i64().unwrap_or(0),
+                secret_chat_id: v["secret_chat_id"].as_i64().unwrap_or(0) as SecretChatId,
             },
             _ => ChatKind::Private {
                 user_id: v["user_id"].as_i64().unwrap_or(0),
             },
+        }
+    }
+
+    /// The secret chat behind this chat, if it is one.
+    pub fn secret_chat_id(&self) -> Option<SecretChatId> {
+        match self {
+            ChatKind::Secret { secret_chat_id, .. } => Some(*secret_chat_id),
+            _ => None,
+        }
+    }
+}
+
+/// TDLib's `secretChat.id` — an `int32`, unrelated to the chat id.
+pub type SecretChatId = i32;
+
+/// How far a secret chat has got through key exchange (`SecretChatState`).
+/// Only `Ready` can carry messages; the other two are what the conversation
+/// and the chat row report instead of a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretChatState {
+    /// Waiting for the other device to come online and accept.
+    Pending,
+    Ready,
+    /// Cancelled, by either side or by the server.
+    Closed,
+}
+
+impl SecretChatState {
+    fn parse(v: &Value) -> SecretChatState {
+        match v["@type"].as_str().unwrap_or("") {
+            "secretChatStateReady" => SecretChatState::Ready,
+            "secretChatStateClosed" => SecretChatState::Closed,
+            _ => SecretChatState::Pending,
+        }
+    }
+}
+
+/// TDLib's `secretChat`. `key_hash` is the fingerprint both devices compare
+/// to confirm no one is between them; it is the whole point of the type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretChat {
+    pub id: SecretChatId,
+    pub user_id: UserId,
+    pub state: SecretChatState,
+    /// True when this account created the chat.
+    pub is_outbound: bool,
+    pub key_hash: Vec<u8>,
+    pub layer: i32,
+}
+
+impl SecretChat {
+    pub fn parse(v: &Value) -> SecretChat {
+        SecretChat {
+            id: v["id"].as_i64().unwrap_or(0) as SecretChatId,
+            user_id: v["user_id"].as_i64().unwrap_or(0),
+            state: SecretChatState::parse(&v["state"]),
+            is_outbound: v["is_outbound"].as_bool().unwrap_or(false),
+            // TDLib carries `bytes` fields base64-encoded over the JSON
+            // interface, the same as a voice note's waveform.
+            key_hash: v["key_hash"]
+                .as_str()
+                .and_then(crate::waveform::decode_base64)
+                .unwrap_or_default(),
+            layer: v["layer"].as_i64().unwrap_or(0) as i32,
         }
     }
 }
@@ -424,6 +500,7 @@ pub enum ChatMemberStatus {
     Creator,
     Administrator {
         can_post_messages: bool,
+        can_manage_video_chats: bool,
     },
     #[default]
     Member,
@@ -440,6 +517,9 @@ impl ChatMemberStatus {
             "chatMemberStatusCreator" => ChatMemberStatus::Creator,
             "chatMemberStatusAdministrator" => ChatMemberStatus::Administrator {
                 can_post_messages: v["rights"]["can_post_messages"].as_bool().unwrap_or(false),
+                can_manage_video_chats: v["rights"]["can_manage_video_chats"]
+                    .as_bool()
+                    .unwrap_or(false),
             },
             "chatMemberStatusRestricted" => ChatMemberStatus::Restricted {
                 permissions: ChatPermissions::parse(&v["permissions"]),
@@ -460,6 +540,10 @@ pub struct Supergroup {
     pub status: ChatMemberStatus,
     pub is_channel: bool,
     pub member_count: i64,
+    /// A non-member must join before sending. Linked discussion groups with
+    /// this false accept comments without silently changing membership.
+    pub join_to_send_messages: bool,
+    pub join_by_request: bool,
 }
 
 impl Supergroup {
@@ -469,6 +553,8 @@ impl Supergroup {
             status: ChatMemberStatus::parse(&v["status"]),
             is_channel: v["is_channel"].as_bool().unwrap_or(false),
             member_count: v["member_count"].as_i64().unwrap_or(0),
+            join_to_send_messages: v["join_to_send_messages"].as_bool().unwrap_or(false),
+            join_by_request: v["join_by_request"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -515,8 +601,15 @@ pub struct Chat {
     pub is_muted: bool,
     /// Live count from `updateChatOnlineMemberCount`; 0 means unknown.
     pub online_member_count: i64,
+    /// Seconds after which sent messages delete themselves, 0 for never. In a
+    /// secret chat this is Telegram's self-destruct timer.
+    pub message_auto_delete_time: i64,
     pub can_be_deleted_only_for_self: bool,
     pub can_be_deleted_for_all_users: bool,
+    /// The chat's video chat, if it has ever had one. TDLib keeps this slot
+    /// filled with `group_call_id == 0` when no call is running, so an absent
+    /// call and an inactive one are the same thing to every consumer.
+    pub video_chat: Option<VideoChat>,
 }
 
 impl Chat {
@@ -549,12 +642,14 @@ impl Chat {
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
             is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
             online_member_count: 0,
+            message_auto_delete_time: v["message_auto_delete_time"].as_i64().unwrap_or(0),
             can_be_deleted_only_for_self: v["can_be_deleted_only_for_self"]
                 .as_bool()
                 .unwrap_or(false),
             can_be_deleted_for_all_users: v["can_be_deleted_for_all_users"]
                 .as_bool()
                 .unwrap_or(false),
+            video_chat: VideoChat::parse(&v["video_chat"]),
         }
     }
 
@@ -644,6 +739,15 @@ pub struct ChatProfile {
     pub is_premium: bool,
     pub member_count: Option<i64>,
     pub invite_link: String,
+    /// Self-destruct timer in seconds, 0 for off.
+    pub message_auto_delete_time: i64,
+    /// Whether this account may change that timer here
+    /// (`permissions::can_change_auto_delete`). Resolved when the profile is
+    /// built, because it needs the member status the profile does not carry.
+    pub can_set_auto_delete: bool,
+    /// Present only for a secret chat, carrying the state and the key hash
+    /// the two devices compare.
+    pub secret_chat: Option<SecretChat>,
 }
 
 #[derive(Debug, Clone)]
@@ -672,6 +776,18 @@ impl MessageSender {
             "messageSenderUser" => v["user_id"].as_i64().map(Self::User),
             "messageSenderChat" => v["chat_id"].as_i64().map(Self::Chat),
             _ => None,
+        }
+    }
+
+    /// The `MessageSender` shape TDLib expects back in a request.
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::User(user_id) => {
+                serde_json::json!({"@type": "messageSenderUser", "user_id": user_id})
+            }
+            Self::Chat(chat_id) => {
+                serde_json::json!({"@type": "messageSenderChat", "chat_id": chat_id})
+            }
         }
     }
 }
@@ -951,6 +1067,172 @@ impl Call {
 pub struct CallSignal {
     pub sequence: u64,
     pub data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Group calls (video chats)
+// ---------------------------------------------------------------------------
+
+pub type GroupCallId = i32;
+
+/// A chat's video chat slot (`chat.video_chat`). TDLib leaves the slot in
+/// place with `group_call_id == 0` once a call has ended, so
+/// [`VideoChat::parse`] reports `None` for that rather than making every
+/// consumer re-check the id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoChat {
+    pub group_call_id: GroupCallId,
+    pub has_participants: bool,
+    pub default_participant_id: Option<MessageSender>,
+}
+
+impl VideoChat {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let group_call_id = v["group_call_id"].as_i64().unwrap_or(0) as GroupCallId;
+        if group_call_id == 0 {
+            return None;
+        }
+        Some(Self {
+            group_call_id,
+            has_participants: v["has_participants"].as_bool().unwrap_or(false),
+            default_participant_id: MessageSender::parse(&v["default_participant_id"]),
+        })
+    }
+}
+
+/// A participant TDLib names as recently speaking, for the call subtitle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentSpeaker {
+    pub participant_id: MessageSender,
+    pub is_speaking: bool,
+}
+
+/// A group call, as TDLib models it. Only the fields an audio-first client
+/// acts on are kept; the recording, RTMP-stream and live-story members of
+/// `groupCall` are deliberately absent (see `IMPLEMENTATION_STATUS.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCall {
+    pub id: GroupCallId,
+    pub title: String,
+    pub invite_link: String,
+    /// Unix time an administrator scheduled the call for; 0 when it is not
+    /// scheduled.
+    pub scheduled_start_date: i64,
+    pub enabled_start_notification: bool,
+    pub is_active: bool,
+    pub is_video_chat: bool,
+    pub is_rtmp_stream: bool,
+    pub is_joined: bool,
+    /// TDLib lost the join and wants the client to join again. Joining is the
+    /// client's job: nothing rejoins on its own.
+    pub need_rejoin: bool,
+    pub can_be_managed: bool,
+    pub participant_count: i64,
+    pub has_hidden_listeners: bool,
+    pub loaded_all_participants: bool,
+    pub recent_speakers: Vec<RecentSpeaker>,
+    pub mute_new_participants: bool,
+    pub can_toggle_mute_new_participants: bool,
+    /// Seconds the call has been running, 0 while it is still live.
+    pub duration: i64,
+}
+
+impl GroupCall {
+    pub fn parse(v: &Value) -> Self {
+        Self {
+            id: v["id"].as_i64().unwrap_or(0) as GroupCallId,
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            invite_link: v["invite_link"].as_str().unwrap_or("").to_owned(),
+            scheduled_start_date: v["scheduled_start_date"].as_i64().unwrap_or(0),
+            enabled_start_notification: v["enabled_start_notification"].as_bool().unwrap_or(false),
+            is_active: v["is_active"].as_bool().unwrap_or(false),
+            is_video_chat: v["is_video_chat"].as_bool().unwrap_or(false),
+            is_rtmp_stream: v["is_rtmp_stream"].as_bool().unwrap_or(false),
+            is_joined: v["is_joined"].as_bool().unwrap_or(false),
+            need_rejoin: v["need_rejoin"].as_bool().unwrap_or(false),
+            can_be_managed: v["can_be_managed"].as_bool().unwrap_or(false),
+            participant_count: v["participant_count"].as_i64().unwrap_or(0),
+            has_hidden_listeners: v["has_hidden_listeners"].as_bool().unwrap_or(false),
+            loaded_all_participants: v["loaded_all_participants"].as_bool().unwrap_or(false),
+            recent_speakers: v["recent_speakers"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            Some(RecentSpeaker {
+                                participant_id: MessageSender::parse(&item["participant_id"])?,
+                                is_speaking: item["is_speaking"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            mute_new_participants: v["mute_new_participants"].as_bool().unwrap_or(false),
+            can_toggle_mute_new_participants: v["can_toggle_mute_new_participants"]
+                .as_bool()
+                .unwrap_or(false),
+            duration: v["duration"].as_i64().unwrap_or(0),
+        }
+    }
+
+    /// Whether the call is scheduled and has not started yet.
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled_start_date > 0
+    }
+}
+
+/// One participant of a group call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCallParticipant {
+    pub participant_id: MessageSender,
+    /// The tgcalls synchronization source that carries this participant's
+    /// audio. Zero for a listener who has never unmuted.
+    pub audio_source_id: i32,
+    pub bio: String,
+    pub is_current_user: bool,
+    pub is_speaking: bool,
+    pub is_hand_raised: bool,
+    pub can_be_muted_for_all_users: bool,
+    pub can_be_unmuted_for_all_users: bool,
+    pub is_muted_for_all_users: bool,
+    pub is_muted_for_current_user: bool,
+    /// Whether this participant may take their own mute off. False plus
+    /// `is_muted_for_all_users` is "muted by an administrator".
+    pub can_unmute_self: bool,
+    /// Hundredths of a percent, 1-20000; 10000 is unchanged.
+    pub volume_level: i32,
+    /// TDLib's sort key. Bigger sorts higher; empty means the participant has
+    /// left and must be dropped from the list.
+    pub order: String,
+}
+
+impl GroupCallParticipant {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(Self {
+            participant_id: MessageSender::parse(&v["participant_id"])?,
+            audio_source_id: v["audio_source_id"].as_i64().unwrap_or(0) as i32,
+            bio: v["bio"].as_str().unwrap_or("").to_owned(),
+            is_current_user: v["is_current_user"].as_bool().unwrap_or(false),
+            is_speaking: v["is_speaking"].as_bool().unwrap_or(false),
+            is_hand_raised: v["is_hand_raised"].as_bool().unwrap_or(false),
+            can_be_muted_for_all_users: v["can_be_muted_for_all_users"].as_bool().unwrap_or(false),
+            can_be_unmuted_for_all_users: v["can_be_unmuted_for_all_users"]
+                .as_bool()
+                .unwrap_or(false),
+            is_muted_for_all_users: v["is_muted_for_all_users"].as_bool().unwrap_or(false),
+            is_muted_for_current_user: v["is_muted_for_current_user"].as_bool().unwrap_or(false),
+            can_unmute_self: v["can_unmute_self"].as_bool().unwrap_or(false),
+            volume_level: v["volume_level"].as_i64().unwrap_or(10_000) as i32,
+            order: v["order"].as_str().unwrap_or("").to_owned(),
+        })
+    }
+
+    /// Whether TDLib still lists this participant. An empty `order` is
+    /// TDLib's way of saying the participant left.
+    pub fn is_listed(&self) -> bool {
+        !self.order.is_empty()
+    }
 }
 
 impl User {
@@ -1661,6 +1943,51 @@ pub fn is_service_content(type_name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MessageReplyInfo {
+    pub reply_count: i64,
+    pub last_read_inbox_message_id: MessageId,
+    pub last_read_outbox_message_id: MessageId,
+    pub last_message_id: MessageId,
+}
+
+impl MessageReplyInfo {
+    pub fn parse(v: &Value) -> Option<MessageReplyInfo> {
+        (v["@type"] == "messageReplyInfo").then(|| MessageReplyInfo {
+            reply_count: v["reply_count"].as_i64().unwrap_or(0).max(0),
+            last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
+            last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
+            last_message_id: v["last_message_id"].as_i64().unwrap_or(0),
+        })
+    }
+}
+
+/// The topic that scopes history, drafts, search, and sends inside a chat.
+/// Lingram currently needs the non-forum thread kind used by channel
+/// discussions; keeping it typed prevents one request path from silently
+/// falling back to the whole linked group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageTopic {
+    Thread(MessageThreadId),
+}
+
+impl MessageTopic {
+    pub fn to_json(self) -> Value {
+        match self {
+            MessageTopic::Thread(message_thread_id) => serde_json::json!({
+                "@type": "messageTopicThread",
+                "message_thread_id": message_thread_id,
+            }),
+        }
+    }
+
+    pub fn thread_id(self) -> MessageThreadId {
+        match self {
+            MessageTopic::Thread(id) => id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub id: MessageId,
     pub chat_id: ChatId,
@@ -1671,6 +1998,10 @@ pub struct Message {
     pub is_outgoing: bool,
     pub is_channel_post: bool,
     pub is_pinned: bool,
+    /// Non-forum discussion thread this message belongs to, when any.
+    pub topic: Option<MessageTopic>,
+    /// Reply/comment totals on a channel post or discussion root.
+    pub reply_info: Option<MessageReplyInfo>,
     pub reply_to: Option<ReplyTo>,
     pub sending_state: SendingState,
     pub content: MessageContent,
@@ -1703,6 +2034,8 @@ pub enum ButtonAction {
     Copy(String),
     /// Opens a user's chat.
     User(UserId),
+    /// Opens the checkout for the invoice message carrying this button.
+    Buy,
     /// Sends this text as an ordinary message: what a *reply* keyboard button
     /// does, and what makes those keyboards work at all.
     SendText(String),
@@ -1836,6 +2169,7 @@ fn parse_inline_button(v: &Value) -> Option<MenuButton> {
             Some(user_id) if user_id != 0 => ButtonAction::User(user_id),
             _ => ButtonAction::Unsupported(kind.to_owned()),
         },
+        "inlineKeyboardButtonTypeBuy" => ButtonAction::Buy,
         other => ButtonAction::Unsupported(other.to_owned()),
     };
     Some(MenuButton { text, action })
@@ -1918,6 +2252,10 @@ impl Message {
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
             is_channel_post: v["is_channel_post"].as_bool().unwrap_or(false),
             is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
+            topic: (v["topic_id"]["@type"] == "messageTopicThread").then(|| {
+                MessageTopic::Thread(v["topic_id"]["message_thread_id"].as_i64().unwrap_or(0))
+            }),
+            reply_info: MessageReplyInfo::parse(&v["interaction_info"]["reply_info"]),
             reply_to,
             sending_state,
             content: MessageContent::parse(&v["content"]),
@@ -1978,6 +2316,99 @@ pub struct Draft {
     pub text: FormattedText,
 }
 
+/// Snapshot returned by `getMessageThread`. `chat_id` is the linked
+/// discussion group for a channel post, while callers retain the source
+/// channel/message pair so Back can return to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageThreadInfo {
+    pub chat_id: ChatId,
+    pub message_thread_id: MessageThreadId,
+    pub reply_info: Option<MessageReplyInfo>,
+    pub unread_message_count: i64,
+    pub messages: Vec<Message>,
+    pub draft: Option<Draft>,
+}
+
+impl MessageThreadInfo {
+    pub fn parse(v: &Value) -> Option<MessageThreadInfo> {
+        (v["@type"] == "messageThreadInfo").then(|| MessageThreadInfo {
+            chat_id: v["chat_id"].as_i64().unwrap_or(0),
+            message_thread_id: v["message_thread_id"].as_i64().unwrap_or(0),
+            reply_info: MessageReplyInfo::parse(&v["reply_info"]),
+            unread_message_count: v["unread_message_count"].as_i64().unwrap_or(0).max(0),
+            messages: v["messages"]
+                .as_array()
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .filter(|message| message.is_object())
+                        .map(Message::parse)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            draft: v["draft_message"]
+                .is_object()
+                .then(|| Draft::parse(&v["draft_message"])),
+        })
+    }
+}
+
+#[cfg(test)]
+mod message_thread_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_channel_comment_metadata_and_topic() {
+        let message = Message::parse(&json!({
+            "id": 9,
+            "chat_id": 7,
+            "topic_id": {"@type": "messageTopicThread", "message_thread_id": 90},
+            "is_channel_post": true,
+            "content": {
+                "@type": "messageText",
+                "text": {"@type": "formattedText", "text": "Post", "entities": []}
+            },
+            "interaction_info": {
+                "reply_info": {
+                    "@type": "messageReplyInfo",
+                    "reply_count": 3,
+                    "recent_replier_ids": [],
+                    "last_read_inbox_message_id": 10,
+                    "last_read_outbox_message_id": 11,
+                    "last_message_id": 12
+                }
+            }
+        }));
+        assert_eq!(message.topic, Some(MessageTopic::Thread(90)));
+        assert_eq!(message.reply_info.unwrap().reply_count, 3);
+    }
+
+    #[test]
+    fn parses_message_thread_snapshot() {
+        let info = MessageThreadInfo::parse(&json!({
+            "@type": "messageThreadInfo",
+            "chat_id": 70,
+            "message_thread_id": 90,
+            "reply_info": {
+                "@type": "messageReplyInfo",
+                "reply_count": 0,
+                "recent_replier_ids": [],
+                "last_read_inbox_message_id": 0,
+                "last_read_outbox_message_id": 0,
+                "last_message_id": 0
+            },
+            "unread_message_count": 0,
+            "messages": [],
+            "draft_message": null
+        }))
+        .unwrap();
+        assert_eq!(info.chat_id, 70);
+        assert_eq!(info.message_thread_id, 90);
+        assert!(info.messages.is_empty());
+    }
+}
+
 impl Draft {
     pub fn parse(v: &Value) -> Draft {
         Draft {
@@ -2029,6 +2460,7 @@ pub struct MessageProperties {
     pub can_be_pinned: bool,
     pub can_be_saved: bool,
     pub can_get_link: bool,
+    pub can_get_message_thread: bool,
 }
 
 impl MessageProperties {
@@ -2043,6 +2475,7 @@ impl MessageProperties {
             can_be_pinned: flag("can_be_pinned"),
             can_be_saved: flag("can_be_saved"),
             can_get_link: flag("can_get_link"),
+            can_get_message_thread: flag("can_get_message_thread"),
         }
     }
 
@@ -2117,6 +2550,20 @@ mod reply_markup_tests {
             markup,
             ReplyMarkup::Keyboard { one_time: true, .. }
         ));
+    }
+
+    /// A buy button has no payload: the carrying message identifies the
+    /// invoice passed to `getPaymentForm`.
+    #[test]
+    fn a_buy_button_is_typed_for_checkout() {
+        let markup = ReplyMarkup::parse(&json!({
+            "@type": "replyMarkupInlineKeyboard",
+            "rows": [[{
+                "text": "Pay",
+                "type": {"@type": "inlineKeyboardButtonTypeBuy"}
+            }]],
+        }));
+        assert_eq!(markup.buttons()[0].action, ButtonAction::Buy);
     }
 
     #[test]

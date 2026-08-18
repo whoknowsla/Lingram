@@ -59,6 +59,30 @@ pub fn present(
         .child(&list)
         .build();
     root.append(&scroller);
+    // Secret-chat controls, revealed only once the profile says it is one.
+    // A hidden widget must never be a tab stop, so they start invisible and
+    // `make_single_tab_stop` below is given the visible one at press time.
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.set_halign(gtk::Align::End);
+    actions.set_visible(false);
+    let timer_button = gtk::Button::builder()
+        .label("Self-destruct timer\u{2026}")
+        .visible(false)
+        .build();
+    timer_button.update_property(&[gtk::accessible::Property::Description(
+        "Chooses how long after sending a message disappears from both devices",
+    )]);
+    let key_button = gtk::Button::builder()
+        .label("Encryption key\u{2026}")
+        .visible(false)
+        .build();
+    key_button.update_property(&[gtk::accessible::Property::Description(
+        "Shows the key fingerprint to compare with the other person's device",
+    )]);
+    actions.append(&timer_button);
+    actions.append(&key_button);
+    root.append(&actions);
+
     let close = gtk::Button::builder()
         .label("Close")
         .halign(gtk::Align::End)
@@ -92,8 +116,20 @@ pub fn present(
     focus::make_single_tab_stop(
         &list,
         {
+            // Never aim a tab stop at a hidden widget: the secret-chat
+            // buttons only exist once the profile turns out to be one.
             let close = close.clone();
-            move || Some(close.clone().upcast())
+            let timer_button = timer_button.clone();
+            let key_button = key_button.clone();
+            move || {
+                Some(if timer_button.is_visible() {
+                    timer_button.clone().upcast()
+                } else if key_button.is_visible() {
+                    key_button.clone().upcast()
+                } else {
+                    close.clone().upcast()
+                })
+            }
         },
         || None,
     );
@@ -108,7 +144,54 @@ pub fn present(
     let announcer = announcer.clone();
     glib::spawn_future_local(async move {
         match session.chat_profile(chat_id).await {
-            Ok(profile) => render(&list, &status, &profile),
+            Ok(profile) => {
+                render(&list, &status, &profile);
+                // The encryption key exists only in a secret chat; the timer
+                // exists in any chat this account may set one in, and turning
+                // an existing one off is the "Off" entry in the same list.
+                if let Some(secret) = profile.secret_chat.clone() {
+                    key_button.set_visible(true);
+                    let name = profile.title.clone();
+                    let announcer_key = announcer.clone();
+                    let window_key = window.clone();
+                    key_button.connect_clicked(move |_| {
+                        crate::secret::present_encryption_key(
+                            &announcer_key,
+                            &window_key,
+                            &name,
+                            &secret,
+                            || {},
+                        );
+                    });
+                }
+                if profile.can_set_auto_delete {
+                    timer_button.set_visible(true);
+                    if profile.secret_chat.is_none() {
+                        timer_button.set_label("Auto-delete messages\u{2026}");
+                        timer_button.update_property(&[gtk::accessible::Property::Description(
+                            "Chooses how long after sending a message is deleted for everyone, \
+                             or turns an existing timer off",
+                        )]);
+                    }
+                    let session_timer = Arc::clone(&session);
+                    let announcer_timer = announcer.clone();
+                    let window_timer = window.clone();
+                    let kind = profile.kind;
+                    let seconds = profile.message_auto_delete_time;
+                    timer_button.connect_clicked(move |_| {
+                        crate::secret::present_self_destruct_timer(
+                            &session_timer,
+                            &announcer_timer,
+                            &window_timer,
+                            chat_id,
+                            kind,
+                            seconds,
+                            || {},
+                        );
+                    });
+                }
+                actions.set_visible(timer_button.is_visible() || key_button.is_visible());
+            }
             Err(error) => {
                 tracing::warn!(%error, "loading chat profile failed");
                 status.set_label("Chat information could not be loaded");

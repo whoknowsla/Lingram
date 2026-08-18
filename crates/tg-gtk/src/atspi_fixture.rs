@@ -6,7 +6,7 @@
 
 use adw::prelude::*;
 
-use crate::focus;
+use crate::{focus, payment};
 
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
@@ -21,7 +21,7 @@ fn build(app: &adw::Application) {
         .application(app)
         .title("Lingram Accessibility Fixture")
         .default_width(900)
-        .default_height(650)
+        .default_height(950)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 18);
     root.set_margin_top(12);
@@ -82,6 +82,10 @@ fn build(app: &adw::Application) {
     history.append(&named_row(
         "You, 10:16, A long message can be opened in the read-only message text dialog",
     ));
+    history.append(&named_row_with_description(
+        "News Channel, 10:17, Release notes, Leave a comment",
+        "Press C to open this post's comments. Menu or Shift F10 also lists Open comments.",
+    ));
     let history_scroller = gtk::ScrolledWindow::builder()
         .child(&history)
         .focusable(false)
@@ -111,6 +115,14 @@ fn build(app: &adw::Application) {
     conversation.append(&poll_heading);
     conversation.append(&poll);
     conversation.append(&vote);
+
+    let payment_heading = gtk::Label::builder()
+        .label("Secure checkout fixture")
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    conversation.append(&payment_heading);
+    conversation.append(&payment::accessibility_fixture());
 
     let composer = gtk::TextView::new();
     composer.update_property(&[
@@ -162,8 +174,15 @@ fn build(app: &adw::Application) {
 }
 
 fn named_row(name: &str) -> gtk::ListBoxRow {
+    named_row_with_description(name, "")
+}
+
+fn named_row_with_description(name: &str, description: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
-    row.update_property(&[gtk::accessible::Property::Label(name)]);
+    row.update_property(&[
+        gtk::accessible::Property::Label(name),
+        gtk::accessible::Property::Description(description),
+    ]);
     let visual = gtk::Label::builder()
         .label(name)
         .wrap(true)

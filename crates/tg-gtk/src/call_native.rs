@@ -17,6 +17,17 @@ use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
 
 const NTG_DEVICE: i32 = 1 << 3;
 const NTG_EXTERNAL: i32 = 1 << 5;
+/// The format every call device is opened in.
+///
+/// Telegram's voice path is mono at 48 kHz end to end — that is what Opus
+/// carries — so asking a device for stereo buys nothing and costs twice.
+/// A mono microphone (a USB headset's `mono-fallback` node is one) has every
+/// sample duplicated by PulseAudio on the way in, so the engine can mix it
+/// back down on the way out; the same happens in reverse on playback. Both
+/// conversions run on a thread with 10 ms to fill.
+const CALL_SAMPLE_RATE: u32 = 48_000;
+const CALL_CHANNELS: u8 = 1;
+
 const NTG_STREAM_CAPTURE: i32 = 0;
 const NTG_STREAM_PLAYBACK: i32 = 1;
 const NTG_STREAM_CAMERA: i32 = 2;
@@ -124,6 +135,73 @@ impl DeviceInventory {
             None => None,
         }
     }
+
+    /// The device this preference names, or `None` when it is not in the list.
+    ///
+    /// The opposite of [`resolve`] in its one important respect: it never
+    /// substitutes another device. See [`next_device`] for why a call already
+    /// running needs that.
+    pub fn resolve_present(
+        &self,
+        kind: DeviceKind,
+        preference: &DevicePreference,
+    ) -> Option<MediaDevice> {
+        if preference.id.is_empty() {
+            return None;
+        }
+        self.list(kind)
+            .iter()
+            .find(|device| device_id(&device.metadata).as_deref() == Some(&preference.id))
+            .cloned()
+    }
+}
+
+/// Which device a call *already running* should move to, or `None` for "stay
+/// on the one you have".
+///
+/// Two rules separate this from [`DeviceInventory::resolve`], and both were
+/// learned from one call: a USB microphone's node left PulseAudio's list for
+/// a second in the middle of a conversation, and the call spent the rest of
+/// its life on the laptop's built-in microphone array.
+///
+/// * **A named device that is absent means "wait", not "use another one".**
+///   Falling back is right when a call is starting — something has to be
+///   opened. Mid-call it is a silent re-route to hardware the user is not
+///   speaking into, and nothing announces it. Only a preference that follows
+///   the system default resolves freely, because there "the system default"
+///   *is* the choice.
+/// * **Push only what actually changed.** Handing the engine a device
+///   description tears the stream down and builds it again in both
+///   directions, so re-pushing the device already in use is a glitch in a
+///   live conversation with no upside.
+pub fn next_device(
+    inventory: &DeviceInventory,
+    kind: DeviceKind,
+    preference: &DevicePreference,
+    current: Option<&MediaDevice>,
+) -> Option<MediaDevice> {
+    next_device_with_default(
+        inventory,
+        kind,
+        preference,
+        current,
+        system_default_device_id(kind),
+    )
+}
+
+fn next_device_with_default(
+    inventory: &DeviceInventory,
+    kind: DeviceKind,
+    preference: &DevicePreference,
+    current: Option<&MediaDevice>,
+    system_default: Option<String>,
+) -> Option<MediaDevice> {
+    let candidate = if preference.follows_system() {
+        inventory.resolve_with_default(kind, preference, system_default)?
+    } else {
+        inventory.resolve_present(kind, preference)?
+    };
+    (Some(&candidate) != current).then_some(candidate)
 }
 
 /// The descriptor for "whatever the system is using", for when enumeration
@@ -196,6 +274,14 @@ pub enum ConnectionState {
 pub enum NativeEvent {
     Signaling(Vec<u8>),
     Connection(ConnectionState),
+    /// A group call's offer, produced by the engine before anything is on the
+    /// network. TDLib carries it to the server (`joinVideoChat`) and hands the
+    /// answer back through [`GroupEngine::connect`]; the engine cannot join by
+    /// itself.
+    JoinPayload {
+        payload: String,
+        audio_source_id: i32,
+    },
     Error(String),
 }
 
@@ -308,6 +394,265 @@ impl NativeLibrary {
         };
         Engine::spawn(Arc::clone(&self.api), config)
     }
+
+    /// Starts the media side of a group call (a video chat).
+    ///
+    /// A group call is not a peer connection: the engine produces an offer
+    /// first, TDLib exchanges it for the server's answer, and only then is
+    /// there a connection. So this returns as soon as the worker exists, and
+    /// the offer arrives as [`NativeEvent::JoinPayload`].
+    ///
+    /// `chat_id` is only NTgCalls' key for this connection. Chat ids are
+    /// negative and the user ids the one-to-one path uses are positive, so the
+    /// two kinds of call cannot collide in its map.
+    pub fn start_group(
+        &self,
+        chat_id: i64,
+        microphone: &DevicePreference,
+        speaker: &DevicePreference,
+        muted: bool,
+    ) -> Result<GroupEngine, String> {
+        let inventory = self.devices();
+        GroupEngine::spawn(
+            Arc::clone(&self.api),
+            GroupEngineConfig {
+                chat_id,
+                muted,
+                microphone: inventory.resolve(DeviceKind::Microphone, microphone),
+                speaker: inventory.resolve(DeviceKind::Speaker, speaker),
+            },
+        )
+    }
+}
+
+struct GroupEngineConfig {
+    chat_id: i64,
+    muted: bool,
+    microphone: Option<MediaDevice>,
+    speaker: Option<MediaDevice>,
+}
+
+enum GroupCommand {
+    /// The server's answer, as returned by `joinVideoChat`.
+    Connect(String),
+    Mute(bool),
+    Devices {
+        microphone: Option<MediaDevice>,
+        speaker: Option<MediaDevice>,
+    },
+    Stop,
+}
+
+/// The media half of one joined group call. Everything it does happens on its
+/// own worker thread; nothing here touches GTK.
+pub struct GroupEngine {
+    commands: mpsc::Sender<GroupCommand>,
+    events: mpsc::Receiver<NativeEvent>,
+}
+
+impl GroupEngine {
+    fn spawn(api: Arc<Api>, config: GroupEngineConfig) -> Result<Self, String> {
+        let (commands_tx, commands_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let callback = Box::new(CallbackContext {
+            events: events_tx.clone(),
+            frames: Arc::new(Mutex::new(LatestFrames::default())),
+        });
+        let callback_ptr = Box::into_raw(callback) as usize;
+        std::thread::Builder::new()
+            .name("lingram-group-call".into())
+            .spawn(move || {
+                // SAFETY: callback_ptr was made by Box::into_raw above and is
+                // reclaimed exactly once after the native instance is gone.
+                let callback_ptr = callback_ptr as *mut CallbackContext;
+                let result = unsafe {
+                    run_group_engine(&api, &config, commands_rx, &events_tx, callback_ptr)
+                };
+                if let Err(error) = result {
+                    let _ = events_tx.send(NativeEvent::Error(error));
+                }
+                unsafe { drop(Box::from_raw(callback_ptr)) };
+            })
+            .map_err(|error| format!("Could not start the group call media thread: {error}"))?;
+
+        Ok(Self {
+            commands: commands_tx,
+            events: events_rx,
+        })
+    }
+
+    /// Hands the engine the server's answer so it can connect.
+    pub fn connect(&self, response_payload: String) {
+        let _ = self.commands.send(GroupCommand::Connect(response_payload));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.commands.send(GroupCommand::Mute(muted));
+    }
+
+    pub fn set_devices(&self, microphone: Option<MediaDevice>, speaker: Option<MediaDevice>) {
+        let _ = self.commands.send(GroupCommand::Devices {
+            microphone,
+            speaker,
+        });
+    }
+
+    pub fn try_event(&self) -> Option<NativeEvent> {
+        self.events.try_recv().ok()
+    }
+}
+
+impl Drop for GroupEngine {
+    fn drop(&mut self) {
+        let _ = self.commands.send(GroupCommand::Stop);
+    }
+}
+
+unsafe fn run_group_engine(
+    api: &Api,
+    config: &GroupEngineConfig,
+    commands: mpsc::Receiver<GroupCommand>,
+    events: &mpsc::Sender<NativeEvent>,
+    callback: *mut CallbackContext,
+) -> Result<(), String> {
+    let ptr = (api.init)();
+    if ptr == 0 {
+        return Err("The native call engine could not be initialized".into());
+    }
+    let _guard = InstanceGuard { api, ptr };
+    check_immediate((api.on_connection)(
+        ptr,
+        connection_callback,
+        callback.cast(),
+    ))?;
+
+    let key = config.chat_id;
+    let payload = create_group_call(api, ptr, key)?;
+    let audio_source_id = join_payload_source(&payload).ok_or_else(|| {
+        "The native call engine produced a join payload without an audio source".to_owned()
+    })?;
+    // Sources have to be attached after the connection exists — NTgCalls
+    // refuses a description for a call it does not have yet — and the
+    // playback pass is what makes it accept incoming audio at all.
+    set_group_sources(api, ptr, key, config, NTG_STREAM_CAPTURE)?;
+    set_group_sources(api, ptr, key, config, NTG_STREAM_PLAYBACK)?;
+    if config.muted {
+        wait_async(|future| (api.mute)(ptr, key, future))?;
+    }
+    events
+        .send(NativeEvent::JoinPayload {
+            payload,
+            audio_source_id,
+        })
+        .map_err(|_| "The group call was closed before it could join".to_owned())?;
+
+    while let Ok(command) = commands.recv() {
+        match command {
+            GroupCommand::Connect(response) => {
+                let response = c_string(&response)?;
+                wait_async(|future| {
+                    (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), false, future)
+                })?;
+            }
+            GroupCommand::Mute(muted) => {
+                let function = if muted { api.mute } else { api.unmute };
+                wait_async(|future| function(ptr, key, future))?;
+            }
+            GroupCommand::Devices {
+                microphone,
+                speaker,
+            } => {
+                let updated = GroupEngineConfig {
+                    chat_id: key,
+                    muted: config.muted,
+                    microphone,
+                    speaker,
+                };
+                set_group_sources(api, ptr, key, &updated, NTG_STREAM_CAPTURE)?;
+                set_group_sources(api, ptr, key, &updated, NTG_STREAM_PLAYBACK)?;
+            }
+            GroupCommand::Stop => break,
+        }
+    }
+    let _ = wait_async(|future| (api.stop)(ptr, key, future));
+    Ok(())
+}
+
+/// Creates the connection and returns its join payload. The string is
+/// allocated by the library, so it is copied out and freed here.
+unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, String> {
+    let mut buffer: *mut c_char = ptr::null_mut();
+    wait_async(|future| (api.create_group)(ptr, key, &mut buffer, future))?;
+    if buffer.is_null() {
+        return Err("The native call engine produced no join payload".into());
+    }
+    let payload = CStr::from_ptr(buffer).to_string_lossy().into_owned();
+    libc::free(buffer.cast());
+    Ok(payload)
+}
+
+/// The `ssrc` TDLib wants as `groupCallJoinParameters.audio_source_id`.
+/// tgcalls writes it as a signed 32-bit value inside the join payload, and it
+/// is the only place the client can learn it.
+fn join_payload_source(payload: &str) -> Option<i32> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    value["ssrc"].as_i64().map(|ssrc| ssrc as i32)
+}
+
+/// Audio-only media description for a group call.
+///
+/// The slot rule from [`audio_device_for`] applies unchanged here: capturing,
+/// the `microphone` slot is this machine's microphone; playing back, it holds
+/// the device that renders *everyone else*, and NTgCalls decides whether to
+/// receive audio at all from that slot alone.
+unsafe fn set_group_sources(
+    api: &Api,
+    ptr: usize,
+    key: i64,
+    config: &GroupEngineConfig,
+    mode: c_int,
+) -> Result<(), String> {
+    let device = if mode == NTG_STREAM_PLAYBACK {
+        config.speaker.as_ref()
+    } else {
+        config.microphone.as_ref()
+    };
+    let input = device
+        .map(|device| c_string(&device.metadata))
+        .transpose()?;
+    let mut audio = input.as_ref().map(|input| NtgAudioDescription {
+        media_source: NTG_DEVICE,
+        input: input.as_ptr().cast_mut(),
+        sample_rate: CALL_SAMPLE_RATE,
+        channel_count: CALL_CHANNELS,
+        keep_open: false,
+    });
+    let direction = if mode == NTG_STREAM_PLAYBACK {
+        "playback"
+    } else {
+        "capture"
+    };
+    match device {
+        Some(device) => tracing::info!(
+            direction,
+            device = %device.name,
+            id = %device.id(),
+            "group call audio device"
+        ),
+        None => tracing::warn!(
+            direction,
+            "group call audio has no device and will be silent"
+        ),
+    }
+    let description = NtgMediaDescription {
+        microphone: audio
+            .as_mut()
+            .map_or(ptr::null_mut(), |value| value as *mut _),
+        speaker: ptr::null_mut(),
+        camera: ptr::null_mut(),
+        screen: ptr::null_mut(),
+    };
+    wait_async(|future| (api.set_sources)(ptr, key, mode, description, future))
 }
 
 struct EngineConfig {
@@ -542,8 +887,8 @@ unsafe fn set_sources(
     let mut audio = audio_input.as_ref().map(|input| NtgAudioDescription {
         media_source: NTG_DEVICE,
         input: input.as_ptr().cast_mut(),
-        sample_rate: 48_000,
-        channel_count: 2,
+        sample_rate: CALL_SAMPLE_RATE,
+        channel_count: CALL_CHANNELS,
         keep_open: false,
     });
     let mut camera = if config.is_video {
@@ -588,6 +933,8 @@ unsafe fn set_sources(
             direction,
             device = %device.name,
             id = %device.id(),
+            sample_rate = CALL_SAMPLE_RATE,
+            channels = CALL_CHANNELS,
             "call audio device"
         ),
         None => tracing::warn!(direction, "call audio has no device and will be silent"),
@@ -946,6 +1293,8 @@ type FnConnectP2p = unsafe extern "C" fn(
     NtgAsync,
 ) -> c_int;
 type FnSignaling = unsafe extern "C" fn(usize, i64, *mut u8, c_int, NtgAsync) -> c_int;
+type FnCreateGroup = unsafe extern "C" fn(usize, i64, *mut *mut c_char, NtgAsync) -> c_int;
+type FnConnectGroup = unsafe extern "C" fn(usize, i64, *mut c_char, bool, NtgAsync) -> c_int;
 type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
 type FnSetSources = unsafe extern "C" fn(usize, i64, c_int, NtgMediaDescription, NtgAsync) -> c_int;
 type FnDevices = unsafe extern "C" fn(*mut NtgMediaDevices) -> c_int;
@@ -972,6 +1321,8 @@ struct Api {
     create_p2p: FnCreateP2p,
     skip_exchange: FnSkipExchange,
     connect_p2p: FnConnectP2p,
+    create_group: FnCreateGroup,
+    connect_group: FnConnectGroup,
     send_signaling: FnSignaling,
     get_protocol: FnProtocol,
     set_sources: FnSetSources,
@@ -1022,6 +1373,8 @@ impl Api {
                         create_p2p: symbol(handle, b"ntg_create_p2p\0")?,
                         skip_exchange: symbol(handle, b"ntg_skip_exchange\0")?,
                         connect_p2p: symbol(handle, b"ntg_connect_p2p\0")?,
+                        create_group: symbol(handle, b"ntg_create\0")?,
+                        connect_group: symbol(handle, b"ntg_connect\0")?,
                         send_signaling: symbol(handle, b"ntg_send_signaling_data\0")?,
                         get_protocol: symbol(handle, b"ntg_get_protocol\0")?,
                         set_sources: symbol(handle, b"ntg_set_stream_sources\0")?,
@@ -1180,6 +1533,113 @@ unsafe fn dl_error() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn microphone(id: &str) -> MediaDevice {
+        MediaDevice {
+            name: id.into(),
+            metadata: serde_json::json!({"is_microphone": true, "id": id}).to_string(),
+        }
+    }
+
+    fn microphones(ids: &[&str]) -> DeviceInventory {
+        DeviceInventory {
+            microphones: ids.iter().copied().map(microphone).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn named(id: &str) -> DevicePreference {
+        DevicePreference {
+            name: id.into(),
+            id: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_running_call_stays_put_when_its_microphone_leaves_the_list() {
+        // The bug this exists for: a USB microphone's node disappeared from
+        // PulseAudio for a second mid-call, and the fallback moved the call
+        // onto the laptop's built-in array for the rest of the conversation.
+        let inventory = microphones(&["built-in"]);
+        let current = microphone("usb-headset");
+        assert_eq!(
+            next_device_with_default(
+                &inventory,
+                DeviceKind::Microphone,
+                &named("usb-headset"),
+                Some(&current),
+                Some("built-in".to_owned()),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_running_call_is_not_disturbed_when_nothing_changed() {
+        // Re-pushing the device already in use restarts capture and playback,
+        // which is audible; an unrelated device appearing must not do that.
+        let inventory = microphones(&["usb-headset", "built-in"]);
+        let current = microphone("usb-headset");
+        assert_eq!(
+            next_device_with_default(
+                &inventory,
+                DeviceKind::Microphone,
+                &named("usb-headset"),
+                Some(&current),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_running_call_moves_when_the_chosen_device_comes_back() {
+        let inventory = microphones(&["built-in", "usb-headset"]);
+        let current = microphone("built-in");
+        assert_eq!(
+            next_device_with_default(
+                &inventory,
+                DeviceKind::Microphone,
+                &named("usb-headset"),
+                Some(&current),
+                None,
+            ),
+            Some(microphone("usb-headset"))
+        );
+    }
+
+    #[test]
+    fn a_running_call_that_follows_the_system_follows_it_mid_call() {
+        // "System default" is a choice about what the system is doing now, so
+        // this one does re-resolve — unlike a named device.
+        let inventory = microphones(&["built-in", "usb-headset"]);
+        let current = microphone("built-in");
+        assert_eq!(
+            next_device_with_default(
+                &inventory,
+                DeviceKind::Microphone,
+                &DevicePreference::default(),
+                Some(&current),
+                Some("usb-headset".to_owned()),
+            ),
+            Some(microphone("usb-headset"))
+        );
+    }
+
+    #[test]
+    fn a_call_with_no_device_yet_takes_the_one_it_resolves() {
+        let inventory = microphones(&["usb-headset"]);
+        assert_eq!(
+            next_device_with_default(
+                &inventory,
+                DeviceKind::Microphone,
+                &named("usb-headset"),
+                None,
+                None,
+            ),
+            Some(microphone("usb-headset"))
+        );
+    }
 
     #[test]
     fn empty_preference_falls_back_to_the_first_available_device() {

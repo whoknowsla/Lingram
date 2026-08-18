@@ -133,8 +133,10 @@ mod tests {
             is_marked_as_unread: false,
             is_muted: false,
             online_member_count: 0,
+            message_auto_delete_time: 0,
             can_be_deleted_only_for_self: false,
             can_be_deleted_for_all_users: false,
+            video_chat: None,
         }
     }
 

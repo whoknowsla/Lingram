@@ -64,6 +64,7 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Menu key / Shift+F10 | focused message | open the actions menu; *React* opens the message-specific emoji picker |
 | Menu key / Shift+F10 | focused chat | archive/unarchive, pin/unpin, mute/unmute, mark read/unread, or delete the chat |
 | r / e | focused message | reply / edit |
+| c | focused channel post with comments | open its discussion; Escape returns to the post |
 | f | focused message or selection | forward to another chat |
 | Delete | focused message or selection | delete (confirmation dialog) |
 | Space | focused message | select / deselect — every row becomes a check box |
@@ -71,7 +72,7 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Ctrl+C | focused message or selection | copy text |
 | Ctrl+S | focused media message | save the file |
 | Ctrl+Enter | focused message | open its text in a read-only view for reading, selecting, and copying |
-| Enter | focused media or poll message | open the media viewer/player or the poll's answer list |
+| Enter | focused media, poll, or text channel post with comments | open the media viewer/player, poll answers, or discussion |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
 | Ctrl+Shift+M | while a call is active, in either Lingram window | mute or unmute the microphone |
@@ -90,6 +91,16 @@ Enter adds the chosen emoji, or removes it when you already chose it. Reactions
 are intentionally absent from the message row's ordinary arrow-key narration.
 Tab from that focused message opens a separate Reactions list, where Up/Down
 reads each emoji, its count, and whether you reacted.
+
+Channel posts with a linked discussion expose **Leave a comment** or the live
+comment count as part of the message row. Press `c`, activate the comments
+label, or choose **Open comments** from the message menu to enter the linked
+group's scoped thread. History, search, replies, drafts, attachments, voice
+notes, read tracking, and sends stay inside that thread; Escape returns to the
+channel post. If Telegram permits commenting without membership, the composer
+is immediately available. If the discussion requires membership, Lingram
+offers a keyboard-focusable **Join discussion** or **Request to join
+discussion** control instead.
 
 The conversation header follows Unigram's action model: the chat name opens
 server-owned profile information, and *Search messages* uses Telegram's in-chat
@@ -111,6 +122,26 @@ on a poll opens one arrow-navigable answer list. Options expose radio-button or
 check-box roles as appropriate, results include percentages and vote counts
 when Telegram permits them, and Tab reaches Vote and Close. Closed polls are
 read-only and quizzes identify known correct answers.
+
+Bot invoice **Pay** buttons open a keyboard-complete checkout instead of being
+reported as unsupported. The checkout names the product, every price part and
+the currency; collects seller-required order or shipping information; and
+supports Telegram Stars plus native Stripe and SmartGlocal card forms. Card
+fields are labelled for Orca, validation problems are live status messages,
+and the final review defaults to Cancel so Enter cannot charge merely because
+the dialog appeared. Lingram never stores or sends raw card details to TDLib:
+they go over HTTPS to Telegram's selected provider, and TDLib receives only
+the resulting token. A provider that requires an embedded web form is still
+reported explicitly because this build has no GTK4 web runtime to complete
+its credential callback safely.
+
+Telegram application links stay in Lingram. Activating an `@username`, a
+`t.me`/`telegram.me` public-chat link, Telegram message permalink, or a `tg:`
+public-chat link opens the person, group, channel, or linked message here.
+Private group and channel invitations show the chat name, type, description,
+member count, and whether approval is required; existing members open the chat
+directly, while everyone else can Join or Request to join from the dialog.
+Ordinary web links still use the desktop browser.
 
 Desktop notifications are sourced from TDLib notification groups for every
 account. Replayed startup/reconnect snapshots, stale alerts, and the chat that

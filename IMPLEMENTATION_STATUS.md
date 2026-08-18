@@ -27,8 +27,10 @@ ADRs); divergences are listed at the bottom.
 | Conversation header: keyboard-ordered profile picture, chat information, and message-search actions; private presence or group member/online counts; named live chat actions; progressive embedded/small/full photo loading with progress and cancel/retry; Ctrl+F opens in-chat search | Done + manual Orca pass required | `tg-core/src/{types,session,reducer}.rs`, `tg-summary`, `tg-gtk/src/{chat_view,chat_profile,media}.rs` |
 | Send/receive sound cues (Unigram's audio, embedded) | Done | `tg-gtk/src/sounds.rs` |
 | Desktop notifications for every account: TDLib group/update mirror, privacy fallback, stale/open-chat/startup/reconnect suppression, withdrawal, account-aware activation | Implemented + desktop integration pass required | `tg-core/src/{types,store,reducer,events,session}.rs`, `tg-gtk/src/{notifications,app}.rs` |
+| Secret chats: `createNewSecretChat` from a private chat row, `updateSecretChat` state in the store, key-exchange state as the row preview and header status, no message box until `Ready`, encryption-key fingerprint, self-destruct timer | Implemented + manual Orca pass required | `tg-core/src/{types,store,reducer,session,secret,permissions}.rs`, `tg-summary`, `tg-gtk/src/{chat_list,chat_profile,secret}.rs` |
 | Message actions menu (Menu key / Shift+F10 / right click), properties-gated | Done | `tg-core/src/actions.rs`, `tg-gtk/src/menu.rs` |
 | Message reactions: TDLib-driven picker, add/remove, `updateMessageInteractionInfo`, focus-only counted reaction list | Done | `tg-core/src/{types,session,reducer}.rs`, `tg-gtk/src/chat_view.rs` |
+| Channel post comments/discussions: live Leave a comment/count action, linked-group `getMessageThread` resolution, scoped history/search/read/draft/send operations, non-member posting and join/request handling, Escape back to the source post | Implemented + live discussion/Orca pass required | `tg-core/src/{types,session,reducer,events,permissions}.rs`, `tg-summary`, `tg-gtk/src/{chat_view,chat_search,attach}.rs` |
 | Chat-list actions (Menu key / Shift+F10 / right click): archive, pin, mute, mark read, delete; Main/Archive navigation | Done | `tg-core/src/actions.rs`, `tg-gtk/src/chat_list.rs` |
 | Forwarding (chat picker with search, "without quoting" option) | Done | `tg-gtk/src/forward.rs`, `session.forward_messages` |
 | Multi-select (Space toggles, rows become check boxes, bulk forward/delete/copy) | Done | `tg-core/src/selection.rs`, `tg-gtk/src/chat_view.rs` |
@@ -46,9 +48,12 @@ ADRs); divergences are listed at the bottom.
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
 | Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
+| Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, leave and end-for-everyone; audio only | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
 | Attach: photo, file, or a new poll — button one Shift+Tab from the message box, Ctrl+Shift+A from anywhere in the conversation, captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
 | Received polls: typed updates, row summaries, Enter/context-menu open, one-stop radio/check-box option list, visible results and keyboard voting | Implemented + live poll/Orca pass required | `tg-core/src/{types,reducer,session,actions}.rs`, `tg-summary`, `tg-gtk/src/{poll,chat_view}.rs` |
 | Bots and composer completion: inline-keyboard menus and message links as one Tab-reached list with real button/link roles, callback presses answered aloud, `/` command completion and TDLib-filtered `@` mentions in one non-focus-stealing popup; username-less choices preserve `textEntityTypeMentionName` through drafts/sends | Implemented + open-chat Orca pass required | `tg-core/src/{commands,mentions,links,types,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
+| Bot invoice checkout: `inlineKeyboardButtonTypeBuy`, Telegram Stars, seller order/shipping fields, HTTPS Stripe/SmartGlocal card tokenization, cancel-default review and token-only `sendPaymentForm` | Implemented + live Premium bot/Orca pass required; web-only providers remain unavailable | `tg-core/src/payment.rs`, `session.rs`, `types.rs`, `tg-summary`, `tg-gtk/src/{payment,chat_view}.rs` |
+| Telegram application links: `@username`, ID mentions, `t.me`/`telegram.me`/`telegram.dog`, and `tg:` public-chat, message, and invite links stay in-app; private invites show accessible information plus Join/Request to join, linked messages receive a focused history slice, and unsupported Telegram deep-link types are announced without opening a browser | Implemented + live invite/link/Orca pass required | `tg-core/src/{links,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
 | No message box in a chat that refuses messages (read-only channel, muted group, restricted user, left/banned), with the reason spoken | Done | `tg-core/src/permissions.rs`, `tg-gtk/src/chat_view.rs` |
 | Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, language, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
 | Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll, application-wide audio devices), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
@@ -57,7 +62,7 @@ ADRs); divergences are listed at the bottom.
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 | Deterministic account-free AT-SPI regression fixture and pull-request workflow | Implemented + locally verified under Xvfb; CI repeats it for pull requests | `tg-gtk/src/atspi_fixture.rs`, `scripts/check-atspi.sh`, `.github/workflows/accessibility.yml` |
 
-Test suite: 239 unit tests across td-client/tg-core/tg-summary/tg-gtk (window
+Test suite: 302 unit tests across td-client/tg-core/tg-summary/tg-gtk (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
 event routing, narration order, the Escape ladder, service-message text,
 empty-title fallbacks, search sectioning and query normalization, media
@@ -70,8 +75,12 @@ conversion, the account registry and its menu model, the attach-rights and
 attach-menu gating, poll validation and received-poll parsing/narration,
 email/recovery authorization-state parsing, notification-event routing,
 bot-command and mention completion,
-message-link extraction, bot-menu narration, user-presence summaries, and
-conversation-header action/member-count summaries).
+message-link extraction and internal routing decisions, Telegram invite/join
+request shapes and preview narration, bot-menu narration, user-presence
+summaries, and conversation-header action/member-count summaries, the
+video-chat entry-point matrix, group-call mute states, participant ordering
+and narration, channel-comment parsing/wording/action gating, discussion
+request scoping, two-chat event routing, and linked-group membership rules).
 `cargo clippy --workspace --all-targets` is warning-free.
 
 ## Accessibility invariants (learned from AT-SPI tree inspection)
@@ -375,6 +384,62 @@ screen-reader-only regression, so they are stated here explicitly.
     updates can create desktop alerts. The active chat is suppressed only
     while its account is on screen and the window is active, while secret or
     preview-disabled payloads never expose sender/message text.
+42. **A secret chat that is not `Ready` has no message box** *(code and
+    reasoning; needs an Orca pass with a real secret chat)*. The state lives
+    only in `updateSecretChat`, so `Store::send_rights` resolves it before
+    the chat permissions and returns `SecretChatPending` or
+    `SecretChatClosed`. The composer, the Attach button and the record button
+    all hang off `SendRights`, so none of them becomes a tab stop on a chat
+    whose send would fail — the rule that already governs read-only channels.
+43. **A secret chat's key exchange is spoken where the user already is.**
+    Unigram draws a banner over the composer (`ChatView.UpdateSecretChat`);
+    there is no banner here, so the same sentence is the chat row's preview
+    (a secret row never speaks message content) and the conversation header's
+    status, which the title button's accessible name includes. The header
+    form omits the peer's name because the title is read immediately before
+    it; the row form includes it because the row is read alone.
+44. **Shift+Tab out of the bot menu returns by message id, not by cursor**
+    *(reported from use; fix is code and reasoning, needs an Orca pass)*. The
+    reverse hop used `history_focus_widget`, which asks the history list for
+    its focus child. GTK clears that as soon as focus leaves the list, and
+    pressing a menu button makes the bot edit its own message, which rebuilds
+    the row — so the fallback landed on whatever row the cursor sat on,
+    usually a different message. `bot_owner_widget` looks the row up from
+    `bot_message_id` instead; an edit does not change a message id, so the
+    target survives both. The reaction list already did this, which is why
+    only the bot menu misbehaved.
+45. **A timer set on another device is shown, not rounded away** *(unit
+    tested)*. `self_destruct_options_for` inserts the chat's current
+    `message_auto_delete_time` into the offered list in order when it is not
+    already there. Unigram's per-chat popup offers only off/day/week outside
+    a secret chat, while Telegram's own auto-delete settings go up to a year,
+    so a phone can easily leave a value this list does not contain. Selecting
+    the nearest entry instead would read "Off" to a screen reader while
+    messages were still being deleted.
+46. **The delete dialog's "Also delete for {name}" is a real check box.** It
+    is `adw::AlertDialog`'s extra child, so it carries the Checkbox role and
+    its own checked state, and Orca announces the toggle. It appears only
+    where TDLib honours a revoke (`permissions::delete_offers_revoke`), and
+    the chat is re-fetched *before* the dialog is built so the offer is made
+    from a current `can_be_deleted_for_all_users`. The confirmation
+    afterwards states which of the two happened.
+47. **The encryption key is text, not a picture.** Unigram's `IdenticonPopup`
+    draws a 192-pixel identicon beside the hex fingerprint. Only the hex is
+    built here — it carries exactly the same bytes, an image cannot be
+    compared without sight — and it is grouped four bytes at a time so it can
+    be checked by ear, in a selectable `TextView` with a Copy button. A
+    pending chat has no key yet and the dialog says so rather than showing an
+    empty box.
+48. **Comments are a scope, not a jump into the whole discussion group**
+    *(TDLib request shapes and pure decisions mechanically checked; live
+    keyboard/Orca pass required)*. A channel post's count stays inside its one
+    message-row narration, with the decorative visual comments label marked
+    Presentation. `c`, Enter on a plain post, and the context menu resolve
+    `getMessageThread`; every subsequent history, search, read, draft and send
+    request carries `messageTopicThread`. Escape returns to the exact source
+    post. A linked group with `join_to_send_messages == false` keeps the
+    Comment field even while the account is not a member; otherwise a real
+    Join/Request button replaces it and becomes the next tab stop.
 42. **Poll option roles are fixed when the dialog is built.** A multiple-choice
     poll uses check boxes and a single-choice poll uses radio buttons; a closed
     or otherwise unvotable poll uses ordinary read-only rows. Enter/Space
@@ -625,15 +690,100 @@ artifacts.
     PulseAudio-compatible server exists the video window keeps following the
     system default.
 
+27. **A group call is audio only, and offers no local-only participant
+    controls.** The video-chat surface joins, speaks, listens, mutes, raises a
+    hand and — for an administrator — mutes others and ends the call, all of
+    which are server-side facts TDLib carries. Four of Unigram's group-call
+    affordances are deliberately absent:
+
+    - **Video and screen sharing.** A participant grid is a purely visual
+      affordance; the client's only user drives it by ear. `joinVideoChat` is
+      sent with `is_my_video_enabled: false` and the incoming-video endpoints
+      are never subscribed to.
+    - **RTMP streams, live stories and recording.** These are broadcast
+      surfaces built on `getGroupCallStreamSegment`, a separate media path
+      from the RTC one implemented here.
+    - **"Mute for me" and per-participant volume.** Both are *local mixing*
+      decisions: TDLib stores the value and the client is expected to apply it
+      to the received stream. The loaded media engine (NTgCalls 2.2.5) exposes
+      no per-source volume in its C API, so a control for either would report a
+      change nothing carries out. `group_call::participant_actions` therefore
+      never offers them.
+    - **A speaking indicator for the local user.** `is_speaking` reaches the
+      store through `updateGroupCallParticipant` and is narrated, but this
+      client never calls `setGroupCallParticipantIsSpeaking`, because NTgCalls'
+      C API has no audio-level callback to drive it from. Participants whose
+      own client reports them still read as "speaking".
+
+28. **A group call reaches TDLib through a payload exchange, not signaling.**
+    A one-to-one call streams `updateNewCallSignalingData` both ways; a group
+    call does not. The engine produces a join *offer* (`ntg_create`), TDLib
+    exchanges it for the server's answer (`joinVideoChat`), and the answer goes
+    back into the engine (`ntg_connect`). So `GroupEngine` reports its offer as
+    a `NativeEvent::JoinPayload` and then waits: it cannot join by itself, and
+    the `audio_source_id` TDLib requires exists only inside that offer's JSON
+    (`ssrc`), which is why it is parsed out rather than generated.
+
+29. **A running call never falls back to another device, and is never handed
+    a device it is already on.** Starting a call must open *something*, so
+    `DeviceInventory::resolve` substitutes the system default and then the
+    first device in the list when the chosen one is missing. Applying that
+    same rule to a call already running is what turned one PulseAudio blip
+    into a lost conversation: a USB headset's capture node left the list for
+    about a second, the live call was re-resolved onto the laptop's built-in
+    microphone array, and it stayed there — the node came back under the
+    fallback rather than the preference, and nothing spoke, because from the
+    app's point of view nothing had failed.
+
+    `call_native::next_device` is the mid-call rule and answers `None` for
+    "stay where you are": a named device that is absent is waited for rather
+    than replaced, and a device already in use is not pushed again. Only a
+    preference that follows the system default re-resolves freely, because
+    there the system default *is* the choice. Both coordinators record what
+    the engine was last handed (`applied_microphone`/`applied_speaker`) rather
+    than inferring it from the preference, since the two stop agreeing the
+    moment hardware moves.
+
+    Two costs sit behind the same rule. A device push is not free — it rebuilds
+    capture *and* playback, audibly — and `audio.rs` debounces the monitor by
+    `DEVICE_SETTLE` (500 ms) because a card changing profile removes and adds
+    several nodes over a few hundred milliseconds, so acting on each message
+    means resolving against a list that is still mid-change. And the check for
+    "is this coordinator even in a call?" comes *first*, before re-reading the
+    engine's device list: that enumeration walks cameras as well as sound
+    cards, and hardware changes reach every account's coordinator.
+
+30. **Call devices are opened mono at 48 kHz** (`CALL_SAMPLE_RATE`,
+    `CALL_CHANNELS`). Telegram's voice path is mono end to end — that is what
+    Opus carries — so a stereo device description only adds conversion at both
+    ends: PulseAudio duplicates every sample of a mono microphone (a USB
+    headset's `mono-fallback` node is one) on the way in so the engine can mix
+    it back down, and the reverse on playback, on a thread with 10 ms to fill.
+
+31. **Invoice checkout is implemented despite the feature matrix's P3 “skip”
+    default, because a real Premium-bot purchase exposed the gap.** The design
+    follows Unigram's behavior: `getPaymentForm` from the carrying message,
+    order/shipping collection when requested, a separate card-credential step,
+    an explicit transaction review, and `sendPaymentForm`. Raw card number and
+    security code are zeroized and go only to the provider over HTTPS; TDLib
+    receives the provider token. `paymentProviderOther` remains a deliberate
+    limitation: its page must run inside a web view that receives
+    `payment_form_submit`, and this GTK4 build has no WebKit 6 runtime. Opening
+    that page in an ordinary browser would strand the callback and falsely
+    imply that Lingram could finish the charge.
+
 ## Known gaps (next milestones)
 
 - Bot gaps: inline query bots (`@bot query` results), mini apps beyond
-  opening their URL in a browser, `inlineKeyboardButtonTypeBuy` and
-  `SwitchInline` buttons, the bot menu button (`getMenuButton`), and
+  opening their URL in a browser, `SwitchInline` buttons, the bot menu button
+  (`getMenuButton`), and
   `keyboardButtonType` variants that ask for a contact, a location or a poll.
   Command completion covers commands the bot advertises and `@` completion
   covers users TDLib permits mentioning. Inline-query bots (`@bot query`
   results) and emoji completion are not implemented.
+- Invoice providers that require `paymentProviderOther`'s embedded web form;
+  Stripe, SmartGlocal and Telegram Stars are supported. The web form cannot be
+  handed to a normal browser because its credential result is a web-view event.
 - Sending video, music and contacts, and any upload progress at all: the
   attach menu covers photos, files and polls — with captions — and TDLib's
   upload is reported only by the sent message's own delivery state. No

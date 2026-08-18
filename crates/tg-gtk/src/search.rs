@@ -275,7 +275,7 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
 fn facts_for(inner: &Rc<Inner>, chat: &tg_core::types::Chat) -> ChatRowFacts {
     let my_id = inner.session.store.my_id();
     let mut facts = ChatRowFacts::default();
-    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id } = chat.kind {
+    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
         facts.is_saved_messages = user_id == my_id && user_id != 0;
         if let Some(user) = inner.session.store.user(user_id) {
             facts.is_bot = user.kind == UserKind::Bot;
@@ -283,6 +283,10 @@ fn facts_for(inner: &Rc<Inner>, chat: &tg_core::types::Chat) -> ChatRowFacts {
             facts.fallback_title = user.full_name();
         }
     }
+    facts.secret_chat = chat
+        .kind
+        .secret_chat_id()
+        .and_then(|id| inner.session.store.secret_chat(id));
     facts
 }
 

@@ -278,6 +278,34 @@ impl Reducer {
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
             }
+            // A secret chat's state, layer and key hash arrive here and
+            // nowhere else. `updateSecretChat` names only the secret chat id,
+            // so the chat it belongs to is resolved before publishing — the
+            // chat row and the open conversation both key off the chat id.
+            "updateSecretChat" => {
+                let secret = SecretChat::parse(&update["secret_chat"]);
+                let secret_chat_id = secret.id;
+                if self.writer.upsert_secret_chat(secret) {
+                    if let Some(chat_id) = self.writer.store.chat_id_for_secret_chat(secret_chat_id)
+                    {
+                        // Both surfaces: the row shows "Waiting for … to come
+                        // online", and the conversation takes the message box
+                        // away until the exchange is ready.
+                        self.publish_row_updated(chat_id);
+                        self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                    }
+                }
+            }
+            "updateChatMessageAutoDeleteTime" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let seconds = update["message_auto_delete_time"].as_i64().unwrap_or(0);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.message_auto_delete_time = seconds)
+                {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             "updateUser" => {
                 let user = User::parse(&update["user"]);
                 let user_id = user.id;
@@ -365,6 +393,46 @@ impl Reducer {
                 self.writer.upsert_call(call);
                 self.hub.publish(SemanticEvent::CallUpdated { call_id });
             }
+            "updateGroupCall" => {
+                let call = GroupCall::parse(&update["group_call"]);
+                let group_call_id = call.id;
+                // A call that has ended keeps no participants: leaving them
+                // behind would let a re-opened window read a list of people
+                // who are no longer anywhere.
+                let ended = !call.is_active;
+                self.writer.upsert_group_call(call);
+                if ended {
+                    self.writer
+                        .set_group_call_participants(group_call_id, Vec::new());
+                }
+                self.hub
+                    .publish(SemanticEvent::GroupCallUpdated { group_call_id });
+                // The chat's header and row read the call through the chat,
+                // so they are invalidated the way every other chat change is.
+                if let Some(chat_id) = self.writer.store.chat_id_for_group_call(group_call_id) {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
+            "updateGroupCallParticipant" => {
+                let group_call_id =
+                    update["group_call_id"].as_i64().unwrap_or(0) as crate::types::GroupCallId;
+                if let Some(participant) = GroupCallParticipant::parse(&update["participant"]) {
+                    self.writer
+                        .apply_group_call_participant(group_call_id, participant);
+                    self.hub
+                        .publish(SemanticEvent::GroupCallParticipantsChanged { group_call_id });
+                }
+            }
+            "updateChatVideoChat" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let video_chat = VideoChat::parse(&update["video_chat"]);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.video_chat = video_chat)
+                {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             "updateNewCallSignalingData" => {
                 let call_id = update["call_id"].as_i64().unwrap_or(0) as CallId;
                 let data = update["data"]
@@ -394,6 +462,9 @@ impl Reducer {
             "updateMessageInteractionInfo" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let reply_info = crate::types::MessageReplyInfo::parse(
+                    &update["interaction_info"]["reply_info"],
+                );
                 let reactions = update["interaction_info"]["reactions"]["reactions"]
                     .as_array()
                     .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
@@ -401,6 +472,7 @@ impl Reducer {
                 {
                     let mut cache = self.messages.lock().expect("message cache lock");
                     if let Some(mut cached) = cache.get(chat_id, message_id) {
+                        cached.reply_info = reply_info;
                         cached.reactions = reactions;
                         cache.insert(cached);
                     }
@@ -607,7 +679,7 @@ impl Reducer {
         for chat_id in self.writer.chats_matching(|chat| {
             matches!(
                 chat.kind,
-                ChatKind::Private { user_id: id } | ChatKind::Secret { user_id: id }
+                ChatKind::Private { user_id: id } | ChatKind::Secret { user_id: id, .. }
                     if id == user_id
             )
         }) {

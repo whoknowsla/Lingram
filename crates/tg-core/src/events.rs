@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-use crate::types::{CallId, ChatId, ChatListKey, FileId, MessageId, NotificationKey};
+use crate::types::{CallId, ChatId, ChatListKey, FileId, GroupCallId, MessageId, NotificationKey};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatListChangeKind {
@@ -71,6 +71,12 @@ pub enum SemanticEvent {
     CallUpdated { call_id: CallId },
     /// A signaling packet was appended to the bounded store queue.
     CallSignalingData { call_id: CallId, sequence: u64 },
+    /// A group call (video chat) changed. The reducer also publishes
+    /// `ChatUpdated` for the chat that owns it, so headers and rows refresh
+    /// through the path they already use.
+    GroupCallUpdated { group_call_id: GroupCallId },
+    /// A group call's participant list changed.
+    GroupCallParticipantsChanged { group_call_id: GroupCallId },
     /// One TDLib notification was added, replaced, or removed. Consumers
     /// re-read it from `Store`; a removed key intentionally has no value.
     NotificationChanged { key: NotificationKey, removed: bool },
@@ -88,6 +94,8 @@ impl SemanticEvent {
             SemanticEvent::FileUpdated { .. }
             | SemanticEvent::CallUpdated { .. }
             | SemanticEvent::CallSignalingData { .. }
+            | SemanticEvent::GroupCallUpdated { .. }
+            | SemanticEvent::GroupCallParticipantsChanged { .. }
             | SemanticEvent::NotificationChanged { .. }
             | SemanticEvent::NotificationsSynchronized { .. } => None,
         }
@@ -101,6 +109,8 @@ pub enum EventFilter {
     ChatList,
     /// One open chat: its `HistoryChanged` + `ChatUpdated`.
     Chat(ChatId),
+    /// A channel discussion: the source post and linked-group thread.
+    Chats(ChatId, ChatId),
     /// One TDLib file currently displayed or downloaded.
     File(FileId),
     /// All one-to-one call state and signaling invalidations.
@@ -126,12 +136,22 @@ impl EventFilter {
                         SemanticEvent::HistoryChanged { .. } | SemanticEvent::ChatUpdated { .. }
                     )
             }
+            EventFilter::Chats(first, second) => {
+                matches!(event.chat_id(), Some(id) if id == *first || id == *second)
+                    && matches!(
+                        event,
+                        SemanticEvent::HistoryChanged { .. } | SemanticEvent::ChatUpdated { .. }
+                    )
+            }
             EventFilter::File(id) => {
                 matches!(event, SemanticEvent::FileUpdated { file_id } if file_id == id)
             }
             EventFilter::Calls => matches!(
                 event,
-                SemanticEvent::CallUpdated { .. } | SemanticEvent::CallSignalingData { .. }
+                SemanticEvent::CallUpdated { .. }
+                    | SemanticEvent::CallSignalingData { .. }
+                    | SemanticEvent::GroupCallUpdated { .. }
+                    | SemanticEvent::GroupCallParticipantsChanged { .. }
             ),
             EventFilter::Notifications => {
                 matches!(
@@ -240,5 +260,20 @@ mod tests {
         drop(rx);
         hub.publish(SemanticEvent::ChatUpdated { chat_id: 1 });
         assert!(hub.subscribers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discussion_filter_routes_source_post_and_linked_group_only() {
+        let hub = EventHub::default();
+        let mut rx = hub.subscribe(EventFilter::Chats(7, 70));
+        for chat_id in [7, 70, 8] {
+            hub.publish(SemanticEvent::HistoryChanged {
+                chat_id,
+                change: HistoryChange::Edited(9),
+            });
+        }
+        assert_eq!(rx.try_recv().unwrap().chat_id(), Some(7));
+        assert_eq!(rx.try_recv().unwrap().chat_id(), Some(70));
+        assert!(rx.try_recv().is_err());
     }
 }

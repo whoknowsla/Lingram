@@ -30,13 +30,12 @@ pub struct ChatList {
 }
 
 impl ChatList {
+    /// The handler is stored rather than bound straight to `row-activated`,
+    /// because opening a chat is not only a row activation: starting a secret
+    /// chat from the context menu has to open the conversation TDLib just
+    /// created, and it has no row to activate yet.
     pub fn connect_open(&self, handler: impl Fn(ChatId) + 'static) {
-        self.list.connect_row_activated(move |_, row| {
-            let id = row_chat_id(row);
-            if id != 0 {
-                handler(id);
-            }
-        });
+        *self.controller.on_open.borrow_mut() = Some(Rc::new(handler));
     }
 
     /// Called once, when the list first has rows in it. The chat list is
@@ -71,6 +70,18 @@ struct Controller {
     on_populated: RefCell<Option<Rc<dyn Fn()>>>,
     populated: Cell<bool>,
     on_deleted: RefCell<Option<ChatHandler>>,
+    on_open: RefCell<Option<ChatHandler>>,
+}
+
+impl Controller {
+    fn open(&self, chat_id: ChatId) {
+        if chat_id == 0 {
+            return;
+        }
+        if let Some(handler) = self.on_open.borrow().clone() {
+            handler(chat_id);
+        }
+    }
 }
 
 pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatList {
@@ -102,7 +113,14 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         on_populated: RefCell::new(None),
         populated: Cell::new(false),
         on_deleted: RefCell::new(None),
+        on_open: RefCell::new(None),
     });
+
+    list.connect_row_activated(clone!(
+        #[strong]
+        controller,
+        move |_, row| controller.open(row_chat_id(row))
+    ));
 
     wire_context_menu(&controller);
 
@@ -227,6 +245,16 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             || chat.unread_reaction_count > 0
             || chat.is_marked_as_unread,
         can_delete: chat.can_be_deleted(),
+        can_start_secret_chat: tg_core::secret::can_start_secret_chat(
+            &chat.kind,
+            match chat.kind {
+                ChatKind::Private { user_id } => {
+                    controller.session.store.user(user_id).map(|user| user.kind)
+                }
+                _ => None,
+            },
+            controller.session.store.my_id(),
+        ),
     };
     let lines = chat_lines(&chat_menu(&context));
     if lines.is_empty() {
@@ -348,36 +376,113 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                 }
             });
         }
+        "start-secret-chat" => start_secret_chat_flow(controller, chat),
         "delete" => delete_chat_flow(controller, chat),
         other => tracing::debug!(action = other, "unhandled chat action"),
     }
 }
 
-fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
-    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
-    let detail = if matches!(
-        chat.kind,
-        ChatKind::BasicGroup | ChatKind::Supergroup { .. }
-    ) {
-        "This also leaves the group or channel. This cannot be undone."
-    } else {
-        "The chat history will be removed from your chat list. This cannot be undone."
+/// Unigram confirms before creating one (`AreYouSureSecretChat`) and so does
+/// this: a secret chat is a second, separate conversation with the same
+/// person, and a user who meant to open the ordinary one would otherwise find
+/// themselves in a chat with no history and no message box.
+fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
+    let ChatKind::Private { user_id } = chat.kind else {
+        return;
     };
-    let dialog = adw::AlertDialog::new(Some(&format!("Delete {title}?")), Some(detail));
+    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+    let dialog = adw::AlertDialog::new(
+        Some(&format!("Start a secret chat with {title}?")),
+        Some(
+            "Secret chats are end-to-end encrypted and live only on the two devices \
+             that take part. This opens a new conversation, separate from the \
+             existing one, and it stays empty until the other person's device \
+             comes online.",
+        ),
+    );
     dialog.add_response("cancel", "Cancel");
-    dialog.add_response("delete", "Delete chat");
-    dialog.set_default_response(Some("cancel"));
+    dialog.add_response("start", "Start");
+    dialog.set_default_response(Some("start"));
     dialog.set_close_response("cancel");
-    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
     let controller = Rc::clone(controller);
     glib::spawn_future_local(async move {
+        if dialog.choose_future(Some(&controller.window)).await != "start" {
+            return;
+        }
+        match controller.session.create_secret_chat(user_id).await {
+            Ok(chat_id) => {
+                // Urgent: the whole surface is about to change under the user.
+                controller.announcer.announce(
+                    Class::Urgent,
+                    &format!("Secret chat with {title} created, waiting for their device"),
+                );
+                controller.open(chat_id);
+            }
+            Err(error) => controller.announcer.announce(
+                Class::Urgent,
+                &format!("Could not start the secret chat: {error}"),
+            ),
+        }
+    });
+}
+
+fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        // Refreshed before the dialog is built, not after it is answered:
+        // `can_be_deleted_for_all_users` decides whether the dialog offers
+        // the choice at all, so a stale value would offer or withhold it
+        // wrongly. Unigram calls `GetChat` in the same place.
+        let chat = controller
+            .session
+            .get_chat(chat.id)
+            .await
+            .unwrap_or(chat.clone());
+        let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+        let detail = if matches!(
+            chat.kind,
+            ChatKind::BasicGroup | ChatKind::Supergroup { .. }
+        ) {
+            "This also leaves the group or channel. This cannot be undone."
+        } else {
+            "The chat history will be removed from your chat list. This cannot be undone."
+        };
+        let dialog = adw::AlertDialog::new(Some(&format!("Delete {title}?")), Some(detail));
+
+        // "Also delete for {name}" — only where TDLib will honour a revoke.
+        let revoke_box = tg_core::permissions::delete_offers_revoke(
+            &chat.kind,
+            chat.can_be_deleted_for_all_users,
+            controller.session.store.my_id(),
+        )
+        .then(|| {
+            let check = gtk::CheckButton::with_label(&format!("Also delete for {title}"));
+            check.update_property(&[gtk::accessible::Property::Description(
+                "Removes the conversation from their device too, not only from yours",
+            )]);
+            dialog.set_extra_child(Some(&check));
+            check
+        });
+
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete chat");
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         if dialog.choose_future(Some(&controller.window)).await != "delete" {
             return;
         }
-        let chat = controller.session.get_chat(chat.id).await.unwrap_or(chat);
-        match controller.session.delete_chat(&chat).await {
+        let revoke = revoke_box.is_some_and(|check| check.is_active());
+        match controller.session.delete_chat(&chat, revoke).await {
             Ok(()) => {
-                controller.announcer.announce(Class::Info, "Chat deleted");
+                controller.announcer.announce(
+                    Class::Info,
+                    if revoke {
+                        "Chat deleted for both of you"
+                    } else {
+                        "Chat deleted"
+                    },
+                );
                 if let Some(handler) = controller.on_deleted.borrow().clone() {
                     handler(chat.id);
                 }
@@ -515,6 +620,8 @@ impl Controller {
             | SemanticEvent::FileUpdated { .. }
             | SemanticEvent::CallUpdated { .. }
             | SemanticEvent::CallSignalingData { .. }
+            | SemanticEvent::GroupCallUpdated { .. }
+            | SemanticEvent::GroupCallParticipantsChanged { .. }
             | SemanticEvent::NotificationChanged { .. }
             | SemanticEvent::NotificationsSynchronized { .. } => {}
         }
@@ -712,7 +819,7 @@ impl Controller {
     fn facts_for(&self, chat: &Chat) -> ChatRowFacts {
         let my_id = self.session.store.my_id();
         let mut facts = ChatRowFacts::default();
-        if let ChatKind::Private { user_id } | ChatKind::Secret { user_id } = chat.kind {
+        if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
             facts.is_saved_messages = user_id == my_id && user_id != 0;
             if let Some(user) = self.session.store.user(user_id) {
                 facts.is_bot = user.kind == UserKind::Bot;
@@ -722,6 +829,12 @@ impl Controller {
                 facts.fallback_title = user.full_name();
             }
         }
+        // A secret chat row says where its key exchange has got to instead of
+        // a message preview, so the row needs the secret chat itself.
+        facts.secret_chat = chat
+            .kind
+            .secret_chat_id()
+            .and_then(|id| self.session.store.secret_chat(id));
         if let Some(last) = &chat.last_message {
             facts.last_is_own =
                 last.is_outgoing || (last.sender_user_id == Some(my_id) && my_id != 0);

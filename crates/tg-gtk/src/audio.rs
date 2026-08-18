@@ -18,7 +18,7 @@
 //! backends above already agree on — it is what `pactl` prints, what
 //! NTgCalls reports, and what GStreamer's `device` property takes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -35,6 +35,11 @@ use crate::prefs::Prefs;
 /// creates the video window's PulseAudio stream well after `play()` returns,
 /// and how long "well after" is depends on how long the decoder takes.
 const ROUTING_ATTEMPTS: [u64; 4] = [150, 400, 900, 1800];
+
+/// How long to let the system's device list stop moving before reading it.
+/// Long enough to cover a card switching profile, short enough that plugging
+/// in a headset still feels immediate.
+const DEVICE_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -83,6 +88,9 @@ struct Inner {
     /// them.
     monitor: Option<gst::DeviceMonitor>,
     watch: RefCell<Option<gst::bus::BusWatchGuard>>,
+    /// Set while a reload is already scheduled, so a burst of device messages
+    /// costs one pass over the list rather than one each.
+    settling: Cell<bool>,
 }
 
 impl Audio {
@@ -96,6 +104,7 @@ impl Audio {
                 listeners: RefCell::new(Vec::new()),
                 monitor: start_monitor(),
                 watch: RefCell::new(None),
+                settling: Cell::new(false),
             }),
         };
         audio.reload_devices();
@@ -277,11 +286,32 @@ impl Audio {
                     | gst::MessageView::DeviceRemoved(_)
                     | gst::MessageView::DeviceChanged(_)
             ) {
-                audio.reload_devices();
+                audio.reload_devices_when_settled();
             }
             glib::ControlFlow::Continue
         });
         *self.inner.watch.borrow_mut() = watch.ok();
+    }
+
+    /// Re-reads the device list once the burst of messages has stopped.
+    ///
+    /// Device messages do not arrive one at a time. A card changing profile —
+    /// which is what a USB headset does the moment something opens it —
+    /// removes several nodes and adds them back over a few hundred
+    /// milliseconds, and a monitor with `show_all_devices` set sees each of
+    /// them through more than one provider. Answering every message means
+    /// resolving against a list that is still mid-change, and the answer it
+    /// gives is "the device you chose is gone".
+    fn reload_devices_when_settled(&self) {
+        if self.inner.settling.get() {
+            return;
+        }
+        self.inner.settling.set(true);
+        let audio = self.clone();
+        glib::timeout_add_local_once(DEVICE_SETTLE, move || {
+            audio.inner.settling.set(false);
+            audio.reload_devices();
+        });
     }
 }
 

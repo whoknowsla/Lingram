@@ -1,0 +1,1335 @@
+//! Group calls (video chats) — coordinator and accessible call window.
+//!
+//! Unigram's lifecycle is preserved (`VoipGroupCall.cs`): one group call at a
+//! time, the engine's join payload exchanged through TDLib rather than
+//! signaled directly, an administrator's mute forced onto the local
+//! microphone, and a call that TDLib says needs rejoining treated as not
+//! joined. What is deliberately absent is everything a screen-reader user
+//! cannot use and this client cannot honestly provide: video (there is no
+//! grid to look at), screen sharing, RTMP streams, recording, and the
+//! local-only "mute for me" and per-participant volume, which the loaded
+//! media engine gives no way to apply — see `IMPLEMENTATION_STATUS.md`.
+//!
+//! The decisions live in `tg_core::group_call`; this file is the surface.
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use adw::prelude::*;
+use tg_core::events::{EventFilter, SemanticEvent};
+use tg_core::group_call::{self, ParticipantAction, SelfMuteState, VideoChatEntry};
+use tg_core::settings::DevicePreference;
+use tg_core::types::{ChatId, GroupCallId, MessageSender};
+use tg_core::Session;
+use tg_summary::GroupCallEnd;
+
+use crate::announcer::{Announcer, Class};
+use crate::call_native::{
+    next_device, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
+};
+use crate::prefs::Prefs;
+
+pub struct Coordinator {
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    application: adw::Application,
+    parent: gtk::Window,
+    session: Arc<Session>,
+    announcer: Announcer,
+    prefs: Prefs,
+    native: Result<NativeLibrary, String>,
+    active: RefCell<Option<ActiveCall>>,
+    window: RefCell<Option<CallWindow>>,
+    events_task: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+struct ActiveCall {
+    group_call_id: GroupCallId,
+    chat_id: ChatId,
+    /// The microphone's own state. TDLib's copy follows it, not the reverse:
+    /// the button has to answer instantly, and the server echo arrives later.
+    muted: bool,
+    connected: bool,
+    /// Set once `joinVideoChat` has been answered, so a later `is_joined ==
+    /// false` can be told apart from the gap before the join lands.
+    joined: bool,
+    microphone: DevicePreference,
+    speaker: DevicePreference,
+    /// What the engine was last handed, as opposed to what the user asked
+    /// for. A preference is a name; this is the device behind it, and the two
+    /// stop agreeing the moment hardware comes or goes mid-call.
+    applied_microphone: Option<MediaDevice>,
+    applied_speaker: Option<MediaDevice>,
+    engine: Option<GroupEngine>,
+}
+
+/// The one place a device reaches the engine, so `applied_*` cannot drift
+/// from what the call is really using — that record is what tells a later
+/// hardware change whether anything needs to move at all.
+fn send_devices(
+    active: &mut ActiveCall,
+    microphone: Option<MediaDevice>,
+    speaker: Option<MediaDevice>,
+) {
+    let Some(engine) = &active.engine else {
+        return;
+    };
+    engine.set_devices(microphone.clone(), speaker.clone());
+    active.applied_microphone = microphone;
+    active.applied_speaker = speaker;
+}
+
+impl Coordinator {
+    pub fn new(
+        application: &adw::Application,
+        parent: &gtk::Window,
+        session: &Arc<Session>,
+        announcer: &Announcer,
+        prefs: &Prefs,
+        audio: &crate::audio::Audio,
+    ) -> Rc<Self> {
+        let native = NativeLibrary::load();
+        if let Err(error) = &native {
+            tracing::warn!(error, "group calls unavailable");
+        }
+        let coordinator = Rc::new(Self {
+            inner: Rc::new(Inner {
+                application: application.clone(),
+                parent: parent.clone(),
+                session: Arc::clone(session),
+                announcer: announcer.clone(),
+                prefs: prefs.clone(),
+                native,
+                active: RefCell::new(None),
+                window: RefCell::new(None),
+                events_task: RefCell::new(None),
+            }),
+        });
+        coordinator.subscribe();
+        coordinator.follow_audio_devices(audio);
+        coordinator.poll_native();
+        coordinator
+    }
+
+    /// A group call holds a device open for as long as it lasts, so it follows
+    /// the application's choice rather than resolving once — the same rule the
+    /// one-to-one coordinator follows, and for the same reason.
+    fn follow_audio_devices(self: &Rc<Self>, audio: &crate::audio::Audio) {
+        let weak = Rc::downgrade(self);
+        let audio = audio.clone();
+        audio.connect_changed(move || {
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            coordinator.reapply_devices();
+        });
+    }
+
+    /// Moves a video chat onto another device, when there is one to move to.
+    ///
+    /// The active-call check comes first and is not an optimization: hardware
+    /// changes reach every account's coordinator, and re-reading the engine's
+    /// device list enumerates cameras as well as sound cards. Doing that for
+    /// a coordinator that is not in a call is pure cost on the main loop.
+    fn reapply_devices(&self) {
+        if self.inner.active.borrow().is_none() {
+            return;
+        }
+        let Ok(native) = &self.inner.native else {
+            return;
+        };
+        native.refresh_devices();
+        let inventory = native.devices();
+        let mut active = self.inner.active.borrow_mut();
+        let Some(active) = active.as_mut() else {
+            return;
+        };
+        let microphone = next_device(
+            &inventory,
+            DeviceKind::Microphone,
+            &active.microphone,
+            active.applied_microphone.as_ref(),
+        );
+        let speaker = next_device(
+            &inventory,
+            DeviceKind::Speaker,
+            &active.speaker,
+            active.applied_speaker.as_ref(),
+        );
+        if microphone.is_none() && speaker.is_none() {
+            return;
+        }
+        let microphone = microphone.or_else(|| active.applied_microphone.clone());
+        let speaker = speaker.or_else(|| active.applied_speaker.clone());
+        send_devices(active, microphone, speaker);
+    }
+
+    /// Hands the engine the devices the call should be using now, resolving
+    /// each preference from scratch. The starting path, where falling back to
+    /// another device is right because something has to be opened;
+    /// [`Coordinator::reapply_devices`] is the mid-call one.
+    fn push_devices(&self) {
+        let Ok(native) = &self.inner.native else {
+            return;
+        };
+        let inventory = native.devices();
+        let mut active = self.inner.active.borrow_mut();
+        let Some(active) = active.as_mut() else {
+            return;
+        };
+        let microphone = inventory.resolve(DeviceKind::Microphone, &active.microphone);
+        let speaker = inventory.resolve(DeviceKind::Speaker, &active.speaker);
+        send_devices(active, microphone, speaker);
+    }
+
+    fn subscribe(self: &Rc<Self>) {
+        // Subscribe before anything is joined, so a call this account is
+        // already in cannot slip through the gap.
+        let mut events = self.inner.session.subscribe(EventFilter::Calls);
+        let weak = Rc::downgrade(self);
+        let task = glib::spawn_future_local(async move {
+            while let Some(event) = events.recv().await {
+                let Some(coordinator) = weak.upgrade() else {
+                    break;
+                };
+                match event {
+                    SemanticEvent::GroupCallUpdated { group_call_id } => {
+                        coordinator.apply_call(group_call_id);
+                    }
+                    SemanticEvent::GroupCallParticipantsChanged { group_call_id } => {
+                        coordinator.apply_participants(group_call_id);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        *self.inner.events_task.borrow_mut() = Some(task);
+    }
+
+    /// Whether this coordinator is currently in the given call.
+    pub fn is_in(&self, group_call_id: GroupCallId) -> bool {
+        self.inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.group_call_id == group_call_id)
+    }
+
+    /// The single entry point the chat surface uses: it hands over the
+    /// decision `tg_core::group_call::entry` already made, so the button, the
+    /// menu and this code cannot disagree about what should happen.
+    pub fn activate(self: &Rc<Self>, chat_id: ChatId, entry: VideoChatEntry) {
+        match entry {
+            VideoChatEntry::None => {}
+            VideoChatEntry::Start { .. } => self.start(chat_id),
+            VideoChatEntry::Join { group_call_id, .. } => self.join(chat_id, group_call_id),
+            VideoChatEntry::Scheduled {
+                group_call_id,
+                can_start,
+                notification_enabled,
+                ..
+            } => self.handle_scheduled(group_call_id, can_start, notification_enabled),
+            VideoChatEntry::Return { group_call_id } => {
+                if self.is_in(group_call_id) {
+                    self.present_window();
+                } else {
+                    // TDLib says this account is in the call but this client
+                    // is not: it was joined from another device, so this one
+                    // has to join for itself.
+                    self.join(chat_id, group_call_id);
+                }
+            }
+        }
+    }
+
+    fn start(self: &Rc<Self>, chat_id: ChatId) {
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = session.create_video_chat(chat_id, "", 0).await;
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(group_call_id) if group_call_id != 0 => {
+                    coordinator.join(chat_id, group_call_id);
+                }
+                Ok(_) => coordinator.report("The video chat could not be created"),
+                Err(error) => {
+                    coordinator.report(&format!("The video chat could not be created: {error}"));
+                }
+            }
+        });
+    }
+
+    fn handle_scheduled(
+        self: &Rc<Self>,
+        group_call_id: GroupCallId,
+        can_start: bool,
+        notification_enabled: bool,
+    ) {
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let (result, done, failed) = if can_start {
+                (
+                    session.start_scheduled_video_chat(group_call_id).await,
+                    "Starting the video chat".to_owned(),
+                    "The video chat could not be started".to_owned(),
+                )
+            } else {
+                let enabled = !notification_enabled;
+                (
+                    session
+                        .toggle_video_chat_start_notification(group_call_id, enabled)
+                        .await,
+                    if enabled {
+                        "You will be notified when the video chat starts".to_owned()
+                    } else {
+                        "You will not be notified when the video chat starts".to_owned()
+                    },
+                    "That could not be changed".to_owned(),
+                )
+            };
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => coordinator.report(&done),
+                Err(error) => coordinator.report(&format!("{failed}: {error}")),
+            }
+        });
+    }
+
+    fn join(self: &Rc<Self>, chat_id: ChatId, group_call_id: GroupCallId) {
+        if self.is_in(group_call_id) {
+            self.present_window();
+            return;
+        }
+        if self.inner.active.borrow().is_some() {
+            self.report("Leave the current video chat before joining another");
+            return;
+        }
+        let native = match &self.inner.native {
+            Ok(native) => native.clone(),
+            Err(error) => {
+                self.report(error);
+                return;
+            }
+        };
+        let settings = self.inner.prefs.get();
+        let microphone = settings.audio_input;
+        let speaker = settings.audio_output;
+        // Telegram joins muted, always: an unmuted join would put a room's
+        // worth of people in earshot of a microphone the user never opened.
+        // The same resolution `start_group` performs internally, recorded on
+        // the call below so a later hardware change knows what it is already
+        // on and leaves it alone.
+        let inventory = native.devices();
+        let applied_microphone = inventory.resolve(DeviceKind::Microphone, &microphone);
+        let applied_speaker = inventory.resolve(DeviceKind::Speaker, &speaker);
+        let engine = match native.start_group(chat_id, &microphone, &speaker, true) {
+            Ok(engine) => engine,
+            Err(error) => {
+                self.report(&format!("The video chat could not be started: {error}"));
+                return;
+            }
+        };
+        *self.inner.active.borrow_mut() = Some(ActiveCall {
+            group_call_id,
+            chat_id,
+            muted: true,
+            connected: false,
+            joined: false,
+            microphone,
+            speaker,
+            applied_microphone,
+            applied_speaker,
+            engine: Some(engine),
+        });
+        self.ensure_window(chat_id);
+        self.set_status_now(true);
+        self.refresh_controls();
+
+        // The call object may not be in the store yet — a call this client
+        // just created certainly is not — and the window's title, admin
+        // controls and invite link all read it.
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let _ = session.get_group_call(group_call_id).await;
+            let _ = session
+                .load_group_call_participants(group_call_id, 100)
+                .await;
+            if let Some(coordinator) = weak.upgrade() {
+                coordinator.apply_call(group_call_id);
+                coordinator.apply_participants(group_call_id);
+            }
+        });
+    }
+
+    /// The engine produced its offer; TDLib carries it to the server and the
+    /// answer goes straight back into the engine.
+    fn send_join(self: &Rc<Self>, payload: String, audio_source_id: i32) {
+        let details = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| (active.group_call_id, active.chat_id, active.muted));
+        let Some((group_call_id, chat_id, muted)) = details else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            // Which identity to appear as. Most chats answer with only
+            // oneself; a channel administrator may also appear as the channel,
+            // and TDLib remembers the last choice as the chat's default.
+            let participant_id = session
+                .store
+                .chat(chat_id)
+                .and_then(|chat| chat.video_chat)
+                .and_then(|video_chat| video_chat.default_participant_id);
+            let result = session
+                .join_video_chat(
+                    group_call_id,
+                    participant_id,
+                    audio_source_id,
+                    &payload,
+                    muted,
+                )
+                .await;
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(response) if !response.is_empty() => {
+                    let mut active = coordinator.inner.active.borrow_mut();
+                    if let Some(active) = active.as_mut() {
+                        active.joined = true;
+                        if let Some(engine) = &active.engine {
+                            engine.connect(response);
+                        }
+                    }
+                }
+                Ok(_) => coordinator.fail("The video chat returned no connection details"),
+                Err(error) => {
+                    coordinator.fail(&format!("The video chat refused the join: {error}"))
+                }
+            }
+        });
+    }
+
+    fn poll_native(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+            let Some(coordinator) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            coordinator.poll_once();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn poll_once(self: &Rc<Self>) {
+        let mut events = Vec::new();
+        if let Some(active) = self.inner.active.borrow().as_ref() {
+            if let Some(engine) = &active.engine {
+                while let Some(event) = engine.try_event() {
+                    events.push(event);
+                }
+            }
+        }
+        for event in events {
+            match event {
+                NativeEvent::JoinPayload {
+                    payload,
+                    audio_source_id,
+                } => self.send_join(payload, audio_source_id),
+                NativeEvent::Connection(crate::call_native::ConnectionState::Connected) => {
+                    let changed = {
+                        let mut active = self.inner.active.borrow_mut();
+                        match active.as_mut() {
+                            Some(active) if !active.connected => {
+                                active.connected = true;
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if changed {
+                        self.set_status_now(false);
+                        self.announce("Joined the video chat", Class::Info);
+                    }
+                }
+                NativeEvent::Connection(crate::call_native::ConnectionState::Failed) => {
+                    self.fail("The video chat connection failed");
+                }
+                NativeEvent::Connection(crate::call_native::ConnectionState::Closed) => {
+                    self.finish(GroupCallEnd::Disconnected);
+                }
+                NativeEvent::Connection(crate::call_native::ConnectionState::Connecting) => {
+                    self.set_status_now(true);
+                }
+                // Only a one-to-one call signals through TDLib.
+                NativeEvent::Signaling(_) => {}
+                NativeEvent::Error(error) => {
+                    self.fail(&format!("Video chat media failed: {error}"));
+                }
+            }
+        }
+    }
+
+    /// TDLib changed the call. Two of its fields decide whether this client is
+    /// still in it at all, and both are Unigram's rule: `need_rejoin` means
+    /// the join was lost, and losing `is_joined` without it means the call was
+    /// left somewhere else or ended.
+    fn apply_call(self: &Rc<Self>, group_call_id: GroupCallId) {
+        if !self.is_in(group_call_id) {
+            return;
+        }
+        let Some(call) = self.inner.session.store.group_call(group_call_id) else {
+            return;
+        };
+        if !call.is_active {
+            self.finish(GroupCallEnd::EndedForEveryone);
+            return;
+        }
+        let joined_here = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.joined);
+        if joined_here && !call.is_joined && !call.need_rejoin {
+            self.finish(GroupCallEnd::Left);
+            return;
+        }
+        self.refresh_window();
+    }
+
+    fn apply_participants(self: &Rc<Self>, group_call_id: GroupCallId) {
+        if !self.is_in(group_call_id) {
+            return;
+        }
+        // An administrator's mute only changes server state; a client that
+        // does not act on it keeps transmitting after being silenced.
+        if let Some(me) = self.inner.session.store.group_call_self(group_call_id) {
+            if group_call::must_force_mute(&me) {
+                let force = {
+                    let mut active = self.inner.active.borrow_mut();
+                    match active.as_mut() {
+                        Some(active) if !active.muted => {
+                            active.muted = true;
+                            if let Some(engine) = active.engine.as_ref() {
+                                engine.set_muted(true);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if force {
+                    self.announce("Muted by an administrator", Class::Urgent);
+                }
+            }
+        }
+        self.refresh_window();
+    }
+
+    fn toggle_mute(self: &Rc<Self>) {
+        let details = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| (active.group_call_id, active.muted));
+        let Some((group_call_id, was_muted)) = details else {
+            return;
+        };
+        let me = self.inner.session.store.group_call_self(group_call_id);
+        // An administrator's mute cannot be taken off; the same key asks to
+        // speak instead, which is what the button already says it does.
+        if let Some(me) = &me {
+            if group_call::must_force_mute(me) {
+                self.toggle_hand(me.participant_id, !me.is_hand_raised);
+                return;
+            }
+        }
+        let muted = !was_muted;
+        {
+            let mut active = self.inner.active.borrow_mut();
+            if let Some(active) = active.as_mut() {
+                active.muted = muted;
+                if let Some(engine) = &active.engine {
+                    engine.set_muted(muted);
+                }
+            }
+        }
+        self.announce(
+            tg_summary::self_mute_announcement(if muted {
+                SelfMuteState::Muted
+            } else {
+                SelfMuteState::Unmuted
+            }),
+            Class::Info,
+        );
+        self.refresh_controls();
+
+        // The server half. Unigram sends the same request from its own mute
+        // setter, so other participants see the state this client is in.
+        let Some(participant_id) = me.map(|me| me.participant_id) else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            if let Err(error) = session
+                .toggle_group_call_participant_is_muted(group_call_id, participant_id, muted)
+                .await
+            {
+                if let Some(coordinator) = weak.upgrade() {
+                    coordinator.report(&format!("The server refused the mute change: {error}"));
+                }
+            }
+        });
+    }
+
+    fn toggle_hand(self: &Rc<Self>, participant_id: MessageSender, raised: bool) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = session
+                .toggle_group_call_participant_hand(group_call_id, participant_id, raised)
+                .await;
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => coordinator.announce(
+                    if raised {
+                        "Hand raised"
+                    } else {
+                        "Hand lowered"
+                    },
+                    Class::Info,
+                ),
+                Err(error) => {
+                    coordinator.report(&format!("The hand could not be changed: {error}"))
+                }
+            }
+        });
+    }
+
+    fn mute_participant(self: &Rc<Self>, participant_id: MessageSender, muted: bool) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = session
+                .toggle_group_call_participant_is_muted(group_call_id, participant_id, muted)
+                .await;
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => coordinator.announce(
+                    if muted {
+                        "Muted for everyone"
+                    } else {
+                        "Allowed to speak"
+                    },
+                    Class::Info,
+                ),
+                // Every write reports its outcome: a silent failure would
+                // leave the list claiming a change the server never made.
+                Err(error) => coordinator.report(&format!("That could not be changed: {error}")),
+            }
+        });
+    }
+
+    fn leave(self: &Rc<Self>) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        glib::spawn_future_local(async move {
+            let _ = session.leave_group_call(group_call_id).await;
+        });
+        self.finish(GroupCallEnd::Left);
+    }
+
+    fn end_for_everyone(self: &Rc<Self>) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = session.end_group_call(group_call_id).await;
+            if let Some(coordinator) = weak.upgrade() {
+                match result {
+                    Ok(()) => coordinator.finish(GroupCallEnd::EndedForEveryone),
+                    Err(error) => {
+                        coordinator.report(&format!("The video chat could not be ended: {error}"))
+                    }
+                }
+            }
+        });
+    }
+
+    fn copy_invite_link(self: &Rc<Self>) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let stored = session
+                .store
+                .group_call(group_call_id)
+                .map(|call| call.invite_link)
+                .filter(|link| !link.is_empty());
+            let link = match stored {
+                Some(link) => Ok(link),
+                None => {
+                    session
+                        .get_video_chat_invite_link(group_call_id, false)
+                        .await
+                }
+            };
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match link {
+                Ok(link) if !link.is_empty() => {
+                    coordinator.inner.parent.clipboard().set_text(&link);
+                    coordinator.announce("Invite link copied", Class::Info);
+                }
+                Ok(_) => coordinator.report("This video chat has no invite link"),
+                Err(error) => {
+                    coordinator.report(&format!("The invite link is unavailable: {error}"))
+                }
+            }
+        });
+    }
+
+    fn finish(self: &Rc<Self>, reason: GroupCallEnd) {
+        if self.inner.active.borrow().is_none() {
+            return;
+        }
+        // Dropping the engine stops the media thread and the native instance.
+        *self.inner.active.borrow_mut() = None;
+        self.announce(
+            tg_summary::group_call_ended_announcement(reason),
+            Class::Urgent,
+        );
+        if let Some(window) = self.inner.window.borrow_mut().take() {
+            window.window.close();
+        }
+    }
+
+    fn fail(self: &Rc<Self>, message: &str) {
+        self.announce(message, Class::Urgent);
+        self.set_status_text(message);
+        self.finish(GroupCallEnd::Disconnected);
+    }
+
+    /// An outcome the user asked for, spoken but not fatal.
+    fn report(&self, message: &str) {
+        self.announce(message, Class::Urgent);
+        self.set_status_text(message);
+    }
+
+    fn announce(&self, message: &str, class: Class) {
+        self.inner.announcer.announce(class, message);
+    }
+
+    // ------------------------------------------------------------------
+    // Window
+    // ------------------------------------------------------------------
+
+    fn present_window(self: &Rc<Self>) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.window.present();
+        }
+    }
+
+    fn ensure_window(self: &Rc<Self>, chat_id: ChatId) {
+        if self.inner.window.borrow().is_some() {
+            self.present_window();
+            return;
+        }
+        let title = self
+            .inner
+            .session
+            .store
+            .chat(chat_id)
+            .map(|chat| chat.title)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Video chat".into());
+        let inventory = self
+            .inner
+            .native
+            .as_ref()
+            .ok()
+            .map(|native| native.devices());
+        let settings = self.inner.prefs.get();
+        let window = CallWindow::new(
+            &self.inner.application,
+            &self.inner.parent,
+            &title,
+            inventory.as_ref(),
+            &settings.audio_input,
+            &settings.audio_output,
+            Rc::downgrade(self),
+        );
+        window.window.present();
+        *self.inner.window.borrow_mut() = Some(window);
+    }
+
+    fn set_status_now(&self, connecting: bool) {
+        let Some(active) = self.inner.active.borrow().as_ref().map(|active| {
+            (
+                active.group_call_id,
+                self.inner.session.store.group_call(active.group_call_id),
+            )
+        }) else {
+            return;
+        };
+        let (group_call_id, call) = active;
+        let participants = self
+            .inner
+            .session
+            .store
+            .group_call_participants(group_call_id);
+        let speaking: Vec<String> = participants
+            .iter()
+            .filter(|participant| participant.is_speaking)
+            .map(|participant| self.sender_name(participant.participant_id))
+            .collect();
+        let title = call
+            .as_ref()
+            .map(|call| call.title.clone())
+            .unwrap_or_default();
+        let count = call
+            .as_ref()
+            .map(|call| call.participant_count)
+            .unwrap_or(participants.len() as i64);
+        self.set_status_text(&tg_summary::group_call_status(
+            connecting, &title, count, &speaking,
+        ));
+    }
+
+    fn set_status_text(&self, text: &str) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.status.set_label(text);
+        }
+    }
+
+    fn refresh_window(self: &Rc<Self>) {
+        self.set_status_now(
+            !self
+                .inner
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.connected),
+        );
+        self.refresh_participants();
+        self.refresh_controls();
+    }
+
+    fn refresh_controls(self: &Rc<Self>) {
+        let Some(window) = self.inner.window.borrow().as_ref().map(CallWindow::handles) else {
+            return;
+        };
+        let (group_call_id, muted) = match self.inner.active.borrow().as_ref() {
+            Some(active) => (active.group_call_id, active.muted),
+            None => return,
+        };
+        let me = self.inner.session.store.group_call_self(group_call_id);
+        let state = group_call::self_mute_state(me.as_ref(), muted);
+        let label = tg_summary::self_mute_label(state);
+        window.mute.set_label(label);
+        window
+            .mute
+            .update_property(&[gtk::accessible::Property::Label(label)]);
+
+        let can_manage = self
+            .inner
+            .session
+            .store
+            .group_call(group_call_id)
+            .is_some_and(|call| call.can_be_managed);
+        window.end.set_visible(can_manage);
+    }
+
+    fn refresh_participants(self: &Rc<Self>) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let participants = self
+            .inner
+            .session
+            .store
+            .group_call_participants(group_call_id);
+        let rows: Vec<(MessageSender, String)> = participants
+            .iter()
+            .map(|participant| {
+                (
+                    participant.participant_id,
+                    tg_summary::group_call_participant_label(
+                        &self.sender_name(participant.participant_id),
+                        participant,
+                    ),
+                )
+            })
+            .collect();
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.set_participants(&rows);
+        }
+    }
+
+    fn sender_name(&self, sender: MessageSender) -> String {
+        match sender {
+            MessageSender::User(user_id) => self
+                .inner
+                .session
+                .store
+                .user(user_id)
+                .map(|user| user.full_name())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Telegram user".into()),
+            MessageSender::Chat(chat_id) => self
+                .inner
+                .session
+                .store
+                .chat(chat_id)
+                .map(|chat| chat.title)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "Chat".into()),
+        }
+    }
+
+    /// The context menu of one participant row, built from the pure decision
+    /// layer so the menu cannot offer what the server would refuse.
+    fn present_participant_menu(
+        self: &Rc<Self>,
+        row: &gtk::ListBoxRow,
+        participant_id: MessageSender,
+        anchor: crate::menu::Anchor<'_>,
+    ) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let Some(participant) = self
+            .inner
+            .session
+            .store
+            .group_call_participants(group_call_id)
+            .into_iter()
+            .find(|item| item.participant_id == participant_id)
+        else {
+            return;
+        };
+        let can_manage = self
+            .inner
+            .session
+            .store
+            .group_call(group_call_id)
+            .is_some_and(|call| call.can_be_managed);
+        let name = self.sender_name(participant_id);
+        let actions = group_call::participant_actions(&participant, can_manage);
+        if actions.is_empty() {
+            return;
+        }
+        let lines: Vec<crate::menu::MenuLine> = actions
+            .iter()
+            .map(|action| {
+                crate::menu::MenuLine::Item(crate::menu::MenuItem {
+                    id: action_id(*action).to_owned(),
+                    label: tg_summary::participant_action_label(*action, &name),
+                    accelerator: None,
+                })
+            })
+            .collect();
+        let weak = Rc::downgrade(self);
+        let hand_raised = participant.is_hand_raised;
+        crate::menu::present(
+            row,
+            anchor,
+            lines,
+            &format!("Actions for {name}"),
+            move |id| {
+                let Some(coordinator) = weak.upgrade() else {
+                    return;
+                };
+                match id {
+                    "mute-for-all" => coordinator.mute_participant(participant_id, true),
+                    "allow-to-unmute" => coordinator.mute_participant(participant_id, false),
+                    "raise-hand" => coordinator.toggle_hand(participant_id, true),
+                    "lower-hand" => coordinator.toggle_hand(participant_id, !hand_raised),
+                    _ => {}
+                }
+            },
+            || {},
+        );
+    }
+}
+
+fn action_id(action: ParticipantAction) -> &'static str {
+    match action {
+        ParticipantAction::MuteForAll => "mute-for-all",
+        ParticipantAction::AllowToUnmute => "allow-to-unmute",
+        ParticipantAction::LowerHand => "lower-hand",
+        ParticipantAction::RaiseHand => "raise-hand",
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(task) = self.events_task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+}
+
+struct WindowHandles {
+    mute: gtk::Button,
+    end: gtk::Button,
+}
+
+struct CallWindow {
+    window: adw::ApplicationWindow,
+    status: gtk::Label,
+    participants: gtk::ListBox,
+    mute: gtk::Button,
+    end: gtk::Button,
+    /// Which participants the list currently shows, so a refresh that changes
+    /// nothing does not rebuild rows under the reading cursor.
+    shown: RefCell<Vec<(MessageSender, String)>>,
+}
+
+impl CallWindow {
+    fn handles(&self) -> WindowHandles {
+        WindowHandles {
+            mute: self.mute.clone(),
+            end: self.end.clone(),
+        }
+    }
+
+    fn new(
+        application: &adw::Application,
+        parent: &gtk::Window,
+        title: &str,
+        inventory: Option<&crate::call_native::DeviceInventory>,
+        microphone: &DevicePreference,
+        speaker: &DevicePreference,
+        coordinator: Weak<Coordinator>,
+    ) -> Self {
+        let window = adw::ApplicationWindow::builder()
+            .application(application)
+            .transient_for(parent)
+            .title(format!("Video chat in {title}"))
+            .default_width(480)
+            .default_height(560)
+            .build();
+
+        let heading = gtk::Label::builder()
+            .label(title)
+            .css_classes(["title-1"])
+            .wrap(true)
+            .build();
+        heading.set_accessible_role(gtk::AccessibleRole::Heading);
+
+        let status = gtk::Label::builder()
+            .label("Joining the video chat")
+            .wrap(true)
+            .build();
+        status.set_accessible_role(gtk::AccessibleRole::Status);
+
+        let participants = gtk::ListBox::new();
+        participants.set_selection_mode(gtk::SelectionMode::Single);
+        participants.update_property(&[
+            gtk::accessible::Property::Label("Participants"),
+            gtk::accessible::Property::Description(
+                "Up and Down read participants. Menu key opens actions.",
+            ),
+        ]);
+        // Left and Right inside a list otherwise reach the window and look
+        // like the row was activated.
+        crate::focus::ignore_horizontal_arrows(&participants);
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&participants)
+            .vexpand(true)
+            .build();
+
+        let mute = gtk::Button::builder().label("Unmute").build();
+        mute.update_property(&[
+            gtk::accessible::Property::Label("Unmute"),
+            gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+        ]);
+        let invite = gtk::Button::builder().label("Copy invite link").build();
+        let leave = gtk::Button::builder().label("Leave").build();
+        let end = gtk::Button::builder()
+            .label("End for everyone")
+            .css_classes(["destructive-action"])
+            .visible(false)
+            .build();
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::Center);
+        actions.append(&mute);
+        actions.append(&invite);
+        actions.append(&leave);
+        actions.append(&end);
+
+        let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        if let Some(inventory) = inventory {
+            for (kind, label, preference) in [
+                (DeviceKind::Microphone, "Microphone", microphone),
+                (DeviceKind::Speaker, "Speaker", speaker),
+            ] {
+                let (row, dropdown, choices) =
+                    crate::calls::device_choice(inventory, kind, label, preference);
+                dropdown.connect_selected_notify({
+                    let coordinator = coordinator.clone();
+                    move |dropdown| {
+                        let Some(coordinator) = coordinator.upgrade() else {
+                            return;
+                        };
+                        let selected = dropdown.selected() as usize;
+                        let preference = choices
+                            .get(selected)
+                            .and_then(Clone::clone)
+                            .map(|device| device.preference())
+                            .unwrap_or_default();
+                        coordinator.update_device(kind, preference);
+                    }
+                });
+                devices.append(&row);
+            }
+        }
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_margin_top(18);
+        content.set_margin_bottom(18);
+        content.set_margin_start(18);
+        content.set_margin_end(18);
+        content.append(&heading);
+        content.append(&status);
+        content.append(&scroller);
+        content.append(&actions);
+        content.append(&devices);
+        window.set_content(Some(&content));
+
+        mute.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.toggle_mute();
+                }
+            }
+        });
+        invite.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.copy_invite_link();
+                }
+            }
+        });
+        leave.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.leave();
+                }
+            }
+        });
+        end.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.end_for_everyone();
+                }
+            }
+        });
+        window.connect_close_request({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    if coordinator.inner.active.borrow().is_some() {
+                        coordinator.leave();
+                    }
+                }
+                glib::Propagation::Proceed
+            }
+        });
+
+        // Ctrl+Shift+M mutes from anywhere in the window, and the context menu
+        // keys open the focused participant's actions. Capture phase, because
+        // `gtk::ListBox` binds Return and Space at class level.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed({
+            let coordinator = coordinator.clone();
+            let participants = participants.clone();
+            move |_, key, _, state| {
+                let Some(coordinator) = coordinator.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if crate::calls::is_mute_shortcut(key, state) {
+                    coordinator.toggle_mute();
+                    return glib::Propagation::Stop;
+                }
+                if crate::menu::is_context_menu_key(key, state) {
+                    if let Some(row) = participants.selected_row() {
+                        if let Some(sender) = participant_of(&row) {
+                            let widget: gtk::Widget = row.clone().upcast();
+                            coordinator.present_participant_menu(
+                                &row,
+                                sender,
+                                crate::menu::Anchor::Widget(&widget),
+                            );
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(keys);
+
+        Self {
+            window,
+            status,
+            participants,
+            mute,
+            end,
+            shown: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Rebuilds the participant list only when it actually changed, and puts
+    /// the cursor back on the same person: rows carry their whole narration,
+    /// so a needless rebuild would re-read the list under the user.
+    fn set_participants(&self, rows: &[(MessageSender, String)]) {
+        if *self.shown.borrow() == rows {
+            return;
+        }
+        let focused = self
+            .participants
+            .selected_row()
+            .and_then(|row| participant_of(&row));
+        while let Some(child) = self.participants.first_child() {
+            self.participants.remove(&child);
+        }
+        for (sender, label) in rows {
+            let text = gtk::Label::builder()
+                .label(label)
+                .xalign(0.0)
+                .wrap(true)
+                .build();
+            // One accessible node per row: the row carries the whole
+            // narration and the label inside it must not be read again.
+            text.set_accessible_role(gtk::AccessibleRole::Presentation);
+            let row = gtk::ListBoxRow::builder().child(&text).build();
+            row.update_property(&[gtk::accessible::Property::Label(label)]);
+            unsafe {
+                row.set_data("participant", *sender);
+            }
+            self.participants.append(&row);
+        }
+        *self.shown.borrow_mut() = rows.to_vec();
+
+        if let Some(focused) = focused {
+            let mut index = 0;
+            while let Some(row) = self.participants.row_at_index(index) {
+                if participant_of(&row) == Some(focused) {
+                    self.participants.select_row(Some(&row));
+                    break;
+                }
+                index += 1;
+            }
+        }
+    }
+}
+
+fn participant_of(row: &gtk::ListBoxRow) -> Option<MessageSender> {
+    // SAFETY: the value is written once per row in `set_participants` with
+    // the same type, and rows are never shared between lists.
+    unsafe {
+        row.data::<MessageSender>("participant")
+            .map(|ptr| *ptr.as_ref())
+    }
+}
+
+impl Coordinator {
+    fn update_device(self: &Rc<Self>, kind: DeviceKind, preference: DevicePreference) {
+        {
+            let mut active = self.inner.active.borrow_mut();
+            let Some(active) = active.as_mut() else {
+                return;
+            };
+            match kind {
+                DeviceKind::Microphone => active.microphone = preference,
+                DeviceKind::Speaker => active.speaker = preference,
+                DeviceKind::Camera => return,
+            }
+        }
+        self.push_devices();
+    }
+}

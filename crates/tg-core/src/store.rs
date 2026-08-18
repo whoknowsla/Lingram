@@ -93,6 +93,9 @@ pub struct Store {
     /// post (`permissions::send_rights`).
     pub(crate) supergroups: RwLock<HashMap<i64, Supergroup>>,
     pub(crate) basic_groups: RwLock<HashMap<i64, BasicGroup>>,
+    /// Secret chats by `secretChat.id`. TDLib keeps these separate from
+    /// `Chat`, and the state, layer and key hash only ever arrive here.
+    pub(crate) secret_chats: RwLock<HashMap<SecretChatId, SecretChat>>,
     /// Transient actions in each open chat, in first-seen sender order.
     pub(crate) chat_actions: RwLock<HashMap<ChatId, Vec<ChatAction>>>,
     pub(crate) chat_lists: RwLock<HashMap<ChatListKey, ChatListIndex>>,
@@ -102,6 +105,12 @@ pub struct Store {
     /// viewer skip the round trip when the file is already cached.
     pub(crate) files: RwLock<HashMap<FileId, FileRef>>,
     pub(crate) calls: RwLock<HashMap<CallId, Call>>,
+    /// Group calls (video chats) by `groupCall.id`. A chat names its call in
+    /// `chat.video_chat`; everything about the call itself arrives here.
+    pub(crate) group_calls: RwLock<HashMap<GroupCallId, GroupCall>>,
+    /// Participants per group call, kept in TDLib's own display order so a
+    /// consumer can read the list without re-sorting it.
+    pub(crate) group_call_participants: RwLock<HashMap<GroupCallId, Vec<GroupCallParticipant>>>,
     pub(crate) call_signals: RwLock<HashMap<CallId, VecDeque<CallSignal>>>,
     pub(crate) next_call_signal_sequence: RwLock<u64>,
     pub(crate) notification_groups: RwLock<HashMap<i32, (ChatId, NotificationGroupKind)>>,
@@ -122,8 +131,81 @@ impl Store {
         self.users.read().expect("users lock").get(&id).cloned()
     }
 
+    pub fn secret_chat(&self, id: SecretChatId) -> Option<SecretChat> {
+        self.secret_chats
+            .read()
+            .expect("secret chats lock")
+            .get(&id)
+            .cloned()
+    }
+
+    /// The secret chat behind a chat id, resolved through the chat's type.
+    pub fn secret_chat_for(&self, chat_id: ChatId) -> Option<SecretChat> {
+        self.secret_chat(self.chat(chat_id)?.kind.secret_chat_id()?)
+    }
+
+    /// The chat carrying a given secret chat. `updateSecretChat` names only
+    /// the secret chat id, but every consumer keys off the chat id, so the
+    /// reducer resolves it here before publishing.
+    pub fn chat_id_for_secret_chat(&self, secret_chat_id: SecretChatId) -> Option<ChatId> {
+        self.chats
+            .read()
+            .expect("chats lock")
+            .values()
+            .find(|chat| chat.kind.secret_chat_id() == Some(secret_chat_id))
+            .map(|chat| chat.id)
+    }
+
     pub fn call(&self, id: CallId) -> Option<Call> {
         self.calls.read().expect("calls lock").get(&id).cloned()
+    }
+
+    pub fn group_call(&self, id: GroupCallId) -> Option<GroupCall> {
+        self.group_calls
+            .read()
+            .expect("group calls lock")
+            .get(&id)
+            .cloned()
+    }
+
+    /// The call bound to a chat, resolved through `chat.video_chat`.
+    pub fn group_call_for_chat(&self, chat_id: ChatId) -> Option<GroupCall> {
+        self.group_call(self.chat(chat_id)?.video_chat?.group_call_id)
+    }
+
+    /// The chat a group call belongs to. `updateGroupCall` names only the
+    /// call, but the surface keys off the chat, so the reducer resolves it
+    /// here before publishing — the same rule secret chats follow.
+    pub fn chat_id_for_group_call(&self, group_call_id: GroupCallId) -> Option<ChatId> {
+        self.chats
+            .read()
+            .expect("chats lock")
+            .values()
+            .find(|chat| {
+                chat.video_chat
+                    .is_some_and(|video_chat| video_chat.group_call_id == group_call_id)
+            })
+            .map(|chat| chat.id)
+    }
+
+    pub fn group_call_participants(&self, id: GroupCallId) -> Vec<GroupCallParticipant> {
+        self.group_call_participants
+            .read()
+            .expect("group call participants lock")
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// This user's own record in a call, which decides the mute button.
+    pub fn group_call_self(&self, id: GroupCallId) -> Option<GroupCallParticipant> {
+        self.group_call_participants
+            .read()
+            .expect("group call participants lock")
+            .get(&id)?
+            .iter()
+            .find(|participant| participant.is_current_user)
+            .cloned()
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -213,6 +295,25 @@ impl Store {
     pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
         match self.chat(chat_id) {
             Some(chat) => {
+                // A secret chat that is not `Ready` has no key yet, so it
+                // cannot carry anything regardless of chat permissions. The
+                // conversation then builds no message box at all rather than
+                // a tab stop whose send would fail.
+                if let Some(secret_chat_id) = chat.kind.secret_chat_id() {
+                    let state = self.secret_chat(secret_chat_id).map(|secret| secret.state);
+                    if !crate::secret::can_send_in_secret_chat(state) {
+                        return crate::permissions::SendRights {
+                            text: false,
+                            voice: false,
+                            restriction: Some(match state {
+                                Some(SecretChatState::Closed) => {
+                                    crate::permissions::SendRestriction::SecretChatClosed
+                                }
+                                _ => crate::permissions::SendRestriction::SecretChatPending,
+                            }),
+                        };
+                    }
+                }
                 let status = self.member_status(&chat);
                 crate::permissions::send_rights(&chat.kind, chat.permissions, status)
             }
@@ -233,7 +334,7 @@ impl Store {
         };
         let peer = match chat.kind {
             crate::types::ChatKind::Private { user_id }
-            | crate::types::ChatKind::Secret { user_id } => crate::permissions::PrivatePeer {
+            | crate::types::ChatKind::Secret { user_id, .. } => crate::permissions::PrivatePeer {
                 is_bot: self
                     .user(user_id)
                     .map(|user| user.kind == crate::types::UserKind::Bot)
@@ -371,6 +472,16 @@ impl StoreWriter {
         changed
     }
 
+    /// Returns whether anything changed. Unlike a group, a first sighting
+    /// counts: the chat row and the conversation header render the secret
+    /// chat's state, so they have to be told about it once it exists.
+    pub(crate) fn upsert_secret_chat(&self, secret: SecretChat) -> bool {
+        let mut chats = self.store.secret_chats.write().expect("secret chats lock");
+        let changed = chats.get(&secret.id) != Some(&secret);
+        chats.insert(secret.id, secret);
+        changed
+    }
+
     pub(crate) fn upsert_basic_group(&self, group: BasicGroup) -> bool {
         let mut groups = self.store.basic_groups.write().expect("basic groups lock");
         let changed = groups
@@ -445,6 +556,48 @@ impl StoreWriter {
             .write()
             .expect("calls lock")
             .insert(call.id, call);
+    }
+
+    pub(crate) fn upsert_group_call(&self, call: GroupCall) {
+        self.store
+            .group_calls
+            .write()
+            .expect("group calls lock")
+            .insert(call.id, call);
+    }
+
+    /// Applies one participant update. Returns the merged list so the reducer
+    /// can publish without re-reading, and drops a participant whose `order`
+    /// TDLib has emptied.
+    pub(crate) fn apply_group_call_participant(
+        &self,
+        group_call_id: GroupCallId,
+        participant: GroupCallParticipant,
+    ) -> Vec<GroupCallParticipant> {
+        let mut all = self
+            .store
+            .group_call_participants
+            .write()
+            .expect("group call participants lock");
+        let existing = all.entry(group_call_id).or_default();
+        let merged = crate::group_call::merge_participant(existing, participant);
+        *existing = merged.clone();
+        merged
+    }
+
+    /// Replaces a call's participant list wholesale, for the reply to
+    /// `getGroupCallParticipants` and for leaving a call.
+    pub(crate) fn set_group_call_participants(
+        &self,
+        group_call_id: GroupCallId,
+        mut participants: Vec<GroupCallParticipant>,
+    ) {
+        crate::group_call::sort_participants(&mut participants);
+        self.store
+            .group_call_participants
+            .write()
+            .expect("group call participants lock")
+            .insert(group_call_id, participants);
     }
 
     pub(crate) fn push_call_signal(&self, call_id: CallId, data: Vec<u8>) -> u64 {
@@ -572,6 +725,16 @@ impl StoreWriter {
             .clear();
         self.store.files.write().expect("files lock").clear();
         self.store.calls.write().expect("calls lock").clear();
+        self.store
+            .group_calls
+            .write()
+            .expect("group calls lock")
+            .clear();
+        self.store
+            .group_call_participants
+            .write()
+            .expect("group call participants lock")
+            .clear();
         self.store
             .call_signals
             .write()

@@ -18,8 +18,8 @@ use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::call_native::{
-    ConnectionState, DeviceInventory, DeviceKind, Engine, MediaDevice, NativeEvent, NativeLibrary,
-    VideoFrame,
+    next_device, ConnectionState, DeviceInventory, DeviceKind, Engine, MediaDevice, NativeEvent,
+    NativeLibrary, VideoFrame,
 };
 use crate::prefs::Prefs;
 use crate::sounds::{CallEffect, CallSounds};
@@ -53,6 +53,11 @@ struct ActiveCall {
     microphone: DevicePreference,
     speaker: DevicePreference,
     camera: DevicePreference,
+    /// What the engine was last handed, as opposed to what the user asked
+    /// for. A preference is a name; this is the device behind it, and the two
+    /// stop agreeing the moment hardware comes or goes mid-call.
+    applied_microphone: Option<MediaDevice>,
+    applied_speaker: Option<MediaDevice>,
     engine: Option<Engine>,
     last_signal: u64,
     connected_at: Option<Instant>,
@@ -72,6 +77,8 @@ impl ActiveCall {
             microphone: settings.audio_input,
             speaker: settings.audio_output,
             camera: settings.call_camera,
+            applied_microphone: None,
+            applied_speaker: None,
             engine: None,
             last_signal: 0,
             connected_at: None,
@@ -91,6 +98,8 @@ impl ActiveCall {
             microphone: settings.audio_input,
             speaker: settings.audio_output,
             camera: settings.call_camera,
+            applied_microphone: None,
+            applied_speaker: None,
             engine: None,
             last_signal: 0,
             connected_at: None,
@@ -161,36 +170,80 @@ impl Coordinator {
         if self.inner.active.borrow().is_none() {
             return;
         }
+        let Ok(native) = &self.inner.native else {
+            return;
+        };
         // The engine enumerated its devices when it loaded, so a device
         // attached since then is not in that list and cannot be resolved
         // from it until it is read again.
-        if let Ok(native) = &self.inner.native {
-            native.refresh_devices();
-        }
+        native.refresh_devices();
+        let inventory = native.devices();
+        let microphone_preference = audio.preference(crate::audio::Direction::Input);
+        let speaker_preference = audio.preference(crate::audio::Direction::Output);
         let mut active_ref = self.inner.active.borrow_mut();
         let Some(active) = active_ref.as_mut() else {
             return;
         };
-        active.microphone = audio.preference(crate::audio::Direction::Input);
-        active.speaker = audio.preference(crate::audio::Direction::Output);
-        self.push_devices(active);
+        // `next_device` decides both whether there is anything to move to and
+        // whether moving is an improvement; a hardware list that changed
+        // around the devices in use is not a reason to touch the call.
+        let microphone = next_device(
+            &inventory,
+            DeviceKind::Microphone,
+            &microphone_preference,
+            active.applied_microphone.as_ref(),
+        );
+        let speaker = next_device(
+            &inventory,
+            DeviceKind::Speaker,
+            &speaker_preference,
+            active.applied_speaker.as_ref(),
+        );
+        if microphone.is_none() && speaker.is_none() {
+            return;
+        }
+        active.microphone = microphone_preference;
+        active.speaker = speaker_preference;
+        let camera = selected_device(Some(native), DeviceKind::Camera, &active.camera);
+        let microphone = microphone.or_else(|| active.applied_microphone.clone());
+        let speaker = speaker.or_else(|| active.applied_speaker.clone());
+        self.send_devices(active, microphone, speaker, camera);
     }
 
-    /// Hands the engine the devices the active call should be using now.
+    /// Hands the engine the devices the active call should be using now,
+    /// resolving each preference from scratch. This is the starting path,
+    /// where falling back to another device is right because something has to
+    /// be opened; [`Coordinator::reapply_devices`] is the mid-call one.
     fn push_devices(&self, active: &mut ActiveCall) {
         let native = self.inner.native.as_ref().ok();
         let microphone = selected_device(native, DeviceKind::Microphone, &active.microphone);
         let speaker = selected_device(native, DeviceKind::Speaker, &active.speaker);
         let camera = selected_device(native, DeviceKind::Camera, &active.camera);
-        if let Some(engine) = active.engine.as_ref() {
-            engine.set_devices(
-                microphone,
-                speaker,
-                camera,
-                active.is_video,
-                active.camera_enabled,
-            );
-        }
+        self.send_devices(active, microphone, speaker, camera);
+    }
+
+    /// The one place a device reaches the engine, so `applied_*` cannot drift
+    /// from what the call is really using — that record is what tells a later
+    /// hardware change whether anything needs to move at all.
+    fn send_devices(
+        &self,
+        active: &mut ActiveCall,
+        microphone: Option<MediaDevice>,
+        speaker: Option<MediaDevice>,
+        camera: Option<MediaDevice>,
+    ) {
+        let Some(engine) = active.engine.as_ref() else {
+            return;
+        };
+        engine.set_devices(
+            microphone.clone(),
+            speaker.clone(),
+            camera,
+            active.is_video,
+            active.camera_enabled,
+        );
+        active.applied_microphone = microphone;
+        active.applied_speaker = speaker;
     }
 
     pub fn native(&self) -> Option<NativeLibrary> {
@@ -458,8 +511,17 @@ impl Coordinator {
                 return;
             }
         };
+        // The same resolution `start` performs internally, recorded here so a
+        // later hardware change knows what the call is already on and leaves
+        // it alone.
+        let inventory = native.devices();
         match native.start(call, &active.microphone, &active.speaker, &active.camera) {
-            Ok(engine) => active.engine = Some(engine),
+            Ok(engine) => {
+                active.engine = Some(engine);
+                active.applied_microphone =
+                    inventory.resolve(DeviceKind::Microphone, &active.microphone);
+                active.applied_speaker = inventory.resolve(DeviceKind::Speaker, &active.speaker);
+            }
             Err(error) => {
                 drop(active_ref);
                 self.fail(&format!("Call media could not start: {error}"));
@@ -548,6 +610,9 @@ impl Coordinator {
                 NativeEvent::Connection(ConnectionState::Closed) => {
                     self.set_status("Call ended");
                 }
+                // Only a group call negotiates through a join payload; a
+                // one-to-one call never produces one.
+                NativeEvent::JoinPayload { .. } => {}
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Call media failed: {error}"));
                     self.discard(true);
@@ -1129,12 +1194,12 @@ impl CallWindow {
     }
 }
 
-fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
     matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M) && state.contains(modifiers)
 }
 
-fn device_choice(
+pub(crate) fn device_choice(
     inventory: &DeviceInventory,
     kind: DeviceKind,
     label_text: &str,

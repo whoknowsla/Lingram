@@ -118,6 +118,12 @@ def assert_tree(root) -> None:
         "Message history",
         "Poll answers",
         "Vote",
+        "Card number",
+        "Expiry date, month slash year",
+        "Security code",
+        "Cardholder name",
+        "Billing country code",
+        "Billing postal code",
         "Message",
     ]
     missing = [name for name in required if name not in by_name]
@@ -135,6 +141,7 @@ def assert_tree(root) -> None:
         "Study Group, 12 members, 3 online",
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
+        "News Channel, 10:17, Release notes, Leave a comment",
     ]
     duplicates = {name: len(by_name.get(name, [])) for name in row_names}
     if any(count != 1 for count in duplicates.values()):
@@ -147,6 +154,16 @@ def assert_tree(root) -> None:
     if len(checked) != 1 or not (checked[0].get_name() or "").startswith("Yes"):
         raise AssertionError("poll checked state does not match its selected answer")
 
+    security_roles = [node.get_role_name() for node in by_name["Security code"]]
+    if "password text" not in security_roles:
+        raise AssertionError(
+            "payment security code is not exposed as protected password text; "
+            f"roles are {security_roles!r}"
+        )
+    statuses = [node for node in nodes if node.get_role_name() == "status bar"]
+    if not any("valid card number" in (node.get_name() or "") for node in statuses):
+        raise AssertionError("card validation problem is not exposed as a live status")
+
     for name in ("Chat list", "Message history", "Poll answers"):
         description = by_name[name][0].get_description() or ""
         if "Tab" not in description:
@@ -154,6 +171,11 @@ def assert_tree(root) -> None:
     search_description = by_name["Search messages"][0].get_description() or ""
     if "Ctrl+F" not in search_description:
         raise AssertionError("message search does not expose Ctrl+F")
+    comments_description = by_name[
+        "News Channel, 10:17, Release notes, Leave a comment"
+    ][0].get_description() or ""
+    if "Press C" not in comments_description or "Open comments" not in comments_description:
+        raise AssertionError("channel post does not expose its comments keyboard action")
 
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 

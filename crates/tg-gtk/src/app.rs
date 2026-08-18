@@ -31,7 +31,9 @@ use tg_core::Session;
 use crate::accounts::AccountManager;
 use crate::announcer::{Announcer, Class};
 use crate::prefs::Prefs;
-use crate::{auth, calls, chat_list, chat_view, focus, notifications, search, settings};
+use crate::{
+    auth, calls, chat_list, chat_view, focus, group_calls, notifications, search, settings,
+};
 
 /// One account's entire user interface.
 struct SessionUi {
@@ -492,6 +494,20 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             call_coordinator.start_outgoing(user_id, video);
         });
     }
+    let group_call_coordinator = group_calls::Coordinator::new(
+        &shell.app,
+        &gtk_window,
+        session,
+        &announcer,
+        prefs,
+        &shell.audio,
+    );
+    {
+        let group_call_coordinator = Rc::clone(&group_call_coordinator);
+        chat_view.connect_video_chat(move |chat_id, entry| {
+            group_call_coordinator.activate(chat_id, entry);
+        });
+    }
     let chats = Rc::new(chat_list::build(session, &announcer, &gtk_window));
 
     let connection_label = gtk::Label::builder()
@@ -863,6 +879,26 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             move || Some(chat_view.voice_call_button_widget())
         },
     );
+    // A group's video-chat control sits where the one-to-one call buttons sit
+    // in a private chat; the two never appear together, so the hop back skips
+    // whichever pair is hidden rather than stopping on an unfocusable widget.
+    focus::make_single_tab_stop(
+        &chat_view.video_chat_button_widget(),
+        {
+            let chat_view = Rc::clone(&chat_view);
+            move || Some(chat_view.search_button_widget())
+        },
+        {
+            let chat_view = Rc::clone(&chat_view);
+            move || {
+                Some(if chat_view.video_call_button_widget().is_visible() {
+                    chat_view.video_call_button_widget()
+                } else {
+                    chat_view.title_button_widget()
+                })
+            }
+        },
+    );
     focus::make_single_tab_stop(
         &chat_view.profile_button_widget(),
         {
@@ -881,6 +917,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             move || {
                 Some(if chat_view.voice_call_button_widget().is_visible() {
                     chat_view.voice_call_button_widget()
+                } else if chat_view.video_chat_button_widget().is_visible() {
+                    chat_view.video_chat_button_widget()
                 } else {
                     chat_view.search_button_widget()
                 })
@@ -900,7 +938,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         {
             let chat_view = Rc::clone(&chat_view);
             move || {
-                Some(if chat_view.video_call_button_widget().is_visible() {
+                Some(if chat_view.video_chat_button_widget().is_visible() {
+                    chat_view.video_chat_button_widget()
+                } else if chat_view.video_call_button_widget().is_visible() {
                     chat_view.video_call_button_widget()
                 } else {
                     chat_view.title_button_widget()
@@ -925,8 +965,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
         },
         {
+            // Not `history_focus_widget`: that answers "where was the
+            // cursor", which a bot's edit of its own message invalidates.
             let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.history_focus_widget())
+            move || Some(chat_view.bot_owner_widget())
         },
     );
 

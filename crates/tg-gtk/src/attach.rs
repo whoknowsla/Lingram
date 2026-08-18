@@ -43,6 +43,7 @@ pub struct Ctx {
     pub window: gtk::Window,
     pub announcer: Announcer,
     pub chat_id: ChatId,
+    pub topic: Option<tg_core::types::MessageTopic>,
     pub reply_to: Option<MessageId>,
     /// What this chat allows. Carried here because the send dialog needs it
     /// too: the compressed/unchanged toggle may only offer a mode the chat
@@ -285,11 +286,11 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
         );
         let result = if compressed {
             ctx.session
-                .send_photo(ctx.chat_id, ctx.reply_to, &path, &caption)
+                .send_photo(ctx.chat_id, ctx.topic, ctx.reply_to, &path, &caption)
                 .await
         } else {
             ctx.session
-                .send_document(ctx.chat_id, ctx.reply_to, &path, &caption)
+                .send_document(ctx.chat_id, ctx.topic, ctx.reply_to, &path, &caption)
                 .await
         };
         if let Err(error) = result {
@@ -466,7 +467,7 @@ fn create_poll(ctx: Rc<Ctx>) {
         ctx.announcer.announce(Class::Info, "Sending poll");
         if let Err(error) = ctx
             .session
-            .send_poll(ctx.chat_id, ctx.reply_to, &draft)
+            .send_poll(ctx.chat_id, ctx.topic, ctx.reply_to, &draft)
             .await
         {
             ctx.announcer.announce(

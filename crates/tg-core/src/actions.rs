@@ -17,6 +17,8 @@ pub enum MessageAction {
     Reply,
     Edit,
     React,
+    /// Open the discussion attached to a channel post.
+    OpenComments,
     /// Jump to the message this one replies to.
     ShowOriginal,
     Pin,
@@ -114,6 +116,9 @@ pub enum ChatAction {
     Unmute,
     MarkRead,
     MarkUnread,
+    /// Opens a new end-to-end encrypted chat with the same person. Offered
+    /// only on a private chat row (`secret::can_start_secret_chat`).
+    StartSecretChat,
     Delete,
 }
 
@@ -131,6 +136,7 @@ impl MessageAction {
             MessageAction::Reply => "reply",
             MessageAction::Edit => "edit",
             MessageAction::React => "react",
+            MessageAction::OpenComments => "open-comments",
             MessageAction::ShowOriginal => "show-original",
             MessageAction::Pin => "pin",
             MessageAction::Unpin => "unpin",
@@ -151,6 +157,7 @@ impl MessageAction {
             MessageAction::Reply => "Reply".to_owned(),
             MessageAction::Edit => "Edit".to_owned(),
             MessageAction::React => "React".to_owned(),
+            MessageAction::OpenComments => "Open comments".to_owned(),
             MessageAction::ShowOriginal => "Go to the original message".to_owned(),
             MessageAction::Pin => "Pin".to_owned(),
             MessageAction::Unpin => "Unpin".to_owned(),
@@ -175,6 +182,7 @@ impl MessageAction {
             MessageAction::Delete => Some("Delete"),
             MessageAction::Copy => Some("<Control>c"),
             MessageAction::Forward => Some("f"),
+            MessageAction::OpenComments => Some("c"),
             MessageAction::Select => Some("space"),
             MessageAction::OpenMedia(_) | MessageAction::OpenPoll => Some("Return"),
             MessageAction::SaveMedia => Some("<Control>s"),
@@ -199,6 +207,7 @@ impl ChatAction {
             ChatAction::Unmute => "unmute",
             ChatAction::MarkRead => "mark-read",
             ChatAction::MarkUnread => "mark-unread",
+            ChatAction::StartSecretChat => "start-secret-chat",
             ChatAction::Delete => "delete",
         }
     }
@@ -213,6 +222,7 @@ impl ChatAction {
             ChatAction::Unmute => "Unmute notifications",
             ChatAction::MarkRead => "Mark as read",
             ChatAction::MarkUnread => "Mark as unread",
+            ChatAction::StartSecretChat => "Start secret chat",
             ChatAction::Delete => "Delete chat",
         }
     }
@@ -266,6 +276,8 @@ pub struct MessageContext {
     /// True only when `getMessageAvailableReactions` returned at least one
     /// reaction this account can send.
     pub can_react: bool,
+    /// Present only for a channel post whose thread TDLib says can be opened.
+    pub comment_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +287,8 @@ pub struct ChatContext {
     pub is_muted: bool,
     pub is_unread: bool,
     pub can_delete: bool,
+    /// `secret::can_start_secret_chat` for this row's peer.
+    pub can_start_secret_chat: bool,
 }
 
 /// What the selection as a whole allows.
@@ -300,6 +314,9 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     }
     if context.can_react {
         compose.push(MessageAction::React);
+    }
+    if context.comment_count.is_some() {
+        compose.push(MessageAction::OpenComments);
     }
     if context.has_reply_target {
         compose.push(MessageAction::ShowOriginal);
@@ -393,8 +410,18 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
             ChatAction::MarkUnread
         },
     ];
+    // Its own group: starting a secret chat opens a *different* conversation,
+    // so it must not sit next to the items that act on this one.
+    let secret = context
+        .can_start_secret_chat
+        .then_some(ChatAction::StartSecretChat);
     let delete = context.can_delete.then_some(ChatAction::Delete);
-    flatten(vec![move_and_pin, state, delete.into_iter().collect()])
+    flatten(vec![
+        move_and_pin,
+        state,
+        secret.into_iter().collect(),
+        delete.into_iter().collect(),
+    ])
 }
 
 /// Menu shown while messages are selected. Every entry is counted ("Forward
@@ -593,6 +620,20 @@ mod tests {
     }
 
     #[test]
+    fn channel_comments_are_a_properties_gated_message_action() {
+        let mut context = MessageContext {
+            comment_count: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(
+            items(&message_menu(&context)),
+            vec![MessageAction::OpenComments, MessageAction::Select]
+        );
+        context.comment_count = None;
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::OpenComments));
+    }
+
+    #[test]
     fn chat_menu_reflects_list_and_server_state() {
         let menu = chat_menu(&ChatContext {
             list: ChatListKey::Archive,
@@ -600,6 +641,7 @@ mod tests {
             is_muted: true,
             is_unread: false,
             can_delete: true,
+            can_start_secret_chat: false,
         });
         assert_eq!(
             items(&menu),

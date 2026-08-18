@@ -211,6 +211,18 @@ and the type-specific delete/leave flow). Reactions are likewise dynamic:
 `getMessageAvailableReactions` supplies the picker, add/remove requests toggle
 the choice, and `updateMessageInteractionInfo` refreshes the cached message.
 
+**Channel comments are a scoped conversation.** A post's
+`messageInteractionInfo.reply_info` supplies *Leave a comment* or its live
+count. Activating it calls `getMessageThread`, whose `chat_id` is the linked
+discussion group, then reuses the ordinary chat controller with a
+`messageTopicThread` scope. That scope must accompany history, search, reads,
+drafts and every send kind; omitting it sends or searches the whole group.
+The controller subscribes to both the source channel (for count/deletion) and
+linked group (for replies), and Escape reopens and focuses the exact post.
+Unigram's membership exception is load-bearing: a left member may still
+comment when `join_to_send_messages` is false; otherwise a real Join/Request
+button replaces the composer.
+
 **Attach** (`tg-gtk/src/attach.rs`) sends a photo, sends a file, or composes a
 poll. What the menu offers is `tg_core::actions::attach_menu` over
 `tg_core::permissions::attach_rights`, so the menu, the Ctrl+Shift+A shortcut
@@ -270,6 +282,19 @@ buttons, `Link` for links — so the role says which it is and keeps its keyboar
 promise; the label must not repeat it. Menu buttons come first: they are what a
 bot's message is *for*.
 
+`inlineKeyboardButtonTypeBuy` is a real checkout action, not a callback with
+an empty payload. `tg-core::payment` parses the form returned by
+`getPaymentForm(inputInvoiceMessage)`, validates order/card fields and owns the
+Stripe/SmartGlocal tokenization boundary. Card number and security code are
+`Zeroizing<String>` values, never logged and never sent to TDLib;
+`sendPaymentForm` receives only provider credentials. `tg-gtk::payment` keeps
+each checkout step keyboard complete, exposes changing validation text as a
+`Status`, connects shipping `DropDown` controls to persistent external labels,
+and gives the final review a Cancel default. A `paymentProviderOther` URL is
+not launched in a normal browser: its `payment_form_submit` event requires an
+embedded WebKit view, and pretending an external browser can return that token
+would strand the transaction.
+
 The shared `/` and `@` completion popover is built with `autohide(false)`, so **focus stays in
 the message box** and the user can keep typing. That has a consequence worth
 remembering beyond this feature: **a list driven from a widget that keeps focus
@@ -281,6 +306,53 @@ verbosity tier, because each of those would drop an item the user was arrowing
 onto. The completion binds only Up, Down and Tab, and only while showing —
 Enter still sends. It is its own Escape rung above `CloseChat`, or the first
 Escape after typing `/` or `@` would close the conversation.
+
+**Secret chats.** `use_secret_chats` has always been on in
+`setTdlibParameters`; what the feature adds is everything around it. TDLib
+keeps a secret chat *beside* the chat: `chatTypeSecret` carries a
+`secret_chat_id`, and the state, layer and key hash arrive only through
+`updateSecretChat`. So `ChatKind::Secret` carries that id, `Store` holds a
+`secret_chats` map, and the reducer resolves the id back to a chat before
+publishing — every consumer keys off the chat id, `updateSecretChat` names
+neither.
+
+Three rules fall out of the state machine, and all three are the difference
+between a working secret chat and one that lies to the user:
+
+- **Only `SecretChatState::Ready` can carry a message.** `Store::send_rights`
+  checks the secret state *before* chat permissions and returns
+  `SecretChatPending` / `SecretChatClosed`, so the composer, Attach and
+  record button are simply absent until the other device accepts — the same
+  path a read-only channel takes. An unknown state is treated as not ready.
+- **The state is the row preview and the header status.** A secret row never
+  speaks message content, so `tg_summary::secret_chat_state_label` fills that
+  slot instead; the header uses the same function with an empty name, because
+  the title is read immediately before it.
+- **The key is text.** `encryption_key_text` groups the fingerprint four
+  bytes at a time so it can be compared by ear; Unigram's identicon is
+  deliberately not ported.
+
+The auto-delete timer is **not** a secret-chat feature, only a finer-grained
+one there. `permissions::can_change_auto_delete` decides where the control
+exists (anyone in a one-to-one chat that is not Saved Messages, only an admin
+in a group or channel), and turning an existing timer off is the "Off" entry
+of the same list. `self_destruct_options_for` inserts the chat's current value
+when another device set one this list does not contain — otherwise the
+drop-down would say "Off" while messages were still being deleted.
+
+Deleting a chat asks the same question Unigram asks: **"Also delete for
+{name}"**, a real check box in the dialog, offered only where TDLib honours a
+revoke (`permissions::delete_offers_revoke`: a private chat, another person,
+`can_be_deleted_for_all_users`). The chat is re-fetched before the dialog is
+built, because that flag decides whether the question is asked at all.
+
+Entry point is the private chat row's context menu, gated by
+`tg_core::secret::can_start_secret_chat` (not oneself, not a bot, not a
+deleted account) and confirmed first, as Unigram confirms it. The timer list
+is Unigram's `ChatTtlPopup` verbatim — every second up to fifteen, then 30 s,
+a minute, an hour, a day, a week — and `chat_list::connect_open` stores its
+handler rather than binding `row-activated`, because a chat that was just
+created has no row to activate.
 
 **Conversation header status** comes from TDLib-owned state in the store:
 `UserPresence`, group member counts, `updateChatOnlineMemberCount`, and the
@@ -335,6 +407,39 @@ coordinates exactly one active call and owns a separate accessible call
 window. NTgCalls is dynamically loaded and runs entirely on its worker thread;
 native callbacks copy signaling/video buffers before crossing into Rust and
 never touch GTK. Screen-sharing entry points are not loaded or called.
+
+**Group calls (video chats)** are a call bound to a *chat*, and that shapes
+everything. TDLib keeps the binding in `chat.video_chat` and the call itself in
+`groupCall` objects that name no chat, so `Store` holds a `group_calls` map and
+the reducer resolves the id back to a chat before publishing — the same rule
+secret chats follow. `tg-core/src/group_call.rs` is the pure layer:
+`entry` decides what the chat's one header control offers (nothing / Start /
+Join / Scheduled / Return), `self_mute_state` decides what the mute button
+means, and `participant_actions` decides what a participant's menu may
+contain. The control's label *is* its accessible name, because the same button
+means four different things.
+
+Three rules are load-bearing, all ported from Unigram's `VoipGroupCall.cs`:
+
+- **`need_rejoin` means you are out of the call**, whatever `is_joined` still
+  says, so the entry offers Join rather than Return; and losing `is_joined`
+  after a successful join means the call was left elsewhere or ended.
+- **An administrator's mute must be forced onto the microphone.** It only
+  changes server state, so a client that does not act on
+  `is_muted_for_all_users && !can_unmute_self` keeps transmitting after being
+  silenced. The same condition turns the mute button into "ask to speak",
+  because TDLib would refuse the unmute.
+- **The join is a payload exchange, not signaling.** The engine produces an
+  offer (`ntg_create`), TDLib trades it for the server's answer
+  (`joinVideoChat`), and the answer goes back in (`ntg_connect`). The
+  `audio_source_id` TDLib demands lives only inside that offer's JSON as
+  `ssrc`.
+
+What is deliberately missing — video, screen sharing, RTMP/live stories,
+recording, "mute for me" and per-participant volume — and why, is invariant 27
+in `IMPLEMENTATION_STATUS.md`. The short version: the visual ones have no
+audience here, and the local mixing ones cannot be honoured by the loaded
+media engine, so offering them would be a control that lies.
 
 **A call follows the application's device for as long as it lasts.** A call is
 the only thing here that holds a device open for minutes, so it cannot resolve

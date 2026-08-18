@@ -1,0 +1,195 @@
+//! Secret-chat decisions, kept out of the widget layer.
+//!
+//! Three questions live here: whether a secret chat may be started with a
+//! given peer, whether the one on screen can carry a message yet, and which
+//! self-destruct timers the user is offered. All three are Unigram's rules;
+//! the port cites where.
+
+use crate::types::{ChatKind, SecretChatState, UserId, UserKind};
+
+/// The self-destruct timers Telegram offers inside a secret chat, in seconds,
+/// with 0 meaning off. Ported verbatim from Unigram's
+/// `ChatTtlPopup(ChatTtlType.Secret)` (`Views/Popups/ChatTtlPopup.xaml.cs`):
+/// every second up to fifteen, then 30 s, a minute, an hour, a day, a week.
+/// The fine-grained end is the point — a secret chat is where "burn this in
+/// two seconds" is a real request.
+pub const SECRET_SELF_DESTRUCT_OPTIONS: [i64; 21] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    30,
+    60,
+    60 * 60,
+    60 * 60 * 24,
+    60 * 60 * 24 * 7,
+];
+
+/// The auto-delete timers an ordinary chat offers (`ChatTtlType.Normal`):
+/// off, a day, a week. Telegram has no sub-minute timer outside a secret
+/// chat, so offering one would promise something the server will not do.
+pub const CHAT_AUTO_DELETE_OPTIONS: [i64; 3] = [0, 60 * 60 * 24, 60 * 60 * 24 * 7];
+
+/// The timers to offer for a chat of this kind.
+pub fn self_destruct_options(kind: &ChatKind) -> &'static [i64] {
+    match kind {
+        ChatKind::Secret { .. } => &SECRET_SELF_DESTRUCT_OPTIONS,
+        _ => &CHAT_AUTO_DELETE_OPTIONS,
+    }
+}
+
+/// The timers to offer, given the one the chat already has.
+///
+/// Another client — an Android phone, a different desktop — can set a timer
+/// this list does not contain, and Telegram's own auto-delete settings offer
+/// values (a month, a year) that Unigram's per-chat popup does not. Such a
+/// value is inserted in order rather than dropped: a drop-down that shows
+/// "Off" while messages are quietly being deleted is the one outcome worth
+/// designing against, and the user must be able to see the timer that is
+/// running before deciding to turn it off.
+pub fn self_destruct_options_for(kind: &ChatKind, current_seconds: i64) -> Vec<i64> {
+    let mut options = self_destruct_options(kind).to_vec();
+    if current_seconds > 0 && !options.contains(&current_seconds) {
+        let at = options
+            .iter()
+            .position(|option| *option > current_seconds)
+            .unwrap_or(options.len());
+        options.insert(at, current_seconds);
+    }
+    options
+}
+
+/// The index of the entry a timer of `seconds` selects. `None` only for a
+/// list that was not built by [`self_destruct_options_for`]; the caller then
+/// has no honest entry to select and must not pick a neighbour.
+pub fn self_destruct_index(options: &[i64], seconds: i64) -> Option<usize> {
+    options.iter().position(|option| *option == seconds)
+}
+
+/// Whether a secret chat can be started with this peer. Unigram offers the
+/// entry only on a private chat (`ProfileViewModel.CreateSecretChat` matches
+/// `ChatTypePrivate`); a secret chat with oneself, with a bot, or with a
+/// deleted account is not something Telegram supports, so the item is not
+/// shown rather than shown and refused.
+pub fn can_start_secret_chat(kind: &ChatKind, peer: Option<UserKind>, my_id: UserId) -> bool {
+    let ChatKind::Private { user_id } = kind else {
+        return false;
+    };
+    if *user_id == 0 || *user_id == my_id {
+        return false;
+    }
+    !matches!(peer, Some(UserKind::Bot) | Some(UserKind::Deleted))
+}
+
+/// Whether messages can be sent into a secret chat in this state. Only a
+/// ready chat has a key; `Pending` is still waiting for the other device and
+/// `Closed` is over. The conversation builds no message box when this is
+/// false — a tab stop on a box whose send would fail is worse than no box.
+pub fn can_send_in_secret_chat(state: Option<SecretChatState>) -> bool {
+    // A secret chat whose `updateSecretChat` has not arrived is treated as
+    // not ready: the pessimistic answer costs a redraw, the optimistic one
+    // costs a message the user believes was sent.
+    matches!(state, Some(SecretChatState::Ready))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: ChatKind = ChatKind::Secret {
+        user_id: 7,
+        secret_chat_id: 1,
+    };
+    const PRIVATE: ChatKind = ChatKind::Private { user_id: 7 };
+
+    #[test]
+    fn secret_chats_offer_the_second_by_second_timers() {
+        let options = self_destruct_options(&SECRET);
+        assert_eq!(options.first(), Some(&0));
+        assert!(options.contains(&1), "a one-second burn must be offered");
+        assert!(options.contains(&15));
+        assert_eq!(options.last(), Some(&(60 * 60 * 24 * 7)));
+    }
+
+    #[test]
+    fn ordinary_chats_offer_only_what_telegram_supports() {
+        let options = self_destruct_options(&PRIVATE);
+        assert_eq!(options, &[0, 60 * 60 * 24, 60 * 60 * 24 * 7]);
+        assert!(!options.contains(&1));
+    }
+
+    #[test]
+    fn an_unknown_timer_selects_nothing_rather_than_a_neighbour() {
+        let options = self_destruct_options(&SECRET);
+        assert_eq!(self_destruct_index(options, 0), Some(0));
+        assert_eq!(self_destruct_index(options, 30), Some(16));
+        assert_eq!(self_destruct_index(options, 45), None);
+    }
+
+    /// A timer another client set must be visible, in order, and selectable —
+    /// otherwise the drop-down reads "Off" while messages are being deleted.
+    #[test]
+    fn a_timer_set_elsewhere_is_added_to_the_list_in_order() {
+        let options = self_destruct_options_for(&PRIVATE, 60 * 60 * 24 * 31);
+        assert_eq!(
+            options,
+            vec![0, 60 * 60 * 24, 60 * 60 * 24 * 7, 60 * 60 * 24 * 31]
+        );
+        assert_eq!(self_destruct_index(&options, 60 * 60 * 24 * 31), Some(3));
+
+        // Between two existing entries, not appended.
+        let options = self_destruct_options_for(&PRIVATE, 60 * 60 * 24 * 3);
+        assert_eq!(
+            options,
+            vec![0, 60 * 60 * 24, 60 * 60 * 24 * 3, 60 * 60 * 24 * 7]
+        );
+
+        // A value already on the list is not duplicated, and "off" is not
+        // an extra entry.
+        assert_eq!(
+            self_destruct_options_for(&PRIVATE, 60 * 60 * 24),
+            self_destruct_options(&PRIVATE)
+        );
+        assert_eq!(
+            self_destruct_options_for(&PRIVATE, 0),
+            self_destruct_options(&PRIVATE)
+        );
+    }
+
+    #[test]
+    fn secret_chats_start_only_from_a_private_chat_with_another_person() {
+        assert!(can_start_secret_chat(&PRIVATE, None, 1));
+        assert!(can_start_secret_chat(&PRIVATE, Some(UserKind::Regular), 1));
+        // Oneself, a bot, a deleted account, and any non-private chat.
+        assert!(!can_start_secret_chat(&PRIVATE, None, 7));
+        assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Bot), 1));
+        assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Deleted), 1));
+        assert!(!can_start_secret_chat(&SECRET, None, 1));
+        assert!(!can_start_secret_chat(&ChatKind::BasicGroup, None, 1));
+        assert!(!can_start_secret_chat(
+            &ChatKind::Private { user_id: 0 },
+            None,
+            1
+        ));
+    }
+
+    #[test]
+    fn only_a_ready_secret_chat_takes_messages() {
+        assert!(can_send_in_secret_chat(Some(SecretChatState::Ready)));
+        assert!(!can_send_in_secret_chat(Some(SecretChatState::Pending)));
+        assert!(!can_send_in_secret_chat(Some(SecretChatState::Closed)));
+        assert!(!can_send_in_secret_chat(None));
+    }
+}

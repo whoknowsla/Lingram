@@ -304,7 +304,7 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
 fn facts_for(picker: &Rc<Picker>, chat: &tg_core::types::Chat) -> ChatRowFacts {
     let my_id = picker.session.store.my_id();
     let mut facts = ChatRowFacts::default();
-    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id } = chat.kind {
+    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
         facts.is_saved_messages = user_id == my_id && user_id != 0;
         if let Some(user) = picker.session.store.user(user_id) {
             facts.is_bot = user.kind == UserKind::Bot;

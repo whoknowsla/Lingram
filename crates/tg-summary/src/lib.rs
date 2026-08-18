@@ -6,14 +6,17 @@
 
 use tg_core::accounts::AccountRecord;
 use tg_core::commands::BotCommand;
-use tg_core::links::{label_reveals_target, link_host, LinkAction, MessageLink};
+use tg_core::group_call::{ParticipantAction, SelfMuteState, VideoChatEntry};
+use tg_core::links::{
+    label_reveals_target, link_host, ChatInvite, InviteChatKind, LinkAction, MessageLink,
+};
 use tg_core::mentions::MentionCandidate;
 use tg_core::permissions::SendRestriction;
 use tg_core::poll::PollProblem;
 use tg_core::types::{ButtonAction, ChatActionKind, MenuButton};
 use tg_core::types::{
-    Chat, ChatKind, ChatProfile, Draft, Message, MessageContent, SendingState, UserKind,
-    UserPresence,
+    Chat, ChatKind, ChatProfile, Draft, GroupCallParticipant, Message, MessageContent, SecretChat,
+    SecretChatState, SendingState, UserKind, UserPresence,
 };
 
 /// Facts a chat row needs beyond the `Chat` object itself, resolved from the
@@ -34,6 +37,10 @@ pub struct ChatRowFacts {
     /// deleted accounts and for some not-yet-resolved private chats. Resolved
     /// by the caller from the interlocutor.
     pub fallback_title: String,
+    /// The secret chat behind a `ChatKind::Secret` row, resolved from the
+    /// store. `None` for every other kind, and for a secret chat whose
+    /// `updateSecretChat` has not arrived yet.
+    pub secret_chat: Option<SecretChat>,
 }
 
 /// The name to show and speak for a chat. Never empty: a row with no name is
@@ -92,6 +99,25 @@ pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String 
         format!("{emoji}: {count} {noun}, you reacted")
     } else {
         format!("{emoji}: {count} {noun}")
+    }
+}
+
+/// Channel-post discussion entry, following Unigram's zero/non-zero wording.
+pub fn comments_label(reply_count: i64) -> String {
+    match reply_count.max(0) {
+        0 => "Leave a comment".to_owned(),
+        1 => "1 comment".to_owned(),
+        count => format!("{count} comments"),
+    }
+}
+
+/// Title of an opened channel discussion. Unlike the post action, an empty
+/// thread still names the place rather than instructing the user.
+pub fn comments_title(reply_count: i64) -> String {
+    match reply_count.max(0) {
+        0 => "Comments".to_owned(),
+        1 => "1 comment".to_owned(),
+        count => format!("{count} comments"),
     }
 }
 
@@ -185,7 +211,171 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, S
     if !profile.invite_link.trim().is_empty() {
         rows.push(("Invite link".to_owned(), profile.invite_link.clone()));
     }
+    if let Some(secret) = &profile.secret_chat {
+        rows.push((
+            "Encryption".to_owned(),
+            secret_chat_state_label(secret.state, secret.is_outbound, &profile.title),
+        ));
+        rows.push((
+            "Self-destruct timer".to_owned(),
+            self_destruct_timer_label(profile.message_auto_delete_time),
+        ));
+    } else if profile.message_auto_delete_time > 0 {
+        rows.push((
+            "Auto-delete".to_owned(),
+            self_destruct_timer_label(profile.message_auto_delete_time),
+        ));
+    }
     rows
+}
+
+/// Accessible body for the confirmation shown before joining through an
+/// invite link. The dialog heading already says the chat's title, so this
+/// describes the facts that determine whether joining is appropriate.
+pub fn chat_invite_preview(invite: &ChatInvite) -> String {
+    let channel = invite.kind == InviteChatKind::Channel;
+    let mut parts = vec![if channel {
+        "Channel".to_owned()
+    } else {
+        "Group".to_owned()
+    }];
+    if invite.member_count > 0 {
+        let noun = match (channel, invite.member_count) {
+            (true, 1) => "subscriber",
+            (true, _) => "subscribers",
+            (false, 1) => "member",
+            (false, _) => "members",
+        };
+        parts.push(format!("{} {noun}", invite.member_count));
+    }
+    if !invite.description.trim().is_empty() {
+        parts.push(invite.description.trim().to_owned());
+    }
+    if invite.requires_subscription {
+        parts.push("This invite requires a paid subscription".to_owned());
+    } else if invite.creates_join_request {
+        parts.push("An administrator must approve your request".to_owned());
+    }
+    parts.join(". ")
+}
+
+/// Accessible body for a public group/channel that was resolved by username
+/// but this account has not joined yet.
+pub fn public_chat_join_preview(profile: &ChatProfile) -> String {
+    let channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+    let invite = ChatInvite {
+        chat_id: 0,
+        kind: if channel {
+            InviteChatKind::Channel
+        } else {
+            InviteChatKind::Group
+        },
+        title: profile.title.clone(),
+        description: profile.about.clone(),
+        member_count: profile.member_count.unwrap_or(0),
+        creates_join_request: false,
+        requires_subscription: false,
+    };
+    chat_invite_preview(&invite)
+}
+
+// ---------------------------------------------------------------------------
+// Secret chats
+// ---------------------------------------------------------------------------
+
+/// What a secret chat's key exchange has reached, in the words Unigram uses
+/// (`AwaitingEncryption`, `EncryptedChatStartedOutgoing`,
+/// `EncryptedChatStartedIncoming`, `EncryptionRejected`). This is both the
+/// chat row's preview while there are no messages and the conversation
+/// header's status, so the two cannot describe the same state differently.
+pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title: &str) -> String {
+    let title = title.trim();
+    match state {
+        SecretChatState::Pending => {
+            if title.is_empty() {
+                "Waiting for the other person to come online".to_owned()
+            } else {
+                format!("Waiting for {title} to come online")
+            }
+        }
+        SecretChatState::Ready => {
+            if is_outbound {
+                if title.is_empty() {
+                    "They joined your secret chat".to_owned()
+                } else {
+                    format!("{title} joined your secret chat")
+                }
+            } else {
+                "You joined the secret chat".to_owned()
+            }
+        }
+        SecretChatState::Closed => "Secret chat cancelled".to_owned(),
+    }
+}
+
+/// A self-destruct timer as a menu entry and as a sentence fragment: spelled
+/// out in full words because it is read aloud. Unigram's `Locale.FormatTtl`
+/// abbreviates ("5s"), which a screen reader says as "five ess".
+pub fn self_destruct_timer_label(seconds: i64) -> String {
+    fn plural(count: i64, unit: &str) -> String {
+        if count == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{count} {unit}s")
+        }
+    }
+    match seconds {
+        s if s <= 0 => "Off".to_owned(),
+        s if s < 60 => plural(s, "second"),
+        s if s < 60 * 60 => plural(s / 60, "minute"),
+        s if s < 60 * 60 * 24 => plural(s / (60 * 60), "hour"),
+        s if s < 60 * 60 * 24 * 7 => plural(s / (60 * 60 * 24), "day"),
+        s => plural(s / (60 * 60 * 24 * 7), "week"),
+    }
+}
+
+/// The sentence that says what the encryption key is for, from Unigram's
+/// `EncryptionKeyDescription`. The image half of Unigram's popup is dropped:
+/// an identicon cannot be compared without sight, and the hex fingerprint it
+/// is drawn from carries exactly the same information.
+pub fn encryption_key_description(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return "This key was derived from the encryption key for this secret chat. \
+                If it reads the same on the other person's device, \
+                end-to-end encryption is guaranteed."
+            .to_owned();
+    }
+    format!(
+        "This key was derived from the encryption key for this secret chat with {name}. \
+         If it reads the same on {name}'s device, end-to-end encryption is guaranteed."
+    )
+}
+
+/// The key fingerprint as text to compare aloud or on screen: uppercase hex,
+/// in groups of four bytes, four bytes per group and two groups per line —
+/// Unigram's `IdenticonPopup.Stringify` layout. The grouping is what makes it
+/// checkable by ear; one 64-character run is not.
+pub fn encryption_key_text(key_hash: &[u8]) -> String {
+    if key_hash.is_empty() {
+        return String::new();
+    }
+    key_hash
+        .chunks(8)
+        .map(|line| {
+            line.chunks(4)
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The privacy-preserving presence phrase used beside a conversation title.
@@ -226,6 +416,7 @@ pub struct HeaderAction {
 /// Visible subtitle and accessible status for the conversation header.
 /// Active actions replace presence/member counts, exactly as Unigram's
 /// `UpdateChatActions` hides the ordinary subtitle while they are present.
+#[allow(clippy::too_many_arguments)]
 pub fn conversation_header_status(
     kind: ChatKind,
     user_kind: Option<UserKind>,
@@ -233,8 +424,19 @@ pub fn conversation_header_status(
     member_count: i64,
     online_member_count: i64,
     actions: &[HeaderAction],
+    secret_chat: Option<&SecretChat>,
     now_unix: i64,
 ) -> String {
+    // A secret chat that cannot yet carry a message says so, ahead of
+    // presence and ahead of any typing action: it is the reason the message
+    // box is missing, and Unigram puts the same sentence in the banner it
+    // draws over the composer (`ChatView.UpdateSecretChat`). A ready secret
+    // chat reads like any other private chat.
+    if let Some(secret) = secret_chat {
+        if !matches!(secret.state, SecretChatState::Ready) {
+            return secret_chat_state_label(secret.state, secret.is_outbound, "");
+        }
+    }
     if !actions.is_empty() {
         return chat_actions_label(kind, actions);
     }
@@ -515,6 +717,10 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
         SendRestriction::GroupMuted => "Sending messages is turned off in this group",
         SendRestriction::Restricted => "You are not allowed to send messages here",
         SendRestriction::NotMember => "Join this chat to send messages",
+        SendRestriction::SecretChatPending => {
+            "Waiting for the other person's device to accept this secret chat"
+        }
+        SendRestriction::SecretChatClosed => "This secret chat was cancelled",
     }
 }
 
@@ -602,7 +808,15 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
     // Preview: draft wins over last message (Linux fix for Unigram's
     // visual/spoken divergence); secret chats never speak content.
     if matches!(chat.kind, ChatKind::Secret { .. }) {
-        // No content for secret chats.
+        // No content for a secret chat — the row says where the key exchange
+        // has got to instead, as Unigram's `ChatCell` does.
+        if let Some(secret) = &facts.secret_chat {
+            parts.push(secret_chat_state_label(
+                secret.state,
+                secret.is_outbound,
+                &chat_display_title(chat, facts),
+            ));
+        }
     } else if let Some(draft) = &chat.draft {
         parts.push(format!("Draft: {}", trim_preview(&draft.text.text, 80)));
     } else if let Some(last) = &chat.last_message {
@@ -673,6 +887,12 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
     }
 
     parts.push(content_details(&msg.content));
+
+    if msg.is_channel_post {
+        if let Some(reply_info) = &msg.reply_info {
+            parts.push(comments_label(reply_info.reply_count));
+        }
+    }
 
     if msg.is_pinned {
         parts.push("Pinned".into());
@@ -838,6 +1058,7 @@ pub fn menu_button_label(button: &MenuButton) -> String {
         }
         ButtonAction::Copy(_) => format!("{}, copies text", button.text),
         ButtonAction::User(_) => format!("{}, opens a chat", button.text),
+        ButtonAction::Buy => format!("{}, opens secure checkout", button.text),
         ButtonAction::Unsupported(_) => format!("{}, not supported yet", button.text),
         // A callback or a text button simply does what it says.
         ButtonAction::Callback(_) | ButtonAction::SendText(_) => button.text.clone(),
@@ -1037,6 +1258,157 @@ pub fn cancel_new_account_label(returning_to: &AccountRecord, position: usize) -
     )
 }
 
+// ---------------------------------------------------------------------------
+// Group calls (video chats)
+// ---------------------------------------------------------------------------
+
+/// Why a group call window closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCallEnd {
+    Left,
+    EndedForEveryone,
+    Disconnected,
+}
+
+/// The label of the chat's video-chat control, which is also its accessible
+/// name: the control's whole meaning changes with the call's state, so the
+/// name has to carry the state rather than a static "Video chat".
+pub fn video_chat_entry_label(entry: &VideoChatEntry, now_unix: i64) -> Option<String> {
+    Some(match entry {
+        VideoChatEntry::None => return None,
+        VideoChatEntry::Start { is_channel: true } => "Start live stream".to_owned(),
+        VideoChatEntry::Start { is_channel: false } => "Start video chat".to_owned(),
+        VideoChatEntry::Join {
+            participant_count, ..
+        } => match participant_count {
+            0 => "Join video chat".to_owned(),
+            count => format!("Join video chat, {}", participant_phrase(*count)),
+        },
+        VideoChatEntry::Scheduled {
+            start_date,
+            can_start,
+            notification_enabled,
+            ..
+        } => {
+            let when = relative_time(*start_date, now_unix);
+            if *can_start {
+                format!("Video chat scheduled for {when}, start it now")
+            } else if *notification_enabled {
+                format!("Video chat scheduled for {when}, you will be notified")
+            } else {
+                format!("Video chat scheduled for {when}, get notified")
+            }
+        }
+        VideoChatEntry::Return { .. } => "Return to video chat".to_owned(),
+    })
+}
+
+/// "3 participants", with the singular TDLib's count needs.
+pub fn participant_phrase(count: i64) -> String {
+    if count == 1 {
+        "1 participant".to_owned()
+    } else {
+        format!("{count} participants")
+    }
+}
+
+/// The call window's status line: what the connection is doing, then who is
+/// in the call. Connection comes first because it is the thing that decides
+/// whether anything else in the window means anything yet.
+pub fn group_call_status(
+    connecting: bool,
+    title: &str,
+    participant_count: i64,
+    speaking: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if connecting {
+        parts.push("Connecting".to_owned());
+    }
+    if !title.is_empty() {
+        parts.push(title.to_owned());
+    }
+    parts.push(participant_phrase(participant_count));
+    match speaking {
+        [] => {}
+        [one] => parts.push(format!("{one} is speaking")),
+        many => parts.push(format!("{} are speaking", many.join(", "))),
+    }
+    parts.join(", ")
+}
+
+/// One participant row, read as a single node.
+///
+/// Order is fixed and mirrors the message-row rule: who, then what they are
+/// doing, then what was done to them. "Muted by admin" outranks "muted",
+/// because it is the one the user cannot undo.
+pub fn group_call_participant_label(name: &str, participant: &GroupCallParticipant) -> String {
+    let mut parts = vec![if participant.is_current_user {
+        format!("{name}, you")
+    } else {
+        name.to_owned()
+    }];
+    if participant.is_speaking {
+        parts.push("speaking".to_owned());
+    } else if participant.is_muted_for_all_users && !participant.can_unmute_self {
+        parts.push("muted by admin".to_owned());
+    } else if participant.is_muted_for_all_users {
+        parts.push("muted".to_owned());
+    } else {
+        parts.push("listening".to_owned());
+    }
+    if participant.is_hand_raised {
+        parts.push("hand raised".to_owned());
+    }
+    if !participant.bio.is_empty() {
+        parts.push(participant.bio.clone());
+    }
+    parts.join(", ")
+}
+
+/// The mute button's label. It names what pressing it does, except where it
+/// cannot do anything — a user an administrator has silenced is told so, and
+/// the button raises a hand instead.
+pub fn self_mute_label(state: SelfMuteState) -> &'static str {
+    match state {
+        SelfMuteState::Unmuted => "Mute",
+        SelfMuteState::Muted => "Unmute",
+        SelfMuteState::MutedByAdmin { hand_raised: false } => "Muted by admin, ask to speak",
+        SelfMuteState::MutedByAdmin { hand_raised: true } => "Muted by admin, hand raised",
+    }
+}
+
+/// Spoken when the microphone state changes. This is `Class::Info`: the user
+/// has no other way to tell whether they are live.
+pub fn self_mute_announcement(state: SelfMuteState) -> &'static str {
+    match state {
+        SelfMuteState::Unmuted => "Microphone on",
+        SelfMuteState::Muted => "Microphone off",
+        SelfMuteState::MutedByAdmin { hand_raised: false } => "Muted by an administrator",
+        SelfMuteState::MutedByAdmin { hand_raised: true } => "Hand raised",
+    }
+}
+
+/// The menu entry for a participant action.
+pub fn participant_action_label(action: ParticipantAction, name: &str) -> String {
+    match action {
+        ParticipantAction::MuteForAll => format!("Mute {name} for everyone"),
+        ParticipantAction::AllowToUnmute => format!("Allow {name} to speak"),
+        ParticipantAction::LowerHand => format!("Lower {name}'s hand"),
+        ParticipantAction::RaiseHand => "Raise hand to speak".to_owned(),
+    }
+}
+
+/// Spoken when the call ends, so the reason is never left to be inferred from
+/// a window closing.
+pub fn group_call_ended_announcement(reason: GroupCallEnd) -> &'static str {
+    match reason {
+        GroupCallEnd::Left => "You left the video chat",
+        GroupCallEnd::EndedForEveryone => "The video chat ended",
+        GroupCallEnd::Disconnected => "Disconnected from the video chat",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1476,8 @@ mod tests {
             is_outgoing: outgoing,
             is_channel_post: false,
             is_pinned: false,
+            topic: None,
+            reply_info: None,
             reply_to: None,
             sending_state: SendingState::Sent,
             content: MessageContent::Text(FormattedText::plain(text)),
@@ -1135,8 +1509,10 @@ mod tests {
             is_marked_as_unread: false,
             is_muted: false,
             online_member_count: 0,
+            message_auto_delete_time: 0,
             can_be_deleted_only_for_self: false,
             can_be_deleted_for_all_users: false,
+            video_chat: None,
         }
     }
 
@@ -1157,6 +1533,14 @@ mod tests {
     }
 
     #[test]
+    fn channel_comment_labels_distinguish_empty_and_counted_threads() {
+        assert_eq!(comments_label(0), "Leave a comment");
+        assert_eq!(comments_label(1), "1 comment");
+        assert_eq!(comments_label(4), "4 comments");
+        assert_eq!(comments_title(0), "Comments");
+    }
+
+    #[test]
     fn profile_rows_omit_private_empty_fields() {
         let profile = ChatProfile {
             title: "Alice".into(),
@@ -1170,6 +1554,9 @@ mod tests {
             is_premium: true,
             member_count: None,
             invite_link: String::new(),
+            message_auto_delete_time: 0,
+            secret_chat: None,
+            can_set_auto_delete: true,
         };
         let rows = chat_profile_rows(&profile, NOW);
         assert!(rows.contains(&("Username".into(), "@alice".into())));
@@ -1260,7 +1647,10 @@ mod tests {
     #[test]
     fn secret_chat_speaks_no_content() {
         let mut c = chat("Bob");
-        c.kind = ChatKind::Secret { user_id: 5 };
+        c.kind = ChatKind::Secret {
+            user_id: 5,
+            secret_chat_id: 1,
+        };
         let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
         assert!(label.starts_with("Secret chat"));
         assert!(!label.contains("hello there"));
@@ -1460,6 +1850,23 @@ mod tests {
         assert_eq!(message_link_label(&link), "https://t.me/example");
     }
 
+    #[test]
+    fn invite_preview_names_the_chat_size_and_join_request() {
+        let invite = ChatInvite {
+            chat_id: 0,
+            kind: InviteChatKind::Channel,
+            title: "News".into(),
+            description: "Daily updates".into(),
+            member_count: 42,
+            creates_join_request: true,
+            requires_subscription: false,
+        };
+        assert_eq!(
+            chat_invite_preview(&invite),
+            "Channel. 42 subscribers. Daily updates. An administrator must approve your request"
+        );
+    }
+
     /// The row carries the button role, so the name must not say "button".
     #[test]
     fn a_menu_button_is_named_by_its_own_text() {
@@ -1485,10 +1892,19 @@ mod tests {
     #[test]
     fn an_unsupported_button_admits_it() {
         let button = MenuButton {
-            text: "Pay".into(),
-            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeBuy".into()),
+            text: "Play".into(),
+            action: ButtonAction::Unsupported("inlineKeyboardButtonTypeCallbackGame".into()),
         };
         assert!(menu_button_label(&button).contains("not supported"));
+    }
+
+    #[test]
+    fn a_buy_button_names_the_checkout_before_it_opens() {
+        let button = MenuButton {
+            text: "Pay".into(),
+            action: ButtonAction::Buy,
+        };
+        assert_eq!(menu_button_label(&button), "Pay, opens secure checkout");
     }
 
     #[test]
@@ -1581,6 +1997,7 @@ mod tests {
             0,
             0,
             &[],
+            None,
             NOW,
         );
         assert_eq!(label, "Last seen recently");
@@ -1595,6 +2012,7 @@ mod tests {
             42,
             7,
             &[],
+            None,
             NOW,
         );
         assert_eq!(label, "42 members, 7 online");
@@ -1616,8 +2034,16 @@ mod tests {
                 kind: ChatActionKind::Typing,
             },
         ];
-        let label =
-            conversation_header_status(ChatKind::BasicGroup, None, None, 42, 7, &actions, NOW);
+        let label = conversation_header_status(
+            ChatKind::BasicGroup,
+            None,
+            None,
+            42,
+            7,
+            &actions,
+            None,
+            NOW,
+        );
         assert_eq!(label, "Alice, Bob and 1 more are typing");
     }
 
@@ -1627,8 +2053,16 @@ mod tests {
             sender: "Alice".into(),
             kind: ChatActionKind::RecordingVoiceNote,
         }];
-        let label =
-            conversation_header_status(ChatKind::BasicGroup, None, None, 42, 7, &actions, NOW);
+        let label = conversation_header_status(
+            ChatKind::BasicGroup,
+            None,
+            None,
+            42,
+            7,
+            &actions,
+            None,
+            NOW,
+        );
         assert_eq!(label, "Alice is recording a voice message");
     }
 
@@ -1643,6 +2077,101 @@ mod tests {
         assert!(menu_updated_announcement(1, "Back").contains("1 button"));
     }
 
+    fn secret(state: SecretChatState, is_outbound: bool) -> SecretChat {
+        SecretChat {
+            id: 1,
+            user_id: 5,
+            state,
+            is_outbound,
+            key_hash: Vec::new(),
+            layer: 101,
+        }
+    }
+
+    #[test]
+    fn a_secret_chat_names_who_is_being_waited_for() {
+        assert_eq!(
+            secret_chat_state_label(SecretChatState::Pending, true, "Alice"),
+            "Waiting for Alice to come online"
+        );
+        assert_eq!(
+            secret_chat_state_label(SecretChatState::Ready, true, "Alice"),
+            "Alice joined your secret chat"
+        );
+        assert_eq!(
+            secret_chat_state_label(SecretChatState::Ready, false, "Alice"),
+            "You joined the secret chat"
+        );
+        assert_eq!(
+            secret_chat_state_label(SecretChatState::Closed, false, "Alice"),
+            "Secret chat cancelled"
+        );
+    }
+
+    /// The header sits beside the name, so repeating it there would make the
+    /// title button read "Alice, waiting for Alice…".
+    #[test]
+    fn the_header_reports_a_secret_chat_that_cannot_carry_messages_yet() {
+        let pending = secret(SecretChatState::Pending, true);
+        assert_eq!(
+            conversation_header_status(
+                ChatKind::Secret {
+                    user_id: 5,
+                    secret_chat_id: 1
+                },
+                Some(UserKind::Regular),
+                Some(UserPresence::Online),
+                0,
+                0,
+                &[],
+                Some(&pending),
+                NOW,
+            ),
+            "Waiting for the other person to come online"
+        );
+        // A ready one is an ordinary private chat again.
+        let ready = secret(SecretChatState::Ready, true);
+        assert_eq!(
+            conversation_header_status(
+                ChatKind::Secret {
+                    user_id: 5,
+                    secret_chat_id: 1
+                },
+                Some(UserKind::Regular),
+                Some(UserPresence::Online),
+                0,
+                0,
+                &[],
+                Some(&ready),
+                NOW,
+            ),
+            "Online"
+        );
+    }
+
+    #[test]
+    fn self_destruct_timers_are_spelled_out_for_speech() {
+        assert_eq!(self_destruct_timer_label(0), "Off");
+        assert_eq!(self_destruct_timer_label(1), "1 second");
+        assert_eq!(self_destruct_timer_label(15), "15 seconds");
+        assert_eq!(self_destruct_timer_label(60), "1 minute");
+        assert_eq!(self_destruct_timer_label(60 * 60), "1 hour");
+        assert_eq!(self_destruct_timer_label(60 * 60 * 24), "1 day");
+        assert_eq!(self_destruct_timer_label(60 * 60 * 24 * 7), "1 week");
+    }
+
+    /// The fingerprint is compared by ear or by eye against another device,
+    /// so it is grouped; one 64-character run cannot be checked.
+    #[test]
+    fn the_encryption_key_is_grouped_uppercase_hex() {
+        let hash: Vec<u8> = (0u8..16).collect();
+        let text = encryption_key_text(&hash);
+        assert_eq!(text, "00 01 02 03  04 05 06 07\n08 09 0A 0B  0C 0D 0E 0F");
+        assert!(encryption_key_text(&[]).is_empty());
+        let description = encryption_key_description("Alice");
+        assert!(description.contains("Alice's device"), "{description}");
+    }
+
     /// A callback button with no payload would be rejected by the server, so
     /// it is refused at parse time and says so rather than failing on press.
     #[test]
@@ -1652,5 +2181,148 @@ mod tests {
             action: ButtonAction::Unsupported("inlineKeyboardButtonTypeCallback".into()),
         };
         assert!(menu_button_label(&button).contains("not supported"));
+    }
+
+    fn call_participant(is_current_user: bool) -> GroupCallParticipant {
+        GroupCallParticipant {
+            participant_id: tg_core::types::MessageSender::User(1),
+            audio_source_id: 1,
+            bio: String::new(),
+            is_current_user,
+            is_speaking: false,
+            is_hand_raised: false,
+            can_be_muted_for_all_users: true,
+            can_be_unmuted_for_all_users: false,
+            is_muted_for_all_users: false,
+            is_muted_for_current_user: false,
+            can_unmute_self: true,
+            volume_level: 10_000,
+            order: "5".into(),
+        }
+    }
+
+    #[test]
+    fn a_video_chat_control_names_the_state_it_is_in() {
+        assert_eq!(video_chat_entry_label(&VideoChatEntry::None, NOW), None);
+        assert_eq!(
+            video_chat_entry_label(&VideoChatEntry::Start { is_channel: false }, NOW).unwrap(),
+            "Start video chat"
+        );
+        assert_eq!(
+            video_chat_entry_label(
+                &VideoChatEntry::Join {
+                    group_call_id: 1,
+                    participant_count: 1
+                },
+                NOW
+            )
+            .unwrap(),
+            "Join video chat, 1 participant"
+        );
+        // An unfetched call has no count to promise, so it says nothing.
+        assert_eq!(
+            video_chat_entry_label(
+                &VideoChatEntry::Join {
+                    group_call_id: 1,
+                    participant_count: 0
+                },
+                NOW
+            )
+            .unwrap(),
+            "Join video chat"
+        );
+        assert_eq!(
+            video_chat_entry_label(&VideoChatEntry::Return { group_call_id: 1 }, NOW).unwrap(),
+            "Return to video chat"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_video_chat_says_whether_it_can_be_started_or_only_watched_for() {
+        let admin = video_chat_entry_label(
+            &VideoChatEntry::Scheduled {
+                group_call_id: 1,
+                start_date: NOW + 3600,
+                can_start: true,
+                notification_enabled: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(admin.contains("start it now"), "{admin}");
+
+        let member = video_chat_entry_label(
+            &VideoChatEntry::Scheduled {
+                group_call_id: 1,
+                start_date: NOW + 3600,
+                can_start: false,
+                notification_enabled: true,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(member.contains("you will be notified"), "{member}");
+    }
+
+    #[test]
+    fn a_participant_row_reads_who_then_what_they_are_doing() {
+        let mut participant = call_participant(false);
+        assert_eq!(
+            group_call_participant_label("Alice", &participant),
+            "Alice, listening"
+        );
+
+        participant.is_speaking = true;
+        assert_eq!(
+            group_call_participant_label("Alice", &participant),
+            "Alice, speaking"
+        );
+
+        // Being silenced by an administrator outranks an ordinary mute,
+        // because it is the one the user cannot undo.
+        participant.is_speaking = false;
+        participant.is_muted_for_all_users = true;
+        participant.can_unmute_self = false;
+        participant.is_hand_raised = true;
+        assert_eq!(
+            group_call_participant_label("Alice", &participant),
+            "Alice, muted by admin, hand raised"
+        );
+    }
+
+    #[test]
+    fn the_current_user_is_named_as_such_in_the_participant_list() {
+        let me = call_participant(true);
+        assert_eq!(
+            group_call_participant_label("Bob", &me),
+            "Bob, you, listening"
+        );
+    }
+
+    #[test]
+    fn the_mute_button_names_what_pressing_it_does() {
+        assert_eq!(self_mute_label(SelfMuteState::Unmuted), "Mute");
+        assert_eq!(self_mute_label(SelfMuteState::Muted), "Unmute");
+        // Nothing it could do is a mute, so it says what it does instead.
+        assert_eq!(
+            self_mute_label(SelfMuteState::MutedByAdmin { hand_raised: false }),
+            "Muted by admin, ask to speak"
+        );
+    }
+
+    #[test]
+    fn the_call_status_leads_with_the_connection_then_who_is_speaking() {
+        assert_eq!(
+            group_call_status(true, "Standup", 3, &[]),
+            "Connecting, Standup, 3 participants"
+        );
+        assert_eq!(
+            group_call_status(false, "", 2, &["Alice".to_owned(), "Bob".to_owned()]),
+            "2 participants, Alice, Bob are speaking"
+        );
+        assert_eq!(
+            group_call_status(false, "", 1, &["Alice".to_owned()]),
+            "1 participant, Alice is speaking"
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use glib::clone;
 use gtk::prelude::*;
-use tg_core::types::{ChatId, ChatMessageSearchOffset, Message, MessageId};
+use tg_core::types::{ChatId, ChatMessageSearchOffset, Message, MessageId, MessageTopic};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -39,18 +39,29 @@ struct Inner {
     loading: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
     chat_id: ChatId,
+    topic: Option<MessageTopic>,
     on_open: Rc<dyn Fn(MessageId)>,
+}
+
+pub struct SearchScope<'a> {
+    pub chat_id: ChatId,
+    pub topic: Option<MessageTopic>,
+    pub chat_title: &'a str,
 }
 
 pub fn present(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
-    chat_id: ChatId,
-    chat_title: &str,
+    scope: SearchScope<'_>,
     on_open: impl Fn(MessageId) + 'static,
     on_close: impl Fn() + 'static,
 ) {
+    let SearchScope {
+        chat_id,
+        topic,
+        chat_title,
+    } = scope;
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -118,6 +129,7 @@ pub fn present(
         loading: Cell::new(false),
         timer: RefCell::new(None),
         chat_id,
+        topic,
         on_open: Rc::new(on_open),
     });
 
@@ -285,7 +297,7 @@ fn request_page(
         async move {
             let result = inner
                 .session
-                .search_chat_messages(inner.chat_id, &query, next.as_ref(), PAGE_SIZE)
+                .search_chat_messages(inner.chat_id, inner.topic, &query, next.as_ref(), PAGE_SIZE)
                 .await;
             if inner.generation.get() != generation || inner.query.borrow().as_str() != query {
                 return;

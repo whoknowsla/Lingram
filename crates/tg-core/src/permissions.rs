@@ -26,6 +26,11 @@ pub enum SendRestriction {
     Restricted,
     /// Left or banned: not a participant any more.
     NotMember,
+    /// A secret chat whose key exchange has not finished. Nothing can be sent
+    /// until the other device comes online and accepts.
+    SecretChatPending,
+    /// A secret chat that was cancelled by either side.
+    SecretChatClosed,
 }
 
 /// What the open chat allows this user to send.
@@ -67,9 +72,9 @@ pub fn send_rights(
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
         ),
-        ChatMemberStatus::Administrator { can_post_messages } if is_channel => {
-            (can_post_messages, can_post_messages)
-        }
+        ChatMemberStatus::Administrator {
+            can_post_messages, ..
+        } if is_channel => (can_post_messages, can_post_messages),
         ChatMemberStatus::Creator | ChatMemberStatus::Administrator { .. } => (true, true),
         ChatMemberStatus::Restricted { permissions } => (
             permissions.can_send_basic_messages,
@@ -96,6 +101,41 @@ pub fn send_rights(
         voice: text && voice,
         restriction,
     }
+}
+
+/// Unigram's thread-only membership exception: a public discussion group can
+/// allow comments without joining it. TDLib signals that with a left member
+/// status plus `join_to_send_messages == false`; treating that as an ordinary
+/// left chat would hide a composer that the server accepts.
+pub fn discussion_member_status(
+    status: ChatMemberStatus,
+    join_to_send_messages: bool,
+) -> ChatMemberStatus {
+    if status == ChatMemberStatus::Left && !join_to_send_messages {
+        ChatMemberStatus::Member
+    } else {
+        status
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscussionJoin {
+    Join,
+    Request,
+}
+
+/// The thread action shown in place of the composer when this discussion
+/// requires membership before posting.
+pub fn discussion_join(
+    status: ChatMemberStatus,
+    join_to_send_messages: bool,
+    join_by_request: bool,
+) -> Option<DiscussionJoin> {
+    (status == ChatMemberStatus::Left && join_to_send_messages).then_some(if join_by_request {
+        DiscussionJoin::Request
+    } else {
+        DiscussionJoin::Join
+    })
 }
 
 /// What the attach menu may offer in this chat.
@@ -169,6 +209,47 @@ fn polls_are_meaningful(kind: &ChatKind, peer: PrivatePeer) -> bool {
     }
 }
 
+/// Whether deleting this chat can also delete it for the other person, i.e.
+/// whether the delete dialog offers the "Also delete for {name}" choice.
+///
+/// Unigram's rule (`DeleteChatPopup.xaml.cs:43`): a real user on the other
+/// side, not oneself, the server says `can_be_deleted_for_all_users`, and not
+/// a secret chat — a secret chat is deleted through `deleteChat`, which has
+/// no revoke flag to offer. Groups and channels are excluded because their
+/// delete path leaves the chat first; "for everyone" is not what it means
+/// there.
+pub fn delete_offers_revoke(
+    kind: &ChatKind,
+    can_be_deleted_for_all_users: bool,
+    my_id: crate::types::UserId,
+) -> bool {
+    let ChatKind::Private { user_id } = kind else {
+        return false;
+    };
+    can_be_deleted_for_all_users && *user_id != 0 && *user_id != my_id
+}
+
+/// Whether this chat's auto-delete timer can be changed from here.
+///
+/// Ported from Unigram's flyout gate (`ProfileHeader.xaml.cs:1492`): anyone
+/// may set it in a one-to-one chat that is not their own Saved Messages, and
+/// in a group or channel only someone who may change its info. TDLib would
+/// refuse the rest, and a control that is always refused is worse than no
+/// control for a user who cannot see it grey out.
+pub fn can_change_auto_delete(
+    kind: &ChatKind,
+    status: Option<ChatMemberStatus>,
+    is_saved_messages: bool,
+) -> bool {
+    match kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => !is_saved_messages,
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => matches!(
+            status,
+            Some(ChatMemberStatus::Creator) | Some(ChatMemberStatus::Administrator { .. })
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +259,58 @@ mod tests {
 
     fn private() -> ChatKind {
         ChatKind::Private { user_id: 7 }
+    }
+
+    #[test]
+    fn only_a_private_chat_with_another_person_can_be_deleted_for_both() {
+        assert!(delete_offers_revoke(&private(), true, 1));
+        // The server said no, it is oneself, it is a secret chat, or a group.
+        assert!(!delete_offers_revoke(&private(), false, 1));
+        assert!(!delete_offers_revoke(&private(), true, 7));
+        assert!(!delete_offers_revoke(
+            &ChatKind::Secret {
+                user_id: 7,
+                secret_chat_id: 1
+            },
+            true,
+            1
+        ));
+        assert!(!delete_offers_revoke(&GROUP, true, 1));
+        assert!(!delete_offers_revoke(&ChatKind::BasicGroup, true, 1));
+    }
+
+    #[test]
+    fn auto_delete_is_everyones_in_a_private_chat_and_an_admins_in_a_group() {
+        assert!(can_change_auto_delete(&private(), None, false));
+        // Saved Messages: there is no one else for a timer to apply to.
+        assert!(!can_change_auto_delete(&private(), None, true));
+        assert!(can_change_auto_delete(
+            &ChatKind::Secret {
+                user_id: 7,
+                secret_chat_id: 1
+            },
+            None,
+            false
+        ));
+        assert!(!can_change_auto_delete(
+            &GROUP,
+            Some(ChatMemberStatus::Member),
+            false
+        ));
+        assert!(can_change_auto_delete(
+            &GROUP,
+            Some(ChatMemberStatus::Creator),
+            false
+        ));
+        assert!(can_change_auto_delete(
+            &CHANNEL,
+            Some(ChatMemberStatus::Administrator {
+                can_post_messages: false,
+                can_manage_video_chats: false,
+            }),
+            false
+        ));
+        assert!(!can_change_auto_delete(&ChatKind::BasicGroup, None, false));
     }
 
     #[test]
@@ -199,6 +332,22 @@ mod tests {
         assert_eq!(rights.restriction, Some(SendRestriction::ChannelReadOnly));
     }
 
+    #[test]
+    fn linked_discussions_can_send_without_joining_or_offer_the_required_join() {
+        assert_eq!(
+            discussion_member_status(ChatMemberStatus::Left, false),
+            ChatMemberStatus::Member
+        );
+        assert_eq!(
+            discussion_join(ChatMemberStatus::Left, true, false),
+            Some(DiscussionJoin::Join)
+        );
+        assert_eq!(
+            discussion_join(ChatMemberStatus::Left, true, true),
+            Some(DiscussionJoin::Request)
+        );
+    }
+
     /// The case that motivated this: a channel administrator without the post
     /// right is as read-only as any subscriber, even though "administrator"
     /// sounds like it should be enough.
@@ -209,6 +358,7 @@ mod tests {
             ChatPermissions::NONE,
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: false,
+                can_manage_video_chats: false,
             }),
         );
         assert!(!denied.text);
@@ -219,6 +369,7 @@ mod tests {
             ChatPermissions::NONE,
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: true,
+                can_manage_video_chats: false,
             }),
         );
         assert!(allowed.text && allowed.voice);
@@ -233,6 +384,7 @@ mod tests {
             ChatPermissions::NONE,
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: false,
+                can_manage_video_chats: false,
             }),
         );
         assert!(rights.text && rights.voice);
@@ -369,7 +521,8 @@ mod tests {
                 &CHANNEL,
                 allowed,
                 Some(ChatMemberStatus::Administrator {
-                    can_post_messages: true
+                    can_post_messages: true,
+                    can_manage_video_chats: false,
                 }),
                 PrivatePeer::default(),
             )
@@ -402,7 +555,10 @@ mod tests {
         );
         assert!(
             !attach_rights(
-                &ChatKind::Secret { user_id: 7 },
+                &ChatKind::Secret {
+                    user_id: 7,
+                    secret_chat_id: 1
+                },
                 allowed,
                 None,
                 PrivatePeer::default(),
