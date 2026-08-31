@@ -17,12 +17,14 @@ mod chat_list;
 mod chat_profile;
 mod chat_search;
 mod chat_view;
+mod emoji;
 mod focus;
 mod forward;
 mod group_calls;
 mod media;
 mod menu;
 mod message_text;
+mod mpv;
 mod notifications;
 mod payment;
 mod poll;
@@ -32,6 +34,8 @@ mod secret;
 mod settings;
 mod sounds;
 mod voice;
+
+use std::rc::Rc;
 
 use gtk::prelude::*;
 use tg_core::config::{data_dir, ApiCredentials};
@@ -72,12 +76,30 @@ fn main() -> glib::ExitCode {
     let accounts = accounts::AccountManager::new(credentials, base);
 
     let app = adw::Application::builder().application_id(APP_ID).build();
+    let shutdown_accounts = Rc::clone(&accounts);
     app.connect_activate(move |app| {
+        // A second launch of an already-running Lingram activates the primary
+        // instance instead of starting its own. Building another window there
+        // would give the screen reader two identical, equally live
+        // accessibility trees for one account; raise the existing one.
+        // `windows()` rather than `active_window()`: the latter answers with
+        // the most recently *focused* window, and a shell that has never
+        // taken focus is still a shell.
+        if let Some(window) = app.windows().first() {
+            window.present();
+            return;
+        }
         // Preferences are per-process, loaded once the GTK main context
         // exists so listeners can touch widgets.
         let prefs = prefs::Prefs::load(data_dir());
         accounts.start();
         app::build_window(app, &accounts, &prefs);
+    });
+    app.connect_shutdown(move |_| {
+        // Each shell stops native media first; the manager then closes every
+        // TDLib client before the receive and Tokio worker threads are joined.
+        shutdown_accounts.shutdown();
+        tg_core::shutdown();
     });
     // GTK consumes no CLI arguments here.
     app.run_with_args::<&str>(&[])

@@ -12,7 +12,10 @@ use super::{action_row, category, Category, Ctx};
 use crate::announcer::Class;
 
 pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
-    let row = category("Appearance", "Theme and message text size");
+    let row = category(
+        "Appearance",
+        "Theme, message text size, and where conversations open",
+    );
     let settings = ctx.prefs.get();
 
     let scheme_labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
@@ -58,6 +61,27 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         move |spin| {
             let value = spin.value();
             ctx.prefs.update(|settings| settings.font_scale = value);
+        }
+    ));
+
+    // Split view is here rather than under Accessibility because it is about
+    // where the conversation is drawn. What it buys is a keyboard promise: a
+    // window of its own is the only container Tab cannot leave, so nothing
+    // outside the conversation is reachable until Escape closes it.
+    let split_view = adw::SwitchRow::builder()
+        .title("Split view: conversations in their own window")
+        .subtitle(
+            "Opening a chat opens a separate window holding only that conversation; Tab stays inside it and Escape closes it and returns to the chat list",
+        )
+        .active(settings.split_view)
+        .build();
+    row.add_row(&split_view);
+    split_view.connect_active_notify(clone!(
+        #[strong]
+        ctx,
+        move |switch| {
+            let on = switch.is_active();
+            ctx.prefs.update(|settings| settings.split_view = on);
         }
     ));
 

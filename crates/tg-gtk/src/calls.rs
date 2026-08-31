@@ -5,7 +5,7 @@
 //! sounds for ringing/connecting/busy/end/failure. Screen sharing is
 //! deliberately absent.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ use crate::call_native::{
 use crate::prefs::Prefs;
 use crate::sounds::{CallEffect, CallSounds};
 
+/// Notified when this coordinator takes or releases a call.
+type BusyListener = Rc<dyn Fn(bool)>;
+
 pub struct Coordinator {
     inner: Rc<Inner>,
 }
@@ -37,10 +40,16 @@ struct Inner {
     native: Result<NativeLibrary, String>,
     sounds: CallSounds,
     active: RefCell<Option<ActiveCall>>,
+    /// Mirror of `active.is_some()`, kept so a change can be reported once
+    /// rather than on every update that touches the call.
+    busy: Cell<bool>,
+    busy_listeners: RefCell<Vec<BusyListener>>,
     /// Outgoing requests canceled before `createCall` returned an id.
     canceled_outgoing: RefCell<std::collections::HashSet<UserId>>,
     window: RefCell<Option<CallWindow>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// Whether the native-engine drain timer is currently installed.
+    polling: Cell<bool>,
 }
 
 struct ActiveCall {
@@ -131,16 +140,33 @@ impl Coordinator {
                 native,
                 sounds: CallSounds::new(audio),
                 active: RefCell::new(None),
+                busy: Cell::new(false),
+                busy_listeners: RefCell::new(Vec::new()),
                 canceled_outgoing: RefCell::new(std::collections::HashSet::new()),
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
+                polling: Cell::new(false),
             }),
         });
         coordinator.subscribe();
         coordinator.follow_audio_devices(audio);
-        coordinator.poll_native();
         coordinator.install_main_window_shortcut();
         coordinator
+    }
+
+    /// Stops native media and callback polling before application-wide TDLib
+    /// and runtime teardown begins.
+    pub fn shutdown(&self) {
+        if let Some(task) = self.inner.events_task.borrow_mut().take() {
+            task.abort();
+        }
+        self.inner.sounds.stop();
+        let active = self.inner.active.borrow_mut().take();
+        drop(active);
+        self.notify_busy();
+        if let Some(window) = self.inner.window.borrow_mut().take() {
+            window.window.close();
+        }
     }
 
     /// Keeps a call on the device the application is set to, for as long as
@@ -246,6 +272,39 @@ impl Coordinator {
         active.applied_speaker = speaker;
     }
 
+    /// Whether this coordinator is holding a call right now.
+    pub fn is_busy(&self) -> bool {
+        self.inner.active.borrow().is_some()
+    }
+
+    /// Reports the start and end of a call. Runs once immediately, so a
+    /// listener has a single code path for "apply the call state".
+    ///
+    /// The conversation header uses it to take its call controls away for the
+    /// duration: only one call runs at a time, so a second Start button would
+    /// be a control that cannot act.
+    pub fn connect_busy_changed(&self, listener: impl Fn(bool) + 'static) {
+        let listener: BusyListener = Rc::new(listener);
+        listener(self.is_busy());
+        self.inner.busy_listeners.borrow_mut().push(listener);
+    }
+
+    /// Fires the listeners when — and only when — the call state actually
+    /// changed. Called after every transition that creates or drops the
+    /// active call.
+    fn notify_busy(&self) {
+        let busy = self.is_busy();
+        if self.inner.busy.replace(busy) == busy {
+            return;
+        }
+        // Clone before calling out: a listener rebuilds the conversation
+        // header, which reads this coordinator back.
+        let listeners = self.inner.busy_listeners.borrow().clone();
+        for listener in listeners {
+            listener(busy);
+        }
+    }
+
     pub fn native(&self) -> Option<NativeLibrary> {
         self.inner.native.as_ref().ok().cloned()
     }
@@ -270,6 +329,8 @@ impl Coordinator {
         self.inner.canceled_outgoing.borrow_mut().remove(&user_id);
         *self.inner.active.borrow_mut() =
             Some(ActiveCall::pending(user_id, is_video, &self.inner.prefs));
+        self.poll_native();
+        self.notify_busy();
         self.ensure_window(user_id, is_video);
         self.set_status(if is_video {
             "Starting video call"
@@ -354,12 +415,20 @@ impl Coordinator {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(coordinator) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if coordinator.inner.active.borrow().is_none() {
+                return glib::Propagation::Proceed;
+            }
             if is_mute_shortcut(key, state) {
-                if let Some(coordinator) = weak.upgrade() {
-                    if coordinator.inner.active.borrow().is_some() {
-                        coordinator.toggle_mute();
-                        return glib::Propagation::Stop;
-                    }
+                coordinator.toggle_mute();
+                return glib::Propagation::Stop;
+            }
+            if is_call_window_shortcut(key, state) {
+                if let Some(window) = coordinator.inner.window.borrow().as_ref() {
+                    window.window.present();
+                    return glib::Propagation::Stop;
                 }
             }
             glib::Propagation::Proceed
@@ -413,6 +482,8 @@ impl Coordinator {
             return;
         } else {
             *self.inner.active.borrow_mut() = Some(ActiveCall::new(&call, &self.inner.prefs));
+            self.poll_native();
+            self.notify_busy();
         }
 
         {
@@ -552,12 +623,27 @@ impl Coordinator {
         }
     }
 
+    /// Starts draining the native engine on the main loop, if it is not
+    /// already being drained.
+    ///
+    /// This runs only while a call is in hand. The engine's callbacks arrive
+    /// on its own worker thread and are picked up here at frame rate, so an
+    /// always-on timer would wake the main loop thirty times a second — for
+    /// every account, for the whole life of the application — to find no
+    /// engine to read.
     fn poll_native(self: &Rc<Self>) {
+        if self.inner.polling.replace(true) {
+            return;
+        }
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(33), move || {
             let Some(coordinator) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if coordinator.inner.active.borrow().is_none() {
+                coordinator.inner.polling.set(false);
+                return glib::ControlFlow::Break;
+            }
             coordinator.poll_once();
             glib::ControlFlow::Continue
         });
@@ -869,6 +955,7 @@ impl Coordinator {
     fn close(&self) {
         self.inner.sounds.stop();
         self.inner.active.borrow_mut().take();
+        self.notify_busy();
         if let Some(window) = self.inner.window.borrow_mut().take() {
             window.window.close();
         }
@@ -1153,16 +1240,26 @@ impl CallWindow {
         keys.connect_key_pressed({
             let coordinator = coordinator.clone();
             move |_, key, _, state| {
+                let Some(coordinator) = coordinator.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 if is_mute_shortcut(key, state) {
-                    if let Some(coordinator) = coordinator.upgrade() {
-                        coordinator.toggle_mute();
-                        return glib::Propagation::Stop;
-                    }
+                    coordinator.toggle_mute();
+                    return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
             }
         });
         window.add_controller(keys);
+        if let Some(owner) = coordinator.upgrade() {
+            window.add_controller(escape_to_main_window(
+                &owner.inner.parent,
+                &owner.inner.announcer,
+            ));
+            // Call status is announced while the user is in this window, so
+            // it has to be announced *from* this window.
+            owner.inner.announcer.add_root(&window);
+        }
 
         Self {
             window,
@@ -1197,6 +1294,57 @@ impl CallWindow {
 pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
     matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M) && state.contains(modifiers)
+}
+
+/// Ctrl+Shift+C: the way back to the call window from the conversation.
+///
+/// A call runs in its own window precisely so the rest of the app stays
+/// usable during it, which means the keyboard has to be able to go both ways.
+/// Escape leaves the call window; this comes back to it. It is needed because
+/// the conversation header deliberately shows no call control while a call is
+/// running (`tg_core::call::call_controls`), so there is nothing there to
+///activate.
+pub(crate) fn is_call_window_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+    matches!(key, gtk::gdk::Key::c | gtk::gdk::Key::C) && state.contains(modifiers)
+}
+
+/// Escape in a call window: back to Lingram, with the call untouched.
+///
+/// Deliberately a **bubble**-phase controller, unlike the mute shortcut above
+/// it. Escape belongs to whatever is innermost — a device drop-down's popup,
+/// a participant menu — and only means "leave the call window" once nothing
+/// inside has claimed it. A capture-phase handler would take Escape away from
+/// an open combobox, which is the same class of bug as a role that lies about
+/// the keyboard.
+pub(crate) fn escape_to_main_window(
+    parent: &gtk::Window,
+    announcer: &Announcer,
+) -> gtk::EventControllerKey {
+    let keys = gtk::EventControllerKey::new();
+    let parent = parent.clone();
+    let announcer = announcer.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gtk::gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        return_to_main_window(&parent, &announcer);
+        glib::Propagation::Stop
+    });
+    keys
+}
+
+/// Presents the main window and says the call survived it.
+///
+/// The call is a window, not a mode — reading and answering messages during
+/// one is ordinary use. Escape here must therefore never be mistaken for
+/// hanging up, so it says what it did and what it did not do.
+pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer) {
+    parent.present();
+    announcer.announce(
+        Class::Info,
+        "Lingram. The call is still running in its own window; Control Shift C returns to it",
+    );
 }
 
 pub(crate) fn device_choice(
@@ -1303,6 +1451,21 @@ fn i420_to_rgba(frame: &VideoFrame) -> Option<(u16, u16, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    /// The two window-crossing keys must stay distinct: one mutes, the other
+    /// walks between the call and the conversation.
+    #[test]
+    fn returning_to_the_call_window_has_its_own_shortcut() {
+        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+        assert!(is_call_window_shortcut(gtk::gdk::Key::c, both));
+        assert!(is_call_window_shortcut(gtk::gdk::Key::C, both));
+        assert!(!is_call_window_shortcut(
+            gtk::gdk::Key::c,
+            gtk::gdk::ModifierType::CONTROL_MASK
+        ));
+        assert!(!is_call_window_shortcut(gtk::gdk::Key::m, both));
+        assert!(!is_mute_shortcut(gtk::gdk::Key::c, both));
+    }
+
     #[test]
     fn i420_frame_is_copied_to_opaque_rgba() {
         let frame = VideoFrame {
@@ -1338,5 +1501,88 @@ mod tests {
             gtk::gdk::Key::m,
             gtk::gdk::ModifierType::CONTROL_MASK
         ));
+    }
+
+    /// CPU consumed by this process so far, user plus system.
+    fn cpu_time() -> Duration {
+        // SAFETY: `getrusage` writes only into `usage`, which is a valid,
+        // fully-initialized `libc::rusage` for the duration of the call.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return Duration::ZERO;
+        }
+        let seconds = |t: libc::timeval| {
+            Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+        };
+        seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    }
+
+    /// Runs the main loop for `window` with `timers` no-op poll callbacks
+    /// installed, and reports the CPU it cost.
+    fn idle_cost(timers: &[u64], window: Duration) -> Duration {
+        // The thread-default context, which is what `timeout_add_local`
+        // attaches to and what the application itself runs on.
+        let context = glib::MainContext::default();
+        let _guard = context.acquire().expect("main context");
+
+        let mut sources = Vec::new();
+        for &interval in timers {
+            // What an always-on `poll_native` did on a coordinator holding no
+            // call: upgrade the weak handle, find no active call, return.
+            let active: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
+            let weak = Rc::downgrade(&active);
+            std::mem::forget(active);
+            sources.push(glib::timeout_add_local(
+                Duration::from_millis(interval),
+                move || match weak.upgrade() {
+                    Some(active) => {
+                        let _ = active.borrow().is_some();
+                        glib::ControlFlow::Continue
+                    }
+                    None => glib::ControlFlow::Break,
+                },
+            ));
+        }
+
+        let done = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&done);
+        glib::timeout_add_local_once(window, move || flag.set(true));
+
+        let before = cpu_time();
+        // Blocking iteration: with no polling timers installed this sleeps
+        // through the whole window, which is the point of the comparison.
+        while !done.get() {
+            context.iteration(true);
+        }
+        let cost = cpu_time().saturating_sub(before);
+
+        for source in sources {
+            source.remove();
+        }
+        cost
+    }
+
+    #[test]
+    #[ignore = "measurement: idle CPU cost of always-on native-callback polling"]
+    fn measure_idle_call_polling() {
+        // One private-call and one video-chat coordinator per account, at the
+        // four-account cap: the timers an idle application used to run.
+        const ACCOUNTS: usize = 4;
+        let window = Duration::from_secs(5);
+
+        let mut always_on = Vec::new();
+        for _ in 0..ACCOUNTS {
+            always_on.push(33);
+            always_on.push(50);
+        }
+
+        let idle = idle_cost(&[], window);
+        let polling = idle_cost(&always_on, window);
+
+        eprintln!("idle main loop, {window:?}, no polling timers: {idle:?} CPU");
+        eprintln!(
+            "idle main loop, {window:?}, {} polling timers: {polling:?} CPU",
+            always_on.len()
+        );
     }
 }

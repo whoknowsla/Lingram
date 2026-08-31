@@ -88,6 +88,20 @@ def node_path(node) -> str:
     return " > ".join(reversed(parts))
 
 
+def inside_named_composite_control(node) -> bool:
+    """GTK may expose unnamed implementation panels inside one named control."""
+    current = node.get_parent()
+    for _ in range(8):
+        if current is None:
+            return False
+        role = current.get_role_name() or ""
+        name = current.get_name() or ""
+        if role in ("combo box", "toggle button") and name.strip():
+            return True
+        current = current.get_parent()
+    return False
+
+
 def assert_tree(root) -> None:
     nodes = list(walk(root))
     if len(nodes) > 220:
@@ -97,7 +111,11 @@ def assert_tree(root) -> None:
     for node in nodes:
         name = node.get_name() or ""
         by_name.setdefault(name, []).append(node)
-        if state(node, Atspi.StateType.FOCUSABLE) and not name.strip():
+        if (
+            state(node, Atspi.StateType.FOCUSABLE)
+            and not name.strip()
+            and not inside_named_composite_control(node)
+        ):
             named_descendants = [
                 (descendant.get_role_name(), descendant.get_name())
                 for descendant in walk(node)
@@ -124,6 +142,14 @@ def assert_tree(root) -> None:
         "Cardholder name",
         "Billing country code",
         "Billing postal code",
+        "Pause video",
+        "Video position",
+        "Pause audio",
+        "Audio position",
+        "Playback speed",
+        "Open in your media player",
+        "Attach",
+        "Emoji picker",
         "Message",
     ]
     missing = [name for name in required if name not in by_name]
@@ -133,6 +159,8 @@ def assert_tree(root) -> None:
             f"required accessible nodes are missing: {missing}; "
             f"available names: {available}"
         )
+    if "Background account control" in by_name:
+        raise AssertionError("the inactive account surface leaked into the AT-SPI tree")
 
     # Each complete row narration must be one node. A duplicate means a
     # decorative visual label leaked out of Presentation and Orca will repeat.
@@ -171,11 +199,29 @@ def assert_tree(root) -> None:
     search_description = by_name["Search messages"][0].get_description() or ""
     if "Ctrl+F" not in search_description:
         raise AssertionError("message search does not expose Ctrl+F")
+    emoji_description = by_name["Emoji picker"][0].get_description() or ""
+    if (
+        "Control Shift E" not in emoji_description
+        or "Control Left" not in emoji_description
+        or "Control Right" not in emoji_description
+    ):
+        raise AssertionError("emoji picker does not expose its category shortcuts")
     comments_description = by_name[
         "News Channel, 10:17, Release notes, Leave a comment"
     ][0].get_description() or ""
     if "Press C" not in comments_description or "Open comments" not in comments_description:
         raise AssertionError("channel post does not expose its comments keyboard action")
+    for name in ("Video position", "Audio position"):
+        description = by_name[name][0].get_description() or ""
+        if "Left and Right" not in description or "Space" not in description:
+            raise AssertionError(f"{name} does not expose playback shortcuts")
+    for name in ("Pause video", "Pause audio"):
+        description = by_name[name][0].get_description() or ""
+        if "Space" not in description or "Escape" not in description:
+            raise AssertionError(f"{name} does not expose player shortcuts")
+    speed_controls = [node for node in nodes if node.get_role_name() == "combo box"]
+    if not speed_controls:
+        raise AssertionError("media playback speed is not exposed as a combo box")
 
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 

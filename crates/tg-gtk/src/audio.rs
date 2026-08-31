@@ -9,8 +9,9 @@
 //! * calls, through NTgCalls' own device list (`call_native.rs`),
 //! * voice-message playback and recording, and the cues (`voice.rs`,
 //!   `sounds.rs`), by building the sink or source element themselves,
-//! * the video window, which runs on `GtkMediaFile` and exposes no device
-//!   API at all — see `route_foreign_streams`.
+//! * libmpv music/video playback, through its PulseAudio/ALSA device name,
+//! * the GStreamer video fallback, which runs on `GtkMediaFile` and exposes
+//!   no device API at all — see `route_foreign_streams`.
 //!
 //! The identifier stored in settings is the platform's own: a PulseAudio node
 //! name, or an ALSA PCM where there is no sound server. That is deliberately
@@ -32,8 +33,8 @@ use tg_core::settings::DevicePreference;
 use crate::prefs::Prefs;
 
 /// How long to keep looking for a stream the app did not open itself. GTK
-/// creates the video window's PulseAudio stream well after `play()` returns,
-/// and how long "well after" is depends on how long the decoder takes.
+/// creates the fallback video stream well after `play()` returns, and how
+/// long "well after" is depends on how long the decoder takes.
 const ROUTING_ATTEMPTS: [u64; 4] = [150, 400, 900, 1800];
 
 /// How long to let the system's device list stop moving before reading it.
@@ -187,6 +188,20 @@ impl Audio {
         }
     }
 
+    /// The selected output in libmpv's `audio-device` syntax. `None` means
+    /// follow the system default, including when a saved device disappeared.
+    pub fn mpv_output(&self) -> Option<String> {
+        let preference = self.preference(Direction::Output);
+        if preference.follows_system() {
+            return None;
+        }
+        let devices = self.inner.devices.borrow();
+        let device = devices
+            .iter()
+            .find(|device| device.direction == Direction::Output && device.id == preference.id)?;
+        mpv_device_name(element_factory(device).as_deref(), &device.id)
+    }
+
     fn element(&self, direction: Direction) -> Option<gst::Element> {
         let preference = self.preference(direction);
         if preference.follows_system() {
@@ -219,8 +234,8 @@ impl Audio {
     /// speaker.
     ///
     /// Every pipeline the app builds itself is pointed at the device directly,
-    /// which is exact and takes effect on the first sample. The video window
-    /// is not one of those: it runs on `GtkMediaFile`, whose pipeline is
+    /// which is exact and takes effect on the first sample. The GStreamer
+    /// video fallback is not one of those: it runs on `GtkMediaFile`, whose pipeline is
     /// private to GTK — there is no property, no signal and no environment
     /// variable that selects its output device (`PULSE_SINK` is not read by
     /// libpulse; that was checked, not assumed). Asking the sound server to
@@ -417,6 +432,14 @@ fn element_factory(device: &AudioDevice) -> Option<String> {
     Some(factory.name().to_string())
 }
 
+fn mpv_device_name(factory: Option<&str>, id: &str) -> Option<String> {
+    match factory {
+        Some("pulsesink") => Some(format!("pulse/{id}")),
+        Some("alsasink") => Some(format!("alsa/{id}")),
+        _ => None,
+    }
+}
+
 /// Asks the sound server to move every playback stream this process owns onto
 /// `sink`. Returns true once at least one stream was moved, which is the
 /// signal to stop looking.
@@ -507,6 +530,20 @@ mod tests {
     fn unreadable_stream_listings_move_nothing() {
         assert!(own_stream_indexes("not json", "77").is_empty());
         assert!(own_stream_indexes("[]", "77").is_empty());
+    }
+
+    #[test]
+    fn libmpv_device_names_follow_the_selected_backend() {
+        assert_eq!(
+            mpv_device_name(Some("pulsesink"), "bluez_output.headset"),
+            Some("pulse/bluez_output.headset".to_owned())
+        );
+        assert_eq!(
+            mpv_device_name(Some("alsasink"), "hw:2,0"),
+            Some("alsa/hw:2,0".to_owned())
+        );
+        assert_eq!(mpv_device_name(Some("pipewiresink"), "42"), None);
+        assert_eq!(mpv_device_name(None, "default"), None);
     }
 
     #[test]

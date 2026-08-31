@@ -53,22 +53,7 @@ impl Row {
 }
 
 /// Local calendar day for a unix timestamp, using the process time zone.
-pub fn local_day(unix: i64) -> i64 {
-    let offset = local_utc_offset_secs(unix);
-    (unix + offset).div_euclid(86400)
-}
-
-fn local_utc_offset_secs(unix: i64) -> i64 {
-    // libc::localtime_r is the canonical answer without a chrono dependency.
-    let t = unix as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
-    if ok {
-        tm.tm_gmtoff
-    } else {
-        0
-    }
-}
+pub use crate::localtime::local_day;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadDirection {
@@ -108,7 +93,7 @@ impl HistoryWindow {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.message_count() == 0
+        !self.rows.iter().any(|r| r.message().is_some())
     }
 
     pub fn first_message_id(&self) -> Option<MessageId> {

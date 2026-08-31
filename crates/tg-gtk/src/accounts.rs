@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tg_core::accounts::{AccountRecord, Registry};
+use tg_core::accounts::{closed_is_sign_out, AccountRecord, ClientClosed, Registry};
 use tg_core::config::ApiCredentials;
 use tg_core::types::AuthState;
 use tg_core::Session;
@@ -32,15 +32,18 @@ pub struct AccountManager {
     /// signing out.
     closing: RefCell<HashSet<u32>>,
     started: Cell<bool>,
+    shutting_down: Cell<bool>,
     // `Rc` rather than `Box` so a notification can clone the list, drop the
     // borrow, and only then call out — a listener rebuilding the menu reads
     // the registry back, and a live `RefCell` borrow would panic.
     list_changed: RefCell<Vec<ListListener>>,
     session_replaced: RefCell<Vec<SessionListener>>,
+    shutdown: RefCell<Vec<ShutdownListener>>,
 }
 
 type ListListener = Rc<dyn Fn()>;
 type SessionListener = Rc<dyn Fn(u32)>;
+type ShutdownListener = Rc<dyn Fn()>;
 
 impl AccountManager {
     pub fn new(credentials: ApiCredentials, data_dir: PathBuf) -> Rc<AccountManager> {
@@ -52,8 +55,10 @@ impl AccountManager {
             sessions: RefCell::new(HashMap::new()),
             closing: RefCell::new(HashSet::new()),
             started: Cell::new(false),
+            shutting_down: Cell::new(false),
             list_changed: RefCell::new(Vec::new()),
             session_replaced: RefCell::new(Vec::new()),
+            shutdown: RefCell::new(Vec::new()),
         })
     }
 
@@ -66,6 +71,38 @@ impl AccountManager {
         for id in self.ids() {
             self.session(id);
         }
+    }
+
+    /// Closes every TDLib client and waits for its final authorization state.
+    ///
+    /// This is synchronous because `GApplication::shutdown` is the last
+    /// reliable point at which the GTK main thread can coordinate process
+    /// teardown. The actual close work runs concurrently on tg-core; this
+    /// thread only waits for those already-running tasks to finish.
+    pub fn shutdown(&self) {
+        if self.shutting_down.replace(true) {
+            return;
+        }
+        let listeners = self.shutdown.borrow().clone();
+        for listener in listeners {
+            listener();
+        }
+        if !self.started.replace(false) {
+            return;
+        }
+        let closes: Vec<_> = self
+            .sessions
+            .borrow()
+            .values()
+            .map(|session| session.close())
+            .collect();
+        tg_core::runtime().block_on(async move {
+            for close in closes {
+                close.await;
+            }
+        });
+        self.sessions.borrow_mut().clear();
+        self.closing.borrow_mut().clear();
     }
 
     // -- Reading -----------------------------------------------------------
@@ -195,6 +232,12 @@ impl AccountManager {
         self.session_replaced.borrow_mut().push(Rc::new(f));
     }
 
+    /// Registers UI/native cleanup which must run before account clients are
+    /// closed. Weak captures are expected so the manager does not own shells.
+    pub fn connect_shutdown(&self, f: impl Fn() + 'static) {
+        self.shutdown.borrow_mut().push(Rc::new(f));
+    }
+
     fn notify_list(&self) {
         let listeners: Vec<Rc<dyn Fn()>> = self.list_changed.borrow().clone();
         for listener in listeners {
@@ -213,6 +256,12 @@ impl AccountManager {
 
     /// Follows one account's authorization state for as long as its session
     /// lives: caches who signed in, and reacts to a sign-out.
+    ///
+    /// The sign-out arm is the dangerous one — it removes the account and
+    /// deletes its TDLib database — so it is gated on
+    /// `tg_core::accounts::closed_is_sign_out` rather than on `Closed`
+    /// itself. Reading every `Closed` as a sign-out is what silently deleted
+    /// second accounts at shutdown.
     fn watch(self: &Rc<Self>, id: u32, session: &Arc<Session>) {
         let manager = Rc::downgrade(self);
         let session = Arc::clone(session);
@@ -226,9 +275,16 @@ impl AccountManager {
                 match state {
                     AuthState::Ready => manager.cache_identity(id, &session).await,
                     AuthState::Closed => {
-                        // Expected while this type is closing the client for
-                        // a removal; otherwise the user signed out.
-                        if !manager.closing.borrow().contains(&id) {
+                        // `Closed` alone says nothing: a sign-out, a client
+                        // this type is retiring and the application stopping
+                        // all end here. Forgetting an account deletes its
+                        // database, so the decision is made from the
+                        // surrounding facts, never from the state.
+                        if closed_is_sign_out(ClientClosed {
+                            app_shutting_down: manager.shutting_down.get(),
+                            deliberately_closing: manager.closing.borrow().contains(&id),
+                            logged_out: session.logged_out(),
+                        }) {
                             manager.handle_signed_out(id);
                         }
                         return;

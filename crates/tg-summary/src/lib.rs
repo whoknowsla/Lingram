@@ -102,6 +102,153 @@ pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String 
     }
 }
 
+/// One standard emoji category shared by every front end. The grouping and
+/// names follow Unigram's `Common/Emoticon.cs` and English resources; keeping
+/// them above the widget layer prevents the GTK and future front ends from
+/// quietly offering different pickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmojiCategory {
+    pub name: &'static str,
+    pub emoji: &'static [&'static str],
+}
+
+/// Standard Unicode emoji categories shown by the message composer picker.
+/// Custom Telegram emoji are deliberately separate: inserting one requires a
+/// formatted-text entity rather than an ordinary Unicode string.
+pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
+    EmojiCategory {
+        name: "Emoji & People",
+        emoji: &[
+            "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌",
+            "😍", "🥰", "😘", "😋", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🥳", "😏", "😒", "😞",
+            "😢", "😭", "😡", "🤯", "😴", "🤗", "🤔", "🤭", "🤫", "🙄", "👍", "👎", "👏", "🙌",
+            "👋", "🤝", "🙏", "💪", "❤️", "💔",
+        ],
+    },
+    EmojiCategory {
+        name: "Animals and nature",
+        emoji: &[
+            "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸",
+            "🐵", "🙈", "🙉", "🙊", "🐔", "🐧", "🐦", "🐤", "🦄", "🐝", "🦋", "🐌", "🐞", "🐢",
+            "🐍", "🦎", "🐙", "🦀", "🐬", "🐳", "🌵", "🌲", "🌳", "🌴", "🌱", "🌿", "☘️", "🍀",
+            "🌸", "🌹", "🌻", "🌞", "⭐", "🌈",
+        ],
+    },
+    EmojiCategory {
+        name: "Food and drink",
+        emoji: &[
+            "🍏", "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🫐", "🍈", "🍒", "🍑", "🥭",
+            "🍍", "🥥", "🥝", "🍅", "🥑", "🥦", "🥕", "🌽", "🌶️", "🍄", "🍞", "🥐", "🥨", "🧀",
+            "🥚", "🍳", "🥞", "🥓", "🍔", "🍟", "🍕", "🌭", "🌮", "🍿", "🍣", "🍚", "🍜", "🍦",
+            "🍩", "🍪", "🎂", "☕", "🍺", "🥤",
+        ],
+    },
+    EmojiCategory {
+        name: "Activity",
+        emoji: &[
+            "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉", "🥏", "🎱", "🏓", "🏸", "🏒", "🏑",
+            "🥍", "🏏", "⛳", "🏹", "🎣", "🥊", "🥋", "⛸️", "🎿", "🏂", "🏋️", "🤼", "🤸", "⛹️",
+            "🤺", "🤾", "🏌️", "🏇", "🧘", "🏄", "🏊", "🚴", "🏆", "🥇", "🥈", "🥉", "🎨", "🎭",
+            "🎬", "🎤", "🎧", "🎮", "🎯", "🎲",
+        ],
+    },
+    EmojiCategory {
+        name: "Travel and places",
+        emoji: &[
+            "🚗", "🚕", "🚌", "🚎", "🏎️", "🚓", "🚑", "🚒", "🚚", "🚜", "🛵", "🚲", "🚂", "🚆",
+            "🚇", "🚊", "✈️", "🚀", "🚁", "⛵", "🚢", "⚓", "⛽", "🚦", "🗺️", "🗿", "🗽", "🗼",
+            "🏰", "🏯", "🎡", "🎢", "⛲", "🏖️", "🏝️", "🏜️", "🌋", "⛰️", "🏕️", "🏠", "🏢", "🏥",
+            "🏦", "🏨", "⛪", "🌅", "🌃", "🌌",
+        ],
+    },
+    EmojiCategory {
+        name: "Objects",
+        emoji: &[
+            "⌚", "📱", "💻", "⌨️", "🖥️", "🖨️", "🕹️", "💾", "📷", "🎥", "☎️", "📺", "📻", "🎙️",
+            "⏰", "⌛", "🔋", "🔌", "💡", "🔦", "💰", "💳", "💎", "🔧", "🔨", "⚙️", "🧲", "🔫",
+            "💣", "🔪", "🛡️", "🔮", "💊", "💉", "🧬", "🔑", "🚪", "🛏️", "🧸", "🎁", "🎈", "✉️",
+            "📦", "📚", "📎", "✂️", "✏️", "🔍",
+        ],
+    },
+    EmojiCategory {
+        name: "Symbols",
+        emoji: &[
+            "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔", "❣️", "💕", "💯", "💢",
+            "💥", "💫", "💦", "💨", "🕊️", "✅", "❌", "⭕", "❗", "❓", "⚠️", "♻️", "🔱", "🔰",
+            "☑️", "✔️", "➕", "➖", "➗", "✖️", "♾️", "‼️", "▶️", "⏸️", "⏹️", "⏺️", "⬆️", "⬇️",
+            "⬅️", "➡️", "🔄", "🔀", "🎵", "🔔",
+        ],
+    },
+    EmojiCategory {
+        name: "Flags",
+        emoji: &[
+            "🏳️",
+            "🏴",
+            "🏁",
+            "🚩",
+            "🏳️‍🌈",
+            "🏳️‍⚧️",
+            "🇺🇳",
+            "🇹🇷",
+            "🇺🇸",
+            "🇬🇧",
+            "🇩🇪",
+            "🇫🇷",
+            "🇮🇹",
+            "🇪🇸",
+            "🇵🇹",
+            "🇳🇱",
+            "🇧🇪",
+            "🇨🇭",
+            "🇦🇹",
+            "🇵🇱",
+            "🇺🇦",
+            "🇬🇷",
+            "🇸🇪",
+            "🇳🇴",
+            "🇩🇰",
+            "🇫🇮",
+            "🇮🇪",
+            "🇨🇿",
+            "🇷🇴",
+            "🇧🇬",
+            "🇭🇺",
+            "🇭🇷",
+            "🇷🇸",
+            "🇬🇪",
+            "🇦🇿",
+            "🇰🇿",
+            "🇨🇦",
+            "🇲🇽",
+            "🇧🇷",
+            "🇦🇷",
+            "🇯🇵",
+            "🇰🇷",
+            "🇨🇳",
+            "🇮🇳",
+            "🇮🇩",
+            "🇦🇺",
+            "🇳🇿",
+            "🇿🇦",
+        ],
+    },
+];
+
+/// Moves between emoji categories with wrapping. `delta` is normally -1 or
+/// 1 for Ctrl+Left and Ctrl+Right, but accepting any value keeps the rule
+/// independently testable.
+pub fn step_emoji_category(current: usize, delta: isize) -> usize {
+    let len = EMOJI_CATEGORIES.len() as isize;
+    (current as isize + delta).rem_euclid(len) as usize
+}
+
+/// Announcement emitted when Ctrl+Left/Right changes the picker category.
+/// The category comes first so rapid navigation remains easy to scan by ear.
+pub fn emoji_category_announcement(index: usize) -> String {
+    let category = &EMOJI_CATEGORIES[index % EMOJI_CATEGORIES.len()];
+    format!("{}, {} emoji", category.name, category.emoji.len())
+}
+
 /// Channel-post discussion entry, following Unigram's zero/non-zero wording.
 pub fn comments_label(reply_count: i64) -> String {
     match reply_count.max(0) {
@@ -966,12 +1113,7 @@ fn format_clock(unix: i64) -> String {
 }
 
 fn local_hm(unix: i64) -> (i64, i64) {
-    let t = unix as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm).is_null() } {
-        return (0, 0);
-    }
-    (i64::from(tm.tm_hour), i64::from(tm.tm_min))
+    tg_core::localtime::local_time(unix).map_or((0, 0), |local| (local.hour, local.minute))
 }
 
 const MONTHS: [&str; 12] = [
@@ -990,28 +1132,29 @@ const MONTHS: [&str; 12] = [
 ];
 
 fn format_day(day: i64) -> String {
-    // Reconstruct the calendar date from the local day ordinal via libc.
-    let midday = day * 86400 + 12 * 3600;
-    let t = midday as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm).is_null() } {
+    // Name the calendar date from the local day ordinal. Noon rather than
+    // midnight, which a daylight-saving jump can move onto the day before.
+    let Some(local) = tg_core::localtime::local_time(tg_core::localtime::midday_of(day)) else {
         return String::new();
-    }
-    let month = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("");
-    format!("{} {} {}", tm.tm_mday, month, 1900 + tm.tm_year)
+    };
+    let month = MONTHS.get(local.month as usize - 1).copied().unwrap_or("");
+    format!("{} {} {}", local.day, month, local.year)
 }
 
 fn trim_preview(text: &str, max_chars: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| if c == '\n' { ' ' } else { c })
-        .collect();
-    if flat.chars().count() <= max_chars {
-        flat
-    } else {
-        let cut: String = flat.chars().take(max_chars).collect();
-        format!("{cut}…")
+    // A channel post can be thousands of characters and this runs for every
+    // visible chat row, so it copies once and stops one character past the
+    // limit rather than flattening, counting and re-collecting the whole
+    // string three times over.
+    let mut preview = String::with_capacity(text.len().min(max_chars * 4 + 4));
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(max_chars) {
+        preview.push(if c == '\n' { ' ' } else { c });
     }
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
 }
 
 /// True for private chats whose interlocutor kind means "Bot" in narration.
@@ -1413,6 +1556,31 @@ pub fn group_call_ended_announcement(reason: GroupCallEnd) -> &'static str {
 mod tests {
     use super::*;
     use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
+
+    #[test]
+    fn emoji_categories_match_unigrams_eight_named_groups() {
+        assert_eq!(EMOJI_CATEGORIES.len(), 8);
+        assert_eq!(EMOJI_CATEGORIES[0].name, "Emoji & People");
+        assert_eq!(EMOJI_CATEGORIES[7].name, "Flags");
+        assert!(EMOJI_CATEGORIES
+            .iter()
+            .all(|category| !category.emoji.is_empty()));
+    }
+
+    #[test]
+    fn emoji_category_keyboard_navigation_wraps() {
+        assert_eq!(step_emoji_category(0, -1), 7);
+        assert_eq!(step_emoji_category(7, 1), 0);
+        assert_eq!(step_emoji_category(2, 1), 3);
+    }
+
+    #[test]
+    fn emoji_category_switch_announcement_names_the_new_category() {
+        assert_eq!(
+            emoji_category_announcement(1),
+            "Animals and nature, 48 emoji"
+        );
+    }
 
     fn account(user_id: i64, name: &str, phone: &str) -> AccountRecord {
         AccountRecord {

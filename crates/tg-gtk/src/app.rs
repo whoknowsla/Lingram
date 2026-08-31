@@ -24,7 +24,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::gio;
 use tg_core::accounts::{AccountRecord, MAX_ACCOUNTS};
-use tg_core::interaction::EscapeAction;
+use tg_core::interaction::{ConversationHost, EscapeAction};
 use tg_core::types::{AuthState, ChatListKey, ConnectionState, NotificationItem};
 use tg_core::Session;
 
@@ -39,10 +39,33 @@ use crate::{
 struct SessionUi {
     root: gtk::Widget,
     chat_view: Rc<chat_view::ChatView>,
+    call_coordinator: Rc<calls::Coordinator>,
+    group_call_coordinator: Rc<group_calls::Coordinator>,
     chats_list: gtk::ListBox,
     /// The navigation menu model, refilled whenever the account list changes.
     navigation_menu: gio::Menu,
     open_chat: Rc<dyn Fn(tg_core::types::ChatId)>,
+    /// Split view's conversation window. Owned here because it is a second
+    /// toplevel: a surface that is discarded or an application that is
+    /// stopping has to take it with it, or it outlives its own widgets.
+    conversation_window: adw::Window,
+}
+
+impl SessionUi {
+    fn shutdown(&self) {
+        self.chat_view.flush();
+        self.call_coordinator.shutdown();
+        self.group_call_coordinator.shutdown();
+        self.close_conversation_window();
+    }
+
+    /// Destroys the split-view window. `hide_on_close` keeps an ordinary
+    /// close from destroying it, which is what makes it reusable — so the end
+    /// of the surface has to be explicit.
+    fn close_conversation_window(&self) {
+        self.conversation_window.set_visible(false);
+        self.conversation_window.destroy();
+    }
 }
 
 /// The account shell: owns the window and decides which account's surface is
@@ -56,7 +79,10 @@ struct Shell {
     /// the device the user picks is the app's, not one account's.
     audio: crate::audio::Audio,
     accounts: Rc<AccountManager>,
-    content: adw::Bin,
+    /// Keeps every cached account surface parented so GTK never has to root
+    /// the same realized accessibility tree twice. Only the visible child is
+    /// mapped and exposed as the active account.
+    content: gtk::Stack,
     views: RefCell<HashMap<u32, Rc<SessionUi>>>,
     showing: Cell<Option<u32>>,
     notification_tasks: RefCell<HashMap<u32, glib::JoinHandle<()>>>,
@@ -75,7 +101,9 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     apply_appearance(prefs);
     let audio = crate::audio::Audio::new(prefs);
 
-    let content = adw::Bin::new();
+    let content = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::None)
+        .build();
     window.set_content(Some(&content));
 
     let shell = Rc::new(Shell {
@@ -132,6 +160,12 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
             if let Some(view) = shell.showing.get().and_then(|id| shell.view(id)) {
                 view.chat_view.flush();
             }
+            // A split-view conversation window is transient for this one but
+            // outlives it on its own; closing the shell has to take it too, or
+            // a conversation is left on screen with nothing behind it.
+            for view in shell.views.borrow().values() {
+                view.close_conversation_window();
+            }
             shell.accounts.set_online(false);
             glib::Propagation::Proceed
         });
@@ -139,6 +173,23 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     {
         let accounts = Rc::clone(accounts);
         window.connect_is_active_notify(move |w| accounts.set_online(w.is_active()));
+    }
+
+    // Native media must stop before TDLib, and TDLib must stop before its
+    // process-wide C++ destructors. Register the complete order here, where
+    // the shell and every per-account call coordinator are both available.
+    {
+        let shell = Rc::downgrade(&shell);
+        accounts.connect_shutdown(move || {
+            if let Some(shell) = shell.upgrade() {
+                for view in shell.views.borrow().values() {
+                    view.shutdown();
+                }
+                for (_, task) in shell.notification_tasks.borrow_mut().drain() {
+                    task.abort();
+                }
+            }
+        });
     }
 
     shell.show(accounts.active());
@@ -212,9 +263,8 @@ impl Shell {
 
     fn discard_view(&self, id: u32) {
         if let Some(view) = self.views.borrow_mut().remove(&id) {
-            if self.content.child().as_ref() == Some(&view.root) {
-                self.content.set_child(None::<&gtk::Widget>);
-            }
+            view.close_conversation_window();
+            self.content.remove(&view.root);
         }
     }
 
@@ -233,12 +283,14 @@ impl Shell {
             Some(view) => view,
             None => {
                 let view = Rc::new(build_session_ui(self, id, &session));
+                self.content
+                    .add_named(&view.root, Some(&format!("account-{id}")));
                 self.views.borrow_mut().insert(id, Rc::clone(&view));
                 view
             }
         };
 
-        self.content.set_child(Some(&view.root));
+        self.content.set_visible_child(&view.root);
         self.showing.set(Some(id));
         self.accounts.set_online(self.window.is_active());
         self.refresh_menus();
@@ -508,6 +560,34 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             group_call_coordinator.activate(chat_id, entry);
         });
     }
+
+    // One call at a time, of either kind: while either coordinator holds a
+    // call, the conversation header offers no way to start another. The two
+    // are combined here because "in a call" is a fact about the application,
+    // not about one coordinator (`tg_core::call::call_controls`).
+    {
+        let private = Rc::downgrade(&call_coordinator);
+        let group = Rc::downgrade(&group_call_coordinator);
+        let apply: Rc<dyn Fn()> = Rc::new({
+            let chat_view = Rc::downgrade(&chat_view);
+            move || {
+                let Some(chat_view) = chat_view.upgrade() else {
+                    return;
+                };
+                let busy = private.upgrade().is_some_and(|c| c.is_busy())
+                    || group.upgrade().is_some_and(|c| c.is_busy());
+                chat_view.set_call_in_progress(busy);
+            }
+        });
+        call_coordinator.connect_busy_changed({
+            let apply = Rc::clone(&apply);
+            move |_| apply()
+        });
+        group_call_coordinator.connect_busy_changed({
+            let apply = Rc::clone(&apply);
+            move |_| apply()
+        });
+    }
     let chats = Rc::new(chat_list::build(session, &announcer, &gtk_window));
 
     let connection_label = gtk::Label::builder()
@@ -595,19 +675,75 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         .build();
     split.set_show_content(false);
 
+    // -- Split view: the conversation in a window of its own ---------------
+    //
+    // The same conversation widget, hosted somewhere else. A separate window
+    // is a keyboard decision rather than a visual one: it is the only
+    // container GTK offers that Tab cannot walk out of, so the conversation's
+    // own controls are all focus can reach until Escape closes it. Which host
+    // is in use is `tg_core::interaction::ConversationHost`; the widget is
+    // moved only when that changes, never per chat, because reparenting a
+    // realized subtree makes GTK assign its accessibility roles again.
+    // Deliberately **not** an `ApplicationWindow`: a window added to the
+    // application keeps it alive until it is destroyed, and this one is only
+    // ever hidden. Closing Lingram would then quit nothing.
+    let conversation_window = adw::Window::builder()
+        .transient_for(window)
+        .hide_on_close(true)
+        .title("Conversation")
+        .default_width(760)
+        .default_height(700)
+        .build();
+    // Deliberately not modal: a modal conversation would also block the call
+    // window, and a call is the one thing that must stay reachable.
+    //
+    // Announcements have to be able to come from it too, or everything the
+    // conversation says would be emitted in the window the user just left.
+    announcer.add_root(&conversation_window);
+    let host = Rc::new(Cell::new(ConversationHost::Inline));
+
+    let place_conversation: Rc<dyn Fn(ConversationHost)> = Rc::new({
+        let page = conversation_page.clone();
+        let conversation_window = conversation_window.clone();
+        let root = chat_view.root.clone();
+        let split = split.clone();
+        move |host| match host {
+            ConversationHost::SeparateWindow => {
+                split.set_show_content(false);
+                split.set_content(None::<&adw::NavigationPage>);
+                page.set_child(None::<&gtk::Widget>);
+                conversation_window.set_content(Some(&root));
+            }
+            ConversationHost::Inline => {
+                conversation_window.set_visible(false);
+                conversation_window.set_content(None::<&gtk::Widget>);
+                page.set_child(Some(&root));
+            }
+        }
+    });
+
     // The conversation page is not attached at all until a chat is chosen.
     // This keeps its history, composer and recorder out of both the visual
-    // layout and the AT-SPI tree while the user is on the chat list.
+    // layout and the AT-SPI tree while the user is on the chat list. The
+    // separate window is hidden for the same reason.
     let split_weak = split.downgrade();
     let open_conversation: Rc<dyn Fn(tg_core::types::ChatId)> = Rc::new({
         let conversation_page = conversation_page.clone();
+        let conversation_window = conversation_window.clone();
         let chat_view = Rc::clone(&chat_view);
+        let host = Rc::clone(&host);
         move |chat_id| {
             let Some(split) = split_weak.upgrade() else {
                 return;
             };
-            split.set_content(Some(&conversation_page));
-            split.set_show_content(true);
+            let plan = tg_core::interaction::open_conversation(host.get());
+            if plan.attach_inline_page {
+                split.set_content(Some(&conversation_page));
+                split.set_show_content(true);
+            }
+            if plan.present_window {
+                conversation_window.present();
+            }
             chat_view.open(chat_id);
         }
     });
@@ -773,6 +909,20 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         }
     };
 
+    // Where Tab goes when it runs out of conversation.
+    //
+    // Inline that is the chat list, the next region of the same window. In
+    // split view the conversation is a window of its own and the chat list is
+    // in another one, where `grab_focus` would move a focus the user cannot
+    // see — so nothing outside is declared a neighbour and GTK cycles within
+    // the conversation window instead. That containment is the whole point of
+    // the preference.
+    let leave_conversation: Rc<dyn Fn() -> Option<gtk::Widget>> = Rc::new({
+        let host = Rc::clone(&host);
+        let visible = visible_sidebar_list.clone();
+        move || (!host.get().is_separate_window()).then(&visible)
+    });
+
     focus::ignore_horizontal_arrows(&chats.list);
 
     // The settings categories are a list, so they are one tab stop like every
@@ -822,8 +972,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             {
                 let chat_view = Rc::clone(&chat_view);
                 let entry = search.entry.clone();
+                let host = Rc::clone(&host);
+                // Split view keeps the two windows' focus cycles apart: the
+                // conversation is entered by opening a chat, not by tabbing
+                // into another window.
                 move || {
-                    Some(if chat_view.is_open() {
+                    Some(if chat_view.is_open() && !host.get().is_separate_window() {
                         chat_view.first_header_widget()
                     } else {
                         entry.clone().upcast()
@@ -841,14 +995,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &chat_view.history_widget(),
         {
             let chat_view = Rc::clone(&chat_view);
-            let visible = visible_sidebar_list.clone();
+            let leave = Rc::clone(&leave_conversation);
             move || {
                 chat_view
                     .reactions_focus_widget()
                     .or_else(|| chat_view.bot_focus_widget())
                     .or_else(|| chat_view.attach_button_widget())
+                    .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
-                    .or_else(|| Some(visible()))
+                    .or_else(|| leave())
             }
         },
         {
@@ -906,8 +1061,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             move || Some(chat_view.title_button_widget())
         },
         {
-            let visible = visible_sidebar_list.clone();
-            move || Some(visible())
+            let leave = Rc::clone(&leave_conversation);
+            move || leave()
         },
     );
     focus::make_single_tab_stop(
@@ -956,12 +1111,13 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &chat_view.bot_list_widget(),
         {
             let chat_view = Rc::clone(&chat_view);
-            let visible = visible_sidebar_list.clone();
+            let leave = Rc::clone(&leave_conversation);
             move || {
                 chat_view
                     .attach_button_widget()
+                    .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
-                    .or_else(|| Some(visible()))
+                    .or_else(|| leave())
             }
         },
         {
@@ -976,13 +1132,14 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &chat_view.reactions_list_widget(),
         {
             let chat_view = Rc::clone(&chat_view);
-            let visible = visible_sidebar_list.clone();
+            let leave = Rc::clone(&leave_conversation);
             move || {
                 chat_view
                     .bot_focus_widget()
                     .or_else(|| chat_view.attach_button_widget())
+                    .or_else(|| chat_view.emoji_button_widget())
                     .or_else(|| chat_view.composer_widget())
-                    .or_else(|| Some(visible()))
+                    .or_else(|| leave())
             }
         },
         {
@@ -1011,7 +1168,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         chats.connect_populated(move || {
             // A background account's list also fills in; it must never pull
             // focus out of the account the user is looking at.
-            if outer_for_focus.root().is_none() {
+            if !outer_for_focus.is_mapped() {
                 return;
             }
             let focused = gtk::prelude::GtkWindowExt::focus(&window_for_focus);
@@ -1035,24 +1192,40 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // Ctrl+F follows Unigram: when a conversation is open it searches that
     // conversation. Ctrl+K always reaches the chat-list/global search box;
     // with no conversation open Ctrl+F remains its familiar alias.
+    //
+    // Bound on both hosts: in split view the conversation is a window of its
+    // own, and a controller on the shell surface never sees a key pressed
+    // there.
     {
-        let controller = gtk::EventControllerKey::new();
-        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         let entry = search.entry.clone();
         let chat_view = Rc::clone(&chat_view);
-        controller.connect_key_pressed(move |_, key, _, state| {
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-            if ctrl && key == gtk::gdk::Key::f && chat_view.is_open() {
-                chat_view.open_message_search();
-                return glib::Propagation::Stop;
-            }
-            if ctrl && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::k) {
-                entry.grab_focus();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        outer.add_controller(controller);
+        let main_window = window.clone();
+        let handle: Rc<dyn Fn(gtk::gdk::Key, gtk::gdk::ModifierType) -> glib::Propagation> =
+            Rc::new(move |key, state| {
+                let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+                if ctrl && key == gtk::gdk::Key::f && chat_view.is_open() {
+                    chat_view.open_message_search();
+                    return glib::Propagation::Stop;
+                }
+                if ctrl && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::k) {
+                    // The search box lives in the shell window, so reaching it
+                    // from the conversation window is a move between windows.
+                    main_window.present();
+                    entry.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        for widget in [
+            outer.clone().upcast::<gtk::Widget>(),
+            conversation_window.clone().upcast(),
+        ] {
+            let controller = gtk::EventControllerKey::new();
+            controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let handle = Rc::clone(&handle);
+            controller.connect_key_pressed(move |_, key, _, state| handle(key, state));
+            widget.add_controller(controller);
+        }
     }
 
     // -- Escape ------------------------------------------------------------
@@ -1060,9 +1233,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // per-widget handler only fires when focus happens to sit on that widget.
     // The ladder itself is `tg_core::interaction::resolve_escape`; the shell
     // supplies the search state because Escape spans both surfaces.
+    //
+    // Bound on both hosts for the same reason Ctrl+F is: split view puts the
+    // conversation in a window this surface's controllers never see.
     {
-        let controller = gtk::EventControllerKey::new();
-        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         let chat_view = Rc::clone(&chat_view);
         let search = Rc::clone(&search);
         let window_for_focus: gtk::Window = window.clone().upcast();
@@ -1070,7 +1244,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let announcer = announcer.clone();
         let settings_for_escape = Rc::clone(&settings_view);
         let tabs_for_escape = tabs.clone();
-        controller.connect_key_pressed(move |_, key, _, _| {
+        let handle: Rc<dyn Fn(gtk::gdk::Key) -> glib::Propagation> = Rc::new(move |key| {
             if key != gtk::gdk::Key::Escape {
                 return glib::Propagation::Proceed;
             }
@@ -1103,20 +1277,126 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 }
             }
         });
-        outer.add_controller(controller);
+        for widget in [
+            outer.clone().upcast::<gtk::Widget>(),
+            conversation_window.clone().upcast(),
+        ] {
+            let controller = gtk::EventControllerKey::new();
+            controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let handle = Rc::clone(&handle);
+            controller.connect_key_pressed(move |_, key, _, _| handle(key));
+            widget.add_controller(controller);
+        }
     }
 
     // Escape at the composer closes the conversation and returns the user to
-    // the chat list, where focus lands on the row they came from.
+    // the chat list, where focus lands on the row they came from. In split
+    // view that also means leaving the conversation window, so the main
+    // window is presented first — a hidden window must never be left holding
+    // the keyboard.
     {
         let chats_list = chats.list.clone();
         let split = split.downgrade();
+        let conversation_window = conversation_window.clone();
+        let main_window = window.clone();
+        let host = Rc::clone(&host);
         chat_view.connect_close(move || {
-            if let Some(split) = split.upgrade() {
-                split.set_show_content(false);
-                split.set_content(None::<&adw::NavigationPage>);
+            let plan = tg_core::interaction::close_conversation(host.get());
+            if plan.detach_inline_page {
+                if let Some(split) = split.upgrade() {
+                    split.set_show_content(false);
+                    split.set_content(None::<&adw::NavigationPage>);
+                }
             }
-            focus::focus_list(&chats_list);
+            if plan.hide_window {
+                conversation_window.set_visible(false);
+                main_window.present();
+            }
+            if plan.focus_chat_list {
+                focus::focus_list(&chats_list);
+            }
+        });
+    }
+
+    // Closing the conversation window with the window manager means the same
+    // thing Escape does: close the conversation. `hide_on_close` keeps the
+    // window (and the widgets in it) alive to be shown again.
+    {
+        let chat_view = Rc::clone(&chat_view);
+        conversation_window.connect_close_request(move |_| {
+            if chat_view.is_open() {
+                chat_view.close();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // The window names the conversation in it: its title is what a screen
+    // reader reads when the window takes focus.
+    {
+        let conversation_window = conversation_window.clone();
+        chat_view.connect_title_changed(move |title| {
+            conversation_window.set_title(Some(if title.is_empty() {
+                "Conversation"
+            } else {
+                title
+            }));
+        });
+    }
+
+    // Presence and read receipts follow whichever of the two windows the user
+    // is in; the shell window going inactive because they moved into the
+    // conversation is not the user going away.
+    {
+        let chat_view = Rc::clone(&chat_view);
+        let accounts = Rc::clone(&shell.accounts);
+        conversation_window.connect_is_active_notify(move |conversation| {
+            chat_view.window_activity_changed();
+            if conversation.is_active() {
+                accounts.set_online(true);
+            }
+        });
+    }
+
+    // The preference itself. `connect_changed` runs once immediately, which
+    // is what puts the conversation in its window at start-up: the widgets
+    // are built inline, so `host` starts there and the first run relocates
+    // them if the preference says so.
+    {
+        let host = Rc::clone(&host);
+        let place = Rc::clone(&place_conversation);
+        let open = Rc::clone(&open_conversation);
+        let chat_view = Rc::clone(&chat_view);
+        let announcer = announcer.clone();
+        // The first run is the initial placement, not a change the user made.
+        let announce_change = Cell::new(false);
+        prefs.connect_changed(move |settings| {
+            let announce = announce_change.replace(true);
+            let wanted = ConversationHost::from_preference(settings.split_view);
+            let Some(relocation) = tg_core::interaction::relocate_conversation(
+                host.get(),
+                wanted,
+                chat_view.is_open(),
+            ) else {
+                return;
+            };
+            let chat_id = chat_view.current_chat_id();
+            host.set(relocation.host);
+            place(relocation.host);
+            if relocation.reopen {
+                open(chat_id);
+            }
+            if !announce {
+                return;
+            }
+            announcer.announce(
+                Class::Info,
+                if relocation.host.is_separate_window() {
+                    "Split view on: conversations open in their own window"
+                } else {
+                    "Split view off: conversations open beside the chat list"
+                },
+            );
         });
     }
 
@@ -1136,7 +1416,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     outer_for_auth.set_visible_child_name("main");
                     // Signing in on a background account must not speak or
                     // steal focus from the account being read.
-                    if outer_for_auth.root().is_some() {
+                    if outer_for_auth.is_mapped() {
                         announcer_for_auth.announce(Class::Info, "Signed in, chat list");
                         focus::focus_list(&chats_list);
                     }
@@ -1176,7 +1456,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 // reconnecting is not this user's business.
                 let announce =
                     state != ConnectionState::Ready || previous != ConnectionState::Ready;
-                if announce && outer_for_conn.root().is_some() {
+                if announce && outer_for_conn.is_mapped() {
                     announcer_for_conn.announce(Class::Connection, text);
                 }
                 previous = state;
@@ -1190,9 +1470,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     SessionUi {
         root: outer.upcast(),
         chat_view,
+        call_coordinator,
+        group_call_coordinator,
         chats_list: chats.list.clone(),
         navigation_menu,
         open_chat: open_conversation,
+        conversation_window,
     }
 }
 

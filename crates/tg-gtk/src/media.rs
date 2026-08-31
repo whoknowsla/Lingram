@@ -2,10 +2,11 @@
 //!
 //! TDLib owns the download (`subsystem-media-files.md`): the file is fetched
 //! into its cache, verified to still exist, and only then handed to a viewer.
-//! Playback uses GTK's own media stack (GStreamer) rather than an external
-//! player so the transport controls stay inside the accessible focus chain —
-//! a screen-reader user must be able to pause and seek without leaving the
-//! app.
+//! Music and video prefer optional libmpv, rendered inside GTK, while voice
+//! messages and recording stay on GStreamer. Both backends share Lingram's
+//! own accessible transport controls, so a screen-reader user can pause and
+//! seek without leaving the app. A missing or failed libmpv automatically
+//! falls back to GStreamer in the same window.
 //!
 //! GStreamer decodes only what its installed plugins cover, and it reports
 //! that asynchronously: a file it cannot decode (AAC without `gst-libav`, for
@@ -16,8 +17,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use gstreamer as gst;
 use gtk::gio;
 use gtk::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
@@ -27,7 +30,8 @@ use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::audio::Audio;
-use crate::voice::{Player, PlayerState};
+use crate::mpv;
+use crate::voice::{Player as GstPlayer, PlayerState};
 
 /// Position polling interval for the audio player. Slow enough not to fight
 /// the screen reader, fast enough for a usable slider.
@@ -94,9 +98,15 @@ pub fn open(
             MediaKind::Video | MediaKind::Animation | MediaKind::VideoNote => {
                 present_video(&parent, &announcer, &audio, &title, path)
             }
-            MediaKind::Audio | MediaKind::Voice => {
-                present_audio(&parent, &announcer, &audio, &title, path, playback_speed)
-            }
+            MediaKind::Audio | MediaKind::Voice => present_audio(
+                &parent,
+                &announcer,
+                &audio,
+                &title,
+                path,
+                playback_speed,
+                prefers_mpv_audio(kind),
+            ),
             MediaKind::Document => open_externally(path, &announcer),
         }
     });
@@ -541,6 +551,10 @@ fn noun_capitalized(kind: MediaKind) -> &'static str {
     }
 }
 
+fn prefers_mpv_audio(kind: MediaKind) -> bool {
+    matches!(kind, MediaKind::Audio)
+}
+
 /// Common window shell: modal, titled with the narration text, Escape closes.
 fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
@@ -600,6 +614,353 @@ fn present_photo(parent: &gtk::Window, title: &str, path: &str, caption: &str) {
     picture.grab_focus();
 }
 
+#[derive(Clone)]
+struct VideoPlayer {
+    inner: Rc<VideoPlayerInner>,
+}
+
+struct VideoPlayerInner {
+    backend: RefCell<Option<VideoBackend>>,
+    display: RefCell<Option<gtk::Widget>>,
+    generation: Cell<u64>,
+    state: Cell<PlayerState>,
+    listeners: RefCell<Vec<PlaybackStateHandler>>,
+    stack: gtk::Stack,
+    announcer: Announcer,
+    audio: Audio,
+    path: String,
+    opened_externally: Cell<bool>,
+}
+
+#[derive(Clone)]
+enum VideoBackend {
+    Mpv(mpv::Player),
+    Gstreamer(gtk::MediaFile),
+}
+
+impl VideoPlayer {
+    fn new(stack: &gtk::Stack, announcer: &Announcer, audio: &Audio, path: &str) -> Self {
+        let player = Self {
+            inner: Rc::new(VideoPlayerInner {
+                backend: RefCell::new(None),
+                display: RefCell::new(None),
+                generation: Cell::new(0),
+                state: Cell::new(PlayerState::Idle),
+                listeners: RefCell::new(Vec::new()),
+                stack: stack.clone(),
+                announcer: announcer.clone(),
+                audio: audio.clone(),
+                path: path.to_owned(),
+                opened_externally: Cell::new(false),
+            }),
+        };
+        player.start_mpv();
+        player
+    }
+
+    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+        self.inner.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    fn state(&self) -> PlayerState {
+        self.inner.state.get()
+    }
+
+    fn toggle(&self) -> PlayerState {
+        let state = match self.backend() {
+            Some(VideoBackend::Mpv(player)) => player.toggle(),
+            Some(VideoBackend::Gstreamer(media)) => {
+                if media.is_playing() {
+                    media.pause();
+                    PlayerState::Paused
+                } else {
+                    media.play();
+                    PlayerState::Playing
+                }
+            }
+            None => PlayerState::Idle,
+        };
+        self.set_state(state);
+        state
+    }
+
+    fn position(&self) -> Option<f64> {
+        match self.backend()? {
+            VideoBackend::Mpv(player) => player.position(),
+            VideoBackend::Gstreamer(media) => timestamp_seconds(media.timestamp()),
+        }
+    }
+
+    fn duration(&self) -> Option<f64> {
+        match self.backend()? {
+            VideoBackend::Mpv(player) => player.duration(),
+            VideoBackend::Gstreamer(media) => timestamp_seconds(media.duration()),
+        }
+    }
+
+    fn seek_relative(&self, seconds: f64) {
+        match self.backend() {
+            Some(VideoBackend::Mpv(player)) => player.seek_relative(seconds),
+            Some(VideoBackend::Gstreamer(media)) => {
+                let target = (media.timestamp() + (seconds * 1_000_000.0) as i64).max(0);
+                media.seek(target);
+            }
+            None => {}
+        }
+    }
+
+    fn stop(&self) {
+        self.next_generation();
+        if let Some(backend) = self.inner.backend.borrow_mut().take() {
+            match backend {
+                VideoBackend::Mpv(player) => player.stop(),
+                VideoBackend::Gstreamer(media) => media.pause(),
+            }
+        }
+        self.set_state(PlayerState::Idle);
+    }
+
+    fn backend(&self) -> Option<VideoBackend> {
+        self.inner.backend.borrow().clone()
+    }
+
+    fn start_mpv(&self) {
+        let device = self.inner.audio.mpv_output();
+        let player = match mpv::Player::new(true, device.as_deref()) {
+            Ok(player) => player,
+            Err(error) => {
+                tracing::info!(error = %error, "optional libmpv video backend is unavailable");
+                announce_mpv_fallback_once(&self.inner.announcer);
+                self.start_gstreamer();
+                return;
+            }
+        };
+        let generation = self.next_generation();
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_state(move |state| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    VideoPlayer { inner }.set_state(state);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_finished(move || {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    inner.announcer.announce(Class::Info, "Finished");
+                    VideoPlayer { inner }.set_state(PlayerState::Idle);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_failure(move |error| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    VideoPlayer { inner }.fallback_from_mpv(error);
+                }
+            });
+        }
+        let area = player.video_widget(&self.inner.path);
+        *self.inner.backend.borrow_mut() = Some(VideoBackend::Mpv(player));
+        self.show_display(area.upcast());
+    }
+
+    fn start_gstreamer(&self) {
+        let generation = self.next_generation();
+        let weak = Rc::downgrade(&self.inner);
+        probe_gstreamer(&self.inner.path, move |probe| {
+            let Some(inner) = weak
+                .upgrade()
+                .filter(|inner| inner.generation.get() == generation)
+            else {
+                return;
+            };
+            let player = VideoPlayer { inner };
+            match probe {
+                GstreamerProbe::MissingPlugins(details) => player.final_failure(
+                    &playback_failure_message("missing GStreamer plugins", &details),
+                ),
+                GstreamerProbe::Ready | GstreamerProbe::Unknown => {
+                    player.finish_start_gstreamer(generation);
+                }
+            }
+        });
+    }
+
+    fn finish_start_gstreamer(&self, generation: u64) {
+        let media = gtk::MediaFile::for_filename(&self.inner.path);
+        let picture = gtk::Picture::for_paintable(&media);
+        picture.set_can_shrink(true);
+        picture.set_vexpand(true);
+        picture.set_focusable(false);
+        picture.set_accessible_role(gtk::AccessibleRole::Presentation);
+        {
+            let weak = Rc::downgrade(&self.inner);
+            media.connect_playing_notify(move |media| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    let state = if media.is_playing() {
+                        PlayerState::Playing
+                    } else {
+                        PlayerState::Paused
+                    };
+                    VideoPlayer { inner }.set_state(state);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            media.connect_ended_notify(move |_| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    inner.announcer.announce(Class::Info, "Finished");
+                    VideoPlayer { inner }.set_state(PlayerState::Idle);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            media.connect_error_notify(move |media| {
+                let Some(error) = media.error() else {
+                    return;
+                };
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    tracing::warn!(error = %error, "GStreamer video fallback failed");
+                    VideoPlayer { inner }
+                        .final_failure(&playback_failure_message(&error.to_string(), &[]));
+                }
+            });
+        }
+        *self.inner.backend.borrow_mut() = Some(VideoBackend::Gstreamer(media.clone()));
+        self.show_display(picture.upcast());
+        media.play();
+        self.inner.audio.route_foreign_streams();
+    }
+
+    fn fallback_from_mpv(&self, error: String) {
+        tracing::warn!(error = %error, "libmpv video playback failed; trying GStreamer");
+        self.inner.announcer.announce(
+            Class::Info,
+            "libmpv could not play this video; trying GStreamer",
+        );
+        if let Some(VideoBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
+            player.stop();
+        }
+        self.start_gstreamer();
+    }
+
+    fn final_failure(&self, message: &str) {
+        self.set_state(PlayerState::Idle);
+        self.inner.announcer.announce(Class::Urgent, message);
+        if !self.inner.opened_externally.replace(true) {
+            open_externally(&self.inner.path, &self.inner.announcer);
+        }
+    }
+
+    fn show_display(&self, widget: gtk::Widget) {
+        if let Some(old) = self.inner.display.borrow_mut().replace(widget.clone()) {
+            self.inner.stack.remove(&old);
+        }
+        self.inner.stack.add_child(&widget);
+        self.inner.stack.set_visible_child(&widget);
+    }
+
+    fn next_generation(&self) -> u64 {
+        let generation = self.inner.generation.get().wrapping_add(1);
+        self.inner.generation.set(generation);
+        generation
+    }
+
+    fn set_state(&self, state: PlayerState) {
+        if self.inner.state.replace(state) == state {
+            return;
+        }
+        for listener in self.inner.listeners.borrow().clone() {
+            listener(state);
+        }
+    }
+}
+
+fn timestamp_seconds(timestamp: i64) -> Option<f64> {
+    (timestamp >= 0).then_some(timestamp as f64 / 1_000_000.0)
+}
+
+#[derive(Debug)]
+enum GstreamerProbe {
+    Ready,
+    MissingPlugins(Vec<String>),
+    Unknown,
+}
+
+/// `GtkMediaFile` hides its GStreamer bus. Discovering only on the fallback
+/// path gives us the structured missing-plugin result before starting that
+/// private pipeline, without blocking GTK's main loop.
+fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) {
+    if !crate::voice::ensure_gstreamer() {
+        callback(GstreamerProbe::Unknown);
+        return;
+    }
+    let uri = match glib::filename_to_uri(path, None) {
+        Ok(uri) => uri,
+        Err(_) => {
+            callback(GstreamerProbe::Unknown);
+            return;
+        }
+    };
+    let discoverer = match gstreamer_pbutils::Discoverer::new(gst::ClockTime::from_seconds(5)) {
+        Ok(discoverer) => discoverer,
+        Err(error) => {
+            tracing::debug!(error = %error, "GStreamer media discovery is unavailable");
+            callback(GstreamerProbe::Unknown);
+            return;
+        }
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    discoverer.connect_discovered(move |_, info, _| {
+        let probe = match info.result() {
+            gstreamer_pbutils::DiscovererResult::Ok => GstreamerProbe::Ready,
+            gstreamer_pbutils::DiscovererResult::MissingPlugins => {
+                // Installer details are deliberately not spoken: they are
+                // backend identifiers, not useful codec names. Their presence
+                // is the structured proof that this is a package problem.
+                let count = info.missing_elements_installer_details().len();
+                let details = if count <= 1 {
+                    vec!["a required decoder".to_owned()]
+                } else {
+                    vec![format!("{count} required decoders")]
+                };
+                GstreamerProbe::MissingPlugins(details)
+            }
+            _ => GstreamerProbe::Unknown,
+        };
+        let _ = sender.send(probe);
+    });
+    discoverer.start();
+    if let Err(error) = discoverer.discover_uri_async(&uri) {
+        discoverer.stop();
+        tracing::debug!(error = %error, "GStreamer media discovery could not start");
+        callback(GstreamerProbe::Unknown);
+        return;
+    }
+
+    let callback = Rc::new(RefCell::new(Some(callback)));
+    let attempts = Rc::new(Cell::new(0_u32));
+    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        let probe = receiver.try_recv().ok().or_else(|| {
+            let next = attempts.get() + 1;
+            attempts.set(next);
+            (next >= 120).then_some(GstreamerProbe::Unknown)
+        });
+        let Some(probe) = probe else {
+            return glib::ControlFlow::Continue;
+        };
+        discoverer.stop();
+        if let Some(callback) = callback.borrow_mut().take() {
+            callback(probe);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 fn present_video(
     parent: &gtk::Window,
     announcer: &Announcer,
@@ -609,59 +970,369 @@ fn present_video(
 ) {
     let (window, content) = shell(parent, title);
 
-    let media = gtk::MediaFile::for_filename(path);
-    let video = gtk::Video::new();
-    video.set_media_stream(Some(&media));
-    video.set_vexpand(true);
-    video.set_autoplay(true);
-    video.update_property(&[gtk::accessible::Property::Label(title)]);
-    content.append(&video);
+    let stack = gtk::Stack::builder().vexpand(true).hexpand(true).build();
+    content.append(&stack);
+    let player = VideoPlayer::new(&stack, announcer, audio, path);
 
+    let play = player_play_button(" video");
+    content.append(&play);
+
+    let scale = player_position_scale(
+        "Video position",
+        "Left and Right seek five seconds; use the arrow keys to choose a position",
+    );
+    content.append(&scale);
+
+    let elapsed = gtk::Label::builder()
+        .label("Loading…")
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    content.append(&elapsed);
     content.append(&external_button(&window, announcer, path));
-    watch_for_failure(&media, &window, announcer, path);
 
-    // Space toggles playback wherever focus sits inside the window; handled
-    // in the capture phase so a focused control cannot also react to it.
+    {
+        let play = play.clone();
+        player.connect_state(move |state| update_play_button(&play, state, " video"));
+    }
+    update_play_button(&play, player.state(), " video");
+    play.connect_clicked(glib::clone!(
+        #[strong]
+        player,
+        move |_| {
+            player.toggle();
+        }
+    ));
+
+    let syncing = Rc::new(Cell::new(false));
+    scale.connect_change_value(glib::clone!(
+        #[strong]
+        player,
+        #[strong]
+        syncing,
+        move |_, _, value| {
+            if !syncing.get() {
+                if let Some(position) = player.position() {
+                    player.seek_relative(value.max(0.0) - position);
+                }
+            }
+            glib::Propagation::Proceed
+        }
+    ));
+
+    let tick = glib::timeout_add_local(
+        std::time::Duration::from_millis(TICK_MS),
+        glib::clone!(
+            #[strong]
+            player,
+            #[weak]
+            scale,
+            #[weak]
+            elapsed,
+            #[strong]
+            syncing,
+            #[upgrade_or]
+            glib::ControlFlow::Break,
+            move || {
+                let (Some(duration), Some(position)) = (player.duration(), player.position())
+                else {
+                    return glib::ControlFlow::Continue;
+                };
+                if duration > 0.0 && (scale.adjustment().upper() - duration).abs() > 0.5 {
+                    scale.set_range(0.0, duration);
+                    scale.set_sensitive(true);
+                }
+                syncing.set(true);
+                scale.set_value(position.clamp(0.0, duration.max(0.0)));
+                syncing.set(false);
+                elapsed.set_label(&format!(
+                    "{} of {}",
+                    tg_summary::format_duration(position as i64),
+                    tg_summary::format_duration(duration as i64)
+                ));
+                glib::ControlFlow::Continue
+            }
+        ),
+    );
+
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        media,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
+        #[strong]
+        player,
         move |_, key, _, _| {
-            if matches!(key, gtk::gdk::Key::space | gtk::gdk::Key::KP_Space) {
-                toggle(&media);
-                return glib::Propagation::Stop;
+            use gtk::gdk::Key;
+            match key {
+                Key::space | Key::KP_Space => {
+                    player.toggle();
+                    glib::Propagation::Stop
+                }
+                Key::Left | Key::KP_Left => {
+                    player.seek_relative(-5.0);
+                    glib::Propagation::Stop
+                }
+                Key::Right | Key::KP_Right => {
+                    player.seek_relative(5.0);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
             }
-            glib::Propagation::Proceed
         }
     ));
     window.add_controller(keys);
 
     window.connect_close_request(glib::clone!(
-        #[weak]
-        media,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
+        #[strong]
+        player,
         move |_| {
-            media.pause();
+            player.stop();
             glib::Propagation::Proceed
         }
     ));
+    let tick = RefCell::new(Some(tick));
+    window.connect_destroy(move |_| {
+        if let Some(tick) = tick.borrow_mut().take() {
+            tick.remove();
+        }
+    });
 
     window.present();
-    video.grab_focus();
-    // `GtkMediaFile` owns its pipeline privately, so the chosen speaker
-    // cannot be set on it the way every other player here does; the stream is
-    // moved once it exists instead.
-    audio.route_foreign_streams();
+    play.grab_focus();
 }
 
-/// The audio player window. It runs on `voice::Player` rather than
-/// `gtk::MediaFile` for one reason: playback rate. Everything a listener does
-/// to a voice message — slow it down, speed it up — is a rate change, and
-/// `GtkMediaFile` has no such property.
+type PlaybackStateHandler = Rc<dyn Fn(PlayerState)>;
+
+#[derive(Clone)]
+struct AudioPlayer {
+    inner: Rc<AudioPlayerInner>,
+}
+
+struct AudioPlayerInner {
+    backend: RefCell<Option<AudioBackend>>,
+    generation: Cell<u64>,
+    state: Cell<PlayerState>,
+    rate: Cell<f64>,
+    listeners: RefCell<Vec<PlaybackStateHandler>>,
+    announcer: Announcer,
+    audio: Audio,
+    path: String,
+    opened_externally: Cell<bool>,
+}
+
+#[derive(Clone)]
+enum AudioBackend {
+    Mpv(mpv::Player),
+    Gstreamer(GstPlayer),
+}
+
+impl AudioPlayer {
+    fn new(announcer: &Announcer, audio: &Audio, path: &str, rate: f64, prefer_mpv: bool) -> Self {
+        let player = Self {
+            inner: Rc::new(AudioPlayerInner {
+                backend: RefCell::new(None),
+                generation: Cell::new(0),
+                state: Cell::new(PlayerState::Idle),
+                rate: Cell::new(rate),
+                listeners: RefCell::new(Vec::new()),
+                announcer: announcer.clone(),
+                audio: audio.clone(),
+                path: path.to_owned(),
+                opened_externally: Cell::new(false),
+            }),
+        };
+        if prefer_mpv {
+            player.start_mpv();
+        } else {
+            player.start_gstreamer();
+        }
+        player
+    }
+
+    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+        self.inner.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    fn state(&self) -> PlayerState {
+        self.inner.state.get()
+    }
+
+    fn rate(&self) -> f64 {
+        self.inner.rate.get()
+    }
+
+    fn toggle(&self) -> PlayerState {
+        let state = match self.backend() {
+            Some(AudioBackend::Mpv(player)) => player.toggle(),
+            Some(AudioBackend::Gstreamer(player)) => player.toggle(),
+            None => PlayerState::Idle,
+        };
+        self.set_state(state);
+        state
+    }
+
+    fn set_rate(&self, rate: f64) {
+        self.inner.rate.set(rate);
+        match self.backend() {
+            Some(AudioBackend::Mpv(player)) => {
+                if let Err(error) = player.set_rate(rate) {
+                    self.fallback_from_mpv(error);
+                }
+            }
+            Some(AudioBackend::Gstreamer(player)) => player.set_rate(rate),
+            None => {}
+        }
+    }
+
+    fn position(&self) -> Option<f64> {
+        match self.backend()? {
+            AudioBackend::Mpv(player) => player.position(),
+            AudioBackend::Gstreamer(player) => player.position(),
+        }
+    }
+
+    fn duration(&self) -> Option<f64> {
+        match self.backend()? {
+            AudioBackend::Mpv(player) => player.duration(),
+            AudioBackend::Gstreamer(player) => player.duration(),
+        }
+    }
+
+    fn seek_relative(&self, seconds: f64) {
+        match self.backend() {
+            Some(AudioBackend::Mpv(player)) => player.seek_relative(seconds),
+            Some(AudioBackend::Gstreamer(player)) => player.seek_relative(seconds),
+            None => {}
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(backend) = self.inner.backend.borrow_mut().take() {
+            match backend {
+                AudioBackend::Mpv(player) => player.stop(),
+                AudioBackend::Gstreamer(player) => player.stop(),
+            }
+        }
+        self.set_state(PlayerState::Idle);
+    }
+
+    fn backend(&self) -> Option<AudioBackend> {
+        self.inner.backend.borrow().clone()
+    }
+
+    fn start_mpv(&self) {
+        let device = self.inner.audio.mpv_output();
+        let player = match mpv::Player::new(false, device.as_deref()) {
+            Ok(player) => player,
+            Err(error) => {
+                tracing::info!(error = %error, "optional libmpv audio backend is unavailable");
+                announce_mpv_fallback_once(&self.inner.announcer);
+                self.start_gstreamer();
+                return;
+            }
+        };
+        let generation = self.next_generation();
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_state(move |state| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    AudioPlayer { inner }.set_state(state);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_finished(move || {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    inner.announcer.announce(Class::Info, "Finished");
+                    AudioPlayer { inner }.set_state(PlayerState::Idle);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_failure(move |error| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    AudioPlayer { inner }.fallback_from_mpv(error);
+                }
+            });
+        }
+        *self.inner.backend.borrow_mut() = Some(AudioBackend::Mpv(player.clone()));
+        if let Err(error) = player.load_audio(&self.inner.path, self.inner.rate.get()) {
+            self.fallback_from_mpv(error);
+        }
+    }
+
+    fn start_gstreamer(&self) {
+        let generation = self.next_generation();
+        let player = GstPlayer::new(&self.inner.announcer, &self.inner.audio);
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_state(move |state| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    AudioPlayer { inner }.set_state(state);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            player.connect_failure(move |message| {
+                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                    AudioPlayer { inner }.final_failure(&message);
+                }
+            });
+        }
+        *self.inner.backend.borrow_mut() = Some(AudioBackend::Gstreamer(player.clone()));
+        player.play("window", &self.inner.path, self.inner.rate.get());
+    }
+
+    fn fallback_from_mpv(&self, error: String) {
+        tracing::warn!(error = %error, "libmpv audio playback failed; trying GStreamer");
+        self.inner.announcer.announce(
+            Class::Info,
+            "libmpv could not play this audio; trying GStreamer",
+        );
+        if let Some(AudioBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
+            player.stop();
+        }
+        self.start_gstreamer();
+    }
+
+    fn final_failure(&self, message: &str) {
+        self.set_state(PlayerState::Idle);
+        self.inner.announcer.announce(Class::Urgent, message);
+        if !self.inner.opened_externally.replace(true) {
+            open_externally(&self.inner.path, &self.inner.announcer);
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let generation = self.inner.generation.get().wrapping_add(1);
+        self.inner.generation.set(generation);
+        generation
+    }
+
+    fn set_state(&self, state: PlayerState) {
+        if self.inner.state.replace(state) == state {
+            return;
+        }
+        for listener in self.inner.listeners.borrow().clone() {
+            listener(state);
+        }
+    }
+}
+
+fn announce_mpv_fallback_once(announcer: &Announcer) {
+    static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+    if !ANNOUNCED.swap(true, Ordering::AcqRel) {
+        announcer.announce(
+            Class::Info,
+            "libmpv is unavailable; using GStreamer for media playback",
+        );
+    }
+}
+
+/// Audio keeps explicit controls for playback rate. Normal music prefers
+/// libmpv; voice messages deliberately stay on the GStreamer speech path.
 fn present_audio(
     parent: &gtk::Window,
     announcer: &Announcer,
@@ -669,6 +1340,7 @@ fn present_audio(
     title: &str,
     path: &str,
     rate: f64,
+    prefer_mpv: bool,
 ) {
     let (window, content) = shell(parent, title);
     window.set_default_size(520, 260);
@@ -682,22 +1354,15 @@ fn present_audio(
         .build();
     content.append(&heading);
 
-    let player = Player::new(announcer, audio);
+    let player = AudioPlayer::new(announcer, audio, path, rate, prefer_mpv);
 
-    let play = gtk::Button::builder().label("Pause").build();
-    play.update_property(&[gtk::accessible::Property::Label("Pause")]);
+    let play = player_play_button(" audio");
     content.append(&play);
 
     // A slider is the one control a screen reader already knows how to
     // announce and drive: Left/Right seek, and its value reads as a position.
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
-    scale.set_draw_value(false);
-    scale.set_sensitive(false);
     const PLAYER_KEYS: &str = "Left and Right seek, Shift with Left and Right change the speed, Space plays or pauses, Escape closes the player";
-    scale.update_property(&[
-        gtk::accessible::Property::Label("Position"),
-        gtk::accessible::Property::Description(PLAYER_KEYS),
-    ]);
+    let scale = player_position_scale("Audio position", PLAYER_KEYS);
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
@@ -709,29 +1374,7 @@ fn present_audio(
 
     // The same rate ladder as the keyboard shortcut, offered as a real combo
     // box so it can also be reached without knowing the shortcut exists.
-    let speed_label = gtk::Label::builder()
-        .label("Playback speed")
-        .xalign(0.0)
-        .build();
-    let speed_options: Vec<String> = PLAYBACK_SPEEDS
-        .iter()
-        .map(|s| tg_summary::playback_speed_label(*s))
-        .collect();
-    let speed_refs: Vec<&str> = speed_options.iter().map(String::as_str).collect();
-    let speed = gtk::DropDown::builder()
-        .model(&gtk::StringList::new(&speed_refs))
-        .selected(speed_index(rate))
-        .valign(gtk::Align::Center)
-        .build();
-    // GtkDropDown renames itself after the selected item, so a Label property
-    // would be overwritten on every change; the relation survives.
-    speed.update_relation(&[gtk::accessible::Relation::LabelledBy(&[speed_label
-        .clone()
-        .upcast::<gtk::Widget>()
-        .as_ref()])]);
-    let speed_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    speed_box.append(&speed_label);
-    speed_box.append(&speed);
+    let (speed_box, speed) = playback_speed_control(rate);
     content.append(&speed_box);
 
     content.append(&external_button(&window, announcer, path));
@@ -742,15 +1385,10 @@ fn present_audio(
     {
         let play = play.clone();
         player.connect_state(move |state| {
-            let label = match state {
-                PlayerState::Playing => "Pause",
-                PlayerState::Paused => "Play",
-                PlayerState::Idle => "Finished",
-            };
-            play.set_label(label);
-            play.update_property(&[gtk::accessible::Property::Label(label)]);
+            update_play_button(&play, state, " audio");
         });
     }
+    update_play_button(&play, player.state(), " audio");
 
     play.connect_clicked(glib::clone!(
         #[strong]
@@ -904,19 +1542,104 @@ fn present_audio(
         }
     });
 
-    player.play("window", path, rate);
     window.present();
     play.grab_focus();
 }
 
-/// Play ↔ pause for the video window, which stays on `GtkMediaFile`: video
-/// has no playback-rate story to tell and `GtkVideo` renders it for free.
-fn toggle(media: &gtk::MediaFile) {
-    if media.is_playing() {
-        media.pause();
-    } else {
-        media.play();
+fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {
+    let action = match state {
+        PlayerState::Playing => "Pause",
+        PlayerState::Paused => "Play",
+        PlayerState::Idle => "Finished",
+    };
+    let accessible = format!("{action}{noun}");
+    if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+        label.set_label(action);
     }
+    button.update_property(&[gtk::accessible::Property::Label(&accessible)]);
+}
+
+fn player_play_button(noun: &str) -> gtk::Button {
+    let visual = gtk::Label::builder()
+        .label("Pause")
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let button = gtk::Button::builder().child(&visual).build();
+    update_play_button(&button, PlayerState::Playing, noun);
+    button.update_property(&[gtk::accessible::Property::Description(if noun == " video" {
+        "Space plays or pauses, Left and Right seek five seconds, Escape closes the player"
+    } else {
+        "Space plays or pauses, Left and Right seek, Shift with Left and Right change the speed, Escape closes the player"
+    })]);
+    button
+}
+
+fn player_position_scale(label: &str, description: &str) -> gtk::Scale {
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+    scale.set_draw_value(false);
+    scale.set_sensitive(false);
+    scale.update_property(&[
+        gtk::accessible::Property::Label(label),
+        gtk::accessible::Property::Description(description),
+    ]);
+    scale
+}
+
+fn playback_speed_control(rate: f64) -> (gtk::Box, gtk::DropDown) {
+    let label = gtk::Label::builder()
+        .label("Playback speed")
+        .xalign(0.0)
+        .build();
+    let options: Vec<String> = PLAYBACK_SPEEDS
+        .iter()
+        .map(|speed| tg_summary::playback_speed_label(*speed))
+        .collect();
+    let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+    let speed = gtk::DropDown::builder()
+        .model(&gtk::StringList::new(&refs))
+        .selected(speed_index(rate))
+        .valign(gtk::Align::Center)
+        .build();
+    // GtkDropDown renames itself after the selected item, so a Label property
+    // would be overwritten on every change; the relation survives.
+    speed.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label
+        .clone()
+        .upcast::<gtk::Widget>()
+        .as_ref()])]);
+    let container = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    container.append(&label);
+    container.append(&speed);
+    (container, speed)
+}
+
+/// Deterministic player chrome for the account-free AT-SPI fixture. It uses
+/// the same control constructors as the real windows without opening a media
+/// backend or touching the sound system.
+pub(crate) fn accessibility_fixture() -> gtk::Box {
+    let fixture = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let heading = gtk::Label::builder()
+        .label("Media player fixture")
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    fixture.append(&heading);
+    fixture.append(&player_play_button(" video"));
+    fixture.append(&player_position_scale(
+        "Video position",
+        "Left and Right seek five seconds; Space plays or pauses; Escape closes the player",
+    ));
+    fixture.append(&player_play_button(" audio"));
+    fixture.append(&player_position_scale(
+        "Audio position",
+        "Left and Right seek; Space plays or pauses; Escape closes the player",
+    ));
+    fixture.append(&playback_speed_control(1.0).0);
+    let external = gtk::Button::with_label("Open in your media player");
+    external.update_property(&[gtk::accessible::Property::Label(
+        "Open in your media player",
+    )]);
+    fixture.append(&external);
+    fixture
 }
 
 /// Index of a rate in the offered ladder, for the combo box.
@@ -928,9 +1651,8 @@ pub fn speed_index(rate: f64) -> u32 {
         .unwrap_or(3) as u32
 }
 
-/// "Open in your media player" — always present, because GStreamer's plugin
-/// set decides what this app can decode and the user should never be stuck
-/// with a player that cannot play.
+/// "Open in your media player" — always present, because neither optional
+/// libmpv nor the installed GStreamer plugin set guarantees every codec.
 fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> gtk::Button {
     let button = gtk::Button::builder()
         .label("Open in your media player")
@@ -949,47 +1671,47 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     button
 }
 
-/// GStreamer reports a missing decoder asynchronously, long after `play()`
-/// returned successfully. Without this the window just sits there: a Pause
-/// button that does nothing and a slider that never moves.
-fn watch_for_failure(
-    media: &gtk::MediaFile,
-    window: &gtk::Window,
-    announcer: &Announcer,
-    path: &str,
-) {
-    let path = path.to_owned();
-    let announcer = announcer.clone();
-    let window = window.clone();
-    media.connect_error_notify(move |media| {
-        let Some(error) = media.error() else {
-            return;
-        };
-        tracing::warn!(error = %error, "media playback failed");
-        announcer.announce(Class::Urgent, &playback_failure_message(&error.to_string()));
-        window.close();
-        open_externally(&path, &announcer);
-    });
-}
-
 /// Keep GStreamer's implementation details out of screen-reader speech while
 /// still telling the user how to resolve the common missing-decoder case.
-fn playback_failure_message(error: &str) -> String {
-    if error.contains("missing a plug-in") || error.contains("No suitable plugins found") {
-        return "This file needs an audio or video decoder that GStreamer does not have. Install the GStreamer libav codec package: gst-libav on Arch, or gstreamer1.0-libav on Debian and Ubuntu. Opening it in your media player instead."
-            .to_owned();
+pub(crate) fn playback_failure_message(error: &str, missing_plugins: &[String]) -> String {
+    if !missing_plugins.is_empty()
+        || error.contains("missing a plug-in")
+        || error.contains("No suitable plugins found")
+    {
+        let detail = if missing_plugins.is_empty() {
+            "an audio or video decoder".to_owned()
+        } else {
+            missing_plugins.join(", ")
+        };
+        return format!(
+            "This file needs {detail}, which GStreamer does not have. Install the GStreamer libav codec package: gst-libav on Arch, or gstreamer1.0-libav on Debian and Ubuntu. Opening it in your media player instead."
+        );
     }
-    format!("This app cannot play that file: {error}. Opening it in your media player instead.")
+    "This app cannot play that file. Opening it in your media player instead.".to_owned()
 }
 
 #[cfg(test)]
 mod failure_tests {
-    use super::playback_failure_message;
+    use super::{playback_failure_message, prefers_mpv_audio, timestamp_seconds};
+    use tg_core::types::MediaKind;
+
+    #[test]
+    fn normal_music_prefers_mpv_but_voice_stays_on_gstreamer() {
+        assert!(prefers_mpv_audio(MediaKind::Audio));
+        assert!(!prefers_mpv_audio(MediaKind::Voice));
+    }
+
+    #[test]
+    fn gtk_media_timestamps_are_microseconds() {
+        assert_eq!(timestamp_seconds(2_500_000), Some(2.5));
+        assert_eq!(timestamp_seconds(-1), None);
+    }
 
     #[test]
     fn missing_plugin_error_names_the_codec_package() {
         let message = playback_failure_message(
             "Your GStreamer installation is missing a plug-in. No suitable plugins found",
+            &[],
         );
         assert!(message.contains("gst-libav"));
         assert!(message.contains("Opening it in your media player instead"));
@@ -997,8 +1719,17 @@ mod failure_tests {
     }
 
     #[test]
-    fn other_errors_keep_the_useful_detail() {
-        let message = playback_failure_message("The file is corrupt");
-        assert!(message.contains("The file is corrupt"));
+    fn structured_plugin_description_is_used_without_backend_noise() {
+        let message =
+            playback_failure_message("Internal data stream error", &["H.264 decoder".to_owned()]);
+        assert!(message.contains("H.264 decoder"));
+        assert!(!message.contains("Internal data stream error"));
+    }
+
+    #[test]
+    fn other_errors_are_sanitized_for_speech() {
+        let message = playback_failure_message("The file is corrupt at gstdecodebin.c:719", &[]);
+        assert!(!message.contains("gstdecodebin"));
+        assert!(message.contains("cannot play"));
     }
 }

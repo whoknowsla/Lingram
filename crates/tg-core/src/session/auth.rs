@@ -1,0 +1,185 @@
+//! Authentication: the TDLib authorization state machine's write side.
+
+use super::*;
+
+impl Session {
+    pub async fn submit_phone(&self, phone: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setAuthenticationPhoneNumber",
+                "phone_number": phone,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_code(&self, code: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "checkAuthenticationCode", "code": code}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn request_qr_authentication(&self, other_user_ids: &[UserId]) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "requestQrCodeAuthentication",
+                "other_user_ids": other_user_ids,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_email_address(&self, email_address: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "setAuthenticationEmailAddress",
+                "email_address": email_address,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_email_code(&self, code: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "checkAuthenticationEmailCode",
+                "code": {
+                    "@type": "emailAddressAuthenticationCode",
+                    "code": code,
+                },
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn resend_authentication_code(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "resendAuthenticationCode", "reason": null}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn submit_password(&self, password: Zeroizing<String>) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "checkAuthenticationPassword",
+                "password": &*password,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn request_password_recovery(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "requestAuthenticationPasswordRecovery"}))
+            .await
+            .map(drop)
+    }
+
+    pub async fn check_password_recovery_code(
+        &self,
+        recovery_code: Zeroizing<String>,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "checkAuthenticationPasswordRecoveryCode",
+                "recovery_code": &*recovery_code,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn recover_password(
+        &self,
+        recovery_code: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+        new_hint: &str,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "recoverAuthenticationPassword",
+                "recovery_code": &*recovery_code,
+                "new_password": &*new_password,
+                "new_hint": new_hint,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn register(&self, first_name: &str, last_name: &str) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "registerUser",
+                "first_name": first_name,
+                "last_name": last_name,
+                "disable_notification": false,
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub fn logout(&self) {
+        self.spawn_send(json!({"@type": "logOut"}));
+    }
+
+    /// Shuts the TDLib client down and waits for it to let go of the
+    /// database, then drops its update route.
+    ///
+    /// Deleting an account directory before this resolves corrupts the
+    /// database TDLib still has open, so account removal must await it. The
+    /// wait is bounded: a client that never reports `Closed` must not wedge
+    /// the account switch, and the worst case of giving up early is a stale
+    /// directory, not a crash.
+    ///
+    /// The returned future is runtime-agnostic — the work runs on the tg-core
+    /// runtime, so the GTK main loop can await it directly.
+    pub fn close(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let handle = self.handle.clone();
+        let mut auth = self.auth_rx.clone();
+        let task = runtime().spawn(async move {
+            if *auth.borrow_and_update() != AuthState::Closed {
+                if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
+                    tracing::debug!(error = %e, "close request failed");
+                }
+                let closed = async {
+                    while *auth.borrow_and_update() != AuthState::Closed {
+                        if auth.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
+                    tracing::warn!("TDLib client did not report closed in time");
+                }
+            }
+            TdRuntime::global().unregister_client(handle.client_id());
+        });
+        async move {
+            if let Err(e) = task.await {
+                tracing::warn!(error = %e, "close task failed");
+            }
+        }
+    }
+
+    /// Window-activation mirror: TDLib "online" follows window focus
+    /// (`interaction-invariants.md §11`).
+    pub fn set_online(&self, online: bool) {
+        self.spawn_send(json!({
+            "@type": "setOption",
+            "name": "online",
+            "value": {"@type": "optionValueBoolean", "value": online},
+        }));
+    }
+
+    /// Removes one TDLib notification after it has become too old to present.
+    /// Normal desktop dismissal is handled by the shell and does not clear
+    /// Telegram's notification state.
+    pub fn remove_notification(&self, key: NotificationKey) {
+        self.spawn_send(json!({
+            "@type": "removeNotification",
+            "notification_group_id": key.group_id,
+            "notification_id": key.id,
+        }));
+    }
+}

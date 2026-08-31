@@ -2098,30 +2098,12 @@ impl ReplyMarkup {
     /// and preserving empty rows would only add silence to it. Order is
     /// left-to-right, top-to-bottom — the order the buttons are read in.
     pub fn parse(v: &Value) -> ReplyMarkup {
-        let rows = |key: &str| -> Vec<Value> {
-            v[key]
-                .as_array()
-                .map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| row.as_array())
-                        .flatten()
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         match v["@type"].as_str().unwrap_or("") {
-            "replyMarkupInlineKeyboard" => ReplyMarkup::Inline(
-                rows("rows")
-                    .iter()
-                    .filter_map(parse_inline_button)
-                    .collect(),
-            ),
+            "replyMarkupInlineKeyboard" => {
+                ReplyMarkup::Inline(flatten_rows(v).filter_map(parse_inline_button).collect())
+            }
             "replyMarkupShowKeyboard" => ReplyMarkup::Keyboard {
-                buttons: rows("rows")
-                    .iter()
-                    .filter_map(parse_keyboard_button)
-                    .collect(),
+                buttons: flatten_rows(v).filter_map(parse_keyboard_button).collect(),
                 placeholder: v["input_field_placeholder"]
                     .as_str()
                     .unwrap_or("")
@@ -2133,6 +2115,20 @@ impl ReplyMarkup {
             _ => ReplyMarkup::None,
         }
     }
+}
+
+/// The buttons of a menu grid, read in reading order.
+///
+/// Borrowed rather than collected: a button's JSON carries its label and its
+/// whole action object, and copying the grid out before parsing it duplicated
+/// every bot menu in every message that has one.
+fn flatten_rows(v: &Value) -> impl Iterator<Item = &Value> {
+    v["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
 }
 
 fn button_text(v: &Value) -> Option<String> {
@@ -2966,6 +2962,128 @@ mod tests {
         assert_eq!(
             ChatActionKind::parse(&serde_json::json!({"@type": "chatActionCancel"})),
             None
+        );
+    }
+
+    /// One `message` as TDLib actually serializes it, with the field set the
+    /// current schema emits — the parse cost is dominated by walking the
+    /// whole map, so a trimmed-down object would flatter both sides equally
+    /// and measure nothing useful. Written as wire text rather than built
+    /// with `json!`, which is both what arrives and what keeps the macro
+    /// inside its recursion limit.
+    fn realistic_message_json(id: i64) -> String {
+        format!(
+            r#"{{"@type":"message","id":{id},
+            "sender_id":{{"@type":"messageSenderUser","user_id":4242}},
+            "chat_id":-1001234567890,"sending_state":null,"scheduling_state":null,
+            "is_outgoing":false,"is_pinned":false,"is_from_offline":false,
+            "can_be_saved":true,"has_timestamped_media":false,"is_channel_post":false,
+            "contains_unread_mention":false,"contains_unread_poll_votes":false,
+            "date":1700000000,"edit_date":0,"forward_info":null,"import_info":null,
+            "interaction_info":null,"unread_reactions":[],"fact_check":null,
+            "reply_to":null,"topic_id":null,"self_destruct_type":null,
+            "self_destruct_in":0.0,"auto_delete_in":0.0,"via_bot_user_id":0,
+            "sender_boost_count":0,"paid_message_star_count":0,"author_signature":"",
+            "media_album_id":"0","effect_id":"0","restriction_info":null,
+            "content":{{"@type":"messageText",
+              "text":{{"@type":"formattedText",
+                "text":"Rolling the deploy out to the rest of the fleet now, shout if anything looks wrong on your side",
+                "entities":[{{"@type":"textEntity","offset":0,"length":7,
+                  "type":{{"@type":"textEntityTypeBold"}}}}]}},
+              "link_preview":null,"link_preview_options":null}},
+            "reply_markup":null}}"#
+        )
+    }
+
+    /// The same message, as serde would deserialize it directly.
+    ///
+    /// Only the fields this client keeps, which is the shape a derived
+    /// `types.rs` would have. `@type`-tagged unions become internally tagged
+    /// enums, because that is what the TDLib schema is.
+    // The point of the struct is what serde has to *do* to fill it, not what
+    // the benchmark then reads back out of it.
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    struct SerdeMessage {
+        id: i64,
+        chat_id: i64,
+        #[serde(default)]
+        sender_id: Option<SerdeSender>,
+        date: i64,
+        edit_date: i64,
+        is_outgoing: bool,
+        is_pinned: bool,
+        is_channel_post: bool,
+        content: SerdeContent,
+    }
+
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "@type")]
+    enum SerdeSender {
+        #[serde(rename = "messageSenderUser")]
+        User { user_id: i64 },
+        #[serde(rename = "messageSenderChat")]
+        Chat { chat_id: i64 },
+    }
+
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "@type")]
+    enum SerdeContent {
+        #[serde(rename = "messageText")]
+        Text { text: SerdeFormattedText },
+        #[serde(other)]
+        Other,
+    }
+
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    struct SerdeFormattedText {
+        text: String,
+        entities: serde_json::Value,
+    }
+
+    #[test]
+    #[ignore = "measurement: hand-written parse over a Value DOM versus serde derive"]
+    fn measure_message_parse_shapes() {
+        use std::time::Instant;
+        const PAGE: i64 = 100;
+        const PAGES: u32 = 400;
+
+        // A `getChatHistory` reply: one page of messages.
+        let page: Vec<String> = (0..PAGE).map(realistic_message_json).collect();
+        let bytes = format!("[{}]", page.join(",")).into_bytes();
+        eprintln!("page of {PAGE} messages: {} bytes", bytes.len());
+
+        let started = Instant::now();
+        let mut sink = 0i64;
+        for _ in 0..PAGES {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).expect("DOM");
+            for item in value.as_array().expect("array") {
+                sink = sink.wrapping_add(Message::parse(item).id);
+            }
+        }
+        let dom_then_parse = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..PAGES {
+            let messages: Vec<SerdeMessage> = serde_json::from_slice(&bytes).expect("derived");
+            for message in &messages {
+                sink = sink.wrapping_add(message.id);
+            }
+        }
+        let derived = started.elapsed();
+
+        assert!(sink != 0);
+        let pages = f64::from(PAGES);
+        eprintln!(
+            "Value DOM + Message::parse: {dom_then_parse:?} total, {:?} per page",
+            dom_then_parse.div_f64(pages)
+        );
+        eprintln!(
+            "serde derive straight from bytes: {derived:?} total, {:?} per page",
+            derived.div_f64(pages)
         );
     }
 }

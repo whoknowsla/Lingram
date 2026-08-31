@@ -57,6 +57,7 @@ pub enum PlayerState {
 }
 
 type StateHandler = Rc<dyn Fn(PlayerState)>;
+type FailureHandler = Rc<dyn Fn(String)>;
 
 /// A single-stream audio player with a playback rate.
 #[derive(Clone)]
@@ -81,6 +82,8 @@ struct PlayerInner {
     rate_pending: Cell<bool>,
     state: Cell<PlayerState>,
     listeners: RefCell<Vec<StateHandler>>,
+    failure_listeners: RefCell<Vec<FailureHandler>>,
+    missing_plugins: RefCell<Vec<String>>,
     /// Path handed to the system player if GStreamer cannot decode the file.
     path: RefCell<String>,
     /// Dropping this guard removes the bus watch, so it has to be held for
@@ -101,6 +104,8 @@ impl Player {
                 rate_pending: Cell::new(false),
                 state: Cell::new(PlayerState::Idle),
                 listeners: RefCell::new(Vec::new()),
+                failure_listeners: RefCell::new(Vec::new()),
+                missing_plugins: RefCell::new(Vec::new()),
                 path: RefCell::new(String::new()),
                 watch: RefCell::new(None),
             }),
@@ -111,6 +116,15 @@ impl Player {
     /// label follows the stream instead of predicting it.
     pub fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
         self.inner.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    /// Overrides the default external-player fallback. The hybrid media
+    /// window uses this to try libmpv/GStreamer in place before giving up.
+    pub fn connect_failure(&self, handler: impl Fn(String) + 'static) {
+        self.inner
+            .failure_listeners
+            .borrow_mut()
+            .push(Rc::new(handler));
     }
 
     pub fn state(&self) -> PlayerState {
@@ -130,30 +144,26 @@ impl Player {
     /// Returns false when GStreamer refused to build a pipeline at all.
     pub fn play(&self, token: &str, path: &str, rate: f64) -> bool {
         self.stop();
+        *self.inner.path.borrow_mut() = path.to_owned();
+        self.inner.missing_plugins.borrow_mut().clear();
         if !ensure_gstreamer() {
-            self.inner.announcer.announce(
-                Class::Urgent,
-                "Audio playback is unavailable on this system",
-            );
+            self.report_failure("Audio playback is unavailable on this system".to_owned());
             return false;
         }
         let Some(pipeline) = build_playbin() else {
-            self.inner.announcer.announce(
-                Class::Urgent,
-                "Audio playback is unavailable on this system",
-            );
+            self.report_failure("Audio playback is unavailable on this system".to_owned());
             return false;
         };
         let uri = match glib::filename_to_uri(path, None) {
             Ok(uri) => uri,
             Err(e) => {
                 tracing::warn!(error = %e, "voice note path is not a valid URI");
+                self.report_failure("The audio file has an invalid local path".to_owned());
                 return false;
             }
         };
         pipeline.set_property("uri", uri.as_str());
         self.inner.audio.apply_to_playbin(&pipeline);
-        *self.inner.path.borrow_mut() = path.to_owned();
         *self.inner.token.borrow_mut() = Some(token.to_owned());
         self.inner.rate.set(rate);
         self.inner
@@ -163,9 +173,9 @@ impl Player {
         self.watch_bus(&pipeline);
         if pipeline.set_state(gst::State::Playing).is_err() {
             tracing::warn!("voice note pipeline refused to start");
-            self.inner
-                .announcer
-                .announce(Class::Urgent, "This voice message could not be played");
+            let _ = pipeline.set_state(gst::State::Null);
+            self.inner.watch.borrow_mut().take();
+            self.report_failure("This audio could not be played".to_owned());
             return false;
         }
         *self.inner.pipeline.borrow_mut() = Some(pipeline);
@@ -300,14 +310,18 @@ impl Player {
                 gst::MessageView::Error(error) => {
                     let text = error.error().to_string();
                     tracing::warn!(error = %text, "voice playback failed");
-                    let path = player.inner.path.borrow().clone();
+                    let missing = player.inner.missing_plugins.borrow().clone();
                     player.stop();
-                    player.inner.announcer.announce(
-                        Class::Urgent,
-                        &format!("This app cannot play that audio: {text}"),
-                    );
-                    // The system's player has plug-ins this build may not.
-                    crate::media::open_externally(&path, &player.inner.announcer);
+                    player.report_failure(crate::media::playback_failure_message(&text, &missing));
+                }
+                gst::MessageView::Element(_) => {
+                    if let Ok(missing) = gstreamer_pbutils::MissingPluginMessage::parse(message) {
+                        let description = missing.description().to_string();
+                        let mut held = player.inner.missing_plugins.borrow_mut();
+                        if !held.contains(&description) {
+                            held.push(description);
+                        }
+                    }
                 }
                 gst::MessageView::AsyncDone(_) => {
                     // The first point a seek is accepted: apply any rate the
@@ -321,6 +335,21 @@ impl Player {
             glib::ControlFlow::Continue
         });
         *self.inner.watch.borrow_mut() = watch.ok();
+    }
+
+    fn report_failure(&self, message: String) {
+        let listeners = self.inner.failure_listeners.borrow().clone();
+        if listeners.is_empty() {
+            self.inner.announcer.announce(Class::Urgent, &message);
+            let path = self.inner.path.borrow().clone();
+            if !path.is_empty() {
+                crate::media::open_externally(&path, &self.inner.announcer);
+            }
+            return;
+        }
+        for listener in listeners {
+            listener(message.clone());
+        }
     }
 }
 

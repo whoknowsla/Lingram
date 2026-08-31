@@ -66,9 +66,9 @@ dev defaults so a fresh clone runs. `ApiCredentials`'s `Debug` prints
 This repository is indexed by **CodeGraph** (`.codegraph/`, a tree-sitter symbol
 graph exposed through the `codegraph_*` MCP tools). Use it for *structural*
 questions instead of grepping and reading whole files — the crates here are
-large (`chat_view.rs` is over 170 KB, `types.rs` and `session.rs` over 80 KB
-each), so a text search returns hundreds of lines where one graph query answers
-the question:
+large (`chat_view.rs` is over 170 KB and `types.rs` over 80 KB; the
+per-account operation API is the `session/` module directory), so a text
+search returns hundreds of lines where one graph query answers the question:
 
 - "Where does this state machine live / what is this symbol?" —
   `codegraph_search`, or `codegraph_context` for a whole feature area.
@@ -114,6 +114,15 @@ Consequences worth knowing before you touch it:
   so consumers can re-read without a TDLib round trip and `updatePoll` can map
   a poll id back to visible message ids; misses fall back to `getMessage`.
 
+**Shutdown follows the reverse ownership order.** `GApplication::shutdown`
+first closes every account and waits for TDLib's
+`authorizationStateClosed`, then joins the process-wide `td_receive` thread,
+then drops and joins the tg-core Tokio runtime. Do not turn any of these back
+into detached process-global threads: C/C++ process destructors begin after
+`main` returns and are not safe to race against live TDLib schedulers. Native
+call workers are joined on `Engine`/`GroupEngine` drop for the same reason;
+their userdata must outlive `ntg_destroy` and no longer.
+
 **Pure decision layers.** Logic that would otherwise hide in widget callbacks
 lives in `tg-core` as pure, tested functions. When adding UI behavior, check
 whether the decision belongs here instead:
@@ -143,10 +152,11 @@ with the rule that an unknown directory is *adopted*, never deleted.
 launch and stay connected, only the account on screen is `online`.
 
 `app.rs` is now a shell over one **surface per account**. Every widget below it
-is built against one `Arc<Session>`, so switching accounts unparents one whole
-surface and parents another — which is also what keeps a background account out
-of the accessibility tree entirely. Two rules fall out of that and are easy to
-break:
+is built against one `Arc<Session>`. A `gtk::Stack` keeps every cached surface
+parented and switches its visible child; never remove a realized surface with
+the intent to reattach it, because GTK will try to assign that accessibility
+tree's roles again. The inactive stack children stay out of the accessibility
+tree. Two rules fall out of that and are easy to break:
 
 - Anything per-account binds to the surface root, not the window: Escape,
   Ctrl+1/2, Ctrl+F and the `nav.*` places actions. A window-level controller
@@ -155,7 +165,8 @@ break:
   `win.add-account`, `app.open-notification`, close and activation are global.
 - A background account must not speak or take focus, so the sign-in,
   connection-state and chat-list-populated handlers gate on
-  `widget.root().is_some()`.
+  `widget.is_mapped()`. Root presence is insufficient because every cached
+  account surface remains rooted in the stack.
 
 The navigation menu carries the account radio group and **Add Account**. Signing
 out of one account removes it and switches away; signing out of the last one
@@ -163,6 +174,47 @@ empties the slot and starts a fresh client so the sign-in screen works without
 restarting. The sign-in screen of an account being added gets a Cancel that
 names where it returns to — it replaces the whole shell, so without it the user
 is trapped.
+
+**A closed TDLib client is not a signed-out account.** TDLib reports
+`authorizationStateClosed` for a log-out, for a client this app is retiring,
+and for every client at shutdown — and the registry reacts to a sign-out by
+*deleting that account's database directory*. So the decision goes through
+`tg_core::accounts::closed_is_sign_out`, which needs positive evidence: the
+sticky `logged_out` flag the reducer sets on `authorizationStateLoggingOut`
+(sticky, and set by the reducer, because the `watch` channel that publishes
+auth state keeps only the latest value). Treating every `Closed` as a sign-out
+is what deleted second accounts on quit. `Registry::add` creates the database
+directory too, so a slot added and abandoned before its client starts is not
+dropped by `reconcile`.
+
+**Split view** puts the conversation in a window of its own
+(`tg_core::interaction::ConversationHost`, preference `split_view`, Settings >
+Appearance). It is a keyboard decision: a separate window is the only container
+GTK offers that Tab cannot leave, so the conversation's own controls are all
+focus can reach until Escape closes it and returns to the chat list. The rules
+that fall out, all in `app.rs`:
+
+- The widget moves **only when the preference changes**, never per chat.
+- Escape and Ctrl+F are bound on both hosts; a controller on the account
+  surface never sees a key pressed in another window.
+- Tab neighbours outside the conversation are dropped in split view, so GTK
+  cycles inside the window rather than grabbing focus in a window the user
+  cannot see.
+- `chat_view::view_window` resolves the window from the widget tree, not from
+  the shell window the view was built against — focus tests, dialog parents
+  and "is the user here" all depend on it.
+- It is not an `ApplicationWindow`: such a window keeps the application alive
+  until destroyed, and this one is only hidden.
+- `Announcer::add_root` makes announcements come from the active toplevel;
+  the call windows register the same way.
+
+**A call is a window, not a mode.** The call window is transient but never
+modal, so messaging during a call is ordinary use. Escape there returns to
+Lingram (bubble phase, so an open combobox or participant menu still owns
+Escape) and says the call continues; Ctrl+Shift+C returns to the call. While
+either coordinator holds a call, `tg_core::call::call_controls` removes the
+header's voice and video controls — hidden, not disabled, so they cost no tab
+stop — which is also why Ctrl+Shift+C has to exist.
 
 **Authentication.** `WaitPhoneNumber` always renders the phone-number page;
 QR is a secondary button there, never the initial/default mode. QR links update
@@ -230,9 +282,14 @@ and the button's own visibility cannot disagree — a chat that allows none of
 the three has no button and therefore no tab stop. Ctrl+Shift+A is bound on the
 conversation root, which exists only while a chat is open, so it is inert on
 the chat list without checking anything. Tab order is fixed: history (or the
-optional reaction list) → Attach → message box → record button; only the two
-reverse hops are intercepted, because the button is simply the first child of
-the composer box. The poll dialog disables Create until
+optional reaction list) → Attach when allowed → Emoji → message box → record
+button. Shift+Tab from the message box therefore lands on Emoji first; the
+reverse hops skip Attach where it is unavailable. Ctrl+Shift+E opens the same
+picker as the button; Ctrl+Left/Right wraps its eight Unigram categories and
+announces the category reached. Escape leaves the picker for the **message
+box**, not the button it hangs off (`tg_core::interaction::emoji_picker_return`):
+the picker exists to put emoji into a message, so that is where the user is
+going next whichever way they opened it. The poll dialog disables Create until
 `tg_core::poll::PollDraft::validate` passes and names the earliest problem in a
 `Status` label — TDLib's own rejection would arrive after the dialog closed.
 File picking is `gtk::FileDialog`, the desktop's own accessible chooser; it
@@ -366,12 +423,14 @@ conversation is open; Ctrl+K remains global chat/public-username search.
 **Audio devices are the application's, not the call's** (`tg-gtk/src/audio.rs`).
 Settings > Audio holds one microphone and one speaker, and every path that
 plays or records resolves them: calls through NTgCalls, voice-message playback
-and recording and the cues by building the GStreamer element themselves, and
-the video window through the sound server. What is stored is the platform id
-(a PulseAudio node name, or an ALSA PCM without a sound server) rather than any
-one library's descriptor — it is the only name NTgCalls, GStreamer and `pactl`
-share, and `DevicePreference` migrates the older call-only files by reading
-that id back out of NTgCalls' JSON. Three consequences worth knowing:
+and recording and the cues by building the GStreamer element themselves,
+libmpv music/video through its `pulse/` or `alsa/` device name, and only the
+`GtkMediaFile` video fallback through the sound server. What is stored is the
+platform id (a PulseAudio node name, or an ALSA PCM without a sound server)
+rather than any one library's descriptor — it is the common source from which
+each backend's descriptor is derived, and `DevicePreference` migrates the
+older call-only files by reading that id back out of NTgCalls' JSON. Three
+consequences worth knowing:
 
 - The device list comes from a live `gst::DeviceMonitor` with
   `set_show_all_devices(true)`, because PipeWire's provider *hides* the
@@ -383,10 +442,22 @@ that id back out of NTgCalls' JSON. Three consequences worth knowing:
   connected" and playback silently falls back to the system default; dropping
   it would redraw the user's choice as "System default" with nothing to
   recognise when the headset comes back.
-- `gtk::MediaFile` (the video window) exposes no device property and libpulse
-  reads no `PULSE_SINK`, so its stream is moved afterwards with `pactl
-  move-sink-input`, restricted to this process's own sink-inputs. Anything
-  else on the machine — including the screen reader — is never touched.
+- `gtk::MediaFile` (the GStreamer video fallback) exposes no device property
+  and libpulse reads no `PULSE_SINK`, so its stream is moved afterwards with
+  `pactl move-sink-input`, restricted to this process's own sink-inputs.
+  Anything else on the machine — including the screen reader — is never
+  touched.
+
+**Media playback** (`tg-gtk/src/{media,mpv}.rs`) is hybrid. Normal music and
+video first dynamically load libmpv client API 2.x and render video through a
+non-focusable `GtkGLArea`; the application does not link to libmpv and keeps
+starting when it is absent. `LINGRAM_MPV_LIB` is the explicit-library escape
+hatch. A load or runtime decode/render failure switches the same player to
+GStreamer, while a structured `gstreamer-pbutils` discovery result identifies
+missing plugins without string-matching backend logs. The final escape hatch
+is the system player. Play/pause, position, elapsed time, seeking and the
+external-player action are Lingram widgets shared across backends; the render
+leaf is Presentation, never a focus target.
 
 **Voice messages** (`tg-gtk/src/voice.rs`) run on GStreamer directly, not
 `gtk::MediaFile`, because that has no playback rate. `Player` is one stream at

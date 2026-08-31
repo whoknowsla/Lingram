@@ -18,6 +18,7 @@ glib = "0.22"
 # GtkMediaFile exposes; GTK already runs on GStreamer, so this is the same
 # stack rather than a second one.
 gstreamer = { version = "0.25", features = ["v1_20"] }
+gstreamer-pbutils = { version = "0.25", features = ["v1_20"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -1,0 +1,141 @@
+//! What the conversation header's private-call controls offer.
+//!
+//! The rule itself is Unigram's (`UserDetailsPage`: a call button exists for a
+//! regular user who is not yourself), with one addition this client needs:
+//! **a call in progress removes the controls entirely**.
+//!
+//! Removing rather than disabling is the same decision the rest of this app
+//! makes about controls that cannot act — a hidden button costs no tab stop,
+//! while a disabled one is a stop that says "no". It also keeps a promise the
+//! call surface cannot otherwise keep: there is exactly one call at a time
+//! (`calls.rs` refuses a second and says so), so a Start-call button during a
+//! call is a control that lies.
+//!
+//! No GTK, no TDLib round trip: everything here is decided from state the
+//! store already holds, so the header can be rebuilt on every call event.
+
+use crate::types::{ChatKind, UserId, UserKind};
+
+/// The two private-call controls of a conversation header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallControls {
+    pub voice: bool,
+    pub video: bool,
+}
+
+impl CallControls {
+    /// Both controls, as an ordinary one-to-one chat with an idle app offers.
+    fn both() -> CallControls {
+        CallControls {
+            voice: true,
+            video: true,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.voice || self.video
+    }
+}
+
+/// Which call controls this chat's header shows.
+///
+/// * `kind` — the chat being read.
+/// * `my_id` — the signed-in user, so Saved Messages offers no call.
+/// * `other` — the other person's kind, `None` while the user is not in the
+///   store yet. An unknown user gets no controls: a call that TDLib would
+///   refuse must not be offered in the meantime.
+/// * `call_in_progress` — this application is already in a call, private or
+///   group. The controls come off for the duration.
+pub fn call_controls(
+    kind: &ChatKind,
+    my_id: UserId,
+    other: Option<UserKind>,
+    call_in_progress: bool,
+) -> CallControls {
+    if call_in_progress {
+        return CallControls::default();
+    }
+    let ChatKind::Private { user_id } = kind else {
+        // A secret chat is deliberately included here: TDLib places the call
+        // on the ordinary private chat with the same person, and that chat is
+        // where the controls belong.
+        return CallControls::default();
+    };
+    if *user_id == my_id {
+        return CallControls::default();
+    }
+    match other {
+        Some(UserKind::Regular) => CallControls::both(),
+        _ => CallControls::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SecretChatId;
+
+    const ME: UserId = 7;
+    const THEM: UserId = 11;
+
+    fn private() -> ChatKind {
+        ChatKind::Private { user_id: THEM }
+    }
+
+    #[test]
+    fn a_regular_person_can_be_called_both_ways() {
+        assert_eq!(
+            call_controls(&private(), ME, Some(UserKind::Regular), false),
+            CallControls {
+                voice: true,
+                video: true
+            }
+        );
+    }
+
+    /// The reported requirement: while a call is running, no other call may be
+    /// started, so the header offers neither control — in this conversation or
+    /// any other the user browses to during the call.
+    #[test]
+    fn a_call_in_progress_removes_both_controls() {
+        let controls = call_controls(&private(), ME, Some(UserKind::Regular), true);
+        assert_eq!(controls, CallControls::default());
+        assert!(!controls.any());
+    }
+
+    #[test]
+    fn saved_messages_offers_no_call() {
+        let me = ChatKind::Private { user_id: ME };
+        assert!(!call_controls(&me, ME, Some(UserKind::Regular), false).any());
+    }
+
+    #[test]
+    fn bots_and_deleted_accounts_cannot_be_called() {
+        for kind in [UserKind::Bot, UserKind::Deleted] {
+            assert!(!call_controls(&private(), ME, Some(kind), false).any());
+        }
+    }
+
+    /// The user has not reached the store yet. Offering a call that TDLib
+    /// would refuse is worse than a control that appears a moment later.
+    #[test]
+    fn an_unknown_user_gets_no_controls() {
+        assert!(!call_controls(&private(), ME, None, false).any());
+    }
+
+    #[test]
+    fn only_one_to_one_chats_carry_call_controls() {
+        let group_kinds = [
+            ChatKind::BasicGroup,
+            ChatKind::Supergroup { is_channel: false },
+            ChatKind::Supergroup { is_channel: true },
+            ChatKind::Secret {
+                user_id: THEM,
+                secret_chat_id: 3 as SecretChatId,
+            },
+        ];
+        for kind in group_kinds {
+            assert!(!call_controls(&kind, ME, Some(UserKind::Regular), false).any());
+        }
+    }
+}

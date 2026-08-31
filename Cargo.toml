@@ -27,3 +27,21 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
+# One code generation unit per crate lets the optimizer see a whole crate at
+# once; thin LTO then works across them. This is the shipped binary, and the
+# work it does per keystroke and per TDLib update is what the user waits on.
+codegen-units = 1
+
+# Optimize dependencies even in debug builds. The crates that dominate a debug
+# session's cost are not this workspace's — they are GTK, GStreamer and
+# serde_json — and an unoptimized GTK makes the development build feel unlike
+# the shipped one. Own code stays at opt-level 0 and fully debuggable.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release code generation with symbols, for `perf` and `heaptrack`. Separate
+# from `release` so the shipped binary keeps `strip = "debuginfo"`.
+[profile.profiling]
+inherits = "release"
+debug = 1
+strip = "none"

@@ -123,12 +123,35 @@ impl Store {
         self.chats.read().expect("chats lock").get(&id).cloned()
     }
 
+    /// Reads a chat without copying it. `Chat` owns its title, photo, draft
+    /// and last message, so the cloning [`Store::chat`] is the wrong tool
+    /// wherever only a field or two is wanted — which is most of the update
+    /// pipeline. The closure runs under the read lock, so it must not block
+    /// and must not read the store again.
+    pub fn with_chat<R>(&self, id: ChatId, f: impl FnOnce(&Chat) -> R) -> Option<R> {
+        self.chats.read().expect("chats lock").get(&id).map(f)
+    }
+
+    /// Every chat list the chat currently holds a position in.
+    pub fn chat_list_keys(&self, id: ChatId) -> Vec<ChatListKey> {
+        self.with_chat(id, |chat| chat.positions.iter().map(|p| p.list).collect())
+            .unwrap_or_default()
+    }
+
     pub fn file(&self, id: FileId) -> Option<FileRef> {
         self.files.read().expect("files lock").get(&id).cloned()
     }
 
     pub fn user(&self, id: UserId) -> Option<User> {
         self.users.read().expect("users lock").get(&id).cloned()
+    }
+
+    /// Reads a user without copying it — the borrowing counterpart of
+    /// [`Store::user`], for the row and narration paths that only want a
+    /// name or a flag. The closure runs under the read lock, so it must not
+    /// block and must not read the store again.
+    pub fn with_user<R>(&self, id: UserId, f: impl FnOnce(&User) -> R) -> Option<R> {
+        self.users.read().expect("users lock").get(&id).map(f)
     }
 
     pub fn secret_chat(&self, id: SecretChatId) -> Option<SecretChat> {
@@ -410,18 +433,20 @@ impl Store {
     }
 
     /// Display name for a message sender, resolved from the cache.
+    ///
+    /// Borrowing rather than cloning: this runs once per visible chat row and
+    /// again for every message row, and the answer is one owned string, not a
+    /// whole `User` or `Chat`.
     pub fn sender_name(&self, msg: &Message) -> String {
-        if let Some(uid) = msg.sender_user_id {
-            if let Some(user) = self.user(uid) {
-                return user.full_name();
-            }
+        if let Some(name) = msg
+            .sender_user_id
+            .and_then(|id| self.with_user(id, User::full_name))
+        {
+            return name;
         }
-        if let Some(cid) = msg.sender_chat_id {
-            if let Some(chat) = self.chat(cid) {
-                return chat.title;
-            }
-        }
-        String::new()
+        msg.sender_chat_id
+            .and_then(|id| self.with_chat(id, |chat| chat.title.clone()))
+            .unwrap_or_default()
     }
 }
 
@@ -441,14 +466,19 @@ impl StoreWriter {
     }
 
     pub(crate) fn with_chat_mut(&self, id: ChatId, f: impl FnOnce(&mut Chat)) -> bool {
-        let mut chats = self.store.chats.write().expect("chats lock");
-        match chats.get_mut(&id) {
-            Some(chat) => {
-                f(chat);
-                true
-            }
-            None => false,
-        }
+        self.update_chat(id, f).is_some()
+    }
+
+    /// Mutates a chat and returns whatever the closure reports. Lets a caller
+    /// compare the previous value against the new one inside the single write
+    /// lock, instead of cloning the whole chat first just to read two fields.
+    pub(crate) fn update_chat<R>(&self, id: ChatId, f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
+        self.store
+            .chats
+            .write()
+            .expect("chats lock")
+            .get_mut(&id)
+            .map(f)
     }
 
     pub(crate) fn upsert_user(&self, user: User) {
@@ -580,9 +610,8 @@ impl StoreWriter {
             .write()
             .expect("group call participants lock");
         let existing = all.entry(group_call_id).or_default();
-        let merged = crate::group_call::merge_participant(existing, participant);
-        *existing = merged.clone();
-        merged
+        *existing = crate::group_call::merge_participant(existing, participant);
+        existing.clone()
     }
 
     /// Replaces a call's participant list wholesale, for the reply to

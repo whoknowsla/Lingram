@@ -6,7 +6,7 @@
 
 use adw::prelude::*;
 
-use crate::{focus, payment};
+use crate::{focus, media, payment};
 
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
@@ -123,17 +123,52 @@ fn build(app: &adw::Application) {
         .build();
     conversation.append(&payment_heading);
     conversation.append(&payment::accessibility_fixture());
+    conversation.append(&media::accessibility_fixture());
 
+    let composer_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let attach = gtk::Button::with_label("Attach");
+    attach.update_property(&[
+        gtk::accessible::Property::Label("Attach"),
+        gtk::accessible::Property::HasPopup(true),
+    ]);
+    let emoji_visual = gtk::Label::builder()
+        .label("Emoji")
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let emoji = gtk::Button::builder().child(&emoji_visual).build();
+    emoji.update_property(&[
+        gtk::accessible::Property::Label("Emoji picker"),
+        gtk::accessible::Property::Description(
+            "Opens categorized emoji. Control Shift E opens it. Control Left and Control Right switch categories",
+        ),
+        gtk::accessible::Property::HasPopup(true),
+    ]);
     let composer = gtk::TextView::new();
     composer.update_property(&[
         gtk::accessible::Property::Label("Message"),
         gtk::accessible::Property::Description("Type a message"),
         gtk::accessible::Property::MultiLine(true),
     ]);
-    conversation.append(&composer);
+    composer.set_hexpand(true);
+    composer_bar.append(&attach);
+    composer_bar.append(&emoji);
+    composer_bar.append(&composer);
+    conversation.append(&composer_bar);
     root.append(&sidebar);
     root.append(&conversation);
-    window.set_content(Some(&root));
+
+    // Account surfaces remain parented in production and GtkStack maps only
+    // the active one. Keep a named focusable control on an inactive fixture
+    // surface so the AT-SPI check proves it does not leak into the tree.
+    let background = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    background.append(&gtk::Button::with_label("Background account control"));
+    let surfaces = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::None)
+        .build();
+    surfaces.add_named(&root, Some("active-account"));
+    surfaces.add_named(&background, Some("background-account"));
+    surfaces.set_visible_child_name("active-account");
+    window.set_content(Some(&surfaces));
 
     focus::make_single_tab_stop(
         &chats,

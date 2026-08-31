@@ -12,7 +12,7 @@ mod ffi;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
@@ -60,6 +60,7 @@ pub trait TdFunction: Serialize {
 
 struct RuntimeInner {
     next_extra: AtomicU64,
+    stopping: AtomicBool,
     responses: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     sessions: Mutex<HashMap<i32, mpsc::UnboundedSender<Value>>>,
 }
@@ -67,6 +68,7 @@ struct RuntimeInner {
 /// Process-global tdjson runtime owning the receive thread.
 pub struct TdRuntime {
     inner: Arc<RuntimeInner>,
+    receive_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 static RUNTIME: OnceLock<TdRuntime> = OnceLock::new();
@@ -77,15 +79,19 @@ impl TdRuntime {
         RUNTIME.get_or_init(|| {
             let inner = Arc::new(RuntimeInner {
                 next_extra: AtomicU64::new(1),
+                stopping: AtomicBool::new(false),
                 responses: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
             });
             let thread_inner = Arc::clone(&inner);
-            std::thread::Builder::new()
+            let receive_thread = std::thread::Builder::new()
                 .name("td-receive".into())
                 .spawn(move || receive_loop(thread_inner))
                 .expect("failed to spawn td-receive thread");
-            TdRuntime { inner }
+            TdRuntime {
+                inner,
+                receive_thread: Mutex::new(Some(receive_thread)),
+            }
         })
     }
 
@@ -118,6 +124,87 @@ impl TdRuntime {
             .expect("sessions lock poisoned")
             .remove(&client_id);
     }
+
+    /// Stops the process-global receive loop and joins its OS thread.
+    ///
+    /// Every client should already have reached `authorizationStateClosed`.
+    /// As a final safety net, any route which is still registered is sent a
+    /// close request and given a bounded opportunity to report that state.
+    /// Leaving this thread alive while C/C++ process destructors dismantle
+    /// TDLib races those destructors against `td_receive` and TDLib's own
+    /// scheduler teardown.
+    pub fn shutdown_global() {
+        let Some(runtime) = RUNTIME.get() else {
+            return;
+        };
+        runtime.shutdown();
+    }
+
+    fn shutdown(&self) {
+        let mut receive_thread = self
+            .receive_thread
+            .lock()
+            .expect("receive thread lock poisoned");
+        let Some(receive_thread) = receive_thread.take() else {
+            return;
+        };
+
+        let clients: Vec<i32> = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .keys()
+            .copied()
+            .collect();
+        if !clients.is_empty() {
+            let close = CString::new(r#"{"@type":"close"}"#).expect("static JSON has no NUL");
+            for client_id in clients {
+                // SAFETY: td_send copies the request during this call. The
+                // CString remains alive for the entire loop.
+                unsafe { ffi::td_send(client_id, close.as_ptr()) };
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self
+                .inner
+                .sessions
+                .lock()
+                .expect("sessions lock poisoned")
+                .is_empty()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let remaining = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .len();
+        if remaining != 0 {
+            tracing::warn!(
+                remaining,
+                "TDLib clients did not close before runtime shutdown"
+            );
+        }
+        self.inner.stopping.store(true, Ordering::Release);
+        if receive_thread.join().is_err() {
+            tracing::warn!("td-receive thread panicked during shutdown");
+        }
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .clear();
+        self.inner
+            .responses
+            .lock()
+            .expect("responses lock poisoned")
+            .clear();
+    }
 }
 
 /// Handle to one TDLib client instance. Cheap to clone.
@@ -148,8 +235,11 @@ impl TdHandle {
             .expect("responses lock poisoned")
             .insert(extra, tx);
 
-        let ty = request["@type"].as_str().unwrap_or("?").to_owned();
-        tracing::trace!(request = %ty, extra, "td_send");
+        tracing::trace!(
+            request = request["@type"].as_str().unwrap_or("?"),
+            extra,
+            "td_send"
+        );
         let payload = CString::new(serde_json::to_vec(&request).expect("serializable request"))
             .expect("TDLib JSON contains no NUL bytes");
         unsafe { ffi::td_send(self.client_id, payload.as_ptr()) };
@@ -187,8 +277,8 @@ pub fn execute(request: &Value) -> TdResult<Value> {
     if result.is_null() {
         return Err(TdError::Decode("td_execute returned null".into()));
     }
-    let text = unsafe { CStr::from_ptr(result) }.to_string_lossy();
-    let value: Value = serde_json::from_str(&text).map_err(|e| TdError::Decode(e.to_string()))?;
+    let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| TdError::Decode(e.to_string()))?;
     into_result(value)
 }
 
@@ -223,17 +313,20 @@ fn into_result(value: Value) -> TdResult<Value> {
 }
 
 fn receive_loop(inner: Arc<RuntimeInner>) {
-    loop {
-        let raw = unsafe { ffi::td_receive(10.0) };
+    while !inner.stopping.load(Ordering::Acquire) {
+        // A short timeout gives orderly process shutdown a bounded join
+        // latency. There is still only one process-wide caller.
+        let raw = unsafe { ffi::td_receive(0.5) };
         if raw.is_null() {
             continue;
         }
         // The returned pointer is valid only until the next td_receive call;
-        // this is the sole thread calling it, and we copy out immediately.
-        let text = unsafe { CStr::from_ptr(raw) }
-            .to_string_lossy()
-            .into_owned();
-        let value: Value = match serde_json::from_str(&text) {
+        // this is the sole thread calling it, and the parse below copies out
+        // everything it keeps before the loop comes round again. Decoding
+        // from the borrowed bytes avoids copying every update — including a
+        // history page of a hundred messages — into an owned String first.
+        let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+        let value: Value = match serde_json::from_slice(bytes) {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "undecodable td_receive payload");
@@ -249,13 +342,17 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
                 .remove(&extra);
             if let Some(tx) = sender {
                 let mut response = value;
-                response.as_object_mut().map(|o| o.remove("@extra"));
+                if let Some(object) = response.as_object_mut() {
+                    object.remove("@extra");
+                }
                 let _ = tx.send(response);
             }
             continue;
         }
 
         let client_id = value["@client_id"].as_i64().unwrap_or(-1) as i32;
+        let authorization_closed = value["@type"] == "updateAuthorizationState"
+            && value["authorization_state"]["@type"] == "authorizationStateClosed";
         let route = {
             let sessions = inner.sessions.lock().expect("sessions lock poisoned");
             sessions.get(&client_id).cloned()
@@ -268,6 +365,16 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
             None => {
                 tracing::trace!(client_id, "update for unregistered client dropped");
             }
+        }
+        if authorization_closed {
+            // Deliver the final update first so Session::close can observe
+            // it. Removing the route then lets the reducer finish and also
+            // makes shutdown independent of a surviving Session handle.
+            inner
+                .sessions
+                .lock()
+                .expect("sessions lock poisoned")
+                .remove(&client_id);
         }
     }
 }

@@ -47,6 +47,25 @@ impl MessageCache {
         self.by_id.get(&(chat_id, message_id)).cloned()
     }
 
+    /// Patches a cached message in place. Returns whether it was there. The
+    /// clone-mutate-reinsert alternative copies the whole message — text,
+    /// reactions and bot menu included — for every view count a channel post
+    /// receives.
+    fn update(
+        &mut self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        f: impl FnOnce(&mut Message),
+    ) -> bool {
+        match self.by_id.get_mut(&(chat_id, message_id)) {
+            Some(message) => {
+                f(message);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn update_poll(&mut self, poll: &Poll) -> Vec<(ChatId, MessageId)> {
         let mut changed = Vec::new();
         for ((chat_id, message_id), message) in &mut self.by_id {
@@ -70,6 +89,9 @@ pub(crate) struct Reducer {
     pub handle: TdHandle,
     pub bootstrap: BootstrapConfig,
     pub messages: Arc<std::sync::Mutex<MessageCache>>,
+    /// Set once and never cleared when TDLib reports a log-out, so a later
+    /// `Closed` can be told apart from an ordinary client shutdown.
+    pub logged_out: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Everything needed to answer `authorizationStateWaitTdlibParameters`.
@@ -201,35 +223,28 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let last_read = update["last_read_inbox_message_id"].as_i64().unwrap_or(0);
                 let unread = update["unread_count"].as_i64().unwrap_or(0);
-                let previous = self
-                    .writer
-                    .store
-                    .chat(chat_id)
-                    .map(|chat| (chat.last_read_inbox_message_id, chat.unread_count));
-                let updated = self.writer.with_chat_mut(chat_id, |c| {
+                let changed = self.writer.update_chat(chat_id, |c| {
+                    let changed =
+                        (c.last_read_inbox_message_id, c.unread_count) != (last_read, unread);
                     c.last_read_inbox_message_id = last_read;
                     c.unread_count = unread;
+                    changed
                 });
-                if updated && previous != Some((last_read, unread)) {
+                if changed == Some(true) {
                     self.publish_row_updated(chat_id);
                 }
             }
             "updateChatReadOutbox" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let last_read = update["last_read_outbox_message_id"].as_i64().unwrap_or(0);
-                let previous = self
-                    .writer
-                    .store
-                    .chat(chat_id)
-                    .map(|chat| chat.last_read_outbox_message_id);
-                let updated = self
-                    .writer
-                    .with_chat_mut(chat_id, |c| c.last_read_outbox_message_id = last_read);
-                if updated && previous.is_some_and(|previous| previous != last_read) {
+                let previous = self.writer.update_chat(chat_id, |c| {
+                    std::mem::replace(&mut c.last_read_outbox_message_id, last_read)
+                });
+                if let Some(previous) = previous.filter(|previous| *previous != last_read) {
                     self.hub.publish(SemanticEvent::HistoryChanged {
                         chat_id,
                         change: HistoryChange::OutboxReadStateChanged {
-                            previous: previous.unwrap_or(0),
+                            previous,
                             current: last_read,
                         },
                     });
@@ -447,13 +462,11 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let message_id = update["message_id"].as_i64().unwrap_or(0);
                 let is_pinned = update["is_pinned"].as_bool().unwrap_or(false);
-                {
-                    let mut cache = self.messages.lock().expect("message cache lock");
-                    if let Some(mut cached) = cache.get(chat_id, message_id) {
-                        cached.is_pinned = is_pinned;
-                        cache.insert(cached);
-                    }
-                }
+                self.messages.lock().expect("message cache lock").update(
+                    chat_id,
+                    message_id,
+                    |cached| cached.is_pinned = is_pinned,
+                );
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::Edited(message_id),
@@ -469,14 +482,14 @@ impl Reducer {
                     .as_array()
                     .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
                     .unwrap_or_default();
-                {
-                    let mut cache = self.messages.lock().expect("message cache lock");
-                    if let Some(mut cached) = cache.get(chat_id, message_id) {
+                self.messages.lock().expect("message cache lock").update(
+                    chat_id,
+                    message_id,
+                    |cached| {
                         cached.reply_info = reply_info;
                         cached.reactions = reactions;
-                        cache.insert(cached);
-                    }
-                }
+                    },
+                );
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::Edited(message_id),
@@ -533,9 +546,10 @@ impl Reducer {
             "updateMessageContent" | "updateMessageEdited" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let message_id = update["message_id"].as_i64().unwrap_or(0);
-                {
-                    let mut cache = self.messages.lock().expect("message cache lock");
-                    if let Some(mut cached) = cache.get(chat_id, message_id) {
+                self.messages.lock().expect("message cache lock").update(
+                    chat_id,
+                    message_id,
+                    |cached| {
                         if ty == "updateMessageContent" {
                             cached.content = MessageContent::parse(&update["new_content"]);
                             cached.content_type = update["new_content"]["@type"]
@@ -545,9 +559,8 @@ impl Reducer {
                         } else {
                             cached.edit_date = update["edit_date"].as_i64().unwrap_or(0);
                         }
-                        cache.insert(cached);
-                    }
-                }
+                    },
+                );
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::Edited(message_id),
@@ -690,13 +703,7 @@ impl Reducer {
 
     /// Publishes an in-place row refresh for every list the chat is in.
     fn publish_row_updated(&self, chat_id: ChatId) {
-        let lists: Vec<ChatListKey> = self
-            .writer
-            .store
-            .chat(chat_id)
-            .map(|c| c.positions.iter().map(|p| p.list).collect())
-            .unwrap_or_default();
-        for list in lists {
+        for list in self.writer.store.chat_list_keys(chat_id) {
             self.hub.publish(SemanticEvent::ChatListChanged {
                 list,
                 chat_id,
@@ -709,6 +716,9 @@ impl Reducer {
         let auth = AuthState::parse(state);
         match &auth {
             AuthState::WaitTdlibParameters => self.send_tdlib_parameters(),
+            AuthState::LoggingOut => self
+                .logged_out
+                .store(true, std::sync::atomic::Ordering::SeqCst),
             AuthState::Ready => {
                 // InitializeReady warm-up: preload the main chat list.
                 self.handle.send_detached(json!({

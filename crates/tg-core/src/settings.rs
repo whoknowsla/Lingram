@@ -181,6 +181,12 @@ pub struct AppSettings {
     pub send_by_enter: bool,
     /// Mark messages as read while scrolling past them.
     pub mark_read_on_scroll: bool,
+    /// Split view: open each conversation in a window of its own rather than
+    /// in the shell's content pane. The point is keyboard containment — a
+    /// separate window is the only container Tab cannot walk out of, so the
+    /// conversation's own controls are all focus can reach until Escape
+    /// closes it (`interaction::ConversationHost`).
+    pub split_view: bool,
     /// The rate a voice message starts playing at; Shift+Left/Right change
     /// it for the message in hand without changing this default.
     pub voice_playback_speed: f64,
@@ -207,6 +213,7 @@ impl Default for AppSettings {
             font_scale: 1.0,
             send_by_enter: true,
             mark_read_on_scroll: true,
+            split_view: false,
             voice_playback_speed: 1.0,
             audio_input: DevicePreference::default(),
             audio_output: DevicePreference::default(),
@@ -251,9 +258,8 @@ impl AppSettings {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(data_dir)?;
         let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(Self::path(data_dir), text)
+        crate::persist::write_atomic(&Self::path(data_dir), text.as_bytes())
     }
 }
 
@@ -270,6 +276,7 @@ mod tests {
             font_scale: 1.4,
             send_by_enter: false,
             mark_read_on_scroll: false,
+            split_view: true,
             voice_playback_speed: 1.5,
             audio_input: DevicePreference {
                 name: "Studio microphone".into(),
@@ -293,6 +300,13 @@ mod tests {
         std::fs::write(AppSettings::path(&dir), "{ not json").expect("write");
         assert_eq!(AppSettings::load(&dir), AppSettings::default());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Split view is off by default: the shell's own split view is what a
+    /// user gets until they ask for a separate conversation window.
+    #[test]
+    fn split_view_is_off_until_it_is_asked_for() {
+        assert!(!AppSettings::default().split_view);
     }
 
     #[test]

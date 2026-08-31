@@ -9,10 +9,11 @@ ADRs); divergences are listed at the bottom.
 | Feature | Status | Where |
 |---|---|---|
 | tdjson FFI, single receive thread, `@extra` correlation | Done | `crates/td-client` |
+| Ordered native shutdown: all account clients reach `authorizationStateClosed`, then the TDLib receive thread and tg-core workers are joined before process destructors | Done + allocator-stress/native lifecycle checks | `crates/td-client`, `tg-core/src/session/`, `tg-gtk/src/{accounts,main}.rs` |
 | Session bootstrap (`setTdlibParameters`, options, per-session DB dir) | Done | `tg-core/src/reducer.rs` |
-| Auth state machine + screens (phone default, code, secondary QR, email code, 2FA password/recovery, registration) | Done + live QR/recovery Orca pass required | `tg-core/src/types.rs`, `tg-core/src/session.rs`, `tg-gtk/src/auth.rs` |
+| Auth state machine + screens (phone default, code, secondary QR, email code, 2FA password/recovery, registration) | Done + live QR/recovery Orca pass required | `tg-core/src/types.rs`, `tg-core/src/session/`, `tg-gtk/src/auth.rs` |
 | Reducer/store + semantic invalidation events (ADR-2/3) | Done | `tg-core/src/{store,reducer,events}.rs` |
-| Ordered chat-list index + `loadChats` retry contract | Done | `tg-core/src/store.rs`, `session.rs` |
+| Ordered chat-list index + `loadChats` retry contract | Done | `tg-core/src/store.rs`, `session/` |
 | Chat list UI (incremental remove+insert, in-place refresh) | Done | `tg-gtk/src/chat_list.rs` |
 | History window: separators, 900 s grouping, unread divider, 200-row cap | Done + property-style tests | `tg-core/src/history.rs` |
 | Pagination (older/newer, 800 px thresholds, single-flight, short-result loop) | Done | `tg-core/src/loader.rs`, `tg-gtk/src/chat_view.rs` |
@@ -23,7 +24,7 @@ ADRs); divergences are listed at the bottom.
 | Failed send recovery (`resendMessages`, F5, assertive announcement) | Done | same |
 | Drafts (debounced save, flush on close, remote apply when not dirty, draft in chat-list preview + narration) | Done | `tg-core/src/composer.rs`, `tg-gtk` |
 | Chat search: local chats, server title matches, public @usernames (message a stranger) | Done | `tg-core/src/search.rs`, `tg-gtk/src/search.rs` |
-| In-chat message search: debounced TDLib search, normal/secret-chat pagination, result-count announcements, history jump on activation | Done | `tg-core/src/session.rs`, `tg-gtk/src/chat_search.rs` |
+| In-chat message search: debounced TDLib search, normal/secret-chat pagination, result-count announcements, history jump on activation | Done | `tg-core/src/session/`, `tg-gtk/src/chat_search.rs` |
 | Conversation header: keyboard-ordered profile picture, chat information, and message-search actions; private presence or group member/online counts; named live chat actions; progressive embedded/small/full photo loading with progress and cancel/retry; Ctrl+F opens in-chat search | Done + manual Orca pass required | `tg-core/src/{types,session,reducer}.rs`, `tg-summary`, `tg-gtk/src/{chat_view,chat_profile,media}.rs` |
 | Send/receive sound cues (Unigram's audio, embedded) | Done | `tg-gtk/src/sounds.rs` |
 | Desktop notifications for every account: TDLib group/update mirror, privacy fallback, stale/open-chat/startup/reconnect suppression, withdrawal, account-aware activation | Implemented + desktop integration pass required | `tg-core/src/{types,store,reducer,events,session}.rs`, `tg-gtk/src/{notifications,app}.rs` |
@@ -35,7 +36,7 @@ ADRs); divergences are listed at the bottom.
 | Forwarding (chat picker with search, "without quoting" option) | Done | `tg-gtk/src/forward.rs`, `session.forward_messages` |
 | Multi-select (Space toggles, rows become check boxes, bulk forward/delete/copy) | Done | `tg-core/src/selection.rs`, `tg-gtk/src/chat_view.rs` |
 | Pin/unpin, copy message link | Done | `tg-gtk/src/chat_view.rs` |
-| Media: photo viewer, video/GIF player, audio & voice player with seek slider, documents via the system handler, Save as | Done | `tg-gtk/src/media.rs` |
+| Media: optional libmpv music/video with automatic in-window GStreamer fallback; GStreamer voice playback/recording; explicit accessible transport controls; photo viewer, documents via the system handler, Save as | Implemented + live media/Orca pass required | `tg-gtk/src/{media,mpv,voice}.rs` |
 | Typed media content (photo/video/audio/voice/round/document/animation) with duration, size and unplayed state | Done | `tg-core/src/types.rs`, `tg-summary` |
 | Keyboard-only operation (Enter send, Shift/Ctrl+Enter newline, Up-to-edit, r/e/Delete/F5/Ctrl+C on rows, PageUp/Down composer↔history, Escape unwind, Ctrl+End jump to present) | Done | `tg-gtk/src/chat_view.rs` |
 | Selectable message text (Ctrl+Enter opens a focused, read-only text view with normal selection/copy and focus restoration) | Implemented + open-chat Orca pass required | `tg-summary`, `tg-gtk/src/{chat_view,message_text}.rs` |
@@ -49,20 +50,23 @@ ADRs); divergences are listed at the bottom.
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
 | Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
 | Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, leave and end-for-everyone; audio only | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
-| Attach: photo, file, or a new poll — button one Shift+Tab from the message box, Ctrl+Shift+A from anywhere in the conversation, captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
+| Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation, captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
+| Composer emoji picker: button after Attach, Ctrl+Shift+E activation, eight Unigram categories, one bounded arrow-navigable emoji list, announced Ctrl+Left/Right category switching, caret insertion | Implemented + open-chat Orca/keyboard pass required | `tg-summary`, `tg-gtk/src/{emoji,chat_view}.rs` |
 | Received polls: typed updates, row summaries, Enter/context-menu open, one-stop radio/check-box option list, visible results and keyboard voting | Implemented + live poll/Orca pass required | `tg-core/src/{types,reducer,session,actions}.rs`, `tg-summary`, `tg-gtk/src/{poll,chat_view}.rs` |
 | Bots and composer completion: inline-keyboard menus and message links as one Tab-reached list with real button/link roles, callback presses answered aloud, `/` command completion and TDLib-filtered `@` mentions in one non-focus-stealing popup; username-less choices preserve `textEntityTypeMentionName` through drafts/sends | Implemented + open-chat Orca pass required | `tg-core/src/{commands,mentions,links,types,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
-| Bot invoice checkout: `inlineKeyboardButtonTypeBuy`, Telegram Stars, seller order/shipping fields, HTTPS Stripe/SmartGlocal card tokenization, cancel-default review and token-only `sendPaymentForm` | Implemented + live Premium bot/Orca pass required; web-only providers remain unavailable | `tg-core/src/payment.rs`, `session.rs`, `types.rs`, `tg-summary`, `tg-gtk/src/{payment,chat_view}.rs` |
+| Bot invoice checkout: `inlineKeyboardButtonTypeBuy`, Telegram Stars, seller order/shipping fields, HTTPS Stripe/SmartGlocal card tokenization, cancel-default review and token-only `sendPaymentForm` | Implemented + live Premium bot/Orca pass required; web-only providers remain unavailable | `tg-core/src/payment.rs`, `session/`, `types.rs`, `tg-summary`, `tg-gtk/src/{payment,chat_view}.rs` |
 | Telegram application links: `@username`, ID mentions, `t.me`/`telegram.me`/`telegram.dog`, and `tg:` public-chat, message, and invite links stay in-app; private invites show accessible information plus Join/Request to join, linked messages receive a focused history slice, and unsupported Telegram deep-link types are announced without opening a browser | Implemented + live invite/link/Orca pass required | `tg-core/src/{links,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
 | No message box in a chat that refuses messages (read-only channel, muted group, restricted user, left/banned), with the reason spoken | Done | `tg-core/src/permissions.rs`, `tg-gtk/src/chat_view.rs` |
 | Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, language, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
-| Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll, application-wide audio devices), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
+| Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll, split view, application-wide audio devices), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
+| Split view: the conversation in a window of its own, Tab confined to it, Escape closes it and returns to the chat list | Implemented + Orca pass required | `tg-core/src/interaction.rs`, `tg-gtk/src/app.rs`, `settings/local.rs` |
+| A call runs beside the app: separate window, Escape returns to Lingram, Ctrl+Shift+C returns to the call, and no second call can be started while one runs | Implemented + Orca pass required | `tg-core/src/call.rs`, `tg-gtk/src/calls.rs`, `group_calls.rs`, `chat_view.rs` |
 | Application-wide microphone and speaker: one Settings choice applied to calls, voice-message playback and recording, media windows and sound cues | Implemented + device-switch Orca pass required | `tg-gtk/src/audio.rs`, `settings/audio.rs`, `voice.rs`, `sounds.rs`, `media.rs`, `call_native.rs` |
 | Announcement verbosity tiers wired to the policy matrix | Done | `tg-gtk/src/announcer.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 | Deterministic account-free AT-SPI regression fixture and pull-request workflow | Implemented + locally verified under Xvfb; CI repeats it for pull requests | `tg-gtk/src/atspi_fixture.rs`, `scripts/check-atspi.sh`, `.github/workflows/accessibility.yml` |
 
-Test suite: 302 unit tests across td-client/tg-core/tg-summary/tg-gtk (window
+Test suite: 334 unit tests across td-client/tg-core/tg-summary/tg-gtk (window
 invariants, divider placement, split/draft round-trips, chat-list ordering,
 event routing, narration order, the Escape ladder, service-message text,
 empty-title fallbacks, search sectioning and query normalization, media
@@ -70,7 +74,9 @@ parsing and summaries, the action-menu gating matrix, selection bookkeeping,
 settings persistence, the notification/privacy round trips, the send-rights
 matrix, the playback-speed ladder, the voice-note waveform packing, reaction
 parsing/request shapes, counted reaction narration, chat-action gating, call
-state/media parsing, signaling queue bounds, device fallback and I420 video
+state/media parsing, signaling queue bounds, device fallback, libmpv API/load
+ordering and audio-device mapping, structured GStreamer codec failures, emoji category
+inventory/navigation, native FFI layout and receive-thread shutdown, and I420 video
 conversion, the account registry and its menu model, the attach-rights and
 attach-menu gating, poll validation and received-poll parsing/narration,
 email/recovery authorization-state parsing, notification-event routing,
@@ -80,7 +86,11 @@ request shapes and preview narration, bot-menu narration, user-presence
 summaries, and conversation-header action/member-count summaries, the
 video-chat entry-point matrix, group-call mute states, participant ordering
 and narration, channel-comment parsing/wording/action gating, discussion
-request scoping, two-chat event routing, and linked-group membership rules).
+request scoping, two-chat event routing, and linked-group membership rules,
+the sign-out-versus-shutdown decision behind `authorizationStateClosed`, the
+split-view host/open/close/relocation plans, the private-call control matrix,
+and the emoji picker's return target, the day-ordinal round trip of the
+local-time helper, and atomic settings replacement).
 `cargo clippy --workspace --all-targets` is warning-free.
 
 ## Accessibility invariants (learned from AT-SPI tree inspection)
@@ -238,12 +248,15 @@ screen-reader-only regression, so they are stated here explicitly.
     progress does not refresh chat or message lists. No historical profile-photo
     bytes are fetched in bulk, and ordinary cache clearing retains Telegram's
     profile-photo file type as Unigram does.
-23. **An account is a whole surface, not a parameter** *(structure verified
-    live; the account menu's own Orca pass is still required)*. Every widget
-    below the shell is built against one `Arc<Session>`, so switching accounts
-    unparents one surface and parents another, and an account that is not on
-    screen has no chat list, history, composer or recorder in AT-SPI at all —
-    the same rule as invariant 19, applied one level up. Two consequences that
+23. **An account is a whole surface, not a parameter** *(inactive-stack
+    exclusion verified by the AT-SPI fixture; the account menu's own Orca pass
+    is still required)*. Every widget below the shell is built against one
+    `Arc<Session>`. The shell keeps those surfaces parented in a `gtk::Stack`
+    and switches its visible child; removing and later reparenting a realized
+    surface makes GTK try to assign its accessible roles a second time. An
+    account that is not on screen has no chat list, history, composer or
+    recorder in AT-SPI at all — the same rule as invariant 19, applied one
+    level up. Two consequences that
     are easy to get wrong:
     - **Nothing per-account may be bound to the window.** Escape, Ctrl+1/2,
       Ctrl+F and the `nav.*` places actions hang off the surface root, because
@@ -252,9 +265,10 @@ screen-reader-only regression, so they are stated here explicitly.
       Only the account switcher, Add Account, close and activation are on the
       window.
     - **A background account may not speak or take focus.** The sign-in,
-      connection-state and chat-list-populated handlers all check
-      `widget.root().is_some()` first: an account syncing in the background
-      would otherwise announce "Signed in, chat list" over the account the
+      connection-state and chat-list-populated handlers all check that their
+      surface is mapped: every cached surface is rooted by the stack, but only
+      its visible child is mapped. Without that gate an account syncing in the
+      background would announce "Signed in, chat list" over the account the
       user is reading, and pull focus out of it.
 24. **The sign-in screen of an added account has a visible way out.** It
     replaces the whole shell, so the navigation menu that would switch back is
@@ -263,15 +277,15 @@ screen-reader-only regression, so they are stated here explicitly.
     bound on the sign-in subtree rather than the window so it cannot reach the
     chat-surface ladder. The first account gets no Cancel, because it has
     nowhere to return to.
-25. **The Attach button is a tab stop only where it can do something.**
+25. **Attach and Emoji have a stable composer focus order.**
     `attach_button_widget` returns `None` when the chat allows no photo, file
     or poll, exactly as `composer_widget` does for a read-only chat, so Tab is
-    never aimed at a hidden widget. Its place in the cycle is fixed:
-    Shift+Tab from the message box reaches Attach, Shift+Tab again reaches the
-    message list; forward, the history (or the optional reaction list) leads
-    to Attach and then the message box. The button is simply the first child
-    of the composer box, so forward Tab needs no interception — only the
-    reverse hops are bound, one on the composer and one on the button.
+    never aimed at a hidden widget. Emoji exists in every writable chat. The
+    cycle is fixed: history (or an optional detail list) → Attach when allowed
+    → Emoji → message box. Shift+Tab reverses that exact path, so the first
+    stop from the message box is always Emoji and the next is Attach when it
+    exists. The controls are children in that order; only reverse hops need
+    interception.
 26. **Ctrl+Shift+A is bound on the conversation root, not the window.** The
     conversation page is attached only while a chat is open, so the shortcut
     is inert on the chat list without any "is a chat open" check — the same
@@ -451,19 +465,21 @@ screen-reader-only regression, so they are stated here explicitly.
     critical chat/header/history/poll contracts. `scripts/check-atspi.sh`
     launches it under Xvfb and asserts names, roles, states, descriptions,
     one-node narration, unnamed focusables and total node count. A local run
-    verified all contracts across the fixture's 32 exposed nodes. Real
+    verified all contracts across the fixture's 105 exposed nodes, including
+    backend-independent media transport names and descriptions. Real
     keyboard behavior and Orca speech still require the owner's manual pass.
 44. **The audio device is an application choice, not a call choice.** One
     microphone and one speaker in Settings > Audio reach every path that
     plays or records: calls (NTgCalls), voice messages and cues (GStreamer
-    elements built by `audio.rs`), and the video window. What is persisted is
-    the platform's own identifier — a PulseAudio node name, or an ALSA PCM
-    where there is no sound server — because that is the only name NTgCalls,
-    GStreamer and `pactl` all speak; settings files written when this was a
-    call-only setting are migrated by reading the id back out of NTgCalls'
-    descriptor. A remembered device that is not plugged in keeps its place in
-    the list, named "not connected", and playback falls back to the system
-    default rather than failing.
+    elements built by `audio.rs`), libmpv music/video, and the GStreamer video
+    fallback. What is persisted is the platform's own identifier — a
+    PulseAudio node name, or an ALSA PCM where there is no sound server — and
+    each backend descriptor is derived from it (`pulse/` or `alsa/` for
+    libmpv). Settings files written when this was a call-only setting are
+    migrated by reading the id back out of NTgCalls' descriptor. A remembered
+    device that is not plugged in keeps its place in the list, named "not
+    connected", and playback falls back to the system default rather than
+    failing.
 45. **A call re-resolves its devices for as long as it runs.** Settings
     changed mid-call, a headset plugged in, the current device unplugged: each
     re-reads NTgCalls' enumeration and re-pushes microphone and speaker into
@@ -474,6 +490,15 @@ screen-reader-only regression, so they are stated here explicitly.
     trusting a snapshot (`media_audio.cpp`). Their per-call override of the
     global device is deliberately not ported: Lingram has one application
     device, and the call window's drop-downs affect only the call in hand.
+46. **A media backend is never the keyboard surface** *(control names,
+    descriptions and render-leaf exclusion mechanically checked; real
+    libmpv/GStreamer playback and Orca speech still require the owner's
+    manual pass)*. Both backends are driven by Lingram-owned Play/Pause and
+    position controls with stable audio/video names and shortcut descriptions.
+    The libmpv `GtkGLArea` and GStreamer picture are non-focusable Presentation
+    leaves. Initial focus lands on Play/Pause, Space toggles, Left/Right seek,
+    and Escape closes. Switching backend cannot replace the controls or move
+    focus into rendered video.
 
 
 ## Verified against a live TDLib
@@ -573,16 +598,18 @@ artifacts.
     batch properties call, so "delete for everyone" over a selection is
     offered only when every message allows it — the same result Unigram's
     popup computes, one round trip per message.
-12. **Media plays in-app via GTK's GStreamer backend**, not an external
-    player, so the transport controls stay inside the accessible focus chain.
-    Unigram's LibVLC stack and its streaming-from-partial-download path are
-    Windows-specific and are not reproduced; files are played once complete.
-    GStreamer's plugin set therefore decides what plays in-app: a format it
-    cannot decode (AAC without `gst-libav`) reports an asynchronous error,
-    which every player watches for, announces, and answers by handing the
-    file to the system media player. That escape hatch is also a standing
-    button, not only a failure path. Unigram ships its own codec set and has
-    no equivalent problem.
+12. **Media playback is libmpv-first for music/video and GStreamer-first for
+    voice.** libmpv is optional and dynamically loaded, so it broadens codec
+    support without becoming a startup dependency; its video frames render in
+    a `GtkGLArea` rather than a foreign window. A missing library or playback
+    failure switches the same surface to GStreamer. Voice messages, recording,
+    device monitoring and cues stay on the stable speech-oriented GStreamer
+    path. Lingram owns every transport control, keeping play/pause and seeking
+    in the accessible focus chain whichever backend is active. Files are still
+    played only after TDLib completes them; Unigram's partial-download path is
+    not reproduced. Structured GStreamer discovery/missing-plugin messages
+    drive codec guidance; after both backends fail the system media player is
+    the final fallback and a standing explicit button.
 13. **Settings are ten categories in a list, each opening as a page**, not
     Unigram's nested navigation of ~30 sub-pages and not the expanders this
     client had first. One short list to arrow through, Enter to open, Back
@@ -603,8 +630,9 @@ artifacts.
     unusable), and a rate change is a flushing seek at the current position.
     GStreamer 1.28.4's `playbin3` aborted the process inside `decodebin3` when
     voice and short-cue pipelines overlapped, so sent/received cues use the
-    same stable backend rather than `GtkMediaFile`. Video stays on
-    `GtkMediaFile`, which renders for free and has no rate story to tell.
+    same stable backend rather than `GtkMediaFile`. Normal music instead uses
+    libmpv so its codec coverage and controls match video; voice remains here
+    because the speech-tuned filter and recording pipeline are GStreamer work.
 16. **Voice notes are recorded to Ogg Opus, mono, 48 kHz, 32 kbit/s** —
     what Telegram voice notes are; anything else arrives at other clients as a
     file attachment rather than a playable message. The waveform other clients
@@ -676,19 +704,20 @@ artifacts.
     would either depend on GTK/GIO or duplicate account-shell ownership; the
     documented behavior and store-before-event rule are preserved.
 
-26. **The video window's audio is routed by moving its stream, not by
-    configuring it.** Every pipeline this app builds is pointed at the chosen
-    speaker directly. `gtk::MediaFile` is the exception: its pipeline is
+26. **The GStreamer video fallback's audio is routed by moving its stream,
+    not by configuring it.** libmpv and every pipeline this app builds are
+    pointed at the chosen speaker directly. `gtk::MediaFile` is the exception:
+    its pipeline is
     private to GTK, which exposes no audio-device property, and libpulse does
     not read a `PULSE_SINK` environment variable (checked against the
-    installed library, not assumed). So after a video window starts, the app
+    installed library, not assumed). So after that fallback starts, the app
     asks the sound server — through `pactl`, already used to read the system
     default — to move the sink-inputs belonging to *this process* onto the
     chosen device, retrying a few times because the stream appears well after
     playback starts. Streams belonging to any other process are never touched:
     moving them could reroute the screen reader itself. Where no
-    PulseAudio-compatible server exists the video window keeps following the
-    system default.
+    PulseAudio-compatible server exists the GStreamer fallback keeps following
+    the system default.
 
 27. **A group call is audio only, and offers no local-only participant
     controls.** The video-chat surface joins, speaks, listens, mutes, raises a
@@ -771,6 +800,200 @@ artifacts.
     `payment_form_submit`, and this GTK4 build has no WebKit 6 runtime. Opening
     that page in an ordinary browser would strand the callback and falsely
     imply that Lingram could finish the charge.
+
+32. **Process shutdown is an ownership boundary, not an abrupt return from
+    `main`.** Every account sends TDLib `close` and waits for
+    `authorizationStateClosed`; only then does the process stop and join its
+    sole `td_receive` thread, followed by the Tokio workers. Native call
+    engines likewise join their worker after `ntg_destroy`, and their callback
+    userdata is reclaimed only after that destruction completes. This order is
+    required because glibc begins C/C++ process destructors while other threads
+    are still live: returning with active TDLib schedulers made allocator
+    metadata damage surface later as `free(): chunks in smallbin corrupted` or
+    `corrupted double-linked list` during unrelated TLS/thread cleanup.
+    NTgCalls output ownership follows its pinned C++ implementation too:
+    `new[]` results use the DSO's `operator delete[]`, while only the
+    `strdup`-allocated error string uses `free`.
+
+33. **`authorizationStateClosed` is not a sign-out.** TDLib reports the same
+    state when a client is closed at shutdown, when one is retired
+    deliberately, and when the user logs out; the account registry acts on the
+    last of those by *deleting the account's database directory*. Reading
+    every `Closed` as a sign-out is what silently removed second accounts on
+    quit — the observed symptom being an `accounts.json` left holding one
+    slot with `user_id: 0` and every other numbered directory gone. The
+    decision now goes through `tg_core::accounts::closed_is_sign_out`, which
+    requires positive evidence: a sticky `logged_out` flag the reducer sets
+    when it sees `authorizationStateLoggingOut`. It has to be sticky and set
+    by the reducer, because the authorization state is published over a
+    `watch` channel that keeps only the latest value — a consumer not
+    scheduled between `LoggingOut` and `Closed` sees only the latter.
+    `Registry::add` also creates the database directory, so a slot added and
+    abandoned before its client starts is not dropped by `reconcile`.
+
+34. **Split view is a keyboard decision, not a visual one.** With it on, the
+    conversation is re-hosted in a window of its own
+    (`tg_core::interaction::ConversationHost`), because a separate window is
+    the only container GTK offers that Tab cannot walk out of: everything the
+    conversation owns is reachable and nothing else is, until Escape closes it
+    and returns to the chat list. Consequences that are easy to get wrong and
+    are all handled in `app.rs`:
+
+    - The widget is moved **only when the preference changes**, never per
+      chat. Reparenting a realized subtree is safe here (verified under Xvfb:
+      page child ↔ window content, twice, with `G_DEBUG=fatal-criticals`), but
+      it is not something to do on every open.
+    - Escape and Ctrl+F are bound on **both** hosts. A controller on the
+      account surface never sees a key pressed in another window.
+    - Declared tab-stop neighbours outside the conversation are dropped in
+      split view (`leave_conversation` returns `None`), so GTK cycles within
+      the window instead of grabbing focus in a window the user cannot see.
+    - `chat_view` resolves *its own* window from the widget tree
+      (`view_window`) rather than the shell window it was built against;
+      focus tests, dialog parents, clipboard and "is the user here" all
+      depend on it, and presence follows either window being active.
+    - The conversation window is **not** an `ApplicationWindow`: a window
+      added to the application keeps it alive until destroyed, and this one is
+      only ever hidden, so Lingram would never quit.
+    - `Announcer` announces from the active toplevel (`add_root`). GTK emits
+      an announcement from one accessible node, and an announcement made in
+      the window the user just left is an announcement they may never hear.
+      The call windows register the same way.
+
+35. **A call is a window, not a mode.** Reading and answering messages during
+    a call is ordinary use, so the call window is transient but never modal,
+    Escape there returns to Lingram (bubble phase, so a device combobox or a
+    participant menu still owns Escape while open) and says the call is still
+    running, and Ctrl+Shift+C comes back to it. What *is* removed for the
+    duration is the ability to start another call:
+    `tg_core::call::call_controls` takes the header's voice and video controls
+    away while either coordinator holds a call, hidden rather than disabled so
+    they cost no tab stop. Ctrl+Shift+C exists because that removal leaves
+    nothing in the header to activate.
+
+36. **A dynamically loaded native library is loaded once for the process, and
+    never unloaded.** Both bindings — NTgCalls (`call_native.rs`) and libmpv
+    (`mpv.rs`) — resolve their function table behind a `OnceLock` and keep it
+    for the life of the process.
+
+    Measured on this machine, with `measure_ntgcalls_binding_cost` and
+    `measure_libmpv_binding_cost` (both `#[ignore]`d; they need the optional
+    runtimes):
+
+    * NTgCalls, eight bindings — one private-call and one video-chat
+      coordinator for each of the four accounts — **23.0 ms** per instance
+      against **2.6 ms** shared. Most of that is the device enumeration, not
+      the `dlopen`: the opens overlap, so each is only a refcount bump. About
+      20 ms of start-up, once.
+    * libmpv **28 ms per media file**. This one is much larger than it looks,
+      and measuring it needs care: each `Player` owned the table, so the last
+      one closing dropped the reference count to zero and *really* unloaded a
+      library that pulls the whole of FFmpeg in with it — 222 ms for eight
+      open/close cycles, against 24 ms once and then nothing. A first attempt
+      at this measurement held a reference throughout and reported 12 µs,
+      which is the cost of a refcount bump and not of anything the old code
+      did.
+
+    The second reason is not a measurement: `dlclose` on the last reference
+    would unload a media engine whose own worker threads may still be winding
+    down — the same race against native teardown that shutdown ordering
+    exists to avoid everywhere else in this application. Neither table keeps
+    its `dlopen` handle, which also makes both of them plain function
+    pointers, so the `unsafe impl Send`/`Sync` promises they used to need are
+    gone.
+
+37. **Native callback polling belongs to the call, not to the coordinator.**
+    Both coordinators drain their engine's callbacks from a `glib` timeout on
+    the main loop. Installing that timeout at construction meant it ran at
+    33 ms and 50 ms for the life of the application, per account, finding no
+    engine to read: about two hundred no-op main-loop wake-ups a second on a
+    four-account install. It is now started where an active call is installed
+    and returns `Break` on the first tick with none.
+
+    `measure_idle_call_polling` puts the CPU cost of those eight timers at
+    **1.9 ms per five idle seconds**, against 17 µs with none — about 0.04 %
+    of one core. So this is not a CPU saving worth the name, and it should
+    not be described as one. What it removes is roughly two hundred wake-ups
+    a second on an otherwise idle main loop, which is a question about how
+    deeply a laptop can idle rather than about how much work it does; that
+    part is unmeasured, because there is no power-measurement tooling on the
+    development machine. The change stands on being correct — a coordinator
+    with no call has nothing to poll.
+
+38. **The update pipeline reads chats without copying them.** `Chat` owns its
+    title, photo, draft and last message, so `Store::chat` is a deep copy —
+    and the reducer was making one per read-state update, per row refresh,
+    and once more for every chat-list event naming a chat that is not even
+    on screen. `Store::with_chat` / `with_user` borrow under the read lock
+    for the callers that want a field or two, and `StoreWriter::update_chat`
+    lets a closure report what changed from inside the single write lock.
+    Their closures must not block and must not read the store again: they
+    run with a `RwLock` read guard held.
+
+    Keep the size of this honest. Measured over 20 000 reads of a 300-chat
+    store, heaptrack counts **five allocations per copying read against one
+    per borrowing read** — title, positions, message text, content type and
+    entities — and the call goes from about 88 ns to 22 ns. It is real
+    allocator churn on the busiest path in the client, and it is also only
+    tens of nanoseconds per update: worth doing, not worth calling a latency
+    win. The scaffolding that produced those numbers is not kept, because it
+    had to carry a copy of the superseded code to compare against.
+
+39. **Activating a running Lingram raises its window; it does not build a
+    second one.** `GApplication` delivers a second launch of the same
+    application id to the primary instance as another `activate`, and the
+    handler built a whole new shell each time — a second window, with a
+    second equally live accessibility tree for the same account. The account
+    manager was already idempotent; the window now is too.
+
+40. **The files this client owns are replaced atomically.** `settings.json`
+    and `accounts.json` are rewritten on every change and read back with
+    "unreadable means start over" semantics, so a truncated write silently
+    costs the user every preference, or the names and active choice of every
+    account. `tg_core::persist::write_atomic` writes a sibling temporary,
+    `fsync`s it and renames it over the target, so a reader sees the whole
+    of one version or the whole of the previous one.
+
+41. **libmpv needs `LC_NUMERIC=C`, and GTK takes it away.** `mpv_create`
+    refuses on any other numeric locale — "Non-C locale detected. This is not
+    supported." — and returns null, while GTK sets the process locale from
+    the environment during its own start-up. The two together meant that on
+    every machine whose `LANG` is not `C` or `POSIX` — nearly all of them —
+    libmpv could not be created at all, the optional backend reported itself
+    unavailable, and playback spent its entire life on the GStreamer
+    fallback while looking like it was working as designed.
+
+    It hid well: the fallback is exactly what a machine without libmpv is
+    supposed to do, and the announcement says so politely. The audio-only
+    unit test passed throughout, because it never calls `gtk::init` and so
+    never leaves the `C` locale; only the OpenGL renderer test, which does,
+    reproduced it. `mpv::force_c_numeric_locale` now restores the category
+    once, at the point libmpv is first bound. Only `LC_NUMERIC` moves —
+    dates, collation and messages keep the user's locale, and Rust's own
+    formatting is locale-independent.
+
+## Measured, and deliberately not acted on
+
+**Parsing a history page through a `Value` DOM is about three times the cost
+of deriving `Deserialize` — and it is still not worth rewriting `types.rs`
+for.** `measure_message_parse_shapes` puts a 100-message page (134 KB, the
+field set the current schema actually emits) at **450 µs** through
+`serde_json::from_slice::<Value>` plus `Message::parse`, against **147 µs**
+deriving straight from the bytes.
+
+The reason is not what it was expected to be. The prediction was that TDLib's
+`@type` polymorphism would map to serde's *internally tagged* enums, which
+buffer a map before dispatching on the tag, and that this would cost about
+what building a `Value` costs. That is wrong: the buffering is much cheaper
+than materializing all forty-odd fields of a `message`, because a derived
+`Deserialize` **skips** the fields it does not want and a DOM cannot.
+
+It stays unactioned anyway, on the absolute numbers rather than the ratio.
+Opening a chat is a few pages, so this is a fraction of a millisecond against
+a rewrite of a 2971-line file whose hand-written parsers are the single place
+this client's tolerance for TDLib's schema lives — `FormattedText.entities`
+stays a raw `Value` for round-trips either way. Worth revisiting only if
+history parsing ever shows up somewhere that matters.
 
 ## Known gaps (next milestones)
 

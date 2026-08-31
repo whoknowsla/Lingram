@@ -93,6 +93,10 @@ struct State {
 #[derive(Clone)]
 pub struct Announcer {
     widget: gtk::Widget,
+    /// Other toplevels this application puts on screen — split view's
+    /// conversation window. Shared by every clone, because which one is
+    /// active is a fact about the application, not about one announcer.
+    roots: Rc<RefCell<Vec<gtk::Widget>>>,
     state: Rc<RefCell<State>>,
     verbosity: Rc<Cell<Verbosity>>,
 }
@@ -101,11 +105,45 @@ impl Announcer {
     pub fn new(widget: &impl IsA<gtk::Widget>) -> Self {
         Announcer {
             widget: widget.clone().upcast(),
+            roots: Rc::new(RefCell::new(Vec::new())),
             state: Rc::new(RefCell::new(State {
                 last: HashMap::new(),
             })),
             verbosity: Rc::new(Cell::new(Verbosity::default())),
         }
+    }
+
+    /// Registers a second toplevel to announce from while it is the active
+    /// window.
+    ///
+    /// `gtk_accessible_announce` emits from one accessible node, and a screen
+    /// reader follows the window that has focus — so an announcement emitted
+    /// from the shell window while the user is in split view's conversation
+    /// window is an announcement in the wrong window.
+    pub fn add_root(&self, widget: &impl IsA<gtk::Widget>) {
+        let widget: gtk::Widget = widget.clone().upcast();
+        self.roots.borrow_mut().push(widget.clone());
+        // A call window is built and destroyed once per call; without this the
+        // list would grow one dead entry per call for the life of the process.
+        let roots = Rc::clone(&self.roots);
+        widget.connect_destroy(move |widget| {
+            roots.borrow_mut().retain(|root| root != widget);
+        });
+    }
+
+    /// The node to emit from: the active extra toplevel, or the shell window
+    /// it was built with.
+    fn target(&self) -> gtk::Widget {
+        self.roots
+            .borrow()
+            .iter()
+            .find(|root| {
+                root.root()
+                    .and_downcast::<gtk::Window>()
+                    .is_some_and(|window| window.is_active())
+            })
+            .cloned()
+            .unwrap_or_else(|| self.widget.clone())
     }
 
     /// Follows the user's verbosity preference for as long as both live.
@@ -135,7 +173,7 @@ impl Announcer {
             }
             state.last.insert(class, (now, message.to_owned()));
         }
-        self.widget.announce(message, class.priority());
+        self.target().announce(message, class.priority());
         tracing::debug!(?class, message, "announced");
     }
 }

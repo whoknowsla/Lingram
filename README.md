@@ -7,8 +7,11 @@ from an in-depth analysis of [Unigram](https://github.com/UnigramDev/Unigram)
 
 ## Building
 
-Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, TDLib's
-`libtdjson`, and NTgCalls for private-call media.
+Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, GStreamer ≥ 1.20,
+TDLib's `libtdjson`, and NTgCalls for private-call media. libmpv client API
+2.x is optional but recommended for broader music/video codec support. The
+media gates are currently verified with GStreamer 1.28.6 (current stable),
+the 0.25 Rust bindings, and libmpv client API 2.5.
 
 ```sh
 # One-time: build TDLib into the location the workspace expects
@@ -47,8 +50,8 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Ctrl+F / Ctrl+K | no open conversation | focus the chat and public-username search box |
 | Ctrl+K | anywhere | focus the chat and public-username search box |
 | Down | search box | step into the results |
-| Tab / Shift+Tab | anywhere | move between navigation menu, chat search, chat list, profile picture, chat name, call actions (in private chats), message search, history, the focused message's reactions (when present), and composer — a list is one stop, not one per row |
-| Shift+Tab | composer | focus the last visible message; further presses reach *Search messages*, *Video call*, *Voice call*, the chat name, then *Profile picture* in a private chat |
+| Tab / Shift+Tab | anywhere | move between navigation menu, chat search, chat list, profile picture, chat name, call actions (in private chats), message search, history, the focused message's reactions (when present), Attach, Emoji, and composer — a list is one stop, not one per row |
+| Shift+Tab | composer | focus Emoji, then Attach when available, then the last visible message; further presses reach *Search messages*, *Video call*, *Voice call*, the chat name, then *Profile picture* in a private chat |
 | Enter / Space | Search messages button | open a debounced, paginated search of the current conversation; Enter on a result jumps to that message |
 | Enter / Space | chat name | open Telegram profile/chat information such as username, status, phone (when visible), about text and member count |
 | Enter / Space | Profile picture | open the current chat picture, or announce that no profile picture is available |
@@ -61,6 +64,8 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Up | empty composer | edit your last message |
 | Escape | anywhere in a chat | unwinds one step at a time: cancel reply/edit, then jump back, then leave the history for the composer, then close the conversation |
 | PageUp / PageDown | composer | focus first/last visible message |
+| Ctrl+Shift+E | open conversation | open or close the composer emoji picker |
+| Ctrl+Left / Ctrl+Right | emoji picker | switch to the previous/next emoji category; wrapping at the ends |
 | Menu key / Shift+F10 | focused message | open the actions menu; *React* opens the message-specific emoji picker |
 | Menu key / Shift+F10 | focused chat | archive/unarchive, pin/unpin, mute/unmute, mark read/unread, or delete the chat |
 | r / e | focused message | reply / edit |
@@ -91,6 +96,14 @@ Enter adds the chosen emoji, or removes it when you already chose it. Reactions
 are intentionally absent from the message row's ordinary arrow-key narration.
 Tab from that focused message opens a separate Reactions list, where Up/Down
 reads each emoji, its count, and whether you reacted.
+
+The composer has an **Emoji picker** button immediately after **Attach**.
+Its eight categories follow Unigram: Emoji & People, Animals and nature, Food
+and drink, Activity, Travel and places, Objects, Symbols, and Flags. Up/Down
+reads the current category as one bounded list, Enter inserts the focused
+emoji at the message caret, Ctrl+Shift+E opens the picker, Ctrl+Left/Right
+switches categories and announces the new category, and Escape closes the
+picker and returns to its button.
 
 Channel posts with a linked discussion expose **Leave a comment** or the live
 comment count as part of the message row. Press `c`, activate the comments
@@ -176,17 +189,24 @@ and pauses, Escape closes). Documents open in the system's default
 application. Anything can be written to disk with "Save as…". Files are
 downloaded through TDLib on demand and verified to still exist before use.
 
-Playback uses GTK's GStreamer backend, so **what plays in-app depends on the
-GStreamer plugins installed**. MP3, Ogg/Opus, FLAC and WAV work with a base
-install; AAC (`.m4a`, most Telegram videos) needs `gst-libav`:
+Music and video prefer libmpv, rendered inside the GTK window with Lingram's
+own keyboard- and screen-reader-friendly controls. Voice playback/recording,
+device monitoring and sound cues deliberately remain on GStreamer. libmpv is
+loaded at runtime (`libmpv.so.2`, then `libmpv.so`), so Lingram still starts
+when it is absent and automatically retries media with GStreamer in the same
+window. `LINGRAM_MPV_LIB=/path/to/libmpv.so` overrides the lookup.
+
+Install the optional runtime and GStreamer's broader codec set with:
 
 ```sh
-sudo pacman -S gst-libav        # Arch
-sudo apt install gstreamer1.0-libav   # Debian/Ubuntu
+sudo pacman -S mpv gst-libav                    # Arch
+sudo apt install libmpv2 gstreamer1.0-libav     # Debian/Ubuntu
 ```
 
-Without a decoder the player says so and hands the file to your system media
-player instead; every player also has an "Open in your media player" button.
+If neither backend has a decoder, the player reports the missing GStreamer
+plugin without reading backend diagnostics aloud and hands the file to the
+system media player. Every player also has an "Open in your media player"
+button.
 
 ## Settings
 

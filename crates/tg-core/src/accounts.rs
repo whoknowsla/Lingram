@@ -61,6 +61,43 @@ impl AccountRecord {
     }
 }
 
+/// Why a TDLib client reported `authorizationStateClosed`, which is the only
+/// thing that distinguishes "the user signed out" from "the application is
+/// stopping".
+///
+/// TDLib says `Closed` for three different events: a `logOut` finishing, a
+/// `close` request finishing, and the client being destroyed at shutdown.
+/// They arrive as the same authorization state, so the *account registry*
+/// cannot be driven from that state alone — a client closed at shutdown looks
+/// exactly like one the user signed out of, and forgetting an account deletes
+/// its database directory. Reading a `Closed` as a sign-out therefore needs
+/// the surrounding facts, and [`closed_is_sign_out`] is the one place they
+/// are weighed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientClosed {
+    /// The application is stopping and closed every client itself.
+    pub app_shutting_down: bool,
+    /// This particular client is being retired deliberately (an account being
+    /// removed, or a slot being restarted).
+    pub deliberately_closing: bool,
+    /// TDLib reported `authorizationStateLoggingOut` for this client before
+    /// it closed — the only positive evidence that a sign-out happened.
+    pub logged_out: bool,
+}
+
+/// Whether a `Closed` client means the user signed out of that account.
+///
+/// Deliberately conservative: anything that is not *known* to be a sign-out is
+/// treated as an ordinary close. The asymmetry is not stylistic — answering
+/// "yes" wrongly deletes a signed-in account's message database, while
+/// answering "no" wrongly costs nothing but a stale row until the next start.
+pub fn closed_is_sign_out(context: ClientClosed) -> bool {
+    if context.app_shutting_down || context.deliberately_closing {
+        return false;
+    }
+    context.logged_out
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     #[serde(default)]
@@ -143,11 +180,19 @@ impl Registry {
 
     /// Appends an empty account slot. `None` when the cap is reached, so the
     /// caller does not have to re-check.
+    ///
+    /// The database directory is created here rather than left to the TDLib
+    /// client, because [`reconcile`] drops a record with no directory: a slot
+    /// added and not yet signed in to would otherwise vanish if the app
+    /// stopped before its client started.
     pub fn add(&mut self) -> Option<AccountRecord> {
         if !self.can_add() {
             return None;
         }
         let record = AccountRecord::new(next_id(&self.accounts));
+        if let Err(e) = std::fs::create_dir_all(self.directory_for(record.id)) {
+            tracing::warn!(error = %e, account = record.id, "could not create account directory");
+        }
         self.accounts.push(record.clone());
         self.save();
         Some(record)
@@ -223,13 +268,10 @@ impl Registry {
             active: self.active,
             accounts: self.accounts.clone(),
         };
-        if let Err(e) = std::fs::create_dir_all(&self.data_dir)
-            .and_then(|()| {
-                serde_json::to_string_pretty(&persisted)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })
-            .and_then(|text| std::fs::write(Registry::path(&self.data_dir), text))
-        {
+        let written = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            .and_then(|text| crate::persist::write_atomic(&Registry::path(&self.data_dir), &text));
+        if let Err(e) = written {
             tracing::warn!(error = %e, "could not write accounts.json");
         }
     }
@@ -301,6 +343,49 @@ mod tests {
             name: format!("User {id}"),
             phone: String::new(),
         }
+    }
+
+    /// The reported bug: adding a second account, using it, and quitting lost
+    /// it entirely — every client reports `Closed` at shutdown, and that was
+    /// read as a sign-out, which forgets the account *and deletes its
+    /// database directory*.
+    #[test]
+    fn shutting_down_is_never_a_sign_out() {
+        assert!(!closed_is_sign_out(ClientClosed {
+            app_shutting_down: true,
+            ..Default::default()
+        }));
+        // Even a client that really was logging out when the app stopped is
+        // left alone: the next start reads TDLib's own state.
+        assert!(!closed_is_sign_out(ClientClosed {
+            app_shutting_down: true,
+            logged_out: true,
+            deliberately_closing: false,
+        }));
+    }
+
+    #[test]
+    fn a_client_this_app_is_retiring_is_never_a_sign_out() {
+        assert!(!closed_is_sign_out(ClientClosed {
+            deliberately_closing: true,
+            logged_out: true,
+            ..Default::default()
+        }));
+    }
+
+    /// A close with no logging-out state before it is TDLib stopping, not the
+    /// user leaving; the account keeps its database.
+    #[test]
+    fn a_bare_close_is_not_a_sign_out() {
+        assert!(!closed_is_sign_out(ClientClosed::default()));
+    }
+
+    #[test]
+    fn logging_out_while_the_app_runs_is_a_sign_out() {
+        assert!(closed_is_sign_out(ClientClosed {
+            logged_out: true,
+            ..Default::default()
+        }));
     }
 
     #[test]
@@ -387,6 +472,21 @@ mod tests {
         assert_eq!(registry.len(), MAX_ACCOUNTS);
         assert!(!registry.can_add());
         assert_eq!(registry.add(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A slot that is added but never signed in to still has to survive a
+    /// restart: the registry drops records whose directory is gone, so the
+    /// directory has to exist from the moment the slot does.
+    #[test]
+    fn an_added_account_survives_a_restart_before_it_signs_in() {
+        let dir = temp_dir("added");
+        let mut registry = Registry::load(&dir);
+        let added = registry.add().expect("slot").id;
+        assert!(registry.directory_for(added).is_dir());
+
+        let reloaded = Registry::load(&dir);
+        assert!(reloaded.get(added).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

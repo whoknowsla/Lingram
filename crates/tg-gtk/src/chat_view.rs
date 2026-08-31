@@ -44,7 +44,7 @@ use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem, MenuLine};
 use crate::sounds::{Effect, Sounds};
 use crate::voice::{Player, PlayerState, Recorder};
-use crate::{attach, focus, forward, media, menu, payment, poll};
+use crate::{attach, emoji, focus, forward, media, menu, payment, poll};
 
 /// Edge threshold for triggering older/newer loads (Unigram's base 800 px).
 const LOAD_THRESHOLD_PX: f64 = 800.0;
@@ -55,10 +55,10 @@ const DRAFT_DEBOUNCE_MS: u64 = 1000;
 
 fn composer_key_description(send_by_enter: bool, discussion: bool) -> &'static str {
     match (send_by_enter, discussion) {
-        (true, false) => "Enter sends, Shift+Enter inserts a line break, Shift+Tab or Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
-        (false, false) => "Ctrl+Enter sends, Enter inserts a line break, Shift+Tab or Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
-        (true, true) => "Enter sends a comment, Shift+Enter inserts a line break, Shift+Tab or Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
-        (false, true) => "Ctrl+Enter sends a comment, Enter inserts a line break, Shift+Tab or Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
+        (true, false) => "Enter sends, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
+        (false, false) => "Ctrl+Enter sends, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
+        (true, true) => "Enter sends a comment, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
+        (false, true) => "Ctrl+Enter sends a comment, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
     }
 }
 
@@ -119,12 +119,16 @@ struct Inner {
     header_revealer: gtk::Revealer,
     header_label: gtk::Label,
     composer_view: gtk::TextView,
-    /// The composer with its attach and recorder buttons; hidden as a unit in
-    /// a chat the user may not write in.
+    /// The composer with its attach, emoji, and recorder buttons; hidden as a
+    /// unit in a chat the user may not write in.
     composer_box: gtk::Box,
     /// Opens the attach menu. Hidden — and so not a tab stop — in a chat that
     /// allows no attachment at all.
     attach_button: gtk::Button,
+    /// Opens the categorized Unicode emoji picker. It stays available in
+    /// every writable chat, immediately between Attach and the message box.
+    emoji_button: gtk::Button,
+    emoji_picker: RefCell<Option<Rc<emoji::Picker>>>,
     record_button: gtk::Button,
     /// Shown in place of the composer, explaining why it is gone.
     restricted_label: gtk::Label,
@@ -190,9 +194,42 @@ struct Inner {
     /// A recording in progress. `Some` is the whole of "we are recording".
     recorder: RefCell<Option<Recorder>>,
     /// What the open chat lets this user send.
+    /// This application is already in a call (private or group). The header's
+    /// call controls come off for the duration — there is exactly one call at
+    /// a time, so offering to start another is a control that lies
+    /// (`tg_core::call::call_controls`).
+    call_in_progress: Cell<bool>,
     rights: Cell<SendRights>,
     /// What the attach menu may offer here; recomputed with `rights`.
     attach_rights: Cell<AttachRights>,
+}
+
+/// Everything a message row needs to know about its chat.
+///
+/// Read once per render pass. `Chat` owns its title, photo, draft and last
+/// message, so copying the whole of it out of the store for two fields —
+/// once for every history change — was the wrong shape.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChatRowContext {
+    /// A group whose incoming messages name their sender.
+    is_named_sender_group: bool,
+    last_read_outbox_message_id: MessageId,
+}
+
+impl ChatRowContext {
+    fn read(inner: &Rc<Inner>) -> ChatRowContext {
+        inner
+            .session
+            .store
+            .with_chat(inner.chat_id.get(), |chat| ChatRowContext {
+                is_named_sender_group: matches!(
+                    chat.kind,
+                    ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false }
+                ),
+                last_read_outbox_message_id: chat.last_read_outbox_message_id,
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +281,12 @@ impl RowRenderCache {
     }
 
     fn record(&mut self, key: &str, rendered: RowRenderState) {
-        self.rows.insert(key.to_owned(), rendered);
+        match self.rows.get_mut(key) {
+            Some(slot) => *slot = rendered,
+            None => {
+                self.rows.insert(key.to_owned(), rendered);
+            }
+        }
     }
 
     fn retain(&mut self, desired: &HashSet<&str>) {
@@ -496,9 +538,8 @@ pub fn build(
         gtk::accessible::Property::Description(RECORD_KEYS),
     ]);
 
-    // First in the box, so the natural forward order is attach → message
-    // → record, and Shift+Tab from the message text lands here before the
-    // history. Nothing intercepts Tab for that; only the order matters.
+    // First in the box, so the natural forward order begins Attach → Emoji.
+    // Reverse hops are explicit because Attach may be absent.
     let attach_button = gtk::Button::builder()
         .label("Attach")
         .valign(gtk::Align::Center)
@@ -508,6 +549,22 @@ pub fn build(
         gtk::accessible::Property::Description(&tg_summary::attach_button_description(
             "Control Shift A",
         )),
+        gtk::accessible::Property::HasPopup(true),
+    ]);
+
+    let emoji_visual = gtk::Label::builder()
+        .label("Emoji")
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let emoji_button = gtk::Button::builder()
+        .child(&emoji_visual)
+        .valign(gtk::Align::Center)
+        .build();
+    emoji_button.update_property(&[
+        gtk::accessible::Property::Label("Emoji picker"),
+        gtk::accessible::Property::Description(
+            "Opens categorized emoji. Control Shift E opens it from the conversation. In the picker, Control Left and Control Right switch categories",
+        ),
         gtk::accessible::Property::HasPopup(true),
     ]);
 
@@ -535,6 +592,7 @@ pub fn build(
 
     let composer_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer_box.append(&attach_button);
+    composer_box.append(&emoji_button);
     composer_box.append(&composer_frame);
     composer_box.append(&record_button);
 
@@ -612,6 +670,8 @@ pub fn build(
         composer_view: composer_view.clone(),
         composer_box,
         attach_button: attach_button.clone(),
+        emoji_button: emoji_button.clone(),
+        emoji_picker: RefCell::new(None),
         record_button: record_button.clone(),
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
@@ -642,8 +702,41 @@ pub fn build(
         default_speed: Cell::new(1.0),
         recorder: RefCell::new(None),
         rights: Cell::new(SendRights::default()),
+        call_in_progress: Cell::new(false),
         attach_rights: Cell::new(AttachRights::default()),
     });
+
+    {
+        let for_insert = Rc::downgrade(&inner);
+        let for_open = Rc::downgrade(&inner);
+        let for_return = Rc::downgrade(&inner);
+        let picker = emoji::Picker::new(
+            &emoji_button,
+            announcer,
+            move |emoji| {
+                if let Some(inner) = for_insert.upgrade() {
+                    inner.composer_view.buffer().insert_at_cursor(emoji);
+                }
+            },
+            move |open| {
+                if let Some(inner) = for_open.upgrade() {
+                    inner.dialog_open.set(open);
+                }
+            },
+            // Escape goes back to the message box, so the emoji just inserted
+            // can be typed after. A chat that lost its message box while the
+            // picker was open has none, and the picker keeps its button.
+            move || {
+                let inner = for_return.upgrade()?;
+                inner
+                    .rights
+                    .get()
+                    .text
+                    .then(|| inner.composer_view.clone().upcast())
+            },
+        );
+        *inner.emoji_picker.borrow_mut() = Some(picker);
+    }
 
     {
         let inner = Rc::clone(&inner);
@@ -701,6 +794,7 @@ pub fn build(
     wire_focus_rescan(&inner);
     wire_recording(&inner, &record_button, &root);
     wire_attach(&inner, &root);
+    wire_emoji_navigation(&inner, &root);
     wire_bot_items(&inner);
     wire_command_completion(&inner);
 
@@ -819,6 +913,16 @@ impl ChatView {
             .then(|| self.inner.attach_button.clone().upcast())
     }
 
+    /// The Emoji button is present in every writable chat and follows Attach
+    /// (when Attach is allowed) in the composer focus order.
+    pub fn emoji_button_widget(&self) -> Option<gtk::Widget> {
+        self.inner
+            .rights
+            .get()
+            .text
+            .then(|| self.inner.emoji_button.clone().upcast())
+    }
+
     pub fn is_open(&self) -> bool {
         self.inner.chat_id.get() != 0
     }
@@ -863,6 +967,39 @@ impl ChatView {
 
     pub fn connect_call(&self, handler: impl Fn(tg_core::types::UserId, bool) + 'static) {
         *self.inner.on_call.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// Tells the conversation that this application is, or is no longer, in a
+    /// call. While it is, the header offers no way to start another one — the
+    /// controls are removed, not disabled, so they do not even take a tab
+    /// stop. Safe to call with an unchanged value and with no chat open.
+    pub fn set_call_in_progress(&self, in_progress: bool) {
+        if self.inner.call_in_progress.replace(in_progress) == in_progress {
+            return;
+        }
+        let chat_id = self.inner.chat_id.get();
+        if chat_id == 0 {
+            return;
+        }
+        if let Some(chat) = self.inner.session.store.chat(chat_id) {
+            apply_call_controls(&self.inner, &chat);
+        }
+    }
+
+    /// The window holding the conversation became active or inactive. The
+    /// shell calls this for the separate conversation window, which this view
+    /// was not built against and so cannot watch itself.
+    pub fn window_activity_changed(&self) {
+        window_activity_changed(&self.inner);
+    }
+
+    /// The conversation's current title, for a container that has to name
+    /// itself — the separate conversation window's title bar, which is what a
+    /// screen reader reads when that window takes focus.
+    pub fn connect_title_changed(&self, handler: impl Fn(&str) + 'static) {
+        self.inner.title_visual.connect_label_notify(move |label| {
+            handler(label.label().as_str());
+        });
     }
 
     /// Flushes pending state (draft) — call on window close.
@@ -1169,20 +1306,31 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
         gtk::accessible::Property::Label(&photo_label),
         gtk::accessible::Property::Description(photo_description),
     ]);
-    let callable = match chat.kind {
-        tg_core::types::ChatKind::Private { user_id } => {
-            user_id != inner.session.store.my_id()
-                && inner
-                    .session
-                    .store
-                    .user(user_id)
-                    .is_some_and(|user| user.kind == tg_core::types::UserKind::Regular)
-        }
-        _ => false,
-    };
-    inner.voice_call_button.set_visible(callable);
-    inner.video_call_button.set_visible(callable);
+    apply_call_controls(inner, chat);
     apply_video_chat_entry(inner, chat);
+}
+
+/// Shows or hides the header's voice- and video-call controls, from
+/// `tg_core::call::call_controls`.
+///
+/// Hidden rather than disabled, like every other control here that cannot
+/// act: a hidden button costs no tab stop, and this one comes and goes with
+/// the state of a call the user is already in.
+fn apply_call_controls(inner: &Rc<Inner>, chat: &Chat) {
+    let user_kind = match chat.kind {
+        tg_core::types::ChatKind::Private { user_id } => {
+            inner.session.store.user(user_id).map(|user| user.kind)
+        }
+        _ => None,
+    };
+    let controls = tg_core::call::call_controls(
+        &chat.kind,
+        inner.session.store.my_id(),
+        user_kind,
+        inner.call_in_progress.get(),
+    );
+    inner.voice_call_button.set_visible(controls.voice);
+    inner.video_call_button.set_visible(controls.video);
 }
 
 /// Puts the chat's video-chat control in the state
@@ -1274,7 +1422,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
                 Some(photo) => media::open_profile_photo(
                     &inner.session,
                     &inner.announcer,
-                    &inner.window,
+                    &view_window(&inner),
                     &title,
                     photo,
                 ),
@@ -1297,7 +1445,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
             crate::chat_profile::present(
                 &inner.session,
                 &inner.announcer,
-                &inner.window,
+                &view_window(&inner),
                 chat_id,
                 &title,
                 move || closing.dialog_open.set(false),
@@ -1325,7 +1473,7 @@ fn present_message_search(inner: &Rc<Inner>) {
     crate::chat_search::present(
         &inner.session,
         &inner.announcer,
-        &inner.window,
+        &view_window(inner),
         crate::chat_search::SearchScope {
             chat_id,
             topic: current_topic(inner),
@@ -1701,7 +1849,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                     }
                 }
                 // Cue only; the row already reads "sent … Not seen".
-                if inner.window.is_active() {
+                if view_window_is_active(inner) {
                     inner.sounds.play(Effect::Sent);
                 }
             }
@@ -1809,7 +1957,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
 
     // Incoming cue for the chat on screen, skipped for muted chats and while
     // the window is in the background (Unigram's PlaySound conditions).
-    if !is_own && inner.window.is_active() {
+    if !is_own && view_window_is_active(inner) {
         let muted = inner
             .session
             .store
@@ -2000,7 +2148,12 @@ fn parse_message_key(key: &str) -> Option<MessageId> {
 /// Computes everything `populate_row` installs. Keeping this separate makes
 /// the reconciliation decision exact: if this value is unchanged, neither
 /// the sighted presentation nor the accessible name can have changed.
-fn row_render_state(inner: &Rc<Inner>, row: &Row, chat: Option<&Chat>, now: i64) -> RowRenderState {
+fn row_render_state(
+    inner: &Rc<Inner>,
+    row: &Row,
+    chat: ChatRowContext,
+    now: i64,
+) -> RowRenderState {
     match row {
         Row::DateSeparator(day) => {
             RowRenderState::Date(tg_summary::date_separator_label(*day, now))
@@ -2064,19 +2217,13 @@ fn row_render_state(inner: &Rc<Inner>, row: &Row, chat: Option<&Chat>, now: i64)
 /// (GTK has no KeepLastItemInView — `interaction-invariants.md §4`).
 fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
     let loader = inner.loader.borrow();
-    let chat = inner.session.store.chat(inner.chat_id.get());
+    let chat = ChatRowContext::read(inner);
     let now = now_unix();
     let desired: Vec<(String, &Row, RowRenderState)> = loader
         .window
         .rows()
         .iter()
-        .map(|row| {
-            (
-                row_key(row),
-                row,
-                row_render_state(inner, row, chat.as_ref(), now),
-            )
-        })
+        .map(|row| (row_key(row), row, row_render_state(inner, row, chat, now)))
         .collect();
 
     let vadj = inner.scroller.vadjustment();
@@ -2098,28 +2245,32 @@ fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
         }
     }
     inner.rendered_rows.borrow_mut().retain(&desired_set);
+    drop(desired_set);
 
     // Pass 2: walk desired order; insert new rows and update only rows whose
-    // actual visual/a11y output changed.
-    for (index, (key, row, state)) in desired.iter().enumerate() {
-        let present = keys.get(index).map(|k| k == key).unwrap_or(false);
+    // actual visual/a11y output changed. The render states are *moved* into
+    // the cache — every one of them owns the row's narration string, and the
+    // window is up to 200 rows wide.
+    let desired_len = desired.len();
+    for (index, (key, row, state)) in desired.into_iter().enumerate() {
+        let present = keys.get(index).map(|k| *k == key).unwrap_or(false);
         if present {
-            let needs_render = inner.rendered_rows.borrow().needs_render(key, state);
+            let needs_render = inner.rendered_rows.borrow().needs_render(&key, &state);
             if needs_render {
                 if let Some(widget_row) = inner.list.row_at_index(index as i32) {
-                    populate_row(inner, &widget_row, row, state);
-                    inner.rendered_rows.borrow_mut().record(key, state.clone());
+                    populate_row(inner, &widget_row, row, &state);
+                    inner.rendered_rows.borrow_mut().record(&key, state);
                 }
             }
         } else {
-            let widget_row = build_row(inner, row, state);
+            let widget_row = build_row(inner, row, &state);
             inner.list.insert(&widget_row, index as i32);
-            keys.insert(index, key.clone());
-            inner.rendered_rows.borrow_mut().record(key, state.clone());
+            inner.rendered_rows.borrow_mut().record(&key, state);
+            keys.insert(index, key);
         }
     }
     // Pass 3: drop any trailing extras (duplicate keys shifted down).
-    while keys.len() > desired.len() {
+    while keys.len() > desired_len {
         let index = keys.len() - 1;
         if let Some(row) = inner.list.row_at_index(index as i32) {
             inner.list.remove(&row);
@@ -2330,22 +2481,13 @@ fn populate_row(
 fn message_facts(
     inner: &Rc<Inner>,
     msg: &Message,
-    chat: Option<&Chat>,
+    chat: ChatRowContext,
     is_first: bool,
 ) -> MessageRowFacts {
     let mut facts = MessageRowFacts::default();
     // Sender spoken/shown only when informative: incoming in groups,
     // first message of a group block.
-    let group_chat = chat
-        .map(|c| {
-            matches!(
-                c.kind,
-                tg_core::types::ChatKind::BasicGroup
-                    | tg_core::types::ChatKind::Supergroup { is_channel: false }
-            )
-        })
-        .unwrap_or(false);
-    if !msg.is_outgoing && group_chat && is_first {
+    if !msg.is_outgoing && chat.is_named_sender_group && is_first {
         facts.sender_name = inner.session.store.sender_name(msg);
     }
     if let Some(reply) = &msg.reply_to {
@@ -2361,9 +2503,7 @@ fn message_facts(
             facts.reply_preview = reply.quote_text.clone();
         }
     }
-    if let Some(chat) = chat {
-        facts.is_read_by_recipient = msg.is_outgoing && msg.id <= chat.last_read_outbox_message_id;
-    }
+    facts.is_read_by_recipient = msg.is_outgoing && msg.id <= chat.last_read_outbox_message_id;
     facts
 }
 
@@ -2547,7 +2687,7 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
             }
             ButtonAction::Url(url) => open_url(inner, &url),
             ButtonAction::Copy(text) => {
-                inner.window.clipboard().set_text(&text);
+                view_window(inner).clipboard().set_text(&text);
                 inner.announcer.announce(Class::Chatter, "Copied");
             }
             // A reply-keyboard button is a message the user is sending, so it
@@ -2567,7 +2707,7 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                 let modal_inner = Rc::clone(inner);
                 let restore_inner = Rc::clone(inner);
                 payment::start(
-                    &inner.window,
+                    &view_window(inner),
                     &inner.session,
                     &inner.announcer,
                     chat_id,
@@ -2781,7 +2921,7 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
     dialog.set_close_response("cancel");
     dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
     inner.dialog_open.set(true);
-    let response = dialog.choose_future(Some(&inner.window)).await;
+    let response = dialog.choose_future(Some(&view_window(inner))).await;
     inner.dialog_open.set(false);
     if response != "join" {
         return;
@@ -2819,7 +2959,7 @@ async fn confirm_chat_invite(inner: &Rc<Inner>, invite: &ChatInvite) -> bool {
         dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
     }
     inner.dialog_open.set(true);
-    let response = dialog.choose_future(Some(&inner.window)).await;
+    let response = dialog.choose_future(Some(&view_window(inner))).await;
     inner.dialog_open.set(false);
     response == "join"
 }
@@ -2856,7 +2996,7 @@ fn present_chat_profile(inner: &Rc<Inner>, chat: &Chat) {
     crate::chat_profile::present(
         &inner.session,
         &inner.announcer,
-        &inner.window,
+        &view_window(inner),
         chat.id,
         &title,
         move || closing.dialog_open.set(false),
@@ -2879,7 +3019,7 @@ fn open_external(inner: &Rc<Inner>, uri: &str) {
     let inner = Rc::clone(inner);
     let announced = uri.to_owned();
     launcher.launch(
-        Some(&inner.window.clone()),
+        Some(&view_window(&inner)),
         gtk::gio::Cancellable::NONE,
         move |result| match result {
             Ok(()) => inner.announcer.announce(
@@ -2971,7 +3111,7 @@ fn describe_bot_item(item: &BotItem) -> String {
 }
 
 fn focus_is_in_bot_list(inner: &Rc<Inner>) -> bool {
-    focus::is_within(&inner.window, &[inner.bot_list.clone().upcast()])
+    focus::is_within(&view_window(inner), &[inner.bot_list.clone().upcast()])
 }
 
 fn wire_bot_items(inner: &Rc<Inner>) {
@@ -3611,11 +3751,11 @@ fn refresh_outgoing_rows(inner: &Rc<Inner>, previous: MessageId, current: Messag
         .map(|(i, r)| (i, r.clone()))
         .collect();
     drop(loader);
-    let chat = inner.session.store.chat(inner.chat_id.get());
+    let chat = ChatRowContext::read(inner);
     let now = now_unix();
     for (index, row) in rows {
         if let Some(widget_row) = inner.list.row_at_index(index as i32) {
-            let state = row_render_state(inner, &row, chat.as_ref(), now);
+            let state = row_render_state(inner, &row, chat, now);
             populate_row(inner, &widget_row, &row, &state);
             inner
                 .rendered_rows
@@ -3748,7 +3888,8 @@ fn schedule_read_scan(inner: &Rc<Inner>) {
 }
 
 fn run_read_scan(inner: &Rc<Inner>) {
-    if !inner.window.is_active() || inner.chat_id.get() == 0 || !inner.mark_read_on_scroll.get() {
+    if !view_window_is_active(inner) || inner.chat_id.get() == 0 || !inner.mark_read_on_scroll.get()
+    {
         return;
     }
     let vadj = inner.scroller.vadjustment();
@@ -3794,13 +3935,23 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
     inner.window.connect_is_active_notify(clone!(
         #[strong]
         inner,
-        move |window| {
-            inner.session.set_online(window.is_active());
-            if window.is_active() {
-                schedule_read_scan(&inner);
-            }
-        }
+        move |_| window_activity_changed(&inner)
     ));
+}
+
+/// Applies "is the user looking at this conversation" to presence and read
+/// receipts.
+///
+/// Either window counts: in split view the conversation is in one window and
+/// the chat list in another, and the shell window going inactive because the
+/// user moved into the conversation must not mark the account away or stop
+/// messages being read.
+fn window_activity_changed(inner: &Rc<Inner>) {
+    let active = inner.window.is_active() || view_window(inner).is_active();
+    inner.session.set_online(active);
+    if active {
+        schedule_read_scan(inner);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3811,6 +3962,27 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 /// attached to an individual widget only sees the key when focus happens to
 /// sit on that widget or a descendant, which made the ladder depend on where
 /// focus had drifted. The decision itself is `tg_core::interaction`.
+/// The window this conversation is actually in.
+///
+/// The view is built against the shell's window, but split view
+/// (`tg_core::interaction::ConversationHost::SeparateWindow`) re-hosts the
+/// very same widgets in a window of their own. Everything that asks "where is
+/// focus", "is the user looking at this", or "what should this dialog be
+/// transient for" has to mean *that* window, so it is resolved from the
+/// widget tree rather than remembered. The stored window remains the fallback
+/// for the moment before the view is rooted.
+fn view_window(inner: &Inner) -> gtk::Window {
+    inner
+        .list
+        .root()
+        .and_downcast::<gtk::Window>()
+        .unwrap_or_else(|| inner.window.clone())
+}
+
+fn view_window_is_active(inner: &Inner) -> bool {
+    view_window(inner).is_active()
+}
+
 fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
     EscapeContext {
         chat_open: inner.chat_id.get() != 0,
@@ -3865,14 +4037,7 @@ fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
 
 /// True when keyboard focus is the history list or one of its rows.
 fn focus_is_in_history(inner: &Rc<Inner>) -> bool {
-    let mut node = gtk::prelude::GtkWindowExt::focus(&inner.window);
-    while let Some(widget) = node {
-        if widget == inner.list.clone().upcast::<gtk::Widget>() {
-            return true;
-        }
-        node = widget.parent();
-    }
-    false
+    focus::is_within(&view_window(inner), &[inner.list.clone().upcast()])
 }
 
 fn wire_composer(inner: &Rc<Inner>) {
@@ -3927,12 +4092,9 @@ fn wire_composer(inner: &Rc<Inner>) {
             match key {
                 Key::ISO_Left_Tab | Key::Tab | Key::KP_Tab if shift => {
                     // Reactions are an optional forward-only detail stop.
-                    // The user's stable reverse path from the composer is
-                    // Attach, then the message history — and straight to the
-                    // history where there is nothing to attach.
-                    if !focus_attach_button(&inner) {
-                        focus_history_edge(&inner, false);
-                    }
+                    // The stable reverse path is Emoji, Attach when allowed,
+                    // then the message history.
+                    focus_emoji_button(&inner);
                     glib::Propagation::Stop
                 }
                 // Which of Enter and Ctrl+Enter sends is the user's choice;
@@ -4517,6 +4679,58 @@ fn focus_attach_button(inner: &Rc<Inner>) -> bool {
     inner.attach_button.grab_focus()
 }
 
+fn focus_emoji_button(inner: &Rc<Inner>) -> bool {
+    inner.emoji_button.get_visible() && inner.emoji_button.grab_focus()
+}
+
+/// Shift+Tab from Emoji reaches Attach when it exists, otherwise the last
+/// visible message. Forward Tab is GTK's natural child order into Message.
+fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, key, _, state| {
+            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            if key == gtk::gdk::Key::ISO_Left_Tab
+                || (matches!(key, gtk::gdk::Key::Tab | gtk::gdk::Key::KP_Tab) && shift)
+            {
+                if !focus_attach_button(&inner) {
+                    focus_history_edge(&inner, false);
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    inner.emoji_button.add_controller(keys);
+
+    // Like Ctrl+Shift+A, this is bound to the conversation root: the shortcut
+    // cannot fire when no conversation page exists.
+    let shortcut = gtk::EventControllerKey::new();
+    shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
+    shortcut.connect_key_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, key, _, state| {
+            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            let is_e = matches!(key, gtk::gdk::Key::e | gtk::gdk::Key::E);
+            if ctrl && shift && is_e && inner.rights.get().text {
+                if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
+                    picker.present();
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    root.add_controller(shortcut);
+}
+
 /// Builds the `attach::Ctx` for right now. The open chat and the composer's
 /// reply header both move under it, so it is never cached.
 fn attach_context(inner: &Rc<Inner>) -> attach::Ctx {
@@ -4524,7 +4738,7 @@ fn attach_context(inner: &Rc<Inner>) -> attach::Ctx {
     let for_focus = Rc::clone(inner);
     attach::Ctx {
         session: Arc::clone(&inner.session),
-        window: inner.window.clone(),
+        window: view_window(inner),
         announcer: inner.announcer.clone(),
         chat_id: inner.chat_id.get(),
         topic: current_topic(inner),
@@ -4561,7 +4775,7 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     ));
 
     // Shift+Tab off the button goes back to the message the user came from.
-    // Tab forward is left to GTK: the composer is simply the next widget.
+    // Tab forward is left to GTK: Emoji is simply the next widget.
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
@@ -4697,6 +4911,12 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
 
     inner.composer_box.set_visible(rights.text);
     inner.attach_button.set_visible(attach.any());
+    inner.emoji_button.set_visible(rights.text);
+    if !rights.text {
+        if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
+            picker.close();
+        }
+    }
     inner.record_button.set_visible(rights.voice);
     let join = discussion_join_action(inner);
     inner.discussion_join_button.set_visible(join.is_some());
@@ -4768,7 +4988,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     &inner.session,
                     &inner.announcer,
                     &inner.audio,
-                    &inner.window,
+                    &view_window(&inner),
                     inner.chat_id.get(),
                     &message,
                     inner.default_speed.get(),
@@ -4859,7 +5079,12 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 Key::s if ctrl => {
                     if let Some(message) = message {
                         if message.content.media().is_some() {
-                            media::save(&inner.session, &inner.announcer, &inner.window, &message);
+                            media::save(
+                                &inner.session,
+                                &inner.announcer,
+                                &view_window(&inner),
+                                &message,
+                            );
                             return glib::Propagation::Stop;
                         }
                     }
@@ -4943,7 +5168,7 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
     let text = tg_summary::selectable_message_text(message);
     inner.dialog_open.set(true);
     let closing = Rc::clone(inner);
-    crate::message_text::present(&inner.window, &text, move || {
+    crate::message_text::present(&view_window(inner), &text, move || {
         closing.dialog_open.set(false);
         if closing.chat_id.get() != chat_id {
             return;
@@ -5054,7 +5279,7 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             dialog.set_close_response("cancel");
             // While the dialog is up it owns Escape (its close response).
             inner.dialog_open.set(true);
-            let response = dialog.choose_future(Some(&inner.window)).await;
+            let response = dialog.choose_future(Some(&view_window(&inner))).await;
             inner.dialog_open.set(false);
             let revoke = match response.as_str() {
                 "all" => true,
@@ -5138,8 +5363,8 @@ fn toggle_selection(inner: &Rc<Inner>, id: MessageId) {
         };
         if let (Some(index), Some(entry)) = (index, entry) {
             if let Some(row) = inner.list.row_at_index(index as i32) {
-                let chat = inner.session.store.chat(inner.chat_id.get());
-                let state = row_render_state(inner, &entry, chat.as_ref(), now_unix());
+                let chat = ChatRowContext::read(inner);
+                let state = row_render_state(inner, &entry, chat, now_unix());
                 populate_row(inner, &row, &entry, &state);
                 inner
                     .rendered_rows
@@ -5228,7 +5453,7 @@ fn forward_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             forward::present(
                 &inner.session,
                 &inner.announcer,
-                &inner.window,
+                &view_window(&inner),
                 chat_id,
                 ids,
             );
@@ -5483,13 +5708,18 @@ fn run_message_action(
             &inner.session,
             &inner.announcer,
             &inner.audio,
-            &inner.window,
+            &view_window(inner),
             chat_id,
             message,
             inner.default_speed.get(),
         ),
         "open-poll" => open_poll(inner, message),
-        "save-media" => media::save(&inner.session, &inner.announcer, &inner.window, message),
+        "save-media" => media::save(
+            &inner.session,
+            &inner.announcer,
+            &view_window(inner),
+            message,
+        ),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
         other => tracing::debug!(action = other, "unhandled message action"),
@@ -5505,7 +5735,7 @@ fn open_poll(inner: &Rc<Inner>, message: &Message) {
     poll::present(
         &inner.session,
         &inner.announcer,
-        &inner.window,
+        &view_window(inner),
         inner.chat_id.get(),
         message,
         Rc::new(move || {
@@ -5531,7 +5761,7 @@ fn present_reaction_picker(
         return;
     }
     let window = gtk::Window::builder()
-        .transient_for(&inner.window)
+        .transient_for(&view_window(inner))
         .modal(true)
         .title("React")
         .default_width(360)

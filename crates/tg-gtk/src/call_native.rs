@@ -10,7 +10,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
@@ -314,7 +314,20 @@ pub struct NativeLibrary {
 }
 
 impl NativeLibrary {
+    /// The process-wide engine binding.
+    ///
+    /// Every account surface builds a private-call and a video-chat
+    /// coordinator, and each asked for its own copy: eight `dlopen`s of
+    /// NTgCalls and eight round trips to the sound server before the first
+    /// window was on screen. There is one media engine and one set of
+    /// hardware on this machine, so there is one binding — and refreshing
+    /// the device list now serves every coordinator at once.
     pub fn load() -> Result<Self, String> {
+        static SHARED: OnceLock<Result<NativeLibrary, String>> = OnceLock::new();
+        SHARED.get_or_init(NativeLibrary::open).clone()
+    }
+
+    fn open() -> Result<Self, String> {
         let api = Arc::new(Api::load()?);
         let protocol = api.protocol()?;
         let devices = api.devices()?;
@@ -448,6 +461,7 @@ enum GroupCommand {
 pub struct GroupEngine {
     commands: mpsc::Sender<GroupCommand>,
     events: mpsc::Receiver<NativeEvent>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GroupEngine {
@@ -458,26 +472,23 @@ impl GroupEngine {
             events: events_tx.clone(),
             frames: Arc::new(Mutex::new(LatestFrames::default())),
         });
-        let callback_ptr = Box::into_raw(callback) as usize;
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("lingram-group-call".into())
             .spawn(move || {
-                // SAFETY: callback_ptr was made by Box::into_raw above and is
-                // reclaimed exactly once after the native instance is gone.
-                let callback_ptr = callback_ptr as *mut CallbackContext;
+                let callback = CallbackGuard::new(callback);
                 let result = unsafe {
-                    run_group_engine(&api, &config, commands_rx, &events_tx, callback_ptr)
+                    run_group_engine(&api, &config, commands_rx, &events_tx, callback.as_ptr())
                 };
                 if let Err(error) = result {
                     let _ = events_tx.send(NativeEvent::Error(error));
                 }
-                unsafe { drop(Box::from_raw(callback_ptr)) };
             })
             .map_err(|error| format!("Could not start the group call media thread: {error}"))?;
 
         Ok(Self {
             commands: commands_tx,
             events: events_rx,
+            worker: Some(worker),
         })
     }
 
@@ -505,6 +516,11 @@ impl GroupEngine {
 impl Drop for GroupEngine {
     fn drop(&mut self) {
         let _ = self.commands.send(GroupCommand::Stop);
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                tracing::warn!("group call media thread panicked during shutdown");
+            }
+        }
     }
 }
 
@@ -587,7 +603,7 @@ unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, S
         return Err("The native call engine produced no join payload".into());
     }
     let payload = CStr::from_ptr(buffer).to_string_lossy().into_owned();
-    libc::free(buffer.cast());
+    api.delete_array(buffer);
     Ok(payload)
 }
 
@@ -686,6 +702,7 @@ pub struct Engine {
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<NativeEvent>,
     frames: Arc<Mutex<LatestFrames>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Engine {
@@ -697,18 +714,14 @@ impl Engine {
             events: events_tx.clone(),
             frames: Arc::clone(&frames),
         });
-        let callback_ptr = Box::into_raw(callback) as usize;
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("lingram-call".into())
             .spawn(move || {
-                // SAFETY: callback_ptr was made by Box::into_raw above and is
-                // reclaimed exactly once after the native instance is gone.
-                let callback_ptr = callback_ptr as *mut CallbackContext;
-                let result = unsafe { run_engine(&api, &config, commands_rx, callback_ptr) };
+                let callback = CallbackGuard::new(callback);
+                let result = unsafe { run_engine(&api, &config, commands_rx, callback.as_ptr()) };
                 if let Err(error) = result {
                     let _ = events_tx.send(NativeEvent::Error(error));
                 }
-                unsafe { drop(Box::from_raw(callback_ptr)) };
             })
             .map_err(|error| format!("Could not start the call media thread: {error}"))?;
 
@@ -716,6 +729,7 @@ impl Engine {
             commands: commands_tx,
             events: events_rx,
             frames,
+            worker: Some(worker),
         })
     }
 
@@ -757,12 +771,40 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                tracing::warn!("call media thread panicked during shutdown");
+            }
+        }
     }
 }
 
 struct CallbackContext {
     events: mpsc::Sender<NativeEvent>,
     frames: Arc<Mutex<LatestFrames>>,
+}
+
+/// Owns the userdata pointer registered with NTgCalls. It is constructed on
+/// the media worker (so a failed thread spawn simply drops the original Box)
+/// and is dropped only after `run_*_engine` has destroyed the native instance.
+struct CallbackGuard(*mut CallbackContext);
+
+impl CallbackGuard {
+    fn new(context: Box<CallbackContext>) -> Self {
+        Self(Box::into_raw(context))
+    }
+
+    fn as_ptr(&self) -> *mut CallbackContext {
+        self.0
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        // SAFETY: new is the sole constructor and transfers exactly one Box
+        // into this guard. The pointer is never reclaimed anywhere else.
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
 }
 
 unsafe fn run_engine(
@@ -1071,6 +1113,9 @@ unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), Strin
         String::new()
     } else {
         let message = CStr::from_ptr(error_message).to_string_lossy().into_owned();
+        // Unlike NTgCalls' normal output arrays (C++ new[]), its exception
+        // bridge creates errorMessage with strdup, so free is the matching
+        // allocator here.
         libc::free(error_message.cast());
         message
     };
@@ -1313,9 +1358,17 @@ type FnOnFrames = unsafe extern "C" fn(
     unsafe extern "C" fn(usize, i64, c_int, c_int, *mut NtgFrame, u64, *mut c_void),
     *mut c_void,
 ) -> c_int;
+type FnDeleteArray = unsafe extern "C" fn(*mut c_void);
 
+/// The resolved NTgCalls entry points. Function pointers only: the `dlopen`
+/// handle is deliberately not kept, because the binding lives as long as the
+/// process (see [`NativeLibrary::load`]) and unloading a media engine whose
+/// worker threads may still be winding down is the race this project avoids
+/// everywhere else.
 struct Api {
-    handle: *mut c_void,
+    /// C++ `operator delete[](void*)` from the same DSO which allocated all
+    /// array outputs. NTgCalls 2.2.5 exposes no C deallocator of its own.
+    delete_array: FnDeleteArray,
     init: FnInit,
     destroy: FnDestroy,
     create_p2p: FnCreateP2p,
@@ -1334,11 +1387,6 @@ struct Api {
     on_connection: FnOnConnection,
     on_frames: FnOnFrames,
 }
-
-// The function table is immutable after loading. NTgCalls documents its
-// instances and callbacks as thread-safe; instance use is serialized here.
-unsafe impl Send for Api {}
-unsafe impl Sync for Api {}
 
 impl Api {
     fn load() -> Result<Self, String> {
@@ -1367,7 +1415,11 @@ impl Api {
                 }
                 let loaded: Result<Self, String> = (|| {
                     Ok(Self {
-                        handle,
+                        // The pinned Linux build exports the Itanium C++ ABI
+                        // symbol. Resolving it from this handle is essential:
+                        // libc::free is not an ownership-compatible stand-in
+                        // for memory returned by C++ new[].
+                        delete_array: symbol(handle, b"_ZdaPv\0")?,
                         init: symbol(handle, b"ntg_init\0")?,
                         destroy: symbol(handle, b"ntg_destroy\0")?,
                         create_p2p: symbol(handle, b"ntg_create_p2p\0")?,
@@ -1412,8 +1464,13 @@ impl Api {
             library_versions_size: 0,
         };
         check_immediate(unsafe { (self.get_protocol)(&mut protocol) })?;
-        let versions =
-            unsafe { copy_string_array(protocol.library_versions, protocol.library_versions_size) };
+        let versions = unsafe {
+            copy_string_array(
+                self,
+                protocol.library_versions,
+                protocol.library_versions_size,
+            )
+        };
         Ok(CallProtocol {
             udp_p2p: protocol.udp_p2p,
             udp_reflector: protocol.udp_reflector,
@@ -1436,23 +1493,44 @@ impl Api {
         };
         check_immediate(unsafe { (self.get_devices)(&mut devices) })?;
         unsafe {
+            let microphones = copy_devices(
+                self,
+                devices.microphone,
+                devices.size_microphone,
+                DeviceKind::Microphone,
+            );
+            let speakers = copy_devices(
+                self,
+                devices.speaker,
+                devices.size_speaker,
+                DeviceKind::Speaker,
+            );
+            let cameras = copy_devices(
+                self,
+                devices.camera,
+                devices.size_camera,
+                DeviceKind::Camera,
+            );
+            // Screen devices are not exposed by Lingram yet, but NTgCalls
+            // allocates their array and nested strings on every enumeration.
+            // Copying is unnecessary; releasing them is not.
+            drop(copy_devices(
+                self,
+                devices.screen,
+                devices.size_screen,
+                DeviceKind::Camera,
+            ));
             Ok(DeviceInventory {
-                microphones: copy_devices(
-                    devices.microphone,
-                    devices.size_microphone,
-                    DeviceKind::Microphone,
-                ),
-                speakers: copy_devices(devices.speaker, devices.size_speaker, DeviceKind::Speaker),
-                cameras: copy_devices(devices.camera, devices.size_camera, DeviceKind::Camera),
+                microphones,
+                speakers,
+                cameras,
             })
         }
     }
-}
 
-impl Drop for Api {
-    fn drop(&mut self) {
-        unsafe {
-            libc::dlclose(self.handle);
+    unsafe fn delete_array<T>(&self, value: *mut T) {
+        if !value.is_null() {
+            (self.delete_array)(value.cast());
         }
     }
 }
@@ -1480,45 +1558,59 @@ unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String>
     Ok(std::mem::transmute_copy(&pointer))
 }
 
-unsafe fn copy_string_array(values: *mut *mut c_char, size: c_int) -> Vec<String> {
-    if values.is_null() || size <= 0 {
+unsafe fn copy_string_array(api: &Api, values: *mut *mut c_char, size: c_int) -> Vec<String> {
+    if values.is_null() {
         return Vec::new();
     }
-    std::slice::from_raw_parts(values, size as usize)
-        .iter()
-        .filter(|value| !value.is_null())
-        .map(|value| CStr::from_ptr(*value).to_string_lossy().into_owned())
-        .collect()
+    let mut copied = Vec::with_capacity(size.max(0) as usize);
+    if size > 0 {
+        for value in std::slice::from_raw_parts(values, size as usize) {
+            if !value.is_null() {
+                copied.push(CStr::from_ptr(*value).to_string_lossy().into_owned());
+                api.delete_array(*value);
+            }
+        }
+    }
+    api.delete_array(values);
+    copied
 }
 
 unsafe fn copy_devices(
+    api: &Api,
     values: *mut NtgDeviceInfo,
     size: c_int,
     kind: DeviceKind,
 ) -> Vec<MediaDevice> {
-    if values.is_null() || size <= 0 {
+    if values.is_null() {
         return Vec::new();
     }
-    std::slice::from_raw_parts(values, size as usize)
-        .iter()
-        .map(|device| MediaDevice {
-            name: if device.name.is_null() {
+    let mut copied = Vec::with_capacity(size.max(0) as usize);
+    if size > 0 {
+        for device in std::slice::from_raw_parts(values, size as usize) {
+            let name = if device.name.is_null() {
                 "Unnamed device".into()
             } else {
-                CStr::from_ptr(device.name).to_string_lossy().into_owned()
-            },
-            metadata: normalized_metadata(
-                kind,
-                if device.metadata.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(device.metadata)
-                        .to_string_lossy()
-                        .into_owned()
-                },
-            ),
-        })
-        .collect()
+                let name = CStr::from_ptr(device.name).to_string_lossy().into_owned();
+                api.delete_array(device.name);
+                name
+            };
+            let metadata = if device.metadata.is_null() {
+                String::new()
+            } else {
+                let metadata = CStr::from_ptr(device.metadata)
+                    .to_string_lossy()
+                    .into_owned();
+                api.delete_array(device.metadata);
+                metadata
+            };
+            copied.push(MediaDevice {
+                name,
+                metadata: normalized_metadata(kind, metadata),
+            });
+        }
+    }
+    api.delete_array(values);
+    copied
 }
 
 unsafe fn dl_error() -> String {
@@ -1813,6 +1905,63 @@ mod tests {
             audio_device_for(NTG_STREAM_CAPTURE, &config).map(MediaDevice::id),
             Some("in".to_owned())
         );
+    }
+
+    #[test]
+    fn ntgcalls_ffi_struct_sizes_match_the_pinned_c_header() {
+        // The callback structs are passed by value, so a layout drift would
+        // shift subsequent arguments and turn an otherwise valid callback
+        // into a native out-of-bounds read/write.
+        assert_eq!(std::mem::size_of::<NtgAsync>(), 32);
+        assert_eq!(std::mem::size_of::<NtgAudioDescription>(), 24);
+        assert_eq!(std::mem::size_of::<NtgVideoDescription>(), 24);
+        assert_eq!(std::mem::size_of::<NtgMediaDescription>(), 32);
+        assert_eq!(std::mem::size_of::<NtgRtcServer>(), 64);
+        assert_eq!(std::mem::size_of::<NtgProtocol>(), 32);
+        assert_eq!(std::mem::size_of::<NtgMediaDevices>(), 64);
+        assert_eq!(std::mem::size_of::<NtgNetworkInfo>(), 8);
+        assert_eq!(std::mem::size_of::<NtgFrameData>(), 16);
+        assert_eq!(std::mem::size_of::<NtgFrame>(), 40);
+    }
+
+    #[test]
+    #[ignore = "diagnostic: initializes the installed native media engine"]
+    fn probe_group_payload_uses_the_native_array_deallocator() {
+        let api = Api::load().expect("installed NTgCalls library");
+        unsafe {
+            let ptr = (api.init)();
+            assert_ne!(ptr, 0);
+            let _instance = InstanceGuard { api: &api, ptr };
+            let payload = create_group_call(&api, ptr, -1).expect("group join payload");
+            assert!(join_payload_source(&payload).is_some());
+            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: cost of binding NTgCalls once versus per coordinator"]
+    fn measure_ntgcalls_binding_cost() {
+        use std::time::Instant;
+        // One account surface builds two coordinators; four accounts is the cap.
+        const COORDINATORS: u32 = 8;
+
+        // Warm the page cache so the first open is not the only thing measured.
+        let _ = NativeLibrary::open();
+
+        let started = Instant::now();
+        for _ in 0..COORDINATORS {
+            NativeLibrary::open().expect("per-coordinator binding");
+        }
+        let per_instance = started.elapsed();
+
+        let started = Instant::now();
+        for _ in 0..COORDINATORS {
+            NativeLibrary::load().expect("shared binding");
+        }
+        let shared = started.elapsed();
+
+        eprintln!("ntgcalls {COORDINATORS}x per-coordinator: {per_instance:?}");
+        eprintln!("ntgcalls {COORDINATORS}x shared:          {shared:?}");
     }
 
     #[test]

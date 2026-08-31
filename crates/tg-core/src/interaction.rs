@@ -106,6 +106,126 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     EscapeAction::CloseChat
 }
 
+// ---------------------------------------------------------------------------
+// Where a conversation lives
+// ---------------------------------------------------------------------------
+
+/// Where the conversation surface is presented.
+///
+/// The default is Unigram's: a split view whose content pane is part of the
+/// same window as the chat list. **Split view** — the preference — moves the
+/// conversation into a window of its own, which is a keyboard decision rather
+/// than a visual one: a separate window is the only container GTK gives that
+/// Tab cannot leave, so the conversation's own controls are all the focus can
+/// reach until the window closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationHost {
+    /// The content pane of the shell's split view.
+    Inline,
+    /// A window of its own, holding the same conversation widget.
+    SeparateWindow,
+}
+
+impl ConversationHost {
+    pub fn from_preference(split_view: bool) -> ConversationHost {
+        if split_view {
+            ConversationHost::SeparateWindow
+        } else {
+            ConversationHost::Inline
+        }
+    }
+
+    pub fn is_separate_window(self) -> bool {
+        self == ConversationHost::SeparateWindow
+    }
+}
+
+/// What opening a chat does to the shell's layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationOpen {
+    /// Attach the conversation page to the split view and show it. Only the
+    /// inline host has a page to attach: leaving it detached is what keeps an
+    /// idle chat list free of a placeholder history in AT-SPI.
+    pub attach_inline_page: bool,
+    /// Present (and focus) the conversation window.
+    pub present_window: bool,
+}
+
+pub fn open_conversation(host: ConversationHost) -> ConversationOpen {
+    ConversationOpen {
+        attach_inline_page: host == ConversationHost::Inline,
+        present_window: host == ConversationHost::SeparateWindow,
+    }
+}
+
+/// What closing the conversation does. Focus returns to the chat list either
+/// way — that is the whole point of Escape here, and in a separate window it
+/// also means the window must not be left holding focus after it hides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationClose {
+    pub detach_inline_page: bool,
+    pub hide_window: bool,
+    pub focus_chat_list: bool,
+}
+
+pub fn close_conversation(host: ConversationHost) -> ConversationClose {
+    ConversationClose {
+        detach_inline_page: host == ConversationHost::Inline,
+        hide_window: host == ConversationHost::SeparateWindow,
+        focus_chat_list: true,
+    }
+}
+
+/// What the shell does when the split-view preference changes while the app is
+/// running. `None` when the host did not actually change, so a preference
+/// write that touched something else never reparents a live widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationRelocation {
+    /// The host the conversation widget must be moved into.
+    pub host: ConversationHost,
+    /// A conversation was open in the old host, so the new one has to be
+    /// shown — otherwise switching the preference would appear to close the
+    /// chat the user was reading.
+    pub reopen: bool,
+}
+
+pub fn relocate_conversation(
+    from: ConversationHost,
+    to: ConversationHost,
+    chat_open: bool,
+) -> Option<ConversationRelocation> {
+    if from == to {
+        return None;
+    }
+    Some(ConversationRelocation {
+        host: to,
+        reopen: chat_open,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Leaving the emoji picker
+// ---------------------------------------------------------------------------
+
+/// Where focus goes when the emoji picker is dismissed with Escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerReturn {
+    /// The message box. The picker exists to put emoji into a message, so
+    /// this is where the user was going next whichever way they opened it.
+    MessageBox,
+    /// The button the picker hangs off — the only place left when the chat
+    /// has no message box to return to.
+    Anchor,
+}
+
+pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
+    if message_box_available {
+        PickerReturn::MessageBox
+    } else {
+        PickerReturn::Anchor
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +419,100 @@ mod tests {
         assert_eq!(resolve_escape(context), EscapeAction::FocusComposer);
         context.focus_in_history = false;
         assert_eq!(resolve_escape(context), EscapeAction::CloseChat);
+    }
+
+    #[test]
+    fn the_split_view_preference_chooses_the_host() {
+        assert_eq!(
+            ConversationHost::from_preference(false),
+            ConversationHost::Inline
+        );
+        assert_eq!(
+            ConversationHost::from_preference(true),
+            ConversationHost::SeparateWindow
+        );
+    }
+
+    /// The inline host attaches its page on open and detaches it on close, so
+    /// an idle chat list exposes no conversation at all; the separate window
+    /// holds the same widget permanently and is shown and hidden instead.
+    #[test]
+    fn each_host_opens_and_closes_its_own_container() {
+        let inline = open_conversation(ConversationHost::Inline);
+        assert!(inline.attach_inline_page);
+        assert!(!inline.present_window);
+
+        let windowed = open_conversation(ConversationHost::SeparateWindow);
+        assert!(!windowed.attach_inline_page);
+        assert!(windowed.present_window);
+
+        let inline = close_conversation(ConversationHost::Inline);
+        assert!(inline.detach_inline_page);
+        assert!(!inline.hide_window);
+
+        let windowed = close_conversation(ConversationHost::SeparateWindow);
+        assert!(!windowed.detach_inline_page);
+        assert!(windowed.hide_window);
+    }
+
+    /// Escape ends in the chat list wherever the conversation was: a window
+    /// that hides while still holding focus would leave the keyboard nowhere.
+    #[test]
+    fn closing_always_returns_focus_to_the_chat_list() {
+        for host in [ConversationHost::Inline, ConversationHost::SeparateWindow] {
+            assert!(close_conversation(host).focus_chat_list);
+        }
+    }
+
+    #[test]
+    fn changing_the_preference_moves_an_open_conversation() {
+        assert_eq!(
+            relocate_conversation(
+                ConversationHost::Inline,
+                ConversationHost::SeparateWindow,
+                true
+            ),
+            Some(ConversationRelocation {
+                host: ConversationHost::SeparateWindow,
+                reopen: true,
+            })
+        );
+        assert_eq!(
+            relocate_conversation(
+                ConversationHost::SeparateWindow,
+                ConversationHost::Inline,
+                true
+            ),
+            Some(ConversationRelocation {
+                host: ConversationHost::Inline,
+                reopen: true,
+            })
+        );
+        // Nothing was open, so there is nothing to show in the new host.
+        assert_eq!(
+            relocate_conversation(
+                ConversationHost::Inline,
+                ConversationHost::SeparateWindow,
+                false
+            )
+            .map(|move_| move_.reopen),
+            Some(false)
+        );
+        // A preference write that did not change the host must not reparent a
+        // realized widget for nothing.
+        assert_eq!(
+            relocate_conversation(ConversationHost::Inline, ConversationHost::Inline, true),
+            None
+        );
+    }
+
+    /// The reported behavior: insert an emoji, press Escape, carry on typing.
+    /// Focus went to the Emoji button instead, which is one Tab away from the
+    /// message box and says nothing about where the caret is.
+    #[test]
+    fn escape_from_the_emoji_picker_returns_to_the_message_box() {
+        assert_eq!(emoji_picker_return(true), PickerReturn::MessageBox);
+        // A chat with no message box has only the button to go back to.
+        assert_eq!(emoji_picker_return(false), PickerReturn::Anchor);
     }
 }

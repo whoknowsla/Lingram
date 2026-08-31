@@ -650,9 +650,12 @@ impl Controller {
     /// index, then remove+insert (never "move"); update in place when the
     /// index did not actually change.
     fn move_row(&self, chat_id: ChatId) {
-        let Some(chat) = self.session.store.chat(chat_id) else {
+        // `Chat` owns its title, photo, draft and last message, so it is
+        // copied out of the store only on the branches that render it — a
+        // reordering burst walks most chats without touching a widget.
+        if self.session.store.with_chat(chat_id, |_| ()).is_none() {
             return;
-        };
+        }
         let target = self
             .session
             .store
@@ -664,9 +667,12 @@ impl Controller {
         let current = self.order.borrow().iter().position(|&id| id == chat_id);
         match current {
             Some(index) if index == target => {
-                self.refresh_row_widget(index, &chat);
+                self.refresh_row(chat_id);
             }
             Some(index) => {
+                let Some(chat) = self.session.store.chat(chat_id) else {
+                    return;
+                };
                 let focused = self
                     .list
                     .row_at_index(index as i32)
@@ -710,6 +716,9 @@ impl Controller {
                 let cap = self.rendered_cap.get();
                 let rendered = self.order.borrow().len();
                 if target <= rendered && target < cap {
+                    let Some(chat) = self.session.store.chat(chat_id) else {
+                        return;
+                    };
                     let row = self.make_row(&chat);
                     self.order.borrow_mut().insert(target, chat_id);
                     self.list.insert(&row, target as i32);
@@ -737,8 +746,15 @@ impl Controller {
     }
 
     fn refresh_row(&self, chat_id: ChatId) {
+        // Most refresh events name a chat that is not in the rendered window
+        // — a contact going online fans out to every chat they are in. Find
+        // the row first; only then is the chat worth copying out of the
+        // store.
         let index = self.order.borrow().iter().position(|&id| id == chat_id);
-        if let (Some(index), Some(chat)) = (index, self.session.store.chat(chat_id)) {
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(chat) = self.session.store.chat(chat_id) {
             self.refresh_row_widget(index, &chat);
         }
     }
@@ -821,13 +837,13 @@ impl Controller {
         let mut facts = ChatRowFacts::default();
         if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
             facts.is_saved_messages = user_id == my_id && user_id != 0;
-            if let Some(user) = self.session.store.user(user_id) {
+            self.session.store.with_user(user_id, |user| {
                 facts.is_bot = user.kind == UserKind::Bot;
                 facts.is_online = user.is_online && user_id != my_id;
                 // TDLib leaves `chat.title` empty for deleted accounts; the
                 // user record still carries whatever name is known.
                 facts.fallback_title = user.full_name();
-            }
+            });
         }
         // A secret chat row says where its key exchange has got to instead of
         // a message preview, so the row needs the secret chat itself.

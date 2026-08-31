@@ -7,6 +7,7 @@
 pub mod account;
 pub mod accounts;
 pub mod actions;
+pub mod call;
 pub mod commands;
 pub mod composer;
 pub mod config;
@@ -16,9 +17,11 @@ pub mod history;
 pub mod interaction;
 pub mod links;
 pub mod loader;
+pub mod localtime;
 pub mod mentions;
 pub mod payment;
 pub mod permissions;
+mod persist;
 pub mod poll;
 mod reducer;
 pub mod search;
@@ -30,5 +33,5 @@ pub mod store;
 pub mod types;
 pub mod waveform;
 
-pub use session::{describe_auth_error, runtime, Session};
+pub use session::{describe_auth_error, runtime, shutdown, Session};
 pub use td_client::{init_logging as td_init_logging, TdError, TdResult};

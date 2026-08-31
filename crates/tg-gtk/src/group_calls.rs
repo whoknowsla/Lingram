@@ -12,7 +12,7 @@
 //!
 //! The decisions live in `tg_core::group_call`; this file is the surface.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -30,6 +30,9 @@ use crate::call_native::{
 };
 use crate::prefs::Prefs;
 
+/// Notified when this coordinator takes or releases a call.
+type BusyListener = Rc<dyn Fn(bool)>;
+
 pub struct Coordinator {
     inner: Rc<Inner>,
 }
@@ -42,8 +45,14 @@ struct Inner {
     prefs: Prefs,
     native: Result<NativeLibrary, String>,
     active: RefCell<Option<ActiveCall>>,
+    /// Mirror of `active.is_some()`, kept so a change can be reported once
+    /// rather than on every update that touches the call.
+    busy: Cell<bool>,
+    busy_listeners: RefCell<Vec<BusyListener>>,
     window: RefCell<Option<CallWindow>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// Whether the native-engine drain timer is currently installed.
+    polling: Cell<bool>,
 }
 
 struct ActiveCall {
@@ -104,14 +113,55 @@ impl Coordinator {
                 prefs: prefs.clone(),
                 native,
                 active: RefCell::new(None),
+                busy: Cell::new(false),
+                busy_listeners: RefCell::new(Vec::new()),
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
+                polling: Cell::new(false),
             }),
         });
         coordinator.subscribe();
         coordinator.follow_audio_devices(audio);
-        coordinator.poll_native();
         coordinator
+    }
+
+    /// Whether this coordinator is holding a video chat right now.
+    pub fn is_busy(&self) -> bool {
+        self.inner.active.borrow().is_some()
+    }
+
+    /// Reports the start and end of a video chat, running once immediately —
+    /// the same contract the one-to-one coordinator offers, so the shell can
+    /// treat both kinds of call as one "in a call" fact.
+    pub fn connect_busy_changed(&self, listener: impl Fn(bool) + 'static) {
+        let listener: BusyListener = Rc::new(listener);
+        listener(self.is_busy());
+        self.inner.busy_listeners.borrow_mut().push(listener);
+    }
+
+    fn notify_busy(&self) {
+        let busy = self.is_busy();
+        if self.inner.busy.replace(busy) == busy {
+            return;
+        }
+        let listeners = self.inner.busy_listeners.borrow().clone();
+        for listener in listeners {
+            listener(busy);
+        }
+    }
+
+    /// Stops native media and callback polling before application-wide TDLib
+    /// and runtime teardown begins.
+    pub fn shutdown(&self) {
+        if let Some(task) = self.inner.events_task.borrow_mut().take() {
+            task.abort();
+        }
+        let active = self.inner.active.borrow_mut().take();
+        drop(active);
+        self.notify_busy();
+        if let Some(window) = self.inner.window.borrow_mut().take() {
+            window.window.close();
+        }
     }
 
     /// A group call holds a device open for as long as it lasts, so it follows
@@ -350,6 +400,8 @@ impl Coordinator {
             applied_speaker,
             engine: Some(engine),
         });
+        self.poll_native();
+        self.notify_busy();
         self.ensure_window(chat_id);
         self.set_status_now(true);
         self.refresh_controls();
@@ -424,12 +476,22 @@ impl Coordinator {
         });
     }
 
+    /// Starts draining the native engine on the main loop, if it is not
+    /// already being drained. Runs only while this coordinator holds a video
+    /// chat; see the note on the private-call coordinator's counterpart.
     fn poll_native(self: &Rc<Self>) {
+        if self.inner.polling.replace(true) {
+            return;
+        }
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
             let Some(coordinator) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if coordinator.inner.active.borrow().is_none() {
+                coordinator.inner.polling.set(false);
+                return glib::ControlFlow::Break;
+            }
             coordinator.poll_once();
             glib::ControlFlow::Continue
         });
@@ -759,6 +821,7 @@ impl Coordinator {
         }
         // Dropping the engine stops the media thread and the native instance.
         *self.inner.active.borrow_mut() = None;
+        self.notify_busy();
         self.announce(
             tg_summary::group_call_ended_announcement(reason),
             Class::Urgent,
@@ -1252,6 +1315,17 @@ impl CallWindow {
             }
         });
         window.add_controller(keys);
+
+        // Escape leaves the video-chat window for Lingram without leaving the
+        // call, in the bubble phase so a participant menu or a device
+        // combobox still owns Escape while it is open.
+        if let Some(owner) = coordinator.upgrade() {
+            window.add_controller(crate::calls::escape_to_main_window(
+                &owner.inner.parent,
+                &owner.inner.announcer,
+            ));
+            owner.inner.announcer.add_root(&window);
+        }
 
         Self {
             window,
