@@ -37,35 +37,45 @@ impl Session {
     /// known to be complete. An account with fewer chats than `target` never
     /// reaches that, so a quiet period counts as settled too — otherwise a
     /// small account would stall for the whole deadline every time.
+    ///
+    /// The wait itself runs on the tg-core runtime, not wherever the caller
+    /// happens to be: this needs a timer, the GTK main loop awaits session
+    /// futures directly, and `tokio::time` panics off a Tokio runtime.
+    /// `Session::close` is bounded the same way and for the same reason.
     async fn await_chat_lists(
         &self,
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
-        lists: &[ChatListKey],
+        mut events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        lists: Vec<ChatListKey>,
         target: usize,
     ) {
         use tokio::time::{timeout, Duration, Instant};
         const QUIET: Duration = Duration::from_millis(250);
         const DEADLINE: Duration = Duration::from_millis(2000);
 
-        let settled = || {
-            lists.iter().all(|list| {
-                self.store
-                    .with_chat_list(*list, |idx| idx.have_full || idx.len() >= target)
-            })
-        };
-        let deadline = Instant::now() + DEADLINE;
-        while !settled() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+        let store = Arc::clone(&self.store);
+        let task = crate::session::runtime().spawn(async move {
+            let settled = || {
+                lists.iter().all(|list| {
+                    store.with_chat_list(*list, |idx| idx.have_full || idx.len() >= target)
+                })
+            };
+            let deadline = Instant::now() + DEADLINE;
+            while !settled() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match timeout(remaining.min(QUIET), events.recv()).await {
+                    // More may still be coming; re-check and keep draining.
+                    Ok(Some(_)) => continue,
+                    // The hub is gone, or nothing has arrived for `QUIET`: as
+                    // caught up as this is going to get.
+                    Ok(None) | Err(_) => break,
+                }
             }
-            match timeout(remaining.min(QUIET), events.recv()).await {
-                // More may still be coming; re-check and keep draining.
-                Ok(Some(_)) => continue,
-                // The hub is gone, or nothing has arrived for `QUIET`: as
-                // caught up as this is going to get.
-                Ok(None) | Err(_) => break,
-            }
+        });
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "waiting for the chat lists failed");
         }
     }
 
@@ -96,12 +106,12 @@ impl Session {
         // arrive as updates, and the reducer applies those on its own task.
         // Scanning the store the moment the response resolves therefore races
         // the reducer and silently offers a short list.
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         tokio::join!(
             self.ensure_chat_list(ChatListKey::Main, SCAN),
             self.ensure_chat_list(ChatListKey::Archive, SCAN),
         );
-        self.await_chat_lists(&mut events, &LISTS, SCAN).await;
+        self.await_chat_lists(events, LISTS.to_vec(), SCAN).await;
 
         let mut recent_ids: Vec<UserId> = Vec::new();
         for list in [ChatListKey::Main, ChatListKey::Archive] {

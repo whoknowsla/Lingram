@@ -1203,6 +1203,13 @@ artifacts.
     reaches it, a quarter-second of quiet counts as settled too, or a small
     account would stall for the whole deadline every time.
 
+    That wait runs on the tg-core runtime rather than wherever the caller is,
+    and the distinction is not cosmetic: the GTK main loop awaits session
+    futures directly on the GLib context, and `tokio::time` panics off a
+    Tokio runtime — "there is no reactor running", verified against a bare
+    executor. `Session::close` is bounded the same way for the same reason.
+    A session future that needs a timer has to spawn it and await the handle.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost
