@@ -6,6 +6,8 @@
 
 use adw::prelude::*;
 
+use gtk::gio;
+
 use crate::{focus, media, payment};
 
 pub fn run() -> glib::ExitCode {
@@ -30,8 +32,46 @@ fn build(app: &adw::Application) {
     root.set_margin_end(12);
 
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let navigation = gtk::Button::with_label("Navigation menu");
+    // The real navigation control, filled by the real menu builder, so the
+    // states its entries publish are the ones the running app publishes.
+    let navigation_menu = gio::Menu::new();
+    crate::app::fill_navigation_menu(
+        &navigation_menu,
+        &[
+            tg_core::accounts::AccountRecord {
+                id: 0,
+                user_id: 1,
+                name: "Ada".to_owned(),
+                phone: String::new(),
+            },
+            tg_core::accounts::AccountRecord {
+                id: 1,
+                user_id: 2,
+                name: "Grace".to_owned(),
+                phone: String::new(),
+            },
+        ],
+        true,
+    );
+    let navigation = gtk::MenuButton::builder()
+        .label("Navigation menu")
+        .menu_model(&navigation_menu)
+        .build();
     navigation.update_property(&[gtk::accessible::Property::Label("Navigation menu")]);
+    // Opened and shut once, on purpose. `GtkMenuButton` builds its popover
+    // lazily, so the button carries no expandable state until the menu has
+    // been used — which means a fixture that never opens it cannot catch the
+    // stray "collapsed" that state produces. After this the popover exists
+    // and is closed, which is the state the button spends its life in.
+    {
+        let navigation = navigation.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            navigation.popup();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+                navigation.popdown();
+            });
+        });
+    }
     let search = gtk::Entry::builder().placeholder_text("Search").build();
     search.update_property(&[gtk::accessible::Property::Label("Search chats")]);
     let chats = gtk::ListBox::builder()
@@ -122,6 +162,20 @@ fn build(app: &adw::Application) {
         .accessible_role(gtk::AccessibleRole::Heading)
         .build();
     conversation.append(&payment_heading);
+    // The auto-delete chooser out of the New Group window, built through the
+    // very helper that window uses. It is here because a `GtkDropDown` is
+    // the only expandable thing on that form: Orca appends "collapsed" to
+    // any expandable object (`generator.py` `_generate_state_expanded`), so
+    // if this control ever loses its own name the user hears the *window's*
+    // name plus "collapsed" instead.
+    conversation.append(&crate::chat_create::labelled(
+        "Auto-delete messages",
+        &gtk::DropDown::builder()
+            .model(&gtk::StringList::new(&["Off", "1 day", "1 week"]))
+            .selected(0)
+            .build(),
+        "How long after sending a message is deleted for everyone.",
+    ));
     conversation.append(&payment::accessibility_fixture());
     conversation.append(&media::accessibility_fixture());
 

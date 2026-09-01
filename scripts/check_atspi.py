@@ -223,6 +223,29 @@ def assert_tree(root) -> None:
     if not speed_controls:
         raise AssertionError("media playback speed is not exposed as a combo box")
 
+    # Orca turns *any* expandable object into "<name> collapsed" whenever the
+    # expanded state is not true (generator.py, _generate_state_expanded), and
+    # a GtkMenuButton's node is an ancestor of every entry in its popover — so
+    # a stray expandable there is read out while the user is on "New Group".
+    # Only a real combo box, whose whole job is to expand, may carry it.
+    expandable = [
+        node
+        for node in nodes
+        if state(node, Atspi.StateType.EXPANDABLE)
+        and node.get_role_name() != "combo box"
+    ]
+    if expandable:
+        offenders = [
+            f"{node.get_name()!r} ({node.get_role_name()})" for node in expandable
+        ]
+        raise AssertionError(
+            "these nodes are expandable but are not combo boxes, so a screen "
+            f"reader appends \"collapsed\" to them: {offenders}"
+        )
+    for name in ("Auto-delete messages", "Playback speed"):
+        if not by_name.get(name):
+            raise AssertionError(f"{name} chooser is missing its accessible name")
+
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 
 

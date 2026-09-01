@@ -273,7 +273,7 @@ pub fn present(
 /// The relation rather than a `Label` property, because an entry and a
 /// drop-down both rename themselves from their own contents; a name set as a
 /// property would not survive the first keystroke.
-fn labelled(text: &str, widget: &impl IsA<gtk::Widget>, description: &str) -> gtk::Box {
+pub(crate) fn labelled(text: &str, widget: &impl IsA<gtk::Widget>, description: &str) -> gtk::Box {
     let label = gtk::Label::builder().label(text).xalign(0.0).build();
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
     row.append(&label);

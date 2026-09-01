@@ -489,7 +489,7 @@ impl Drop for Shell {
 /// The account items are a stateful radio group, so a screen reader announces
 /// which account is current from the item's own state — the labels must not
 /// repeat it (`tg_summary::account_menu_label`).
-fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord], can_add: bool) {
+pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord], can_add: bool) {
     menu.remove_all();
 
     let places = gio::Menu::new();
@@ -630,19 +630,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &shell.accounts.records(),
         shell.accounts.can_add(),
     );
-    // Deliberately a plain `gtk::Button` driving its own `gtk::PopoverMenu`
-    // rather than a `gtk::MenuButton`, which is what this was.
-    //
-    // A `GtkMenuButton` publishes *two* nested accessible nodes: an outer
-    // `button` carrying the expandable/expanded state and, inside it, the
-    // `toggle button` that actually takes focus — so the control announces
-    // its own name twice and, once its popover has been built, reports an
-    // expanded state on a node the user never lands on. A screen reader
-    // reads that as a stray "collapsed" hanging off the navigation entries.
-    // Nothing here expands: the menu is a popup, and `menu.rs` builds every
-    // other menu in this app the same way for the same reason.
-    let navigation_button = gtk::Button::builder()
+    let navigation_button = gtk::MenuButton::builder()
         .label("Navigation menu")
+        .menu_model(&navigation_menu)
         .halign(gtk::Align::Start)
         .margin_top(6)
         .margin_bottom(6)
@@ -656,20 +646,6 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
              switching account, and adding an account",
         ),
     ]);
-    {
-        let popover = gtk::PopoverMenu::from_model(Some(&navigation_menu));
-        popover.set_has_arrow(false);
-        popover.set_position(gtk::PositionType::Bottom);
-        popover.set_parent(&navigation_button);
-        navigation_button.connect_clicked(glib::clone!(
-            #[strong]
-            popover,
-            move |_| popover.popup()
-        ));
-        // The popover is parented to the button, so GTK will complain at
-        // dispose time unless it is unparented with it.
-        navigation_button.connect_destroy(move |_| popover.unparent());
-    }
 
     // The places actions are this surface's own: a hidden account's copy must
     // not answer for the one on screen, so they hang off the surface root
