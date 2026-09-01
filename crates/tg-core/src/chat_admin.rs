@@ -1,0 +1,810 @@
+//! Creating a group or channel, and editing one that exists.
+//!
+//! Ported from Unigram's `NewGroupViewModel`, `NewChannelViewModel`,
+//! `SupergroupEditViewModel`, `SupergroupEditViewModelBase`,
+//! `SupergroupEditTypeViewModel` and `SupergroupPermissionsViewModel`. The
+//! rules — who may edit what, when a basic group has to become a supergroup,
+//! what makes a username valid, and the order the writes go out in — live
+//! here as pure functions so they are tested without TDLib and without GTK,
+//! and so the surface cannot offer a control the server will refuse.
+//!
+//! Two of those rules are worth stating before the code:
+//!
+//! - **A basic group cannot hold everything a draft may ask for.** A username
+//!   and a chat-history choice both exist only on a supergroup, so asking for
+//!   either upgrades the chat first (`UpgradeBasicGroupChatToSupergroupChat`).
+//!   Unigram does exactly this in both of its edit paths.
+//! - **`setChatPermissions` replaces the whole object**, so a draft carries
+//!   every flag and never a delta.
+
+use crate::types::{ChatKind, ChatMemberStatus, ChatPermissions};
+
+/// Telegram's username length bounds, from Unigram's `IsValidUsername`.
+pub const USERNAME_MIN_LENGTH: usize = 5;
+pub const USERNAME_MAX_LENGTH: usize = 32;
+
+/// Which of the two things the "new chat" flow is creating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewChatKind {
+    /// A group: everyone may post, and it starts as a basic group so it can
+    /// be created with no members at all.
+    Group,
+    /// A channel: a broadcast supergroup, created with `is_channel` set.
+    Channel,
+}
+
+impl NewChatKind {
+    pub fn is_channel(self) -> bool {
+        matches!(self, NewChatKind::Channel)
+    }
+}
+
+/// Why a draft cannot be created or saved yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleProblem {
+    /// Unigram's `CanCreate => !string.IsNullOrWhiteSpace(Title)`.
+    Empty,
+}
+
+/// Whether the title a new or edited chat was given is usable.
+pub fn title_problem(title: &str) -> Option<TitleProblem> {
+    if title.trim().is_empty() {
+        Some(TitleProblem::Empty)
+    } else {
+        None
+    }
+}
+
+/// Why a public link is not acceptable. Ordered as Unigram reports them, so
+/// the first problem is always the one the user should hear about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsernameProblem {
+    Empty,
+    TooShort,
+    TooLong,
+    StartsWithDigit,
+    InvalidCharacter,
+}
+
+/// Client-side link validation, run before TDLib is asked.
+///
+/// This is Unigram's `IsValidUsername` plus the ordering of `UpdateIsValid`:
+/// the server call (`checkChatUsername`) costs a round trip and answers a
+/// different question — whether the link is *free* — so it is only worth
+/// making once the text could be a link at all.
+pub fn username_problem(username: &str) -> Option<UsernameProblem> {
+    if username.is_empty() {
+        return Some(UsernameProblem::Empty);
+    }
+    let length = username.chars().count();
+    if length < USERNAME_MIN_LENGTH {
+        return Some(UsernameProblem::TooShort);
+    }
+    if length > USERNAME_MAX_LENGTH {
+        return Some(UsernameProblem::TooLong);
+    }
+    let mut characters = username.chars();
+    let first = characters.next().expect("length checked");
+    if first.is_ascii_digit() {
+        return Some(UsernameProblem::StartsWithDigit);
+    }
+    if !username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Some(UsernameProblem::InvalidCharacter);
+    }
+    None
+}
+
+/// The answer TDLib's `checkChatUsername` gave, narrowed to what the surface
+/// says out loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsernameAvailability {
+    Available,
+    Occupied,
+    Invalid,
+    /// This account already owns as many public chats as it may.
+    PublicChatsTooMany,
+    /// A username that can only be bought, which this client does not do.
+    Purchasable,
+    /// This account may not be in public supergroups at all. The link is
+    /// fine; the account is the problem, so it must not be reported as a
+    /// malformed link the user could fix by typing something else.
+    PublicGroupsUnavailable,
+}
+
+impl UsernameAvailability {
+    pub fn parse(type_name: &str) -> UsernameAvailability {
+        match type_name {
+            "checkChatUsernameResultOk" => UsernameAvailability::Available,
+            "checkChatUsernameResultUsernameOccupied" => UsernameAvailability::Occupied,
+            "checkChatUsernameResultPublicChatsTooMany" => UsernameAvailability::PublicChatsTooMany,
+            "checkChatUsernameResultUsernamePurchasable" => UsernameAvailability::Purchasable,
+            "checkChatUsernameResultPublicGroupsUnavailable" => {
+                UsernameAvailability::PublicGroupsUnavailable
+            }
+            _ => UsernameAvailability::Invalid,
+        }
+    }
+
+    pub fn is_available(self) -> bool {
+        matches!(self, UsernameAvailability::Available)
+    }
+}
+
+/// A group or channel that was just created.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatedChat {
+    pub chat_id: crate::types::ChatId,
+    /// People whose privacy settings refused the invitation. Unigram shows
+    /// the same list rather than pretending they joined.
+    pub failed_to_add: Vec<crate::types::UserId>,
+    /// Why the description could not be set, when the chat itself was
+    /// created. `createNewBasicGroupChat` has no room for one, so a group's
+    /// description is a second request that can fail on its own — and a
+    /// created chat must not be reported as a failure, nor a lost
+    /// description as a success.
+    pub description_error: Option<String>,
+}
+
+/// The server-owned state an edit surface is built from.
+///
+/// Read back from TDLib every time the surface opens and never cached: this
+/// is somebody else's state, and another device can change it (the same rule
+/// `settings.rs` follows for account settings).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatEditState {
+    pub kind: ChatKind,
+    pub title: String,
+    pub description: String,
+    /// The username this surface may write — TDLib's
+    /// `usernames.editable_username`, which is what `setSupergroupUsername`
+    /// changes. It is **not** what makes a chat public: it can be non-empty
+    /// while disabled, and empty while the chat is still reachable through a
+    /// collectible username.
+    pub username: String,
+    /// `usernames.active_usernames`: the links the chat can actually be
+    /// reached by. Unigram's `HasActiveUsername` reads exactly this, and so
+    /// does everything here that asks whether a chat is public.
+    pub active_usernames: Vec<String>,
+    pub is_all_history_available: bool,
+    pub sign_messages: bool,
+    pub show_message_sender: bool,
+    pub has_linked_chat: bool,
+    pub has_protected_content: bool,
+    pub join_to_send_messages: bool,
+    pub join_by_request: bool,
+    pub permissions: ChatPermissions,
+    pub status: ChatMemberStatus,
+    pub invite_link: String,
+    pub member_count: i64,
+}
+
+impl ChatEditState {
+    pub fn is_channel(&self) -> bool {
+        matches!(self.kind, ChatKind::Supergroup { is_channel: true })
+    }
+
+    pub fn is_basic_group(&self) -> bool {
+        matches!(self.kind, ChatKind::BasicGroup)
+    }
+
+    /// Unigram's `HasActiveUsername`: a chat with a live link is public, and
+    /// several controls are hidden for exactly that reason.
+    pub fn is_public(&self) -> bool {
+        !self.active_usernames.is_empty()
+    }
+
+    /// Live links this surface cannot clear — collectible usernames, and any
+    /// other active name that is not the editable one.
+    ///
+    /// Clearing the editable username does not make such a chat private, so
+    /// the surface has to say so rather than let the user believe it did.
+    pub fn other_active_usernames(&self) -> Vec<&str> {
+        self.active_usernames
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.eq_ignore_ascii_case(&self.username))
+            .collect()
+    }
+
+    pub fn is_creator(&self) -> bool {
+        matches!(self.status, ChatMemberStatus::Creator)
+    }
+}
+
+/// The three member rights the edit surface is gated on, ported from
+/// Unigram's `CanChangeInfo`, `CanInviteUsers` and `CanRestrictMembers`
+/// (`TdExtensions.cs`). A plain member falls back to the chat-wide default
+/// permissions; an administrator to their own rights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditRights {
+    pub can_change_info: bool,
+    pub can_invite_users: bool,
+    pub can_restrict_members: bool,
+}
+
+pub fn edit_rights(permissions: ChatPermissions, status: ChatMemberStatus) -> EditRights {
+    match status {
+        ChatMemberStatus::Creator => EditRights {
+            can_change_info: true,
+            can_invite_users: true,
+            can_restrict_members: true,
+        },
+        ChatMemberStatus::Administrator {
+            can_change_info,
+            can_invite_users,
+            can_restrict_members,
+            ..
+        } => EditRights {
+            can_change_info,
+            can_invite_users,
+            can_restrict_members,
+        },
+        ChatMemberStatus::Member => EditRights {
+            can_change_info: permissions.can_change_info,
+            can_invite_users: permissions.can_invite_users,
+            can_restrict_members: false,
+        },
+        ChatMemberStatus::Restricted {
+            permissions: own, ..
+        } => EditRights {
+            can_change_info: own.can_change_info,
+            can_invite_users: own.can_invite_users,
+            can_restrict_members: false,
+        },
+        ChatMemberStatus::Left | ChatMemberStatus::Banned => EditRights::default(),
+    }
+}
+
+/// Which parts of the edit surface exist for this chat and this user.
+///
+/// A section that is not offered is *absent*, not disabled: an unreachable
+/// control still costs a tab stop and still has to be explained, and the one
+/// user of this client navigates by tabbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditSections {
+    /// Title and description are writable.
+    pub name: bool,
+    /// The public/private page, with the link. Creator only, as in Unigram.
+    pub chat_type: bool,
+    /// Chat history for new members. Groups only, and never once the group is
+    /// public — a public group's history is always visible.
+    pub history: bool,
+    /// The default member permissions. Groups only, and only with the right
+    /// to restrict members.
+    pub permissions: bool,
+    /// Sign messages. Channels only.
+    pub sign_messages: bool,
+    /// The invite link, which a public chat does not need.
+    pub invite_link: bool,
+    /// Deleting the whole chat. Creator only.
+    pub delete: bool,
+}
+
+impl EditSections {
+    /// Whether the edit surface has anything at all to show.
+    ///
+    /// The profile's Edit entry point is gated on this rather than on holding
+    /// *some* right, because the two are not the same question: an
+    /// administrator of a public channel whose only right is `can_invite_users`
+    /// holds a right, and still every section is hidden — a public chat needs
+    /// no invite-link row.
+    pub fn any(self) -> bool {
+        self.name
+            || self.chat_type
+            || self.history
+            || self.permissions
+            || self.sign_messages
+            || self.invite_link
+            || self.delete
+    }
+}
+
+/// The facts the section decision is made from.
+///
+/// Separate from [`ChatEditState`] so the profile can ask the same question
+/// from what a profile fetch already has, without pretending to hold a whole
+/// edit state it never read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionFacts {
+    pub kind: ChatKind,
+    /// Unigram's `HasActiveUsername`, not "has an editable username".
+    pub is_public: bool,
+    pub has_linked_chat: bool,
+    pub permissions: ChatPermissions,
+    pub status: ChatMemberStatus,
+}
+
+/// Everything the surface may show, given the chat and the user's standing.
+///
+/// The basic-group column is deliberately not the supergroup one: Unigram
+/// gates a basic group's type and history rows on being the creator alone,
+/// because both of them are really "turn this into a supergroup".
+pub fn edit_sections(state: &ChatEditState) -> EditSections {
+    edit_sections_for(SectionFacts {
+        kind: state.kind,
+        is_public: state.is_public(),
+        has_linked_chat: state.has_linked_chat,
+        permissions: state.permissions,
+        status: state.status,
+    })
+}
+
+pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
+    let rights = edit_rights(facts.permissions, facts.status);
+    let is_channel = matches!(facts.kind, ChatKind::Supergroup { is_channel: true });
+    let creator = matches!(facts.status, ChatMemberStatus::Creator);
+
+    if matches!(facts.kind, ChatKind::BasicGroup) {
+        return EditSections {
+            name: rights.can_change_info,
+            chat_type: creator,
+            history: creator,
+            permissions: rights.can_restrict_members,
+            sign_messages: false,
+            invite_link: rights.can_invite_users,
+            delete: creator,
+        };
+    }
+    if matches!(
+        facts.kind,
+        ChatKind::Private { .. } | ChatKind::Secret { .. }
+    ) {
+        return EditSections::default();
+    }
+
+    EditSections {
+        name: rights.can_change_info,
+        chat_type: creator,
+        history: rights.can_change_info
+            && !facts.is_public
+            && !is_channel
+            && !facts.has_linked_chat,
+        permissions: !is_channel && rights.can_restrict_members,
+        sign_messages: is_channel && rights.can_change_info,
+        invite_link: rights.can_invite_users && !facts.is_public,
+        delete: creator,
+    }
+}
+
+/// One switch on the group permissions page.
+///
+/// A flat list rather than a nested one: Unigram groups the media rows under
+/// a "Send Media" header, which is a visual affordance. A screen reader reads
+/// one list, so the rows carry their own complete names and the order is the
+/// only grouping left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionFlag {
+    SendBasicMessages,
+    SendPhotos,
+    SendVideos,
+    SendOtherMessages,
+    SendAudios,
+    SendDocuments,
+    SendVoiceNotes,
+    SendVideoNotes,
+    SendPolls,
+    AddLinkPreviews,
+    ReactToMessages,
+    InviteUsers,
+    PinMessages,
+    ChangeInfo,
+}
+
+/// Unigram's `SupergroupPermissionsPage` order.
+pub const PERMISSION_FLAGS: [PermissionFlag; 14] = [
+    PermissionFlag::SendBasicMessages,
+    PermissionFlag::SendPhotos,
+    PermissionFlag::SendVideos,
+    PermissionFlag::SendOtherMessages,
+    PermissionFlag::SendAudios,
+    PermissionFlag::SendDocuments,
+    PermissionFlag::SendVoiceNotes,
+    PermissionFlag::SendVideoNotes,
+    PermissionFlag::SendPolls,
+    PermissionFlag::AddLinkPreviews,
+    PermissionFlag::ReactToMessages,
+    PermissionFlag::InviteUsers,
+    PermissionFlag::PinMessages,
+    PermissionFlag::ChangeInfo,
+];
+
+impl PermissionFlag {
+    pub fn get(self, permissions: &ChatPermissions) -> bool {
+        match self {
+            PermissionFlag::SendBasicMessages => permissions.can_send_basic_messages,
+            PermissionFlag::SendPhotos => permissions.can_send_photos,
+            PermissionFlag::SendVideos => permissions.can_send_videos,
+            PermissionFlag::SendOtherMessages => permissions.can_send_other_messages,
+            PermissionFlag::SendAudios => permissions.can_send_audios,
+            PermissionFlag::SendDocuments => permissions.can_send_documents,
+            PermissionFlag::SendVoiceNotes => permissions.can_send_voice_notes,
+            PermissionFlag::SendVideoNotes => permissions.can_send_video_notes,
+            PermissionFlag::SendPolls => permissions.can_send_polls,
+            PermissionFlag::AddLinkPreviews => permissions.can_add_link_previews,
+            PermissionFlag::ReactToMessages => permissions.can_react_to_messages,
+            PermissionFlag::InviteUsers => permissions.can_invite_users,
+            PermissionFlag::PinMessages => permissions.can_pin_messages,
+            PermissionFlag::ChangeInfo => permissions.can_change_info,
+        }
+    }
+
+    pub fn set(self, permissions: &mut ChatPermissions, value: bool) {
+        match self {
+            PermissionFlag::SendBasicMessages => permissions.can_send_basic_messages = value,
+            PermissionFlag::SendPhotos => permissions.can_send_photos = value,
+            PermissionFlag::SendVideos => permissions.can_send_videos = value,
+            PermissionFlag::SendOtherMessages => permissions.can_send_other_messages = value,
+            PermissionFlag::SendAudios => permissions.can_send_audios = value,
+            PermissionFlag::SendDocuments => permissions.can_send_documents = value,
+            PermissionFlag::SendVoiceNotes => permissions.can_send_voice_notes = value,
+            PermissionFlag::SendVideoNotes => permissions.can_send_video_notes = value,
+            PermissionFlag::SendPolls => permissions.can_send_polls = value,
+            PermissionFlag::AddLinkPreviews => permissions.can_add_link_previews = value,
+            PermissionFlag::ReactToMessages => permissions.can_react_to_messages = value,
+            PermissionFlag::InviteUsers => permissions.can_invite_users = value,
+            PermissionFlag::PinMessages => permissions.can_pin_messages = value,
+            PermissionFlag::ChangeInfo => permissions.can_change_info = value,
+        }
+    }
+}
+
+/// How many of the switches are on, for the "3/14" summary Unigram shows on
+/// the row that opens the page.
+pub fn granted_permission_count(permissions: &ChatPermissions) -> usize {
+    PERMISSION_FLAGS
+        .iter()
+        .filter(|flag| flag.get(permissions))
+        .count()
+}
+
+/// What the user asked the chat to become.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatEditDraft {
+    pub title: String,
+    pub description: String,
+    /// Empty means private. A non-empty link on a basic group forces an
+    /// upgrade first.
+    pub username: String,
+    pub is_all_history_available: bool,
+    pub sign_messages: bool,
+    pub show_message_sender: bool,
+    pub has_protected_content: bool,
+    pub permissions: ChatPermissions,
+}
+
+impl ChatEditDraft {
+    /// The draft that changes nothing.
+    pub fn from_state(state: &ChatEditState) -> ChatEditDraft {
+        ChatEditDraft {
+            title: state.title.clone(),
+            description: state.description.clone(),
+            username: state.username.clone(),
+            is_all_history_available: state.is_all_history_available,
+            sign_messages: state.sign_messages,
+            show_message_sender: state.show_message_sender,
+            has_protected_content: state.has_protected_content,
+            permissions: state.permissions,
+        }
+    }
+}
+
+/// One TDLib write the plan calls for, in the order it must be made.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatEditChange {
+    Title(String),
+    Description(String),
+    Permissions(ChatPermissions),
+    /// `upgradeBasicGroupChatToSupergroupChat`. Everything after this point
+    /// refers to the *new* chat, so the caller has to re-resolve the chat id
+    /// before continuing.
+    UpgradeToSupergroup,
+    AllHistoryAvailable(bool),
+    Username(String),
+    SignMessages {
+        sign_messages: bool,
+        show_message_sender: bool,
+    },
+    ProtectedContent(bool),
+}
+
+/// The ordered writes that turn `state` into `draft`.
+///
+/// The order is Unigram's, and it matters twice: the upgrade has to come
+/// before anything only a supergroup can hold, and the title has to come
+/// first so a failure later still leaves the rename the user could see.
+/// Nothing that did not change is written — every request here is visible to
+/// the other members, and a no-op `setChatTitle` is still a service message.
+pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange> {
+    let sections = edit_sections(state);
+    let mut changes = Vec::new();
+
+    let title = draft.title.trim();
+    if sections.name && !title.is_empty() && title != state.title {
+        changes.push(ChatEditChange::Title(title.to_owned()));
+    }
+    let description = draft.description.trim();
+    if sections.name && description != state.description {
+        changes.push(ChatEditChange::Description(description.to_owned()));
+    }
+    if sections.permissions && draft.permissions != state.permissions {
+        changes.push(ChatEditChange::Permissions(draft.permissions));
+    }
+
+    let username = draft.username.trim().to_owned();
+    let wants_username = sections.chat_type && username != state.username;
+    let wants_history =
+        sections.history && draft.is_all_history_available != state.is_all_history_available;
+
+    // A basic group holds neither a username nor a history-visibility
+    // choice, so either one means becoming a supergroup first.
+    let upgrading =
+        state.is_basic_group() && ((wants_username && !username.is_empty()) || wants_history);
+    if upgrading {
+        changes.push(ChatEditChange::UpgradeToSupergroup);
+    }
+
+    if wants_history {
+        changes.push(ChatEditChange::AllHistoryAvailable(
+            draft.is_all_history_available,
+        ));
+    }
+    if wants_username && (!state.is_basic_group() || upgrading) {
+        changes.push(ChatEditChange::Username(username));
+    }
+    if sections.sign_messages
+        && (draft.sign_messages != state.sign_messages
+            || draft.show_message_sender != state.show_message_sender)
+    {
+        changes.push(ChatEditChange::SignMessages {
+            sign_messages: draft.sign_messages,
+            // TDLib refuses a signature author without the signature.
+            show_message_sender: draft.show_message_sender && draft.sign_messages,
+        });
+    }
+    if sections.chat_type && draft.has_protected_content != state.has_protected_content {
+        changes.push(ChatEditChange::ProtectedContent(
+            draft.has_protected_content,
+        ));
+    }
+    changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn supergroup(is_channel: bool) -> ChatEditState {
+        ChatEditState {
+            kind: ChatKind::Supergroup { is_channel },
+            title: "Team".into(),
+            description: String::new(),
+            username: String::new(),
+            active_usernames: Vec::new(),
+            is_all_history_available: true,
+            sign_messages: false,
+            show_message_sender: false,
+            has_linked_chat: false,
+            has_protected_content: false,
+            join_to_send_messages: false,
+            join_by_request: false,
+            permissions: ChatPermissions::default(),
+            status: ChatMemberStatus::Creator,
+            invite_link: String::new(),
+            member_count: 3,
+        }
+    }
+
+    #[test]
+    fn username_rules_match_unigram() {
+        assert_eq!(username_problem(""), Some(UsernameProblem::Empty));
+        assert_eq!(username_problem("abc"), Some(UsernameProblem::TooShort));
+        assert_eq!(
+            username_problem(&"a".repeat(33)),
+            Some(UsernameProblem::TooLong)
+        );
+        assert_eq!(
+            username_problem("1abcd"),
+            Some(UsernameProblem::StartsWithDigit)
+        );
+        assert_eq!(
+            username_problem("ab-cd"),
+            Some(UsernameProblem::InvalidCharacter)
+        );
+        assert_eq!(username_problem("lingram_test"), None);
+        assert_eq!(username_problem("a1_bcd"), None);
+    }
+
+    /// A member with no rights sees no editing surface at all, and a
+    /// restricted member is held to their own permissions, not the chat's.
+    #[test]
+    fn rights_fall_back_to_the_chat_default_only_for_plain_members() {
+        let mut permissions = ChatPermissions::NONE;
+        permissions.can_change_info = true;
+        assert_eq!(
+            edit_rights(permissions, ChatMemberStatus::Member),
+            EditRights {
+                can_change_info: true,
+                can_invite_users: false,
+                can_restrict_members: false,
+            }
+        );
+        assert_eq!(
+            edit_rights(
+                permissions,
+                ChatMemberStatus::Restricted {
+                    permissions: ChatPermissions::NONE,
+                }
+            ),
+            EditRights::default()
+        );
+        assert_eq!(
+            edit_rights(ChatPermissions::NONE, ChatMemberStatus::Left),
+            EditRights::default()
+        );
+    }
+
+    /// The history row is what a public group must not offer: everyone can
+    /// already read a public group, so a control claiming otherwise lies.
+    #[test]
+    fn a_public_group_offers_no_history_choice_and_no_invite_link() {
+        let mut state = supergroup(false);
+        assert!(edit_sections(&state).history);
+        assert!(edit_sections(&state).invite_link);
+        state.username = "lingram_test".into();
+        state.active_usernames = vec!["lingram_test".into()];
+        assert!(!edit_sections(&state).history);
+        assert!(!edit_sections(&state).invite_link);
+    }
+
+    #[test]
+    fn a_channel_signs_messages_and_has_no_member_permissions() {
+        let sections = edit_sections(&supergroup(true));
+        assert!(sections.sign_messages);
+        assert!(!sections.permissions);
+        let sections = edit_sections(&supergroup(false));
+        assert!(!sections.sign_messages);
+        assert!(sections.permissions);
+    }
+
+    /// Everything a basic group cannot hold has to upgrade it first, and the
+    /// upgrade has to be planned *before* the write that needs it.
+    #[test]
+    fn a_basic_group_is_upgraded_before_a_username_is_set() {
+        let mut state = supergroup(false);
+        state.kind = ChatKind::BasicGroup;
+        // A basic group is reported the way Unigram displays one: history is
+        // hidden until the upgrade makes the choice real.
+        state.is_all_history_available = false;
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.username = "lingram_test".into();
+        let changes = plan(&state, &draft);
+        assert_eq!(
+            changes,
+            vec![
+                ChatEditChange::UpgradeToSupergroup,
+                ChatEditChange::Username("lingram_test".into()),
+            ]
+        );
+    }
+
+    /// A live collectible username keeps a chat public even with no editable
+    /// one, and an editable username that is not active does not make it
+    /// public. Conflating the two hid the history row on private chats and
+    /// showed it on public ones.
+    #[test]
+    fn public_means_an_active_username_not_an_editable_one() {
+        let mut state = supergroup(false);
+        state.username = "disabled_name".into();
+        assert!(!state.is_public());
+        assert!(edit_sections(&state).history);
+
+        state.username = String::new();
+        state.active_usernames = vec!["collectible".into()];
+        assert!(state.is_public());
+        assert!(!edit_sections(&state).history);
+        assert_eq!(state.other_active_usernames(), vec!["collectible"]);
+    }
+
+    /// Holding a right is not the same as having something to change: the
+    /// Edit entry point is gated on the sections, not on the rights.
+    #[test]
+    fn rights_without_a_visible_section_offer_no_editing() {
+        let facts = SectionFacts {
+            kind: ChatKind::Supergroup { is_channel: true },
+            is_public: true,
+            has_linked_chat: false,
+            permissions: ChatPermissions::NONE,
+            status: ChatMemberStatus::Administrator {
+                can_post_messages: false,
+                can_manage_video_chats: false,
+                can_change_info: false,
+                can_restrict_members: false,
+                can_invite_users: true,
+            },
+        };
+        assert!(edit_rights(facts.permissions, facts.status).can_invite_users);
+        assert!(!edit_sections_for(facts).any());
+
+        // The same administrator on a *private* channel has the invite link.
+        assert!(edit_sections_for(SectionFacts {
+            is_public: false,
+            ..facts
+        })
+        .any());
+    }
+
+    /// `setChatPermissions` replaces the whole object, so a flag the page
+    /// does not show still has to survive a change to one it does. Sending
+    /// the default for `can_edit_tag` would quietly revoke it.
+    #[test]
+    fn a_permission_the_page_does_not_show_survives_a_save() {
+        let mut state = supergroup(false);
+        state.permissions = ChatPermissions {
+            can_edit_tag: true,
+            ..ChatPermissions::NONE
+        };
+        let mut draft = ChatEditDraft::from_state(&state);
+        PermissionFlag::SendPolls.set(&mut draft.permissions, true);
+
+        let changes = plan(&state, &draft);
+        let [ChatEditChange::Permissions(written)] = changes.as_slice() else {
+            panic!("expected exactly one permissions write, got {changes:?}");
+        };
+        assert!(written.can_send_polls);
+        assert!(written.can_edit_tag);
+        // And a flag the page *does* show keeps the answer it was given.
+        assert!(!written.can_send_basic_messages);
+    }
+
+    #[test]
+    fn nothing_unchanged_is_written() {
+        let state = supergroup(false);
+        assert!(plan(&state, &ChatEditDraft::from_state(&state)).is_empty());
+    }
+
+    /// A blank title is not a rename: Unigram's Create button is disabled on
+    /// one, and the edit path must not send it either.
+    #[test]
+    fn a_blank_title_is_never_written() {
+        let state = supergroup(false);
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.title = "   ".into();
+        assert!(plan(&state, &draft).is_empty());
+        assert_eq!(title_problem("   "), Some(TitleProblem::Empty));
+    }
+
+    /// A section the user cannot reach must not be written either: the plan
+    /// is the only thing between a stale draft and a rejected request.
+    #[test]
+    fn a_member_without_rights_writes_nothing() {
+        let mut state = supergroup(false);
+        state.status = ChatMemberStatus::Member;
+        state.permissions = ChatPermissions::NONE;
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.title = "Renamed".into();
+        draft.description = "New".into();
+        draft.permissions = ChatPermissions::default();
+        assert!(plan(&state, &draft).is_empty());
+    }
+
+    /// Turning the signature off has to take the author line with it, or
+    /// TDLib is asked for a state it does not have.
+    #[test]
+    fn a_message_sender_cannot_outlive_the_signature() {
+        let mut state = supergroup(true);
+        state.sign_messages = true;
+        state.show_message_sender = true;
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.sign_messages = false;
+        assert_eq!(
+            plan(&state, &draft),
+            vec![ChatEditChange::SignMessages {
+                sign_messages: false,
+                show_message_sender: false,
+            }]
+        );
+    }
+}

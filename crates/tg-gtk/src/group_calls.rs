@@ -13,14 +13,15 @@
 //! The decisions live in `tg_core::group_call`; this file is the surface.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
-use tg_core::group_call::{self, ParticipantAction, SelfMuteState, VideoChatEntry};
+use tg_core::group_call::{self, MuteShortcut, ParticipantAction, SelfMuteState, VideoChatEntry};
 use tg_core::settings::DevicePreference;
-use tg_core::types::{ChatId, GroupCallId, MessageSender};
+use tg_core::types::{ChatId, GroupCallId, GroupCallParticipant, MessageSender};
 use tg_core::Session;
 use tg_summary::GroupCallEnd;
 
@@ -53,6 +54,16 @@ struct Inner {
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// Whether the native-engine drain timer is currently installed.
     polling: Cell<bool>,
+    /// Each participant's last known mute state, so a change can be reported
+    /// once, and the call it was collected in.
+    ///
+    /// Empty until the first list of a call arrives — that snapshot is not
+    /// news and must not be announced, the same rule the notification
+    /// renderer follows for `updateActiveNotifications`. The call id is kept
+    /// with it because the map would otherwise survive into the *next* call:
+    /// rejoining the same video chat later would then report everyone whose
+    /// mute state differed from last time as having just changed it.
+    mute_states: RefCell<(Option<GroupCallId>, HashMap<MessageSender, bool>)>,
 }
 
 struct ActiveCall {
@@ -118,6 +129,7 @@ impl Coordinator {
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
+                mute_states: RefCell::new((None, HashMap::new())),
             }),
         });
         coordinator.subscribe();
@@ -539,6 +551,10 @@ impl Coordinator {
                 }
                 // Only a one-to-one call signals through TDLib.
                 NativeEvent::Signaling(_) => {}
+                // A group call's participant states come from TDLib
+                // (`updateGroupCallParticipant`), which names who changed;
+                // the engine only knows synchronization sources.
+                NativeEvent::RemoteMedia(_) => {}
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Video chat media failed: {error}"));
                 }
@@ -696,6 +712,53 @@ impl Coordinator {
         });
     }
 
+    /// Ctrl+M on the participant list.
+    ///
+    /// The decision is `group_call::mute_shortcut`, so this key and the
+    /// participant menu can never disagree about what is possible. A refusal
+    /// is spoken: silence would be indistinguishable from a key that did not
+    /// arrive.
+    fn mute_shortcut(self: &Rc<Self>, participant_id: Option<MessageSender>) {
+        let Some(participant_id) = participant_id else {
+            self.announce("No participant is selected", Class::Urgent);
+            return;
+        };
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        let can_manage = self
+            .inner
+            .session
+            .store
+            .group_call(group_call_id)
+            .is_some_and(|call| call.can_be_managed);
+        let Some(participant) = self
+            .inner
+            .session
+            .store
+            .group_call_participants(group_call_id)
+            .into_iter()
+            .find(|item| item.participant_id == participant_id)
+        else {
+            return;
+        };
+        let name = self.sender_name(participant_id);
+        match group_call::mute_shortcut(&participant, can_manage) {
+            MuteShortcut::MuteForAll => self.mute_participant(participant_id, true),
+            MuteShortcut::AllowToUnmute => self.mute_participant(participant_id, false),
+            MuteShortcut::ToggleSelf => self.toggle_mute(),
+            MuteShortcut::Unavailable => {
+                self.announce(&tg_summary::participant_mute_refused(&name), Class::Urgent)
+            }
+        }
+    }
+
     fn mute_participant(self: &Rc<Self>, participant_id: MessageSender, muted: bool) {
         let Some(group_call_id) = self
             .inner
@@ -716,14 +779,13 @@ impl Coordinator {
                 return;
             };
             match result {
-                Ok(()) => coordinator.announce(
-                    if muted {
-                        "Muted for everyone"
-                    } else {
-                        "Allowed to speak"
-                    },
-                    Class::Info,
-                ),
+                Ok(()) => {
+                    let name = coordinator.sender_name(participant_id);
+                    coordinator.announce(
+                        &tg_summary::participant_mute_result(&name, muted),
+                        Class::Info,
+                    )
+                }
                 // Every write reports its outcome: a silent failure would
                 // leave the list claiming a change the server never made.
                 Err(error) => coordinator.report(&format!("That could not be changed: {error}")),
@@ -942,6 +1004,42 @@ impl Coordinator {
         self.refresh_controls();
     }
 
+    /// Says who just muted or unmuted, at `Class::Chatter`.
+    ///
+    /// A one-to-one call announces this as `Info`, because there is nothing
+    /// else in the window that can carry it. A video chat is different: the
+    /// participant list already reads each person's state, and a call with
+    /// twenty people in it would otherwise talk over everything the user was
+    /// doing. `Chatter` is the class for exactly that trade — silent at the
+    /// default tier, available to anyone who turns verbosity up.
+    fn announce_mute_changes(
+        self: &Rc<Self>,
+        group_call_id: GroupCallId,
+        participants: &[GroupCallParticipant],
+    ) {
+        let mut history = self.inner.mute_states.borrow_mut();
+        let first_load = history.0 != Some(group_call_id) || history.1.is_empty();
+        let mut next = HashMap::with_capacity(participants.len());
+        for participant in participants {
+            let muted = participant.is_muted_for_all_users;
+            if !first_load
+                && !participant.is_current_user
+                && history
+                    .1
+                    .get(&participant.participant_id)
+                    .is_some_and(|was| *was != muted)
+            {
+                let name = self.sender_name(participant.participant_id);
+                self.announce(
+                    &tg_summary::participant_mute_change(&name, muted),
+                    Class::Chatter,
+                );
+            }
+            next.insert(participant.participant_id, muted);
+        }
+        *history = (Some(group_call_id), next);
+    }
+
     fn refresh_controls(self: &Rc<Self>) {
         let Some(window) = self.inner.window.borrow().as_ref().map(CallWindow::handles) else {
             return;
@@ -982,6 +1080,7 @@ impl Coordinator {
             .session
             .store
             .group_call_participants(group_call_id);
+        self.announce_mute_changes(group_call_id, &participants);
         let rows: Vec<(MessageSender, String)> = participants
             .iter()
             .map(|participant| {
@@ -1168,7 +1267,8 @@ impl CallWindow {
         participants.update_property(&[
             gtk::accessible::Property::Label("Participants"),
             gtk::accessible::Property::Description(
-                "Up and Down read participants. Menu key opens actions.",
+                "Up and Down read participants. Control M mutes the one you are on. \
+                 Menu key opens actions.",
             ),
         ]);
         // Left and Right inside a list otherwise reach the window and look
@@ -1205,24 +1305,16 @@ impl CallWindow {
                 (DeviceKind::Microphone, "Microphone", microphone),
                 (DeviceKind::Speaker, "Speaker", speaker),
             ] {
-                let (row, dropdown, choices) =
-                    crate::calls::device_choice(inventory, kind, label, preference);
-                dropdown.connect_selected_notify({
+                let choice = crate::calls::device_choice(inventory, kind, label, preference);
+                choice.connect_selected({
                     let coordinator = coordinator.clone();
-                    move |dropdown| {
-                        let Some(coordinator) = coordinator.upgrade() else {
-                            return;
-                        };
-                        let selected = dropdown.selected() as usize;
-                        let preference = choices
-                            .get(selected)
-                            .and_then(Clone::clone)
-                            .map(|device| device.preference())
-                            .unwrap_or_default();
-                        coordinator.update_device(kind, preference);
+                    move |preference| {
+                        if let Some(coordinator) = coordinator.upgrade() {
+                            coordinator.update_device(kind, preference);
+                        }
                     }
                 });
-                devices.append(&row);
+                devices.append(&choice.row);
             }
         }
 
@@ -1290,12 +1382,31 @@ impl CallWindow {
         keys.connect_key_pressed({
             let coordinator = coordinator.clone();
             let participants = participants.clone();
+            let focus_in_participants = {
+                let window = window.clone();
+                let list = participants.clone();
+                move || {
+                    crate::focus::is_within(window.clone().upcast_ref(), &[list.clone().upcast()])
+                }
+            };
             move |_, key, _, state| {
                 let Some(coordinator) = coordinator.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
                 if crate::calls::is_mute_shortcut(key, state) {
                     coordinator.toggle_mute();
+                    return glib::Propagation::Stop;
+                }
+                // Only while the reading cursor is actually in the list.
+                // The selection survives focus moving to Leave or a device
+                // button, so an ungated Ctrl+M there would mute whoever
+                // happened to be selected last rather than the person under
+                // the cursor.
+                if is_participant_mute_shortcut(key, state) && focus_in_participants() {
+                    let participant = participants
+                        .selected_row()
+                        .and_then(|row| participant_of(&row));
+                    coordinator.mute_shortcut(participant);
                     return glib::Propagation::Stop;
                 }
                 if crate::menu::is_context_menu_key(key, state) {
@@ -1380,6 +1491,14 @@ impl CallWindow {
             }
         }
     }
+}
+
+/// Ctrl+M — plain, so it does not collide with Ctrl+Shift+M, which is this
+/// user's own microphone in both call windows.
+fn is_participant_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M)
+        && state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        && !state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
 }
 
 fn participant_of(row: &gtk::ListBoxRow) -> Option<MessageSender> {

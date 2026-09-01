@@ -135,6 +135,7 @@ mod account_settings;
 mod auth;
 mod bots;
 mod calls;
+mod chat_admin;
 mod chats;
 mod files;
 mod history;
@@ -275,6 +276,27 @@ fn primary_username(v: &Value) -> String {
         .or_else(|| v["usernames"]["editable_username"].as_str())
         .unwrap_or("")
         .to_owned()
+}
+
+/// Whether the group or channel editor has anything at all to offer here.
+///
+/// This asks the editor's own question — does any *section* appear — rather
+/// than the weaker "does this user hold some right". They are not the same:
+/// an administrator of a public channel whose only right is `can_invite_users`
+/// holds a right and would still be shown a page with nothing on it, because
+/// a public chat has no invite-link row to offer.
+fn offers_editing(kind: ChatKind, permissions: ChatPermissions, group: &Value) -> bool {
+    crate::chat_admin::edit_sections_for(crate::chat_admin::SectionFacts {
+        kind,
+        // Unigram's `HasActiveUsername`, from the same field the editor reads.
+        is_public: group["usernames"]["active_usernames"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty()),
+        has_linked_chat: group["has_linked_chat"].as_bool().unwrap_or(false),
+        permissions,
+        status: ChatMemberStatus::parse(&group["status"]),
+    })
+    .any()
 }
 
 fn invite_link(v: &Value) -> String {

@@ -5,6 +5,8 @@
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
 use tg_core::accounts::AccountRecord;
+use tg_core::call::{RemoteMediaChange, RemoteStream, RemoteStreamState};
+use tg_core::chat_admin::{NewChatKind, PermissionFlag, UsernameAvailability, UsernameProblem};
 use tg_core::commands::BotCommand;
 use tg_core::group_call::{ParticipantAction, SelfMuteState, VideoChatEntry};
 use tg_core::links::{
@@ -1542,6 +1544,42 @@ pub fn participant_action_label(action: ParticipantAction, name: &str) -> String
     }
 }
 
+/// Why Ctrl+M did nothing to the participant under the cursor.
+pub fn participant_mute_refused(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return "You cannot change this participant's microphone".to_owned();
+    }
+    format!("You cannot change {name}'s microphone")
+}
+
+/// What Ctrl+M or the participant menu just did, named after the person so a
+/// mistaken row is heard immediately.
+pub fn participant_mute_result(name: &str, muted: bool) -> String {
+    let name = name.trim();
+    match (name.is_empty(), muted) {
+        (true, true) => "Muted for everyone".to_owned(),
+        (true, false) => "Allowed to speak".to_owned(),
+        (false, true) => format!("Muted {name} for everyone"),
+        (false, false) => format!("Allowed {name} to speak"),
+    }
+}
+
+/// One participant's microphone changed while a video chat is running.
+pub fn participant_mute_change(name: &str, muted: bool) -> String {
+    let name = name.trim();
+    let who = if name.is_empty() {
+        "A participant"
+    } else {
+        name
+    };
+    if muted {
+        format!("{who} muted")
+    } else {
+        format!("{who} unmuted")
+    }
+}
+
 /// Spoken when the call ends, so the reason is never left to be inferred from
 /// a window closing.
 pub fn group_call_ended_announcement(reason: GroupCallEnd) -> &'static str {
@@ -1549,6 +1587,308 @@ pub fn group_call_ended_announcement(reason: GroupCallEnd) -> &'static str {
         GroupCallEnd::Left => "You left the video chat",
         GroupCallEnd::EndedForEveryone => "The video chat ended",
         GroupCallEnd::Disconnected => "Disconnected from the video chat",
+    }
+}
+
+// -- Calls: the encryption emoji ----------------------------------------
+
+/// The four emoji TDLib derives from a call's key (`callStateReady.emojis`),
+/// spaced so a screen reader announces them one at a time.
+///
+/// Telegram's own check: if the same four appear on the other person's
+/// screen, nobody is between you. Unigram shows them run together as one
+/// glyph string (`VoipPage.Emoji.Content`); run together they are read as a
+/// single unpronounceable token, so they are separated here. The same string
+/// is what the copy button puts on the clipboard.
+pub fn call_encryption_emoji_text(emojis: &[String]) -> String {
+    emojis
+        .iter()
+        .map(|emoji| emoji.trim())
+        .filter(|emoji| !emoji.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What the emoji are for, named after Unigram's `CallEmojiKeyTooltip`.
+pub fn call_encryption_description(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return "This call is end-to-end encrypted. If these emoji are the same \
+                on the other person's screen, the call is secure."
+            .to_owned();
+    }
+    format!(
+        "This call is end-to-end encrypted. If these emoji are the same on \
+         {name}'s screen, the call is secure."
+    )
+}
+
+/// Spoken once the key is known, so the check is offered rather than hidden
+/// behind a control the user has to go looking for.
+pub fn call_encryption_announcement(emojis: &[String]) -> String {
+    let text = call_encryption_emoji_text(emojis);
+    if text.is_empty() {
+        return String::new();
+    }
+    format!("Encryption key: {text}")
+}
+
+/// What the other person just did to one of their streams.
+///
+/// Only the microphone and camera are phrased: a screen share is not a thing
+/// this client sends or renders, so announcing one would name a capability
+/// that is not there.
+pub fn remote_media_announcement(name: &str, change: RemoteMediaChange) -> Option<String> {
+    let name = name.trim();
+    let who = if name.is_empty() {
+        "The other person"
+    } else {
+        name
+    };
+    match (change.stream, change.state) {
+        (RemoteStream::Microphone, RemoteStreamState::Active) => {
+            Some(format!("{who} unmuted their microphone"))
+        }
+        (RemoteStream::Microphone, _) => Some(format!("{who} muted their microphone")),
+        (RemoteStream::Camera, RemoteStreamState::Active) => {
+            Some(format!("{who} turned their camera on"))
+        }
+        (RemoteStream::Camera, RemoteStreamState::Paused) => {
+            Some(format!("{who} paused their camera"))
+        }
+        (RemoteStream::Camera, RemoteStreamState::Inactive) => {
+            Some(format!("{who} turned their camera off"))
+        }
+        (RemoteStream::Screen, _) => None,
+    }
+}
+
+/// The line in the call window that says what the other side is sending.
+/// Empty while nothing has been reported, so the window shows no claim it
+/// cannot back up.
+pub fn remote_media_status(microphone_muted: bool, camera_on: Option<bool>) -> String {
+    let mut parts = vec![if microphone_muted {
+        "Their microphone is off".to_owned()
+    } else {
+        "Their microphone is on".to_owned()
+    }];
+    match camera_on {
+        Some(true) => parts.push("camera on".to_owned()),
+        Some(false) => parts.push("camera off".to_owned()),
+        None => {}
+    }
+    parts.join(", ")
+}
+
+// -- Creating and editing groups and channels ---------------------------
+
+/// The window title of the create flow.
+pub fn new_chat_title(kind: NewChatKind) -> &'static str {
+    match kind {
+        NewChatKind::Group => "New Group",
+        NewChatKind::Channel => "New Channel",
+    }
+}
+
+/// What the name field is called. Telegram names it after the thing being
+/// created, and so does the accessible name.
+pub fn chat_name_label(is_channel: bool) -> &'static str {
+    if is_channel {
+        "Channel name"
+    } else {
+        "Group name"
+    }
+}
+
+pub fn chat_created_announcement(kind: NewChatKind, title: &str) -> String {
+    match kind {
+        NewChatKind::Group => format!("Group {title} created"),
+        NewChatKind::Channel => format!("Channel {title} created"),
+    }
+}
+
+/// Unigram's `CreateGroupError`, named for the people it happened to. A
+/// silent omission would leave the user believing they invited someone.
+pub fn failed_to_add_members_message(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{} could not be added because of their privacy settings",
+        names.join(", ")
+    )
+}
+
+/// The edit window's title.
+pub fn chat_edit_title(is_channel: bool) -> &'static str {
+    if is_channel {
+        "Edit channel"
+    } else {
+        "Edit group"
+    }
+}
+
+/// The row that opens the public/private page, and the badge Unigram puts on
+/// it — which is the whole answer, so it belongs in the name.
+pub fn chat_type_row_label(is_channel: bool, is_public: bool) -> String {
+    let subject = if is_channel {
+        "Channel type"
+    } else {
+        "Group type"
+    };
+    let value = if is_public { "Public" } else { "Private" };
+    format!("{subject}: {value}")
+}
+
+/// What choosing public or private means, from Unigram's `ChannelPublicInfo`,
+/// `ChannelPrivateInfo`, `MegaPublicInfo` and `MegaPrivateInfo`.
+pub fn chat_type_description(is_channel: bool, is_public: bool) -> &'static str {
+    match (is_channel, is_public) {
+        (true, true) => "Public channels can be found in search, and anyone can join them.",
+        (true, false) => "Private channels can only be joined through an invite link.",
+        (false, true) => {
+            "Public groups can be found in search, their history is available to everyone, \
+             and anyone can join."
+        }
+        (false, false) => {
+            "Private groups can only be joined by invitation or through an invite link."
+        }
+    }
+}
+
+pub fn history_visibility_label(visible: bool) -> &'static str {
+    if visible {
+        "Visible"
+    } else {
+        "Hidden"
+    }
+}
+
+/// Unigram's `ChatHistoryVisibleInfo` / `ChatHistoryHiddenInfo`.
+pub fn history_visibility_description(visible: bool) -> &'static str {
+    if visible {
+        "New members will see messages that were sent before they joined."
+    } else {
+        "New members will not see earlier messages."
+    }
+}
+
+/// The row that opens the permissions page, carrying Unigram's "3/14" badge
+/// as words.
+pub fn permissions_row_label(granted: usize, total: usize) -> String {
+    format!("Permissions: {granted} of {total} allowed")
+}
+
+/// One permission switch. These are Telegram's own names
+/// (`UserRestrictionsSend` and its neighbours), kept verbatim so a user who
+/// knows another Telegram client recognises them.
+pub fn permission_label(flag: PermissionFlag) -> &'static str {
+    match flag {
+        PermissionFlag::SendBasicMessages => "Send Messages",
+        PermissionFlag::SendPhotos => "Send Photos",
+        PermissionFlag::SendVideos => "Send Videos",
+        PermissionFlag::SendOtherMessages => "Send Stickers and GIFs",
+        PermissionFlag::SendAudios => "Send Music",
+        PermissionFlag::SendDocuments => "Send Files",
+        PermissionFlag::SendVoiceNotes => "Send Voice Messages",
+        PermissionFlag::SendVideoNotes => "Send Video Messages",
+        PermissionFlag::SendPolls => "Send Polls",
+        PermissionFlag::AddLinkPreviews => "Embed Links",
+        PermissionFlag::ReactToMessages => "Send Reactions",
+        PermissionFlag::InviteUsers => "Add Users",
+        PermissionFlag::PinMessages => "Pin Messages",
+        PermissionFlag::ChangeInfo => "Change Chat Info",
+    }
+}
+
+/// Why the link the user typed cannot be used, checked before TDLib is asked.
+pub fn username_problem_message(problem: UsernameProblem) -> &'static str {
+    match problem {
+        UsernameProblem::Empty => "Enter a link.",
+        UsernameProblem::TooShort => "Links must have at least 5 characters.",
+        UsernameProblem::TooLong => "A link cannot be longer than 32 characters.",
+        UsernameProblem::StartsWithDigit => "A link cannot start with a number.",
+        UsernameProblem::InvalidCharacter => {
+            "A link may only contain letters, numbers and underscores."
+        }
+    }
+}
+
+/// What TDLib said about the link. The available case names the link back, so
+/// the user hears which one was accepted.
+pub fn username_availability_message(result: UsernameAvailability, username: &str) -> String {
+    match result {
+        UsernameAvailability::Available => format!("{username} is available."),
+        UsernameAvailability::Occupied => "This link is already taken.".to_owned(),
+        UsernameAvailability::Invalid => "This link is invalid.".to_owned(),
+        UsernameAvailability::PublicChatsTooMany => {
+            "You already have as many public groups and channels as this account allows.".to_owned()
+        }
+        UsernameAvailability::Purchasable => {
+            "This link is not free; it can only be bought, which Lingram does not do.".to_owned()
+        }
+        UsernameAvailability::PublicGroupsUnavailable => {
+            "This account cannot be a member of public groups, so it cannot give this chat a \
+             public link. The link itself is fine."
+                .to_owned()
+        }
+    }
+}
+
+/// Said when clearing the editable link will not actually make the chat
+/// private, because another live link remains that this surface cannot touch
+/// (a collectible username, typically).
+pub fn other_active_usernames_warning(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!(
+            "This chat also stays reachable at {one}, which Lingram cannot remove, so it \
+             will not become private."
+        ),
+        many => format!(
+            "This chat also stays reachable at {}, which Lingram cannot remove, so it will \
+             not become private.",
+            many.join(", ")
+        ),
+    }
+}
+
+/// The public address a link becomes, which is what the user will share.
+pub fn public_link_text(username: &str) -> String {
+    format!("https://t.me/{username}")
+}
+
+pub fn delete_chat_label(is_channel: bool) -> &'static str {
+    if is_channel {
+        "Delete Channel"
+    } else {
+        "Delete Group"
+    }
+}
+
+/// The question asked before a chat is deleted for everyone. It names both
+/// what goes and who it goes for, because neither can be undone.
+pub fn delete_chat_confirmation(is_channel: bool, title: &str) -> String {
+    if is_channel {
+        format!(
+            "Delete the channel {title}? Every subscriber is removed and all messages are \
+             deleted. This cannot be undone."
+        )
+    } else {
+        format!(
+            "Delete the group {title}? Every member is removed and all messages are deleted. \
+             This cannot be undone."
+        )
+    }
+}
+
+/// Said after the edit surface finishes, naming how much of it landed. An
+/// edit is several requests, and "saved" alone would hide a partial write.
+pub fn chat_edit_saved_announcement(applied: usize) -> String {
+    match applied {
+        0 => "Nothing was changed".to_owned(),
+        1 => "1 change saved".to_owned(),
+        n => format!("{n} changes saved"),
     }
 }
 
@@ -1725,6 +2065,7 @@ mod tests {
             message_auto_delete_time: 0,
             secret_chat: None,
             can_set_auto_delete: true,
+            can_edit: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
         assert!(rows.contains(&("Username".into(), "@alice".into())));

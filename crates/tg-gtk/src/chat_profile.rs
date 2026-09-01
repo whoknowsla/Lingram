@@ -1,20 +1,28 @@
 //! Conversation profile/details surface opened from the chat title.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk::prelude::*;
-use tg_core::types::{ChatId, ChatProfile};
+use tg_core::types::{ChatId, ChatKind, ChatProfile};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
 
+/// Opens the chat information window.
+///
+/// `on_chat_replaced` is forwarded from the group/channel editor: upgrading a
+/// basic group deactivates it and hands back a different chat, and this
+/// window's own `chat_id` dies with it, so the caller has to move the
+/// conversation across.
 pub fn present(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
     chat_id: ChatId,
     title: &str,
+    on_chat_replaced: impl Fn(ChatId) + 'static,
     on_close: impl Fn() + 'static,
 ) {
     let window = gtk::Window::builder()
@@ -79,6 +87,14 @@ pub fn present(
     key_button.update_property(&[gtk::accessible::Property::Description(
         "Shows the key fingerprint to compare with the other person's device",
     )]);
+    // Where Unigram puts it too: editing a group or channel is reached from
+    // its profile, not from the chat list (`ProfilePage` -> `SupergroupEditPage`).
+    // Absent unless this account may change something.
+    let edit_button = gtk::Button::builder()
+        .label("Edit\u{2026}")
+        .visible(false)
+        .build();
+    actions.append(&edit_button);
     actions.append(&timer_button);
     actions.append(&key_button);
     root.append(&actions);
@@ -119,10 +135,13 @@ pub fn present(
             // Never aim a tab stop at a hidden widget: the secret-chat
             // buttons only exist once the profile turns out to be one.
             let close = close.clone();
+            let edit_button = edit_button.clone();
             let timer_button = timer_button.clone();
             let key_button = key_button.clone();
             move || {
-                Some(if timer_button.is_visible() {
+                Some(if edit_button.is_visible() {
+                    edit_button.clone().upcast()
+                } else if timer_button.is_visible() {
                     timer_button.clone().upcast()
                 } else if key_button.is_visible() {
                     key_button.clone().upcast()
@@ -142,6 +161,7 @@ pub fn present(
 
     let session = Arc::clone(session);
     let announcer = announcer.clone();
+    let on_chat_replaced = Rc::new(on_chat_replaced);
     glib::spawn_future_local(async move {
         match session.chat_profile(chat_id).await {
             Ok(profile) => {
@@ -190,7 +210,47 @@ pub fn present(
                         );
                     });
                 }
-                actions.set_visible(timer_button.is_visible() || key_button.is_visible());
+                if profile.can_edit {
+                    let is_channel =
+                        matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+                    let label = tg_summary::chat_edit_title(is_channel);
+                    edit_button.set_label(label);
+                    edit_button.update_property(&[
+                        gtk::accessible::Property::Label(label),
+                        gtk::accessible::Property::Description(
+                            "Opens the name, description, type, permissions and history \
+                             settings of this chat",
+                        ),
+                    ]);
+                    edit_button.set_visible(true);
+                    let session_edit = Arc::clone(&session);
+                    let announcer_edit = announcer.clone();
+                    let window_edit = window.clone();
+                    let replaced = Rc::clone(&on_chat_replaced);
+                    edit_button.connect_clicked(move |_| {
+                        let window_edit = window_edit.clone();
+                        let replaced = Rc::clone(&replaced);
+                        crate::chat_edit::present(
+                            &session_edit,
+                            &announcer_edit,
+                            &window_edit.clone(),
+                            chat_id,
+                            move |new_chat_id| {
+                                // This window is about a chat that no longer
+                                // exists; closing it is the only honest
+                                // outcome, and the caller reopens the new one.
+                                window_edit.close();
+                                replaced(new_chat_id);
+                            },
+                            || {},
+                        );
+                    });
+                }
+                actions.set_visible(
+                    edit_button.is_visible()
+                        || timer_button.is_visible()
+                        || key_button.is_visible(),
+                );
             }
             Err(error) => {
                 tracing::warn!(%error, "loading chat profile failed");

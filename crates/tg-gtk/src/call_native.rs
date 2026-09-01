@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
+use tg_core::call::{RemoteMediaChange, RemoteStream, RemoteStreamState};
 use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
 
@@ -30,7 +31,13 @@ const CALL_CHANNELS: u8 = 1;
 
 const NTG_STREAM_CAPTURE: i32 = 0;
 const NTG_STREAM_PLAYBACK: i32 = 1;
+const NTG_STREAM_MICROPHONE: i32 = 0;
 const NTG_STREAM_CAMERA: i32 = 2;
+const NTG_STREAM_SCREEN: i32 = 3;
+/// `ntg_stream_status_enum`. The peer's microphone reports `Idling` when it
+/// is muted and `Active` when it is not; a camera adds `Paused`.
+const NTG_STATUS_ACTIVE: i32 = 0;
+const NTG_STATUS_PAUSED: i32 = 1;
 const NTG_STATE_CONNECTING: i32 = 0;
 const NTG_STATE_CONNECTED: i32 = 1;
 const NTG_STATE_TIMEOUT: i32 = 2;
@@ -282,6 +289,14 @@ pub enum NativeEvent {
         payload: String,
         audio_source_id: i32,
     },
+    /// The other side of a one-to-one call changed one of its streams —
+    /// muted, unmuted, turned a camera on or off.
+    ///
+    /// NTgCalls reports this from the peer's `MediaStateMessage`
+    /// (`p2p_call.cpp`), which is the only notice a private call gives that
+    /// the other person has gone quiet on purpose. A group call does not need
+    /// it: TDLib publishes each participant's mute state instead.
+    RemoteMedia(RemoteMediaChange),
     Error(String),
 }
 
@@ -826,6 +841,11 @@ unsafe fn run_engine(
         callback.cast(),
     ))?;
     check_immediate((api.on_frames)(ptr, frame_callback, callback.cast()))?;
+    check_immediate((api.on_remote_source)(
+        ptr,
+        remote_source_callback,
+        callback.cast(),
+    ))?;
 
     wait_async(|future| (api.create_p2p)(ptr, config.user_id, future))?;
     set_sources(api, ptr, config.user_id, config, NTG_STREAM_CAPTURE)?;
@@ -1171,6 +1191,37 @@ unsafe extern "C" fn connection_callback(
     let _ = context.events.send(NativeEvent::Connection(state));
 }
 
+unsafe extern "C" fn remote_source_callback(
+    _ptr: usize,
+    _user_id: i64,
+    source: NtgRemoteSource,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    let stream = match source.device {
+        NTG_STREAM_MICROPHONE => RemoteStream::Microphone,
+        NTG_STREAM_CAMERA => RemoteStream::Camera,
+        NTG_STREAM_SCREEN => RemoteStream::Screen,
+        // The speaker slot names a local rendering device, never a stream the
+        // peer sends, so nothing about it can be reported as their doing.
+        _ => return,
+    };
+    let state = match source.state {
+        NTG_STATUS_ACTIVE => RemoteStreamState::Active,
+        NTG_STATUS_PAUSED => RemoteStreamState::Paused,
+        _ => RemoteStreamState::Inactive,
+    };
+    let context = &*user_data.cast::<CallbackContext>();
+    let _ = context
+        .events
+        .send(NativeEvent::RemoteMedia(RemoteMediaChange {
+            stream,
+            state,
+        }));
+}
+
 unsafe extern "C" fn frame_callback(
     _ptr: usize,
     _user_id: i64,
@@ -1314,6 +1365,16 @@ struct NtgFrameData {
     rotation: u16,
 }
 
+/// `ntg_remote_source_struct`. `ssrc` is zero in a one-to-one call, where
+/// the change describes the single peer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NtgRemoteSource {
+    ssrc: u32,
+    state: c_int,
+    device: c_int,
+}
+
 #[repr(C)]
 struct NtgFrame {
     ssrc: i64,
@@ -1358,6 +1419,11 @@ type FnOnFrames = unsafe extern "C" fn(
     unsafe extern "C" fn(usize, i64, c_int, c_int, *mut NtgFrame, u64, *mut c_void),
     *mut c_void,
 ) -> c_int;
+type FnOnRemoteSource = unsafe extern "C" fn(
+    usize,
+    unsafe extern "C" fn(usize, i64, NtgRemoteSource, *mut c_void),
+    *mut c_void,
+) -> c_int;
 type FnDeleteArray = unsafe extern "C" fn(*mut c_void);
 
 /// The resolved NTgCalls entry points. Function pointers only: the `dlopen`
@@ -1386,6 +1452,7 @@ struct Api {
     on_signaling: FnOnSignaling,
     on_connection: FnOnConnection,
     on_frames: FnOnFrames,
+    on_remote_source: FnOnRemoteSource,
 }
 
 impl Api {
@@ -1437,6 +1504,7 @@ impl Api {
                         on_signaling: symbol(handle, b"ntg_on_signaling_data\0")?,
                         on_connection: symbol(handle, b"ntg_on_connection_change\0")?,
                         on_frames: symbol(handle, b"ntg_on_frames\0")?,
+                        on_remote_source: symbol(handle, b"ntg_on_remote_source_change\0")?,
                     })
                 })();
                 match loaded {

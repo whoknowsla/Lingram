@@ -13,6 +13,8 @@ mod audio;
 mod auth;
 mod call_native;
 mod calls;
+mod chat_create;
+mod chat_edit;
 mod chat_list;
 mod chat_profile;
 mod chat_search;

@@ -8,6 +8,7 @@ pub mod account;
 pub mod accounts;
 pub mod actions;
 pub mod call;
+pub mod chat_admin;
 pub mod commands;
 pub mod composer;
 pub mod config;

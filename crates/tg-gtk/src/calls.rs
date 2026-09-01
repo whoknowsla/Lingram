@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
+use gtk::gio;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallDiscardReason, CallId, CallState, UserId};
@@ -71,6 +72,11 @@ struct ActiveCall {
     last_signal: u64,
     connected_at: Option<Instant>,
     terminal: bool,
+    /// What the other side last said about its own streams. `None` until the
+    /// peer has reported anything, so the window claims nothing it was not
+    /// told.
+    remote_microphone_muted: Option<bool>,
+    remote_camera_on: Option<bool>,
 }
 
 impl ActiveCall {
@@ -92,6 +98,8 @@ impl ActiveCall {
             last_signal: 0,
             connected_at: None,
             terminal: false,
+            remote_microphone_muted: None,
+            remote_camera_on: None,
         }
     }
 
@@ -113,6 +121,8 @@ impl ActiveCall {
             last_signal: 0,
             connected_at: None,
             terminal: false,
+            remote_microphone_muted: None,
+            remote_camera_on: None,
         }
     }
 }
@@ -543,9 +553,10 @@ impl Coordinator {
                 self.show_outgoing_controls();
                 self.set_status("Exchanging encryption keys");
             }
-            CallState::Ready { .. } => {
+            CallState::Ready { emojis, .. } => {
                 self.show_active_controls();
                 self.set_status("Connecting");
+                self.show_encryption(emojis);
                 self.inner.sounds.play(CallEffect::Connecting);
                 self.start_media(&call);
             }
@@ -696,6 +707,7 @@ impl Coordinator {
                 NativeEvent::Connection(ConnectionState::Closed) => {
                     self.set_status("Call ended");
                 }
+                NativeEvent::RemoteMedia(change) => self.remote_media_changed(change),
                 // Only a group call negotiates through a join payload; a
                 // one-to-one call never produces one.
                 NativeEvent::JoinPayload { .. } => {}
@@ -713,6 +725,109 @@ impl Coordinator {
                 set_picture_frame(&window.remote_video, frame);
             }
         }
+    }
+
+    /// The other person muted, unmuted, or changed their camera.
+    ///
+    /// Announced as `Class::Info`, and mirrored into the window's remote
+    /// status line: on a voice call there is nothing else at all to tell the
+    /// user that the silence is deliberate rather than a broken connection.
+    /// A change that repeats what is already known is dropped — tgcalls
+    /// resends the media state on every renegotiation.
+    fn remote_media_changed(self: &Rc<Self>, change: tg_core::call::RemoteMediaChange) {
+        use tg_core::call::{RemoteStream, RemoteStreamState};
+        let user_id = {
+            let mut active_ref = self.inner.active.borrow_mut();
+            let Some(active) = active_ref.as_mut() else {
+                return;
+            };
+            let changed = match change.stream {
+                RemoteStream::Microphone => {
+                    let muted = change.state != RemoteStreamState::Active;
+                    active.remote_microphone_muted.replace(muted) != Some(muted)
+                }
+                RemoteStream::Camera => {
+                    let on = change.state == RemoteStreamState::Active;
+                    active.remote_camera_on.replace(on) != Some(on)
+                }
+                // Screen sharing is neither sent nor rendered here.
+                RemoteStream::Screen => return,
+            };
+            if !changed {
+                return;
+            }
+            active.user_id
+        };
+        let name = self
+            .inner
+            .session
+            .store
+            .user(user_id)
+            .map(|user| user.full_name())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_default();
+        if let Some(message) = tg_summary::remote_media_announcement(&name, change) {
+            self.inner.announcer.announce(Class::Info, &message);
+        }
+        self.refresh_remote_status();
+    }
+
+    fn refresh_remote_status(&self) {
+        let (muted, camera) = {
+            let active_ref = self.inner.active.borrow();
+            let Some(active) = active_ref.as_ref() else {
+                return;
+            };
+            (active.remote_microphone_muted, active.remote_camera_on)
+        };
+        let Some(muted) = muted else {
+            return;
+        };
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.set_remote_status(&tg_summary::remote_media_status(muted, camera));
+        }
+    }
+
+    /// Puts the call's four verification emoji on screen and says them once.
+    ///
+    /// TDLib derives them from the key both sides agreed on
+    /// (`callStateReady.emojis`), so they are the whole of Telegram's
+    /// man-in-the-middle check: read them out, and if the other person hears
+    /// the same four, nobody is between you. Unigram shows them as soon as
+    /// the call is established and explains them in a popup; the check is
+    /// worthless if the user never learns it is there, so it is announced
+    /// rather than left to be found by tabbing.
+    fn show_encryption(self: &Rc<Self>, emojis: &[String]) {
+        let text = tg_summary::call_encryption_emoji_text(emojis);
+        if text.is_empty() {
+            return;
+        }
+        let already_shown = self
+            .inner
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|window| window.encryption_text.borrow().as_str() == text);
+        if already_shown {
+            return;
+        }
+        let name = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.user_id)
+            .and_then(|user_id| self.inner.session.store.user(user_id))
+            .map(|user| user.full_name())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_default();
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.set_encryption(&text, &name);
+        }
+        self.inner.announcer.announce(
+            Class::Info,
+            &tg_summary::call_encryption_announcement(emojis),
+        );
     }
 
     fn ensure_window(self: &Rc<Self>, user_id: UserId, is_video: bool) {
@@ -1028,6 +1143,13 @@ struct CallWindow {
     person: gtk::Label,
     call_type: gtk::Label,
     status: gtk::Label,
+    /// What the other side is sending. Its own `Status` node, so a change
+    /// reaches the screen reader without moving focus.
+    remote_status: gtk::Label,
+    /// Telegram's key-verification emoji. Hidden until the call is
+    /// established, because before then there is no key to check.
+    encryption: gtk::Button,
+    encryption_text: RefCell<String>,
     remote_video: gtk::Picture,
     local_video: gtk::Picture,
     accept: gtk::Button,
@@ -1074,6 +1196,16 @@ impl CallWindow {
             .wrap(true)
             .build();
         status.set_accessible_role(gtk::AccessibleRole::Status);
+        let remote_status = gtk::Label::builder()
+            .label("")
+            .wrap(true)
+            .visible(false)
+            .build();
+        remote_status.set_accessible_role(gtk::AccessibleRole::Status);
+        let encryption = gtk::Button::builder()
+            .label("Encryption key")
+            .visible(false)
+            .build();
 
         let remote_video = gtk::Picture::builder()
             .content_fit(gtk::ContentFit::Contain)
@@ -1145,23 +1277,16 @@ impl CallWindow {
             if kind == DeviceKind::Camera && !is_video {
                 continue;
             }
-            let (row, dropdown, choices) = device_choice(inventory, kind, label, preference);
-            dropdown.connect_selected_notify({
+            let choice = device_choice(inventory, kind, label, preference);
+            choice.connect_selected({
                 let coordinator = coordinator.clone();
-                move |dropdown| {
-                    let Some(coordinator) = coordinator.upgrade() else {
-                        return;
-                    };
-                    let selected = dropdown.selected() as usize;
-                    let preference = choices
-                        .get(selected)
-                        .and_then(Clone::clone)
-                        .map(|device| device.preference())
-                        .unwrap_or_default();
-                    coordinator.update_devices(kind, preference);
+                move |preference| {
+                    if let Some(coordinator) = coordinator.upgrade() {
+                        coordinator.update_devices(kind, preference);
+                    }
                 }
             });
-            devices.append(&row);
+            devices.append(&choice.row);
         }
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -1172,8 +1297,10 @@ impl CallWindow {
         content.append(&person);
         content.append(&call_type);
         content.append(&status);
+        content.append(&remote_status);
         content.append(&videos);
         content.append(&actions);
+        content.append(&encryption);
         content.append(&devices);
         window.set_content(Some(&content));
 
@@ -1215,6 +1342,38 @@ impl CallWindow {
                 if let Some(coordinator) = coordinator.upgrade() {
                     coordinator.toggle_camera();
                 }
+            }
+        });
+        encryption.connect_clicked({
+            let coordinator = coordinator.clone();
+            let window = window.clone();
+            move |button| {
+                let Some(coordinator) = coordinator.upgrade() else {
+                    return;
+                };
+                let text = button
+                    .label()
+                    .map(|label| label.to_string())
+                    .unwrap_or_default();
+                let name = coordinator
+                    .inner
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .map(|active| active.user_id)
+                    .and_then(|user_id| coordinator.inner.session.store.user(user_id))
+                    .map(|user| user.full_name())
+                    .unwrap_or_default();
+                let emoji = text
+                    .split_once(": ")
+                    .map(|(_, rest)| rest.to_owned())
+                    .unwrap_or(text);
+                present_encryption_emoji(
+                    &window.clone().upcast(),
+                    &coordinator.inner.announcer,
+                    &emoji,
+                    &name,
+                );
             }
         });
         window.connect_close_request({
@@ -1266,6 +1425,9 @@ impl CallWindow {
             person,
             call_type,
             status,
+            remote_status,
+            encryption,
+            encryption_text: RefCell::new(String::new()),
             remote_video,
             local_video,
             accept,
@@ -1275,6 +1437,27 @@ impl CallWindow {
             end,
             devices,
         }
+    }
+
+    fn set_remote_status(&self, text: &str) {
+        self.remote_status.set_label(text);
+        self.remote_status.set_visible(!text.is_empty());
+    }
+
+    /// Shows the verification emoji as the button's own name, so tabbing onto
+    /// it reads them, and hangs Telegram's explanation off its description.
+    /// Activating it opens the same text with a copy button, because reading
+    /// four emoji aloud to somebody is easier from a field than from a label.
+    fn set_encryption(&self, text: &str, peer_name: &str) {
+        *self.encryption_text.borrow_mut() = text.to_owned();
+        let label = format!("Encryption key: {text}");
+        let description = tg_summary::call_encryption_description(peer_name);
+        self.encryption.set_label(&label);
+        self.encryption.update_property(&[
+            gtk::accessible::Property::Label(&label),
+            gtk::accessible::Property::Description(&description),
+        ]);
+        self.encryption.set_visible(true);
     }
 
     fn set_identity(&self, user_id: UserId, is_video: bool, session: &Session) {
@@ -1289,6 +1472,105 @@ impl CallWindow {
             .set_label(if is_video { "Video call" } else { "Voice call" });
         self.window.set_title(Some(&format!("Call with {title}")));
     }
+}
+
+/// The call's verification emoji, in a field that can be selected and
+/// copied.
+///
+/// The same shape as the secret chat's encryption key (`secret.rs`), and for
+/// the same reason: the check is performed by reading the value to the other
+/// person or pasting it somewhere, which a label cannot do.
+fn present_encryption_emoji(
+    parent: &gtk::Window,
+    announcer: &Announcer,
+    emoji: &str,
+    peer_name: &str,
+) {
+    let window = gtk::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Encryption key")
+        .default_width(420)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    root.set_margin_top(12);
+    root.set_margin_bottom(12);
+    root.set_margin_start(12);
+    root.set_margin_end(12);
+
+    let heading = gtk::Label::builder()
+        .label("Encryption key of this call")
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["title-3"])
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    root.append(&heading);
+
+    let description = tg_summary::call_encryption_description(peer_name);
+    root.append(
+        &gtk::Label::builder()
+            .label(&description)
+            .xalign(0.0)
+            .wrap(true)
+            .build(),
+    );
+
+    let view = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    view.buffer().set_text(emoji);
+    view.update_property(&[
+        gtk::accessible::Property::Label("Encryption key"),
+        gtk::accessible::Property::Description(&description),
+    ]);
+    root.append(&view);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_halign(gtk::Align::End);
+    let copy = gtk::Button::with_label("Copy key");
+    let close = gtk::Button::with_label("Close");
+    buttons.append(&copy);
+    buttons.append(&close);
+    root.append(&buttons);
+    window.set_child(Some(&root));
+
+    let copied = emoji.to_owned();
+    let announcer_copy = announcer.clone();
+    copy.connect_clicked(move |button| {
+        button.clipboard().set_text(&copied);
+        announcer_copy.announce(Class::Chatter, "Encryption key copied");
+    });
+    close.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        move |_| window.close()
+    ));
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                window.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    window.add_controller(keys);
+    // While this dialog is up it is the active toplevel, so the call window
+    // registered with the announcer is not: without this, "Encryption key
+    // copied" would be emitted from the shell window the user is not in.
+    announcer.add_root(&window);
+    window.present();
+    view.grab_focus();
 }
 
 pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
@@ -1347,23 +1629,68 @@ pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer)
     );
 }
 
+/// One device chooser in a call window: a button that opens a menu of the
+/// devices, with the current one checked.
+///
+/// Deliberately **not** a `gtk::DropDown`. A combo box is a closed list whose
+/// value changes as the arrow keys move through it, so on the keyboard every
+/// device between here and the one wanted is selected on the way past — in a
+/// call window that means the microphone or speaker is really switched, mid
+/// call, several times. A menu button commits nothing until an item is
+/// activated, exposes `has popup` and an expanded state, and is the same
+/// widget the navigation menu already uses. The button's own label is the
+/// answer ("Microphone: Built-in Audio"), so the current device is read
+/// without opening anything.
+pub(crate) struct DeviceChoice {
+    pub row: gtk::Box,
+    button: gtk::MenuButton,
+    action: gio::SimpleAction,
+    label_text: String,
+    choices: Rc<Vec<Option<MediaDevice>>>,
+}
+
+impl DeviceChoice {
+    /// Called with the new preference whenever a menu item is activated.
+    /// Never fires for the item that is already current, so re-choosing the
+    /// device in use does not restart the stream.
+    pub fn connect_selected(&self, on_change: impl Fn(DevicePreference) + 'static) {
+        let button = self.button.clone();
+        let label_text = self.label_text.clone();
+        let choices = Rc::clone(&self.choices);
+        self.action.connect_activate(move |action, target| {
+            let Some(index) = target.and_then(glib::Variant::get::<i32>) else {
+                return;
+            };
+            if action.state().and_then(|state| state.get::<i32>()) == Some(index) {
+                return;
+            }
+            action.set_state(&index.to_variant());
+            let choice = choices.get(index as usize).and_then(Clone::clone);
+            set_device_label(&button, &label_text, choice.as_ref());
+            on_change(choice.map(|device| device.preference()).unwrap_or_default());
+        });
+    }
+}
+
+/// The button's visible label and its accessible name, kept identical: the
+/// name *is* the current answer, so a screen reader and the screen agree.
+fn set_device_label(button: &gtk::MenuButton, label_text: &str, device: Option<&MediaDevice>) {
+    let name = device.map_or(DEVICE_SYSTEM_DEFAULT, |device| device.name.as_str());
+    let label = format!("{label_text}: {name}");
+    button.set_label(&label);
+    button.update_property(&[gtk::accessible::Property::Label(&label)]);
+}
+
+const DEVICE_SYSTEM_DEFAULT: &str = "System default";
+
 pub(crate) fn device_choice(
     inventory: &DeviceInventory,
     kind: DeviceKind,
     label_text: &str,
     preference: &DevicePreference,
-) -> (gtk::Box, gtk::DropDown, Rc<Vec<Option<MediaDevice>>>) {
+) -> DeviceChoice {
     let mut choices = vec![None];
     choices.extend(inventory.list(kind).iter().cloned().map(Some));
-    let labels: Vec<String> = std::iter::once("System default".to_owned())
-        .chain(
-            inventory
-                .list(kind)
-                .iter()
-                .map(|device| device.name.clone()),
-        )
-        .collect();
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let selected = choices
         .iter()
         .position(|choice| {
@@ -1371,21 +1698,52 @@ pub(crate) fn device_choice(
                 .as_ref()
                 .is_some_and(|device| device.id() == preference.id)
         })
-        .unwrap_or(0) as u32;
-    let label = gtk::Label::builder()
-        .label(label_text)
-        .xalign(0.0)
+        .unwrap_or(0) as i32;
+
+    // A stateful action with an integer target is what makes the menu a real
+    // radio group: `GtkPopoverMenu` gives each item the "radio menu item"
+    // role and the checked state, so the screen reader says which device is
+    // in use without the label having to repeat it.
+    let action = gio::SimpleAction::new_stateful(
+        "choose",
+        Some(glib::VariantTy::INT32),
+        &selected.to_variant(),
+    );
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&action);
+
+    let menu = gio::Menu::new();
+    for (index, choice) in choices.iter().enumerate() {
+        let name = choice
+            .as_ref()
+            .map_or(DEVICE_SYSTEM_DEFAULT, |device| device.name.as_str());
+        let item = gio::MenuItem::new(Some(name), None);
+        item.set_action_and_target_value(Some("device.choose"), Some(&(index as i32).to_variant()));
+        menu.append_item(&item);
+    }
+
+    let button = gtk::MenuButton::builder()
+        .menu_model(&menu)
         .hexpand(true)
+        .halign(gtk::Align::Fill)
         .build();
-    let dropdown = gtk::DropDown::builder()
-        .model(&gtk::StringList::new(&label_refs))
-        .selected(selected)
-        .build();
-    dropdown.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+    button.insert_action_group("device", Some(&actions));
+    let current = choices.get(selected as usize).and_then(Clone::clone);
+    set_device_label(&button, label_text, current.as_ref());
+    button.update_property(&[gtk::accessible::Property::Description(&format!(
+        "Chooses which {} this call uses",
+        label_text.to_lowercase()
+    ))]);
+
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.append(&label);
-    row.append(&dropdown);
-    (row, dropdown, Rc::new(choices))
+    row.append(&button);
+    DeviceChoice {
+        row,
+        button,
+        action,
+        label_text: label_text.to_owned(),
+        choices: Rc::new(choices),
+    }
 }
 
 fn set_picture_frame(picture: &gtk::Picture, frame: VideoFrame) {

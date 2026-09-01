@@ -62,6 +62,12 @@ ADRs); divergences are listed at the bottom.
 | Split view: the conversation in a window of its own, Tab confined to it, Escape closes it and returns to the chat list | Implemented + Orca pass required | `tg-core/src/interaction.rs`, `tg-gtk/src/app.rs`, `settings/local.rs` |
 | A call runs beside the app: separate window, Escape returns to Lingram, Ctrl+Shift+C returns to the call, and no second call can be started while one runs | Implemented + Orca pass required | `tg-core/src/call.rs`, `tg-gtk/src/calls.rs`, `group_calls.rs`, `chat_view.rs` |
 | Application-wide microphone and speaker: one Settings choice applied to calls, voice-message playback and recording, media windows and sound cues | Implemented + device-switch Orca pass required | `tg-gtk/src/audio.rs`, `settings/audio.rs`, `voice.rs`, `sounds.rs`, `media.rs`, `call_native.rs` |
+| New Group / New Channel from the navigation menu: name, description, auto-delete timer, optional members from the contact list, Create disabled until the draft is valid | Implemented + live creation/Orca pass required | `tg-core/src/chat_admin.rs`, `tg-core/src/session/chat_admin.rs`, `tg-gtk/src/chat_create.rs`, `tg-gtk/src/app.rs` |
+| Editing a group or channel from its profile: name, description, public/private with live link checking, chat history for new members, the fourteen member permissions, Sign Messages, invite link, restricted saving, delete for everyone; sections absent where the user has no right; basic group upgraded before a write only a supergroup accepts | Implemented + live edit/Orca pass required | `tg-core/src/chat_admin.rs`, `tg-core/src/session/chat_admin.rs`, `tg-gtk/src/chat_edit.rs`, `tg-gtk/src/chat_profile.rs` |
+| Call verification emoji (`callStateReady.emojis`) as a button label, spoken on connect, copyable with Telegram's explanation | Implemented + live call/Orca pass required | `tg-summary`, `tg-gtk/src/calls.rs` |
+| The other side's microphone and camera state in a private call, from NTgCalls' remote-source callback | Implemented + live call pass required | `tg-gtk/src/call_native.rs`, `tg-gtk/src/calls.rs`, `tg-core/src/call.rs` |
+| Ctrl+M mutes or unmutes the focused video-chat participant; participant mute changes announced at the verbose tier | Implemented + live group-call pass required | `tg-core/src/group_call.rs`, `tg-gtk/src/group_calls.rs` |
+| Call device choosers are expandable menu buttons, not combo boxes | Implemented + keyboard pass required | `tg-gtk/src/calls.rs` |
 | Announcement verbosity tiers wired to the policy matrix | Done | `tg-gtk/src/announcer.rs` |
 | CI release workflow (tag push, fmt/clippy/test gates, secrets, artifact) | Done | `.github/workflows/release.yml` |
 | Deterministic account-free AT-SPI regression fixture and pull-request workflow | Implemented + locally verified under Xvfb; CI repeats it for pull requests | `tg-gtk/src/atspi_fixture.rs`, `scripts/check-atspi.sh`, `.github/workflows/accessibility.yml` |
@@ -489,7 +495,8 @@ screen-reader-only regression, so they are stated here explicitly.
     (`calls_call.cpp`, `Call::setupMediaDevices`) and re-enumerates instead of
     trusting a snapshot (`media_audio.cpp`). Their per-call override of the
     global device is deliberately not ported: Lingram has one application
-    device, and the call window's drop-downs affect only the call in hand.
+    device, and the call window's own device buttons affect only the call in
+    hand.
 46. **A media backend is never the keyboard surface** *(control names,
     descriptions and render-leaf exclusion mechanically checked; real
     libmpv/GStreamer playback and Orca speech still require the owner's
@@ -499,6 +506,75 @@ screen-reader-only regression, so they are stated here explicitly.
     leaves. Initial focus lands on Play/Pause, Space toggles, Left/Right seek,
     and Escape closes. Switching backend cannot replace the controls or move
     focus into rendered video.
+47. **A call window chooses its devices with a menu button, not a combo box**
+    *(widget and role choice reasoned from GTK's own contract; the keyboard
+    pass is the owner's)*. `gtk::DropDown` changes its value as the arrow keys
+    move through it, so reaching the fourth device from the keyboard really
+    switches the microphone three times on the way — mid-call. The chooser is
+    a `gtk::MenuButton` over a stateful radio `GMenu` (`calls::device_choice`),
+    which commits nothing until an item is activated, exposes `has popup` and
+    an expanded state, and gives each item the radio role and checked state.
+    The button's own label *is* the answer ("Microphone: Built-in Audio"), so
+    the current device is read without opening anything. Settings keeps
+    `gtk::DropDown` (invariant 15): there, changing the value *is* the answer,
+    and nothing is running that a passing selection could disturb.
+48. **The call's verification emoji are surfaced and spoken.**
+    `callStateReady.emojis` is Telegram's whole man-in-the-middle check, and it
+    is worthless if the user never learns it is there. The four emoji become
+    the label of a button in the call window (so tabbing reads them), are
+    announced once as `Class::Info` when the call is established, and open a
+    selectable, copyable field with Telegram's explanation — the same shape as
+    the secret chat's key fingerprint. They are joined with spaces, not run
+    together as Unigram draws them: run together a screen reader reads one
+    unpronounceable token.
+49. **The other side's mute state is reported, because nothing else can show
+    it.** A private call has no participant list, so a peer who mutes is
+    indistinguishable from a broken connection. NTgCalls turns the peer's
+    tgcalls `MediaStateMessage` into a remote-source change
+    (`ntg_on_remote_source_change`; `p2p_call.cpp` emits
+    `{0, micState, Microphone}`), which becomes `NativeEvent::RemoteMedia`, an
+    `Info` announcement and a `Status` line in the call window. Repeats are
+    dropped — tgcalls re-sends the media state on every renegotiation. A group
+    call deliberately uses TDLib's `updateGroupCallParticipant` instead: the
+    engine knows only synchronization sources, and TDLib names the person.
+50. **Ctrl+M acts on the participant the cursor is on.** The video-chat
+    participant list is the only place a group call names people, so it is
+    where a moderator acts. `group_call::mute_shortcut` derives the action
+    from the same TDLib facts as `participant_actions`, so the key and the
+    menu can never disagree; on your own row it falls through to your own
+    microphone, and a refusal is spoken rather than silent. Ctrl+**Shift**+M
+    stays your own microphone in both call windows. Participants muting and
+    unmuting each other is announced at `Class::Chatter` — silent at the
+    default tier, because a twenty-person call would otherwise talk over
+    everything, and the list already reads each person's state.
+51. **A group or channel is created and edited from decisions, not from the
+    form** *(pure layers tested; the widget tree and Orca pass are the
+    owner's)*. `tg_core::chat_admin` owns who may edit what
+    (`edit_sections`, ported from Unigram's `CanChangeInfo` /
+    `CanInviteUsers` / `CanRestrictMembers`), what makes a public link valid
+    (`username_problem`, Unigram's `IsValidUsername`), and which TDLib writes
+    a save actually needs and in what order (`plan`). Three consequences:
+    a section the user may not change is **absent**, not disabled; a link that
+    has not come back available from `checkChatUsername` is refused before the
+    window closes rather than after; and a basic group is upgraded to a
+    supergroup *before* the username or history-visibility write that needs
+    it, with every later request addressed to the new chat id.
+
+    Four things that look like details and are not, all found in review:
+    **"public" is `usernames.active_usernames`, never `editable_username`** —
+    Unigram's `HasActiveUsername` reads the former, and the two disagree on a
+    disabled name or a collectible one, which would have hidden the history
+    row on private chats and shown it on public ones. Clearing the editable
+    link when another active one remains does not make the chat private, and
+    the surface says so. **The Edit entry point is gated on a section being
+    visible, not on holding a right**: an administrator of a public channel
+    whose only right is `can_invite_users` holds a right and would still meet
+    an empty page. **An upgrade moves every surface behind the window**: the
+    old chat is deactivated, so the profile closes and the conversation
+    reopens at the id TDLib returned. **A partial save re-reads the state
+    before Save is offered again**, or a retry after a successful upgrade
+    would plan a second one against the already-upgraded chat and never reach
+    the write the user came back to fix.
 
 
 ## Verified against a live TDLib
@@ -972,6 +1048,39 @@ artifacts.
     dates, collation and messages keep the user's locale, and Rust's own
     formatting is locale-independent.
 
+42. **`ChatPermissions` models the whole TDLib object, not the subset
+    "may I post here" needs.** `setChatPermissions` replaces the object
+    wholesale, so a flag this client did not read back would be quietly reset
+    to false the first time anything else was changed. The same reason gives
+    `ChatMemberStatus::Administrator` its `can_change_info`,
+    `can_restrict_members` and `can_invite_users` rights: without them the
+    edit surface cannot tell an administrator who may rename the chat from one
+    who may not, and Unigram gates every row on exactly those. `can_edit_tag`
+    is modelled and round-tripped without appearing on the permissions page,
+    exactly as Unigram carries it: it is a Saved Messages concept with no row
+    of its own, and sending the default for it would revoke it the first time
+    any other permission changed.
+
+43. **Sign Messages lives on the channel's edit page, not on an
+    administrators page.** Unigram puts it on `SupergroupAdministratorsPage`,
+    which is one of several member-management surfaces this client does not
+    have (administrators, members, blocked users, the event log, linked chat,
+    topics, colours and boosts are all absent). Rather than leave a
+    channel-wide setting unreachable, it sits with the other channel-wide
+    settings. Everything else on those pages remains a known gap.
+
+44. **A new channel opens its own settings straight after creation.** Unigram
+    navigates from `NewChannelPopup` to `SupergroupEditTypePage`
+    (`NewChannelViewModel.Create`), because a channel nobody can find is not
+    finished being created. Lingram opens the chat and then the edit window,
+    which is where the public/private choice lives.
+
+45. **The create form offers a description for a group as well as a channel.**
+    `createNewBasicGroupChat` has no room for one, so it is written with a
+    following `setChatDescription`. Unigram offers it only for channels; a
+    group description is real Telegram state that the profile already shows,
+    and there is no second place in this client to set it.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost
@@ -1032,3 +1141,19 @@ history parsing ever shows up somewhere that matters.
 - Switching the chat surface between custom folders.
 - Multi-account gaps: no per-account unread badge in the account menu, no
   reordering of the account list.
+- Group and channel management surfaces Unigram has and this does not:
+  administrators, members and blocked users (adding, promoting, restricting,
+  banning), the recent-actions event log, the linked discussion chat, forum
+  topics, the sticker set, profile colours, boosts, statistics, revenue, and
+  slow mode. The edit surface covers name, description, public/private link,
+  chat history for new members, the default member permissions, Sign Messages,
+  the invite link, restricted saving and deletion. A chat photo cannot be set
+  from here either — there is no image-picking surface in this client yet.
+- Invite-link management: the primary link is created on demand
+  (`replacePrimaryChatInviteLink`, which fills the primary slot —
+  `createChatInviteLink` would add a second, ordinary link on every visit) and
+  copied. Named links, expiry, member limits, join requests and revocation are
+  not implemented, and `joinByRequest` is therefore not offered on the type
+  page.
+- A public link that can only be bought (`checkChatUsernameResultUsernamePurchasable`)
+  is reported and refused rather than purchased.

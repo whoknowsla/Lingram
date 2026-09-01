@@ -5,7 +5,7 @@
 //! failing the update stream. int64-typed TDLib fields arrive as JSON strings
 //! (`order`, `media_album_id`) and are parsed here.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub type ChatId = i64;
 pub type MessageId = i64;
@@ -446,26 +446,58 @@ impl SecretChat {
     }
 }
 
-/// What everyone in a chat may send (TDLib `chatPermissions`), narrowed to
-/// the answers this client acts on. Absent permissions read as *allowed*:
-/// a missing object must never be the reason a user cannot write.
+/// What everyone in a chat may do (TDLib `chatPermissions`).
+///
+/// The whole set is modelled, not the subset "may I post here" needs: the
+/// permissions editor writes `setChatPermissions`, which replaces the object
+/// wholesale, so a field this client did not read back would be silently
+/// reset to false the first time anything else was changed.
+///
+/// Absent permissions read as *allowed*: a missing object must never be the
+/// reason a user cannot write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatPermissions {
     pub can_send_basic_messages: bool,
-    pub can_send_voice_notes: bool,
-    pub can_send_photos: bool,
+    pub can_send_audios: bool,
     pub can_send_documents: bool,
+    pub can_send_photos: bool,
+    pub can_send_videos: bool,
+    pub can_send_video_notes: bool,
+    pub can_send_voice_notes: bool,
     pub can_send_polls: bool,
+    pub can_send_other_messages: bool,
+    pub can_add_link_previews: bool,
+    pub can_react_to_messages: bool,
+    /// Editing a Saved Messages tag. Not offered by this client's permissions
+    /// page — Unigram does not offer it either — but carried through the
+    /// round trip, because `setChatPermissions` replaces the whole object and
+    /// omitting it would revoke it.
+    pub can_edit_tag: bool,
+    pub can_change_info: bool,
+    pub can_invite_users: bool,
+    pub can_pin_messages: bool,
+    pub can_create_topics: bool,
 }
 
 impl Default for ChatPermissions {
     fn default() -> Self {
         ChatPermissions {
             can_send_basic_messages: true,
-            can_send_voice_notes: true,
-            can_send_photos: true,
+            can_send_audios: true,
             can_send_documents: true,
+            can_send_photos: true,
+            can_send_videos: true,
+            can_send_video_notes: true,
+            can_send_voice_notes: true,
             can_send_polls: true,
+            can_send_other_messages: true,
+            can_add_link_previews: true,
+            can_react_to_messages: true,
+            can_edit_tag: true,
+            can_change_info: true,
+            can_invite_users: true,
+            can_pin_messages: true,
+            can_create_topics: true,
         }
     }
 }
@@ -475,21 +507,68 @@ impl ChatPermissions {
         if !v.is_object() {
             return ChatPermissions::default();
         }
+        let flag = |name: &str| v[name].as_bool().unwrap_or(false);
         ChatPermissions {
-            can_send_basic_messages: v["can_send_basic_messages"].as_bool().unwrap_or(false),
-            can_send_voice_notes: v["can_send_voice_notes"].as_bool().unwrap_or(false),
-            can_send_photos: v["can_send_photos"].as_bool().unwrap_or(false),
-            can_send_documents: v["can_send_documents"].as_bool().unwrap_or(false),
-            can_send_polls: v["can_send_polls"].as_bool().unwrap_or(false),
+            can_send_basic_messages: flag("can_send_basic_messages"),
+            can_send_audios: flag("can_send_audios"),
+            can_send_documents: flag("can_send_documents"),
+            can_send_photos: flag("can_send_photos"),
+            can_send_videos: flag("can_send_videos"),
+            can_send_video_notes: flag("can_send_video_notes"),
+            can_send_voice_notes: flag("can_send_voice_notes"),
+            can_send_polls: flag("can_send_polls"),
+            can_send_other_messages: flag("can_send_other_messages"),
+            can_add_link_previews: flag("can_add_link_previews"),
+            can_react_to_messages: flag("can_react_to_messages"),
+            can_edit_tag: flag("can_edit_tag"),
+            can_change_info: flag("can_change_info"),
+            can_invite_users: flag("can_invite_users"),
+            can_pin_messages: flag("can_pin_messages"),
+            can_create_topics: flag("can_create_topics"),
         }
+    }
+
+    /// The request shape `setChatPermissions` expects. Every field is sent,
+    /// because TDLib replaces the whole object.
+    pub fn to_json(self) -> Value {
+        json!({
+            "@type": "chatPermissions",
+            "can_send_basic_messages": self.can_send_basic_messages,
+            "can_send_audios": self.can_send_audios,
+            "can_send_documents": self.can_send_documents,
+            "can_send_photos": self.can_send_photos,
+            "can_send_videos": self.can_send_videos,
+            "can_send_video_notes": self.can_send_video_notes,
+            "can_send_voice_notes": self.can_send_voice_notes,
+            "can_send_polls": self.can_send_polls,
+            "can_send_other_messages": self.can_send_other_messages,
+            "can_add_link_previews": self.can_add_link_previews,
+            "can_react_to_messages": self.can_react_to_messages,
+            "can_edit_tag": self.can_edit_tag,
+            "can_change_info": self.can_change_info,
+            "can_invite_users": self.can_invite_users,
+            "can_pin_messages": self.can_pin_messages,
+            "can_create_topics": self.can_create_topics,
+        })
     }
 
     pub const NONE: ChatPermissions = ChatPermissions {
         can_send_basic_messages: false,
-        can_send_voice_notes: false,
-        can_send_photos: false,
+        can_send_audios: false,
         can_send_documents: false,
+        can_send_photos: false,
+        can_send_videos: false,
+        can_send_video_notes: false,
+        can_send_voice_notes: false,
         can_send_polls: false,
+        can_send_other_messages: false,
+        can_add_link_previews: false,
+        can_react_to_messages: false,
+        can_edit_tag: false,
+        can_change_info: false,
+        can_invite_users: false,
+        can_pin_messages: false,
+        can_create_topics: false,
     };
 }
 
@@ -501,6 +580,13 @@ pub enum ChatMemberStatus {
     Administrator {
         can_post_messages: bool,
         can_manage_video_chats: bool,
+        /// Rename the chat, change its description, photo or username
+        /// (Unigram's `CanChangeInfo`).
+        can_change_info: bool,
+        /// Edit the default member permissions (Unigram's
+        /// `CanRestrictMembers`), which is what gates the permissions editor.
+        can_restrict_members: bool,
+        can_invite_users: bool,
     },
     #[default]
     Member,
@@ -515,12 +601,16 @@ impl ChatMemberStatus {
     pub fn parse(v: &Value) -> ChatMemberStatus {
         match v["@type"].as_str().unwrap_or("") {
             "chatMemberStatusCreator" => ChatMemberStatus::Creator,
-            "chatMemberStatusAdministrator" => ChatMemberStatus::Administrator {
-                can_post_messages: v["rights"]["can_post_messages"].as_bool().unwrap_or(false),
-                can_manage_video_chats: v["rights"]["can_manage_video_chats"]
-                    .as_bool()
-                    .unwrap_or(false),
-            },
+            "chatMemberStatusAdministrator" => {
+                let right = |name: &str| v["rights"][name].as_bool().unwrap_or(false);
+                ChatMemberStatus::Administrator {
+                    can_post_messages: right("can_post_messages"),
+                    can_manage_video_chats: right("can_manage_video_chats"),
+                    can_change_info: right("can_change_info"),
+                    can_restrict_members: right("can_restrict_members"),
+                    can_invite_users: right("can_invite_users"),
+                }
+            }
             "chatMemberStatusRestricted" => ChatMemberStatus::Restricted {
                 permissions: ChatPermissions::parse(&v["permissions"]),
             },
@@ -745,6 +835,11 @@ pub struct ChatProfile {
     /// (`permissions::can_change_auto_delete`). Resolved when the profile is
     /// built, because it needs the member status the profile does not carry.
     pub can_set_auto_delete: bool,
+    /// Whether this account may open the group or channel editor
+    /// (`chat_admin::edit_sections` finding anything at all to offer).
+    /// Resolved here for the same reason `can_set_auto_delete` is: the entry
+    /// point must not exist where it would only lead to a page of nothing.
+    pub can_edit: bool,
     /// Present only for a secret chat, carrying the state and the key hash
     /// the two devices compare.
     pub secret_chat: Option<SecretChat>,

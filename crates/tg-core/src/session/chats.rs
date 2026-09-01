@@ -279,6 +279,7 @@ impl Session {
                     invite_link: String::new(),
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
+                    can_edit: false,
                     secret_chat,
                 })
             }
@@ -309,6 +310,7 @@ impl Session {
                     invite_link: invite_link(&full),
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
+                    can_edit: offers_editing(chat.kind, chat.permissions, &group),
                     secret_chat: None,
                 })
             }
@@ -341,6 +343,7 @@ impl Session {
                     invite_link: invite_link(&full),
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
+                    can_edit: offers_editing(chat.kind, chat.permissions, &group),
                     secret_chat: None,
                 })
             }

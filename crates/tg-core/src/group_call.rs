@@ -217,6 +217,45 @@ pub fn participant_actions(
     actions
 }
 
+/// What the mute shortcut does to the participant under the reading cursor.
+///
+/// The participant list is the only place a group call names people, so it is
+/// also the only place a moderator can act on one; the context menu already
+/// carries the full set of actions, and this is the one action that deserves
+/// a key of its own — silencing someone is time-critical in a way that
+/// lowering a hand is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuteShortcut {
+    MuteForAll,
+    AllowToUnmute,
+    /// The cursor is on your own row, so the shortcut means your own
+    /// microphone — the same thing the mute button does.
+    ToggleSelf,
+    /// Nothing this user may do to this participant.
+    Unavailable,
+}
+
+/// Ctrl+M on a participant row.
+///
+/// Derived from the same facts as [`participant_actions`], so the shortcut
+/// and the menu can never offer different things: whichever of "mute for
+/// everyone" and "allow to speak" TDLib says is possible is the one it does.
+pub fn mute_shortcut(participant: &GroupCallParticipant, can_manage: bool) -> MuteShortcut {
+    if participant.is_current_user {
+        return MuteShortcut::ToggleSelf;
+    }
+    if !can_manage {
+        return MuteShortcut::Unavailable;
+    }
+    if participant.can_be_muted_for_all_users {
+        MuteShortcut::MuteForAll
+    } else if participant.can_be_unmuted_for_all_users {
+        MuteShortcut::AllowToUnmute
+    } else {
+        MuteShortcut::Unavailable
+    }
+}
+
 /// Applies one `updateGroupCallParticipant` to a list, returning the new list.
 ///
 /// TDLib sends whole participants and marks a departure with an empty
@@ -279,6 +318,9 @@ mod tests {
         Some(ChatMemberStatus::Administrator {
             can_post_messages: true,
             can_manage_video_chats,
+            can_change_info: false,
+            can_restrict_members: false,
+            can_invite_users: false,
         })
     }
 
@@ -539,5 +581,32 @@ mod tests {
         me.is_current_user = true;
         assert_eq!(speaking_source(&me), 0);
         assert_eq!(speaking_source(&participant(2, "5")), 2);
+    }
+
+    /// The shortcut and the menu are derived from the same TDLib facts, so
+    /// one can never offer what the other refuses.
+    #[test]
+    fn the_mute_shortcut_never_offers_what_the_menu_would_not() {
+        let mut participant = participant(1, "1");
+        participant.can_be_muted_for_all_users = true;
+        assert_eq!(mute_shortcut(&participant, true), MuteShortcut::MuteForAll);
+        assert!(participant_actions(&participant, true).contains(&ParticipantAction::MuteForAll));
+        assert_eq!(
+            mute_shortcut(&participant, false),
+            MuteShortcut::Unavailable
+        );
+
+        participant.can_be_muted_for_all_users = false;
+        participant.can_be_unmuted_for_all_users = true;
+        assert_eq!(
+            mute_shortcut(&participant, true),
+            MuteShortcut::AllowToUnmute
+        );
+
+        participant.can_be_unmuted_for_all_users = false;
+        assert_eq!(mute_shortcut(&participant, true), MuteShortcut::Unavailable);
+
+        participant.is_current_user = true;
+        assert_eq!(mute_shortcut(&participant, true), MuteShortcut::ToggleSelf);
     }
 }

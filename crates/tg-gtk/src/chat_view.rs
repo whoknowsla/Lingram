@@ -1442,12 +1442,14 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
             let title = display_title(&inner, &chat);
             inner.dialog_open.set(true);
             let closing = Rc::clone(&inner);
+            let upgraded = Rc::clone(&inner);
             crate::chat_profile::present(
                 &inner.session,
                 &inner.announcer,
                 &view_window(&inner),
                 chat_id,
                 &title,
+                move |new_chat_id| open_chat(&upgraded, new_chat_id),
                 move || closing.dialog_open.set(false),
             );
         }
@@ -2907,6 +2909,7 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
                 invite_link: String::new(),
                 message_auto_delete_time: chat.message_auto_delete_time,
                 can_set_auto_delete: false,
+                can_edit: false,
                 secret_chat: None,
             }
         }
@@ -2993,12 +2996,16 @@ fn present_chat_profile(inner: &Rc<Inner>, chat: &Chat) {
     let title = nonempty_chat_title(&chat.title);
     inner.dialog_open.set(true);
     let closing = Rc::clone(inner);
+    // Editing can upgrade a basic group, which replaces the chat: the
+    // conversation has to follow it, or it stays open on a deactivated id.
+    let upgraded = Rc::clone(inner);
     crate::chat_profile::present(
         &inner.session,
         &inner.announcer,
         &view_window(inner),
         chat.id,
         &title,
+        move |new_chat_id| open_chat(&upgraded, new_chat_id),
         move || closing.dialog_open.set(false),
     );
 }

@@ -498,6 +498,14 @@ fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord], can_add: b
     places.append(Some("Saved Messages"), Some("nav.saved-messages"));
     menu.append_section(None, &places);
 
+    // Creating a chat is where Telegram Desktop and Unigram both put it: in
+    // the menu behind the hamburger, above the account switcher
+    // (`MainPage.RootDestination.NewGroup` / `NewChannel`).
+    let create = gio::Menu::new();
+    create.append(Some("New Group"), Some("nav.new-group"));
+    create.append(Some("New Channel"), Some("nav.new-channel"));
+    menu.append_section(None, &create);
+
     let switcher = gio::Menu::new();
     for (position, record) in accounts.iter().enumerate() {
         let item = gio::MenuItem::new(
@@ -634,7 +642,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     navigation_button.update_property(&[
         gtk::accessible::Property::Label("Navigation menu"),
         gtk::accessible::Property::Description(
-            "Opens navigation options such as Saved Messages, switching account, and adding an account",
+            "Opens navigation options such as Saved Messages, creating a group or channel, \
+             switching account, and adding an account",
         ),
     ]);
 
@@ -792,6 +801,53 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         }
     });
     navigation_actions.add_action(&saved_messages);
+
+    // -- New Group / New Channel -------------------------------------------
+    //
+    // Per surface, like the other places actions: a hidden account's copy
+    // must not create a chat in the account on screen.
+    for (name, kind) in [
+        ("new-group", tg_core::chat_admin::NewChatKind::Group),
+        ("new-channel", tg_core::chat_admin::NewChatKind::Channel),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate({
+            let session = Arc::clone(session);
+            let announcer = announcer.clone();
+            // Weak: this action group hangs off the account surface, which
+            // is inside the window it would otherwise keep alive.
+            let window = gtk_window.downgrade();
+            let open = Rc::clone(&open_conversation);
+            move |_, _| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let open_created = Rc::clone(&open);
+                // A new channel opens straight into its own settings, the
+                // way Unigram sends you to `SupergroupEditTypePage`: a
+                // channel nobody can find is not finished being created.
+                let session_for_edit = Arc::clone(&session);
+                let announcer_for_edit = announcer.clone();
+                let window_for_edit = window.clone();
+                let open_upgraded = Rc::clone(&open);
+                crate::chat_create::present(&session, &announcer, &window, kind, move |chat_id| {
+                    open_created(chat_id);
+                    if kind == tg_core::chat_admin::NewChatKind::Channel {
+                        let open_upgraded = Rc::clone(&open_upgraded);
+                        crate::chat_edit::present(
+                            &session_for_edit,
+                            &announcer_for_edit,
+                            &window_for_edit,
+                            chat_id,
+                            move |new_chat_id| open_upgraded(new_chat_id),
+                            || {},
+                        );
+                    }
+                });
+            }
+        });
+        navigation_actions.add_action(&action);
+    }
 
     // -- Tabs: Chats | Settings -------------------------------------------
     // `adw::ViewStack` + `ViewSwitcher` give a real tab list to assistive
@@ -1548,6 +1604,7 @@ mod tests {
             sections,
             vec![
                 vec!["Chats", "Archived Chats", "Saved Messages"],
+                vec!["New Group", "New Channel"],
                 vec!["Ada", "Grace"],
                 vec!["Add Account"],
             ]
@@ -1564,8 +1621,8 @@ mod tests {
             .collect();
         fill_navigation_menu(&menu, &full, false);
         let sections = labels(&menu);
-        assert_eq!(sections.len(), 2);
-        assert_eq!(sections[1].len(), MAX_ACCOUNTS);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[2].len(), MAX_ACCOUNTS);
     }
 
     /// A switch item must carry the account id as its action target,
@@ -1575,8 +1632,9 @@ mod tests {
         use gtk::prelude::*;
         let menu = gio::Menu::new();
         fill_navigation_menu(&menu, &[account(0, "Ada"), account(3, "Grace")], true);
+        // Section 0 is the places, section 1 the two create entries.
         let accounts = menu
-            .item_link(1, gio::MENU_LINK_SECTION)
+            .item_link(2, gio::MENU_LINK_SECTION)
             .expect("accounts section");
         let targets: Vec<u32> = (0..accounts.n_items())
             .filter_map(|i| {

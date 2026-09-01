@@ -411,6 +411,64 @@ a minute, an hour, a day, a week — and `chat_list::connect_open` stores its
 handler rather than binding `row-activated`, because a chat that was just
 created has no row to activate.
 
+**Creating and editing a group or channel** is three layers, like everything
+else here. `tg-core/src/chat_admin.rs` is the pure one: `edit_sections`
+decides what the surface may show (Unigram's `CanChangeInfo` /
+`CanInviteUsers` / `CanRestrictMembers`, plus the creator-only rows),
+`username_problem` is Unigram's `IsValidUsername` verbatim, and `plan` turns a
+draft into the ordered list of TDLib writes. `tg-core/src/session/chat_admin.rs`
+is the TDLib boundary; `tg-gtk/src/chat_create.rs` and
+`tg-gtk/src/chat_edit.rs` are the windows. New Group and New Channel are in the
+navigation menu (`nav.new-group`, `nav.new-channel`, per surface like the other
+places actions); editing is reached from the chat profile's Edit button, gated
+on `ChatProfile::can_edit` so it never opens a page of nothing.
+
+Four rules fall out and are easy to break:
+
+- **A section the user may not change is absent, not disabled.** Same reason as
+  everywhere else: an unreachable control still costs a tab stop.
+- **A basic group has to become a supergroup before it can hold a public link
+  or a history-visibility choice**, and `upgradeBasicGroupChatToSupergroupChat`
+  returns a *different* chat — `apply_chat_edit` hands back the id the next
+  change must use.
+- **`setChatPermissions` replaces the whole object**, which is why
+  `ChatPermissions` models every TDLib field rather than the five that
+  "may I post here" needs. A field this client did not read back would be
+  reset to false the first time anything else changed.
+- **A public link is refused before the window closes.** `checkChatUsername` is
+  debounced and generation-stamped (a slow answer for a prefix must not
+  overwrite the answer for what is on screen), and Save will not run while the
+  last answer is not "available" for the link in the box.
+- **"Public" is `usernames.active_usernames`, not `editable_username`.**
+  Unigram's `HasActiveUsername` reads the first; the two disagree on a
+  disabled name and on a collectible one, and `edit_sections` gates the
+  history row and the invite link on it. Clearing the editable link while
+  another active one remains does not make the chat private, and the type page
+  says so instead of implying otherwise.
+
+Two failure modes the surface has to survive, both about the upgrade:
+`on_chat_replaced` moves the profile and the conversation to the id TDLib
+returned, because the old chat is deactivated the moment it succeeds; and a
+partial save re-reads `chat_edit_state` before offering Save again, or the
+retry plans a second upgrade against the already-upgraded chat and never
+reaches the write the user came back to fix.
+
+**Calls, three things worth knowing.** The device choosers are
+`gtk::MenuButton`s over a stateful radio `GMenu` (`calls::device_choice`), not
+combo boxes: a `GtkDropDown` changes its value as the arrows move through it,
+so reaching the fourth device really switches the microphone three times —
+during a call. Settings keeps its drop-downs, where changing the value *is* the
+answer. `callStateReady.emojis` is surfaced as a button whose label is the four
+emoji, announced once and copyable, because Telegram's man-in-the-middle check
+is worthless unheard. And a private call reports the *other* side's mute and
+camera state: NTgCalls turns the peer's tgcalls media-state message into
+`ntg_on_remote_source_change`, which becomes `NativeEvent::RemoteMedia`. A
+group call deliberately uses TDLib's participant updates instead — the engine
+knows only synchronization sources, TDLib knows names — and Ctrl+M there mutes
+or unmutes the participant under the cursor (`group_call::mute_shortcut`, so
+the key and the participant menu cannot disagree), while Ctrl+Shift+M stays
+your own microphone in both call windows.
+
 **Conversation header status** comes from TDLib-owned state in the store:
 `UserPresence`, group member counts, `updateChatOnlineMemberCount`, and the
 per-sender `updateChatAction` map. `tg-summary::conversation_header_status` is

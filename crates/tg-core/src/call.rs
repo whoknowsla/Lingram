@@ -70,6 +70,38 @@ pub fn call_controls(
     }
 }
 
+/// What the other side of a one-to-one call just did to one of its streams.
+///
+/// A private call carries no participant list, so the only way a blind user
+/// can tell that the other person muted themselves is to be told. tgcalls
+/// signals it: the peer sends a `MediaStateMessage`, and NTgCalls turns that
+/// into a remote-source change (`p2p_call.cpp` — `{0, micState, Microphone}`).
+/// It is state the user has no other way to perceive, which is what
+/// `Class::Info` is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteStream {
+    Microphone,
+    Camera,
+    Screen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteStreamState {
+    /// Sending.
+    Active,
+    /// Held, but still negotiated — a paused camera.
+    Paused,
+    /// Off.
+    Inactive,
+}
+
+/// One remote media-state change, as the call window reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteMediaChange {
+    pub stream: RemoteStream,
+    pub state: RemoteStreamState,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

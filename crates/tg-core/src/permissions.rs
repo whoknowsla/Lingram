@@ -307,6 +307,9 @@ mod tests {
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: false,
                 can_manage_video_chats: false,
+                can_change_info: false,
+                can_restrict_members: false,
+                can_invite_users: false,
             }),
             false
         ));
@@ -359,6 +362,9 @@ mod tests {
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: false,
                 can_manage_video_chats: false,
+                can_change_info: false,
+                can_restrict_members: false,
+                can_invite_users: false,
             }),
         );
         assert!(!denied.text);
@@ -370,6 +376,9 @@ mod tests {
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: true,
                 can_manage_video_chats: false,
+                can_change_info: false,
+                can_restrict_members: false,
+                can_invite_users: false,
             }),
         );
         assert!(allowed.text && allowed.voice);
@@ -385,6 +394,9 @@ mod tests {
             Some(ChatMemberStatus::Administrator {
                 can_post_messages: false,
                 can_manage_video_chats: false,
+                can_change_info: false,
+                can_restrict_members: false,
+                can_invite_users: false,
             }),
         );
         assert!(rights.text && rights.voice);
@@ -488,10 +500,7 @@ mod tests {
             Some(ChatMemberStatus::Restricted {
                 permissions: ChatPermissions {
                     can_send_basic_messages: true,
-                    can_send_voice_notes: false,
-                    can_send_photos: false,
-                    can_send_documents: false,
-                    can_send_polls: false,
+                    ..ChatPermissions::NONE
                 },
             }),
             PrivatePeer::default(),
@@ -523,6 +532,9 @@ mod tests {
                 Some(ChatMemberStatus::Administrator {
                     can_post_messages: true,
                     can_manage_video_chats: false,
+                    can_change_info: false,
+                    can_restrict_members: false,
+                    can_invite_users: false,
                 }),
                 PrivatePeer::default(),
             )
