@@ -119,6 +119,22 @@ fn pick(
     ));
 
     focus::ignore_horizontal_arrows(&list);
+    // A list is one tab stop. Each row's whole content is a focusable
+    // `CheckButton`, so without this Tab walks every person or chat in the
+    // list instead of leaving it for Cancel and Save — and on a long contact
+    // list that is the only way out. Arrows still move within it, Space still
+    // ticks a row.
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let cancel = cancel.clone();
+            move || Some(cancel.clone().upcast())
+        },
+        {
+            let save = save.clone();
+            move || Some(save.clone().upcast())
+        },
+    );
     window.present();
     if !focus::focus_list(&list) {
         save.grab_focus();
