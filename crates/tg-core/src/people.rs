@@ -1,0 +1,182 @@
+//! Who this account can put in a new group.
+//!
+//! Telegram's own clients pick members from the address book, but an account
+//! that has never added a contact still has people it talks to. Unigram's
+//! `ChooseChatsPopup` is built on the chat list for exactly that reason: it
+//! offers the chats you already have, not a directory you may never have
+//! filled in. This module is the decision layer for that list — pure, so the
+//! ordering and the exclusions are tested rather than buried in a widget.
+//!
+//! Only people belong here. A group or a channel cannot be a member of
+//! another group, so those chats never reach this list; bots can, and
+//! Telegram allows adding them, so they stay.
+
+use crate::types::{User, UserId, UserKind};
+
+/// One person offered as a prospective member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonCandidate {
+    pub user_id: UserId,
+    /// The name to show and to speak. Never empty — a user with no name at
+    /// all falls back to their id, because an unnamed row is unpickable.
+    pub name: String,
+    /// `@username` when the account has one, else empty. Two people share a
+    /// display name often enough that the row has to be able to disambiguate.
+    pub username: String,
+    pub kind: UserKind,
+    /// True when this person is in the address book, false when they were
+    /// found only because there is a conversation with them.
+    pub is_contact: bool,
+}
+
+impl PersonCandidate {
+    /// The whole row as one sentence, which is what the accessible name of a
+    /// row has to be here — the check box is the only node, so everything
+    /// that distinguishes this person has to be inside it.
+    pub fn label(&self) -> String {
+        let mut label = self.name.clone();
+        if !self.username.is_empty() {
+            label.push_str(", @");
+            label.push_str(self.username.trim_start_matches('@'));
+        }
+        if self.kind == UserKind::Bot {
+            label.push_str(", bot");
+        }
+        if !self.is_contact {
+            label.push_str(", not in contacts");
+        }
+        label
+    }
+}
+
+/// Builds the list offered by the member picker.
+///
+/// `recent` is the users behind this account's private chats, already in
+/// chat-list order, and `contacts` is the address book. Recent conversations
+/// come first because they are why this list exists at all; contacts that
+/// have no conversation follow, so an address book is never *lost* by
+/// preferring history.
+///
+/// Excluded: this account itself (Saved Messages is a chat with yourself, not
+/// a person to invite), deleted accounts (TDLib rejects adding them and their
+/// row would have no name), and duplicates — a contact you also have a chat
+/// with appears once, in its recent position.
+pub fn member_candidates(
+    recent: &[User],
+    contacts: &[User],
+    my_id: UserId,
+) -> Vec<PersonCandidate> {
+    let mut seen: Vec<UserId> = Vec::with_capacity(recent.len() + contacts.len());
+    let contact_ids: Vec<UserId> = contacts.iter().map(|user| user.id).collect();
+    let mut out = Vec::with_capacity(recent.len() + contacts.len());
+
+    for (user, is_contact) in recent
+        .iter()
+        .map(|user| (user, contact_ids.contains(&user.id)))
+        .chain(contacts.iter().map(|user| (user, true)))
+    {
+        if user.id == 0 || user.id == my_id || user.kind == UserKind::Deleted {
+            continue;
+        }
+        if seen.contains(&user.id) {
+            continue;
+        }
+        seen.push(user.id);
+        let name = user.full_name();
+        let name = if name.trim().is_empty() {
+            format!("User {}", user.id)
+        } else {
+            name
+        };
+        out.push(PersonCandidate {
+            user_id: user.id,
+            name,
+            username: user
+                .usernames
+                .first()
+                .map(|name| name.trim_start_matches('@').to_owned())
+                .unwrap_or_default(),
+            kind: user.kind,
+            is_contact,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UserPresence;
+
+    fn user(id: UserId, first: &str, kind: UserKind) -> User {
+        User {
+            id,
+            first_name: first.to_owned(),
+            last_name: String::new(),
+            phone_number: String::new(),
+            usernames: Vec::new(),
+            kind,
+            is_online: false,
+            presence: UserPresence::Unknown,
+            is_premium: false,
+        }
+    }
+
+    #[test]
+    fn people_from_conversations_come_before_contacts_without_one() {
+        let recent = [user(2, "Talked", UserKind::Regular)];
+        let contacts = [user(3, "Filed", UserKind::Regular)];
+        let ids: Vec<UserId> = member_candidates(&recent, &contacts, 1)
+            .iter()
+            .map(|candidate| candidate.user_id)
+            .collect();
+        assert_eq!(ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn a_contact_you_also_have_a_chat_with_appears_once() {
+        let recent = [user(2, "Both", UserKind::Regular)];
+        let contacts = [user(2, "Both", UserKind::Regular)];
+        let candidates = member_candidates(&recent, &contacts, 1);
+        assert_eq!(candidates.len(), 1);
+        // ...and is still known to be a contact, so the row does not claim
+        // otherwise.
+        assert!(candidates[0].is_contact);
+        assert!(!candidates[0].label().contains("not in contacts"));
+    }
+
+    #[test]
+    fn yourself_and_deleted_accounts_are_never_offered() {
+        let recent = [
+            user(1, "Me", UserKind::Regular),
+            user(4, "Gone", UserKind::Deleted),
+            user(5, "Real", UserKind::Regular),
+        ];
+        let ids: Vec<UserId> = member_candidates(&recent, &[], 1)
+            .iter()
+            .map(|candidate| candidate.user_id)
+            .collect();
+        assert_eq!(ids, vec![5]);
+    }
+
+    #[test]
+    fn bots_are_offered_and_say_so() {
+        let candidates = member_candidates(&[user(7, "Helper", UserKind::Bot)], &[], 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label(), "Helper, bot, not in contacts");
+    }
+
+    #[test]
+    fn a_nameless_person_still_has_a_usable_row() {
+        let candidates = member_candidates(&[user(9, "", UserKind::Regular)], &[], 1);
+        assert_eq!(candidates[0].name, "User 9");
+    }
+
+    #[test]
+    fn a_username_disambiguates_the_row() {
+        let mut with_name = user(3, "Ada", UserKind::Regular);
+        with_name.usernames = vec!["@ada".to_owned()];
+        let candidates = member_candidates(&[], &[with_name], 1);
+        assert_eq!(candidates[0].label(), "Ada, @ada");
+    }
+}

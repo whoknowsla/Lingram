@@ -15,7 +15,8 @@ use tg_core::links::{
 use tg_core::mentions::MentionCandidate;
 use tg_core::permissions::SendRestriction;
 use tg_core::poll::PollProblem;
-use tg_core::types::{ButtonAction, ChatActionKind, MenuButton};
+use tg_core::profile::{MediaFilter, ProfileTab};
+use tg_core::types::{ButtonAction, ChatActionKind, ChatMemberEntry, ChatMemberStatus, MenuButton};
 use tg_core::types::{
     Chat, ChatKind, ChatProfile, Draft, GroupCallParticipant, Message, MessageContent, SecretChat,
     SecretChatState, SendingState, UserKind, UserPresence,
@@ -286,10 +287,58 @@ pub fn message_search_result_label(msg: &Message, sender_name: &str, now_unix: i
     parts.join(", ")
 }
 
+/// One line of the chat information page.
+///
+/// `copy` is the text put on the clipboard when the row is activated, and is
+/// present only where copying is what activation should mean: a username, a
+/// phone number, an invite link — the identifiers a person is asked to pass
+/// on. It is deliberately not the *displayed* value everywhere: copying
+/// "Last seen recently" is nothing anyone wants, and a row that silently
+/// does nothing on Enter is worse than one that is plainly inert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRow {
+    pub name: String,
+    pub value: String,
+    pub copy: Option<String>,
+}
+
+impl ProfileRow {
+    fn plain(name: &str, value: impl Into<String>) -> ProfileRow {
+        ProfileRow {
+            name: name.to_owned(),
+            value: value.into(),
+            copy: None,
+        }
+    }
+
+    fn copyable(name: &str, value: impl Into<String>, copy: impl Into<String>) -> ProfileRow {
+        ProfileRow {
+            name: name.to_owned(),
+            value: value.into(),
+            copy: Some(copy.into()),
+        }
+    }
+
+    /// How the row is spoken: the name, the value, and — where activation
+    /// copies — the fact that it does, because a keyboard promise that is
+    /// not announced is a keyboard promise nobody uses.
+    pub fn narration(&self) -> String {
+        match &self.copy {
+            Some(_) => format!("{}, {}, press Enter to copy", self.name, self.value),
+            None => format!("{}, {}", self.name, self.value),
+        }
+    }
+}
+
+/// What was copied, for the announcement that follows an activated row.
+pub fn profile_row_copied(row: &ProfileRow) -> String {
+    format!("{} copied", row.name)
+}
+
 /// Label/value rows for the conversation information surface. Empty fields
 /// are privacy decisions made by Telegram and are omitted rather than
 /// announced as misleading placeholders.
-pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, String)> {
+pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow> {
     let mut rows = Vec::with_capacity(8);
     let type_name = if profile.is_saved_messages {
         "Saved Messages"
@@ -303,24 +352,20 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, S
             (ChatKind::Supergroup { is_channel: true }, _) => "Channel",
         }
     };
-    rows.push(("Type".to_owned(), type_name.to_owned()));
+    rows.push(ProfileRow::plain("Type", type_name));
 
     if !profile.username.trim().is_empty() {
-        rows.push((
-            "Username".to_owned(),
-            format!("@{}", profile.username.trim_start_matches('@')),
-        ));
+        let username = format!("@{}", profile.username.trim().trim_start_matches('@'));
+        rows.push(ProfileRow::copyable("Username", username.clone(), username));
     }
     if !profile.phone_number.trim().is_empty() {
         let number = profile.phone_number.trim();
-        rows.push((
-            "Phone".to_owned(),
-            if number.starts_with('+') {
-                number.to_owned()
-            } else {
-                format!("+{number}")
-            },
-        ));
+        let number = if number.starts_with('+') {
+            number.to_owned()
+        } else {
+            format!("+{number}")
+        };
+        rows.push(ProfileRow::copyable("Phone", number.clone(), number));
     }
     if let Some(presence) = profile.presence {
         let value = match presence {
@@ -335,15 +380,15 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, S
             UserPresence::Unknown => None,
         };
         if let Some(value) = value {
-            rows.push(("Status".to_owned(), value));
+            rows.push(ProfileRow::plain("Status", value));
         }
     }
     if let Some(count) = profile.member_count.filter(|count| *count >= 0) {
         let channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
         let singular = if channel { "subscriber" } else { "member" };
         let plural = if channel { "subscribers" } else { "members" };
-        rows.push((
-            if channel { "Subscribers" } else { "Members" }.to_owned(),
+        rows.push(ProfileRow::plain(
+            if channel { "Subscribers" } else { "Members" },
             if count == 1 {
                 format!("1 {singular}")
             } else {
@@ -352,30 +397,137 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<(String, S
         ));
     }
     if profile.is_premium {
-        rows.push(("Account".to_owned(), "Telegram Premium".to_owned()));
+        rows.push(ProfileRow::plain("Account", "Telegram Premium"));
     }
     if !profile.about.trim().is_empty() {
-        rows.push(("About".to_owned(), profile.about.trim().to_owned()));
+        let about = profile.about.trim().to_owned();
+        rows.push(ProfileRow::copyable("About", about.clone(), about));
     }
     if !profile.invite_link.trim().is_empty() {
-        rows.push(("Invite link".to_owned(), profile.invite_link.clone()));
+        rows.push(ProfileRow::copyable(
+            "Invite link",
+            profile.invite_link.clone(),
+            profile.invite_link.clone(),
+        ));
     }
     if let Some(secret) = &profile.secret_chat {
-        rows.push((
-            "Encryption".to_owned(),
+        rows.push(ProfileRow::plain(
+            "Encryption",
             secret_chat_state_label(secret.state, secret.is_outbound, &profile.title),
         ));
-        rows.push((
-            "Self-destruct timer".to_owned(),
+        rows.push(ProfileRow::plain(
+            "Self-destruct timer",
             self_destruct_timer_label(profile.message_auto_delete_time),
         ));
     } else if profile.message_auto_delete_time > 0 {
-        rows.push((
-            "Auto-delete".to_owned(),
+        rows.push(ProfileRow::plain(
+            "Auto-delete",
             self_destruct_timer_label(profile.message_auto_delete_time),
         ));
     }
     rows
+}
+
+/// The name of a chat information tab.
+///
+/// A tab's label is its accessible name, so these have to stand alone: "Media"
+/// read on its own has to say what pressing it gets you.
+pub fn profile_tab_label(tab: ProfileTab, is_channel: bool) -> &'static str {
+    match tab {
+        ProfileTab::Information => "Information",
+        ProfileTab::Members => {
+            if is_channel {
+                "Subscribers"
+            } else {
+                "Members"
+            }
+        }
+        ProfileTab::Media => "Media",
+    }
+}
+
+/// The name of a shared-media kind, as the media filter chooser lists them.
+///
+/// Unigram's tab names (`Strings.Media`, `Files`, `Links`, `MusicFiles`,
+/// `Voice`, `GIFs`), with photos and videos split out because here they are
+/// entries in a chooser rather than tabs of their own.
+pub fn media_filter_label(filter: MediaFilter) -> &'static str {
+    match filter {
+        MediaFilter::PhotoAndVideo => "Photos and videos",
+        MediaFilter::Photo => "Photos",
+        MediaFilter::Video => "Videos",
+        MediaFilter::Animation => "GIFs",
+        MediaFilter::Audio => "Music",
+        MediaFilter::VoiceAndVideoNote => "Voice and video messages",
+        MediaFilter::Document => "Files",
+        MediaFilter::Url => "Links",
+    }
+}
+
+/// What the media list says about itself once a page has loaded.
+///
+/// The count is a `Status`, so it reaches the screen reader without moving
+/// focus; it has to name the kind as well as the number, because the kind is
+/// what the user just changed.
+pub fn media_result_summary(filter: MediaFilter, shown: usize, total: i64) -> String {
+    let kind = media_filter_label(filter).to_lowercase();
+    if shown == 0 {
+        return format!("No {kind} in this chat");
+    }
+    if total > shown as i64 {
+        format!("{shown} of {total} {kind}")
+    } else if shown == 1 {
+        format!("1 of the {kind}")
+    } else {
+        format!("{shown} {kind}")
+    }
+}
+
+/// One row of the Members tab, as a single sentence.
+///
+/// The row is one accessible node, so the standing has to be inside its name:
+/// "creator" and "administrator" are why a member is listed first and what
+/// they may do, and a bot is worth saying because it is not a person.
+pub fn chat_member_label(member: &ChatMemberEntry) -> String {
+    let mut label = member.name.clone();
+    if !member.username.is_empty() {
+        label.push_str(", @");
+        label.push_str(member.username.trim_start_matches('@'));
+    }
+    if member.is_bot {
+        label.push_str(", bot");
+    }
+    let standing = match member.status {
+        ChatMemberStatus::Creator => Some("creator"),
+        ChatMemberStatus::Administrator { .. } => Some("administrator"),
+        ChatMemberStatus::Restricted { .. } => Some("restricted"),
+        ChatMemberStatus::Banned => Some("banned"),
+        ChatMemberStatus::Left => Some("left"),
+        ChatMemberStatus::Member => None,
+    };
+    if let Some(standing) = standing {
+        label.push_str(", ");
+        label.push_str(standing);
+    }
+    label
+}
+
+/// What the Members list says about itself once a page has loaded.
+pub fn chat_member_summary(shown: usize, total: i64, is_channel: bool) -> String {
+    let noun = |count: i64| match (is_channel, count) {
+        (true, 1) => "subscriber",
+        (true, _) => "subscribers",
+        (false, 1) => "member",
+        (false, _) => "members",
+    };
+    if shown == 0 {
+        return format!("No {} listed", noun(0));
+    }
+    if total > shown as i64 {
+        format!("{shown} of {total} {}", noun(total))
+    } else {
+        format!("{shown} {}", noun(shown as i64))
+    }
 }
 
 /// Accessible body for the confirmation shown before joining through an
@@ -2049,6 +2201,56 @@ mod tests {
     }
 
     #[test]
+    fn a_members_tab_is_named_for_what_the_chat_calls_its_people() {
+        assert_eq!(profile_tab_label(ProfileTab::Members, true), "Subscribers");
+        assert_eq!(profile_tab_label(ProfileTab::Members, false), "Members");
+        assert_eq!(profile_tab_label(ProfileTab::Media, true), "Media");
+    }
+
+    #[test]
+    fn a_member_row_carries_the_standing_that_explains_it() {
+        let member = |name: &str, status, is_bot| ChatMemberEntry {
+            user_id: 5,
+            name: name.to_owned(),
+            username: String::new(),
+            status,
+            is_bot,
+        };
+        assert_eq!(
+            chat_member_label(&member("Ada", ChatMemberStatus::Creator, false)),
+            "Ada, creator"
+        );
+        // An ordinary member says nothing extra: it is the default, and
+        // repeating it on every row is noise.
+        assert_eq!(
+            chat_member_label(&member("Bob", ChatMemberStatus::Member, false)),
+            "Bob"
+        );
+        assert_eq!(
+            chat_member_label(&member("Helper", ChatMemberStatus::Member, true)),
+            "Helper, bot"
+        );
+        let mut named = member("Cleo", ChatMemberStatus::Member, false);
+        named.username = "cleo".into();
+        assert_eq!(chat_member_label(&named), "Cleo, @cleo");
+    }
+
+    #[test]
+    fn list_summaries_distinguish_a_partial_page_from_the_whole_list() {
+        assert_eq!(chat_member_summary(20, 300, false), "20 of 300 members");
+        assert_eq!(chat_member_summary(3, 3, true), "3 subscribers");
+        assert_eq!(chat_member_summary(0, 0, false), "No members listed");
+        assert_eq!(
+            media_result_summary(MediaFilter::Photo, 10, 44),
+            "10 of 44 photos"
+        );
+        assert_eq!(
+            media_result_summary(MediaFilter::Audio, 0, 0),
+            "No music in this chat"
+        );
+    }
+
+    #[test]
     fn profile_rows_omit_private_empty_fields() {
         let profile = ChatProfile {
             title: "Alice".into(),
@@ -2066,12 +2268,60 @@ mod tests {
             secret_chat: None,
             can_set_auto_delete: true,
             can_edit: false,
+            can_get_members: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
-        assert!(rows.contains(&("Username".into(), "@alice".into())));
-        assert!(rows.contains(&("Status".into(), "Online".into())));
-        assert!(rows.contains(&("Account".into(), "Telegram Premium".into())));
-        assert!(!rows.iter().any(|(name, _)| name == "Phone"));
+        let row = |name: &str| rows.iter().find(|row| row.name == name);
+        assert_eq!(
+            row("Username").map(|row| row.value.as_str()),
+            Some("@alice")
+        );
+        assert_eq!(row("Status").map(|row| row.value.as_str()), Some("Online"));
+        assert_eq!(
+            row("Account").map(|row| row.value.as_str()),
+            Some("Telegram Premium")
+        );
+        assert!(row("Phone").is_none());
+    }
+
+    #[test]
+    fn the_identifiers_worth_passing_on_are_the_copyable_rows() {
+        let profile = ChatProfile {
+            title: "News".into(),
+            kind: ChatKind::Supergroup { is_channel: true },
+            user_kind: None,
+            is_saved_messages: false,
+            username: "@news".into(),
+            phone_number: String::new(),
+            about: "Daily".into(),
+            presence: None,
+            is_premium: false,
+            member_count: Some(3),
+            invite_link: "https://t.me/+abc".into(),
+            message_auto_delete_time: 0,
+            secret_chat: None,
+            can_set_auto_delete: false,
+            can_edit: false,
+            can_get_members: true,
+        };
+        let rows = chat_profile_rows(&profile, NOW);
+        let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
+        // A single leading sigil, whichever way TDLib gave it to us.
+        assert_eq!(row("Username").copy.as_deref(), Some("@news"));
+        assert_eq!(
+            row("Invite link").copy.as_deref(),
+            Some("https://t.me/+abc")
+        );
+        assert_eq!(row("About").copy.as_deref(), Some("Daily"));
+        // Counts and types are facts, not identifiers: nothing to copy.
+        assert!(row("Subscribers").copy.is_none());
+        assert!(row("Type").copy.is_none());
+        assert_eq!(
+            row("Username").narration(),
+            "Username, @news, press Enter to copy"
+        );
+        assert_eq!(row("Type").narration(), "Type, Channel");
+        assert_eq!(profile_row_copied(row("Username")), "Username copied");
     }
 
     #[test]

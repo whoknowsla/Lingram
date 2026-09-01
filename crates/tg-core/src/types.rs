@@ -840,9 +840,40 @@ pub struct ChatProfile {
     /// Resolved here for the same reason `can_set_auto_delete` is: the entry
     /// point must not exist where it would only lead to a page of nothing.
     pub can_edit: bool,
+    /// Whether TDLib will list this chat's members
+    /// (`supergroupFullInfo.can_get_members`). A basic group carries its
+    /// members inside its full info and so never consults this; a channel
+    /// that hides them refuses `getSupergroupMembers` outright, and
+    /// `profile::profile_tabs` uses this so the Members tab is absent rather
+    /// than empty.
+    pub can_get_members: bool,
     /// Present only for a secret chat, carrying the state and the key hash
     /// the two devices compare.
     pub secret_chat: Option<SecretChat>,
+}
+
+/// One member of a group or channel, as the profile's Members tab shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMemberEntry {
+    /// Zero when the member is a chat rather than a user — a channel posting
+    /// as itself in its discussion group. Such a member has no private chat
+    /// to open, which is why the id is worth keeping distinguishable.
+    pub user_id: UserId,
+    pub name: String,
+    /// `@username` without the sigil, empty when there is none.
+    pub username: String,
+    pub status: ChatMemberStatus,
+    pub is_bot: bool,
+}
+
+/// One page of `getSupergroupMembers`, or the whole membership of a basic
+/// group, which TDLib hands over in one piece.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMemberPage {
+    pub total_count: i64,
+    pub members: Vec<ChatMemberEntry>,
+    /// True while `getSupergroupMembers` may still have more to give.
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1768,7 +1799,20 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
+    /// Parses content with no knowledge of the message carrying it.
+    ///
+    /// Every service event whose wording depends on the chat goes through
+    /// [`MessageContent::parse_in`] instead; this stays for the callers that
+    /// genuinely have only the content object.
     pub fn parse(v: &Value) -> MessageContent {
+        MessageContent::parse_in(v, false)
+    }
+
+    /// Parses content in the context of the message carrying it.
+    ///
+    /// `is_channel_post` is TDLib's own flag, and it is the only thing that
+    /// separates a channel from a supergroup in `messageSupergroupChatCreate`.
+    pub fn parse_in(v: &Value, is_channel_post: bool) -> MessageContent {
         let type_name = v["@type"].as_str().unwrap_or("");
         let caption = || v["caption"]["text"].as_str().unwrap_or("").to_owned();
         match type_name {
@@ -1821,7 +1865,9 @@ impl MessageContent {
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageUnsupported" => MessageContent::Unsupported,
-            _ if is_service_content(type_name) => MessageContent::Service(service_text(v)),
+            _ if is_service_content(type_name) => {
+                MessageContent::Service(service_text(v, is_channel_post))
+            }
             other => MessageContent::Other {
                 kind: content_kind_label(other).to_owned(),
                 caption: caption(),
@@ -1907,7 +1953,7 @@ fn largest_photo_file(photo: &Value) -> FileRef {
 /// `MessageService.GetText`. Rendered from the constructor plus the few
 /// fields that carry meaning; the sender prefix is added by the narration
 /// layer, so these read as "Ramazan joined the group".
-fn service_text(v: &Value) -> String {
+fn service_text(v: &Value, is_channel_post: bool) -> String {
     let title = v["title"].as_str().unwrap_or("");
     match v["@type"].as_str().unwrap_or("") {
         "messageChatAddMembers" => "added a member".to_owned(),
@@ -1928,11 +1974,18 @@ fn service_text(v: &Value) -> String {
         "messageChatUpgradeTo" | "messageChatUpgradeFrom" => {
             "upgraded the group to a supergroup".to_owned()
         }
+        // Unigram splits these two the same way (`MessageService.cs`
+        // `UpdateBasicGroupChatCreate` / `UpdateSupergroupChatCreate`): a
+        // basic group is always a group, but `messageSupergroupChatCreate`
+        // is the constructor for a *channel* as well as a supergroup, and
+        // only `is_channel_post` tells them apart. Saying "group" for a
+        // channel is what the chat list used to do.
         "messageBasicGroupChatCreate" | "messageSupergroupChatCreate" => {
+            let noun = if is_channel_post { "channel" } else { "group" };
             if title.is_empty() {
-                "created the group".to_owned()
+                format!("created the {noun}")
             } else {
-                format!("created the group {title}")
+                format!("created the {noun} {title}")
             }
         }
         "messagePinMessage" => "pinned a message".to_owned(),
@@ -2349,7 +2402,10 @@ impl Message {
             reply_info: MessageReplyInfo::parse(&v["interaction_info"]["reply_info"]),
             reply_to,
             sending_state,
-            content: MessageContent::parse(&v["content"]),
+            content: MessageContent::parse_in(
+                &v["content"],
+                v["is_channel_post"].as_bool().unwrap_or(false),
+            ),
             is_service: is_service_content(&content_type),
             content_type,
             forward_origin,
@@ -2783,6 +2839,42 @@ mod tests {
     fn unknown_auth_state_is_tolerated() {
         let v = serde_json::json!({"@type": "authorizationStateFuture"});
         assert!(matches!(AuthState::parse(&v), AuthState::Unknown(_)));
+    }
+
+    #[test]
+    fn creating_a_channel_is_not_called_creating_a_group() {
+        // `messageSupergroupChatCreate` is the constructor for a channel too,
+        // and only the message's own `is_channel_post` separates them.
+        let created = serde_json::json!({"@type": "messageSupergroupChatCreate", "title": ""});
+        assert_eq!(
+            MessageContent::parse_in(&created, true),
+            MessageContent::Service("created the channel".into())
+        );
+        assert_eq!(
+            MessageContent::parse_in(&created, false),
+            MessageContent::Service("created the group".into())
+        );
+        // A basic group is never a channel, whatever the flag says.
+        let basic = serde_json::json!({"@type": "messageBasicGroupChatCreate", "title": "Team"});
+        assert_eq!(
+            MessageContent::parse_in(&basic, false),
+            MessageContent::Service("created the group Team".into())
+        );
+    }
+
+    #[test]
+    fn a_channel_post_carries_its_flag_into_the_content() {
+        let message = Message::parse(&serde_json::json!({
+            "id": 4,
+            "chat_id": -100,
+            "date": 1,
+            "is_channel_post": true,
+            "content": {"@type": "messageSupergroupChatCreate", "title": "News"},
+        }));
+        assert_eq!(
+            message.content,
+            MessageContent::Service("created the channel News".into())
+        );
     }
 
     #[test]

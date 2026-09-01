@@ -313,8 +313,13 @@ fn chat_message_search_request(
     secret: bool,
     next: Option<&ChatMessageSearchOffset>,
     limit: i64,
+    filter: Option<crate::profile::MediaFilter>,
 ) -> Value {
     let limit = limit.clamp(1, 100);
+    let filter = match filter {
+        Some(filter) => json!({"@type": filter.td_type()}),
+        None => Value::Null,
+    };
     if secret {
         let offset = match next {
             Some(ChatMessageSearchOffset::Secret(offset)) => offset.as_str(),
@@ -326,7 +331,7 @@ fn chat_message_search_request(
             "query": query,
             "offset": offset,
             "limit": limit,
-            "filter": null,
+            "filter": filter,
         })
     } else {
         let from_message_id = match next {
@@ -342,7 +347,7 @@ fn chat_message_search_request(
             "from_message_id": from_message_id,
             "offset": 0,
             "limit": limit,
-            "filter": null,
+            "filter": filter,
         })
     }
 }
@@ -819,7 +824,7 @@ mod tests {
     fn ordinary_chat_search_uses_tdlibs_message_id_cursor() {
         let next = ChatMessageSearchOffset::MessageId(900);
         assert_eq!(
-            chat_message_search_request(42, None, "needle", false, Some(&next), 500),
+            chat_message_search_request(42, None, "needle", false, Some(&next), 500, None),
             json!({
                 "@type": "searchChatMessages",
                 "chat_id": 42,
@@ -832,6 +837,72 @@ mod tests {
                 "filter": null,
             })
         );
+    }
+
+    #[test]
+    fn a_media_request_carries_the_filter_and_no_query() {
+        // The profile's media list is `searchChatMessages` with a filter —
+        // there is no dedicated TDLib request for shared media.
+        let request = chat_message_search_request(
+            42,
+            None,
+            "",
+            false,
+            None,
+            50,
+            Some(crate::profile::MediaFilter::Audio),
+        );
+        assert_eq!(request["@type"], "searchChatMessages");
+        assert_eq!(request["query"], "");
+        assert_eq!(request["filter"]["@type"], "searchMessagesFilterAudio");
+    }
+
+    #[test]
+    fn a_secret_chat_media_request_keeps_its_own_offset_and_the_filter() {
+        let next = ChatMessageSearchOffset::Secret("cursor".to_owned());
+        let request = chat_message_search_request(
+            7,
+            None,
+            "",
+            true,
+            Some(&next),
+            50,
+            Some(crate::profile::MediaFilter::PhotoAndVideo),
+        );
+        assert_eq!(request["@type"], "searchSecretMessages");
+        assert_eq!(request["offset"], "cursor");
+        assert_eq!(
+            request["filter"]["@type"],
+            "searchMessagesFilterPhotoAndVideo"
+        );
+    }
+
+    #[test]
+    fn shared_media_never_uses_the_secret_search_request() {
+        // TDLib splits these two on the *query*, not on the chat:
+        // `searchSecretMessages` says "If empty, searchChatMessages must be
+        // used instead", and `searchChatMessages` refuses a secret chat only
+        // "with a non-empty query". Shared media is always an empty query,
+        // so `Session::chat_media` passes `secret = false` for every chat and
+        // this is the shape it must produce.
+        let request = chat_message_search_request(
+            -777,
+            None,
+            "",
+            false,
+            None,
+            50,
+            Some(crate::profile::MediaFilter::Video),
+        );
+        assert_eq!(request["@type"], "searchChatMessages");
+        assert_eq!(request["query"], "");
+        assert_eq!(request["filter"]["@type"], "searchMessagesFilterVideo");
+    }
+
+    #[test]
+    fn an_unfiltered_search_still_sends_a_null_filter() {
+        let request = chat_message_search_request(42, None, "needle", false, None, 50, None);
+        assert!(request["filter"].is_null());
     }
 
     #[test]
@@ -849,7 +920,7 @@ mod tests {
         assert_eq!(history["@type"], "getMessageThreadHistory");
         assert_eq!(history["message_id"], 90);
 
-        let search = chat_message_search_request(70, topic, "needle", false, None, 50);
+        let search = chat_message_search_request(70, topic, "needle", false, None, 50, None);
         assert_eq!(search["topic_id"]["@type"], "messageTopicThread");
         assert_eq!(search["topic_id"]["message_thread_id"], 90);
 
@@ -866,7 +937,7 @@ mod tests {
     fn secret_chat_search_preserves_the_opaque_cursor() {
         let next = ChatMessageSearchOffset::Secret("opaque-next".into());
         assert_eq!(
-            chat_message_search_request(7, None, "needle", true, Some(&next), 50),
+            chat_message_search_request(7, None, "needle", true, Some(&next), 50, None),
             json!({
                 "@type": "searchSecretMessages",
                 "chat_id": 7,

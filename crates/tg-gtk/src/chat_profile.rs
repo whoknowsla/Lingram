@@ -1,27 +1,90 @@
 //! Conversation profile/details surface opened from the chat title.
+//!
+//! Unigram's profile is a set of tabs (`ProfileTabsViewModel`) and so is this
+//! one: the facts, who is in the chat, and what has been sent in it. Which
+//! tabs exist is `tg_core::profile::profile_tabs` — a tab that could only
+//! ever say "not available" is a tab stop that costs a keystroke for
+//! nothing, so a channel that hides its members simply has no Members tab.
+//!
+//! Two divergences from Unigram, both deliberate:
+//!
+//! - Unigram gives every media kind its own tab and hides the ones whose
+//!   count is zero, so the tab list changes shape between chats. Here there
+//!   is one Media tab with a filter chooser: the tab list is stable, and the
+//!   kind is a value the user sets rather than a place they have to find.
+//! - Rows that carry an identifier — a username, a phone number, an invite
+//!   link — copy it on Enter. That is the only thing anyone does with them,
+//!   and the row says so in its own name rather than leaving the keyboard
+//!   promise unspoken.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk::prelude::*;
-use tg_core::types::{ChatId, ChatKind, ChatProfile};
+use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
+use tg_core::types::{ChatId, ChatKind, ChatMessageSearchOffset, ChatProfile, MessageId};
 use tg_core::Session;
+use tg_summary::ProfileRow;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
 
+/// How many members or media items one page asks for.
+const PAGE: i64 = 50;
+
+/// The most rows either paged list will ever hold.
+///
+/// AGENTS.md asks for long lists to stay windowed so the accessibility tree
+/// stays bounded, and a channel with a hundred thousand subscribers would
+/// otherwise grow it without limit. A *cap* rather than a sliding window on
+/// purpose: a window that drops rows behind the user would silently remove
+/// something they had already reached, which for a screen reader is worse
+/// than being told the list stops here.
+const MAX_ROWS: usize = 500;
+
+/// A tab's stack-child name paired with the closure that loads it the first
+/// time the tab is reached.
+type Reveal = (&'static str, Rc<dyn Fn()>);
+
+/// A row of a list that pages: either a real entry or the trailing
+/// "Load more" row, which is a row rather than a button so the list stays a
+/// single tab stop.
+/// What activating a row turned out to mean, resolved before the row list is
+/// borrowed again.
+enum Activation {
+    Copy(String, String),
+    Open(MessageId),
+    More,
+}
+
+enum PagedRow {
+    /// A media result, which jumps the conversation to that message.
+    Message(MessageId),
+    /// A member row that carries an identifier worth copying.
+    Copy(String, String),
+    /// Inert: a member with nothing to copy, or an information fact.
+    Inert,
+    More,
+}
+
 /// Opens the chat information window.
+///
+/// `on_open_message` jumps the conversation to a message chosen in the Media
+/// tab, the same way an in-chat search hit does.
 ///
 /// `on_chat_replaced` is forwarded from the group/channel editor: upgrading a
 /// basic group deactivates it and hands back a different chat, and this
 /// window's own `chat_id` dies with it, so the caller has to move the
 /// conversation across.
+#[allow(clippy::too_many_arguments)]
 pub fn present(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
     chat_id: ChatId,
     title: &str,
+    on_open_message: impl Fn(MessageId) + 'static,
     on_chat_replaced: impl Fn(ChatId) + 'static,
     on_close: impl Fn() + 'static,
 ) {
@@ -29,8 +92,8 @@ pub fn present(
         .transient_for(parent)
         .modal(true)
         .title(format!("{title} information"))
-        .default_width(520)
-        .default_height(480)
+        .default_width(560)
+        .default_height(560)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.set_margin_top(12);
@@ -54,50 +117,22 @@ pub fn present(
     status.set_accessible_role(gtk::AccessibleRole::Status);
     root.append(&status);
 
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::Single)
-        .build();
-    list.update_property(&[
-        gtk::accessible::Property::Label("Chat information"),
-        gtk::accessible::Property::Description("Use Up and Down to read each detail."),
-    ]);
-    let scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .child(&list)
-        .build();
-    root.append(&scroller);
-    // Secret-chat controls, revealed only once the profile says it is one.
-    // A hidden widget must never be a tab stop, so they start invisible and
-    // `make_single_tab_stop` below is given the visible one at press time.
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    actions.set_halign(gtk::Align::End);
-    actions.set_visible(false);
-    let timer_button = gtk::Button::builder()
-        .label("Self-destruct timer\u{2026}")
+    // `adw::ViewStack` + `ViewSwitcher` is what gives assistive technology a
+    // real `tab list` / `tab`, the same pairing the main window's Chats and
+    // Settings tabs use. The switcher stays hidden until the profile has
+    // loaded, because until then nobody knows which tabs exist.
+    let tabs = adw::ViewStack::new();
+    tabs.set_vexpand(true);
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&tabs)
+        .policy(adw::ViewSwitcherPolicy::Wide)
         .visible(false)
         .build();
-    timer_button.update_property(&[gtk::accessible::Property::Description(
-        "Chooses how long after sending a message disappears from both devices",
-    )]);
-    let key_button = gtk::Button::builder()
-        .label("Encryption key\u{2026}")
-        .visible(false)
-        .build();
-    key_button.update_property(&[gtk::accessible::Property::Description(
-        "Shows the key fingerprint to compare with the other person's device",
-    )]);
-    // Where Unigram puts it too: editing a group or channel is reached from
-    // its profile, not from the chat list (`ProfilePage` -> `SupergroupEditPage`).
-    // Absent unless this account may change something.
-    let edit_button = gtk::Button::builder()
-        .label("Edit\u{2026}")
-        .visible(false)
-        .build();
-    actions.append(&edit_button);
-    actions.append(&timer_button);
-    actions.append(&key_button);
-    root.append(&actions);
+    let switcher_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    switcher_bar.set_halign(gtk::Align::Center);
+    switcher_bar.append(&switcher);
+    root.append(&switcher_bar);
+    root.append(&tabs);
 
     let close = gtk::Button::builder()
         .label("Close")
@@ -128,12 +163,288 @@ pub fn present(
         }
     ));
     window.add_controller(keys);
+    window.connect_close_request(move |_| {
+        on_close();
+        glib::Propagation::Proceed
+    });
+    window.present();
+
+    let session = Arc::clone(session);
+    let announcer = announcer.clone();
+    let on_chat_replaced: Rc<dyn Fn(ChatId)> = Rc::new(on_chat_replaced);
+    let on_open_message: Rc<dyn Fn(MessageId)> = Rc::new(on_open_message);
+    glib::spawn_future_local(async move {
+        match session.chat_profile(chat_id).await {
+            Ok(profile) => {
+                let is_channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+                // A page loads when its tab is first reached. `reveal` is
+                // that trigger, keyed by the stack child name.
+                let mut reveals: Vec<Reveal> = Vec::new();
+                for tab in profile_tabs(&profile) {
+                    let name = tg_summary::profile_tab_label(tab, is_channel);
+                    let page = match tab {
+                        ProfileTab::Information => information_page(
+                            &session,
+                            &announcer,
+                            &window,
+                            &switcher,
+                            &close,
+                            chat_id,
+                            &profile,
+                            Rc::clone(&on_chat_replaced),
+                        ),
+                        ProfileTab::Members => {
+                            let (page, reveal) = members_page(
+                                &session, &announcer, &switcher, &close, chat_id, is_channel,
+                            );
+                            reveals.push((tab_id(tab), reveal));
+                            page
+                        }
+                        ProfileTab::Media => {
+                            let (page, reveal) = media_page(
+                                &session,
+                                &announcer,
+                                &switcher,
+                                &close,
+                                &window,
+                                chat_id,
+                                Rc::clone(&on_open_message),
+                            );
+                            reveals.push((tab_id(tab), reveal));
+                            page
+                        }
+                    };
+                    tabs.add_titled(&page, Some(tab_id(tab)), name);
+                }
+                tabs.connect_visible_child_notify(move |tabs| {
+                    let Some(name) = tabs.visible_child_name() else {
+                        return;
+                    };
+                    if let Some((_, reveal)) = reveals.iter().find(|(id, _)| *id == name) {
+                        reveal();
+                    }
+                });
+                switcher.set_visible(true);
+                status.set_label("Chat information loaded");
+                // Start on the facts, and put focus in them rather than on
+                // the switcher: the details are what the window was opened
+                // for, and the tabs are one Shift+Tab away.
+                if let Some(page) = tabs.child_by_name(tab_id(ProfileTab::Information)) {
+                    tabs.set_visible_child(&page);
+                }
+                focus_page(&tabs);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "loading chat profile failed");
+                status.set_label("Chat information could not be loaded");
+                announcer.announce(
+                    Class::Urgent,
+                    &format!("Chat information could not be loaded: {error}"),
+                );
+                close.grab_focus();
+            }
+        }
+    });
+}
+
+fn tab_id(tab: ProfileTab) -> &'static str {
+    match tab {
+        ProfileTab::Information => "information",
+        ProfileTab::Members => "members",
+        ProfileTab::Media => "media",
+    }
+}
+
+/// Puts focus on the visible page's list, so a tab switch lands somewhere
+/// that can be read rather than on the page container.
+fn focus_page(tabs: &adw::ViewStack) {
+    let Some(page) = tabs.visible_child() else {
+        return;
+    };
+    if let Some(list) = find_list(&page) {
+        focus::focus_list(&list);
+    } else {
+        page.child_focus(gtk::DirectionType::TabForward);
+    }
+}
+
+fn find_list(widget: &gtk::Widget) -> Option<gtk::ListBox> {
+    if let Ok(list) = widget.clone().downcast::<gtk::ListBox>() {
+        return Some(list);
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(list) = find_list(&node) {
+            return Some(list);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
+/// Builds a list that is one tab stop and swallows Left/Right.
+fn paged_list(label: &str, description: &str) -> (gtk::ListBox, gtk::ScrolledWindow) {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label(label),
+        gtk::accessible::Property::Description(description),
+    ]);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&list)
+        .build();
     focus::ignore_horizontal_arrows(&list);
+    (list, scroller)
+}
+
+/// One row: a single accessible node whose name is the whole sentence, with
+/// the visible label marked `Presentation` so it is not read twice.
+fn append_row(
+    list: &gtk::ListBox,
+    visible: &str,
+    narration: &str,
+    activatable: bool,
+) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(visible)
+        .xalign(0.0)
+        .wrap(true)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(12)
+        .margin_end(12)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let row = gtk::ListBoxRow::builder()
+        .child(&label)
+        .activatable(activatable)
+        .build();
+    row.update_property(&[gtk::accessible::Property::Label(narration)]);
+    list.append(&row);
+    row
+}
+
+/// Removes the trailing "Load more" row, if there is one, so the next page
+/// can be appended after the rows it already has.
+fn take_more_row(
+    list: &gtk::ListBox,
+    rows: &Rc<RefCell<Vec<PagedRow>>>,
+    more_row: &Rc<RefCell<Option<gtk::ListBoxRow>>>,
+) {
+    if let Some(row) = more_row.borrow_mut().take() {
+        list.remove(&row);
+        if matches!(rows.borrow().last(), Some(PagedRow::More)) {
+            rows.borrow_mut().pop();
+        }
+    }
+}
+
+/// A page's own live region. It sits inside the page, so it is out of the
+/// accessibility tree while that page is not the visible stack child and
+/// cannot speak about a tab the user is not on.
+fn page_status(page: &gtk::Box) -> gtk::Label {
+    let status = gtk::Label::builder()
+        .label("Loading\u{2026}")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    page.append(&status);
+    status
+}
+
+fn clear_list(list: &gtk::ListBox) {
+    while let Some(row) = list.row_at_index(0) {
+        list.remove(&row);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Information
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn information_page(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    switcher: &adw::ViewSwitcher,
+    close: &gtk::Button,
+    chat_id: ChatId,
+    profile: &ChatProfile,
+    on_chat_replaced: Rc<dyn Fn(ChatId)>,
+) -> gtk::Widget {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let (list, scroller) = paged_list(
+        "Chat information",
+        "Use Up and Down to read each detail. Enter copies a username, phone number or link.",
+    );
+    page.append(&scroller);
+
+    let rows: Rc<Vec<ProfileRow>> = Rc::new(tg_summary::chat_profile_rows(profile, now_unix()));
+    for row in rows.iter() {
+        append_row(
+            &list,
+            &format!("{}: {}", row.name, row.value),
+            &row.narration(),
+            row.copy.is_some(),
+        );
+    }
+    {
+        let rows = Rc::clone(&rows);
+        let announcer = announcer.clone();
+        list.connect_row_activated(move |list, row| {
+            let Some(entry) = rows.get(row.index().max(0) as usize) else {
+                return;
+            };
+            let Some(text) = entry.copy.as_ref() else {
+                return;
+            };
+            list.clipboard().set_text(text);
+            // `Info`, not `Chatter`: a clipboard write changes nothing the
+            // user can perceive any other way, and `Chatter` is silent at
+            // the default verbosity tier — which would make Enter on this
+            // row indistinguishable from Enter on a row that does nothing.
+            // The invite-link copies in `chat_edit` and `group_calls` make
+            // the same call.
+            announcer.announce(Class::Info, &tg_summary::profile_row_copied(entry));
+        });
+    }
+
+    // Secret-chat and editing controls. A hidden widget must never be a tab
+    // stop, so the Tab neighbour is resolved at press time.
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    actions.set_halign(gtk::Align::End);
+    actions.set_visible(false);
+    let timer_button = gtk::Button::builder()
+        .label("Self-destruct timer\u{2026}")
+        .visible(false)
+        .build();
+    timer_button.update_property(&[gtk::accessible::Property::Description(
+        "Chooses how long after sending a message disappears from both devices",
+    )]);
+    let key_button = gtk::Button::builder()
+        .label("Encryption key\u{2026}")
+        .visible(false)
+        .build();
+    key_button.update_property(&[gtk::accessible::Property::Description(
+        "Shows the key fingerprint to compare with the other person's device",
+    )]);
+    let edit_button = gtk::Button::builder()
+        .label("Edit\u{2026}")
+        .visible(false)
+        .build();
+    actions.append(&edit_button);
+    actions.append(&timer_button);
+    actions.append(&key_button);
+    page.append(&actions);
+
     focus::make_single_tab_stop(
         &list,
         {
-            // Never aim a tab stop at a hidden widget: the secret-chat
-            // buttons only exist once the profile turns out to be one.
             let close = close.clone();
             let edit_button = edit_button.clone();
             let timer_button = timer_button.clone();
@@ -150,141 +461,503 @@ pub fn present(
                 })
             }
         },
-        || None,
+        {
+            let switcher = switcher.clone();
+            move || Some(switcher.clone().upcast())
+        },
     );
-    window.connect_close_request(move |_| {
-        on_close();
-        glib::Propagation::Proceed
-    });
-    window.present();
-    heading.grab_focus();
 
-    let session = Arc::clone(session);
-    let announcer = announcer.clone();
-    let on_chat_replaced = Rc::new(on_chat_replaced);
-    glib::spawn_future_local(async move {
-        match session.chat_profile(chat_id).await {
-            Ok(profile) => {
-                render(&list, &status, &profile);
-                // The encryption key exists only in a secret chat; the timer
-                // exists in any chat this account may set one in, and turning
-                // an existing one off is the "Off" entry in the same list.
-                if let Some(secret) = profile.secret_chat.clone() {
-                    key_button.set_visible(true);
-                    let name = profile.title.clone();
-                    let announcer_key = announcer.clone();
-                    let window_key = window.clone();
-                    key_button.connect_clicked(move |_| {
-                        crate::secret::present_encryption_key(
-                            &announcer_key,
-                            &window_key,
-                            &name,
-                            &secret,
-                            || {},
-                        );
-                    });
-                }
-                if profile.can_set_auto_delete {
-                    timer_button.set_visible(true);
-                    if profile.secret_chat.is_none() {
-                        timer_button.set_label("Auto-delete messages\u{2026}");
-                        timer_button.update_property(&[gtk::accessible::Property::Description(
-                            "Chooses how long after sending a message is deleted for everyone, \
-                             or turns an existing timer off",
-                        )]);
-                    }
-                    let session_timer = Arc::clone(&session);
-                    let announcer_timer = announcer.clone();
-                    let window_timer = window.clone();
-                    let kind = profile.kind;
-                    let seconds = profile.message_auto_delete_time;
-                    timer_button.connect_clicked(move |_| {
-                        crate::secret::present_self_destruct_timer(
-                            &session_timer,
-                            &announcer_timer,
-                            &window_timer,
-                            chat_id,
-                            kind,
-                            seconds,
-                            || {},
-                        );
-                    });
-                }
-                if profile.can_edit {
-                    let is_channel =
-                        matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
-                    let label = tg_summary::chat_edit_title(is_channel);
-                    edit_button.set_label(label);
-                    edit_button.update_property(&[
-                        gtk::accessible::Property::Label(label),
-                        gtk::accessible::Property::Description(
-                            "Opens the name, description, type, permissions and history \
-                             settings of this chat",
-                        ),
-                    ]);
-                    edit_button.set_visible(true);
-                    let session_edit = Arc::clone(&session);
-                    let announcer_edit = announcer.clone();
-                    let window_edit = window.clone();
-                    let replaced = Rc::clone(&on_chat_replaced);
-                    edit_button.connect_clicked(move |_| {
-                        let window_edit = window_edit.clone();
-                        let replaced = Rc::clone(&replaced);
-                        crate::chat_edit::present(
-                            &session_edit,
-                            &announcer_edit,
-                            &window_edit.clone(),
-                            chat_id,
-                            move |new_chat_id| {
-                                // This window is about a chat that no longer
-                                // exists; closing it is the only honest
-                                // outcome, and the caller reopens the new one.
-                                window_edit.close();
-                                replaced(new_chat_id);
-                            },
-                            || {},
-                        );
-                    });
-                }
-                actions.set_visible(
-                    edit_button.is_visible()
-                        || timer_button.is_visible()
-                        || key_button.is_visible(),
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%error, "loading chat profile failed");
-                status.set_label("Chat information could not be loaded");
-                announcer.announce(
-                    Class::Urgent,
-                    &format!("Chat information could not be loaded: {error}"),
-                );
-                close.grab_focus();
-            }
+    if let Some(secret) = profile.secret_chat.clone() {
+        key_button.set_visible(true);
+        let name = profile.title.clone();
+        let announcer_key = announcer.clone();
+        // Weak: the window owns this button, so a strong reference here
+        // would keep the whole window alive after it closes.
+        let window_key = window.downgrade();
+        key_button.connect_clicked(move |_| {
+            let Some(window_key) = window_key.upgrade() else {
+                return;
+            };
+            crate::secret::present_encryption_key(
+                &announcer_key,
+                &window_key,
+                &name,
+                &secret,
+                || {},
+            );
+        });
+    }
+    if profile.can_set_auto_delete {
+        timer_button.set_visible(true);
+        if profile.secret_chat.is_none() {
+            timer_button.set_label("Auto-delete messages\u{2026}");
+            timer_button.update_property(&[gtk::accessible::Property::Description(
+                "Chooses how long after sending a message is deleted for everyone, \
+                 or turns an existing timer off",
+            )]);
         }
-    });
+        let session_timer = Arc::clone(session);
+        let announcer_timer = announcer.clone();
+        let window_timer = window.downgrade();
+        let kind = profile.kind;
+        let seconds = profile.message_auto_delete_time;
+        timer_button.connect_clicked(move |_| {
+            let Some(window_timer) = window_timer.upgrade() else {
+                return;
+            };
+            crate::secret::present_self_destruct_timer(
+                &session_timer,
+                &announcer_timer,
+                &window_timer,
+                chat_id,
+                kind,
+                seconds,
+                || {},
+            );
+        });
+    }
+    if profile.can_edit {
+        let is_channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+        let label = tg_summary::chat_edit_title(is_channel);
+        edit_button.set_label(label);
+        edit_button.update_property(&[
+            gtk::accessible::Property::Label(label),
+            gtk::accessible::Property::Description(
+                "Opens the name, description, type, permissions and history settings of this chat",
+            ),
+        ]);
+        edit_button.set_visible(true);
+        let session_edit = Arc::clone(session);
+        let announcer_edit = announcer.clone();
+        let window_edit = window.downgrade();
+        edit_button.connect_clicked(move |_| {
+            let Some(window_edit) = window_edit.upgrade() else {
+                return;
+            };
+            let replaced = Rc::clone(&on_chat_replaced);
+            crate::chat_edit::present(
+                &session_edit,
+                &announcer_edit,
+                &window_edit.clone(),
+                chat_id,
+                move |new_chat_id| {
+                    // This window is about a chat that no longer exists;
+                    // closing it is the only honest outcome, and the caller
+                    // reopens the new one.
+                    window_edit.close();
+                    replaced(new_chat_id);
+                },
+                || {},
+            );
+        });
+    }
+    actions.set_visible(
+        edit_button.is_visible() || timer_button.is_visible() || key_button.is_visible(),
+    );
+    page.upcast()
 }
 
-fn render(list: &gtk::ListBox, status: &gtk::Label, profile: &ChatProfile) {
-    let rows = tg_summary::chat_profile_rows(profile, now_unix());
-    for (name, value) in rows {
-        let narration = format!("{name}, {value}");
-        let visual = gtk::Label::builder()
-            .label(format!("{name}: {value}"))
-            .xalign(0.0)
-            .wrap(true)
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(12)
-            .margin_end(12)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
-        let row = gtk::ListBoxRow::builder().child(&visual).build();
-        row.update_property(&[gtk::accessible::Property::Label(&narration)]);
-        list.append(&row);
+// ---------------------------------------------------------------------------
+// Members
+// ---------------------------------------------------------------------------
+
+fn members_page(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    switcher: &adw::ViewSwitcher,
+    close: &gtk::Button,
+    chat_id: ChatId,
+    is_channel: bool,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    // Its own `Status`, not the window's: two tabs writing to one status
+    // means whichever request finished last describes a page the user is not
+    // looking at, and a `Status` change is spoken.
+    let status = page_status(&page);
+    let (list, scroller) = paged_list(
+        if is_channel { "Subscribers" } else { "Members" },
+        "Use Up and Down to read each person. Enter copies a username. \
+         A final Load more row fetches the next page.",
+    );
+    page.append(&scroller);
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let close = close.clone();
+            move || Some(close.clone().upcast())
+        },
+        {
+            let switcher = switcher.clone();
+            move || Some(switcher.clone().upcast())
+        },
+    );
+
+    let rows: Rc<RefCell<Vec<PagedRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let more_row: Rc<RefCell<Option<gtk::ListBoxRow>>> = Rc::new(RefCell::new(None));
+    let loaded = Rc::new(Cell::new(0i64));
+    let loading = Rc::new(Cell::new(false));
+
+    // Weak, and deliberately so: the list owns the row-activated handler,
+    // the handler owns this closure, and a strong list here would close that
+    // ring and leak the whole page every time the window is opened.
+    let list_weak = list.downgrade();
+    let load = Rc::new({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let status = status.clone();
+        let list_weak = list_weak.clone();
+        let rows = Rc::clone(&rows);
+        let more_row = Rc::clone(&more_row);
+        let loaded = Rc::clone(&loaded);
+        let loading = Rc::clone(&loading);
+        move || {
+            if loading.get() {
+                return;
+            }
+            let Some(list) = list_weak.upgrade() else {
+                return;
+            };
+            loading.set(true);
+            let session = Arc::clone(&session);
+            let announcer = announcer.clone();
+            let status = status.clone();
+            let rows = Rc::clone(&rows);
+            let more_row = Rc::clone(&more_row);
+            let loaded = Rc::clone(&loaded);
+            let loading = Rc::clone(&loading);
+            glib::spawn_future_local(async move {
+                let offset = loaded.get();
+                let result = session.chat_members(chat_id, offset, PAGE).await;
+                loading.set(false);
+                match result {
+                    Ok(page) => {
+                        // The trailing "Load more" row is dropped only once
+                        // there is a page to put after it. Removing it before
+                        // the request is answered strands the list on a
+                        // transient failure: the cursor is still valid but
+                        // nothing on screen can ask for the next page again.
+                        take_more_row(&list, &rows, &more_row);
+                        for member in &page.members {
+                            let narration = tg_summary::chat_member_label(member);
+                            let copyable = (!member.username.is_empty())
+                                .then(|| format!("@{}", member.username.trim_start_matches('@')));
+                            let spoken = match &copyable {
+                                Some(_) => format!("{narration}, press Enter to copy username"),
+                                None => narration.clone(),
+                            };
+                            append_row(&list, &narration, &spoken, copyable.is_some());
+                            rows.borrow_mut().push(match copyable {
+                                Some(text) => PagedRow::Copy("Username".to_owned(), text),
+                                None => PagedRow::Inert,
+                            });
+                        }
+                        loaded.set(offset + page.members.len() as i64);
+                        let shown = loaded.get() as usize;
+                        let capped = shown >= MAX_ROWS;
+                        if page.has_more && !capped {
+                            *more_row.borrow_mut() =
+                                Some(append_row(&list, "Load more", "Load more", true));
+                            rows.borrow_mut().push(PagedRow::More);
+                        }
+                        let summary =
+                            tg_summary::chat_member_summary(shown, page.total_count, is_channel);
+                        // Setting the `Status` once, not twice: it is a live
+                        // region, and two writes in a row are two
+                        // announcements of the same thing.
+                        status.set_label(&if capped && page.has_more {
+                            format!("{summary}. This is as far as the list goes")
+                        } else {
+                            summary
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "loading chat members failed");
+                        status.set_label("Members could not be loaded");
+                        announcer.announce(
+                            Class::Urgent,
+                            &format!("Members could not be loaded: {error}"),
+                        );
+                    }
+                }
+            });
+        }
+    });
+
+    {
+        let rows = Rc::clone(&rows);
+        let announcer = announcer.clone();
+        let load = Rc::clone(&load);
+        list.connect_row_activated(move |list, row| {
+            // The borrow is released before anything is done about it:
+            // `load` writes to the same `RefCell`, and holding a read borrow
+            // across the call is a panic waiting for a scheduling change.
+            let index = row.index().max(0) as usize;
+            let action = {
+                let rows = rows.borrow();
+                match rows.get(index) {
+                    Some(PagedRow::Copy(name, text)) => {
+                        Some(Activation::Copy(name.clone(), text.clone()))
+                    }
+                    Some(PagedRow::More) => Some(Activation::More),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Activation::Copy(name, text)) => {
+                    list.clipboard().set_text(&text);
+                    announcer.announce(Class::Info, &format!("{name} copied"));
+                }
+                Some(Activation::More) => load(),
+                _ => {}
+            }
+        });
     }
-    status.set_label("Chat information loaded");
-    focus::focus_list(list);
+    // Loaded when the tab is first reached, not when the window opens: the
+    // profile is usually opened for the facts, and a request nobody asked
+    // for is a request nobody should pay for.
+    let started = Cell::new(false);
+    let reveal: Rc<dyn Fn()> = Rc::new(move || {
+        if !started.replace(true) {
+            load();
+        }
+    });
+    (page.upcast(), reveal)
+}
+
+// ---------------------------------------------------------------------------
+// Media
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn media_page(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    switcher: &adw::ViewSwitcher,
+    close: &gtk::Button,
+    window: &gtk::Window,
+    chat_id: ChatId,
+    on_open_message: Rc<dyn Fn(MessageId)>,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let status = page_status(&page);
+
+    // A `GtkDropDown` renames itself after its selected item, so a `Label`
+    // property never survives; the name comes from a real label through the
+    // `labelled-by` relation.
+    let labels: Vec<&str> = MediaFilter::ALL
+        .iter()
+        .map(|filter| tg_summary::media_filter_label(*filter))
+        .collect();
+    let chooser = gtk::DropDown::builder()
+        .model(&gtk::StringList::new(&labels))
+        .selected(0)
+        .build();
+    // Not `Presentation`: that role removes the node from the accessibility
+    // tree entirely, and the `labelled-by` below would then name the
+    // drop-down after something that is not there. `settings::choice_row`
+    // and `chat_create::labelled` both point the relation at a real label
+    // for the same reason.
+    let caption = gtk::Label::builder().label("Show").xalign(0.0).build();
+    chooser.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        caption.upcast_ref()
+    ])]);
+    chooser.update_property(&[gtk::accessible::Property::Description(
+        "Chooses which kind of shared media is listed",
+    )]);
+    let chooser_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    chooser_row.append(&caption);
+    chooser_row.append(&chooser);
+    page.append(&chooser_row);
+
+    let (list, scroller) = paged_list(
+        "Shared media",
+        "Use Up and Down to read each item, then Enter to open it in the conversation. \
+         A final Load more row fetches older items.",
+    );
+    page.append(&scroller);
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let close = close.clone();
+            move || Some(close.clone().upcast())
+        },
+        {
+            let chooser = chooser.clone();
+            move || Some(chooser.clone().upcast())
+        },
+    );
+    focus::make_single_tab_stop(
+        &chooser,
+        {
+            let list = list.clone();
+            let close = close.clone();
+            // Never aim a tab stop at an empty list. `focus::list_focus_widget`
+            // falls back to the `ListBox` itself when it has no rows, and
+            // focusing the box rather than a row is exactly what the project
+            // forbids: there is no cursor row, so the arrows have nothing to
+            // move from. A filter with no matches — or one still loading —
+            // therefore hands Tab straight to Close.
+            move || {
+                Some(match list.row_at_index(0) {
+                    Some(_) => focus::list_focus_widget(&list),
+                    None => close.clone().upcast(),
+                })
+            }
+        },
+        {
+            let switcher = switcher.clone();
+            move || Some(switcher.clone().upcast())
+        },
+    );
+
+    let rows: Rc<RefCell<Vec<PagedRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let more_row: Rc<RefCell<Option<gtk::ListBoxRow>>> = Rc::new(RefCell::new(None));
+    let next: Rc<RefCell<Option<ChatMessageSearchOffset>>> = Rc::new(RefCell::new(None));
+    let shown = Rc::new(Cell::new(0usize));
+    let loading = Rc::new(Cell::new(false));
+    // A drop-down changes value as the arrows move through it, so reaching
+    // the eighth filter issues eight requests. The stamp makes a slow answer
+    // for a filter the user has already left unable to overwrite the one on
+    // screen — the same rule `chat_edit`'s username check follows.
+    let generation = Rc::new(Cell::new(0u64));
+
+    // Weak for the same reason as the members list: the chooser and the list
+    // both own handlers that own this closure.
+    let list_weak = list.downgrade();
+    let chooser_weak = chooser.downgrade();
+    let load = Rc::new({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let status = status.clone();
+        let list_weak = list_weak.clone();
+        let chooser_weak = chooser_weak.clone();
+        let rows = Rc::clone(&rows);
+        let more_row = Rc::clone(&more_row);
+        let next = Rc::clone(&next);
+        let shown = Rc::clone(&shown);
+        let loading = Rc::clone(&loading);
+        let generation = Rc::clone(&generation);
+        move |restart: bool| {
+            let (Some(list), Some(chooser)) = (list_weak.upgrade(), chooser_weak.upgrade()) else {
+                return;
+            };
+            if restart {
+                generation.set(generation.get() + 1);
+                clear_list(&list);
+                rows.borrow_mut().clear();
+                *more_row.borrow_mut() = None;
+                *next.borrow_mut() = None;
+                shown.set(0);
+            } else if loading.get() {
+                return;
+            }
+            let stamp = generation.get();
+            let filter = MediaFilter::from_index(chooser.selected() as usize);
+            loading.set(true);
+            let session = Arc::clone(&session);
+            let announcer = announcer.clone();
+            let status = status.clone();
+            let rows = Rc::clone(&rows);
+            let more_row = Rc::clone(&more_row);
+            let next = Rc::clone(&next);
+            let shown = Rc::clone(&shown);
+            let loading = Rc::clone(&loading);
+            let generation = Rc::clone(&generation);
+            glib::spawn_future_local(async move {
+                let cursor = next.borrow().clone();
+                let result = session
+                    .chat_media(chat_id, filter, cursor.as_ref(), PAGE)
+                    .await;
+                if generation.get() != stamp {
+                    // The user moved on; this answer is about a filter that
+                    // is no longer on screen.
+                    return;
+                }
+                loading.set(false);
+                match result {
+                    Ok(page) => {
+                        // Only once the page has arrived: see the members
+                        // loader for why.
+                        take_more_row(&list, &rows, &more_row);
+                        let now = now_unix();
+                        for message in &page.messages {
+                            let sender = session.store.sender_name(message);
+                            let narration =
+                                tg_summary::message_search_result_label(message, &sender, now);
+                            append_row(&list, &narration, &narration, true);
+                            rows.borrow_mut().push(PagedRow::Message(message.id));
+                        }
+                        shown.set(shown.get() + page.messages.len());
+                        *next.borrow_mut() = page.next;
+                        let capped = shown.get() >= MAX_ROWS;
+                        let more = next.borrow().is_some() && !page.messages.is_empty();
+                        if more && !capped {
+                            *more_row.borrow_mut() =
+                                Some(append_row(&list, "Load more", "Load more", true));
+                            rows.borrow_mut().push(PagedRow::More);
+                        }
+                        let summary =
+                            tg_summary::media_result_summary(filter, shown.get(), page.total_count);
+                        status.set_label(&if capped && more {
+                            format!("{summary}. This is as far as the list goes")
+                        } else {
+                            summary
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "loading shared media failed");
+                        status.set_label("Shared media could not be loaded");
+                        announcer.announce(
+                            Class::Urgent,
+                            &format!("Shared media could not be loaded: {error}"),
+                        );
+                    }
+                }
+            });
+        }
+    });
+
+    {
+        let load = Rc::clone(&load);
+        chooser.connect_selected_notify(move |_| load(true));
+    }
+    {
+        let rows = Rc::clone(&rows);
+        let load = Rc::clone(&load);
+        // Weak: the window owns this page, which owns the list, which owns
+        // this handler.
+        let window = window.downgrade();
+        list.connect_row_activated(move |_, row| {
+            let index = row.index().max(0) as usize;
+            let action = {
+                let rows = rows.borrow();
+                match rows.get(index) {
+                    Some(PagedRow::Message(id)) => Some(Activation::Open(*id)),
+                    Some(PagedRow::More) => Some(Activation::More),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Activation::Open(message_id)) => {
+                    // The conversation is behind this window; jumping to a
+                    // message means going back to it.
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                    on_open_message(message_id);
+                }
+                Some(Activation::More) => load(false),
+                _ => {}
+            }
+        });
+    }
+    let started = Cell::new(false);
+    let reveal: Rc<dyn Fn()> = Rc::new(move || {
+        if !started.replace(true) {
+            load(true);
+        }
+    });
+    (page.upcast(), reveal)
 }
 
 fn now_unix() -> i64 {

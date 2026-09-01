@@ -296,13 +296,18 @@ fn set_members_label(button: &gtk::Button, count: usize) {
     button.update_property(&[
         gtk::accessible::Property::Label(&label),
         gtk::accessible::Property::Description(
-            "Opens the contact list. A group can also be created with nobody in it.",
+            "Opens the list of people you have talked with and your contacts. \
+             A group can also be created with nobody in it.",
         ),
     ]);
 }
 
-/// The contact list as check boxes: one accessible node per row, Space ticks
+/// The people list as check boxes: one accessible node per row, Space ticks
 /// it, Enter is not overloaded.
+///
+/// The list is `tg_core::people::member_candidates` — conversations first,
+/// then contacts — rather than the address book alone, because an account
+/// with no contacts still has people it talks to.
 fn pick_members(
     session: &Arc<Session>,
     announcer: &Announcer,
@@ -314,16 +319,18 @@ fn pick_members(
     let announcer = announcer.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
-        let contacts = match session.contacts().await {
-            Ok(contacts) => contacts,
-            Err(error) => {
-                announcer.announce(
-                    Class::Urgent,
-                    &format!("Your contacts could not be loaded: {error}"),
-                );
-                Vec::new()
-            }
-        };
+        let (candidates, contacts_error) = session.member_candidates().await;
+        if let Some(error) = contacts_error {
+            // The conversation list still stands, so this is a partial
+            // failure, not an empty picker — say which.
+            announcer.announce(
+                Class::Urgent,
+                &format!(
+                    "Your contacts could not be loaded: {error}. \
+                     People you have talked with are still listed."
+                ),
+            );
+        }
         let window = gtk::Window::builder()
             .transient_for(&parent)
             .modal(true)
@@ -341,28 +348,25 @@ fn pick_members(
             .selection_mode(gtk::SelectionMode::None)
             .build();
         list.update_property(&[
-            gtk::accessible::Property::Label("Contacts"),
+            gtk::accessible::Property::Label("People"),
             gtk::accessible::Property::Description("Space adds or removes a person."),
         ]);
         let checks: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>> =
             Rc::new(RefCell::new(Vec::new()));
-        for user in &contacts {
-            let name = user.full_name();
-            let name = if name.trim().is_empty() {
-                format!("User {}", user.id)
-            } else {
-                name
-            };
+        for candidate in &candidates {
+            // The check box is the row's only node, so its label has to carry
+            // everything that tells two people apart.
+            let label = candidate.label();
             let check = gtk::CheckButton::builder()
-                .label(&name)
-                .active(selected.contains(&user.id))
+                .label(&label)
+                .active(selected.contains(&candidate.user_id))
                 .build();
             let row = gtk::ListBoxRow::builder()
                 .child(&check)
                 .activatable(false)
                 .build();
             list.append(&row);
-            checks.borrow_mut().push((user.id, check));
+            checks.borrow_mut().push((candidate.user_id, check));
         }
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -370,9 +374,10 @@ fn pick_members(
             .vexpand(true)
             .build();
         root.append(&scroller);
-        if contacts.is_empty() {
+        if candidates.is_empty() {
             root.append(&gtk::Label::new(Some(
-                "You have no contacts to add. The group can be created empty.",
+                "There is nobody to add yet. The group can be created empty, \
+                 and people can be added once you have talked with them.",
             )));
         }
 

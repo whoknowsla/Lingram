@@ -849,7 +849,6 @@ impl Coordinator {
             let settings = self.inner.prefs.get();
             let window = CallWindow::new(
                 &self.inner.application,
-                &self.inner.parent,
                 &title,
                 is_video,
                 &inventory,
@@ -1164,7 +1163,6 @@ impl CallWindow {
     #[allow(clippy::too_many_arguments)]
     fn new(
         application: &adw::Application,
-        parent: &gtk::Window,
         title: &str,
         is_video: bool,
         inventory: &DeviceInventory,
@@ -1173,9 +1171,15 @@ impl CallWindow {
         camera_preference: &DevicePreference,
         coordinator: Weak<Coordinator>,
     ) -> Self {
+        // Deliberately **not** `transient_for` the main window. A transient
+        // window is a dialog as far as the window manager is concerned: it
+        // is kept above its parent and most desktops leave it out of the
+        // Alt+Tab list, so the only way back to it was Ctrl+Shift+C and the
+        // only way past it was to move it. A call is a window, not a mode —
+        // messaging during one is ordinary use — so it has to be an ordinary
+        // top-level window that Alt+Tab reaches like any other.
         let window = adw::ApplicationWindow::builder()
             .application(application)
-            .transient_for(parent)
             .title(format!("Call with {title}"))
             .default_width(if is_video { 760 } else { 420 })
             .default_height(if is_video { 600 } else { 380 })
@@ -1582,10 +1586,13 @@ pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType
 ///
 /// A call runs in its own window precisely so the rest of the app stays
 /// usable during it, which means the keyboard has to be able to go both ways.
-/// Escape leaves the call window; this comes back to it. It is needed because
-/// the conversation header deliberately shows no call control while a call is
-/// running (`tg_core::call::call_controls`), so there is nothing there to
-///activate.
+/// Escape leaves the call window; this comes back to it.
+///
+/// The call window is an ordinary top-level window, so Alt+Tab reaches it
+/// like any other and this shortcut is a convenience rather than the only
+/// way in. It is still worth having: the conversation header deliberately
+/// shows no call control while a call is running
+/// (`tg_core::call::call_controls`), so there is nothing there to activate.
 pub(crate) fn is_call_window_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
     matches!(key, gtk::gdk::Key::c | gtk::gdk::Key::C) && state.contains(modifiers)
@@ -1625,7 +1632,8 @@ pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer)
     parent.present();
     announcer.announce(
         Class::Info,
-        "Lingram. The call is still running in its own window; Control Shift C returns to it",
+        "Lingram. The call is still running in its own window; Alt Tab or Control Shift C \
+         returns to it",
     );
 }
 

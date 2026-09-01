@@ -551,7 +551,12 @@ impl Reducer {
                     message_id,
                     |cached| {
                         if ty == "updateMessageContent" {
-                            cached.content = MessageContent::parse(&update["new_content"]);
+                            // The cached message knows whether it is a
+                            // channel post; the update does not carry it.
+                            cached.content = MessageContent::parse_in(
+                                &update["new_content"],
+                                cached.is_channel_post,
+                            );
                             cached.content_type = update["new_content"]["@type"]
                                 .as_str()
                                 .unwrap_or("")

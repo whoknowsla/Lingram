@@ -936,16 +936,26 @@ artifacts.
       the window the user just left is an announcement they may never hear.
       The call windows register the same way.
 
-35. **A call is a window, not a mode.** Reading and answering messages during
-    a call is ordinary use, so the call window is transient but never modal,
-    Escape there returns to Lingram (bubble phase, so a device combobox or a
-    participant menu still owns Escape while open) and says the call is still
-    running, and Ctrl+Shift+C comes back to it. What *is* removed for the
-    duration is the ability to start another call:
+35. **A call is a window, not a mode — and not a dialog either.** Reading and
+    answering messages during a call is ordinary use, so the call window is
+    never modal, Escape there returns to Lingram (bubble phase, so a device
+    combobox or a participant menu still owns Escape while open) and says the
+    call is still running, and Ctrl+Shift+C comes back to it. What *is*
+    removed for the duration is the ability to start another call:
     `tg_core::call::call_controls` takes the header's voice and video controls
     away while either coordinator holds a call, hidden rather than disabled so
-    they cost no tab stop. Ctrl+Shift+C exists because that removal leaves
-    nothing in the header to activate.
+    they cost no tab stop.
+
+    Both call windows are also deliberately **not** `transient_for` the main
+    window, which they were until the window manager was taken into account.
+    A transient window is a *dialog of its parent* as far as the desktop is
+    concerned: it is kept above that parent and most window managers leave it
+    out of the Alt+Tab list altogether. That turned "a window, not a mode"
+    into a claim the desktop contradicted — the only way back into the call
+    was Ctrl+Shift+C, and the call window sat on top of everything else. As
+    an ordinary top-level of the application it is reached and left the way
+    every other window is, and Ctrl+Shift+C becomes the convenience it was
+    meant to be rather than the only door.
 
 36. **A dynamically loaded native library is loaded once for the process, and
     never unloaded.** Both bindings — NTgCalls (`call_native.rs`) and libmpv
@@ -1080,6 +1090,118 @@ artifacts.
     following `setChatDescription`. Unigram offers it only for channels; a
     group description is real Telegram state that the profile already shows,
     and there is no second place in this client to set it.
+
+46. **`messageSupergroupChatCreate` is a channel's creation message too.**
+    TDLib has no `messageChannelChatCreate`: a channel and a supergroup share
+    the constructor, and only the message's own `is_channel_post` separates
+    them — which is exactly what Unigram reads
+    (`MessageService.UpdateSupergroupChatCreate`, `ActionCreateChannel` vs
+    `ActionCreateMega`). Content parsing therefore has a context-carrying
+    form, `MessageContent::parse_in`, and `Message::parse` uses it; a
+    creation message parsed with no context still says "group", which is what
+    a newly created channel used to announce in its own history.
+
+47. **The member picker is built from conversations, not from the address
+    book.** Telegram's own clients pick new members from contacts, but an
+    account that has never added a contact still has people it talks to, and
+    offering it an empty list is offering it nothing. `Session::member_candidates`
+    merges the users behind the loaded private chats with `getContacts`, and
+    `tg_core::people::member_candidates` is the pure ordering: conversations
+    first (they are why the list exists), then contacts with no conversation
+    (so an address book is never lost by preferring history), yourself and
+    deleted accounts never, each person once. Bots stay — Telegram allows
+    adding them — and groups and channels never appear, because a chat cannot
+    be a member of a chat. A failed `getContacts` degrades to the conversation
+    list and says so rather than emptying the picker.
+
+48. **The navigation menu is a plain button with its own popover, not a
+    `GtkMenuButton`.** A `GtkMenuButton` publishes *two* nested accessible
+    nodes: an outer `button` that carries the expandable/expanded state and,
+    inside it, the `toggle button` that actually takes focus. Verified against
+    GTK 4.22 over AT-SPI: the control announces its own name twice
+    (`button 'Navigation menu Navigation menu'` wrapping
+    `toggle button 'Navigation menu Navigation menu'`) and, once its popover
+    has been built, reports an expanded state on a node the user never lands
+    on — which a screen reader reads as a stray "collapsed" around entries
+    that expand nothing. A `gtk::Button` driving a `gtk::PopoverMenu` gives
+    one `button [FOCUSABLE]` and the same `menu` / `menu item` children, which
+    is what `menu.rs` has always done for every other menu in this app.
+
+49. **The chat information window is tabbed, and the tab set is a decision,
+    not a layout.** `tg_core::profile::profile_tabs` decides what exists:
+    Information always, Members only where the chat has members *and* the
+    server will list them (`supergroupFullInfo.can_get_members`; a basic
+    group's members arrive inside its full info, so there is nothing to ask),
+    Media everywhere. A tab that could only ever say "not available" is a tab
+    stop that costs a keystroke for nothing — the same rule the composer and
+    the attach button follow.
+
+50. **One Media tab with a filter, where Unigram has a tab per media kind.**
+    Unigram builds a tab per `SearchMessagesFilter` and *hides the ones whose
+    count is zero* (`ProfileTabsViewModel.LoadTabs`), so its tab list changes
+    shape between chats and between visits. Here the tab list is stable and
+    the kind is a value in a chooser, so the user learns one place instead of
+    hunting a list that moves. The filters are Unigram's set plus the two
+    halves of its combined media tab. There is no dedicated TDLib request for
+    shared media in either client: it is `searchChatMessages` with an empty
+    query and a filter.
+
+    The chooser is a `gtk::DropDown`, which changes value as the arrows move
+    through it — so reaching the eighth filter issues eight requests. Each
+    load is generation-stamped for the same reason `chat_edit`'s username
+    check is: a slow answer for a filter the user has already left must not
+    overwrite the one on screen.
+
+51. **A profile row that carries an identifier copies it on Enter, and says
+    so.** Usernames, phone numbers, invite links and a bio are the rows
+    someone is asked to pass on, and copying is the only thing anyone does
+    with them. `tg_summary::ProfileRow::copy` decides which rows those are,
+    and `narration()` appends "press Enter to copy" — an unannounced keyboard
+    promise is a keyboard promise nobody uses. Rows that are facts rather
+    than identifiers (a type, a member count, a last-seen time) are
+    `activatable(false)`, because a row that silently does nothing on Enter
+    is worse than one that is plainly inert.
+
+52. **Shared media is `searchChatMessages` even in a secret chat — the
+    opposite of in-chat search.** The two TDLib requests split on the
+    *query*, not on the chat: `searchSecretMessages` documents "If empty,
+    searchChatMessages must be used instead", and `searchChatMessages`
+    refuses a secret chat only "with a non-empty query". Shared media is
+    always an empty query, so routing secret chats to the secret request —
+    which is right for `Session::search_chat_messages` — is what TDLib
+    rejects here. `Session::chat_media` therefore passes `secret = false`
+    unconditionally, and a test pins the shape.
+
+53. **A paged list stops on page exhaustion, never on a total.**
+    `chatMembers.total_count` is documented as *approximate*, so comparing it
+    against what has been loaded can decide a list is finished while members
+    remain — and the Load more row that would have fetched them is never
+    offered. A full page is the only evidence that another may exist.
+
+54. **The Load more row is removed only once its replacement has arrived.**
+    Dropping it before the request is answered strands the list on a
+    transient failure: the cursor is still valid, but nothing on screen can
+    ask again. (`chat_search.rs` still removes it first; that is a
+    pre-existing instance of the same bug, left alone here rather than
+    widened into this change.)
+
+55. **Paged profile lists are capped, not windowed.** AGENTS.md asks for long
+    lists to stay windowed so the accessibility tree stays bounded, and a
+    channel with a hundred thousand subscribers would otherwise grow it
+    without limit. `MAX_ROWS` stops offering Load more at 500 and the status
+    says so. A cap rather than a sliding window on purpose: a window that
+    dropped rows behind the user would silently remove something they had
+    already reached, which for a screen reader is worse than being told the
+    list stops here.
+
+56. **The member picker subscribes before it loads.** `loadChats` only
+    signals completion — the chats arrive as updates, and the reducer applies
+    those on its own task — so scanning `Store` the moment the response
+    resolves races the reducer and quietly offers a short list. The same rule
+    the chat list itself follows. Settled means every list is full or has
+    what was asked for; because an account with fewer chats than that never
+    reaches it, a quarter-second of quiet counts as settled too, or a small
+    account would stall for the whole deadline every time.
 
 ## Measured, and deliberately not acted on
 

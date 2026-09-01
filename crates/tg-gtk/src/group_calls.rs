@@ -941,7 +941,6 @@ impl Coordinator {
         let settings = self.inner.prefs.get();
         let window = CallWindow::new(
             &self.inner.application,
-            &self.inner.parent,
             &title,
             inventory.as_ref(),
             &settings.audio_input,
@@ -1234,16 +1233,17 @@ impl CallWindow {
 
     fn new(
         application: &adw::Application,
-        parent: &gtk::Window,
         title: &str,
         inventory: Option<&crate::call_native::DeviceInventory>,
         microphone: &DevicePreference,
         speaker: &DevicePreference,
         coordinator: Weak<Coordinator>,
     ) -> Self {
+        // Not `transient_for`: see `calls.rs`. A window manager treats a
+        // transient window as a dialog of its parent and keeps it out of
+        // Alt+Tab, which is the opposite of what a call window is for.
         let window = adw::ApplicationWindow::builder()
             .application(application)
-            .transient_for(parent)
             .title(format!("Video chat in {title}"))
             .default_width(480)
             .default_height(560)

@@ -30,6 +30,115 @@ impl Session {
         }
     }
 
+    /// Waits until the reducer has caught up with a `loadChats`, or until it
+    /// stops publishing.
+    ///
+    /// Settled means every list has as many chats as were asked for or is
+    /// known to be complete. An account with fewer chats than `target` never
+    /// reaches that, so a quiet period counts as settled too — otherwise a
+    /// small account would stall for the whole deadline every time.
+    async fn await_chat_lists(
+        &self,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        lists: &[ChatListKey],
+        target: usize,
+    ) {
+        use tokio::time::{timeout, Duration, Instant};
+        const QUIET: Duration = Duration::from_millis(250);
+        const DEADLINE: Duration = Duration::from_millis(2000);
+
+        let settled = || {
+            lists.iter().all(|list| {
+                self.store
+                    .with_chat_list(*list, |idx| idx.have_full || idx.len() >= target)
+            })
+        };
+        let deadline = Instant::now() + DEADLINE;
+        while !settled() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining.min(QUIET), events.recv()).await {
+                // More may still be coming; re-check and keep draining.
+                Ok(Some(_)) => continue,
+                // The hub is gone, or nothing has arrived for `QUIET`: as
+                // caught up as this is going to get.
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    /// The people this account may add to a group.
+    ///
+    /// Contacts alone are not enough: an account that has never added one
+    /// still has conversations, and those are the people it would actually
+    /// invite. So this walks the loaded chat lists for private chats and
+    /// merges them with the address book, exactly the source Unigram's
+    /// `ChooseChatsPopup` picks from. Groups and channels are skipped —
+    /// a chat cannot be a member of a chat. A secret chat contributes the
+    /// person behind it: TDLib adds members by user id, so someone you only
+    /// ever spoke to secretly is still a person you can invite, and the
+    /// ordinary chat with them dedupes against it if there is one.
+    ///
+    /// A failing `getContacts` degrades to the conversation list rather than
+    /// emptying the picker; the caller is told so it can say which happened.
+    pub async fn member_candidates(
+        &self,
+    ) -> (Vec<crate::people::PersonCandidate>, Option<TdError>) {
+        // Enough of each list to cover the people worth offering without
+        // paging the entire account in.
+        const SCAN: usize = 200;
+        const LISTS: [ChatListKey; 2] = [ChatListKey::Main, ChatListKey::Archive];
+
+        // Subscribe *before* loading, the rule the whole update pipeline
+        // runs on: `loadChats` only signals completion, the chats themselves
+        // arrive as updates, and the reducer applies those on its own task.
+        // Scanning the store the moment the response resolves therefore races
+        // the reducer and silently offers a short list.
+        let mut events = self.subscribe(EventFilter::ChatList);
+        tokio::join!(
+            self.ensure_chat_list(ChatListKey::Main, SCAN),
+            self.ensure_chat_list(ChatListKey::Archive, SCAN),
+        );
+        self.await_chat_lists(&mut events, &LISTS, SCAN).await;
+
+        let mut recent_ids: Vec<UserId> = Vec::new();
+        for list in [ChatListKey::Main, ChatListKey::Archive] {
+            for chat_id in self.store.with_chat_list(list, |idx| idx.range(0, SCAN)) {
+                let user_id = match self.store.with_chat(chat_id, |chat| chat.kind) {
+                    Some(ChatKind::Private { user_id })
+                    | Some(ChatKind::Secret { user_id, .. }) => user_id,
+                    _ => continue,
+                };
+                if user_id != 0 && !recent_ids.contains(&user_id) {
+                    recent_ids.push(user_id);
+                }
+            }
+        }
+        let mut recent = Vec::with_capacity(recent_ids.len());
+        for user_id in recent_ids {
+            if let Some(user) = self.store.user(user_id) {
+                recent.push(user);
+            } else if let Ok(v) = self
+                .handle
+                .send_raw(json!({"@type": "getUser", "user_id": user_id}))
+                .await
+            {
+                recent.push(User::parse(&v));
+            }
+        }
+
+        let (contacts, error) = match self.contacts().await {
+            Ok(contacts) => (contacts, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        (
+            crate::people::member_candidates(&recent, &contacts, self.store.my_id()),
+            error,
+        )
+    }
+
     // -- Search ----------------------------------------------------------
 
     /// Runs the three chat searches Unigram issues and returns them grouped
@@ -280,6 +389,7 @@ impl Session {
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
                     can_edit: false,
+                    can_get_members: false,
                     secret_chat,
                 })
             }
@@ -311,6 +421,8 @@ impl Session {
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
                     can_edit: offers_editing(chat.kind, chat.permissions, &group),
+                    // A basic group's members come with its full info.
+                    can_get_members: true,
                     secret_chat: None,
                 })
             }
@@ -344,6 +456,7 @@ impl Session {
                     message_auto_delete_time: chat.message_auto_delete_time,
                     can_set_auto_delete,
                     can_edit: offers_editing(chat.kind, chat.permissions, &group),
+                    can_get_members: full["can_get_members"].as_bool().unwrap_or(false),
                     secret_chat: None,
                 })
             }
@@ -366,8 +479,162 @@ impl Session {
             None => self.get_chat(chat_id).await?,
         };
         let secret = matches!(chat.kind, ChatKind::Secret { .. });
-        let request = chat_message_search_request(chat_id, topic, query, secret, next, limit);
+        let request = chat_message_search_request(chat_id, topic, query, secret, next, limit, None);
         let response = self.handle.send_raw(request).await?;
         Ok(parse_chat_message_search_page(&response, secret))
+    }
+
+    /// One page of a chat's shared media of a given kind.
+    ///
+    /// This is `searchChatMessages` with an empty query and a
+    /// `SearchMessagesFilter`, which is how Telegram's own clients build a
+    /// profile's media tabs — there is no dedicated request. The pagination
+    /// cursor is the same one in-chat search uses, so a secret chat's
+    /// string offset keeps working here too.
+    pub async fn chat_media(
+        &self,
+        chat_id: ChatId,
+        filter: crate::profile::MediaFilter,
+        next: Option<&ChatMessageSearchOffset>,
+        limit: i64,
+    ) -> TdResult<ChatMessageSearchPage> {
+        // Deliberately `searchChatMessages` for *every* chat, secret ones
+        // included — the opposite of what in-chat search does. The two TDLib
+        // requests split on the query, not on the chat: `searchSecretMessages`
+        // says "If empty, searchChatMessages must be used instead", and
+        // `searchChatMessages` says it cannot be used in a secret chat only
+        // "with a non-empty query". Shared media is an empty query, so this
+        // is the request for it, and routing secret chats away from it is
+        // what TDLib rejects.
+        let request =
+            chat_message_search_request(chat_id, None, "", false, next, limit, Some(filter));
+        let response = self.handle.send_raw(request).await?;
+        Ok(parse_chat_message_search_page(&response, false))
+    }
+
+    /// The members of a group or channel.
+    ///
+    /// A basic group hands its whole membership over inside
+    /// `basicGroupFullInfo`, so `offset` and `limit` do not apply and the
+    /// page is always complete. A supergroup or channel is paged through
+    /// `getSupergroupMembers`, which TDLib refuses unless
+    /// `supergroupFullInfo.can_get_members` — `profile::profile_tabs`
+    /// consults the same flag so this is not reached where it would fail.
+    pub async fn chat_members(
+        &self,
+        chat_id: ChatId,
+        offset: i64,
+        limit: i64,
+    ) -> TdResult<ChatMemberPage> {
+        let chat = match self.store.chat(chat_id) {
+            Some(chat) => chat,
+            None => self.get_chat(chat_id).await?,
+        };
+        let (raw_members, total_count, has_more) = match chat.kind {
+            ChatKind::BasicGroup => {
+                let full = self
+                    .handle
+                    .send_raw(json!({
+                        "@type": "getBasicGroupFullInfo",
+                        "basic_group_id": chat.basic_group_id,
+                    }))
+                    .await?;
+                let members = full["members"].as_array().cloned().unwrap_or_default();
+                let total = members.len() as i64;
+                (members, total, false)
+            }
+            ChatKind::Supergroup { .. } => {
+                let limit = limit.clamp(1, 200);
+                let page = self
+                    .handle
+                    .send_raw(json!({
+                        "@type": "getSupergroupMembers",
+                        "supergroup_id": chat.supergroup_id,
+                        "filter": {"@type": "supergroupMembersFilterRecent"},
+                        "offset": offset,
+                        "limit": limit,
+                    }))
+                    .await?;
+                let members = page["members"].as_array().cloned().unwrap_or_default();
+                let total = page["total_count"].as_i64().unwrap_or(members.len() as i64);
+                // `chatMembers.total_count` is documented as *approximate*,
+                // so it cannot decide when to stop: an under-report would
+                // hide the rest of the membership behind a Load more that
+                // was never offered. A full page is the only evidence that
+                // there may be another one.
+                let has_more = members.len() as i64 >= limit;
+                (members, total, has_more)
+            }
+            // A private or secret chat has no membership to list. Returning
+            // an empty page rather than an error keeps the caller simple;
+            // the tab does not exist for these anyway.
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => (Vec::new(), 0, false),
+        };
+
+        let mut members = Vec::with_capacity(raw_members.len());
+        for raw in &raw_members {
+            let status = ChatMemberStatus::parse(&raw["status"]);
+            let entry = match MessageSender::parse(&raw["member_id"]) {
+                Some(MessageSender::User(user_id)) => {
+                    let user = match self.store.user(user_id) {
+                        Some(user) => Some(user),
+                        None => self
+                            .handle
+                            .send_raw(json!({"@type": "getUser", "user_id": user_id}))
+                            .await
+                            .ok()
+                            .map(|v| User::parse(&v)),
+                    };
+                    match user {
+                        Some(user) => {
+                            let name = user.full_name();
+                            ChatMemberEntry {
+                                user_id,
+                                name: if name.trim().is_empty() {
+                                    format!("User {user_id}")
+                                } else {
+                                    name
+                                },
+                                username: user
+                                    .usernames
+                                    .first()
+                                    .map(|name| name.trim_start_matches('@').to_owned())
+                                    .unwrap_or_default(),
+                                status,
+                                is_bot: user.kind == UserKind::Bot,
+                            }
+                        }
+                        None => ChatMemberEntry {
+                            user_id,
+                            name: format!("User {user_id}"),
+                            username: String::new(),
+                            status,
+                            is_bot: false,
+                        },
+                    }
+                }
+                // A chat posting as itself: name it from the store if it is
+                // known, and give it no user id so nothing tries to open a
+                // private chat with a channel.
+                Some(MessageSender::Chat(sender_chat_id)) => ChatMemberEntry {
+                    user_id: 0,
+                    name: self
+                        .store
+                        .with_chat(sender_chat_id, |chat| chat.title.clone())
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| format!("Chat {sender_chat_id}")),
+                    username: String::new(),
+                    status,
+                    is_bot: false,
+                },
+                None => continue,
+            };
+            members.push(entry);
+        }
+        Ok(ChatMemberPage {
+            total_count,
+            members,
+            has_more,
+        })
     }
 }

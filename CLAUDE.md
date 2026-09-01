@@ -168,6 +168,14 @@ tree. Two rules fall out of that and are easy to break:
   `widget.is_mapped()`. Root presence is insufficient because every cached
   account surface remains rooted in the stack.
 
+The navigation menu is a plain `gtk::Button` driving its own
+`gtk::PopoverMenu`, never a `gtk::MenuButton`: that widget publishes two
+nested accessible nodes — an outer expandable `button` wrapping the
+`toggle button` that takes focus — so it says its name twice and reports an
+expanded state on a node nobody lands on, which a screen reader reads as a
+stray "collapsed" on entries that expand nothing. `menu.rs` builds every other
+menu here the same way.
+
 The navigation menu carries the account radio group and **Add Account**. Signing
 out of one account removes it and switches away; signing out of the last one
 empties the slot and starts a fresh client so the sign-in screen works without
@@ -208,13 +216,19 @@ that fall out, all in `app.rs`:
 - `Announcer::add_root` makes announcements come from the active toplevel;
   the call windows register the same way.
 
-**A call is a window, not a mode.** The call window is transient but never
-modal, so messaging during a call is ordinary use. Escape there returns to
-Lingram (bubble phase, so an open combobox or participant menu still owns
-Escape) and says the call continues; Ctrl+Shift+C returns to the call. While
-either coordinator holds a call, `tg_core::call::call_controls` removes the
-header's voice and video controls — hidden, not disabled, so they cost no tab
-stop — which is also why Ctrl+Shift+C has to exist.
+**A call is a window, not a mode.** The call window is never modal, so
+messaging during a call is ordinary use. Escape there returns to Lingram
+(bubble phase, so an open combobox or participant menu still owns Escape) and
+says the call continues; Ctrl+Shift+C returns to the call. While either
+coordinator holds a call, `tg_core::call::call_controls` removes the header's
+voice and video controls — hidden, not disabled, so they cost no tab stop.
+
+It is also deliberately **not** `transient_for` the main window. A transient
+window is a dialog of its parent to the window manager: kept above it and left
+out of Alt+Tab. That made the call window unreachable except through
+Ctrl+Shift+C and impossible to get out from under. As an ordinary top-level of
+the application it is reached and left like any other window, and Ctrl+Shift+C
+is the convenience it was meant to be.
 
 **Authentication.** `WaitPhoneNumber` always renders the phone-number page;
 QR is a secondary button there, never the initial/default mode. QR links update
@@ -262,6 +276,28 @@ Main and Archive. Chat-row context actions are pure decisions in
 and the type-specific delete/leave flow). Reactions are likewise dynamic:
 `getMessageAvailableReactions` supplies the picker, add/remove requests toggle
 the choice, and `updateMessageInteractionInfo` refreshes the cached message.
+
+**Chat information is tabbed** (`tg-gtk/src/chat_profile.rs`), and which tabs
+exist is `tg_core::profile::profile_tabs`: Information always, Members only
+where the chat has members *and* the server will list them
+(`supergroupFullInfo.can_get_members` — a basic group's arrive inside its full
+info), Media everywhere. A tab that could only say "not available" is a tab
+stop for nothing.
+
+Unigram gives each media kind its own tab and hides the empty ones, so its tab
+list changes shape; here there is one Media tab with a filter chooser, so the
+list is stable and the kind is a value. There is no TDLib request for shared
+media in either client — it is `searchChatMessages` with an empty query and a
+`SearchMessagesFilter` (`Session::chat_media`). The chooser is a `DropDown`,
+which changes value as the arrows pass through it, so each load is
+generation-stamped: a slow answer for a filter the user has left must not
+overwrite the one on screen.
+
+Rows that carry an identifier — username, phone, invite link, bio — copy it on
+Enter and say "press Enter to copy" in their own name
+(`tg_summary::ProfileRow::copy`); rows that are facts are `activatable(false)`,
+because a row that silently does nothing on Enter is worse than one plainly
+inert.
 
 **Channel comments are a scoped conversation.** A post's
 `messageInteractionInfo.reply_info` supplies *Leave a comment* or its live
@@ -410,6 +446,14 @@ is Unigram's `ChatTtlPopup` verbatim — every second up to fifteen, then 30 s,
 a minute, an hour, a day, a week — and `chat_list::connect_open` stores its
 handler rather than binding `row-activated`, because a chat that was just
 created has no row to activate.
+
+**New members come from conversations, not the address book.** An account with
+no contacts still has people it talks to, so `Session::member_candidates`
+merges the users behind the loaded private chats with `getContacts` and
+`tg_core::people::member_candidates` orders them: conversations first, then
+contacts without one, never yourself or a deleted account, each person once.
+Bots stay (Telegram allows adding them); groups and channels never appear,
+because a chat cannot be a member of a chat.
 
 **Creating and editing a group or channel** is three layers, like everything
 else here. `tg-core/src/chat_admin.rs` is the pure one: `edit_sections`
