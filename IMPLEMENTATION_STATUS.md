@@ -1210,6 +1210,54 @@ artifacts.
     executor. `Session::close` is bounded the same way for the same reason.
     A session future that needs a timer has to spawn it and await the handle.
 
+57. **The media window's key map is a table in `tg-core`, not two key
+    handlers.** `playback::playback_command` maps Space, the arrows and their
+    keypad twins onto one command set for both player windows: Left/Right
+    seek five seconds, Shift a minute, Control five minutes, Up/Down step the
+    volume, and Control+Shift steps the playback speed. The speed rung is
+    conditional — the video window has no speed control, so the table returns
+    nothing there and the combination reaches whatever else wants it rather
+    than being swallowed by a window that cannot honour it. The same table
+    feeds `tg_summary::player_keys`, which is what the position slider's
+    `Description` says, so the sentence the screen reader reads cannot drift
+    from what the keys do. Speed moved off Shift because Shift is a seek now;
+    it keeps the drop-down it always had.
+
+58. **Volume is the player's, not the sound server's.** Each player window
+    owns a `Cell<f64>` in the 0.0 – 1.0 range and pushes it at whichever
+    backend is loaded, because a level chosen before a libmpv failure has to
+    survive the fallback to GStreamer, and `voice::Player` rebuilds its
+    pipeline for every stream. libmpv counts in percent and `playbin` is
+    built with `soft-volume`, so both are per-stream gains: nothing here
+    touches the machine's own output level, which the screen reader shares.
+    The step is announced as `Class::Navigation` for the same reason the
+    completion list is — holding an arrow key must speak every step, and the
+    rate limit on `Info` would swallow all but the first.
+
+59. **A window that captures keys must let a popup it contains have them
+    back.** The player windows bind their arrows in the capture phase at the
+    window, so they see keys aimed at the speed drop-down's own popup list
+    before the list does — and a `GtkDropDown` popup is parented to the
+    drop-down itself, so it is inside the window, not beside it. Without
+    `focus_is_within`, arrowing through the speed list would change the
+    volume and Space would play instead of opening it. This is general: any
+    capture-phase controller on a window has to exempt the widget the
+    keyboard is actually inside.
+
+60. **`reply_info` is not permission to open comments;
+    `messageProperties.can_get_message_thread` is.** TDLib gives a channel
+    post reply information whenever the channel has a linked discussion
+    group, which is not the same as this post accepting comments — the post
+    may have them turned off, or the linked group may be one this account
+    cannot reach. So `open_comments` asks for the properties first and
+    announces "Comments are not allowed on this post" rather than opening
+    anything, which is the rule the context menu already followed through
+    `MessageContext::comment_count`; the C shortcut and the row's comments
+    link did not, and opened an empty discussion the user could not post in
+    and could only leave with Escape. The "Opening N comments" announcement
+    moved after the gate, so it no longer promises a scope that will not
+    open.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost

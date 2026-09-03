@@ -460,6 +460,19 @@ impl Player {
         self.state()
     }
 
+    /// Sets the output volume, where 1.0 is the file's own level. libmpv
+    /// counts in percent and clamps at `volume-max`, so the caller's 0.0 –
+    /// 1.0 fraction is scaled here rather than at every call site.
+    pub fn set_volume(&self, volume: f64) -> Result<(), String> {
+        let percent = if volume.is_finite() {
+            (volume.clamp(0.0, 1.0) * 100.0).round()
+        } else {
+            100.0
+        };
+        self.set_property("volume", &percent.to_string())?;
+        Ok(())
+    }
+
     pub fn set_rate(&self, rate: f64) -> Result<(), String> {
         let rate = if rate.is_finite() && rate > 0.0 {
             rate

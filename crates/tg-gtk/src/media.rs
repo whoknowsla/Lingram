@@ -24,6 +24,7 @@ use gstreamer as gst;
 use gtk::gio;
 use gtk::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
+use tg_core::playback::{playback_command, step_volume, PlaybackCommand, PlaybackKey};
 use tg_core::settings::{nearest_playback_speed, step_playback_speed, PLAYBACK_SPEEDS};
 use tg_core::types::{ChatId, ChatPhoto, FileRef, MediaKind, Message};
 use tg_core::Session;
@@ -624,6 +625,10 @@ struct VideoPlayerInner {
     display: RefCell<Option<gtk::Widget>>,
     generation: Cell<u64>,
     state: Cell<PlayerState>,
+    /// Output level, 1.0 being the file's own. Owned here rather than read
+    /// back from the backend, so it survives the libmpv-to-GStreamer
+    /// fallback and reads the same whichever one is playing.
+    volume: Cell<f64>,
     listeners: RefCell<Vec<PlaybackStateHandler>>,
     stack: gtk::Stack,
     announcer: Announcer,
@@ -646,6 +651,7 @@ impl VideoPlayer {
                 display: RefCell::new(None),
                 generation: Cell::new(0),
                 state: Cell::new(PlayerState::Idle),
+                volume: Cell::new(1.0),
                 listeners: RefCell::new(Vec::new()),
                 stack: stack.clone(),
                 announcer: announcer.clone(),
@@ -709,6 +715,30 @@ impl VideoPlayer {
         }
     }
 
+    fn volume(&self) -> f64 {
+        self.inner.volume.get()
+    }
+
+    fn set_volume(&self, volume: f64) {
+        self.inner.volume.set(volume.clamp(0.0, 1.0));
+        self.apply_volume();
+    }
+
+    /// Pushes the stored level at whichever backend is in hand. Called again
+    /// after every backend start, because neither one inherits it.
+    fn apply_volume(&self) {
+        let volume = self.inner.volume.get();
+        match self.backend() {
+            Some(VideoBackend::Mpv(player)) => {
+                if let Err(error) = player.set_volume(volume) {
+                    tracing::debug!(error = %error, "libmpv refused a volume change");
+                }
+            }
+            Some(VideoBackend::Gstreamer(media)) => media.set_volume(volume),
+            None => {}
+        }
+    }
+
     fn stop(&self) {
         self.next_generation();
         if let Some(backend) = self.inner.backend.borrow_mut().take() {
@@ -763,6 +793,7 @@ impl VideoPlayer {
         }
         let area = player.video_widget(&self.inner.path);
         *self.inner.backend.borrow_mut() = Some(VideoBackend::Mpv(player));
+        self.apply_volume();
         self.show_display(area.upcast());
     }
 
@@ -831,6 +862,7 @@ impl VideoPlayer {
             });
         }
         *self.inner.backend.borrow_mut() = Some(VideoBackend::Gstreamer(media.clone()));
+        self.apply_volume();
         self.show_display(picture.upcast());
         media.play();
         self.inner.audio.route_foreign_streams();
@@ -977,10 +1009,7 @@ fn present_video(
     let play = player_play_button(" video");
     content.append(&play);
 
-    let scale = player_position_scale(
-        "Video position",
-        "Left and Right seek five seconds; use the arrow keys to choose a position",
-    );
+    let scale = player_position_scale("Video position", tg_summary::player_keys(false));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
@@ -1060,23 +1089,29 @@ fn present_video(
     keys.connect_key_pressed(glib::clone!(
         #[strong]
         player,
-        move |_, key, _, _| {
-            use gtk::gdk::Key;
-            match key {
-                Key::space | Key::KP_Space => {
+        #[strong]
+        announcer,
+        move |_, key, _, state| {
+            // No speed control in the video window, so Control+Shift is not
+            // ours and must reach whatever else wants it.
+            let Some(command) = playback_key(key)
+                .and_then(|key| playback_command(key, ctrl(state), shift(state), false))
+            else {
+                return glib::Propagation::Proceed;
+            };
+            match command {
+                PlaybackCommand::TogglePlay => {
                     player.toggle();
-                    glib::Propagation::Stop
                 }
-                Key::Left | Key::KP_Left => {
-                    player.seek_relative(-5.0);
-                    glib::Propagation::Stop
+                PlaybackCommand::Seek(seconds) => player.seek_relative(seconds),
+                PlaybackCommand::Volume(louder) => {
+                    let volume = step_volume(player.volume(), louder);
+                    player.set_volume(volume);
+                    announce_volume(&announcer, volume);
                 }
-                Key::Right | Key::KP_Right => {
-                    player.seek_relative(5.0);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
+                PlaybackCommand::Speed(_) => return glib::Propagation::Proceed,
             }
+            glib::Propagation::Stop
         }
     ));
     window.add_controller(keys);
@@ -1112,6 +1147,9 @@ struct AudioPlayerInner {
     generation: Cell<u64>,
     state: Cell<PlayerState>,
     rate: Cell<f64>,
+    /// See `VideoPlayerInner::volume`: owned here so it survives the
+    /// libmpv-to-GStreamer fallback.
+    volume: Cell<f64>,
     listeners: RefCell<Vec<PlaybackStateHandler>>,
     announcer: Announcer,
     audio: Audio,
@@ -1133,6 +1171,7 @@ impl AudioPlayer {
                 generation: Cell::new(0),
                 state: Cell::new(PlayerState::Idle),
                 rate: Cell::new(rate),
+                volume: Cell::new(1.0),
                 listeners: RefCell::new(Vec::new()),
                 announcer: announcer.clone(),
                 audio: audio.clone(),
@@ -1205,6 +1244,28 @@ impl AudioPlayer {
         }
     }
 
+    fn volume(&self) -> f64 {
+        self.inner.volume.get()
+    }
+
+    fn set_volume(&self, volume: f64) {
+        self.inner.volume.set(volume.clamp(0.0, 1.0));
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
+        let volume = self.inner.volume.get();
+        match self.backend() {
+            Some(AudioBackend::Mpv(player)) => {
+                if let Err(error) = player.set_volume(volume) {
+                    tracing::debug!(error = %error, "libmpv refused a volume change");
+                }
+            }
+            Some(AudioBackend::Gstreamer(player)) => player.set_volume(volume),
+            None => {}
+        }
+    }
+
     fn stop(&self) {
         if let Some(backend) = self.inner.backend.borrow_mut().take() {
             match backend {
@@ -1257,6 +1318,7 @@ impl AudioPlayer {
             });
         }
         *self.inner.backend.borrow_mut() = Some(AudioBackend::Mpv(player.clone()));
+        self.apply_volume();
         if let Err(error) = player.load_audio(&self.inner.path, self.inner.rate.get()) {
             self.fallback_from_mpv(error);
         }
@@ -1282,6 +1344,7 @@ impl AudioPlayer {
             });
         }
         *self.inner.backend.borrow_mut() = Some(AudioBackend::Gstreamer(player.clone()));
+        self.apply_volume();
         player.play("window", &self.inner.path, self.inner.rate.get());
     }
 
@@ -1361,8 +1424,7 @@ fn present_audio(
 
     // A slider is the one control a screen reader already knows how to
     // announce and drive: Left/Right seek, and its value reads as a position.
-    const PLAYER_KEYS: &str = "Left and Right seek, Shift with Left and Right change the speed, Space plays or pauses, Escape closes the player";
-    let scale = player_position_scale("Audio position", PLAYER_KEYS);
+    let scale = player_position_scale("Audio position", tg_summary::player_keys(true));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
@@ -1490,15 +1552,29 @@ fn present_audio(
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, state| {
-            use gtk::gdk::Key;
-            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
-            match key {
-                Key::space | Key::KP_Space => {
+            // This controller captures at the window, so it sees keys aimed
+            // at the speed drop-down's own popup list before the list does.
+            // Arrowing through that list has to keep choosing a speed rather
+            // than changing the volume, and Space there has to open it.
+            if focus_is_within(&speed) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(command) = playback_key(key)
+                .and_then(|key| playback_command(key, ctrl(state), shift(state), true))
+            else {
+                return glib::Propagation::Proceed;
+            };
+            match command {
+                PlaybackCommand::TogglePlay => {
                     player.toggle();
-                    glib::Propagation::Stop
                 }
-                Key::Left | Key::KP_Left | Key::Right | Key::KP_Right if shift => {
-                    let faster = matches!(key, Key::Right | Key::KP_Right);
+                PlaybackCommand::Seek(seconds) => player.seek_relative(seconds),
+                PlaybackCommand::Volume(louder) => {
+                    let volume = step_volume(player.volume(), louder);
+                    player.set_volume(volume);
+                    announce_volume(&announcer, volume);
+                }
+                PlaybackCommand::Speed(faster) => {
                     if let Some(rate) = step_playback_speed(player.rate(), faster) {
                         // Driving the combo box makes the shortcut and the
                         // visible control one state, not two.
@@ -1509,18 +1585,9 @@ fn present_audio(
                             &tg_summary::playback_speed_announcement(player.rate()),
                         );
                     }
-                    glib::Propagation::Stop
                 }
-                Key::Left | Key::KP_Left => {
-                    player.seek_relative(-5.0);
-                    glib::Propagation::Stop
-                }
-                Key::Right | Key::KP_Right => {
-                    player.seek_relative(5.0);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
             }
+            glib::Propagation::Stop
         }
     ));
     window.add_controller(keys);
@@ -1544,6 +1611,48 @@ fn present_audio(
 
     window.present();
     play.grab_focus();
+}
+
+fn ctrl(state: gtk::gdk::ModifierType) -> bool {
+    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+}
+
+fn shift(state: gtk::gdk::ModifierType) -> bool {
+    state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+}
+
+/// The keys the player windows bind, keypad variants folded onto the same
+/// decision. Anything else is not theirs.
+fn playback_key(key: gtk::gdk::Key) -> Option<PlaybackKey> {
+    use gtk::gdk::Key;
+    match key {
+        Key::space | Key::KP_Space => Some(PlaybackKey::Space),
+        Key::Left | Key::KP_Left => Some(PlaybackKey::Left),
+        Key::Right | Key::KP_Right => Some(PlaybackKey::Right),
+        Key::Up | Key::KP_Up => Some(PlaybackKey::Up),
+        Key::Down | Key::KP_Down => Some(PlaybackKey::Down),
+        _ => None,
+    }
+}
+
+/// True when the keyboard is inside `widget` — including a popup it owns,
+/// which GTK parents to the widget itself.
+fn focus_is_within(widget: &impl IsA<gtk::Widget>) -> bool {
+    let widget = widget.as_ref();
+    let Some(focus) = widget
+        .root()
+        .and_then(|root| gtk::prelude::RootExt::focus(&root))
+    else {
+        return false;
+    };
+    focus == *widget || focus.is_ancestor(widget)
+}
+
+/// `Navigation`, not `Info`: holding an arrow key must speak every step. The
+/// rate limit on `Info` would swallow all but the first, leaving the user
+/// with no idea where the volume ended up.
+fn announce_volume(announcer: &Announcer, volume: f64) {
+    announcer.announce(Class::Navigation, &tg_summary::volume_announcement(volume));
 }
 
 fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {

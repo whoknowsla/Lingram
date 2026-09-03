@@ -1621,6 +1621,14 @@ fn open_scope(
     *inner.events_task.borrow_mut() = Some(task);
 }
 
+/// A channel post carries `reply_info` whenever the channel has a linked
+/// discussion group, which is not the same as this post accepting comments:
+/// the post may have them turned off, or the linked group may be one this
+/// account cannot reach. TDLib settles it in `messageProperties`, and the
+/// answer is only available on request — so the thread is asked for first
+/// and nothing is opened until it says yes. Opening the scope first would
+/// replace the conversation with an empty discussion the user cannot post
+/// in, and Escape would be the only way back out of it.
 fn open_comments(inner: &Rc<Inner>, message: &Message) {
     let Some(reply_info) = message
         .reply_info
@@ -1636,17 +1644,44 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
     let source_message_id = message.id;
     let source_preview = tg_summary::content_summary(&message.content);
     let generation = inner.scope_generation.get();
-    inner.announcer.announce(
-        Class::Info,
-        &format!(
-            "Opening {}",
-            tg_summary::comments_label(reply_info.reply_count)
-        ),
-    );
     glib::spawn_future_local(clone!(
         #[strong]
         inner,
         async move {
+            let properties = inner
+                .session
+                .get_message_properties(source_chat_id, source_message_id)
+                .await;
+            // Before the refusal, not after it: the user may have left this
+            // chat while the request was out, and a refusal spoken about a
+            // post they are no longer on is the stray speech this window
+            // exists to avoid.
+            if inner.chat_id.get() != source_chat_id || inner.scope_generation.get() != generation {
+                return;
+            }
+            match properties {
+                Ok(properties) if properties.can_get_message_thread => {}
+                Ok(_) => {
+                    inner
+                        .announcer
+                        .announce(Class::Info, "Comments are not allowed on this post");
+                    return;
+                }
+                Err(error) => {
+                    inner.announcer.announce(
+                        Class::Urgent,
+                        &format!("Comments could not be opened: {error}"),
+                    );
+                    return;
+                }
+            }
+            inner.announcer.announce(
+                Class::Info,
+                &format!(
+                    "Opening {}",
+                    tg_summary::comments_label(reply_info.reply_count)
+                ),
+            );
             match inner
                 .session
                 .message_thread(source_chat_id, source_message_id)

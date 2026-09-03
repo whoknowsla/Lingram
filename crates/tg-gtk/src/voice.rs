@@ -75,6 +75,10 @@ struct PlayerInner {
     /// "some other message" without holding the path.
     token: RefCell<Option<String>>,
     rate: Cell<f64>,
+    /// Output level, 1.0 being the file's own. Held here rather than read
+    /// back from the pipeline because `play` builds a new one for every
+    /// stream, and a volume the user chose must survive that.
+    volume: Cell<f64>,
     /// A rate seek refused before preroll is retried on the first
     /// `AsyncDone`. A successful seek clears this before it can emit its own
     /// `AsyncDone`, otherwise that completion would start an endless seek
@@ -101,6 +105,7 @@ impl Player {
                 audio: audio.clone(),
                 token: RefCell::new(None),
                 rate: Cell::new(1.0),
+                volume: Cell::new(1.0),
                 rate_pending: Cell::new(false),
                 state: Cell::new(PlayerState::Idle),
                 listeners: RefCell::new(Vec::new()),
@@ -140,6 +145,22 @@ impl Player {
         self.inner.rate.get()
     }
 
+    /// Applies an output level to the stream in hand and to every stream
+    /// after it. `playbin` is built with `soft-volume`, so this is a
+    /// pipeline-local gain and never touches the sound server's own volume —
+    /// changing that would move the screen reader with it.
+    pub fn set_volume(&self, volume: f64) {
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.inner.volume.set(volume);
+        if let Some(pipeline) = self.inner.pipeline.borrow().clone() {
+            pipeline.set_property("volume", volume);
+        }
+    }
+
     /// Starts `path` at `rate`. Any previous stream is dropped first.
     /// Returns false when GStreamer refused to build a pipeline at all.
     pub fn play(&self, token: &str, path: &str, rate: f64) -> bool {
@@ -163,6 +184,7 @@ impl Player {
             }
         };
         pipeline.set_property("uri", uri.as_str());
+        pipeline.set_property("volume", self.inner.volume.get());
         self.inner.audio.apply_to_playbin(&pipeline);
         *self.inner.token.borrow_mut() = Some(token.to_owned());
         self.inner.rate.set(rate);

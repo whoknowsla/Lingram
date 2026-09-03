@@ -301,9 +301,14 @@ inert.
 
 **Channel comments are a scoped conversation.** A post's
 `messageInteractionInfo.reply_info` supplies *Leave a comment* or its live
-count. Activating it calls `getMessageThread`, whose `chat_id` is the linked
-discussion group, then reuses the ordinary chat controller with a
-`messageTopicThread` scope. That scope must accompany history, search, reads,
+count, but it is not permission to open them: TDLib sends it whenever the
+channel has a linked discussion group, and the post may still refuse comments
+or the group may be unreachable. `messageProperties.can_get_message_thread`
+settles it, so every entry point asks for the properties first and says
+"Comments are not allowed on this post" rather than opening an empty
+discussion the user cannot post in. Once allowed, activating it calls
+`getMessageThread`, whose `chat_id` is the linked discussion group, then
+reuses the ordinary chat controller with a `messageTopicThread` scope. That scope must accompany history, search, reads,
 drafts and every send kind; omitting it sends or searches the whole group.
 The controller subscribes to both the source channel (for count/deletion) and
 linked group (for replies), and Escape reopens and focuses the exact post.
@@ -559,7 +564,17 @@ GStreamer, while a structured `gstreamer-pbutils` discovery result identifies
 missing plugins without string-matching backend logs. The final escape hatch
 is the system player. Play/pause, position, elapsed time, seeking and the
 external-player action are Lingram widgets shared across backends; the render
-leaf is Presentation, never a focus target.
+leaf is Presentation, never a focus target. Both windows take their key map
+from one table, `tg_core::playback::playback_command` — Left/Right seek five
+seconds, Shift a minute, Control five minutes, Up/Down step the volume,
+Control+Shift steps the speed where a speed control exists (audio only) — and
+`tg_summary::player_keys` turns the same table into the sentence the position
+slider reads out, so the two cannot drift. Volume is the player's own gain,
+kept in the window and re-pushed at every backend start so it survives the
+libmpv fallback; it never touches the machine's output level, which the
+screen reader shares. The controllers capture at the window, so they exempt
+the speed drop-down's own popup — a `GtkDropDown` parents its popup to
+itself, and arrowing that list has to choose a speed, not a volume.
 
 **Voice messages** (`tg-gtk/src/voice.rs`) run on GStreamer directly, not
 `gtk::MediaFile`, because that has no playback rate. `Player` is one stream at

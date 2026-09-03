@@ -24,6 +24,7 @@ pub mod payment;
 pub mod people;
 pub mod permissions;
 mod persist;
+pub mod playback;
 pub mod poll;
 pub mod profile;
 mod reducer;

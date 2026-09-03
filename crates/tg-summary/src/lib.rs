@@ -1010,6 +1010,33 @@ pub fn playback_speed_announcement(rate: f64) -> String {
     }
 }
 
+/// The volume as it is said, on every press of Up or Down. A percentage
+/// rather than a bare number because the value has no unit of its own, and
+/// the two ends are named: "0 percent" leaves the user guessing whether the
+/// key did anything.
+pub fn volume_announcement(volume: f64) -> String {
+    let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as i64;
+    match percent {
+        0 => "Volume: muted".to_owned(),
+        100 => "Volume: full".to_owned(),
+        percent => format!("Volume: {percent} percent"),
+    }
+}
+
+/// The media window's non-standard key map, read from the position slider's
+/// description. `Description` rather than help text because gtk4-rs 0.11
+/// does not bind `HELP_TEXT` and Orca reads this one.
+pub fn player_keys(has_speed_control: bool) -> &'static str {
+    if has_speed_control {
+        "Left and Right seek five seconds, with Shift one minute, with Control five minutes. \
+         Up and Down change the volume. Control and Shift with Left and Right change the speed. \
+         Space plays or pauses. Escape closes the player"
+    } else {
+        "Left and Right seek five seconds, with Shift one minute, with Control five minutes. \
+         Up and Down change the volume. Space plays or pauses. Escape closes the player"
+    }
+}
+
 /// Why a chat has no message box. One sentence, because it is both the
 /// visible text and what the screen reader says on entering the chat.
 pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
@@ -2190,6 +2217,29 @@ mod tests {
         assert!(label.starts_with("Alice, needle"));
         assert!(!label.contains("reaction"));
         assert!(!label.contains("Not seen"));
+    }
+
+    #[test]
+    fn volume_is_said_as_a_percentage_with_both_ends_named() {
+        assert_eq!(volume_announcement(0.0), "Volume: muted");
+        assert_eq!(volume_announcement(1.0), "Volume: full");
+        assert_eq!(volume_announcement(0.85), "Volume: 85 percent");
+        // Out-of-range values from a backend never produce a nonsense number.
+        assert_eq!(volume_announcement(2.0), "Volume: full");
+        assert_eq!(volume_announcement(-1.0), "Volume: muted");
+    }
+
+    /// The speed rung exists only in the window that has a speed control,
+    /// so the sentence must not promise it in the video window.
+    #[test]
+    fn the_player_key_map_names_speed_only_where_it_exists() {
+        assert!(player_keys(true).contains("change the speed"));
+        assert!(!player_keys(false).contains("speed"));
+        for keys in [player_keys(true), player_keys(false)] {
+            assert!(keys.contains("Up and Down change the volume"));
+            assert!(keys.contains("one minute"));
+            assert!(keys.contains("five minutes"));
+        }
     }
 
     #[test]
