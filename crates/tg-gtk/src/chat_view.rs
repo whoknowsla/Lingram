@@ -185,6 +185,9 @@ struct Inner {
     mark_read_on_scroll: Cell<bool>,
     /// Voice playback, inline in the history: one message at a time.
     player: Player,
+    /// Open/play requests currently waiting for a media download. Reserving a
+    /// file id before spawning the future makes repeated activation idempotent.
+    pending_media_downloads: media::PendingDownloads,
     /// The application's microphone and speaker, for the recorder and for the
     /// media windows this view opens.
     audio: crate::audio::Audio,
@@ -698,6 +701,7 @@ pub fn build(
         send_by_enter: Cell::new(true),
         mark_read_on_scroll: Cell::new(true),
         player: Player::new(announcer, audio),
+        pending_media_downloads: media::PendingDownloads::default(),
         audio: audio.clone(),
         default_speed: Cell::new(1.0),
         recorder: RefCell::new(None),
@@ -4489,6 +4493,17 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     };
     let file_id = file.id;
     let needs_download = file.ready_path().is_none();
+    let pending_download = if needs_download {
+        let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
+            inner
+                .announcer
+                .announce(Class::Info, "Voice message download is already in progress");
+            return;
+        };
+        Some(pending)
+    } else {
+        None
+    };
     let duration = match &message.content {
         tg_core::types::MessageContent::VoiceNote { duration, .. } => *duration,
         _ => 0,
@@ -4504,6 +4519,8 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
         #[strong]
         inner,
         async move {
+            // Keep the reservation until every success and failure path finishes.
+            let _pending_download = pending_download;
             let file = match inner.session.ensure_local_file(file_id).await {
                 Ok(file) => file,
                 Err(e) => {
@@ -5043,8 +5060,8 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     &inner.session,
                     &inner.announcer,
                     &inner.audio,
+                    &inner.pending_media_downloads,
                     &view_window(&inner),
-                    inner.chat_id.get(),
                     &message,
                     inner.default_speed.get(),
                 );
@@ -5741,7 +5758,6 @@ fn run_message_action(
     message: &Message,
     available_reactions: &[AvailableReaction],
 ) {
-    let chat_id = inner.chat_id.get();
     match id {
         "reply" => begin_reply_ui(inner, message),
         "edit" => begin_edit_ui(inner, message),
@@ -5763,8 +5779,8 @@ fn run_message_action(
             &inner.session,
             &inner.announcer,
             &inner.audio,
+            &inner.pending_media_downloads,
             &view_window(inner),
-            chat_id,
             message,
             inner.default_speed.get(),
         ),

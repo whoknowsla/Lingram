@@ -16,6 +16,7 @@
 //! a permanent button, not only a failure path.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use gtk::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::playback::{playback_command, step_volume, PlaybackCommand, PlaybackKey};
 use tg_core::settings::{nearest_playback_speed, step_playback_speed, PLAYBACK_SPEEDS};
-use tg_core::types::{ChatId, ChatPhoto, FileRef, MediaKind, Message};
+use tg_core::types::{ChatPhoto, FileId, FileRef, MediaKind, Message};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -38,6 +39,39 @@ use crate::voice::{Player as GstPlayer, PlayerState};
 /// the screen reader, fast enough for a usable slider.
 const TICK_MS: u64 = 500;
 
+/// Files whose open action is waiting for a download in one chat view.
+///
+/// The reservation is made synchronously, before yielding to the main loop,
+/// so a double activation cannot start a second future before TDLib publishes
+/// its first progress update. Different files remain independent.
+#[derive(Clone, Default)]
+pub(crate) struct PendingDownloads {
+    files: Rc<RefCell<HashSet<FileId>>>,
+}
+
+impl PendingDownloads {
+    pub(crate) fn begin(&self, file_id: FileId) -> Option<PendingDownload> {
+        self.files
+            .borrow_mut()
+            .insert(file_id)
+            .then(|| PendingDownload {
+                file_id,
+                files: Rc::clone(&self.files),
+            })
+    }
+}
+
+pub(crate) struct PendingDownload {
+    file_id: FileId,
+    files: Rc<RefCell<HashSet<FileId>>>,
+}
+
+impl Drop for PendingDownload {
+    fn drop(&mut self) {
+        self.files.borrow_mut().remove(&self.file_id);
+    }
+}
+
 /// Downloads the message's media if needed and opens the right surface for
 /// it: a picture window, a video window, an audio player, or the system
 /// handler for documents.
@@ -45,8 +79,8 @@ pub fn open(
     session: &Arc<Session>,
     announcer: &Announcer,
     audio: &Audio,
+    pending_downloads: &PendingDownloads,
     parent: &gtk::Window,
-    chat_id: ChatId,
     message: &Message,
     playback_speed: f64,
 ) {
@@ -57,8 +91,22 @@ pub fn open(
     let file_id = file.id;
     let title = tg_summary::content_summary(&message.content);
     let caption = message.content.caption().to_owned();
+    let chat_id = message.chat_id;
     let message_id = message.id;
     let needs_download = file.ready_path().is_none();
+
+    let pending_download = if needs_download {
+        let Some(pending) = pending_downloads.begin(file_id) else {
+            announcer.announce(
+                Class::Info,
+                &format!("{} download is already in progress", noun_capitalized(kind)),
+            );
+            return;
+        };
+        Some(pending)
+    } else {
+        None
+    };
 
     if needs_download {
         announcer.announce(Class::Info, &format!("Downloading {}", noun(kind)));
@@ -69,6 +117,8 @@ pub fn open(
     let audio = audio.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
+        // Keep the reservation until every success and failure path finishes.
+        let _pending_download = pending_download;
         let file = match session.ensure_local_file(file_id).await {
             Ok(file) => file,
             Err(e) => {
@@ -1835,9 +1885,21 @@ pub(crate) fn playback_failure_message(error: &str, missing_plugins: &[String]) 
 }
 
 #[cfg(test)]
-mod failure_tests {
-    use super::{playback_failure_message, prefers_mpv_audio, timestamp_seconds};
+mod tests {
+    use super::{playback_failure_message, prefers_mpv_audio, timestamp_seconds, PendingDownloads};
     use tg_core::types::MediaKind;
+
+    #[test]
+    fn duplicate_download_activation_is_blocked_until_the_first_finishes() {
+        let downloads = PendingDownloads::default();
+        let first = downloads.begin(7).expect("first activation is accepted");
+
+        assert!(downloads.begin(7).is_none());
+        assert!(downloads.begin(8).is_some());
+
+        drop(first);
+        assert!(downloads.begin(7).is_some());
+    }
 
     #[test]
     fn normal_music_prefers_mpv_but_voice_stays_on_gstreamer() {

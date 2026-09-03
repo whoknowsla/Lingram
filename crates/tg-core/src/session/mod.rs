@@ -116,6 +116,9 @@ pub struct Session {
     connection_rx: watch::Receiver<ConnectionState>,
     handle: TdHandle,
     messages: Arc<Mutex<MessageCache>>,
+    /// Per-file gates keep simultaneous consumers from issuing the same
+    /// synchronous `downloadFile` request more than once.
+    download_locks: files::DownloadLocks,
     /// Sticky record of `authorizationStateLoggingOut` having been seen.
     ///
     /// It has to be sticky, and it has to be written by the reducer: the
@@ -182,6 +185,7 @@ impl Session {
             connection_rx,
             handle,
             messages,
+            download_locks: files::DownloadLocks::default(),
             logged_out,
         });
         session.spawn_send(json!({"@type": "getOption", "name": "version"}));

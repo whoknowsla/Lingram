@@ -1,7 +1,35 @@
 //! TDLib file downloads: the request side of the progressive media
 //! surfaces.
 
+use std::collections::HashMap;
+use std::sync::{Mutex as StdMutex, Weak};
+
+use tokio::sync::Mutex as AsyncMutex;
+
 use super::*;
+
+/// Runtime-agnostic gates for synchronous TDLib downloads.
+///
+/// Weak entries let callers for one file share a gate while any of them is
+/// active or waiting. Dead entries are pruned whenever another file is
+/// requested, so the map does not grow with every file a session has opened.
+#[derive(Default)]
+pub(super) struct DownloadLocks {
+    by_file: StdMutex<HashMap<FileId, Weak<AsyncMutex<()>>>>,
+}
+
+impl DownloadLocks {
+    fn for_file(&self, file_id: FileId) -> Arc<AsyncMutex<()>> {
+        let mut by_file = self.by_file.lock().expect("download lock map poisoned");
+        by_file.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = by_file.get(&file_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        by_file.insert(file_id, Arc::downgrade(&lock));
+        lock
+    }
+}
 
 impl Session {
     pub async fn get_file(&self, file_id: FileId) -> TdResult<FileRef> {
@@ -33,6 +61,12 @@ impl Session {
         file_id: FileId,
         priority: i64,
     ) -> TdResult<FileRef> {
+        // A second UI action can arrive before TDLib's first `updateFile` has
+        // reached the store. Serialize from the request boundary itself, then
+        // re-check the file after waiting: the follower normally returns the
+        // completed cache entry without sending another `downloadFile`.
+        let download_lock = self.download_locks.for_file(file_id);
+        let _download = download_lock.lock().await;
         let current = self.get_file(file_id).await?;
         if let Some(path) = current.ready_path() {
             if std::path::Path::new(path).exists() {
@@ -76,5 +110,37 @@ impl Session {
             "chat_id": chat_id,
             "message_id": message_id,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_consumers_share_one_file_download_gate() {
+        let locks = DownloadLocks::default();
+        let first = locks.for_file(7);
+        let first_guard = first.try_lock().expect("first consumer owns the gate");
+        let second = locks.for_file(7);
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(second.try_lock().is_err());
+
+        drop(first_guard);
+        assert!(second.try_lock().is_ok());
+    }
+
+    #[test]
+    fn different_files_do_not_block_each_other() {
+        let locks = DownloadLocks::default();
+        let first = locks.for_file(7);
+        let first_guard = first.try_lock().expect("first file owns its gate");
+        let second = locks.for_file(8);
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.try_lock().is_ok());
+
+        drop(first_guard);
     }
 }

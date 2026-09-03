@@ -667,9 +667,14 @@ artifacts.
     mirror of `updateFile` for cache hits. The profile-picture viewer adds one
     narrowly filtered `FileUpdated(file_id)` subscription so it can expose
     Unigram-style progress while its full image awaits the same synchronous
-    request. The verify-then-use and delete-then-refetch rules are kept. A
-    general progress-bearing registry becomes worthwhile with a downloads
-    screen, which this milestone does not have.
+    request. Concurrent consumers of an ordinary file share a per-file gate
+    and re-check TDLib's cache after waiting, so two fast activations cannot
+    issue two synchronous requests. The chat view also reserves a downloading
+    media id before yielding to GTK; activating it again is announced and does
+    not create a second player when the first request completes. The
+    verify-then-use and delete-then-refetch rules are kept. A general
+    progress-bearing registry becomes worthwhile with a downloads screen,
+    which this milestone does not have.
 11. **Bulk actions intersect `messageProperties` client-side.** TDLib has no
     batch properties call, so "delete for everyone" over a selection is
     offered only when every message allows it — the same result Unigram's

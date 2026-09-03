@@ -188,6 +188,9 @@ messages in an audio player with a seek slider (Left/Right seek, Space plays
 and pauses, Escape closes). Documents open in the system's default
 application. Anything can be written to disk with "Save as…". Files are
 downloaded through TDLib on demand and verified to still exist before use.
+Activating the same media again while that download is pending does not start
+a second download or player; Lingram announces that the download is already
+in progress.
 
 Music and video prefer libmpv, rendered inside the GTK window with Lingram's
 own keyboard- and screen-reader-friendly controls. Voice playback/recording,
