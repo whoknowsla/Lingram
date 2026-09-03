@@ -1701,10 +1701,18 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
                     )
                 }
                 Ok(_) => {}
-                Err(error) => inner.announcer.announce(
-                    Class::Urgent,
-                    &format!("Comments could not be opened: {error}"),
-                ),
+                // Silent when the user has moved on, for the same reason the
+                // refusal above is: the failure is about a post they left.
+                Err(error)
+                    if inner.chat_id.get() == source_chat_id
+                        && inner.scope_generation.get() == generation =>
+                {
+                    inner.announcer.announce(
+                        Class::Urgent,
+                        &format!("Comments could not be opened: {error}"),
+                    )
+                }
+                Err(_) => {}
             }
         }
     ));

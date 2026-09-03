@@ -1258,6 +1258,26 @@ artifacts.
     moved after the gate, so it no longer promises a scope that will not
     open.
 
+61. **A window that speaks has to register with the `Announcer`.**
+    `gtk_accessible_announce` emits from one node and a screen reader follows
+    the focused window, so an announcement made from the shell window while
+    the user is in another toplevel is an announcement in the wrong window.
+    The call windows, split view's conversation and the chat create/edit
+    windows all call `Announcer::add_root`; the four media windows built by
+    `media::shell` never did, and every one of them speaks — the volume step,
+    the playback speed, "Playing, 3:20", the profile picture's download
+    progress, and every playback failure. `shell` now takes the announcer and
+    registers, which is why the parameter is not optional: a window that
+    cannot speak from itself has no business being built by this helper.
+
+62. **Escape belongs to a popup while the popup is up.** `media::shell` binds
+    Escape in the capture phase at the window, which is ahead of the shortcut
+    a `GtkPopover` installs on itself, so the first Escape out of the speed
+    list closed the whole player instead of the list.
+    `focus_is_inside_popover` walks the focus widget's parents and stands
+    aside when one is a popover. The rule generalises to every
+    capture-phase Escape in this codebase.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost

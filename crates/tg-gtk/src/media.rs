@@ -95,7 +95,7 @@ pub fn open(
         }
 
         match kind {
-            MediaKind::Photo => present_photo(&parent, &title, path, &caption),
+            MediaKind::Photo => present_photo(&parent, &announcer, &title, path, &caption),
             MediaKind::Video | MediaKind::Animation | MediaKind::VideoNote => {
                 present_video(&parent, &announcer, &audio, &title, path)
             }
@@ -123,7 +123,7 @@ pub fn open_profile_photo(
     photo: &ChatPhoto,
 ) {
     let viewer_title = format!("Profile picture, {title}");
-    let (window, content) = shell(parent, &viewer_title);
+    let (window, content) = shell(parent, announcer, &viewer_title);
 
     let picture = gtk::Picture::new();
     picture.set_vexpand(true);
@@ -557,7 +557,14 @@ fn prefers_mpv_audio(kind: MediaKind) -> bool {
 }
 
 /// Common window shell: modal, titled with the narration text, Escape closes.
-fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
+///
+/// The announcer is not optional. `gtk_accessible_announce` emits from one
+/// node and a screen reader follows the focused window, so a window that
+/// speaks — and every one of these does — has to register itself or its
+/// announcements are made in the shell window the user is no longer in. This
+/// is the same registration the call windows and split view's conversation
+/// window make.
+fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -565,6 +572,7 @@ fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
         .default_width(760)
         .default_height(560)
         .build();
+    announcer.add_root(&window);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_top(12);
@@ -578,6 +586,12 @@ fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
     let closable = window.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         if key == gtk::gdk::Key::Escape {
+            // A popup owns Escape while it is up: this controller captures at
+            // the window, so without the check the first Escape out of the
+            // speed list would close the whole player instead of the list.
+            if focus_is_inside_popover(&closable) {
+                return glib::Propagation::Proceed;
+            }
             closable.close();
             return glib::Propagation::Stop;
         }
@@ -588,8 +602,14 @@ fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
     (window, content)
 }
 
-fn present_photo(parent: &gtk::Window, title: &str, path: &str, caption: &str) {
-    let (window, content) = shell(parent, title);
+fn present_photo(
+    parent: &gtk::Window,
+    announcer: &Announcer,
+    title: &str,
+    path: &str,
+    caption: &str,
+) {
+    let (window, content) = shell(parent, announcer, title);
 
     let picture = gtk::Picture::for_filename(path);
     picture.set_vexpand(true);
@@ -1000,7 +1020,7 @@ fn present_video(
     title: &str,
     path: &str,
 ) {
-    let (window, content) = shell(parent, title);
+    let (window, content) = shell(parent, announcer, title);
 
     let stack = gtk::Stack::builder().vexpand(true).hexpand(true).build();
     content.append(&stack);
@@ -1405,7 +1425,7 @@ fn present_audio(
     rate: f64,
     prefer_mpv: bool,
 ) {
-    let (window, content) = shell(parent, title);
+    let (window, content) = shell(parent, announcer, title);
     window.set_default_size(520, 260);
 
     let heading = gtk::Label::builder()
@@ -1646,6 +1666,21 @@ fn focus_is_within(widget: &impl IsA<gtk::Widget>) -> bool {
         return false;
     };
     focus == *widget || focus.is_ancestor(widget)
+}
+
+/// True when the keyboard is inside a popup rather than the window proper.
+/// A `GtkPopover` is parented to the widget it hangs off, so it is inside
+/// this window's tree and a capture-phase controller here sees its keys
+/// first; Escape in particular belongs to the popup while it is up.
+fn focus_is_inside_popover(window: &gtk::Window) -> bool {
+    let mut node = gtk::prelude::RootExt::focus(window);
+    while let Some(widget) = node {
+        if widget.is::<gtk::Popover>() {
+            return true;
+        }
+        node = widget.parent();
+    }
+    false
 }
 
 /// `Navigation`, not `Info`: holding an arrow key must speak every step. The
