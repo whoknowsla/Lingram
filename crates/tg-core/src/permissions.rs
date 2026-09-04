@@ -31,6 +31,10 @@ pub enum SendRestriction {
     SecretChatPending,
     /// A secret chat that was cancelled by either side.
     SecretChatClosed,
+    /// This peer is on the main block list. Telegram lets a blocked
+    /// conversation be reopened at once, so the surface offers the unblock in
+    /// place of the message box rather than only explaining itself.
+    Blocked { bot: bool },
 }
 
 /// What the open chat allows this user to send.

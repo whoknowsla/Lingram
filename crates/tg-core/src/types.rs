@@ -381,6 +381,15 @@ impl ChatKind {
         }
     }
 
+    /// The person on the other side of a one-to-one chat. `None` for a group
+    /// or a channel, which have no single peer to name, block or call.
+    pub fn peer_user_id(&self) -> Option<UserId> {
+        match self {
+            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => Some(*user_id),
+            _ => None,
+        }
+    }
+
     /// The secret chat behind this chat, if it is one.
     pub fn secret_chat_id(&self) -> Option<SecretChatId> {
         match self {
@@ -700,6 +709,29 @@ pub struct Chat {
     /// filled with `group_call_id == 0` when no call is running, so an absent
     /// call and an inactive one are the same thing to every consumer.
     pub video_chat: Option<VideoChat>,
+    /// The block list this chat's peer is on, `None` when nobody is blocked.
+    /// TDLib keeps it on the chat as well as on `userFullInfo`, and the chat
+    /// is what every surface here already holds.
+    pub block_list: Option<BlockList>,
+}
+
+/// TDLib's `BlockList`. Blocking someone's *stories* is a different list from
+/// blocking them outright, and only the main list stops messages and calls —
+/// so the two are kept apart rather than collapsed into a boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockList {
+    Main,
+    Stories,
+}
+
+impl BlockList {
+    pub fn parse(v: &Value) -> Option<BlockList> {
+        match v["@type"].as_str()? {
+            "blockListMain" => Some(BlockList::Main),
+            "blockListStories" => Some(BlockList::Stories),
+            _ => None,
+        }
+    }
 }
 
 impl Chat {
@@ -740,6 +772,7 @@ impl Chat {
                 .as_bool()
                 .unwrap_or(false),
             video_chat: VideoChat::parse(&v["video_chat"]),
+            block_list: BlockList::parse(&v["block_list"]),
         }
     }
 
@@ -749,6 +782,13 @@ impl Chat {
 
     pub fn can_be_deleted(&self) -> bool {
         self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
+    }
+
+    /// Whether the peer is blocked outright. Unigram asks the same question
+    /// the same way (`chat.BlockList is BlockListMain`): a stories-only block
+    /// leaves messaging alone, so it must not take the message box away.
+    pub fn is_blocked(&self) -> bool {
+        self.block_list == Some(BlockList::Main)
     }
 }
 
@@ -850,6 +890,14 @@ pub struct ChatProfile {
     /// Present only for a secret chat, carrying the state and the key hash
     /// the two devices compare.
     pub secret_chat: Option<SecretChat>,
+    /// Whether this chat's peer can be blocked from here
+    /// (`block::can_block`). Resolved when the profile is built, for the same
+    /// reason `can_edit` is: it needs the account's own id, which the profile
+    /// does not carry.
+    pub can_block: bool,
+    /// Whether that peer is already on the main block list, which turns the
+    /// profile's block control into its unblock.
+    pub is_blocked: bool,
 }
 
 /// One member of a group or channel, as the profile's Members tab shows them.

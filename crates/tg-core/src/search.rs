@@ -137,6 +137,7 @@ mod tests {
             can_be_deleted_only_for_self: false,
             can_be_deleted_for_all_users: false,
             video_chat: None,
+            block_list: None,
         }
     }
 

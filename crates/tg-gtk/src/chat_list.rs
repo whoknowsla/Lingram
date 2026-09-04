@@ -22,6 +22,7 @@ use crate::{focus, menu};
 
 const PAGE: usize = 40;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
+type ModalHandler = Rc<dyn Fn(bool)>;
 
 pub struct ChatList {
     pub root: gtk::Widget,
@@ -53,6 +54,14 @@ impl ChatList {
     pub fn connect_deleted(&self, handler: impl Fn(ChatId) + 'static) {
         *self.controller.on_deleted.borrow_mut() = Some(Rc::new(handler));
     }
+
+    /// Reports whether one of this list's confirmations is up. The shell
+    /// hands that to the conversation, because Escape is resolved once for
+    /// the whole surface: without it, Escape aimed at a chat-row dialog
+    /// unwinds the conversation ladder behind it and closes the chat.
+    pub fn connect_modal(&self, handler: impl Fn(bool) + 'static) {
+        *self.controller.on_modal.borrow_mut() = Some(Rc::new(handler));
+    }
 }
 
 struct Controller {
@@ -71,9 +80,17 @@ struct Controller {
     populated: Cell<bool>,
     on_deleted: RefCell<Option<ChatHandler>>,
     on_open: RefCell<Option<ChatHandler>>,
+    on_modal: RefCell<Option<ModalHandler>>,
 }
 
 impl Controller {
+    /// Announces a dialog of this list's own opening or closing.
+    fn set_modal(&self, open: bool) {
+        if let Some(handler) = self.on_modal.borrow().clone() {
+            handler(open);
+        }
+    }
+
     fn open(&self, chat_id: ChatId) {
         if chat_id == 0 {
             return;
@@ -114,6 +131,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         populated: Cell::new(false),
         on_deleted: RefCell::new(None),
         on_open: RefCell::new(None),
+        on_modal: RefCell::new(None),
     });
 
     list.connect_row_activated(clone!(
@@ -236,6 +254,11 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
     };
     let list = controller.current_list.get();
     let position = chat.position_in(list);
+    let peer_kind = chat
+        .kind
+        .peer_user_id()
+        .and_then(|user_id| controller.session.store.user(user_id))
+        .map(|user| user.kind);
     let context = ChatContext {
         list,
         is_pinned: position.is_some_and(|position| position.is_pinned),
@@ -255,6 +278,9 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             },
             controller.session.store.my_id(),
         ),
+        can_block: tg_core::block::can_block(&chat.kind, controller.session.store.my_id()),
+        is_blocked: chat.is_blocked(),
+        peer_is_bot: peer_kind == Some(UserKind::Bot),
     };
     let lines = chat_lines(&chat_menu(&context));
     if lines.is_empty() {
@@ -377,6 +403,7 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
             });
         }
         "start-secret-chat" => start_secret_chat_flow(controller, chat),
+        "block" | "unblock" => block_chat_flow(controller, chat, id == "block"),
         "delete" => delete_chat_flow(controller, chat),
         other => tracing::debug!(action = other, "unhandled chat action"),
     }
@@ -406,7 +433,10 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
     dialog.set_close_response("cancel");
     let controller = Rc::clone(controller);
     glib::spawn_future_local(async move {
-        if dialog.choose_future(Some(&controller.window)).await != "start" {
+        controller.set_modal(true);
+        let answer = dialog.choose_future(Some(&controller.window)).await;
+        controller.set_modal(false);
+        if answer != "start" {
             return;
         }
         match controller.session.create_secret_chat(user_id).await {
@@ -421,6 +451,63 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
                 &format!("Could not start the secret chat: {error}"),
+            ),
+        }
+    });
+}
+
+/// Blocking and unblocking both ask first, as Unigram does
+/// (`AreYouSureBlockContact`, `AreYouSureUnblockContact`). Both directions
+/// change what another person may do to this account, and the row they were
+/// invoked from says nothing about either afterwards — so the question, and
+/// then the announcement, are the whole feedback the user gets.
+fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
+    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+    let bot = chat
+        .kind
+        .peer_user_id()
+        .and_then(|user_id| controller.session.store.user(user_id))
+        .is_some_and(|user| user.kind == UserKind::Bot);
+    let dialog = adw::AlertDialog::new(
+        Some(&tg_summary::block_confirmation_heading(&title, blocking)),
+        Some(&tg_summary::block_confirmation_body(&title, blocking, bot)),
+    );
+    let confirm = if blocking { "block" } else { "unblock" };
+    dialog.add_response("cancel", "Cancel");
+    // The same label the menu entry carried, so the question and the item
+    // that asked it cannot drift apart.
+    dialog.add_response(
+        confirm,
+        if blocking {
+            ChatAction::Block { bot }.label()
+        } else {
+            ChatAction::Unblock { bot }.label()
+        },
+    );
+    if blocking {
+        dialog.set_response_appearance(confirm, adw::ResponseAppearance::Destructive);
+    }
+    // Cancel is the default: Enter on a dialog the user did not mean to open
+    // must not change what someone else can do.
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        // While the dialog is up it owns Escape, here as in the conversation.
+        controller.set_modal(true);
+        let answer = dialog.choose_future(Some(&controller.window)).await;
+        controller.set_modal(false);
+        if answer != confirm {
+            return;
+        }
+        match controller.session.set_chat_blocked(&chat, blocking).await {
+            Ok(()) => controller.announcer.announce(
+                Class::Info,
+                &tg_summary::block_announcement(&title, blocking),
+            ),
+            Err(error) => controller.announcer.announce(
+                Class::Urgent,
+                &format!("Could not change the block: {error}"),
             ),
         }
     });
@@ -469,7 +556,10 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        if dialog.choose_future(Some(&controller.window)).await != "delete" {
+        controller.set_modal(true);
+        let answer = dialog.choose_future(Some(&controller.window)).await;
+        controller.set_modal(false);
+        if answer != "delete" {
             return;
         }
         let revoke = revoke_box.is_some_and(|check| check.is_active());

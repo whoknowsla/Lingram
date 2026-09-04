@@ -63,6 +63,24 @@ pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
     }
 }
 
+/// The same fallbacks for a chat that is only known as a profile. A deleted
+/// account carries no name at all — TDLib leaves both the chat title and
+/// every name field empty — so a control built from `profile.title` alone
+/// would ask "Block ?" and announce " blocked".
+pub fn profile_display_title(profile: &ChatProfile) -> String {
+    if profile.is_saved_messages {
+        return "Saved Messages".to_owned();
+    }
+    let title = profile.title.trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    match profile.kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => "Deleted account".to_owned(),
+        _ => "Unnamed chat".to_owned(),
+    }
+}
+
 /// Content summary, mirroring `Automation.GetSummary(details: false)`: the
 /// type label plus the caption. Used for chat-list previews and anywhere a
 /// short line is wanted.
@@ -1049,6 +1067,50 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
             "Waiting for the other person's device to accept this secret chat"
         }
         SendRestriction::SecretChatClosed => "This secret chat was cancelled",
+        SendRestriction::Blocked { bot: false } => {
+            "You blocked this person. Unblock them to send messages"
+        }
+        SendRestriction::Blocked { bot: true } => "You blocked this bot. Unblock it to write here",
+    }
+}
+
+/// The heading of the question asked before blocking or unblocking someone.
+/// Both Unigram and this client confirm both directions
+/// (`AreYouSureBlockContact`, `AreYouSureUnblockContact`), because either one
+/// silently changes what a person can do to you.
+pub fn block_confirmation_heading(title: &str, blocking: bool) -> String {
+    if blocking {
+        format!("Block {title}?")
+    } else {
+        format!("Unblock {title}?")
+    }
+}
+
+/// The body of that question. Unigram's `BlockUserAlert` names what a block
+/// actually stops — "from messaging and calling you on Telegram" — and that
+/// is the part being decided, so it is kept.
+pub fn block_confirmation_body(title: &str, blocking: bool, bot: bool) -> String {
+    match (blocking, bot) {
+        (true, false) => {
+            format!("{title} will not be able to message or call you, and will not see when you are online.")
+        }
+        (true, true) => {
+            format!("{title} will stop sending you messages. You can unblock it again at any time.")
+        }
+        (false, false) => {
+            format!("{title} will be able to message and call you again.")
+        }
+        (false, true) => format!("{title} will be able to message you again."),
+    }
+}
+
+/// Said once the server has answered, naming who it was about: the row or
+/// conversation the user acted on may no longer be where the focus is.
+pub fn block_announcement(title: &str, blocking: bool) -> String {
+    if blocking {
+        format!("{title} blocked")
+    } else {
+        format!("{title} unblocked")
     }
 }
 
@@ -2200,6 +2262,7 @@ mod tests {
             can_be_deleted_only_for_self: false,
             can_be_deleted_for_all_users: false,
             video_chat: None,
+            block_list: None,
         }
     }
 
@@ -2319,6 +2382,8 @@ mod tests {
             can_set_auto_delete: true,
             can_edit: false,
             can_get_members: false,
+            can_block: true,
+            is_blocked: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -2353,6 +2418,8 @@ mod tests {
             can_set_auto_delete: false,
             can_edit: false,
             can_get_members: true,
+            can_block: false,
+            is_blocked: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -3132,6 +3199,60 @@ mod tests {
         assert_eq!(
             group_call_status(false, "", 1, &["Alice".to_owned()]),
             "1 participant, Alice is speaking"
+        );
+    }
+
+    #[test]
+    fn a_nameless_profile_still_has_something_to_call_it() {
+        let mut profile = ChatProfile {
+            title: String::new(),
+            kind: ChatKind::Private { user_id: 5 },
+            user_kind: Some(UserKind::Deleted),
+            is_saved_messages: false,
+            username: String::new(),
+            phone_number: String::new(),
+            about: String::new(),
+            presence: None,
+            is_premium: false,
+            member_count: None,
+            invite_link: String::new(),
+            message_auto_delete_time: 0,
+            secret_chat: None,
+            can_set_auto_delete: false,
+            can_edit: false,
+            can_get_members: false,
+            can_block: true,
+            is_blocked: false,
+        };
+        assert_eq!(profile_display_title(&profile), "Deleted account");
+        profile.title = "  Alice  ".to_owned();
+        assert_eq!(profile_display_title(&profile), "Alice");
+        profile.title = String::new();
+        profile.kind = ChatKind::Supergroup { is_channel: false };
+        assert_eq!(profile_display_title(&profile), "Unnamed chat");
+    }
+
+    #[test]
+    fn the_block_question_names_the_person_and_what_it_stops() {
+        assert_eq!(block_confirmation_heading("Alice", true), "Block Alice?");
+        assert_eq!(block_confirmation_heading("Alice", false), "Unblock Alice?");
+        assert!(block_confirmation_body("Alice", true, false).contains("message or call you"));
+        assert!(block_confirmation_body("Alice", false, false).contains("again"));
+        // A bot is not called or told when you are online, so it is not
+        // promised either.
+        assert!(!block_confirmation_body("Helper", true, true).contains("call"));
+        assert_eq!(block_announcement("Alice", true), "Alice blocked");
+        assert_eq!(block_announcement("Alice", false), "Alice unblocked");
+    }
+
+    #[test]
+    fn a_blocked_chat_explains_itself_in_the_peer_s_terms() {
+        assert!(
+            send_restriction_reason(SendRestriction::Blocked { bot: false })
+                .contains("this person")
+        );
+        assert!(
+            send_restriction_reason(SendRestriction::Blocked { bot: true }).contains("this bot")
         );
     }
 }

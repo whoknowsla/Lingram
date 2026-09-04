@@ -57,6 +57,7 @@ ADRs); divergences are listed at the bottom.
 | Bot invoice checkout: `inlineKeyboardButtonTypeBuy`, Telegram Stars, seller order/shipping fields, HTTPS Stripe/SmartGlocal card tokenization, cancel-default review and token-only `sendPaymentForm` | Implemented + live Premium bot/Orca pass required; web-only providers remain unavailable | `tg-core/src/payment.rs`, `session/`, `types.rs`, `tg-summary`, `tg-gtk/src/{payment,chat_view}.rs` |
 | Telegram application links: `@username`, ID mentions, `t.me`/`telegram.me`/`telegram.dog`, and `tg:` public-chat, message, and invite links stay in-app; private invites show accessible information plus Join/Request to join, linked messages receive a focused history slice, and unsupported Telegram deep-link types are announced without opening a browser | Implemented + live invite/link/Orca pass required | `tg-core/src/{links,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
 | No message box in a chat that refuses messages (read-only channel, muted group, restricted user, left/banned), with the reason spoken | Done | `tg-core/src/permissions.rs`, `tg-gtk/src/chat_view.rs` |
+| Blocking a person: Block/Unblock on the private chat row and in the chat profile, a confirmation in both directions, `chat.block_list` + `updateChatBlockList` in the store, and a blocked conversation that offers the unblock where its message box was | Implemented + open-chat Orca pass required | `tg-core/src/{block,types,store,reducer,actions,permissions}.rs`, `session/`, `tg-summary`, `tg-gtk/src/{chat_list,chat_profile,chat_view}.rs` |
 | Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, language, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
 | Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll, split view, application-wide audio devices), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
 | Split view: the conversation in a window of its own, Tab confined to it, Escape closes it and returns to the chat list | Implemented + Orca pass required | `tg-core/src/interaction.rs`, `tg-gtk/src/app.rs`, `settings/local.rs` |
@@ -1283,6 +1284,54 @@ artifacts.
     aside when one is a popover. The rule generalises to every
     capture-phase Escape in this codebase.
 
+63. **Unblocking a bot says "Unblock bot", where Unigram says "Restart Bot".**
+    Unigram's label is honest about what its handler does: `DialogViewModel.
+    Unblock` unblocks a bot *and* calls `Start()`, sending `/start`. This
+    client only unblocks, so it promises only that — a button that says
+    "restart" and sends nothing is the kind of quiet lie the rest of this
+    surface is built to avoid. The block direction keeps Unigram's own
+    wording split ("Block bot" / "Block user"), because that costs nothing.
+
+64. **Only the main block list is written, and only from a one-to-one chat.**
+    TDLib's `setMessageSenderBlockList` takes any `MessageSender` and either
+    `blockListMain` or `blockListStories`. Stories do not exist in this
+    client, so `blockListStories` is parsed (it must not be mistaken for a
+    real block — a stories block leaves messaging alone) but never written.
+    And the sender is always the `messageSenderUser` behind a private or
+    secret chat, as Unigram's `ToggleIsBlocked` resolves it; blocking a
+    group's sender is a different surface, reached from a message, that
+    neither this client nor its chat rows offer.
+
+63. **The unblock stands where the message box stood, and is that chat's
+    composer tab stop while it does.** A blocked private chat has no message
+    box (`Store::send_rights` answers `SendRestriction::Blocked` before it
+    consults chat permissions), so Tab out of the history would otherwise
+    reach nothing — the same hole the discussion Join button fills.
+    `ChatView::composer_widget` therefore returns the unblock when it is
+    visible, initial focus falls back to it, and when the block is lifted the
+    focus moves to the message box that replaces it: the button the user is
+    standing on is about to disappear. Its Shift+Tab is bound, like the join
+    button's, because a lone button after a list has no natural way back.
+
+64. **Every in-window dialog has to hold that window's Escape, including the
+    ones a *different* surface opens.** `adw::AlertDialog` is presented inside
+    its parent window, so a capture-phase Escape on that window sees the key
+    first and unwinds behind the open question. The conversation already had
+    `dialog_open` for its own alerts; the chat list's confirmations
+    (block, delete, start secret chat) are presented into the same window and
+    now report through `ChatList::connect_modal`, which the shell hands to
+    `ChatView::set_dialog_open`. The chat information window keeps its own
+    flag for the same reason — its Escape closes the whole window, so an
+    unguarded confirmation there loses both the answer and the window.
+
+65. **A control that a dialog will return to must stay focusable across it.**
+    Making the pressed button insensitive before presenting a confirmation
+    reads as defensive, but an insensitive widget cannot hold focus: GTK drops
+    it, the dialog has nowhere to give it back, and in the conversation's case
+    `apply_send_rights` then sees no focused unblock and leaves the user
+    nowhere when the message box returns. Re-entrancy is guarded by the
+    dialog flag instead, which costs no focus.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost
@@ -1328,6 +1377,12 @@ history parsing ever shows up somewhere that matters.
   and user-added poll options are not implemented. Paid reactions and browsing
   arbitrary custom emoji beyond TDLib's per-message top/recent/popular results
   are not implemented.
+- Blocking gaps: the blocked list in Settings > Privacy lists and unblocks but
+  cannot add someone (Unigram's `SettingsBlockedChatsViewModel.Block` picks
+  them from a chat picker), a group's message sender cannot be blocked from
+  one of their messages, and TDLib's `chatActionBarReportAddBlock` — the
+  "report / add contact / block" bar Unigram shows above a stranger's first
+  message — has no surface here.
 - Downloads screen, download progress announcements, streaming playback of a
   partially downloaded file.
 - Settings Unigram has and this deliberately does not:

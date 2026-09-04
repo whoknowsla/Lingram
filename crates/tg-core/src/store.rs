@@ -318,6 +318,23 @@ impl Store {
     pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
         match self.chat(chat_id) {
             Some(chat) => {
+                // A blocked peer answers before anything else a private chat
+                // could say: Telegram takes the message box away and offers
+                // the unblock in its place, and that remedy is the same
+                // whatever the chat's other state is.
+                if crate::block::blocks_messaging(chat.block_list) {
+                    if let Some(user_id) = chat.kind.peer_user_id() {
+                        let bot = matches!(
+                            self.user(user_id).map(|user| user.kind),
+                            Some(crate::types::UserKind::Bot)
+                        );
+                        return crate::permissions::SendRights {
+                            text: false,
+                            voice: false,
+                            restriction: Some(crate::permissions::SendRestriction::Blocked { bot }),
+                        };
+                    }
+                }
                 // A secret chat that is not `Ready` has no key yet, so it
                 // cannot carry anything regardless of chat permissions. The
                 // conversation then builds no message box at all rather than
@@ -850,6 +867,47 @@ mod tests {
         assert_eq!(signals.first().unwrap().sequence, 45);
         assert_eq!(signals.last().unwrap().sequence, 300);
         assert_eq!(store.call_signals_after(7, 298).len(), 2);
+    }
+
+    #[test]
+    fn a_blocked_person_gets_no_message_box_and_a_named_reason() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        let chat = |block_list: serde_json::Value| {
+            Chat::parse(&serde_json::json!({
+                "id": 7,
+                "type": {"@type": "chatTypePrivate", "user_id": 3},
+                "title": "Alice",
+                "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+                "block_list": block_list,
+            }))
+        };
+        writer.upsert_chat(chat(serde_json::json!({"@type": "blockListMain"})));
+        let rights = store.send_rights(7);
+        assert!(!rights.text);
+        assert!(!rights.voice);
+        assert_eq!(
+            rights.restriction,
+            Some(crate::permissions::SendRestriction::Blocked { bot: false })
+        );
+
+        // Blocking someone's stories is not blocking them.
+        writer.upsert_chat(chat(serde_json::json!({"@type": "blockListStories"})));
+        assert!(store.send_rights(7).text);
+
+        // The bot wording follows the peer, so the surface can say "bot".
+        writer.upsert_user(User::parse(&serde_json::json!({
+            "id": 3,
+            "first_name": "Helper",
+            "type": {"@type": "userTypeBot"},
+        })));
+        writer.upsert_chat(chat(serde_json::json!({"@type": "blockListMain"})));
+        assert_eq!(
+            store.send_rights(7).restriction,
+            Some(crate::permissions::SendRestriction::Blocked { bot: true })
+        );
     }
 
     #[test]

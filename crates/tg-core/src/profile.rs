@@ -135,6 +135,8 @@ mod tests {
             can_edit: false,
             can_get_members,
             secret_chat: None,
+            can_block: false,
+            is_blocked: false,
         }
     }
 

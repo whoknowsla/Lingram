@@ -119,6 +119,15 @@ pub enum ChatAction {
     /// Opens a new end-to-end encrypted chat with the same person. Offered
     /// only on a private chat row (`secret::can_start_secret_chat`).
     StartSecretChat,
+    /// Stops this person messaging and calling. Offered only where
+    /// `block::can_block` allows it; `bot` decides only the wording, because
+    /// Telegram calls the same request "stop" when the peer is a bot.
+    Block {
+        bot: bool,
+    },
+    Unblock {
+        bot: bool,
+    },
     Delete,
 }
 
@@ -208,6 +217,8 @@ impl ChatAction {
             ChatAction::MarkRead => "mark-read",
             ChatAction::MarkUnread => "mark-unread",
             ChatAction::StartSecretChat => "start-secret-chat",
+            ChatAction::Block { .. } => "block",
+            ChatAction::Unblock { .. } => "unblock",
             ChatAction::Delete => "delete",
         }
     }
@@ -223,6 +234,13 @@ impl ChatAction {
             ChatAction::MarkRead => "Mark as read",
             ChatAction::MarkUnread => "Mark as unread",
             ChatAction::StartSecretChat => "Start secret chat",
+            ChatAction::Block { bot: false } => "Block user",
+            ChatAction::Block { bot: true } => "Block bot",
+            ChatAction::Unblock { bot: false } => "Unblock user",
+            // Unigram says "Restart Bot" here because unblocking a bot also
+            // sends it `/start`. This client only unblocks, so the label says
+            // only that: a button must not promise a message it never sends.
+            ChatAction::Unblock { bot: true } => "Unblock bot",
             ChatAction::Delete => "Delete chat",
         }
     }
@@ -289,6 +307,14 @@ pub struct ChatContext {
     pub can_delete: bool,
     /// `secret::can_start_secret_chat` for this row's peer.
     pub can_start_secret_chat: bool,
+    /// `block::can_block` for this row's peer: a group, a channel and Saved
+    /// Messages are all false, and get no block entry at all.
+    pub can_block: bool,
+    /// Whether that peer is already on the main block list, which turns the
+    /// entry into its unblock.
+    pub is_blocked: bool,
+    /// Whether the peer is a bot, which changes only the wording.
+    pub peer_is_bot: bool,
 }
 
 /// What the selection as a whole allows.
@@ -415,11 +441,23 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
     let secret = context
         .can_start_secret_chat
         .then_some(ChatAction::StartSecretChat);
+    // Also its own group: blocking acts on the *person*, not on this chat,
+    // and it is the one entry here that changes what they can do to you.
+    let block = context.can_block.then_some(if context.is_blocked {
+        ChatAction::Unblock {
+            bot: context.peer_is_bot,
+        }
+    } else {
+        ChatAction::Block {
+            bot: context.peer_is_bot,
+        }
+    });
     let delete = context.can_delete.then_some(ChatAction::Delete);
     flatten(vec![
         move_and_pin,
         state,
         secret.into_iter().collect(),
+        block.into_iter().collect(),
         delete.into_iter().collect(),
     ])
 }
@@ -642,6 +680,9 @@ mod tests {
             is_unread: false,
             can_delete: true,
             can_start_secret_chat: false,
+            can_block: false,
+            is_blocked: false,
+            peer_is_bot: false,
         });
         assert_eq!(
             items(&menu),
@@ -654,6 +695,52 @@ mod tests {
             ]
         );
         assert!(ChatAction::Delete.is_destructive());
+    }
+
+    #[test]
+    fn a_person_gets_one_block_entry_that_flips_with_the_block_list() {
+        let mut context = ChatContext {
+            list: ChatListKey::Main,
+            is_pinned: false,
+            is_muted: false,
+            is_unread: false,
+            can_delete: true,
+            can_start_secret_chat: true,
+            can_block: true,
+            is_blocked: false,
+            peer_is_bot: false,
+        };
+        assert!(items(&chat_menu(&context)).contains(&ChatAction::Block { bot: false }));
+        context.is_blocked = true;
+        let unblock = ChatAction::Unblock { bot: false };
+        let entries = items(&chat_menu(&context));
+        assert!(entries.contains(&unblock));
+        assert!(!entries.contains(&ChatAction::Block { bot: false }));
+        // Blocking acts on the person, so it never sits in the group that
+        // moves this chat around, and never after the delete.
+        let position = entries.iter().position(|entry| *entry == unblock).unwrap();
+        let delete = entries
+            .iter()
+            .position(|entry| *entry == ChatAction::Delete)
+            .unwrap();
+        assert!(position < delete);
+        // A group offers nothing here at all.
+        context.can_block = false;
+        assert!(!items(&chat_menu(&context))
+            .iter()
+            .any(|entry| matches!(entry, ChatAction::Block { .. } | ChatAction::Unblock { .. })));
+    }
+
+    #[test]
+    fn blocking_a_bot_keeps_one_action_id_and_changes_only_the_wording() {
+        // The GTK layer dispatches on the id, so both wordings must reach the
+        // same handler.
+        assert_eq!(ChatAction::Block { bot: true }.id(), "block");
+        assert_eq!(ChatAction::Block { bot: false }.id(), "block");
+        assert_eq!(ChatAction::Unblock { bot: true }.id(), "unblock");
+        assert_eq!(ChatAction::Block { bot: true }.label(), "Block bot");
+        assert_eq!(ChatAction::Unblock { bot: true }.label(), "Unblock bot");
+        assert!(!ChatAction::Block { bot: false }.is_destructive());
     }
 
     // -- Attach ----------------------------------------------------------

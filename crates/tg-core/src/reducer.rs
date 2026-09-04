@@ -293,6 +293,22 @@ impl Reducer {
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
             }
+            // Blocking is a per-sender request but TDLib answers on the
+            // chat, so the whole app can key off the chat it already holds.
+            // Both surfaces care: the row's menu flips between Block and
+            // Unblock, and the open conversation swaps its message box for
+            // the unblock.
+            "updateChatBlockList" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let block_list = BlockList::parse(&update["block_list"]);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.block_list = block_list)
+                {
+                    self.publish_row_updated(chat_id);
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             // A secret chat's state, layer and key hash arrive here and
             // nowhere else. `updateSecretChat` names only the secret chat id,
             // so the chat it belongs to is resolved before publishing — the

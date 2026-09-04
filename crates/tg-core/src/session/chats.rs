@@ -401,6 +401,8 @@ impl Session {
                     can_edit: false,
                     can_get_members: false,
                     secret_chat,
+                    can_block: crate::block::can_block(&chat.kind, self.store.my_id()),
+                    is_blocked: chat.is_blocked(),
                 })
             }
             ChatKind::BasicGroup => {
@@ -434,6 +436,10 @@ impl Session {
                     // A basic group's members come with its full info.
                     can_get_members: true,
                     secret_chat: None,
+                    // A group has no single peer to block; blocking one of
+                    // its senders is a different surface.
+                    can_block: false,
+                    is_blocked: false,
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -468,9 +474,34 @@ impl Session {
                     can_edit: offers_editing(chat.kind, chat.permissions, &group),
                     can_get_members: full["can_get_members"].as_bool().unwrap_or(false),
                     secret_chat: None,
+                    can_block: false,
+                    is_blocked: false,
                 })
             }
         }
+    }
+
+    /// Blocks or unblocks the person on the other side of a one-to-one chat.
+    ///
+    /// Telegram blocks a *sender*, so a secret chat blocks the user behind it
+    /// rather than the secret chat — Unigram's `ToggleIsBlocked` resolves
+    /// `ChatTypeSecret` to `secret.UserId` for exactly that reason. A group or
+    /// channel has no such peer and is refused here rather than sent as a
+    /// `messageSenderChat` the user never asked for.
+    pub async fn set_chat_blocked(&self, chat: &Chat, blocked: bool) -> TdResult<()> {
+        let Some(user_id) = chat.kind.peer_user_id().filter(|id| *id != 0) else {
+            return Err(TdError::Decode(
+                "only a private or secret chat has a person to block".into(),
+            ));
+        };
+        self.set_sender_blocked(
+            &crate::account::BlockedSender {
+                user_id,
+                chat_id: 0,
+            },
+            blocked,
+        )
+        .await
     }
 
     /// Searches one conversation with TDLib-owned pagination. Secret chats

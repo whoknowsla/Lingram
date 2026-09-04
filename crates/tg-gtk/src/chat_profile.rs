@@ -21,9 +21,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gtk::prelude::*;
+use adw::prelude::*;
+use tg_core::actions::ChatAction;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
-use tg_core::types::{ChatId, ChatKind, ChatMessageSearchOffset, ChatProfile, MessageId};
+use tg_core::types::{ChatId, ChatKind, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
 use tg_core::Session;
 use tg_summary::ProfileRow;
 
@@ -146,15 +147,22 @@ pub fn present(
         window,
         move |_| window.close()
     ));
+    // Set while one of this window's own confirmations is up: this Escape
+    // runs in the capture phase, so without the guard the first Escape out of
+    // a dialog would close the whole information window instead of the
+    // question it was aimed at.
+    let dialog_open = Rc::new(Cell::new(false));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(glib::clone!(
         #[weak]
         window,
+        #[strong]
+        dialog_open,
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
+            if key == gtk::gdk::Key::Escape && !dialog_open.get() {
                 window.close();
                 glib::Propagation::Stop
             } else {
@@ -192,6 +200,7 @@ pub fn present(
                             chat_id,
                             &profile,
                             Rc::clone(&on_chat_replaced),
+                            Rc::clone(&dialog_open),
                         ),
                         ProfileTab::Members => {
                             let (page, reveal) = members_page(
@@ -376,6 +385,7 @@ fn information_page(
     chat_id: ChatId,
     profile: &ChatProfile,
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
+    dialog_open: Rc<Cell<bool>>,
 ) -> gtk::Widget {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let (list, scroller) = paged_list(
@@ -437,9 +447,16 @@ fn information_page(
         .label("Edit\u{2026}")
         .visible(false)
         .build();
+    // Blocking is about the person, not the chat, so it sits with the other
+    // things this window can do to them rather than among the facts above.
+    let block_button = gtk::Button::builder()
+        .label(ChatAction::Block { bot: false }.label())
+        .visible(false)
+        .build();
     actions.append(&edit_button);
     actions.append(&timer_button);
     actions.append(&key_button);
+    actions.append(&block_button);
     page.append(&actions);
 
     focus::make_single_tab_stop(
@@ -449,6 +466,7 @@ fn information_page(
             let edit_button = edit_button.clone();
             let timer_button = timer_button.clone();
             let key_button = key_button.clone();
+            let block_button = block_button.clone();
             move || {
                 Some(if edit_button.is_visible() {
                     edit_button.clone().upcast()
@@ -456,6 +474,8 @@ fn information_page(
                     timer_button.clone().upcast()
                 } else if key_button.is_visible() {
                     key_button.clone().upcast()
+                } else if block_button.is_visible() {
+                    block_button.clone().upcast()
                 } else {
                     close.clone().upcast()
                 })
@@ -551,10 +571,154 @@ fn information_page(
             );
         });
     }
+    if profile.can_block {
+        wire_profile_block(
+            session,
+            announcer,
+            window,
+            &block_button,
+            chat_id,
+            // Never `profile.title` raw: a deleted account — which is still
+            // blockable — carries no name at all, and the question would ask
+            // "Block ?".
+            &tg_summary::profile_display_title(profile),
+            matches!(profile.user_kind, Some(UserKind::Bot)),
+            profile.is_blocked,
+            dialog_open,
+        );
+    }
     actions.set_visible(
-        edit_button.is_visible() || timer_button.is_visible() || key_button.is_visible(),
+        edit_button.is_visible()
+            || timer_button.is_visible()
+            || key_button.is_visible()
+            || block_button.is_visible(),
     );
     page.upcast()
+}
+
+/// The profile's block control. It carries the state itself rather than
+/// re-reading the profile: this window is a snapshot taken when it opened,
+/// and the label has to follow the button that was just pressed.
+#[allow(clippy::too_many_arguments)]
+fn wire_profile_block(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    button: &gtk::Button,
+    chat_id: ChatId,
+    title: &str,
+    bot: bool,
+    is_blocked: bool,
+    dialog_open: Rc<Cell<bool>>,
+) {
+    let blocked = Rc::new(Cell::new(is_blocked));
+    let apply_label = {
+        let button = button.clone();
+        let blocked = Rc::clone(&blocked);
+        move || {
+            let label = if blocked.get() {
+                ChatAction::Unblock { bot }.label()
+            } else {
+                ChatAction::Block { bot }.label()
+            };
+            button.set_label(label);
+            button.update_property(&[
+                gtk::accessible::Property::Label(label),
+                // A bot is neither called nor told when you are online, so
+                // it is not promised either — the confirmation and the
+                // conversation's own button describe a bot the same way.
+                gtk::accessible::Property::Description(match (blocked.get(), bot) {
+                    (true, false) => "Lets this person message and call you again",
+                    (true, true) => "Lets this bot send messages again",
+                    (false, false) => "Stops this person messaging and calling you",
+                    (false, true) => "Stops this bot sending messages",
+                }),
+            ]);
+        }
+    };
+    apply_label();
+    button.set_visible(true);
+
+    let session = Arc::clone(session);
+    let announcer = announcer.clone();
+    let window = window.downgrade();
+    let title = title.to_owned();
+    button.connect_clicked(move |button| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
+        // One question at a time, and the button keeps focus while it is
+        // asked: an insensitive widget cannot hold focus, and this one is
+        // where the keyboard is standing.
+        if dialog_open.get() {
+            return;
+        }
+        let blocking = !blocked.get();
+        let dialog = adw::AlertDialog::new(
+            Some(&tg_summary::block_confirmation_heading(&title, blocking)),
+            Some(&tg_summary::block_confirmation_body(&title, blocking, bot)),
+        );
+        let confirm = if blocking { "block" } else { "unblock" };
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response(
+            confirm,
+            if blocking {
+                ChatAction::Block { bot }.label()
+            } else {
+                ChatAction::Unblock { bot }.label()
+            },
+        );
+        if blocking {
+            dialog.set_response_appearance(confirm, adw::ResponseAppearance::Destructive);
+        }
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let session = Arc::clone(&session);
+        let announcer = announcer.clone();
+        let title = title.clone();
+        let blocked = Rc::clone(&blocked);
+        let apply_label = apply_label.clone();
+        let button = button.clone();
+        let dialog_open = Rc::clone(&dialog_open);
+        glib::spawn_future_local(async move {
+            // The dialog owns Escape while it is up; this window's own
+            // capture-phase handler would otherwise close it outright.
+            dialog_open.set(true);
+            let answer = dialog.choose_future(Some(&window)).await;
+            dialog_open.set(false);
+            if answer != confirm {
+                button.grab_focus();
+                return;
+            }
+            let chat = match session.store.chat(chat_id) {
+                Some(chat) => Ok(chat),
+                None => session.get_chat(chat_id).await,
+            };
+            let result = match chat {
+                Ok(chat) => session.set_chat_blocked(&chat, blocking).await,
+                Err(error) => Err(error),
+            };
+            // The button stays where the user left it either way: only its
+            // label changes, so focus never has to be rescued.
+            button.grab_focus();
+            match result {
+                Ok(()) => {
+                    blocked.set(blocking);
+                    apply_label();
+                    announcer.announce(
+                        Class::Info,
+                        &tg_summary::block_announcement(&title, blocking),
+                    );
+                }
+                // The label still says what the server believes, because it
+                // was never changed.
+                Err(error) => announcer.announce(
+                    Class::Urgent,
+                    &format!("Could not change the block: {error}"),
+                ),
+            }
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------

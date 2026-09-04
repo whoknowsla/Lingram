@@ -438,6 +438,26 @@ of the same list. `self_destruct_options_for` inserts the chat's current value
 when another device set one this list does not contain — otherwise the
 drop-down would say "Off" while messages were still being deleted.
 
+**Blocking is per sender, answered on the chat.** TDLib takes a
+`MessageSender` in `setMessageSenderBlockList` and reports the result back as
+`chat.block_list` and `updateChatBlockList`, so `ChatKind::peer_user_id`
+resolves the person (a secret chat blocks the *user* behind it, as Unigram's
+`ToggleIsBlocked` does) while every surface keys off the chat it already
+holds. `tg_core::block::can_block` gates the entry points — a private or
+secret chat with someone other than yourself, so a group row offers nothing —
+and `blocks_messaging` insists on `blockListMain`: a stories block is a
+different list and must not take the message box away.
+
+Two rules follow. **A blocked chat has no message box**: `Store::send_rights`
+answers `SendRestriction::Blocked` before it looks at chat permissions, the
+same path a read-only channel takes, and the conversation puts an Unblock
+where the composer was — that button is `composer_widget`'s answer while it
+is visible, or Tab out of the history would land on nothing. And **both
+directions ask first** (`tg_summary::block_confirmation_*`), because blocking
+and unblocking each change what another person may do to this account and
+neither is visible anywhere else afterwards. Settings > Privacy keeps the
+list of everyone blocked, which is where an unblock without a chat happens.
+
 Deleting a chat asks the same question Unigram asks: **"Also delete for
 {name}"**, a real check box in the dialog, offered only where TDLib honours a
 revoke (`permissions::delete_offers_revoke`: a private chat, another person,

@@ -769,6 +769,14 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
     }
     {
+        // Escape is resolved once for this surface, from the conversation's
+        // context. A chat-row confirmation is presented into the same window,
+        // so it has to hold that context while it is up or Escape would close
+        // the conversation behind the dialog.
+        let chat_view = Rc::clone(&chat_view);
+        chats.connect_modal(move |open| chat_view.set_dialog_open(open));
+    }
+    {
         let open = Rc::clone(&open_conversation);
         search.connect_open(move |chat_id| open(chat_id));
     }

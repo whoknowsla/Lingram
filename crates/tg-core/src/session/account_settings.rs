@@ -459,16 +459,29 @@ impl Session {
             .unwrap_or_default())
     }
 
-    /// `block_list: null` unblocks (TDLib's own convention).
-    pub async fn unblock_sender(&self, sender: &BlockedSender) -> TdResult<()> {
+    /// Puts a sender on the main block list, or takes them off it —
+    /// `block_list: null` unblocks, which is TDLib's own convention.
+    ///
+    /// The main list is the only one this client writes: `blockListStories`
+    /// hides someone's stories without stopping their messages, and nothing
+    /// here offers that choice.
+    pub async fn set_sender_blocked(&self, sender: &BlockedSender, blocked: bool) -> TdResult<()> {
         self.handle
             .send_raw(json!({
                 "@type": "setMessageSenderBlockList",
                 "sender_id": sender.to_json(),
-                "block_list": Value::Null,
+                "block_list": if blocked {
+                    json!({"@type": "blockListMain"})
+                } else {
+                    Value::Null
+                },
             }))
             .await
             .map(drop)
+    }
+
+    pub async fn unblock_sender(&self, sender: &BlockedSender) -> TdResult<()> {
+        self.set_sender_blocked(sender, false).await
     }
 
     pub async fn storage_statistics(&self) -> TdResult<StorageStats> {

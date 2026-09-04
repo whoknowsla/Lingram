@@ -16,8 +16,8 @@ use std::time::Duration;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::actions::{
-    message_menu, selection_menu, MenuEntry, MessageAction, MessageContext, SelectionAction,
-    SelectionContext,
+    message_menu, selection_menu, ChatAction, MenuEntry, MessageAction, MessageContext,
+    SelectionAction, SelectionContext,
 };
 use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader};
@@ -29,7 +29,7 @@ use tg_core::links::{
 };
 use tg_core::loader::{HistoryLoader, HistoryRequest, PAGE_SIZE};
 use tg_core::mentions::{self, MentionCandidate};
-use tg_core::permissions::{AttachRights, DiscussionJoin, SendRights};
+use tg_core::permissions::{AttachRights, DiscussionJoin, SendRestriction, SendRights};
 use tg_core::selection::Selection;
 use tg_core::settings::step_playback_speed;
 use tg_core::types::{
@@ -136,6 +136,10 @@ struct Inner {
     /// before posting. Unlike a status sentence, this remains operable from
     /// the keyboard and exposes the server's join-request state.
     discussion_join_button: gtk::Button,
+    /// Shown in place of the message box when this person is blocked. The
+    /// remedy is one keystroke away, as it is in every other Telegram
+    /// client, rather than a trip to Settings.
+    unblock_button: gtk::Button,
 
     chat_id: Cell<ChatId>,
     /// Present while the reused chat controller is showing the discussion
@@ -619,6 +623,11 @@ pub fn build(
         .halign(gtk::Align::Start)
         .visible(false)
         .build();
+    let unblock_button = gtk::Button::builder()
+        .label("Unblock user")
+        .halign(gtk::Align::Start)
+        .visible(false)
+        .build();
 
     // NOTE: containers must keep their default role — the Presentation role
     // removes their entire subtree from the accessibility tree, not just the
@@ -634,6 +643,7 @@ pub fn build(
     root.append(&composer_box);
     root.append(&restricted_label);
     root.append(&discussion_join_button);
+    root.append(&unblock_button);
 
     let inner = Rc::new(Inner {
         session: Arc::clone(session),
@@ -678,6 +688,7 @@ pub fn build(
         record_button: record_button.clone(),
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
+        unblock_button: unblock_button.clone(),
         chat_id: Cell::new(0),
         discussion: RefCell::new(None),
         scope_generation: Cell::new(0),
@@ -763,6 +774,7 @@ pub fn build(
 
     wire_scrolling(&inner);
     wire_discussion_join(&inner);
+    wire_unblock(&inner);
     wire_conversation_header(&inner);
     for (button, video) in [(&voice_call_button, false), (&video_call_button, true)] {
         button.connect_clicked(clone!(
@@ -904,6 +916,8 @@ impl ChatView {
             Some(self.inner.composer_view.clone().upcast())
         } else if self.inner.discussion_join_button.is_visible() {
             Some(self.inner.discussion_join_button.clone().upcast())
+        } else if self.inner.unblock_button.is_visible() {
+            Some(self.inner.unblock_button.clone().upcast())
         } else {
             None
         }
@@ -977,6 +991,14 @@ impl ChatView {
     /// call. While it is, the header offers no way to start another one — the
     /// controls are removed, not disabled, so they do not even take a tab
     /// stop. Safe to call with an unchanged value and with no chat open.
+    /// Lets a surface outside this view hold the conversation's Escape while
+    /// it has a dialog up. The chat list's own confirmations are presented
+    /// into the same window, so without this Escape would unwind the
+    /// conversation ladder behind an open alert.
+    pub fn set_dialog_open(&self, open: bool) {
+        self.inner.dialog_open.set(open);
+    }
+
     pub fn set_call_in_progress(&self, in_progress: bool) {
         if self.inner.call_in_progress.replace(in_progress) == in_progress {
             return;
@@ -1868,6 +1890,8 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
         inner.composer_view.grab_focus();
     } else if inner.discussion_join_button.is_visible() {
         inner.discussion_join_button.grab_focus();
+    } else if inner.unblock_button.is_visible() {
+        inner.unblock_button.grab_focus();
     } else {
         // An empty read-only channel has nowhere else to put focus.
         focus::focus_list(&inner.list);
@@ -2961,6 +2985,8 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
                 can_edit: false,
                 can_get_members: false,
                 secret_chat: None,
+                can_block: false,
+                is_blocked: false,
             }
         }
     };
@@ -4962,11 +4988,103 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
     inner.discussion_join_button.add_controller(keys);
 }
 
+/// The conversation's own unblock. It asks the same question the chat list
+/// asks before unblocking, because the answer is the same either way: this
+/// person may message and call again.
+fn wire_unblock(inner: &Rc<Inner>) {
+    inner.unblock_button.connect_clicked(clone!(
+        #[strong]
+        inner,
+        move |button| {
+            let chat_id = inner.chat_id.get();
+            let Some(chat) = inner.session.store.chat(chat_id) else {
+                return;
+            };
+            // One at a time, and never a second dialog over the first: the
+            // button stays sensitive throughout, because an insensitive
+            // widget cannot hold focus and this one is where the keyboard is
+            // standing.
+            if inner.dialog_open.get() {
+                return;
+            }
+            let bot = matches!(
+                inner.session.store.send_rights(chat_id).restriction,
+                Some(SendRestriction::Blocked { bot: true })
+            );
+            let title = display_title(&inner, &chat);
+            let dialog = adw::AlertDialog::new(
+                Some(&tg_summary::block_confirmation_heading(&title, false)),
+                Some(&tg_summary::block_confirmation_body(&title, false, bot)),
+            );
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("unblock", ChatAction::Unblock { bot }.label());
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            let button = button.clone();
+            let inner = Rc::clone(&inner);
+            glib::spawn_future_local(async move {
+                // While the dialog is up it owns Escape (its close response),
+                // or the window's capture-phase handler would close the whole
+                // conversation behind it.
+                inner.dialog_open.set(true);
+                let answer = dialog.choose_future(Some(&view_window(&inner))).await;
+                inner.dialog_open.set(false);
+                if answer != "unblock" {
+                    if button.is_visible() {
+                        button.grab_focus();
+                    }
+                    return;
+                }
+                match inner.session.set_chat_blocked(&chat, false).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &tg_summary::block_announcement(&title, false)),
+                    Err(error) => {
+                        inner
+                            .announcer
+                            .announce(Class::Urgent, &format!("Could not unblock: {error}"));
+                        // Nothing changed, so the button is still the place
+                        // the user is standing.
+                        if button.is_visible() {
+                            button.grab_focus();
+                        }
+                    }
+                }
+                // On success `updateChatBlockList` brings the message box
+                // back, and `apply_send_rights` moves focus into it — which
+                // it can only see because the button still had focus here.
+            });
+        }
+    ));
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(clone!(
+        #[strong]
+        inner,
+        move |_, key, _, state| {
+            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            if key == gtk::gdk::Key::ISO_Left_Tab
+                || (matches!(key, gtk::gdk::Key::Tab | gtk::gdk::Key::KP_Tab) && shift)
+            {
+                focus_history_edge(&inner, false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    inner.unblock_button.add_controller(keys);
+}
+
 /// Applies what the chat allows: no message box at all where the user cannot
 /// write, no recorder where voice notes in particular are refused.
 fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     let previous = inner.rights.get();
     let join_had_focus = inner.discussion_join_button.has_focus();
+    // The unblock takes the message box's place, so focus follows the message
+    // box back when the block is lifted.
+    let unblock_had_focus = inner.unblock_button.has_focus();
     inner.rights.set(rights);
     if !rights.voice && inner.recorder.borrow().is_some() {
         cancel_recording(inner);
@@ -4990,6 +5108,24 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
         }
     }
     inner.record_button.set_visible(rights.voice);
+    let blocked_bot = match rights.restriction {
+        Some(SendRestriction::Blocked { bot }) => Some(bot),
+        _ => None,
+    };
+    inner.unblock_button.set_visible(blocked_bot.is_some());
+    inner.unblock_button.set_sensitive(true);
+    if let Some(bot) = blocked_bot {
+        let label = ChatAction::Unblock { bot }.label();
+        inner.unblock_button.set_label(label);
+        inner.unblock_button.update_property(&[
+            gtk::accessible::Property::Label(label),
+            gtk::accessible::Property::Description(if bot {
+                "Lets this bot send messages here again"
+            } else {
+                "Lets this person message and call you again"
+            }),
+        ]);
+    }
     let join = discussion_join_action(inner);
     inner.discussion_join_button.set_visible(join.is_some());
     inner.discussion_join_button.set_sensitive(true);
@@ -5029,7 +5165,7 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     // Focus must never be left inside a widget that has just gone away.
     if !rights.text && inner.composer_view.has_focus() {
         focus_history_edge(inner, false);
-    } else if rights.text && join_had_focus {
+    } else if rights.text && (join_had_focus || unblock_had_focus) {
         inner.composer_view.grab_focus();
     }
 }
