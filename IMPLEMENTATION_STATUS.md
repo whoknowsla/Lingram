@@ -1063,10 +1063,28 @@ artifacts.
     supposed to do, and the announcement says so politely. The audio-only
     unit test passed throughout, because it never calls `gtk::init` and so
     never leaves the `C` locale; only the OpenGL renderer test, which does,
-    reproduced it. `mpv::force_c_numeric_locale` now restores the category
-    once, at the point libmpv is first bound. Only `LC_NUMERIC` moves —
-    dates, collation and messages keep the user's locale, and Rust's own
-    formatting is locale-independent.
+    reproduced it. Only `LC_NUMERIC` moves — dates, collation and messages
+    keep the user's locale, and Rust's own formatting is locale-independent.
+
+    **Restoring it once was not enough, and that is the sharper half of this
+    invariant.** The first fix ran `force_c_numeric_locale` inside the
+    `OnceLock` that binds libmpv, on the reasoning that the locale is set at
+    start-up and stays put. It does not: `setlocale` is process global and
+    anyone may move it, `gtk::init` moves it whenever it runs, and a GTK
+    initialised *after* libmpv was first bound puts `LC_NUMERIC` straight
+    back. Because the guard had already fired, nothing restored it, and every
+    later `mpv_create` failed for the rest of the session — the same silent
+    slide onto the GStreamer path, now permanent and unreachable by any
+    retry.
+
+    libmpv reads the locale only when a handle is created, so the check
+    belongs immediately before `mpv_create` and now runs there on every
+    player. The common case costs a read: `setlocale(category, NULL)` only
+    queries, and the write happens solely when something really has changed
+    the category back, which keeps this away from the thread-safety hazard
+    `setlocale` otherwise is. `a_locale_moved_after_the_first_player_is_put_back`
+    is the regression test, and it is deliberately not `#[ignore]`d: the whole
+    failure is that nothing visible goes wrong.
 
 42. **`ChatPermissions` models the whole TDLib object, not the subset
     "may I post here" needs.** `setChatPermissions` replaces the object
@@ -1466,6 +1484,35 @@ artifacts.
     wires it to its capturer's `Paused` event and then comments the wiring out,
     because frame drops raise it as readily as a real pause; there is nothing
     here that could raise it more honestly.
+
+68. **A diagnostic test that takes a process-global resource takes the lock
+    first.** `cargo test` runs every test of a binary in one process on threads
+    of its own, and three of the things the `#[ignore]`d diagnostics reach for
+    are one per process: the default `MainContext`, libmpv, and NTgCalls. Two
+    such tests overlapping fails whichever loses the race, with nothing wrong in
+    the code under test — and because it is a race, the failure moves between
+    tests and reads like flakiness rather than the collision it is.
+    `process_globals::lock` serialises them.
+
+    One of the three cannot be serialised, and had to be designed around
+    instead. `gtk::init` acquires the default main context and *deliberately
+    leaks* the acquisition (gtk4's `rt.rs` says so, citing gtk-rs issue 186), so
+    once any test in the binary initialises GTK no other thread can ever take
+    that context again. `calls::idle_cost` used to acquire it; it now builds its
+    own `MainContext` and attaches its timers there with
+    `glib::timeout_source_new`, which measures the same thing — what N repeating
+    sources cost a running loop — without competing for a context it never
+    needed. Note that `SourceId::remove` looks a source up in the *default*
+    context, so sources attached elsewhere are removed through `Source::destroy`.
+
+    `mpv::attach_tick` came out of the same collision. `glib::timeout_add_local`
+    always attaches to `MainContext::default()` whichever context the caller is
+    on, so every player's timers landed on a process-wide global and outlived
+    the player: whoever iterated that context next ran a closure belonging to a
+    thread that had gone, which is a `ThreadGuard` panic rather than a missed
+    frame. Attaching to `MainContext::ref_thread_default` instead keeps each
+    player's timers with the loop that owns it — the application's behaviour is
+    unchanged, since there the two are the same context.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

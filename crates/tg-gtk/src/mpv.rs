@@ -149,11 +149,7 @@ impl Api {
     /// grow one between two messages.
     fn shared() -> Result<Arc<Self>, String> {
         static API: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
-        API.get_or_init(|| {
-            force_c_numeric_locale();
-            Api::load()
-        })
-        .clone()
+        API.get_or_init(Api::load).clone()
     }
 
     fn load() -> Result<Arc<Self>, String> {
@@ -248,22 +244,33 @@ impl Api {
 /// them, libmpv could never be created at all and media playback silently
 /// spent its whole life on the GStreamer fallback path.
 ///
-/// This is a process-global change, made once, before the first mpv handle
-/// exists. `setlocale` is not thread-safe against concurrent locale-dependent
-/// calls, which is why it happens here — at the single point where libmpv is
-/// first bound — rather than per player. Only `LC_NUMERIC` moves: dates,
-/// collation and messages keep the user's locale, and Rust's own formatting
-/// is locale-independent, so nothing this client renders changes.
+/// **Checked before every `mpv_create`, not once.** The locale is process
+/// global and anyone may move it: `gtk::init` sets it from the environment, so
+/// a GTK initialised *after* libmpv was first bound puts `LC_NUMERIC` straight
+/// back and every later player fails. Doing this once left that failure
+/// permanent and silent for the rest of the session — the player would fall
+/// back to GStreamer and nothing would say why. libmpv reads the locale only
+/// when a handle is created, so that is where this belongs.
+///
+/// The common case is a read: `setlocale(cat, NULL)` only queries, and the
+/// write happens solely when something really has changed it back, which keeps
+/// this off the thread-safety hazard that `setlocale` otherwise is. Only
+/// `LC_NUMERIC` moves: dates, collation and messages keep the user's locale,
+/// and Rust's own formatting is locale-independent, so nothing this client
+/// renders changes.
 fn force_c_numeric_locale() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: `setlocale` is given a valid static NUL-terminated string
-        // and a real category constant; it returns a pointer we ignore.
-        let applied = unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()) };
-        if applied.is_null() {
-            tracing::warn!("could not set LC_NUMERIC=C; libmpv will refuse to start");
-        }
-    });
+    // SAFETY: a null value queries the current locale rather than setting one,
+    // and the returned pointer is owned by libc and only read here.
+    let current = unsafe { libc::setlocale(libc::LC_NUMERIC, ptr::null()) };
+    if !current.is_null() && unsafe { CStr::from_ptr(current) }.to_bytes() == b"C" {
+        return;
+    }
+    // SAFETY: `setlocale` is given a valid static NUL-terminated string and a
+    // real category constant; it returns a pointer we ignore.
+    let applied = unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()) };
+    if applied.is_null() {
+        tracing::warn!("could not set LC_NUMERIC=C; libmpv will refuse to start");
+    }
 }
 
 type StateHandler = Rc<dyn Fn(PlayerState)>;
@@ -292,6 +299,7 @@ struct PlayerInner {
 impl Player {
     pub fn new(video: bool, audio_device: Option<&str>) -> Result<Self, String> {
         let api = Api::shared()?;
+        force_c_numeric_locale();
         let handle = NonNull::new(unsafe { (api.create)() })
             .ok_or_else(|| "libmpv could not create a player".to_owned())?;
 
@@ -430,7 +438,7 @@ impl Player {
 
         let weak_player = Rc::downgrade(&self.inner);
         let weak_area = area.downgrade();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        attach_tick(Duration::from_millis(16), move || {
             let (Some(inner), Some(area)) = (weak_player.upgrade(), weak_area.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
@@ -568,7 +576,7 @@ impl Player {
 
     fn start_event_pump(&self) {
         let weak = Rc::downgrade(&self.inner);
-        glib::timeout_add_local(Duration::from_millis(40), move || {
+        attach_tick(Duration::from_millis(40), move || {
             let Some(inner) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
@@ -800,6 +808,36 @@ unsafe extern "C" fn opengl_get_proc_address(
     }
 }
 
+/// Runs `tick` every `interval` on the main context this player belongs to,
+/// until it answers `Break`.
+///
+/// `glib::timeout_add_local` always attaches to `MainContext::default()`,
+/// whichever context the caller is actually running on, and asserts that the
+/// calling thread owns that one. In the application those are the same context
+/// and it makes no difference — but it ties every player's timers to a
+/// process-wide global rather than to the loop it was built under, and a source
+/// left on the default context outlives the player that owned it: whoever
+/// iterates that context next runs a closure belonging to a thread that has
+/// gone, which is a `ThreadGuard` panic rather than a missed frame.
+///
+/// Attaching to the thread-default context instead keeps each player's timers
+/// with the loop that owns it, and lets that loop take them away with it.
+/// `MainContext::ref_thread_default` is the default context when no other has
+/// been pushed, so the application's behaviour is unchanged; it is also what
+/// `glib::timeout_future` resolves against, so the source and the future that
+/// drives it cannot disagree about where they live.
+fn attach_tick(interval: Duration, mut tick: impl FnMut() -> glib::ControlFlow + 'static) {
+    let context = glib::MainContext::ref_thread_default();
+    context.spawn_local(async move {
+        loop {
+            glib::timeout_future(interval).await;
+            if matches!(tick(), glib::ControlFlow::Break) {
+                break;
+            }
+        }
+    });
+}
+
 fn compatible_api_version(version: u64) -> bool {
     version >> 16 == 2
 }
@@ -874,6 +912,25 @@ mod tests {
         assert!(!compatible_api_version(3_u64 << 16));
     }
 
+    /// The bug this guards: `gtk::init` sets the process locale from the
+    /// environment, so a GTK initialised after libmpv was first bound put
+    /// `LC_NUMERIC` back and `mpv_create` refused ever after — silently, with
+    /// playback spending the rest of the session on the GStreamer fallback.
+    #[test]
+    fn a_locale_moved_after_the_first_player_is_put_back() {
+        let _globals = crate::process_globals::lock();
+        let original =
+            unsafe { CStr::from_ptr(libc::setlocale(libc::LC_NUMERIC, ptr::null())) }.to_owned();
+        // Exactly what GTK does: adopt the environment's locale.
+        unsafe { libc::setlocale(libc::LC_NUMERIC, c"".as_ptr()) };
+
+        force_c_numeric_locale();
+
+        let restored = unsafe { CStr::from_ptr(libc::setlocale(libc::LC_NUMERIC, ptr::null())) };
+        assert_eq!(restored.to_bytes(), b"C");
+        unsafe { libc::setlocale(libc::LC_NUMERIC, original.as_ptr()) };
+    }
+
     #[test]
     fn explicit_library_precedes_soname_fallbacks() {
         let candidates = library_candidates_with(Some(PathBuf::from("/tmp/custom-libmpv.so")));
@@ -893,8 +950,9 @@ mod tests {
         // and the next media file paid the whole load again.
         //
         // Nothing may hold a reference while this runs or `dlclose` is only a
-        // refcount decrement, so the cycle below must come first and this test
-        // must run alone in its process.
+        // refcount decrement, so the cycle below must come first and no other
+        // test may hold a player open while it runs.
+        let _globals = crate::process_globals::lock();
         let candidates = library_candidates();
         let started = Instant::now();
         for _ in 0..MEDIA_FILES {
@@ -917,6 +975,8 @@ mod tests {
     #[test]
     #[ignore = "requires the optional libmpv runtime"]
     fn installed_libmpv_initializes_with_lingram_options() {
+        // Holds libmpv open, which `measure_libmpv_binding_cost` unloads.
+        let _globals = crate::process_globals::lock();
         let context = glib::MainContext::new();
         let _owner = context.acquire().expect("test main context");
         context
@@ -930,6 +990,9 @@ mod tests {
     #[test]
     #[ignore = "requires a display and the optional libmpv runtime"]
     fn installed_libmpv_creates_a_gtk_opengl_renderer() {
+        // `gtk::init` takes the default main context, and this player holds
+        // libmpv open. Both are single per process.
+        let _globals = crate::process_globals::lock();
         gtk::init().expect("GTK display");
         let image =
             std::env::temp_dir().join(format!("lingram-libmpv-render-{}.ppm", std::process::id()));

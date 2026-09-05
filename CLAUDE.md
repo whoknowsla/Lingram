@@ -611,6 +611,26 @@ consequences worth knowing:
   Anything else on the machine — including the screen reader — is never
   touched.
 
+**libmpv reads `LC_NUMERIC` every time it creates a player, and GTK moves it.**
+`mpv_create` returns null on any non-C numeric locale, and `gtk::init` adopts
+the environment's — so `mpv::force_c_numeric_locale` runs immediately before
+each `mpv_create`, not once at load. Doing it once is what invariant 41 records
+as the subtler bug: a GTK initialised after libmpv was first bound put the
+category back, the guard had already fired, and every later player failed
+silently onto the GStreamer path for the rest of the session. The common case
+is a read — `setlocale(category, NULL)` only queries.
+
+Two rules for the `#[ignore]`d diagnostics, both invariant 68. They take
+`process_globals::lock` before touching the default main context, libmpv or
+NTgCalls, because the test binary is one process and each of those is one per
+process. And nothing may *depend* on the default main context, because
+`gtk::init` acquires it and deliberately leaks the acquisition: after any test
+initialises GTK, no other thread can take that context again. Player timers go
+through `mpv::attach_tick` (thread-default) rather than
+`glib::timeout_add_local` (always the process default) for the same reason — a
+source left on the default context outlives its player and is later run by a
+thread it does not belong to.
+
 **Media playback** (`tg-gtk/src/{media,mpv}.rs`) is hybrid. Normal music and
 video first dynamically load libmpv client API 2.x and render video through a
 non-focusable `GtkGLArea`; the application does not link to libmpv and keeps

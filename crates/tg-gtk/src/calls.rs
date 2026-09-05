@@ -1968,6 +1968,9 @@ mod tests {
         ));
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     /// CPU consumed by this process so far, user plus system.
     fn cpu_time() -> Duration {
         // SAFETY: `getrusage` writes only into `usage`, which is a valid,
@@ -1985,44 +1988,68 @@ mod tests {
     /// Runs the main loop for `window` with `timers` no-op poll callbacks
     /// installed, and reports the CPU it cost.
     fn idle_cost(timers: &[u64], window: Duration) -> Duration {
-        // The thread-default context, which is what `timeout_add_local`
-        // attaches to and what the application itself runs on.
-        let context = glib::MainContext::default();
-        let _guard = context.acquire().expect("main context");
+        // A context of this measurement's own, not the default one.
+        //
+        // `gtk::init` acquires the default main context and deliberately leaks
+        // the acquisition (gtk4 `rt.rs`, and the issue it cites), so once any
+        // test in this binary has initialised GTK no other thread can ever take
+        // that context again — which is a permanent claim, not a race a lock
+        // could serialise. Nothing here needs the *default* context: what is
+        // being measured is what N repeating timeout sources cost a running
+        // loop, and that is the same on any context.
+        // Serialised with the other diagnostics as well: this one pins a core
+        // for five seconds, and a measurement of idle cost is worth nothing
+        // taken while something else is loading a media library beside it.
+        let _globals = crate::process_globals::lock();
+        let context = glib::MainContext::new();
+        let _guard = context.acquire().expect("private main context");
 
         let mut sources = Vec::new();
         for &interval in timers {
             // What an always-on `poll_native` did on a coordinator holding no
             // call: upgrade the weak handle, find no active call, return.
-            let active: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
-            let weak = Rc::downgrade(&active);
+            // `Arc` rather than `Rc` only because a source attached to a named
+            // context carries a `Send` closure; the work is the same.
+            let active: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let weak = Arc::downgrade(&active);
             std::mem::forget(active);
-            sources.push(glib::timeout_add_local(
+            let source = glib::timeout_source_new(
                 Duration::from_millis(interval),
+                None,
+                glib::Priority::DEFAULT,
                 move || match weak.upgrade() {
                     Some(active) => {
-                        let _ = active.borrow().is_some();
+                        let _ = active.lock().expect("idle probe").is_some();
                         glib::ControlFlow::Continue
                     }
                     None => glib::ControlFlow::Break,
                 },
-            ));
+            );
+            source.attach(Some(&context));
+            // The `Source`, not its `SourceId`: `SourceId::remove` looks the
+            // source up in the *default* context and would not find one
+            // attached anywhere else.
+            sources.push(source);
         }
 
-        let done = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&done);
-        glib::timeout_add_local_once(window, move || flag.set(true));
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        glib::timeout_source_new(window, None, glib::Priority::DEFAULT, move || {
+            flag.store(true, Ordering::Release);
+            glib::ControlFlow::Break
+        })
+        .attach(Some(&context));
 
         let before = cpu_time();
         // Blocking iteration: with no polling timers installed this sleeps
         // through the whole window, which is the point of the comparison.
-        while !done.get() {
+        while !done.load(Ordering::Acquire) {
             context.iteration(true);
         }
         let cost = cpu_time().saturating_sub(before);
 
         for source in sources {
-            source.remove();
+            source.destroy();
         }
         cost
     }

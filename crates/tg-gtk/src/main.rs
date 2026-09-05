@@ -31,6 +31,8 @@ mod notifications;
 mod payment;
 mod poll;
 mod prefs;
+#[cfg(test)]
+mod process_globals;
 mod search;
 mod secret;
 mod settings;

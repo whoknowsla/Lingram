@@ -2575,6 +2575,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
     fn probe_group_payload_uses_the_native_array_deallocator() {
+        let _globals = crate::process_globals::lock();
         let api = Api::load().expect("installed NTgCalls library");
         unsafe {
             let ptr = (api.init)();
@@ -2593,6 +2594,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
     fn probe_engine_reports_its_version_and_media_state() {
+        let _globals = crate::process_globals::lock();
         let api = Api::load().expect("installed NTgCalls library");
         let version = api.version().expect("engine version");
         assert!(!version.is_empty());
@@ -2642,6 +2644,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
     fn probe_presentation_offers_its_own_source_and_starts_a_capturer() {
+        let _globals = crate::process_globals::lock();
         let api = Api::load().expect("installed NTgCalls library");
         assert!(api.init_presentation.is_some(), "no ntg_init_presentation");
         assert!(api.stop_presentation.is_some(), "no ntg_stop_presentation");
@@ -2708,6 +2711,7 @@ mod tests {
     #[test]
     #[ignore = "measurement: cost of binding NTgCalls once versus per coordinator"]
     fn measure_ntgcalls_binding_cost() {
+        let _globals = crate::process_globals::lock();
         use std::time::Instant;
         // One account surface builds two coordinators; four accounts is the cap.
         const COORDINATORS: u32 = 8;
@@ -2734,6 +2738,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: prints this machine's real call devices"]
     fn probe_ntgcalls_devices() {
+        let _globals = crate::process_globals::lock();
         let native = match NativeLibrary::load() {
             Ok(native) => native,
             Err(e) => {
