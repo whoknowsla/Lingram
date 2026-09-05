@@ -1775,6 +1775,33 @@ pub fn self_mute_announcement(state: SelfMuteState) -> &'static str {
     }
 }
 
+/// Spoken when the media engine would not carry out a control this client
+/// sent during a call. The call itself is still up, which is the first thing
+/// the sentence has to settle.
+///
+/// A refused mute is the one that matters: without this the microphone stays
+/// live while the button and the announcement both claim it is off. It is
+/// `Class::Urgent` for that reason — everything else on this path is state the
+/// user can hear for themselves.
+pub fn call_control_failed(control: CallControl) -> &'static str {
+    match control {
+        CallControl::Mute => "The microphone could not be changed. The call is still connected",
+        CallControl::Devices => {
+            "The call could not switch audio device. The call is still connected"
+        }
+        CallControl::Signaling => "A call connection message was not delivered",
+    }
+}
+
+/// Which control a call refused. Mirrors `tg_gtk::call_native::Control`, kept
+/// here so the sentence and the reason cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallControl {
+    Mute,
+    Devices,
+    Signaling,
+}
+
 /// The menu entry for a participant action.
 pub fn participant_action_label(action: ParticipantAction, name: &str) -> String {
     match action {
@@ -2135,6 +2162,34 @@ pub fn chat_edit_saved_announcement(applied: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_call_control_says_the_call_survived_it() {
+        // The point of the sentence: the user has to know the microphone did
+        // not change *and* that they are still in the call. Saying only the
+        // first would read as the call having dropped.
+        let mute = call_control_failed(CallControl::Mute);
+        assert!(mute.contains("microphone"), "{mute}");
+        assert!(mute.contains("still connected"), "{mute}");
+    }
+
+    #[test]
+    fn every_call_control_has_its_own_sentence() {
+        let all = [
+            call_control_failed(CallControl::Mute),
+            call_control_failed(CallControl::Devices),
+            call_control_failed(CallControl::Signaling),
+        ];
+        for sentence in all {
+            assert!(!sentence.is_empty());
+        }
+        for (index, sentence) in all.iter().enumerate() {
+            assert!(
+                !all[index + 1..].contains(sentence),
+                "two controls share the sentence {sentence:?}"
+            );
+        }
+    }
+
     use super::*;
     use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
 

@@ -19,8 +19,8 @@ use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::call_native::{
-    next_device, ConnectionState, DeviceInventory, DeviceKind, Engine, MediaDevice, NativeEvent,
-    NativeLibrary, VideoFrame,
+    next_device, ConnectionState, Control, DeviceInventory, DeviceKind, Engine, MediaDevice,
+    NativeEvent, NativeLibrary, VideoFrame,
 };
 use crate::prefs::Prefs;
 use crate::sounds::{CallEffect, CallSounds};
@@ -599,6 +599,13 @@ impl Coordinator {
         let inventory = native.devices();
         match native.start(call, &active.microphone, &active.speaker, &active.camera) {
             Ok(engine) => {
+                // A microphone muted before the media engine existed was only
+                // a recorded intention; this is where it becomes true of the
+                // call. The engine answers with `MuteApplied`, which finds the
+                // state already set and stays quiet.
+                if active.muted {
+                    engine.set_muted(true);
+                }
                 active.engine = Some(engine);
                 active.applied_microphone =
                     inventory.resolve(DeviceKind::Microphone, &active.microphone);
@@ -708,6 +715,30 @@ impl Coordinator {
                     self.set_status("Call ended");
                 }
                 NativeEvent::RemoteMedia(change) => self.remote_media_changed(change),
+                // The engine's own answer about this microphone. Only a real
+                // change is spoken: a refused mute leaves the state where it
+                // was, and `ControlFailed` is what reports that.
+                NativeEvent::MuteApplied { muted } => {
+                    let changed = match self.inner.active.borrow_mut().as_mut() {
+                        Some(active) if active.muted != muted => {
+                            active.muted = muted;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if changed {
+                        self.show_mute_state(muted);
+                    }
+                }
+                // Reported, never fatal: the call survives a control it could
+                // not carry out, and only the connection state ends one.
+                NativeEvent::ControlFailed { control, message } => {
+                    tracing::warn!(?control, %message, "call control failed");
+                    self.inner.announcer.announce(
+                        Class::Urgent,
+                        tg_summary::call_control_failed(summary_control(control)),
+                    );
+                }
                 // Only a group call negotiates through a join payload; a
                 // one-to-one call never produces one.
                 NativeEvent::JoinPayload { .. } => {}
@@ -925,17 +956,35 @@ impl Coordinator {
         });
     }
 
+    /// Asks the engine to change the microphone. Nothing on screen moves yet.
+    ///
+    /// The button and the announcement wait for [`NativeEvent::MuteApplied`],
+    /// because the engine is the only thing that knows whether this microphone
+    /// really went quiet — flipping the label on the request is how a user ends
+    /// up transmitting while being told they are muted. Before the engine
+    /// exists there is nothing to transmit through, so the state is simply
+    /// recorded and carried into the call when media starts.
     fn toggle_mute(&self) {
         let mut active_ref = self.inner.active.borrow_mut();
         let Some(active) = active_ref.as_mut() else {
             return;
         };
-        active.muted = !active.muted;
-        if let Some(engine) = active.engine.as_ref() {
-            engine.set_muted(active.muted);
+        let requested = !active.muted;
+        match active.engine.as_ref() {
+            Some(engine) => {
+                engine.set_muted(requested);
+                drop(active_ref);
+            }
+            None => {
+                active.muted = requested;
+                drop(active_ref);
+                self.show_mute_state(requested);
+            }
         }
-        let muted = active.muted;
-        drop(active_ref);
+    }
+
+    /// Puts the engine's answer on the button and says it.
+    fn show_mute_state(&self, muted: bool) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
             window.mute.set_label(if muted { "Unmute" } else { "Mute" });
             window.mute.update_property(&[
@@ -1126,6 +1175,15 @@ impl Drop for Inner {
         if let Some(task) = self.events_task.borrow_mut().take() {
             task.abort();
         }
+    }
+}
+
+/// The engine's control name in the vocabulary `tg-summary` speaks.
+pub(crate) fn summary_control(control: Control) -> tg_summary::CallControl {
+    match control {
+        Control::Mute => tg_summary::CallControl::Mute,
+        Control::Devices => tg_summary::CallControl::Devices,
+        Control::Signaling => tg_summary::CallControl::Signaling,
     }
 }
 

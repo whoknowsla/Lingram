@@ -1332,6 +1332,77 @@ artifacts.
     nowhere when the message box returns. Re-entrancy is guarded by the
     dialog flag instead, which costs no focus.
 
+66. **A control sent to a call in progress is reported, never fatal — and the
+    engine, not the request, says what the microphone is doing.** Both halves
+    are ported from tgcalls (`~/git/tgcalls`, `src/call.rs`, `src/p2p.rs`),
+    which makes its mid-call operations swallow the engine's error
+    (`Call::mute` is `let _ = self.ntg.mute(…).await`, `P2PCall::end` warns and
+    continues) and exposes the engine's own `media_state()` instead of the
+    state it asked for.
+
+    Before this, `Command::Mute` and `Command::Devices` propagated with `?` out
+    of `run_engine`/`run_group_engine`, which became `NativeEvent::Error` and
+    ended the call — so a headset unplugged mid-call, which
+    `follow_audio_devices` re-pushes on every hotplug, could drop a live
+    conversation. And the surface flipped the mute label and announced
+    "Microphone muted" before the engine had answered, so a refused mute left
+    the user transmitting while being told they were silent. The worst instance
+    was the forced administrator mute (invariant 27's rule): "Muted by an
+    administrator" was announced `Class::Urgent` whether or not the microphone
+    had actually gone quiet.
+
+    Now `apply_mute` runs the request, reads `ntg_get_state` back, and publishes
+    `NativeEvent::MuteApplied` carrying the *engine's* answer; a failure
+    publishes `NativeEvent::ControlFailed` and the call continues. The button,
+    the announcement and the server write (`toggleGroupCallParticipantIsMuted`)
+    all wait for `MuteApplied`, so this client cannot tell the room it is muted
+    while its microphone is live. Where the engine cannot be asked at all — an
+    older library with no `ntg_get_state`, and a request that also failed —
+    nothing is published, and the surface keeps what it had rather than
+    inventing a state. Only setup (create, connect, key exchange, the first
+    source push) and the connection-state callback end a call.
+
+    `ntg_get_state` and `ntg_get_version` are resolved with `optional_symbol`,
+    so a library without them still loads and only loses the feature. Their
+    signatures were read out of the pinned build's DWARF rather than a header;
+    `probe_engine_reports_its_version_and_media_state` is the `--ignored`
+    round trip against the installed library that checks the reading was right.
+
+## What TgCalls (the Rust crate) would and would not have given this client
+
+`~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
+inspection, not on preference. It is **not** an alternative to NTgCalls: its
+`Cargo.toml` depends on `ntgcalls = "=3.0.0-beta14"` and `src/lib.rs` re-exports
+`NTgCalls` and its whole type set, so adopting it keeps the identical native
+engine and adds a layer. Its own signaling is **MTProto through `ferogram`** —
+`phone::RequestCall`, `phone::ConfirmCall`, `phone::SendSignalingData`,
+`messages::GetDhConfig` — the exact layer TDLib owns here, and every public type
+(`Call`, `Calls`, `P2PCall`, `ConferenceCall`) takes a concrete
+`ferogram::Client` with no seam to inject a transport. Using it would mean a
+second Telegram client per account, with its own auth, session file and update
+stream, disagreeing with TDLib about call state.
+
+Two of its capabilities were examined for porting and are not portable to the
+pinned engine:
+
+- **Relay-versus-direct reporting.** tgcalls advertises
+  `Call::connection_mode` as the signal to react to. In NTgCalls 2.2.5
+  `ntg_connection_mode_enum` is `{NONE, RTC, STREAM, RTMP}` — the media-path
+  class, not the transport path — and `ntg_network_info_struct.kind` is
+  `{NORMAL, PRESENTATION}`. `ntg_protocol_struct`'s `udpP2P`/`udpReflector` are
+  capability advertisements this client already reads, not the achieved route.
+  Nothing in the 2.2.5 C API reports whether a call is relayed.
+- **E2E conference calls** (`tgcalls::ConferenceCall`, Telegram's newer
+  encrypted call type). The TDLib schema at
+  `third_party/td/td/generate/scheme/td_api.tl` has no conference-call API at
+  all, so there is nothing for this client to drive.
+
+What *was* portable is invariant 66. Screen sharing is separately confirmed
+reachable — the pinned build exports `ntg_init_presentation` and
+`ntg_stop_presentation`, and `NtgMediaDescription` already carries a `screen`
+slot this client always passes as null — and remains deliberately unimplemented
+per invariant 27.
+
 ## Measured, and deliberately not acted on
 
 **Parsing a history page through a `Value` DOM is about three times the cost

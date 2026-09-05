@@ -277,6 +277,15 @@ pub enum ConnectionState {
     Closed,
 }
 
+/// A control this client sends to a call already in progress, named so the
+/// surface can say which one failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Mute,
+    Devices,
+    Signaling,
+}
+
 #[derive(Debug, Clone)]
 pub enum NativeEvent {
     Signaling(Vec<u8>),
@@ -297,6 +306,27 @@ pub enum NativeEvent {
     /// the other person has gone quiet on purpose. A group call does not need
     /// it: TDLib publishes each participant's mute state instead.
     RemoteMedia(RemoteMediaChange),
+    /// What the engine did with a mute request, read back from the engine
+    /// itself rather than assumed from the request.
+    ///
+    /// The microphone is the one control here whose state the user cannot
+    /// perceive: believing a call is muted while it is still transmitting is
+    /// the failure this event exists to prevent, so the button and the
+    /// announcement both wait for it.
+    MuteApplied {
+        muted: bool,
+    },
+    /// A control sent during a call failed, and the call is still up.
+    ///
+    /// Ported from tgcalls, which discards the engine's error for mid-call
+    /// operations (`Call::mute` is `let _ = self.ntg.mute(…).await`) and lets
+    /// only the connection state end a call. Tearing a live conversation down
+    /// because a microphone could not be muted loses far more than it saves —
+    /// but the user still has to be told, or the surface is lying.
+    ControlFailed {
+        control: Control,
+        message: String,
+    },
     Error(String),
 }
 
@@ -320,6 +350,9 @@ struct LatestFrames {
 pub struct NativeLibrary {
     api: Arc<Api>,
     protocol: CallProtocol,
+    /// Read once at load: the engine cannot change underneath a live process,
+    /// and the binding is never unloaded.
+    version: Option<String>,
     /// Enumeration is a snapshot, and hardware is not: a headset plugged in
     /// after start-up is invisible to a list read once at load. Telegram
     /// Desktop re-reads its own list whenever a device fails to open or the
@@ -345,7 +378,12 @@ impl NativeLibrary {
     fn open() -> Result<Self, String> {
         let api = Arc::new(Api::load()?);
         let protocol = api.protocol()?;
+        let version = api.version();
         let devices = api.devices()?;
+        tracing::info!(
+            version = version.as_deref().unwrap_or("unknown"),
+            "native call engine loaded"
+        );
         // Enumeration is the first thing to check when a call is one-way:
         // an empty speaker list means the media engine has nowhere to render
         // the other person, however healthy the connection looks.
@@ -358,12 +396,18 @@ impl NativeLibrary {
         Ok(Self {
             api,
             protocol,
+            version,
             devices: Arc::new(Mutex::new(devices)),
         })
     }
 
     pub fn protocol(&self) -> &CallProtocol {
         &self.protocol
+    }
+
+    /// The loaded engine's version, when it reports one.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 
     pub fn devices(&self) -> DeviceInventory {
@@ -585,10 +629,10 @@ unsafe fn run_group_engine(
                     (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), false, future)
                 })?;
             }
-            GroupCommand::Mute(muted) => {
-                let function = if muted { api.mute } else { api.unmute };
-                wait_async(|future| function(ptr, key, future))?;
-            }
+            // An administrator's mute is forced onto this microphone here, so
+            // a failure that went unreported would say "muted by an
+            // administrator" while the microphone kept transmitting.
+            GroupCommand::Mute(muted) => apply_mute(api, ptr, key, muted, events),
             GroupCommand::Devices {
                 microphone,
                 speaker,
@@ -599,8 +643,9 @@ unsafe fn run_group_engine(
                     microphone,
                     speaker,
                 };
-                set_group_sources(api, ptr, key, &updated, NTG_STREAM_CAPTURE)?;
-                set_group_sources(api, ptr, key, &updated, NTG_STREAM_PLAYBACK)?;
+                let result = set_group_sources(api, ptr, key, &updated, NTG_STREAM_CAPTURE)
+                    .and_then(|()| set_group_sources(api, ptr, key, &updated, NTG_STREAM_PLAYBACK));
+                report_control(events, Control::Devices, result);
             }
             GroupCommand::Stop => break,
         }
@@ -733,7 +778,9 @@ impl Engine {
             .name("lingram-call".into())
             .spawn(move || {
                 let callback = CallbackGuard::new(callback);
-                let result = unsafe { run_engine(&api, &config, commands_rx, callback.as_ptr()) };
+                let result = unsafe {
+                    run_engine(&api, &config, commands_rx, &events_tx, callback.as_ptr())
+                };
                 if let Err(error) = result {
                     let _ = events_tx.send(NativeEvent::Error(error));
                 }
@@ -826,6 +873,7 @@ unsafe fn run_engine(
     api: &Api,
     config: &EngineConfig,
     commands: mpsc::Receiver<Command>,
+    events: &EventSink,
     callback: *mut CallbackContext,
 ) -> Result<(), String> {
     let ptr = (api.init)();
@@ -862,21 +910,29 @@ unsafe fn run_engine(
     })?;
     connect(api, ptr, config)?;
 
+    // Past this point the call is up, and nothing here ends it: a control that
+    // fails is reported and the conversation continues. Only the setup above
+    // and the connection-state callback can finish a call.
     while let Ok(command) = commands.recv() {
         match command {
-            Command::Signal(mut data) => wait_async(|future| {
-                (api.send_signaling)(
-                    ptr,
-                    config.user_id,
-                    data.as_mut_ptr(),
-                    data.len() as c_int,
-                    future,
-                )
-            })?,
-            Command::Mute(muted) => {
-                let function = if muted { api.mute } else { api.unmute };
-                wait_async(|future| function(ptr, config.user_id, future))?;
+            Command::Signal(mut data) => {
+                // A late or malformed packet from the other side must not tear
+                // the call down. If the connection really is broken the
+                // connection callback says so, and that is the path that ends
+                // it — the same division tgcalls draws between its signaling
+                // pump and its connection state.
+                let result = wait_async(|future| {
+                    (api.send_signaling)(
+                        ptr,
+                        config.user_id,
+                        data.as_mut_ptr(),
+                        data.len() as c_int,
+                        future,
+                    )
+                });
+                report_control(events, Control::Signaling, result);
             }
+            Command::Mute(muted) => apply_mute(api, ptr, config.user_id, muted, events),
             Command::Devices {
                 microphone,
                 speaker,
@@ -897,8 +953,14 @@ unsafe fn run_engine(
                     speaker,
                     camera,
                 };
-                set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)?;
-                set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_PLAYBACK)?;
+                // A device change is the one control that runs unprompted —
+                // `follow_audio_devices` re-pushes on every hotplug — so a
+                // headset unplugged mid-call would otherwise end the call.
+                let result = set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)
+                    .and_then(|()| {
+                        set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_PLAYBACK)
+                    });
+                report_control(events, Control::Devices, result);
             }
             Command::Stop => break,
         }
@@ -906,6 +968,59 @@ unsafe fn run_engine(
     let _ = wait_async(|future| (api.stop)(ptr, config.user_id, future));
     Ok(())
 }
+
+/// Applies a mute request and publishes what the engine actually did.
+///
+/// Two tgcalls rules meet here. Its mid-call controls are non-fatal — mute is
+/// `let _ = self.ntg.mute(…).await`, teardown warns and continues — and it
+/// exposes the engine's own `media_state()` rather than trusting the request.
+/// Both matter for the same reason: a microphone is the one control whose
+/// state cannot be perceived, so a failed mute that only flipped a label would
+/// leave the user transmitting while being told they were silent, and ending
+/// the call instead would cost a conversation over a recoverable slip.
+unsafe fn apply_mute(api: &Api, ptr: usize, key: i64, muted: bool, events: &EventSink) {
+    let function = if muted { api.mute } else { api.unmute };
+    let requested = wait_async(|future| function(ptr, key, future));
+    if let Err(message) = &requested {
+        let _ = events.send(NativeEvent::ControlFailed {
+            control: Control::Mute,
+            message: message.clone(),
+        });
+    }
+    // Read back either way: a request that reported success can still have
+    // left the microphone live, and one that reported failure may have taken
+    // effect anyway.
+    let applied = match engine_muted(api, ptr, key) {
+        Some(state) => Some(state),
+        None if requested.is_ok() => Some(muted),
+        // No engine answer and a failed request: say nothing, so the surface
+        // keeps showing what it showed before rather than inventing a state.
+        None => None,
+    };
+    if let Some(applied) = applied {
+        let _ = events.send(NativeEvent::MuteApplied { muted: applied });
+    }
+}
+
+/// The engine's own view of whether this call's microphone is muted.
+///
+/// `None` when the library does not export `ntg_get_state` or refuses the
+/// query — callers then fall back to the request they made, never past it.
+unsafe fn engine_muted(api: &Api, ptr: usize, key: i64) -> Option<bool> {
+    let get_state = api.get_state?;
+    let mut state = NtgMediaState::default();
+    wait_async(|future| get_state(ptr, key, &mut state, future)).ok()?;
+    Some(state.muted)
+}
+
+/// Publishes a mid-call control failure without ending the call.
+fn report_control(events: &EventSink, control: Control, result: Result<(), String>) {
+    if let Err(message) = result {
+        let _ = events.send(NativeEvent::ControlFailed { control, message });
+    }
+}
+
+type EventSink = mpsc::Sender<NativeEvent>;
 
 /// The device whose descriptor belongs in the media description's *first
 /// audio slot*, for this stream mode.
@@ -1278,6 +1393,18 @@ struct NtgAsync {
     promise: unsafe extern "C" fn(*mut c_void),
 }
 
+/// `ntg_media_state_struct` — what the engine believes its own streams are
+/// doing. Only `muted` is read here; the video fields are declared because the
+/// library writes the whole struct.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NtgMediaState {
+    muted: bool,
+    video_paused: bool,
+    video_stopped: bool,
+    presentation_paused: bool,
+}
+
 #[repr(C)]
 struct NtgAudioDescription {
     media_source: c_int,
@@ -1404,6 +1531,8 @@ type FnConnectGroup = unsafe extern "C" fn(usize, i64, *mut c_char, bool, NtgAsy
 type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
 type FnSetSources = unsafe extern "C" fn(usize, i64, c_int, NtgMediaDescription, NtgAsync) -> c_int;
 type FnDevices = unsafe extern "C" fn(*mut NtgMediaDevices) -> c_int;
+type FnGetState = unsafe extern "C" fn(usize, i64, *mut NtgMediaState, NtgAsync) -> c_int;
+type FnVersion = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 type FnOnSignaling = unsafe extern "C" fn(
     usize,
     unsafe extern "C" fn(usize, i64, *mut u8, c_int, *mut c_void),
@@ -1453,6 +1582,11 @@ struct Api {
     on_connection: FnOnConnection,
     on_frames: FnOnFrames,
     on_remote_source: FnOnRemoteSource,
+    /// Optional, so a library that predates them still loads and only loses
+    /// the feature: a call that works without a version string is worth more
+    /// than a refusal to start one.
+    get_state: Option<FnGetState>,
+    get_version: Option<FnVersion>,
 }
 
 impl Api {
@@ -1505,6 +1639,8 @@ impl Api {
                         on_connection: symbol(handle, b"ntg_on_connection_change\0")?,
                         on_frames: symbol(handle, b"ntg_on_frames\0")?,
                         on_remote_source: symbol(handle, b"ntg_on_remote_source_change\0")?,
+                        get_state: optional_symbol(handle, b"ntg_get_state\0"),
+                        get_version: optional_symbol(handle, b"ntg_get_version\0"),
                     })
                 })();
                 match loaded {
@@ -1520,6 +1656,25 @@ impl Api {
             "Calling needs libntgcalls.so. Run scripts/setup-ntgcalls.sh, or set LINGRAM_NTGCALLS_LIB. {}",
             errors.join("; ")
         ))
+    }
+
+    /// The loaded engine's own version string.
+    ///
+    /// `None` when the library does not export it. Settings reports this so a
+    /// call problem can be told apart from the wrong library being picked up
+    /// off the system path — until now the only thing that surface could say
+    /// was to run the setup script again.
+    fn version(&self) -> Option<String> {
+        let get_version = self.get_version?;
+        let mut buffer: *mut c_char = ptr::null_mut();
+        unsafe {
+            if get_version(&mut buffer) != 0 || buffer.is_null() {
+                return None;
+            }
+            let version = CStr::from_ptr(buffer).to_string_lossy().into_owned();
+            self.delete_array(buffer);
+            (!version.is_empty()).then_some(version)
+        }
     }
 
     fn protocol(&self) -> Result<CallProtocol, String> {
@@ -1615,6 +1770,23 @@ fn library_candidates() -> Vec<PathBuf> {
     paths.push(PathBuf::from("/usr/local/lib/libntgcalls.so"));
     paths.push(PathBuf::from("/usr/lib/libntgcalls.so"));
     paths
+}
+
+/// A symbol the binding can do without. Loading it must not fail the load, so
+/// its absence is a missing feature rather than a call that cannot start.
+unsafe fn optional_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    let resolved: Result<T, String> = symbol(handle, name);
+    match resolved {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::debug!(
+                symbol = %String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]),
+                %error,
+                "optional NTgCalls symbol is absent"
+            );
+            None
+        }
+    }
 }
 
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
@@ -1990,6 +2162,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<NtgNetworkInfo>(), 8);
         assert_eq!(std::mem::size_of::<NtgFrameData>(), 16);
         assert_eq!(std::mem::size_of::<NtgFrame>(), 40);
+        // `ntg_media_state_struct` is written by the library through a pointer
+        // this side allocates, so a shorter struct here would let it write past
+        // the end of the local.
+        assert_eq!(std::mem::size_of::<NtgMediaState>(), 4);
     }
 
     #[test]
@@ -2002,6 +2178,37 @@ mod tests {
             let _instance = InstanceGuard { api: &api, ptr };
             let payload = create_group_call(&api, ptr, -1).expect("group join payload");
             assert!(join_payload_source(&payload).is_some());
+            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+        }
+    }
+
+    /// Exercises the two symbols this binding resolves optionally, against the
+    /// library actually installed. Their signatures were read out of the pinned
+    /// build's DWARF rather than a header, so the round trip is the check that
+    /// the reading was right.
+    #[test]
+    #[ignore = "diagnostic: initializes the installed native media engine"]
+    fn probe_engine_reports_its_version_and_media_state() {
+        let api = Api::load().expect("installed NTgCalls library");
+        let version = api.version().expect("engine version");
+        assert!(!version.is_empty());
+        assert!(
+            version
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_digit()),
+            "version does not start with a number: {version:?}"
+        );
+        unsafe {
+            let ptr = (api.init)();
+            assert_ne!(ptr, 0);
+            let _instance = InstanceGuard { api: &api, ptr };
+            create_group_call(&api, ptr, -1).expect("group join payload");
+            assert_eq!(engine_muted(&api, ptr, -1), Some(false));
+            wait_async(|future| (api.mute)(ptr, -1, future)).expect("mute");
+            assert_eq!(engine_muted(&api, ptr, -1), Some(true));
+            wait_async(|future| (api.unmute)(ptr, -1, future)).expect("unmute");
+            assert_eq!(engine_muted(&api, ptr, -1), Some(false));
             wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
         }
     }

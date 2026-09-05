@@ -555,6 +555,19 @@ impl Coordinator {
                 // (`updateGroupCallParticipant`), which names who changed;
                 // the engine only knows synchronization sources.
                 NativeEvent::RemoteMedia(_) => {}
+                // The engine's own answer about this microphone, which is what
+                // the button, the announcement and the server write all wait
+                // for.
+                NativeEvent::MuteApplied { muted } => self.apply_mute_state(muted),
+                // Reported, never fatal: a video chat outlives a control it
+                // could not carry out.
+                NativeEvent::ControlFailed { control, message } => {
+                    tracing::warn!(?control, %message, "video chat control failed");
+                    self.announce(
+                        tg_summary::call_control_failed(crate::calls::summary_control(control)),
+                        Class::Urgent,
+                    );
+                }
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Video chat media failed: {error}"));
                 }
@@ -598,21 +611,26 @@ impl Coordinator {
         // does not act on it keeps transmitting after being silenced.
         if let Some(me) = self.inner.session.store.group_call_self(group_call_id) {
             if group_call::must_force_mute(&me) {
-                let force = {
-                    let mut active = self.inner.active.borrow_mut();
-                    match active.as_mut() {
-                        Some(active) if !active.muted => {
-                            active.muted = true;
-                            if let Some(engine) = active.engine.as_ref() {
+                // The announcement waits for the engine here too, and for the
+                // sharpest version of the reason: "muted by an administrator"
+                // said over a microphone that never went quiet is the one
+                // sentence in this window that cannot be checked by ear.
+                let engine_asked = {
+                    let active = self.inner.active.borrow();
+                    match active.as_ref() {
+                        Some(active) if !active.muted => match active.engine.as_ref() {
+                            Some(engine) => {
                                 engine.set_muted(true);
+                                true
                             }
-                            true
-                        }
-                        _ => false,
+                            None => false,
+                        },
+                        // Already muted, or no call: nothing to force.
+                        _ => true,
                     }
                 };
-                if force {
-                    self.announce("Muted by an administrator", Class::Urgent);
+                if !engine_asked {
+                    self.apply_mute_state(true);
                 }
             }
         }
@@ -639,27 +657,67 @@ impl Coordinator {
             }
         }
         let muted = !was_muted;
-        {
-            let mut active = self.inner.active.borrow_mut();
-            if let Some(active) = active.as_mut() {
-                active.muted = muted;
-                if let Some(engine) = &active.engine {
+        let engine_asked = {
+            let active = self.inner.active.borrow();
+            match active.as_ref().and_then(|active| active.engine.as_ref()) {
+                Some(engine) => {
                     engine.set_muted(muted);
+                    true
                 }
+                None => false,
             }
+        };
+        // Nothing on screen and nothing on the server moves yet: the engine's
+        // answer decides both, so this client cannot tell the room it is muted
+        // while its microphone is still live.
+        if !engine_asked {
+            self.apply_mute_state(muted);
         }
-        self.announce(
-            tg_summary::self_mute_announcement(if muted {
-                SelfMuteState::Muted
-            } else {
-                SelfMuteState::Unmuted
-            }),
-            Class::Info,
-        );
+    }
+
+    /// Records the microphone state the engine reports, says it, and tells the
+    /// server. Reached from the engine's answer, or directly when there is no
+    /// engine yet to answer.
+    fn apply_mute_state(self: &Rc<Self>, muted: bool) {
+        let details = {
+            let mut active = self.inner.active.borrow_mut();
+            match active.as_mut() {
+                Some(active) if active.muted != muted => {
+                    active.muted = muted;
+                    Some(active.group_call_id)
+                }
+                _ => None,
+            }
+        };
+        let Some(group_call_id) = details else {
+            return;
+        };
+        let me = self.inner.session.store.group_call_self(group_call_id);
+        // An administrator's mute reaches here by the same route as the user's
+        // own, but it is not the same news: the user did not do this, and the
+        // button will not undo it.
+        let forced = me.as_ref().is_some_and(group_call::must_force_mute);
+        if forced {
+            self.announce("Muted by an administrator", Class::Urgent);
+        } else {
+            self.announce(
+                tg_summary::self_mute_announcement(if muted {
+                    SelfMuteState::Muted
+                } else {
+                    SelfMuteState::Unmuted
+                }),
+                Class::Info,
+            );
+        }
         self.refresh_controls();
 
         // The server half. Unigram sends the same request from its own mute
-        // setter, so other participants see the state this client is in.
+        // setter, so other participants see the state this client is in — but
+        // a forced mute is already the server's own decision, so echoing it
+        // back would be a write for nothing.
+        if forced {
+            return;
+        }
         let Some(participant_id) = me.map(|me| me.participant_id) else {
             return;
         };

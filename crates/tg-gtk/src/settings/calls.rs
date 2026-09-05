@@ -25,7 +25,21 @@ pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
         return category;
     };
     add_camera(ctx, &category, native, &ctx.prefs.get().call_camera);
+    add_engine(&category, native);
     category
+}
+
+/// The loaded media engine, so a call problem can be told apart from the wrong
+/// library being picked up off the system path.
+///
+/// A fact, not a control: the row is deliberately not activatable, because a
+/// row that silently does nothing on Enter is worse than one plainly inert.
+fn add_engine(category: &Category, native: &NativeLibrary) {
+    let subtitle = match native.version() {
+        Some(version) => format!("NTgCalls {version}"),
+        None => "NTgCalls, version not reported".to_owned(),
+    };
+    category.add_row(&action_row("Call media engine", &subtitle));
 }
 
 fn add_camera(

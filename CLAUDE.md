@@ -538,6 +538,32 @@ or unmutes the participant under the cursor (`group_call::mute_shortcut`, so
 the key and the participant menu cannot disagree), while Ctrl+Shift+M stays
 your own microphone in both call windows.
 
+**A mid-call control is reported, never fatal, and the engine says what the
+microphone is doing.** Both rules come from tgcalls (`~/git/tgcalls`), which
+swallows the engine's error for mid-call operations and reads its own
+`media_state()` rather than trusting the request. So `apply_mute` in
+`call_native.rs` runs the mute, reads `ntg_get_state` back, and publishes
+`NativeEvent::MuteApplied` carrying the *engine's* answer; anything that fails
+mid-call publishes `NativeEvent::ControlFailed` and the call keeps going. Only
+setup and the connection-state callback end a call — before this, a headset
+unplugged mid-call dropped the conversation, because `Command::Devices`
+propagated with `?`.
+
+The consequence for the surface is the important half: **the mute button, the
+announcement and the server write all wait for `MuteApplied`.** A microphone is
+the one control whose state cannot be checked by ear, so flipping the label on
+the request is how a user ends up transmitting while being told they are
+silent — worst in the forced administrator mute, which announces "Muted by an
+administrator" urgently. Where the engine cannot be asked and the request also
+failed, nothing is published and the surface keeps what it had.
+
+`ntg_get_state` and `ntg_get_version` load through `optional_symbol`, so an
+older library still starts a call and only loses the feature; Settings > Calls
+reports the version it found. **TgCalls the Rust crate is not an alternative
+backend** — it depends on `ntgcalls` and signals over MTProto through
+`ferogram`, which is the layer TDLib owns here. What it does and does not offer
+this client is invariant 66 in `IMPLEMENTATION_STATUS.md`.
+
 **Conversation header status** comes from TDLib-owned state in the store:
 `UserPresence`, group member counts, `updateChatOnlineMemberCount`, and the
 per-sender `updateChatAction` map. `tg-summary::conversation_header_status` is
