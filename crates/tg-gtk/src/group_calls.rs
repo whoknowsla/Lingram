@@ -5,10 +5,12 @@
 //! signaled directly, an administrator's mute forced onto the local
 //! microphone, and a call that TDLib says needs rejoining treated as not
 //! joined. What is deliberately absent is everything a screen-reader user
-//! cannot use and this client cannot honestly provide: video (there is no
-//! grid to look at), screen sharing, RTMP streams, recording, and the
-//! local-only "mute for me" and per-participant volume, which the loaded
-//! media engine gives no way to apply — see `IMPLEMENTATION_STATUS.md`.
+//! cannot use and this client cannot honestly provide: incoming video (there
+//! is no grid to look at), RTMP streams, recording, and the local-only "mute
+//! for me" and per-participant volume, which the loaded media engine gives no
+//! way to apply — see `IMPLEMENTATION_STATUS.md`. Sharing this user's *own*
+//! screen is here, because it points outward: it shows a sighted participant
+//! what the user cannot describe.
 //!
 //! The decisions live in `tg_core::group_call`; this file is the surface.
 
@@ -27,7 +29,7 @@ use tg_summary::GroupCallEnd;
 
 use crate::announcer::{Announcer, Class};
 use crate::call_native::{
-    next_device, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
+    next_device, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
 };
 use crate::prefs::Prefs;
 
@@ -83,6 +85,22 @@ struct ActiveCall {
     /// stop agreeing the moment hardware comes or goes mid-call.
     applied_microphone: Option<MediaDevice>,
     applied_speaker: Option<MediaDevice>,
+    /// Whether this client's screen is on the wire. The server does not report
+    /// it back for the sharer — `groupCallParticipant.screen_sharing_video_info`
+    /// describes *other* people — so this is the only record of it.
+    sharing: bool,
+    /// A share asked for and not yet answered, so a second press cannot start
+    /// two presentations while the first is still negotiating.
+    share_pending: bool,
+    /// Which attempt the pending share belongs to.
+    ///
+    /// `startGroupCallScreenSharing` is awaited, and in that window the user
+    /// can leave this call and join another, or rejoin this one. Either way the
+    /// engine behind `active` is a different one with a different
+    /// synchronization source, and feeding it the old transport would connect a
+    /// presentation nobody asked for. The identifier alone is not enough:
+    /// rejoining the same chat keeps it.
+    share_generation: u64,
     engine: Option<GroupEngine>,
 }
 
@@ -410,6 +428,9 @@ impl Coordinator {
             speaker,
             applied_microphone,
             applied_speaker,
+            sharing: false,
+            share_pending: false,
+            share_generation: 0,
             engine: Some(engine),
         });
         self.poll_native();
@@ -538,6 +559,9 @@ impl Coordinator {
                     if changed {
                         self.set_status_now(false);
                         self.announce("Joined the video chat", Class::Info);
+                        // Screen sharing needs the RTC connection that just
+                        // came up, so this is where its control appears.
+                        self.refresh_controls();
                     }
                 }
                 NativeEvent::Connection(crate::call_native::ConnectionState::Failed) => {
@@ -558,15 +582,42 @@ impl Coordinator {
                 // The engine's own answer about this microphone, which is what
                 // the button, the announcement and the server write all wait
                 // for.
-                NativeEvent::MuteApplied { muted } => self.apply_mute_state(muted),
+                NativeEvent::MediaApplied { muted, .. } => {
+                    if let Some(muted) = muted {
+                        self.apply_mute_state(muted);
+                    }
+                }
                 // Reported, never fatal: a video chat outlives a control it
                 // could not carry out.
                 NativeEvent::ControlFailed { control, message } => {
                     tracing::warn!(?control, %message, "video chat control failed");
+                    // A share that could not start is a share that is not
+                    // happening, so the button goes back — and the server may
+                    // already have accepted it, so that has to be undone too.
+                    if control == Control::StartScreenShare {
+                        self.cancel_screen_share();
+                        self.end_screen_sharing();
+                    }
                     self.announce(
                         tg_summary::call_control_failed(crate::calls::summary_control(control)),
                         Class::Urgent,
                     );
+                }
+                // The engine's offer. TDLib carries it to the server and the
+                // answer comes back to the engine.
+                NativeEvent::PresentationPayload {
+                    payload,
+                    audio_source_id,
+                } => self.start_screen_sharing(payload, audio_source_id),
+                // The screen is on the wire and the capturer is running. Only
+                // now is it true, so only now is it said.
+                NativeEvent::PresentationStarted => {
+                    if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                        active.sharing = true;
+                        active.share_pending = false;
+                    }
+                    self.refresh_controls();
+                    self.announce(tg_summary::screen_share_announcement(true), Class::Urgent);
                 }
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Video chat media failed: {error}"));
@@ -939,9 +990,21 @@ impl Coordinator {
         if self.inner.active.borrow().is_none() {
             return;
         }
-        // Dropping the engine stops the media thread and the native instance.
+        let was_sharing = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.sharing);
+        // Dropping the engine stops the media thread and the native instance,
+        // and with it the screen capturer.
         *self.inner.active.borrow_mut() = None;
         self.notify_busy();
+        // A call that ends while the screen is out takes the share with it.
+        // The user has no other way to learn their screen is private again.
+        if was_sharing {
+            self.announce(tg_summary::screen_share_announcement(false), Class::Urgent);
+        }
         self.announce(
             tg_summary::group_call_ended_announcement(reason),
             Class::Urgent,
@@ -1113,13 +1176,213 @@ impl Coordinator {
             .mute
             .update_property(&[gtk::accessible::Property::Label(label)]);
 
-        let can_manage = self
-            .inner
-            .session
-            .store
-            .group_call(group_call_id)
-            .is_some_and(|call| call.can_be_managed);
+        let call = self.inner.session.store.group_call(group_call_id);
+        let can_manage = call.as_ref().is_some_and(|call| call.can_be_managed);
         window.end.set_visible(can_manage);
+
+        // Absent, not disabled: an unreachable control still costs a tab stop.
+        match self.screen_share_entry() {
+            group_call::ScreenShareEntry::Unavailable => window.share.set_visible(false),
+            entry => {
+                let label =
+                    tg_summary::screen_share_label(entry == group_call::ScreenShareEntry::Stop);
+                window.share.set_visible(true);
+                window.share.set_label(label);
+                window.share.update_property(&[
+                    gtk::accessible::Property::Label(label),
+                    gtk::accessible::Property::Description("Shortcut: Control Shift S"),
+                ]);
+            }
+        }
+    }
+
+    /// Starts or stops sharing this client's screen.
+    ///
+    /// Nothing on screen moves here: the button and the announcement wait for
+    /// the engine, the same rule the microphone follows. A screen going out to
+    /// other people is not something the user can check for themselves, so the
+    /// surface must not claim it before it is true.
+    fn toggle_screen_share(self: &Rc<Self>) {
+        // Ctrl+Shift+S reaches here as well as the button, and the button is
+        // absent wherever sharing is not allowed. So the decision is taken
+        // again rather than assumed, or the shortcut would negotiate a share
+        // in a call that has no control for it — on Wayland, before the RTC
+        // connection, or while an administrator has this microphone shut.
+        if self.screen_share_entry() == group_call::ScreenShareEntry::Unavailable {
+            self.announce("Screen sharing is not available here", Class::Info);
+            return;
+        }
+        let action = {
+            let mut active_ref = self.inner.active.borrow_mut();
+            let Some(active) = active_ref.as_mut() else {
+                return;
+            };
+            let Some(engine) = active.engine.as_ref() else {
+                return;
+            };
+            if active.sharing {
+                engine.stop_presentation();
+                // Cleared on the way out rather than on the engine's answer:
+                // stopping must never be blocked by a stop that failed, or the
+                // screen stays shared with no way to take it back. A stop that
+                // really did fail is announced by `ControlFailed`.
+                active.sharing = false;
+                active.share_pending = false;
+                active.share_generation += 1;
+                Some(false)
+            } else if active.share_pending {
+                // Already negotiating. Saying so is better than silence on a
+                // button that looks like it did nothing.
+                None
+            } else {
+                engine.start_presentation();
+                active.share_pending = true;
+                active.share_generation += 1;
+                Some(true)
+            }
+        };
+        match action {
+            Some(false) => {
+                self.announce(tg_summary::screen_share_announcement(false), Class::Urgent);
+                self.refresh_controls();
+                self.end_screen_sharing();
+            }
+            Some(true) => self.announce("Starting screen sharing", Class::Info),
+            None => self.announce("Screen sharing is already starting", Class::Info),
+        }
+    }
+
+    /// What the screen-sharing control offers right now. One decision, read by
+    /// the button, the shortcut and the refresh alike.
+    fn screen_share_entry(&self) -> group_call::ScreenShareEntry {
+        let (group_call_id, sharing, connected, engine_can_share) =
+            match self.inner.active.borrow().as_ref() {
+                Some(active) => (
+                    active.group_call_id,
+                    active.sharing,
+                    active.connected,
+                    active
+                        .engine
+                        .as_ref()
+                        .is_some_and(GroupEngine::can_share_screen),
+                ),
+                None => return group_call::ScreenShareEntry::Unavailable,
+            };
+        if !engine_can_share {
+            return group_call::ScreenShareEntry::Unavailable;
+        }
+        let Some(call) = self.inner.session.store.group_call(group_call_id) else {
+            return group_call::ScreenShareEntry::Unavailable;
+        };
+        let me = self.inner.session.store.group_call_self(group_call_id);
+        group_call::screen_share_entry(&call, me.as_ref(), connected, sharing)
+    }
+
+    /// Tells the server the screen share is over. Always sent, even when the
+    /// engine's own stop failed, so the call's participants stop being offered
+    /// a stream that is no longer produced.
+    fn end_screen_sharing(self: &Rc<Self>) {
+        let Some(group_call_id) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| active.group_call_id)
+        else {
+            return;
+        };
+        self.end_screen_sharing_for(group_call_id);
+    }
+
+    /// Ends a share on a named call, which may no longer be the one in hand —
+    /// a start that the server accepted and nothing here can now produce still
+    /// has to be taken back.
+    fn end_screen_sharing_for(self: &Rc<Self>, group_call_id: GroupCallId) {
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            if let Err(error) = session.end_group_call_screen_sharing(group_call_id).await {
+                if let Some(coordinator) = weak.upgrade() {
+                    coordinator.report(&format!(
+                        "The server refused to end screen sharing: {error}"
+                    ));
+                }
+            }
+        });
+    }
+
+    /// Trades the engine's presentation offer for the server's answer.
+    fn start_screen_sharing(self: &Rc<Self>, payload: String, audio_source_id: i32) {
+        let Some((group_call_id, generation)) = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| (active.group_call_id, active.share_generation))
+        else {
+            return;
+        };
+        let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = session
+                .start_group_call_screen_sharing(group_call_id, audio_source_id, &payload)
+                .await;
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(response) => {
+                    let sent = {
+                        let active = coordinator.inner.active.borrow();
+                        match active.as_ref() {
+                            // Only the engine that produced this offer may
+                            // have it: leaving and rejoining during the await
+                            // leaves a different engine with a different
+                            // synchronization source behind `active`.
+                            Some(active)
+                                if active.group_call_id == group_call_id
+                                    && active.share_generation == generation
+                                    && active.share_pending =>
+                            {
+                                match active.engine.as_ref() {
+                                    Some(engine) => {
+                                        engine.connect_presentation(response);
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            }
+                            _ => false,
+                        }
+                    };
+                    // This call is gone, or has been left and rejoined. The
+                    // server accepted a presentation nothing will now produce.
+                    if !sent {
+                        coordinator.cancel_screen_share();
+                        coordinator.end_screen_sharing_for(group_call_id);
+                    }
+                }
+                Err(error) => {
+                    coordinator.cancel_screen_share();
+                    coordinator.announce(
+                        &format!("The server refused to share the screen: {error}"),
+                        Class::Urgent,
+                    );
+                }
+            }
+        });
+    }
+
+    /// A share that never got on the wire. Puts the button back where it was.
+    fn cancel_screen_share(self: &Rc<Self>) {
+        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+            active.share_pending = false;
+            active.sharing = false;
+            // Any answer still in flight belongs to an attempt that is over.
+            active.share_generation += 1;
+        }
+        self.refresh_controls();
     }
 
     fn refresh_participants(self: &Rc<Self>) {
@@ -1267,6 +1530,7 @@ impl Drop for Inner {
 
 struct WindowHandles {
     mute: gtk::Button,
+    share: gtk::Button,
     end: gtk::Button,
 }
 
@@ -1275,6 +1539,7 @@ struct CallWindow {
     status: gtk::Label,
     participants: gtk::ListBox,
     mute: gtk::Button,
+    share: gtk::Button,
     end: gtk::Button,
     /// Which participants the list currently shows, so a refresh that changes
     /// nothing does not rebuild rows under the reading cursor.
@@ -1285,6 +1550,7 @@ impl CallWindow {
     fn handles(&self) -> WindowHandles {
         WindowHandles {
             mute: self.mute.clone(),
+            share: self.share.clone(),
             end: self.end.clone(),
         }
     }
@@ -1342,6 +1608,17 @@ impl CallWindow {
             gtk::accessible::Property::Label("Unmute"),
             gtk::accessible::Property::Description("Shortcut: Control Shift M"),
         ]);
+        // Hidden until the call is known to allow it, so a share that cannot
+        // happen costs no tab stop. Its label is its accessible name because
+        // the one button says two different things.
+        let share = gtk::Button::builder()
+            .label(tg_summary::screen_share_label(false))
+            .visible(false)
+            .build();
+        share.update_property(&[
+            gtk::accessible::Property::Label(tg_summary::screen_share_label(false)),
+            gtk::accessible::Property::Description("Shortcut: Control Shift S"),
+        ]);
         let invite = gtk::Button::builder().label("Copy invite link").build();
         let leave = gtk::Button::builder().label("Leave").build();
         let end = gtk::Button::builder()
@@ -1353,6 +1630,7 @@ impl CallWindow {
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::Center);
         actions.append(&mute);
+        actions.append(&share);
         actions.append(&invite);
         actions.append(&leave);
         actions.append(&end);
@@ -1393,6 +1671,14 @@ impl CallWindow {
             move |_| {
                 if let Some(coordinator) = coordinator.upgrade() {
                     coordinator.toggle_mute();
+                }
+            }
+        });
+        share.connect_clicked({
+            let coordinator = coordinator.clone();
+            move |_| {
+                if let Some(coordinator) = coordinator.upgrade() {
+                    coordinator.toggle_screen_share();
                 }
             }
         });
@@ -1455,6 +1741,12 @@ impl CallWindow {
                     coordinator.toggle_mute();
                     return glib::Propagation::Stop;
                 }
+                // The button is hidden where sharing is not allowed, so the
+                // key answers for itself rather than checking again.
+                if is_screen_share_shortcut(key, state) {
+                    coordinator.toggle_screen_share();
+                    return glib::Propagation::Stop;
+                }
                 // Only while the reading cursor is actually in the list.
                 // The selection survives focus moving to Leave or a device
                 // button, so an ungated Ctrl+M there would mute whoever
@@ -1501,6 +1793,7 @@ impl CallWindow {
             status,
             participants,
             mute,
+            share,
             end,
             shown: RefCell::new(Vec::new()),
         }
@@ -1554,9 +1847,17 @@ impl CallWindow {
 /// Ctrl+M — plain, so it does not collide with Ctrl+Shift+M, which is this
 /// user's own microphone in both call windows.
 fn is_participant_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M)
-        && state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
         && !state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+        && matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M)
+}
+
+/// Ctrl+Shift+S starts or stops sharing this client's screen, alongside
+/// Ctrl+Shift+M for its microphone.
+fn is_screen_share_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        && state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+        && matches!(key, gtk::gdk::Key::s | gtk::gdk::Key::S)
 }
 
 fn participant_of(row: &gtk::ListBoxRow) -> Option<MessageSender> {

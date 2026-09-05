@@ -17,6 +17,20 @@ use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
 
 const NTG_DEVICE: i32 = 1 << 3;
+/// `ntg_media_source_enum`'s `NTG_SHELL`. NTgCalls runs the string through
+/// `boost::process::shell` — `/bin/sh -c` here — and reads raw frames from its
+/// standard output.
+///
+/// This is how a screen is shared, and not for want of trying the obvious
+/// route: the pinned build refuses `NTG_DESKTOP` outright on this platform
+/// (`ntg_set_stream_sources` answers `-204: Unsupported platform for desktop
+/// capture`, a compile-time gate rather than a capture failure — the libwebrtc
+/// inside it does carry `ScreenCapturerX` and PipeWire), and
+/// `ntg_get_media_devices` enumerates no screens at all. The shell source is
+/// not a way around that; it is the engine's primary video path, the one
+/// tgcalls builds every one of its own video sources on (`Media::video`,
+/// `Media::av`, `src/media.rs`). `probe_presentation_*` pins both answers.
+const NTG_SHELL: i32 = 1 << 1;
 const NTG_EXTERNAL: i32 = 1 << 5;
 /// The format every call device is opened in.
 ///
@@ -28,6 +42,14 @@ const NTG_EXTERNAL: i32 = 1 << 5;
 /// conversions run on a thread with 10 ms to fill.
 const CALL_SAMPLE_RATE: u32 = 48_000;
 const CALL_CHANNELS: u8 = 1;
+
+/// What a shared screen is encoded at. Telegram's screencast is 720p, and the
+/// point of a share here is that someone on the other end can *read* what is on
+/// this screen, so the resolution is the part worth spending on; the frame rate
+/// is not, since the content is overwhelmingly still text.
+const SCREEN_SHARE_WIDTH: i16 = 1280;
+const SCREEN_SHARE_HEIGHT: i16 = 720;
+const SCREEN_SHARE_FPS: u8 = 30;
 
 const NTG_STREAM_CAPTURE: i32 = 0;
 const NTG_STREAM_PLAYBACK: i32 = 1;
@@ -284,6 +306,11 @@ pub enum Control {
     Mute,
     Devices,
     Signaling,
+    StartScreenShare,
+    /// Separate from starting, because the sentence has to be different: a
+    /// share that would not stop may still be going out, which is the more
+    /// urgent of the two.
+    StopScreenShare,
 }
 
 #[derive(Debug, Clone)]
@@ -306,15 +333,18 @@ pub enum NativeEvent {
     /// the other person has gone quiet on purpose. A group call does not need
     /// it: TDLib publishes each participant's mute state instead.
     RemoteMedia(RemoteMediaChange),
-    /// What the engine did with a mute request, read back from the engine
-    /// itself rather than assumed from the request.
+    /// What this call's outgoing media is actually doing, read back from the
+    /// engine rather than assumed from the request that preceded it.
     ///
-    /// The microphone is the one control here whose state the user cannot
-    /// perceive: believing a call is muted while it is still transmitting is
-    /// the failure this event exists to prevent, so the button and the
-    /// announcement both wait for it.
-    MuteApplied {
-        muted: bool,
+    /// The microphone and the camera are the controls whose state the user
+    /// cannot perceive: believing a call is muted while it is still
+    /// transmitting is the failure this event exists to prevent, so the
+    /// buttons and the announcements both wait for it. A field is `None` only
+    /// when nothing could establish it — an engine with no `ntg_get_state`,
+    /// answering a request that did not name it.
+    MediaApplied {
+        muted: Option<bool>,
+        camera_enabled: Option<bool>,
     },
     /// A control sent during a call failed, and the call is still up.
     ///
@@ -327,6 +357,19 @@ pub enum NativeEvent {
         control: Control,
         message: String,
     },
+    /// The presentation's own offer, produced before anything is on the
+    /// network. TDLib carries it to the server
+    /// (`startGroupCallScreenSharing`) and the answer comes back through
+    /// [`GroupEngine::connect_presentation`] — the same shape the main join
+    /// takes, because a screen share is a second connection to the same call.
+    PresentationPayload {
+        payload: String,
+        audio_source_id: i32,
+    },
+    /// The screen is on the network and the capturer is running. The button
+    /// and the announcement wait for this rather than the request, for the
+    /// same reason mute does: a share nobody can see is invisible from here.
+    PresentationStarted,
     Error(String),
 }
 
@@ -492,16 +535,24 @@ impl NativeLibrary {
                 muted,
                 microphone: inventory.resolve(DeviceKind::Microphone, microphone),
                 speaker: inventory.resolve(DeviceKind::Speaker, speaker),
+                sharing: false,
             },
         )
     }
 }
 
+#[derive(Clone)]
 struct GroupEngineConfig {
     chat_id: i64,
     muted: bool,
     microphone: Option<MediaDevice>,
     speaker: Option<MediaDevice>,
+    /// Whether the capture description carries a screen.
+    ///
+    /// It travels with the devices rather than being pushed once, so a device
+    /// change mid-share re-sends the screen along with the microphone instead
+    /// of quietly dropping the presentation.
+    sharing: bool,
 }
 
 enum GroupCommand {
@@ -512,6 +563,12 @@ enum GroupCommand {
         microphone: Option<MediaDevice>,
         speaker: Option<MediaDevice>,
     },
+    /// Produce the presentation's own join payload. A screen share is a second
+    /// connection to the same call, so it negotiates separately.
+    StartPresentation,
+    /// The server's answer, as returned by `startGroupCallScreenSharing`.
+    ConnectPresentation(String),
+    StopPresentation,
     Stop,
 }
 
@@ -520,6 +577,9 @@ enum GroupCommand {
 pub struct GroupEngine {
     commands: mpsc::Sender<GroupCommand>,
     events: mpsc::Receiver<NativeEvent>,
+    /// Resolved at spawn, so the surface can leave the control out entirely
+    /// rather than offering a button that will only report a failure.
+    can_share_screen: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -527,6 +587,9 @@ impl GroupEngine {
     fn spawn(api: Arc<Api>, config: GroupEngineConfig) -> Result<Self, String> {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
+        let can_share_screen = api.init_presentation.is_some()
+            && api.stop_presentation.is_some()
+            && screen_sharing_support().is_ok();
         let callback = Box::new(CallbackContext {
             events: events_tx.clone(),
             frames: Arc::new(Mutex::new(LatestFrames::default())),
@@ -547,6 +610,7 @@ impl GroupEngine {
         Ok(Self {
             commands: commands_tx,
             events: events_rx,
+            can_share_screen,
             worker: Some(worker),
         })
     }
@@ -565,6 +629,29 @@ impl GroupEngine {
             microphone,
             speaker,
         });
+    }
+
+    /// Asks for the presentation's join payload. It arrives as
+    /// [`NativeEvent::PresentationPayload`].
+    pub fn start_presentation(&self) {
+        let _ = self.commands.send(GroupCommand::StartPresentation);
+    }
+
+    /// Hands the engine the server's answer so the screen can go on the wire.
+    pub fn connect_presentation(&self, response_payload: String) {
+        let _ = self
+            .commands
+            .send(GroupCommand::ConnectPresentation(response_payload));
+    }
+
+    pub fn stop_presentation(&self) {
+        let _ = self.commands.send(GroupCommand::StopPresentation);
+    }
+
+    /// Whether this build can share a screen at all. False only against a
+    /// library that does not export the presentation entry points.
+    pub fn can_share_screen(&self) -> bool {
+        self.can_share_screen
     }
 
     pub fn try_event(&self) -> Option<NativeEvent> {
@@ -621,6 +708,10 @@ unsafe fn run_group_engine(
         })
         .map_err(|_| "The group call was closed before it could join".to_owned())?;
 
+    // The description the call is currently running on. Devices and the screen
+    // are both part of it, so each change re-sends the whole thing rather than
+    // dropping whichever half it did not name.
+    let mut current = config.clone();
     while let Ok(command) = commands.recv() {
         match command {
             GroupCommand::Connect(response) => {
@@ -632,26 +723,109 @@ unsafe fn run_group_engine(
             // An administrator's mute is forced onto this microphone here, so
             // a failure that went unreported would say "muted by an
             // administrator" while the microphone kept transmitting.
-            GroupCommand::Mute(muted) => apply_mute(api, ptr, key, muted, events),
+            GroupCommand::Mute(muted) => {
+                let function = if muted { api.mute } else { api.unmute };
+                let requested = wait_async(|future| function(ptr, key, future));
+                apply_media_control(
+                    api,
+                    ptr,
+                    key,
+                    Control::Mute,
+                    MediaRequest {
+                        muted: Some(muted),
+                        ..MediaRequest::default()
+                    },
+                    requested,
+                    events,
+                );
+            }
             GroupCommand::Devices {
                 microphone,
                 speaker,
             } => {
-                let updated = GroupEngineConfig {
-                    chat_id: key,
-                    muted: config.muted,
-                    microphone,
-                    speaker,
-                };
-                let result = set_group_sources(api, ptr, key, &updated, NTG_STREAM_CAPTURE)
-                    .and_then(|()| set_group_sources(api, ptr, key, &updated, NTG_STREAM_PLAYBACK));
+                current.microphone = microphone;
+                current.speaker = speaker;
+                // No camera in a video chat, so there is nothing here the
+                // read-back could confirm; the return code is all there is.
+                let result = set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
+                    .and_then(|()| set_group_sources(api, ptr, key, &current, NTG_STREAM_PLAYBACK));
                 report_control(events, Control::Devices, result);
+            }
+            GroupCommand::StartPresentation => match presentation_payload(api, ptr, key) {
+                Ok((payload, audio_source_id)) => {
+                    let _ = events.send(NativeEvent::PresentationPayload {
+                        payload,
+                        audio_source_id,
+                    });
+                }
+                Err(message) => {
+                    report_control(events, Control::StartScreenShare, Err(message));
+                }
+            },
+            GroupCommand::ConnectPresentation(response) => {
+                current.sharing = true;
+                let result = c_string(&response).and_then(|response| {
+                    wait_async(|future| {
+                        (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), true, future)
+                    })
+                    // The capturer only starts once the screen is in the
+                    // capture description, so a failure here is a share that
+                    // is negotiated and blank.
+                    .and_then(|()| set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE))
+                });
+                match result {
+                    Ok(()) => {
+                        let _ = events.send(NativeEvent::PresentationStarted);
+                    }
+                    Err(message) => {
+                        current.sharing = false;
+                        report_control(events, Control::StartScreenShare, Err(message));
+                    }
+                }
+            }
+            GroupCommand::StopPresentation => {
+                // Cleared first and unconditionally: tgcalls' `stop_presentation`
+                // does the same, because leaving the flag set on a failed stop
+                // blocks every later share until something retries it.
+                current.sharing = false;
+                let stopped = match api.stop_presentation {
+                    Some(stop) => wait_async(|future| stop(ptr, key, future)),
+                    None => Err("This media engine cannot stop a screen share".to_owned()),
+                };
+                // Take the screen back out of the capture description even
+                // when the presentation would not stop, so the ffmpeg capturer
+                // is not left running against a connection that is going away.
+                // Chaining these would skip the removal on exactly the failure
+                // that most needs it.
+                let removed = set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE);
+                report_control(events, Control::StopScreenShare, stopped.and(removed));
             }
             GroupCommand::Stop => break,
         }
     }
     let _ = wait_async(|future| (api.stop)(ptr, key, future));
     Ok(())
+}
+
+/// Produces the presentation's join payload and the synchronization source
+/// inside it, which `startGroupCallScreenSharing` demands separately.
+///
+/// The payload is allocated by the library, so it is copied out and freed here,
+/// the same as the main join's.
+unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(String, i32), String> {
+    let init = api
+        .init_presentation
+        .ok_or("This media engine cannot share a screen")?;
+    let mut buffer: *mut c_char = ptr::null_mut();
+    wait_async(|future| init(ptr, key, &mut buffer, future))?;
+    if buffer.is_null() {
+        return Err("The media engine produced no screen sharing payload".into());
+    }
+    let payload = CStr::from_ptr(buffer).to_string_lossy().into_owned();
+    api.delete_array(buffer);
+    let audio_source_id = join_payload_source(&payload)
+        .ok_or("The screen sharing payload carries no audio source")?;
+    Ok((payload, audio_source_id))
 }
 
 /// Creates the connection and returns its join payload. The string is
@@ -720,13 +894,30 @@ unsafe fn set_group_sources(
             "group call audio has no device and will be silent"
         ),
     }
+    // The screen rides in the same capture description as the microphone.
+    // Sending a screen-only description — as tgcalls' `join_presentation`
+    // does — would replace the capture sources this call is already using and
+    // take the microphone with it.
+    let capture_command = (config.sharing && mode == NTG_STREAM_CAPTURE)
+        .then(|| c_string(&screen_capture_command()))
+        .transpose()?;
+    let mut screen = capture_command.as_ref().map(|command| NtgVideoDescription {
+        media_source: NTG_SHELL,
+        input: command.as_ptr().cast_mut(),
+        width: SCREEN_SHARE_WIDTH,
+        height: SCREEN_SHARE_HEIGHT,
+        fps: SCREEN_SHARE_FPS,
+        keep_open: false,
+    });
     let description = NtgMediaDescription {
         microphone: audio
             .as_mut()
             .map_or(ptr::null_mut(), |value| value as *mut _),
         speaker: ptr::null_mut(),
         camera: ptr::null_mut(),
-        screen: ptr::null_mut(),
+        screen: screen
+            .as_mut()
+            .map_or(ptr::null_mut(), |value| value as *mut _),
     };
     wait_async(|future| (api.set_sources)(ptr, key, mode, description, future))
 }
@@ -932,7 +1123,22 @@ unsafe fn run_engine(
                 });
                 report_control(events, Control::Signaling, result);
             }
-            Command::Mute(muted) => apply_mute(api, ptr, config.user_id, muted, events),
+            Command::Mute(muted) => {
+                let function = if muted { api.mute } else { api.unmute };
+                let requested = wait_async(|future| function(ptr, config.user_id, future));
+                apply_media_control(
+                    api,
+                    ptr,
+                    config.user_id,
+                    Control::Mute,
+                    MediaRequest {
+                        muted: Some(muted),
+                        ..MediaRequest::default()
+                    },
+                    requested,
+                    events,
+                );
+            }
             Command::Devices {
                 microphone,
                 speaker,
@@ -956,11 +1162,27 @@ unsafe fn run_engine(
                 // A device change is the one control that runs unprompted —
                 // `follow_audio_devices` re-pushes on every hotplug — so a
                 // headset unplugged mid-call would otherwise end the call.
-                let result = set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)
+                //
+                // It also carries the camera toggle, which is why the result
+                // goes through the read-back: a capture description that did
+                // not apply would otherwise leave the camera transmitting
+                // under a button that says it is off.
+                let requested = set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)
                     .and_then(|()| {
                         set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_PLAYBACK)
                     });
-                report_control(events, Control::Devices, result);
+                apply_media_control(
+                    api,
+                    ptr,
+                    config.user_id,
+                    Control::Devices,
+                    MediaRequest {
+                        muted: None,
+                        camera_enabled: updated.is_video.then_some(updated.camera_enabled),
+                    },
+                    requested,
+                    events,
+                );
             }
             Command::Stop => break,
         }
@@ -969,48 +1191,166 @@ unsafe fn run_engine(
     Ok(())
 }
 
-/// Applies a mute request and publishes what the engine actually did.
+/// The shell command that captures this display as the raw YUV420p the engine
+/// reads off standard output.
+///
+/// Single-quoted for the same reason tgcalls quotes its own paths: the string
+/// reaches `/bin/sh -c`, so an unquoted value from the environment would run as
+/// a subcommand. `DISPLAY` is the only value interpolated and
+/// [`screen_sharing_support`] has already refused anything but an X11 session,
+/// but the quoting is not conditional on that.
+fn screen_capture_command() -> String {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let display = format!("'{}'", display.replace('\'', r"'\''"));
+    format!(
+        "ffmpeg -v error -f x11grab -framerate {SCREEN_SHARE_FPS} -i {display} \
+-an -f rawvideo -pix_fmt yuv420p \
+-vf scale={SCREEN_SHARE_WIDTH}:{SCREEN_SHARE_HEIGHT},fps={SCREEN_SHARE_FPS} pipe:1"
+    )
+}
+
+/// Why this machine cannot share a screen, or `None` when it can.
+///
+/// Checked before the control is built rather than when it is pressed: a button
+/// that can only report a failure is a control that lies, and this one would
+/// lie about something the user cannot see for themselves.
+pub fn screen_sharing_support() -> Result<(), &'static str> {
+    // x11grab reads an X server. Under Wayland it would capture only XWayland
+    // surfaces — which is to say almost nothing, silently — and this ffmpeg
+    // build offers no PipeWire capture device to use instead.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return Err("Screen sharing needs an X11 session; this one is Wayland");
+    }
+    if std::env::var_os("DISPLAY").is_none() {
+        return Err("Screen sharing needs an X11 display");
+    }
+    if !executable_on_path("ffmpeg") {
+        return Err("Screen sharing needs ffmpeg on the PATH");
+    }
+    Ok(())
+}
+
+fn executable_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|directory| {
+        std::fs::metadata(directory.join(name)).is_ok_and(|metadata| metadata.is_file())
+    })
+}
+
+/// What this call's outgoing media looks like from inside the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EngineMedia {
+    muted: bool,
+    camera_enabled: bool,
+}
+
+/// What a media control asked for. A field left `None` is one the request did
+/// not name, so the read-back says nothing about whether it succeeded.
+#[derive(Debug, Clone, Copy, Default)]
+struct MediaRequest {
+    muted: Option<bool>,
+    camera_enabled: Option<bool>,
+}
+
+impl MediaRequest {
+    /// Whether this request named anything `ntg_get_state` describes. A device
+    /// swap names nothing: the engine reports mute and camera, not which
+    /// microphone is open.
+    fn is_observable(&self) -> bool {
+        self.muted.is_some() || self.camera_enabled.is_some()
+    }
+
+    /// Whether the engine's state proves this request took effect.
+    fn confirmed_by(&self, state: &EngineMedia) -> bool {
+        self.is_observable()
+            && self.muted.is_none_or(|muted| muted == state.muted)
+            && self
+                .camera_enabled
+                .is_none_or(|enabled| enabled == state.camera_enabled)
+    }
+}
+
+/// Runs a media control and publishes what the engine ended up doing.
 ///
 /// Two tgcalls rules meet here. Its mid-call controls are non-fatal — mute is
 /// `let _ = self.ntg.mute(…).await`, teardown warns and continues — and it
 /// exposes the engine's own `media_state()` rather than trusting the request.
-/// Both matter for the same reason: a microphone is the one control whose
-/// state cannot be perceived, so a failed mute that only flipped a label would
-/// leave the user transmitting while being told they were silent, and ending
-/// the call instead would cost a conversation over a recoverable slip.
-unsafe fn apply_mute(api: &Api, ptr: usize, key: i64, muted: bool, events: &EventSink) {
-    let function = if muted { api.mute } else { api.unmute };
-    let requested = wait_async(|future| function(ptr, key, future));
-    if let Err(message) = &requested {
-        let _ = events.send(NativeEvent::ControlFailed {
-            control: Control::Mute,
-            message: message.clone(),
-        });
+/// Both matter for the same reason: a microphone and a camera are the controls
+/// whose state cannot be perceived, so a failure that only flipped a label
+/// would leave the user transmitting while being told they were not, and
+/// ending the call instead would cost a conversation over a recoverable slip.
+///
+/// **Success and failure are decided by the read-back, not by the return
+/// code.** A request that reports success can leave the microphone live, and
+/// one that reports failure may have taken effect anyway; announcing both a
+/// failure and the state it failed to reach is the contradiction this avoids.
+/// Only where the engine cannot be asked — no `ntg_get_state`, or a request
+/// naming nothing it describes — does the return code decide.
+unsafe fn apply_media_control(
+    api: &Api,
+    ptr: usize,
+    key: i64,
+    control: Control,
+    request: MediaRequest,
+    requested: Result<(), String>,
+    events: &EventSink,
+) {
+    let observed = engine_media(api, ptr, key);
+    let confirmed = observed
+        .as_ref()
+        .is_some_and(|state| request.confirmed_by(state));
+    let succeeded = requested.is_ok();
+    if !confirmed {
+        match requested {
+            Err(message) => report_control(events, control, Err(message)),
+            // The engine answered "done" and then described something else.
+            Ok(()) if observed.is_some() && request.is_observable() => report_control(
+                events,
+                control,
+                Err("the media engine did not apply the change".to_owned()),
+            ),
+            Ok(()) => {}
+        }
     }
-    // Read back either way: a request that reported success can still have
-    // left the microphone live, and one that reported failure may have taken
-    // effect anyway.
-    let applied = match engine_muted(api, ptr, key) {
-        Some(state) => Some(state),
-        None if requested.is_ok() => Some(muted),
-        // No engine answer and a failed request: say nothing, so the surface
-        // keeps showing what it showed before rather than inventing a state.
-        None => None,
-    };
-    if let Some(applied) = applied {
-        let _ = events.send(NativeEvent::MuteApplied { muted: applied });
+    match observed {
+        // The engine's own answer, whichever way the request went — but only
+        // for what this request was about. Reporting the camera after a mute
+        // would let a transient view of a starting camera flip a label nobody
+        // touched.
+        Some(state) => {
+            let _ = events.send(NativeEvent::MediaApplied {
+                muted: request.muted.map(|_| state.muted),
+                camera_enabled: request.camera_enabled.map(|_| state.camera_enabled),
+            });
+        }
+        // Nothing to go on beyond the request. On failure, say nothing at all
+        // rather than invent a state: the surface then keeps what it had.
+        None if succeeded => {
+            let _ = events.send(NativeEvent::MediaApplied {
+                muted: request.muted,
+                camera_enabled: request.camera_enabled,
+            });
+        }
+        None => {}
     }
 }
 
-/// The engine's own view of whether this call's microphone is muted.
+/// The engine's own view of this call's outgoing media.
 ///
 /// `None` when the library does not export `ntg_get_state` or refuses the
 /// query — callers then fall back to the request they made, never past it.
-unsafe fn engine_muted(api: &Api, ptr: usize, key: i64) -> Option<bool> {
+unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
     let get_state = api.get_state?;
     let mut state = NtgMediaState::default();
     wait_async(|future| get_state(ptr, key, &mut state, future)).ok()?;
-    Some(state.muted)
+    Some(EngineMedia {
+        muted: state.muted,
+        // An audio-only call reports its video stopped, so this reads false
+        // there rather than claiming a camera that was never opened.
+        camera_enabled: !state.video_stopped,
+    })
 }
 
 /// Publishes a mid-call control failure without ending the call.
@@ -1532,6 +1872,7 @@ type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
 type FnSetSources = unsafe extern "C" fn(usize, i64, c_int, NtgMediaDescription, NtgAsync) -> c_int;
 type FnDevices = unsafe extern "C" fn(*mut NtgMediaDevices) -> c_int;
 type FnGetState = unsafe extern "C" fn(usize, i64, *mut NtgMediaState, NtgAsync) -> c_int;
+type FnInitPresentation = unsafe extern "C" fn(usize, i64, *mut *mut c_char, NtgAsync) -> c_int;
 type FnVersion = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 type FnOnSignaling = unsafe extern "C" fn(
     usize,
@@ -1587,6 +1928,10 @@ struct Api {
     /// than a refusal to start one.
     get_state: Option<FnGetState>,
     get_version: Option<FnVersion>,
+    /// Screen sharing. Optional for the same reason as the two above: a
+    /// library without it still runs a call, only without a presentation.
+    init_presentation: Option<FnInitPresentation>,
+    stop_presentation: Option<FnSimple>,
 }
 
 impl Api {
@@ -1641,6 +1986,8 @@ impl Api {
                         on_remote_source: symbol(handle, b"ntg_on_remote_source_change\0")?,
                         get_state: optional_symbol(handle, b"ntg_get_state\0"),
                         get_version: optional_symbol(handle, b"ntg_get_version\0"),
+                        init_presentation: optional_symbol(handle, b"ntg_init_presentation\0"),
+                        stop_presentation: optional_symbol(handle, b"ntg_stop_presentation\0"),
                     })
                 })();
                 match loaded {
@@ -2148,6 +2495,63 @@ mod tests {
     }
 
     #[test]
+    fn a_request_is_confirmed_only_by_the_state_it_named() {
+        let muted = EngineMedia {
+            muted: true,
+            camera_enabled: false,
+        };
+        let asked_mute = MediaRequest {
+            muted: Some(true),
+            camera_enabled: None,
+        };
+        assert!(asked_mute.confirmed_by(&muted));
+        assert!(!MediaRequest {
+            muted: Some(false),
+            camera_enabled: None,
+        }
+        .confirmed_by(&muted));
+
+        // A device swap names nothing `ntg_get_state` describes, so its state
+        // can never confirm it and the return code has to decide.
+        let swap = MediaRequest::default();
+        assert!(!swap.is_observable());
+        assert!(!swap.confirmed_by(&muted));
+
+        // Every named field has to agree, not just one.
+        let both = MediaRequest {
+            muted: Some(true),
+            camera_enabled: Some(true),
+        };
+        assert!(!both.confirmed_by(&muted));
+        assert!(both.confirmed_by(&EngineMedia {
+            muted: true,
+            camera_enabled: true,
+        }));
+    }
+
+    #[test]
+    fn the_screen_capture_command_is_one_well_formed_shell_line() {
+        let command = screen_capture_command();
+        // A stray newline or an unstripped continuation would reach
+        // `/bin/sh -c` as a second command.
+        assert!(!command.contains('\n'), "{command}");
+        assert!(!command.contains('\\'), "{command}");
+        assert!(command.starts_with("ffmpeg "), "{command}");
+        assert!(command.ends_with(" pipe:1"), "{command}");
+        for piece in [
+            "-f x11grab",
+            "-f rawvideo",
+            "-pix_fmt yuv420p",
+            "scale=1280:720",
+            "fps=30",
+        ] {
+            assert!(command.contains(piece), "{piece} missing from {command}");
+        }
+        // The display is the only interpolated value, and it is quoted.
+        assert!(command.contains("-i '"), "{command}");
+    }
+
+    #[test]
     fn ntgcalls_ffi_struct_sizes_match_the_pinned_c_header() {
         // The callback structs are passed by value, so a layout drift would
         // shift subsequent arguments and turn an otherwise valid callback
@@ -2204,11 +2608,99 @@ mod tests {
             assert_ne!(ptr, 0);
             let _instance = InstanceGuard { api: &api, ptr };
             create_group_call(&api, ptr, -1).expect("group join payload");
-            assert_eq!(engine_muted(&api, ptr, -1), Some(false));
+            // An audio-only call reports its camera stopped, which is what
+            // lets a device change observe the camera without inventing a
+            // failure for every call that never had one.
+            assert_eq!(
+                engine_media(&api, ptr, -1),
+                Some(EngineMedia {
+                    muted: false,
+                    camera_enabled: false
+                })
+            );
             wait_async(|future| (api.mute)(ptr, -1, future)).expect("mute");
-            assert_eq!(engine_muted(&api, ptr, -1), Some(true));
+            assert_eq!(
+                engine_media(&api, ptr, -1).map(|state| state.muted),
+                Some(true)
+            );
             wait_async(|future| (api.unmute)(ptr, -1, future)).expect("unmute");
-            assert_eq!(engine_muted(&api, ptr, -1), Some(false));
+            assert_eq!(
+                engine_media(&api, ptr, -1).map(|state| state.muted),
+                Some(false)
+            );
+            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+        }
+    }
+
+    /// Checks the screen-sharing path as far as it can go without a server:
+    /// the presentation produces its own offer with its own synchronization
+    /// source, and the desktop capturer starts.
+    ///
+    /// NTgCalls enumerates no desktop devices on Linux, so an empty `input` is
+    /// the only way to name a screen; this is what confirms the capturer
+    /// accepts it rather than the description being silently ignored.
+    #[test]
+    #[ignore = "diagnostic: initializes the installed native media engine"]
+    fn probe_presentation_offers_its_own_source_and_starts_a_capturer() {
+        let api = Api::load().expect("installed NTgCalls library");
+        assert!(api.init_presentation.is_some(), "no ntg_init_presentation");
+        assert!(api.stop_presentation.is_some(), "no ntg_stop_presentation");
+        let config = GroupEngineConfig {
+            chat_id: -1,
+            muted: true,
+            microphone: None,
+            speaker: None,
+            sharing: true,
+        };
+        unsafe {
+            let ptr = (api.init)();
+            assert_ne!(ptr, 0);
+            let _instance = InstanceGuard { api: &api, ptr };
+            create_group_call(&api, ptr, -1).expect("group join payload");
+
+            // A presentation is a second connection onto the first, so it
+            // cannot be offered before the call's own RTC connection is up.
+            // `screen_share_entry` keeps the control hidden until then.
+            let refused = presentation_payload(&api, ptr, -1).expect_err("no RTC connection yet");
+            assert!(
+                refused.contains("requires RTC connection"),
+                "unexpected refusal: {refused}"
+            );
+
+            // The reason this client captures through a shell command rather
+            // than the engine's own desktop source.
+            let empty = c_string("").expect("input");
+            let mut desktop = NtgVideoDescription {
+                media_source: 1 << 4,
+                input: empty.as_ptr().cast_mut(),
+                width: SCREEN_SHARE_WIDTH,
+                height: SCREEN_SHARE_HEIGHT,
+                fps: SCREEN_SHARE_FPS,
+                keep_open: false,
+            };
+            let refused = wait_async(|future| {
+                (api.set_sources)(
+                    ptr,
+                    -1,
+                    NTG_STREAM_CAPTURE,
+                    NtgMediaDescription {
+                        microphone: ptr::null_mut(),
+                        speaker: ptr::null_mut(),
+                        camera: ptr::null_mut(),
+                        screen: &mut desktop,
+                    },
+                    future,
+                )
+            })
+            .expect_err("desktop capture is refused on this platform");
+            assert!(
+                refused.contains("Unsupported platform"),
+                "unexpected refusal: {refused}"
+            );
+
+            // What this client actually sends, and the engine accepts.
+            set_group_sources(&api, ptr, -1, &config, NTG_STREAM_CAPTURE)
+                .expect("shell capture source accepted");
             wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
         }
     }

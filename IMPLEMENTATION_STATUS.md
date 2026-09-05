@@ -49,7 +49,7 @@ ADRs); divergences are listed at the bottom.
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
 | Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
-| Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, leave and end-for-everyone; audio only | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
+| Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, screen sharing (`Ctrl+Shift+S`), leave and end-for-everyone; no incoming video | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
 | Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation, captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
 | Composer emoji picker: button after Attach, Ctrl+Shift+E activation, eight Unigram categories, one bounded arrow-navigable emoji list, announced Ctrl+Left/Right category switching, caret insertion | Implemented + open-chat Orca/keyboard pass required | `tg-summary`, `tg-gtk/src/{emoji,chat_view}.rs` |
 | Received polls: typed updates, row summaries, Enter/context-menu open, one-stop radio/check-box option list, visible results and keyboard voting | Implemented + live poll/Orca pass required | `tg-core/src/{types,reducer,session,actions}.rs`, `tg-summary`, `tg-gtk/src/{poll,chat_view}.rs` |
@@ -804,13 +804,17 @@ artifacts.
 27. **A group call is audio only, and offers no local-only participant
     controls.** The video-chat surface joins, speaks, listens, mutes, raises a
     hand and — for an administrator — mutes others and ends the call, all of
-    which are server-side facts TDLib carries. Four of Unigram's group-call
-    affordances are deliberately absent:
+    which are server-side facts TDLib carries. It also shares this user's own
+    screen (invariant 67), which is the one visual affordance here that points
+    *outward*: the user shows a sighted participant what they cannot describe.
+    Four of Unigram's group-call affordances remain deliberately absent:
 
-    - **Video and screen sharing.** A participant grid is a purely visual
-      affordance; the client's only user drives it by ear. `joinVideoChat` is
-      sent with `is_my_video_enabled: false` and the incoming-video endpoints
-      are never subscribed to.
+    - **Incoming video.** A participant grid is a purely visual affordance;
+      the client's only user drives it by ear. `joinVideoChat` is sent with
+      `is_my_video_enabled: false` — a screen share is a separate presentation
+      connection and does not change that — and the incoming-video endpoints
+      are never subscribed to, so nothing another participant sends is
+      rendered.
     - **RTMP streams, live stories and recording.** These are broadcast
       surfaces built on `getGroupCallStreamSegment`, a separate media path
       from the RTC one implemented here.
@@ -1351,22 +1355,117 @@ artifacts.
     administrator" was announced `Class::Urgent` whether or not the microphone
     had actually gone quiet.
 
-    Now `apply_mute` runs the request, reads `ntg_get_state` back, and publishes
-    `NativeEvent::MuteApplied` carrying the *engine's* answer; a failure
-    publishes `NativeEvent::ControlFailed` and the call continues. The button,
-    the announcement and the server write (`toggleGroupCallParticipantIsMuted`)
-    all wait for `MuteApplied`, so this client cannot tell the room it is muted
-    while its microphone is live. Where the engine cannot be asked at all — an
-    older library with no `ntg_get_state`, and a request that also failed —
-    nothing is published, and the surface keeps what it had rather than
-    inventing a state. Only setup (create, connect, key exchange, the first
-    source push) and the connection-state callback end a call.
+    Now `apply_media_control` runs the request, reads `ntg_get_state` back, and
+    publishes `NativeEvent::MediaApplied` carrying the *engine's* answer; a
+    failure publishes `NativeEvent::ControlFailed` and the call continues. The
+    mute button, the camera button, their announcements and the server write
+    (`toggleGroupCallParticipantIsMuted`) all wait for `MediaApplied`, so this
+    client cannot tell the room it is muted while its microphone is live, nor
+    say "Camera off" over a camera still transmitting. Only setup (create,
+    connect, key exchange, the first source push) and the connection-state
+    callback end a call.
+
+    **Success and failure are decided by the read-back, not the return code.**
+    A request that reports success can leave the microphone live, and one that
+    reports failure may have taken effect anyway; deciding from the return code
+    would announce a failure and then the state it supposedly failed to reach,
+    in that order. So a request is a failure when the engine's own state does
+    not match what it asked for, whatever it returned. The return code decides
+    only where the read-back cannot: an older library with no `ntg_get_state`,
+    or a request naming nothing that call describes — a device swap, since
+    `ntg_get_state` reports mute and camera, not which microphone is open.
+    Where nothing can establish the outcome and the request failed, no
+    `MediaApplied` is published at all and the surface keeps what it had rather
+    than inventing a state. `MediaApplied` carries only the fields the request
+    named, so a mute cannot flip a camera label nobody touched.
 
     `ntg_get_state` and `ntg_get_version` are resolved with `optional_symbol`,
     so a library without them still loads and only loses the feature. Their
     signatures were read out of the pinned build's DWARF rather than a header;
     `probe_engine_reports_its_version_and_media_state` is the `--ignored`
     round trip against the installed library that checks the reading was right.
+
+67. **Screen sharing is captured through a shell command, because the engine's
+    own desktop source is refused on this platform.** Two answers from the
+    pinned build decide the design, both pinned by
+    `probe_presentation_offers_its_own_source_and_starts_a_capturer`:
+
+    - `ntg_set_stream_sources` with a `NTG_DESKTOP` screen answers
+      **`-204: Unsupported platform for desktop capture`**. It is a
+      compile-time gate, not a capture failure — the libwebrtc inside the same
+      binary does carry `ScreenCapturerX` and PipeWire symbols — and
+      `ntg_get_media_devices` enumerates no screens either (`sizeScreen` is 0).
+    - `ntg_init_presentation` before the call's own connection is up answers
+      **`-306: Presentation connection requires RTC connection`**.
+
+    So the screen is captured with `NTG_SHELL`, which NTgCalls runs through
+    `boost::process::shell` and reads raw frames from. That is not a way around
+    the refusal: it is the engine's primary video path, the one tgcalls builds
+    every one of its own video sources on (`Media::video`, `Media::av`,
+    `src/media.rs`). The command is `ffmpeg -f x11grab`, scaled to 1280x720 at
+    30 fps — the resolution is the part worth spending on, since the point of
+    sharing a screen here is that somebody on the other end can *read* it.
+
+    The second answer is why `screen_share_entry` takes `connected`: the
+    control does not exist until the RTC connection is up, or pressing it would
+    produce a failure the user hears for no reason.
+
+    `screen_sharing_support()` refuses a Wayland session (x11grab would capture
+    only XWayland surfaces — silently, and this ffmpeg build offers no PipeWire
+    capture device) and a missing ffmpeg, and `GroupEngine::can_share_screen`
+    folds that in, so the button is absent rather than present-and-failing.
+
+    The lifecycle is Unigram's `RejoinScreenSharing`/`EndScreenSharing`
+    (`VoipGroupCall.cs`): the engine emits a presentation offer with its own
+    synchronization source, `startGroupCallScreenSharing` trades it for the
+    server's answer, and the answer goes back through `ntg_connect` with its
+    presentation flag set. The gate is Unigram's `CanEnableVideo` verbatim —
+    `groupCall.can_enable_video`, and an administrator's mute takes screen
+    sharing away with the microphone, because a participant who may not speak
+    may not present either.
+
+    Three rules the accessibility of it turns on:
+
+    - **The button and the announcement wait for the engine**, exactly as the
+      microphone does (invariant 66): `NativeEvent::PresentationStarted` is
+      what says the screen is out, not the request.
+    - **Stopping is always offered and never blocked.** `sharing` is cleared on
+      the way out rather than on the engine's answer, and
+      `endGroupCallScreenSharing` is sent even when the engine's own stop
+      failed. A stop that could fail closed would leave a screen shared with no
+      way to take it back. The two halves of the stop are run *independently*,
+      not chained: the capture source is taken out of the description even when
+      `ntg_stop_presentation` refuses, or the ffmpeg capturer would be left
+      running against a connection that is going away — the failure that most
+      needs the removal is exactly the one a chain would skip. And because the
+      surface has already said the screen is private, a stop that really did
+      fail is its own control (`Control::StopScreenShare`) with its own
+      sentence: the screen may still be going out, and leaving the call is the
+      certain way out.
+    - **The shortcut is gated like the button.** Ctrl+Shift+S re-runs
+      `screen_share_entry` rather than assuming, or it would negotiate a share
+      in a call whose control is deliberately absent — on Wayland, before the
+      RTC connection, or while an administrator holds this microphone shut.
+    - **A presentation answer is bound to the call that asked for it.**
+      `startGroupCallScreenSharing` is awaited, and in that window the user can
+      leave and join another video chat, or rejoin this one; either way the
+      engine behind `active` is a different one with a different synchronization
+      source. The answer therefore carries the call id *and* a
+      `share_generation`, since rejoining the same chat keeps the id. An answer
+      that no longer belongs is dropped and the server share it created is ended
+      — as is a share the server accepted but the engine then failed to
+      connect, which would otherwise sit there advertising a blank stream until
+      the call ended.
+    - **Both directions are `Class::Urgent`**, including the stop. A screen
+      going out to other people is the only state in this window with a
+      consequence outside it, and "it stopped" is what tells the user their
+      screen is private again — which is also why a call that ends mid-share
+      says so on the way out.
+
+    `toggleGroupCallScreenSharingIsPaused` is deliberately not sent. Unigram
+    wires it to its capturer's `Paused` event and then comments the wiring out,
+    because frame drops raise it as readily as a real pause; there is nothing
+    here that could raise it more honestly.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 
@@ -1397,11 +1496,12 @@ pinned engine:
   `third_party/td/td/generate/scheme/td_api.tl` has no conference-call API at
   all, so there is nothing for this client to drive.
 
-What *was* portable is invariant 66. Screen sharing is separately confirmed
-reachable — the pinned build exports `ntg_init_presentation` and
-`ntg_stop_presentation`, and `NtgMediaDescription` already carries a `screen`
-slot this client always passes as null — and remains deliberately unimplemented
-per invariant 27.
+What *was* portable is invariants 66 and 67 — the second being screen sharing,
+which tgcalls demonstrates as `Call::join_presentation` and which this client
+now implements, though not through the desktop source tgcalls uses: see
+invariant 67 for what the pinned engine refuses on Linux and what it accepts
+instead. Invariant 27's list of deliberately absent group-call affordances no
+longer includes screen sharing; the rest of it stands.
 
 ## Measured, and deliberately not acted on
 

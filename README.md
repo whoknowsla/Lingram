@@ -81,6 +81,7 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
 | Ctrl+Shift+M | while a call is active, in either Lingram window | mute or unmute the microphone |
+| Ctrl+Shift+S | in the video-chat window, once the call is connected | start or stop sharing your screen |
 
 Escape unwinds the selection first, then the reply/edit header, then the
 jump-back stack, then the conversation.
@@ -178,7 +179,10 @@ LGPL-3.0-or-later v2.2.5 build and verifies the upstream archive checksum.
 Lingram searches its local
 `third_party/ntgcalls` install, system library paths, or
 `LINGRAM_NTGCALLS_LIB`. Run `scripts/setup-ntgcalls.sh` if call controls report
-that the runtime is unavailable. Screen sharing is intentionally not included.
+that the runtime is unavailable. Sharing this user's own screen is offered in
+a video chat, captured with `ffmpeg -f x11grab`, so it needs ffmpeg on the
+`PATH` and an X11 session; the control is absent otherwise. Incoming video is
+intentionally not rendered.
 Call ringing and transition sounds are Unigram's original six call effects.
 
 ### Media

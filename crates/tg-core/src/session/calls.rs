@@ -86,6 +86,41 @@ impl Session {
         Ok(response["text"].as_str().unwrap_or("").to_owned())
     }
 
+    /// Announces a screen share to the server and returns its answer.
+    ///
+    /// The presentation is a *second* connection to the same call, with its own
+    /// join payload and its own synchronization source — Unigram's
+    /// `RejoinScreenSharing` emits one from a separate manager and trades it
+    /// here (`VoipGroupCall.cs`). The answer goes back to the engine exactly as
+    /// `joinVideoChat`'s does, only flagged as the presentation.
+    pub async fn start_group_call_screen_sharing(
+        &self,
+        group_call_id: GroupCallId,
+        audio_source_id: i32,
+        payload: &str,
+    ) -> TdResult<String> {
+        let response = self
+            .handle
+            .send_raw(json!({
+                "@type": "startGroupCallScreenSharing",
+                "group_call_id": group_call_id,
+                "audio_source_id": audio_source_id,
+                "payload": payload,
+            }))
+            .await?;
+        Ok(response["text"].as_str().unwrap_or("").to_owned())
+    }
+
+    pub async fn end_group_call_screen_sharing(&self, group_call_id: GroupCallId) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "endGroupCallScreenSharing",
+                "group_call_id": group_call_id,
+            }))
+            .await
+            .map(drop)
+    }
+
     pub async fn leave_group_call(&self, group_call_id: GroupCallId) -> TdResult<()> {
         self.handle
             .send_raw(json!({

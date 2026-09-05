@@ -167,6 +167,53 @@ pub fn must_force_mute(participant: &GroupCallParticipant) -> bool {
         && !participant.can_unmute_self
 }
 
+/// What the screen-sharing control offers, or that there is none.
+///
+/// Screen sharing is the one visual affordance this client does implement,
+/// because its direction is outward: the user shares their own screen so a
+/// sighted person on the other end can see what they cannot describe. Nothing
+/// incoming is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenShareEntry {
+    /// Not offered at all — no tab stop, the same rule every other unavailable
+    /// control here follows.
+    Unavailable,
+    Start,
+    Stop,
+}
+
+/// Whether this client may share its screen in the call it is in.
+///
+/// Unigram's `CanEnableVideo` verbatim: the server has to allow video in this
+/// call at all, and an administrator's mute takes it away — the same condition
+/// as [`must_force_mute`], because a participant who may not speak may not
+/// present either. `sharing` is this client's own state, which the server does
+/// not report back for the sharer.
+pub fn screen_share_entry(
+    call: &GroupCall,
+    me: Option<&GroupCallParticipant>,
+    connected: bool,
+    sharing: bool,
+) -> ScreenShareEntry {
+    if sharing {
+        // Always offer the way out of a share already running, whatever the
+        // server has decided since: stopping is how the user closes a window
+        // they cannot see.
+        return ScreenShareEntry::Stop;
+    }
+    // The presentation is a second connection *onto* the first, and the engine
+    // says so: asking for one before the call's own RTC connection is up is
+    // refused with "Presentation connection requires RTC connection". Offering
+    // the button earlier would turn that into a failure the user hears.
+    if !connected || !call.is_joined || call.need_rejoin || !call.can_enable_video {
+        return ScreenShareEntry::Unavailable;
+    }
+    match me {
+        Some(me) if must_force_mute(me) => ScreenShareEntry::Unavailable,
+        _ => ScreenShareEntry::Start,
+    }
+}
+
 /// What the participant list offers on a participant, in menu order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParticipantAction {
@@ -337,6 +384,7 @@ mod tests {
             is_joined: false,
             need_rejoin: false,
             can_be_managed: false,
+            can_enable_video: true,
             participant_count: 3,
             has_hidden_listeners: false,
             loaded_all_participants: false,
@@ -363,6 +411,95 @@ mod tests {
             volume_level: 10_000,
             order: order.to_owned(),
         }
+    }
+
+    /// A call this client is joined to and connected on.
+    fn joined_call() -> GroupCall {
+        GroupCall {
+            is_joined: true,
+            ..call(7)
+        }
+    }
+
+    #[test]
+    fn screen_sharing_is_offered_once_the_call_is_joined_and_connected() {
+        let call = joined_call();
+        assert_eq!(
+            screen_share_entry(&call, None, true, false),
+            ScreenShareEntry::Start
+        );
+    }
+
+    #[test]
+    fn screen_sharing_waits_for_the_rtc_connection() {
+        // The engine refuses a presentation before the call's own connection
+        // is up ("Presentation connection requires RTC connection"), so the
+        // control must not exist yet.
+        let call = joined_call();
+        assert_eq!(
+            screen_share_entry(&call, None, false, false),
+            ScreenShareEntry::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_call_that_refuses_video_refuses_a_screen() {
+        let call = GroupCall {
+            can_enable_video: false,
+            ..joined_call()
+        };
+        assert_eq!(
+            screen_share_entry(&call, None, true, false),
+            ScreenShareEntry::Unavailable
+        );
+    }
+
+    #[test]
+    fn an_administrators_mute_takes_screen_sharing_away_too() {
+        // Unigram's CanEnableVideo: a participant who may not speak may not
+        // present either.
+        let mut me = participant(1, "1");
+        me.is_current_user = true;
+        me.is_muted_for_all_users = true;
+        me.can_unmute_self = false;
+        assert!(must_force_mute(&me));
+        assert_eq!(
+            screen_share_entry(&joined_call(), Some(&me), true, false),
+            ScreenShareEntry::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_share_already_running_can_always_be_stopped() {
+        // Whatever the server has decided since — a lost join, an
+        // administrator's mute — stopping stays reachable, because it is the
+        // only way to take back a screen the user cannot see.
+        let refusing = GroupCall {
+            is_joined: false,
+            need_rejoin: true,
+            can_enable_video: false,
+            ..call(7)
+        };
+        let mut me = participant(1, "1");
+        me.is_current_user = true;
+        me.is_muted_for_all_users = true;
+        me.can_unmute_self = false;
+        assert_eq!(
+            screen_share_entry(&refusing, Some(&me), false, true),
+            ScreenShareEntry::Stop
+        );
+    }
+
+    #[test]
+    fn a_lost_join_withdraws_screen_sharing() {
+        let call = GroupCall {
+            need_rejoin: true,
+            ..joined_call()
+        };
+        assert_eq!(
+            screen_share_entry(&call, None, true, false),
+            ScreenShareEntry::Unavailable
+        );
     }
 
     fn video_chat(group_call_id: crate::types::GroupCallId) -> Option<VideoChat> {

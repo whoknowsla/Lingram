@@ -1790,6 +1790,41 @@ pub fn call_control_failed(control: CallControl) -> &'static str {
             "The call could not switch audio device. The call is still connected"
         }
         CallControl::Signaling => "A call connection message was not delivered",
+        CallControl::StartScreenShare => {
+            "The screen could not be shared. The call is still connected"
+        }
+        // The one control failure here that is not merely something that did
+        // not happen: the screen may still be going out, and the user cannot
+        // see that it is. Leaving the call is the certain way out, so say so.
+        CallControl::StopScreenShare => {
+            "Screen sharing may not have stopped. Your screen could still be shared; \
+             leave the call to be certain"
+        }
+    }
+}
+
+/// The screen-sharing button's label, which is also its accessible name: the
+/// one control here says two different things, so the label has to carry which.
+pub fn screen_share_label(sharing: bool) -> &'static str {
+    if sharing {
+        "Stop sharing screen"
+    } else {
+        "Share screen"
+    }
+}
+
+/// Spoken when a screen share starts or stops.
+///
+/// `Class::Urgent` in both directions, and deliberately: a screen going out to
+/// other people is the one state in this window with a consequence outside it,
+/// and the user cannot see that it is happening. The stop is just as urgent as
+/// the start, because "it stopped" is what confirms the screen is private
+/// again.
+pub fn screen_share_announcement(sharing: bool) -> &'static str {
+    if sharing {
+        "Sharing your screen with the call"
+    } else {
+        "Screen sharing stopped. Your screen is no longer shared"
     }
 }
 
@@ -1800,6 +1835,8 @@ pub enum CallControl {
     Mute,
     Devices,
     Signaling,
+    StartScreenShare,
+    StopScreenShare,
 }
 
 /// The menu entry for a participant action.
@@ -2163,6 +2200,26 @@ pub fn chat_edit_saved_announcement(applied: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn stopping_a_screen_share_says_the_screen_is_private_again() {
+        // "Stopped" alone leaves the question the user actually has open.
+        let stopped = screen_share_announcement(false);
+        assert!(stopped.contains("no longer shared"), "{stopped}");
+        assert_ne!(stopped, screen_share_announcement(true));
+        assert_ne!(screen_share_label(true), screen_share_label(false));
+    }
+
+    #[test]
+    fn a_share_that_would_not_stop_says_the_screen_may_still_be_out() {
+        // The one control failure that is not merely something that did not
+        // happen. "Could not be stopped" alone leaves the user with no idea
+        // whether their screen is still going out, or what to do about it.
+        let stop = call_control_failed(CallControl::StopScreenShare);
+        assert!(stop.contains("still be shared"), "{stop}");
+        assert!(stop.contains("leave the call"), "{stop}");
+        assert_ne!(stop, call_control_failed(CallControl::StartScreenShare));
+    }
+
+    #[test]
     fn a_refused_call_control_says_the_call_survived_it() {
         // The point of the sentence: the user has to know the microphone did
         // not change *and* that they are still in the call. Saying only the
@@ -2178,6 +2235,8 @@ mod tests {
             call_control_failed(CallControl::Mute),
             call_control_failed(CallControl::Devices),
             call_control_failed(CallControl::Signaling),
+            call_control_failed(CallControl::StartScreenShare),
+            call_control_failed(CallControl::StopScreenShare),
         ];
         for sentence in all {
             assert!(!sentence.is_empty());

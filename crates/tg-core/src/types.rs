@@ -1301,6 +1301,10 @@ pub struct GroupCall {
     /// client's job: nothing rejoins on its own.
     pub need_rejoin: bool,
     pub can_be_managed: bool,
+    /// Whether the server allows this call to carry video at all. Screen
+    /// sharing is video, so it is gated on this too — Unigram reads the same
+    /// field for both (`VoipGroupCall.CanEnableVideo`).
+    pub can_enable_video: bool,
     pub participant_count: i64,
     pub has_hidden_listeners: bool,
     pub loaded_all_participants: bool,
@@ -1325,6 +1329,7 @@ impl GroupCall {
             is_joined: v["is_joined"].as_bool().unwrap_or(false),
             need_rejoin: v["need_rejoin"].as_bool().unwrap_or(false),
             can_be_managed: v["can_be_managed"].as_bool().unwrap_or(false),
+            can_enable_video: v["can_enable_video"].as_bool().unwrap_or(false),
             participant_count: v["participant_count"].as_i64().unwrap_or(0),
             has_hidden_listeners: v["has_hidden_listeners"].as_bool().unwrap_or(false),
             loaded_all_participants: v["loaded_all_participants"].as_bool().unwrap_or(false),

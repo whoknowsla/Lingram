@@ -541,21 +541,31 @@ your own microphone in both call windows.
 **A mid-call control is reported, never fatal, and the engine says what the
 microphone is doing.** Both rules come from tgcalls (`~/git/tgcalls`), which
 swallows the engine's error for mid-call operations and reads its own
-`media_state()` rather than trusting the request. So `apply_mute` in
-`call_native.rs` runs the mute, reads `ntg_get_state` back, and publishes
-`NativeEvent::MuteApplied` carrying the *engine's* answer; anything that fails
+`media_state()` rather than trusting the request. So `apply_media_control` in
+`call_native.rs` runs the request, reads `ntg_get_state` back, and publishes
+`NativeEvent::MediaApplied` carrying the *engine's* answer; anything that fails
 mid-call publishes `NativeEvent::ControlFailed` and the call keeps going. Only
 setup and the connection-state callback end a call — before this, a headset
 unplugged mid-call dropped the conversation, because `Command::Devices`
 propagated with `?`.
 
+**Success and failure are decided by that read-back, not by the return code.** A
+request that reports success can leave the microphone live, and one that reports
+failure may have taken effect anyway, so deciding from the return code would
+announce a failure and then the very state it failed to reach. The return code
+decides only where the engine cannot be asked: no `ntg_get_state`, or a request
+naming nothing it describes — a device swap, since it reports mute and camera,
+not which microphone is open.
+
 The consequence for the surface is the important half: **the mute button, the
-announcement and the server write all wait for `MuteApplied`.** A microphone is
-the one control whose state cannot be checked by ear, so flipping the label on
-the request is how a user ends up transmitting while being told they are
-silent — worst in the forced administrator mute, which announces "Muted by an
-administrator" urgently. Where the engine cannot be asked and the request also
-failed, nothing is published and the surface keeps what it had.
+camera button, their announcements and the server write all wait for
+`MediaApplied`.** These are the controls whose state cannot be checked by ear,
+so flipping a label on the request is how a user ends up transmitting while
+being told they are not — worst in the forced administrator mute, which
+announces "Muted by an administrator" urgently. Where nothing can establish the
+outcome and the request failed, nothing is published and the surface keeps what
+it had. `MediaApplied` carries only the fields the request named, so a mute
+cannot flip a camera label nobody touched.
 
 `ntg_get_state` and `ntg_get_version` load through `optional_symbol`, so an
 older library still starts a call and only loses the feature; Settings > Calls
@@ -640,7 +650,8 @@ sequenced queue before publishing its id-only invalidation. `calls.rs`
 coordinates exactly one active call and owns a separate accessible call
 window. NTgCalls is dynamically loaded and runs entirely on its worker thread;
 native callbacks copy signaling/video buffers before crossing into Rust and
-never touch GTK. Screen-sharing entry points are not loaded or called.
+never touch GTK. A private call shares no screen — that is a group-call
+control (`ntg_init_presentation` binds a chat, not a peer).
 
 **Group calls (video chats)** are a call bound to a *chat*, and that shapes
 everything. TDLib keeps the binding in `chat.video_chat` and the call itself in
@@ -669,11 +680,44 @@ Three rules are load-bearing, all ported from Unigram's `VoipGroupCall.cs`:
   `audio_source_id` TDLib demands lives only inside that offer's JSON as
   `ssrc`.
 
-What is deliberately missing — video, screen sharing, RTMP/live stories,
-recording, "mute for me" and per-participant volume — and why, is invariant 27
-in `IMPLEMENTATION_STATUS.md`. The short version: the visual ones have no
-audience here, and the local mixing ones cannot be honoured by the loaded
-media engine, so offering them would be a control that lies.
+What is deliberately missing — incoming video, RTMP/live stories, recording,
+"mute for me" and per-participant volume — and why, is invariant 27 in
+`IMPLEMENTATION_STATUS.md`. The short version: the visual ones have no audience
+here, and the local mixing ones cannot be honoured by the loaded media engine,
+so offering them would be a control that lies.
+
+**Sharing this user's own screen is the exception, because it points outward.**
+It shows a sighted participant what the user cannot describe, so Ctrl+Shift+S
+and the *Share screen* button are in the video-chat window. The lifecycle is
+Unigram's `RejoinScreenSharing`: the engine emits a presentation offer with its
+own `ssrc`, `startGroupCallScreenSharing` trades it for the server's answer, and
+the answer goes back through `ntg_connect` with its presentation flag set — a
+screen share is a *second* connection onto the first, which is why the control
+does not exist until the call's RTC connection is up (`ntg_init_presentation`
+answers "Presentation connection requires RTC connection" before that).
+
+Two things it does *not* do the obvious way. The capture is a `NTG_SHELL`
+`ffmpeg -f x11grab` command, not the engine's own `NTG_DESKTOP` source, because
+the pinned Linux build refuses that outright (`-204: Unsupported platform for
+desktop capture`, a compile-time gate) and enumerates no screens; the shell
+source is the engine's primary video path, the one tgcalls builds all of its own
+video on. And the *stop* is `Class::Urgent` like the start, is offered whatever
+the server has decided since, and clears its state on the way out rather than on
+the engine's answer — a stop that could fail closed would leave a screen shared
+with no way to take it back. Its two halves run independently rather than
+chained, so the capture source comes out of the description even when
+`ntg_stop_presentation` refuses, and a stop that really did fail gets its own
+sentence: the screen may still be going out, and leaving the call is the certain
+way out.
+
+Three things that follow. `screen_sharing_support()` refuses a Wayland session
+or a missing ffmpeg up front, so the button is absent rather than
+present-and-failing. Ctrl+Shift+S re-runs `screen_share_entry` instead of
+assuming the button's absence gates it. And the server's answer is bound to the
+call that asked, by id *and* `share_generation` — the await is long enough to
+leave and rejoin, and rejoining the same chat keeps the id while changing the
+engine and its synchronization source; an answer that no longer belongs is
+dropped and the share the server created is ended. Invariant 67.
 
 **A call follows the application's device for as long as it lasts.** A call is
 the only thing here that holds a device open for minutes, so it cannot resolve

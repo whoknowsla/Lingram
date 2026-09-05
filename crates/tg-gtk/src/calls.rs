@@ -601,7 +601,7 @@ impl Coordinator {
             Ok(engine) => {
                 // A microphone muted before the media engine existed was only
                 // a recorded intention; this is where it becomes true of the
-                // call. The engine answers with `MuteApplied`, which finds the
+                // call. The engine answers with `MediaApplied`, which finds the
                 // state already set and stays quiet.
                 if active.muted {
                     engine.set_muted(true);
@@ -715,19 +715,36 @@ impl Coordinator {
                     self.set_status("Call ended");
                 }
                 NativeEvent::RemoteMedia(change) => self.remote_media_changed(change),
-                // The engine's own answer about this microphone. Only a real
-                // change is spoken: a refused mute leaves the state where it
-                // was, and `ControlFailed` is what reports that.
-                NativeEvent::MuteApplied { muted } => {
-                    let changed = match self.inner.active.borrow_mut().as_mut() {
-                        Some(active) if active.muted != muted => {
-                            active.muted = muted;
-                            true
-                        }
-                        _ => false,
-                    };
-                    if changed {
-                        self.show_mute_state(muted);
+                // The engine's own answer about this call's outgoing media.
+                // Only a real change is spoken: a refused mute or camera
+                // toggle leaves the state where it was, and `ControlFailed` is
+                // what reports that.
+                NativeEvent::MediaApplied {
+                    muted,
+                    camera_enabled,
+                } => {
+                    let (mute_changed, camera_changed) =
+                        match self.inner.active.borrow_mut().as_mut() {
+                            Some(active) => {
+                                let mute_changed = muted.is_some_and(|muted| {
+                                    let changed = active.muted != muted;
+                                    active.muted = muted;
+                                    changed
+                                });
+                                let camera_changed = camera_enabled.is_some_and(|enabled| {
+                                    let changed = active.camera_enabled != enabled;
+                                    active.camera_enabled = enabled;
+                                    changed
+                                });
+                                (mute_changed, camera_changed)
+                            }
+                            None => (false, false),
+                        };
+                    if mute_changed {
+                        self.show_mute_state(muted.expect("changed implies present"));
+                    }
+                    if camera_changed {
+                        self.show_camera_state(camera_enabled.expect("changed implies present"));
                     }
                 }
                 // Reported, never fatal: the call survives a control it could
@@ -739,9 +756,11 @@ impl Coordinator {
                         tg_summary::call_control_failed(summary_control(control)),
                     );
                 }
-                // Only a group call negotiates through a join payload; a
-                // one-to-one call never produces one.
-                NativeEvent::JoinPayload { .. } => {}
+                // Only a group call negotiates through a join payload or a
+                // presentation; a one-to-one call produces neither.
+                NativeEvent::JoinPayload { .. }
+                | NativeEvent::PresentationPayload { .. }
+                | NativeEvent::PresentationStarted => {}
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Call media failed: {error}"));
                     self.discard(true);
@@ -958,7 +977,7 @@ impl Coordinator {
 
     /// Asks the engine to change the microphone. Nothing on screen moves yet.
     ///
-    /// The button and the announcement wait for [`NativeEvent::MuteApplied`],
+    /// The button and the announcement wait for [`NativeEvent::MediaApplied`],
     /// because the engine is the only thing that knows whether this microphone
     /// really went quiet — flipping the label on the request is how a user ends
     /// up transmitting while being told they are muted. Before the engine
@@ -1004,15 +1023,35 @@ impl Coordinator {
         self.inner.announcer.announce(Class::Info, message);
     }
 
+    /// Asks the engine to turn the camera on or off. Nothing on screen moves
+    /// yet.
+    ///
+    /// The same rule the microphone follows: a camera is a control whose state
+    /// the user cannot perceive, so the label and the announcement wait for
+    /// [`NativeEvent::MediaApplied`]. Turning the preview off on the request
+    /// would say "Camera off" over a camera still transmitting.
     fn toggle_camera(&self) {
         let mut active_ref = self.inner.active.borrow_mut();
         let Some(active) = active_ref.as_mut() else {
             return;
         };
-        active.camera_enabled = !active.camera_enabled;
-        let enabled = active.camera_enabled;
+        let requested = !active.camera_enabled;
+        // The description the engine is handed is built from this field, so it
+        // has to carry the request; `MediaApplied` puts back whatever the
+        // engine really did.
+        active.camera_enabled = requested;
+        let has_engine = active.engine.is_some();
         self.push_devices(active);
         drop(active_ref);
+        // Before the engine exists there is nothing transmitting, so the state
+        // is simply recorded and carried in when media starts.
+        if !has_engine {
+            self.show_camera_state(requested);
+        }
+    }
+
+    /// Puts the engine's answer on the camera button and says it.
+    fn show_camera_state(&self, enabled: bool) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
             window.camera.set_label(if enabled {
                 "Turn camera off"
@@ -1184,6 +1223,8 @@ pub(crate) fn summary_control(control: Control) -> tg_summary::CallControl {
         Control::Mute => tg_summary::CallControl::Mute,
         Control::Devices => tg_summary::CallControl::Devices,
         Control::Signaling => tg_summary::CallControl::Signaling,
+        Control::StartScreenShare => tg_summary::CallControl::StartScreenShare,
+        Control::StopScreenShare => tg_summary::CallControl::StopScreenShare,
     }
 }
 
