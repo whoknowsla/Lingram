@@ -41,6 +41,7 @@ mod search;
 mod secret;
 mod settings;
 mod sounds;
+mod topics;
 mod voice;
 
 use std::rc::Rc;

@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 pub type ChatId = i64;
 pub type MessageId = i64;
 pub type MessageThreadId = i64;
+/// A forum topic's identifier. TDLib types it `int32`, but it is carried as
+/// `i64` here like every other id so nothing has to widen at a boundary.
+pub type ForumTopicId = i64;
 pub type UserId = i64;
 pub type FileId = i32;
 pub type CallId = i32;
@@ -837,6 +840,9 @@ pub struct Supergroup {
     /// this false accept comments without silently changing membership.
     pub join_to_send_messages: bool,
     pub join_by_request: bool,
+    /// Whether this supergroup is a forum — a chat whose messages live in
+    /// topics rather than in one history.
+    pub is_forum: bool,
 }
 
 impl Supergroup {
@@ -848,6 +854,7 @@ impl Supergroup {
             member_count: v["member_count"].as_i64().unwrap_or(0),
             join_to_send_messages: v["join_to_send_messages"].as_bool().unwrap_or(false),
             join_by_request: v["join_by_request"].as_bool().unwrap_or(false),
+            is_forum: v["is_forum"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -913,6 +920,11 @@ pub struct Chat {
     /// entry points on the same flag (`ChatView.xaml.cs:3082`), so the entry
     /// point is absent rather than present and refused.
     pub can_be_reported: bool,
+    /// Whether this forum is meant to be *shown* as topics. TDLib keeps it
+    /// apart from `supergroup.is_forum` on purpose: a forum can be read as
+    /// one flat history, and this is the reader's choice rather than the
+    /// chat's nature.
+    pub view_as_topics: bool,
 }
 
 /// TDLib's `BlockList`. Blocking someone's *stories* is a different list from
@@ -974,6 +986,7 @@ impl Chat {
             video_chat: VideoChat::parse(&v["video_chat"]),
             block_list: BlockList::parse(&v["block_list"]),
             can_be_reported: v["can_be_reported"].as_bool().unwrap_or(false),
+            view_as_topics: v["view_as_topics"].as_bool().unwrap_or(false),
         }
     }
 
@@ -2398,12 +2411,17 @@ impl MessageReplyInfo {
 }
 
 /// The topic that scopes history, drafts, search, and sends inside a chat.
-/// Lingram currently needs the non-forum thread kind used by channel
-/// discussions; keeping it typed prevents one request path from silently
-/// falling back to the whole linked group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Two kinds, and they are not interchangeable: `Thread` is a channel post's
+/// discussion, which TDLib addresses by the thread's root message id, and
+/// `Forum` is a topic of a forum supergroup, addressed by its own small id.
+/// Keeping them typed is what stops one request path silently falling back to
+/// the whole chat — the mistake the comments feature was built to avoid, and
+/// the same one a forum would make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MessageTopic {
     Thread(MessageThreadId),
+    Forum(ForumTopicId),
 }
 
 impl MessageTopic {
@@ -2413,12 +2431,49 @@ impl MessageTopic {
                 "@type": "messageTopicThread",
                 "message_thread_id": message_thread_id,
             }),
+            MessageTopic::Forum(forum_topic_id) => serde_json::json!({
+                "@type": "messageTopicForum",
+                "forum_topic_id": forum_topic_id,
+            }),
         }
     }
 
-    pub fn thread_id(self) -> MessageThreadId {
+    pub fn parse(v: &Value) -> Option<MessageTopic> {
+        match v["@type"].as_str()? {
+            "messageTopicThread" => Some(MessageTopic::Thread(
+                v["message_thread_id"].as_i64().unwrap_or(0),
+            )),
+            "messageTopicForum" => Some(MessageTopic::Forum(
+                v["forum_topic_id"].as_i64().unwrap_or(0),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The root message id of a discussion thread. A forum topic has none —
+    /// its id is not a message — which is why this is an `Option` rather than
+    /// the bare id it used to be.
+    pub fn thread_id(self) -> Option<MessageThreadId> {
         match self {
-            MessageTopic::Thread(id) => id,
+            MessageTopic::Thread(id) => Some(id),
+            MessageTopic::Forum(_) => None,
+        }
+    }
+
+    pub fn forum_topic_id(self) -> Option<ForumTopicId> {
+        match self {
+            MessageTopic::Forum(id) => Some(id),
+            MessageTopic::Thread(_) => None,
+        }
+    }
+
+    /// TDLib's `MessageSource` for reporting what the user is looking at.
+    /// Getting this wrong does not fail — it marks the wrong history read.
+    pub fn message_source(topic: Option<MessageTopic>) -> &'static str {
+        match topic {
+            Some(MessageTopic::Forum(_)) => "messageSourceForumTopicHistory",
+            Some(MessageTopic::Thread(_)) => "messageSourceMessageThreadHistory",
+            None => "messageSourceChatHistory",
         }
     }
 }
@@ -4029,4 +4084,135 @@ impl ChatEventLogFilters {
             "subscription_extensions": self.subscription_extensions,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Forum topics
+// ---------------------------------------------------------------------------
+
+/// A topic's icon. The colour is one of Telegram's six; the custom emoji is
+/// what a Premium account may set instead.
+///
+/// Neither is drawn here — this client renders text rows — but both are
+/// carried because `editForumTopic` writes the custom emoji back, and a
+/// value read but not written would be cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForumTopicIcon {
+    pub color: i64,
+    pub custom_emoji_id: i64,
+}
+
+impl ForumTopicIcon {
+    pub fn parse(v: &Value) -> ForumTopicIcon {
+        ForumTopicIcon {
+            color: v["color"].as_i64().unwrap_or(0),
+            custom_emoji_id: v["custom_emoji_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .or_else(|| v["custom_emoji_id"].as_i64())
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "@type": "forumTopicIcon",
+            "color": self.color,
+            "custom_emoji_id": self.custom_emoji_id.to_string(),
+        })
+    }
+}
+
+/// What a topic *is*, without any of the state that changes as it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForumTopicInfo {
+    pub chat_id: ChatId,
+    pub id: ForumTopicId,
+    pub name: String,
+    pub icon: ForumTopicIcon,
+    pub creation_date: i64,
+    pub creator_id: Option<MessageSender>,
+    /// The chat's own General topic, which cannot be deleted or renamed away
+    /// and is the one topic that can be hidden.
+    pub is_general: bool,
+    pub is_outgoing: bool,
+    pub is_closed: bool,
+    pub is_hidden: bool,
+}
+
+impl ForumTopicInfo {
+    pub fn parse(v: &Value) -> ForumTopicInfo {
+        ForumTopicInfo {
+            chat_id: v["chat_id"].as_i64().unwrap_or(0),
+            id: v["forum_topic_id"].as_i64().unwrap_or(0),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            icon: ForumTopicIcon::parse(&v["icon"]),
+            creation_date: v["creation_date"].as_i64().unwrap_or(0),
+            creator_id: MessageSender::parse(&v["creator_id"]),
+            is_general: v["is_general"].as_bool().unwrap_or(false),
+            is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
+            is_closed: v["is_closed"].as_bool().unwrap_or(false),
+            is_hidden: v["is_hidden"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
+/// A topic as the list shows it: what it is, plus everything that changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForumTopic {
+    pub info: ForumTopicInfo,
+    pub last_message: Option<Message>,
+    /// TDLib's own ordering key, descending. Pinned topics come first
+    /// whatever it says, which is `topics::order`rather than a field.
+    pub order: i64,
+    pub is_pinned: bool,
+    pub unread_count: i64,
+    pub unread_mention_count: i64,
+    pub unread_reaction_count: i64,
+    pub last_read_inbox_message_id: MessageId,
+    /// `notification_settings.mute_for > 0`, the same reduction the chat row
+    /// makes.
+    pub is_muted: bool,
+    pub draft: Option<Draft>,
+}
+
+impl ForumTopic {
+    pub fn parse(v: &Value) -> ForumTopic {
+        ForumTopic {
+            info: ForumTopicInfo::parse(&v["info"]),
+            last_message: v
+                .get("last_message")
+                .filter(|m| m.is_object())
+                .map(Message::parse),
+            order: v["order"]
+                .as_str()
+                .and_then(|order| order.parse().ok())
+                .or_else(|| v["order"].as_i64())
+                .unwrap_or(0),
+            is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
+            unread_count: v["unread_count"].as_i64().unwrap_or(0),
+            unread_mention_count: v["unread_mention_count"].as_i64().unwrap_or(0),
+            unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
+            last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
+            is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
+            draft: v
+                .get("draft_message")
+                .filter(|d| d.is_object())
+                .map(Draft::parse),
+        }
+    }
+
+    pub fn topic(&self) -> MessageTopic {
+        MessageTopic::Forum(self.info.id)
+    }
+}
+
+/// One page of `getForumTopics`, with the three-part cursor TDLib pages it by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForumTopicPage {
+    pub total_count: i64,
+    pub topics: Vec<ForumTopic>,
+    pub next_offset_date: i64,
+    pub next_offset_message_id: MessageId,
+    pub next_offset_topic_id: ForumTopicId,
 }

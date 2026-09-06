@@ -40,11 +40,6 @@ const PAGE: i64 = 50;
 /// accessibility tree stays bounded.
 const MAX_ROWS: usize = 500;
 
-/// Topics are not implemented in this client at all, so the topic-management
-/// right is never applicable. Named rather than written as a bare `false` so
-/// the reason survives.
-const IS_FORUM: bool = false;
-
 enum Row {
     Member(Box<ChatMemberEntry>),
     More,
@@ -87,7 +82,13 @@ impl Controller {
             chat_id: self.chat_id,
             kind: chat.kind,
             title: chat.title.clone(),
-            is_forum: IS_FORUM,
+            // The topic-management right exists only in a forum, so the
+            // rights editor asks the supergroup rather than assuming.
+            is_forum: self
+                .session
+                .store
+                .supergroup(chat.supergroup_id)
+                .is_some_and(|group| group.is_forum),
             permissions: chat.permissions,
             my_status: self
                 .session

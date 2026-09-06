@@ -147,6 +147,12 @@ struct Inner {
     /// group returned by TDLib, while these source ids make Escape a real
     /// Back operation.
     discussion: RefCell<Option<Discussion>>,
+    /// The forum topic this conversation is scoped to, when it was opened
+    /// from a topic list. Kept beside `discussion` rather than folded into
+    /// it: a topic is not a discussion — its composer says "Message", it has
+    /// no source post, and its membership is the chat's own — so the two
+    /// carry different behaviour and only share the scope they produce.
+    forum_topic: RefCell<Option<ForumTopicScope>>,
     /// Distinguishes two scopes inside the same chat so a late history page
     /// from one thread can never land in another.
     scope_generation: Cell<u64>,
@@ -280,6 +286,15 @@ impl Discussion {
             .map(|info| info.reply_count)
             .unwrap_or(0)
     }
+}
+
+/// A forum topic the conversation is scoped to.
+#[derive(Debug, Clone)]
+struct ForumTopicScope {
+    topic: MessageTopic,
+    /// Kept rather than looked up: the header reads it on every refresh, and
+    /// the topic list that opened it already had it.
+    name: String,
 }
 
 #[derive(Debug, Default)]
@@ -696,6 +711,7 @@ pub fn build(
         unblock_button: unblock_button.clone(),
         chat_id: Cell::new(0),
         discussion: RefCell::new(None),
+        forum_topic: RefCell::new(None),
         scope_generation: Cell::new(0),
         loader: RefCell::new(HistoryLoader::new()),
         composer: RefCell::new(Composer::new()),
@@ -829,6 +845,33 @@ pub fn build(
 impl ChatView {
     pub fn open(&self, chat_id: ChatId) {
         open_chat(&self.inner, chat_id);
+    }
+
+    /// Opens a forum topic: the same conversation, scoped so that history,
+    /// drafts, search, reads and every send kind name the topic. Dropping the
+    /// scope would act on the whole forum.
+    pub fn open_topic(&self, chat_id: ChatId, topic_id: tg_core::types::ForumTopicId, name: &str) {
+        open_scope(
+            &self.inner,
+            chat_id,
+            None,
+            None,
+            Some(ForumTopicScope {
+                topic: MessageTopic::Forum(topic_id),
+                name: name.to_owned(),
+            }),
+        );
+    }
+
+    /// The forum topic on screen, for the shell's Escape decision: a
+    /// conversation opened from a topic list goes back to that list rather
+    /// than to the chat list.
+    pub fn current_forum_topic_id(&self) -> Option<tg_core::types::ForumTopicId> {
+        self.inner
+            .forum_topic
+            .borrow()
+            .as_ref()
+            .and_then(|scope| scope.topic.forum_topic_id())
     }
 
     /// The message list, for the shell's focus order.
@@ -1136,20 +1179,22 @@ fn display_title(inner: &Rc<Inner>, chat: &Chat) -> String {
 }
 
 fn conversation_title(inner: &Rc<Inner>, chat: &Chat) -> String {
-    inner
-        .discussion
-        .borrow()
-        .as_ref()
-        .map(|discussion| tg_summary::comments_title(discussion.reply_count()))
-        .unwrap_or_else(|| display_title(inner, chat))
+    if let Some(discussion) = inner.discussion.borrow().as_ref() {
+        return tg_summary::comments_title(discussion.reply_count());
+    }
+    // A topic's title names the forum too: the conversation is reached from
+    // the topic list, and "Off topic" alone would not say where it is.
+    if let Some(scope) = inner.forum_topic.borrow().as_ref() {
+        return format!("{}, {}", scope.name, display_title(inner, chat));
+    }
+    display_title(inner, chat)
 }
 
 fn current_topic(inner: &Rc<Inner>) -> Option<MessageTopic> {
-    inner
-        .discussion
-        .borrow()
-        .as_ref()
-        .map(|discussion| discussion.topic)
+    if let Some(discussion) = inner.discussion.borrow().as_ref() {
+        return Some(discussion.topic);
+    }
+    inner.forum_topic.borrow().as_ref().map(|scope| scope.topic)
 }
 
 fn discussion_join_action(inner: &Rc<Inner>) -> Option<DiscussionJoin> {
@@ -1541,7 +1586,7 @@ fn open_chat_with_message(inner: &Rc<Inner>, chat_id: ChatId, message_id: Option
         }
         return;
     }
-    open_scope(inner, chat_id, message_id, None);
+    open_scope(inner, chat_id, message_id, None, None);
 }
 
 fn open_scope(
@@ -1549,6 +1594,7 @@ fn open_scope(
     chat_id: ChatId,
     message_id: Option<MessageId>,
     discussion: Option<Discussion>,
+    forum_topic: Option<ForumTopicScope>,
 ) {
     let previous = inner.chat_id.get();
     if previous != 0 {
@@ -1567,6 +1613,7 @@ fn open_scope(
 
     inner.chat_id.set(chat_id);
     *inner.discussion.borrow_mut() = discussion;
+    *inner.forum_topic.borrow_mut() = forum_topic;
     inner.composer_view.update_property(&[
         gtk::accessible::Property::Label(if inner.discussion.borrow().is_some() {
             "Comment"
@@ -1768,7 +1815,7 @@ fn open_discussion(
         reply_info: info.reply_info.or(Some(fallback_reply_info)),
         draft: info.draft,
     };
-    open_scope(inner, info.chat_id, None, Some(discussion));
+    open_scope(inner, info.chat_id, None, Some(discussion), None);
 }
 
 fn return_from_discussion(inner: &Rc<Inner>) {
@@ -1781,6 +1828,7 @@ fn return_from_discussion(inner: &Rc<Inner>) {
         inner,
         discussion.source_chat_id,
         Some(discussion.source_message_id),
+        None,
         None,
     );
     inner

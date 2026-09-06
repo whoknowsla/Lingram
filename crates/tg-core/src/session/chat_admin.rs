@@ -145,6 +145,7 @@ impl Session {
                     // upgrades it, the same way its history choice does.
                     slow_mode_delay: 0,
                     has_aggressive_anti_spam_enabled: false,
+                    is_forum: false,
                     can_toggle_aggressive_anti_spam: full["can_toggle_aggressive_anti_spam"]
                         .as_bool()
                         .unwrap_or(false),
@@ -193,6 +194,7 @@ impl Session {
                         .as_i64()
                         .or_else(|| group["member_count"].as_i64())
                         .unwrap_or(0),
+                    is_forum: group["is_forum"].as_bool().unwrap_or(false),
                     slow_mode_delay: full["slow_mode_delay"].as_i64().unwrap_or(0),
                     has_aggressive_anti_spam_enabled: full["has_aggressive_anti_spam_enabled"]
                         .as_bool()
@@ -306,6 +308,11 @@ impl Session {
             ChatEditChange::AggressiveAntiSpam(enabled) => {
                 let supergroup_id = self.supergroup_id(chat_id).await?;
                 self.set_aggressive_anti_spam(supergroup_id, *enabled)
+                    .await?;
+            }
+            ChatEditChange::IsForum(is_forum) => {
+                let supergroup_id = self.supergroup_id(chat_id).await?;
+                self.set_supergroup_is_forum(supergroup_id, *is_forum)
                     .await?;
             }
             ChatEditChange::AllHistoryAvailable(available) => {

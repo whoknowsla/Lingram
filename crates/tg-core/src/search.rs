@@ -139,6 +139,7 @@ mod tests {
             video_chat: None,
             block_list: None,
             can_be_reported: false,
+            view_as_topics: false,
         }
     }
 

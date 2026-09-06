@@ -458,6 +458,35 @@ and unblocking each change what another person may do to this account and
 neither is visible anywhere else afterwards. Settings > Privacy keeps the
 list of everyone blocked, which is where an unblock without a chat happens.
 
+**A forum is a scope, not a second kind of conversation.** TDLib models a
+forum's topics as a `MessageTopic` on almost every request the conversation
+already makes — history, drafts, search, reads and every send kind — which is
+the seam channel comments built. So `MessageTopic::Forum` sits beside
+`MessageTopic::Thread` and nothing forks: **a request that drops the scope acts
+on the whole forum**. `tg-core/src/topics.rs` is the pure layer,
+`tg-core/src/session/topics.rs` the boundary, `tg-gtk/src/topics.rs` the list.
+
+Three routing details are silent when wrong: `getForumTopicHistory` (not
+`getMessageThreadHistory` — the ids are different kinds of thing, so
+`MessageTopic::thread_id` is an `Option`), `messageSourceForumTopicHistory` in
+`viewMessages`, and `chat.view_as_topics` kept apart from
+`supergroup.is_forum`, because a forum can be read as one flat history and that
+is the reader's choice.
+
+Four rules, all invariant 73. **The topic list is a rung**, a page in the split
+view's content slot, so Escape unwinds conversation → topic list → chat list;
+it is bound on the list, not the window, so this surface's own dialogs still
+own it. **The topic scope is kept beside the discussion scope**, never folded
+into it — a topic's composer says "Message", it has no source post, and its
+membership is the chat's own. **`Store` does not mirror topics**: the reducer
+is its only writer, so both forum updates become one id-only `TopicUpdated` and
+the list re-reads that row and patches it in place; a topic it has never seen
+means one was created, and it reloads rather than guessing TDLib's order. And
+**the General topic is not an ordinary topic** — never deleted, never renamed,
+the only one that can be hidden, and hiding it is a request taking no topic id
+— while a topic's *creator* may edit and close their own topic without
+`can_manage_topics`, which the schema states on both requests.
+
 **Moderating a group is three layers, like everything else.**
 `tg-core/src/moderation.rs` is the pure one: `member_menu` over three
 predicates ported from Unigram's `MemberPromote_Loaded` /

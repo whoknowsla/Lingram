@@ -188,6 +188,8 @@ pub struct ChatEditState {
     /// offers the filter above a member threshold of its own choosing, so the
     /// switch is absent rather than present and refused.
     pub can_toggle_aggressive_anti_spam: bool,
+    /// Whether this supergroup's messages live in topics.
+    pub is_forum: bool,
 }
 
 impl ChatEditState {
@@ -287,6 +289,9 @@ pub struct EditSections {
     /// the same right the permissions page needs — both decide what ordinary
     /// members may do, which is what `can_restrict_members` means.
     pub moderation: bool,
+    /// The Topics switch. Owner only — TDLib requires owner privileges — and
+    /// never on a discussion group, which cannot become a forum.
+    pub topics: bool,
 }
 
 impl EditSections {
@@ -357,6 +362,9 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // makes the upgrade happen — the same reason its history and
             // username rows exist.
             moderation: rights.can_restrict_members,
+            // A basic group is not a supergroup, and Telegram does not offer
+            // the conversion in one step.
+            topics: false,
         };
     }
     if matches!(
@@ -378,6 +386,9 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
         invite_link: rights.can_invite_users && !facts.is_public,
         delete: creator,
         moderation: !is_channel && rights.can_restrict_members,
+        // Owner only, as TDLib requires, and never on a discussion group:
+        // "Discussion supergroups can't be converted to forums".
+        topics: !is_channel && creator && !facts.has_linked_chat,
     }
 }
 
@@ -487,6 +498,7 @@ pub struct ChatEditDraft {
     pub permissions: ChatPermissions,
     pub slow_mode_delay: i64,
     pub has_aggressive_anti_spam_enabled: bool,
+    pub is_forum: bool,
 }
 
 impl ChatEditDraft {
@@ -503,6 +515,7 @@ impl ChatEditDraft {
             permissions: state.permissions,
             slow_mode_delay: state.slow_mode_delay,
             has_aggressive_anti_spam_enabled: state.has_aggressive_anti_spam_enabled,
+            is_forum: state.is_forum,
         }
     }
 }
@@ -526,6 +539,11 @@ pub enum ChatEditChange {
     ProtectedContent(bool),
     SlowModeDelay(i64),
     AggressiveAntiSpam(bool),
+    /// Turns the supergroup into a forum, or back. Placed last in the plan
+    /// because it changes what every other setting *means* — a forum's
+    /// messages live in topics — and a failure here should not have taken the
+    /// rest of the save with it.
+    IsForum(bool),
 }
 
 /// The ordered writes that turn `state` into `draft`.
@@ -605,6 +623,12 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
             draft.has_aggressive_anti_spam_enabled,
         ));
     }
+    // Last, deliberately: turning topics on changes what every other setting
+    // *means* — the chat's messages stop being one history — and a failure
+    // here should not have taken the rest of the save with it.
+    if sections.topics && draft.is_forum != state.is_forum {
+        changes.push(ChatEditChange::IsForum(draft.is_forum));
+    }
     changes
 }
 
@@ -634,6 +658,7 @@ mod tests {
             slow_mode_delay: 0,
             has_aggressive_anti_spam_enabled: false,
             can_toggle_aggressive_anti_spam: true,
+            is_forum: false,
         }
     }
 
@@ -874,7 +899,45 @@ mod moderation_section_tests {
             slow_mode_delay: 0,
             has_aggressive_anti_spam_enabled: false,
             can_toggle_aggressive_anti_spam: true,
+            is_forum: false,
         }
+    }
+
+    #[test]
+    fn topics_are_the_owners_choice_and_never_a_discussion_groups() {
+        let state = group();
+        assert!(edit_sections(&state).topics);
+
+        let mut discussion = group();
+        discussion.has_linked_chat = true;
+        // "Discussion supergroups can't be converted to forums."
+        assert!(!edit_sections(&discussion).topics);
+
+        let mut channel = group();
+        channel.kind = ChatKind::Supergroup { is_channel: true };
+        assert!(!edit_sections(&channel).topics);
+
+        let mut admin = group();
+        admin.status = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_change_info: true,
+            can_restrict_members: true,
+            ..ChatAdministratorRights::default()
+        });
+        // TDLib requires owner privileges, so an administrator gets no switch.
+        assert!(!edit_sections(&admin).topics);
+    }
+
+    #[test]
+    fn turning_topics_on_is_planned_last() {
+        let state = group();
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.title = "Renamed".into();
+        draft.slow_mode_delay = 30;
+        draft.is_forum = true;
+        let changes = plan(&state, &draft);
+        assert_eq!(changes.last(), Some(&ChatEditChange::IsForum(true)));
+        assert!(changes.contains(&ChatEditChange::SlowModeDelay(30)));
+        assert!(changes.contains(&ChatEditChange::Title("Renamed".into())));
     }
 
     #[test]

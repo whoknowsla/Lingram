@@ -1,0 +1,445 @@
+//! Forum topics: what a topic list shows, and who may do what to a topic.
+//!
+//! A forum is a supergroup whose messages live in topics rather than in one
+//! history. TDLib models that as a scope on almost every request the
+//! conversation already makes — history, drafts, search, reads and every send
+//! kind — which is why the topic is `MessageTopic::Forum` beside the
+//! discussion-thread kind the comments feature added, and not a second
+//! parallel path. **A request that drops the scope acts on the whole forum**,
+//! which is the same failure comments were built to avoid.
+//!
+//! Two rules here are Telegram's rather than this client's, and both are easy
+//! to break:
+//!
+//! - **The General topic is not an ordinary topic.** It cannot be deleted, it
+//!   is the only one that can be *hidden*, and hiding it is a separate TDLib
+//!   request (`toggleGeneralForumTopicIsHidden`) that takes no topic id.
+//! - **A topic's creator may manage their own topic** without
+//!   `can_manage_topics`. The schema says so on `editForumTopic` and
+//!   `toggleForumTopicIsClosed` — "unless the user is creator of the topic" —
+//!   so a member who opened a topic can still close or rename it.
+
+use crate::actions::MenuEntry;
+use crate::types::{ChatKind, ChatMemberStatus, ForumTopic, MessageSender, UserId};
+
+/// TDLib's cap on a topic name.
+pub const MAX_TOPIC_NAME: usize = 128;
+
+/// Telegram's six topic colours, in the order the picker offers them. TDLib
+/// refuses anything else outright (`createForumTopic`'s own documentation
+/// lists them), so this is a fixed list rather than a colour field.
+pub const TOPIC_COLORS: [i64; 6] = [
+    0x6F_B9F0, 0xFF_D67E, 0xCB_86DB, 0x8E_EE98, 0xFF_93B2, 0xFB_6F5F,
+];
+
+/// Whether this chat is a forum whose topic list should be shown.
+///
+/// Both halves are needed and they mean different things: `is_forum` is what
+/// the chat *is*, `view_as_topics` is how it is meant to be read. TDLib keeps
+/// them apart because a forum can be read as one flat history, and this
+/// client honours that rather than forcing the list on.
+pub fn shows_topics(kind: &ChatKind, is_forum: bool, view_as_topics: bool) -> bool {
+    matches!(kind, ChatKind::Supergroup { is_channel: false }) && is_forum && view_as_topics
+}
+
+/// Whether this account may create topics here.
+///
+/// TDLib gates creation on the `can_manage_topics` administrator right, and
+/// on the chat's `can_create_topics` default permission for ordinary members
+/// — which is why the chat permission is a parameter rather than an
+/// assumption.
+pub fn can_create_topic(status: ChatMemberStatus, members_can_create_topics: bool) -> bool {
+    if status.is_privileged() {
+        return status.rights().can_manage_topics;
+    }
+    members_can_create_topics
+}
+
+/// What a topic's context menu may offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicAction {
+    Open,
+    /// Rename it, or change its icon.
+    Edit,
+    Pin,
+    Unpin,
+    Close,
+    Reopen,
+    /// General only, and administrator only.
+    Hide,
+    Unhide,
+    Mute,
+    Unmute,
+    MarkRead,
+    Delete,
+}
+
+impl TopicAction {
+    pub fn id(self) -> &'static str {
+        match self {
+            TopicAction::Open => "topic-open",
+            TopicAction::Edit => "topic-edit",
+            TopicAction::Pin => "topic-pin",
+            TopicAction::Unpin => "topic-unpin",
+            TopicAction::Close => "topic-close",
+            TopicAction::Reopen => "topic-reopen",
+            TopicAction::Hide => "topic-hide",
+            TopicAction::Unhide => "topic-unhide",
+            TopicAction::Mute => "topic-mute",
+            TopicAction::Unmute => "topic-unmute",
+            TopicAction::MarkRead => "topic-mark-read",
+            TopicAction::Delete => "topic-delete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TopicAction::Open => "Open topic",
+            TopicAction::Edit => "Edit topic\u{2026}",
+            TopicAction::Pin => "Pin to top",
+            TopicAction::Unpin => "Unpin from top",
+            // "Close" is Telegram's word and it is worth keeping: a closed
+            // topic still exists and can still be read, which "archive" or
+            // "lock" would not convey.
+            TopicAction::Close => "Close topic",
+            TopicAction::Reopen => "Reopen topic",
+            TopicAction::Hide => "Hide from the list",
+            TopicAction::Unhide => "Show in the list",
+            TopicAction::Mute => "Mute notifications",
+            TopicAction::Unmute => "Unmute notifications",
+            TopicAction::MarkRead => "Mark as read",
+            TopicAction::Delete => "Delete topic",
+        }
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(self, TopicAction::Delete)
+    }
+}
+
+/// Everything a decision about one topic needs.
+#[derive(Debug, Clone, Copy)]
+pub struct TopicContext {
+    pub my_status: ChatMemberStatus,
+    pub my_id: UserId,
+    pub is_general: bool,
+    pub is_closed: bool,
+    pub is_hidden: bool,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub is_unread: bool,
+    pub creator_id: Option<MessageSender>,
+}
+
+impl TopicContext {
+    /// Whether this account opened the topic. The schema's "unless the user
+    /// is creator of the topic" exception hangs off exactly this.
+    fn is_mine(&self) -> bool {
+        self.creator_id == Some(MessageSender::User(self.my_id)) && self.my_id != 0
+    }
+
+    fn manages_topics(&self) -> bool {
+        self.my_status.is_privileged() && self.my_status.rights().can_manage_topics
+    }
+
+    /// Editing, closing and reopening: the administrator right, or one's own
+    /// topic. The General topic is nobody's, so only the right opens it.
+    fn may_edit(&self) -> bool {
+        self.manages_topics() || (self.is_mine() && !self.is_general)
+    }
+}
+
+/// The context menu for one topic row.
+pub fn topic_menu(context: &TopicContext) -> Vec<MenuEntry<TopicAction>> {
+    let open = vec![TopicAction::Open];
+
+    let mut state = Vec::new();
+    if context.is_unread {
+        state.push(TopicAction::MarkRead);
+    }
+    state.push(if context.is_muted {
+        TopicAction::Unmute
+    } else {
+        TopicAction::Mute
+    });
+
+    let mut manage = Vec::new();
+    if context.may_edit() && !context.is_general {
+        // The General topic's name and icon are the chat's own and TDLib
+        // refuses to edit them.
+        manage.push(TopicAction::Edit);
+    }
+    if context.manages_topics() {
+        manage.push(if context.is_pinned {
+            TopicAction::Unpin
+        } else {
+            TopicAction::Pin
+        });
+    }
+    if context.may_edit() {
+        manage.push(if context.is_closed {
+            TopicAction::Reopen
+        } else {
+            TopicAction::Close
+        });
+    }
+    // Hiding is the General topic's alone, and administrators only: TDLib's
+    // request takes no topic id and is documented for General.
+    if context.is_general && context.manages_topics() {
+        manage.push(if context.is_hidden {
+            TopicAction::Unhide
+        } else {
+            TopicAction::Hide
+        });
+    }
+
+    // Its own group, and never for General: `deleteForumTopic` removes every
+    // message in it, and the General topic cannot be removed at all.
+    let delete = (!context.is_general && context.manages_topics())
+        .then_some(TopicAction::Delete)
+        .into_iter()
+        .collect();
+
+    crate::actions::flatten_groups(vec![open, state, manage, delete])
+}
+
+/// Orders a forum's topics the way the list shows them.
+///
+/// Pinned first, then by TDLib's own `order` descending, then by id
+/// descending as the tie-break — the same shape the chat list uses, and for
+/// the same reason: a stable order is what makes arrowing through a list
+/// mean anything.
+pub fn sort(topics: &mut [ForumTopic]) {
+    topics.sort_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then(b.order.cmp(&a.order))
+            .then(b.info.id.cmp(&a.info.id))
+    });
+}
+
+/// Whether a topic has anything unread at all.
+pub fn is_unread(topic: &ForumTopic) -> bool {
+    topic.unread_count > 0 || topic.unread_mention_count > 0 || topic.unread_reaction_count > 0
+}
+
+/// A hidden General topic is not shown in the list at all, which is what
+/// hiding it means. Every other topic stays visible whatever its state —
+/// a *closed* topic can still be read, and dropping it would lose the
+/// history.
+pub fn is_listed(topic: &ForumTopic) -> bool {
+    !(topic.info.is_general && topic.info.is_hidden)
+}
+
+/// What is wrong with a topic name, if anything. TDLib takes 1-128
+/// characters and rejects the rest, so the dialog says so before the request
+/// rather than after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicNameProblem {
+    Empty,
+    TooLong,
+}
+
+pub fn topic_name_problem(name: &str) -> Option<TopicNameProblem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some(TopicNameProblem::Empty);
+    }
+    if trimmed.chars().count() > MAX_TOPIC_NAME {
+        return Some(TopicNameProblem::TooLong);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChatAdministratorRights, ForumTopicIcon, ForumTopicId, ForumTopicInfo};
+
+    const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
+    const ME: UserId = 1;
+
+    fn manager() -> ChatMemberStatus {
+        ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_manage_topics: true,
+            ..ChatAdministratorRights::default()
+        })
+    }
+
+    fn context(my_status: ChatMemberStatus) -> TopicContext {
+        TopicContext {
+            my_status,
+            my_id: ME,
+            is_general: false,
+            is_closed: false,
+            is_hidden: false,
+            is_pinned: false,
+            is_muted: false,
+            is_unread: false,
+            creator_id: Some(MessageSender::User(7)),
+        }
+    }
+
+    fn items(context: &TopicContext) -> Vec<TopicAction> {
+        topic_menu(context)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(action) => Some(action),
+                MenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    fn topic(id: ForumTopicId, order: i64, is_pinned: bool) -> ForumTopic {
+        ForumTopic {
+            info: ForumTopicInfo {
+                chat_id: 5,
+                id,
+                name: format!("Topic {id}"),
+                icon: ForumTopicIcon::default(),
+                creation_date: 0,
+                creator_id: None,
+                is_general: false,
+                is_outgoing: false,
+                is_closed: false,
+                is_hidden: false,
+            },
+            last_message: None,
+            order,
+            is_pinned,
+            unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_read_inbox_message_id: 0,
+            is_muted: false,
+            draft: None,
+        }
+    }
+
+    #[test]
+    fn a_topic_list_needs_a_forum_group_that_is_meant_to_be_read_as_one() {
+        assert!(shows_topics(&GROUP, true, true));
+        assert!(!shows_topics(&GROUP, true, false));
+        assert!(!shows_topics(&GROUP, false, true));
+        assert!(!shows_topics(
+            &ChatKind::Supergroup { is_channel: true },
+            true,
+            true
+        ));
+        assert!(!shows_topics(&ChatKind::BasicGroup, true, true));
+    }
+
+    #[test]
+    fn creating_a_topic_follows_the_right_or_the_chats_own_permission() {
+        assert!(can_create_topic(manager(), false));
+        assert!(!can_create_topic(
+            ChatMemberStatus::administrator(ChatAdministratorRights::default()),
+            true
+        ));
+        assert!(can_create_topic(ChatMemberStatus::Member, true));
+        assert!(!can_create_topic(ChatMemberStatus::Member, false));
+    }
+
+    #[test]
+    fn a_member_can_manage_the_topic_they_opened_but_not_anyone_elses() {
+        let mut mine = context(ChatMemberStatus::Member);
+        mine.creator_id = Some(MessageSender::User(ME));
+        let entries = items(&mine);
+        assert!(entries.contains(&TopicAction::Edit));
+        assert!(entries.contains(&TopicAction::Close));
+        // Pinning and deleting stay administrator-only.
+        assert!(!entries.contains(&TopicAction::Pin));
+        assert!(!entries.contains(&TopicAction::Delete));
+
+        let theirs = items(&context(ChatMemberStatus::Member));
+        assert!(!theirs.contains(&TopicAction::Edit));
+        assert!(!theirs.contains(&TopicAction::Close));
+        // Reading and muting are always one's own business.
+        assert!(theirs.contains(&TopicAction::Open));
+        assert!(theirs.contains(&TopicAction::Mute));
+    }
+
+    #[test]
+    fn the_general_topic_is_hidden_rather_than_deleted_and_never_renamed() {
+        let mut general = context(manager());
+        general.is_general = true;
+        let entries = items(&general);
+        assert!(entries.contains(&TopicAction::Hide));
+        assert!(!entries.contains(&TopicAction::Delete));
+        assert!(!entries.contains(&TopicAction::Edit));
+        // Closing it is still allowed, and it is still openable.
+        assert!(entries.contains(&TopicAction::Close));
+        assert!(entries.contains(&TopicAction::Open));
+
+        general.is_hidden = true;
+        assert!(items(&general).contains(&TopicAction::Unhide));
+
+        // A member sees neither.
+        let mut member = context(ChatMemberStatus::Member);
+        member.is_general = true;
+        let entries = items(&member);
+        assert!(!entries.contains(&TopicAction::Hide));
+        assert!(!entries.contains(&TopicAction::Close));
+    }
+
+    #[test]
+    fn each_toggle_offers_only_the_direction_it_is_not_in() {
+        let mut c = context(manager());
+        assert!(items(&c).contains(&TopicAction::Pin));
+        assert!(items(&c).contains(&TopicAction::Close));
+        assert!(items(&c).contains(&TopicAction::Mute));
+        assert!(!items(&c).contains(&TopicAction::MarkRead));
+
+        c.is_pinned = true;
+        c.is_closed = true;
+        c.is_muted = true;
+        c.is_unread = true;
+        let entries = items(&c);
+        assert!(entries.contains(&TopicAction::Unpin));
+        assert!(entries.contains(&TopicAction::Reopen));
+        assert!(entries.contains(&TopicAction::Unmute));
+        assert!(entries.contains(&TopicAction::MarkRead));
+        assert!(!entries.contains(&TopicAction::Pin));
+    }
+
+    #[test]
+    fn pinned_topics_come_first_and_the_rest_follow_tdlibs_order() {
+        let mut topics = vec![
+            topic(1, 100, false),
+            topic(2, 300, false),
+            topic(3, 50, true),
+            topic(4, 200, false),
+        ];
+        sort(&mut topics);
+        let ids: Vec<ForumTopicId> = topics.iter().map(|topic| topic.info.id).collect();
+        assert_eq!(ids, vec![3, 2, 4, 1]);
+    }
+
+    #[test]
+    fn only_a_hidden_general_topic_drops_out_of_the_list() {
+        let mut general = topic(1, 0, false);
+        general.info.is_general = true;
+        assert!(is_listed(&general));
+        general.info.is_hidden = true;
+        assert!(!is_listed(&general));
+
+        // A closed topic stays: it can still be read, and dropping it would
+        // lose the history.
+        let mut closed = topic(2, 0, false);
+        closed.info.is_closed = true;
+        assert!(is_listed(&closed));
+    }
+
+    #[test]
+    fn a_name_is_checked_before_the_request_rather_than_after_it() {
+        assert_eq!(topic_name_problem("  "), Some(TopicNameProblem::Empty));
+        assert_eq!(
+            topic_name_problem(&"a".repeat(MAX_TOPIC_NAME + 1)),
+            Some(TopicNameProblem::TooLong)
+        );
+        // Counted in characters, not bytes, so a name in a non-Latin script
+        // is not refused a quarter of the way in.
+        assert_eq!(topic_name_problem(&"é".repeat(MAX_TOPIC_NAME)), None);
+        assert_eq!(topic_name_problem("Announcements"), None);
+    }
+}

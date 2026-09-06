@@ -1645,6 +1645,48 @@ artifacts.
     is `Urgent`: the user believes they have dealt with somebody and half of it
     did not happen.
 
+73. **A forum is a scope, not a second kind of conversation.** TDLib models a
+    forum's topics as a `MessageTopic` on almost every request the
+    conversation already makes — history, drafts, search, reads and every send
+    kind — which is exactly the seam channel comments built. So
+    `MessageTopic::Forum` sits beside `MessageTopic::Thread` and nothing forks:
+    **a request that drops the scope acts on the whole forum**, the same
+    failure comments were built to avoid.
+
+    Three routing details are silent when wrong, which is why each is a
+    separate line in the code rather than an inferred default:
+    `getForumTopicHistory` rather than `getMessageThreadHistory` (the ids are
+    not the same kind of thing, so `MessageTopic::thread_id` is an `Option`
+    now), `messageSourceForumTopicHistory` in `viewMessages` (a wrong source
+    does not fail — it marks the wrong history read), and
+    `chat.view_as_topics` kept apart from `supergroup.is_forum`, because a
+    forum *can* be read as one flat history and that is the reader's choice.
+
+    Four rules the surface follows:
+
+    - **The topic list is a rung, not a place.** It is a page in the split
+      view's content slot, so the Escape ladder keeps its shape: conversation
+      unwinds to the topic list, topic list unwinds to the chat list. Escape is
+      bound on the list rather than the window, so this surface's own dialogs
+      still own it while they are up.
+    - **A topic scope is kept beside the discussion scope, not folded into
+      it.** A topic is not a discussion — its composer says "Message", it has
+      no source post, its membership is the chat's own — and the two share only
+      the `MessageTopic` they produce.
+    - **`Store` does not mirror topics.** It is the reducer's mirror of chats
+      and messages and the reducer is its only writer (ADR-2/3), so the two
+      forum updates become one id-only `TopicUpdated` and the list re-reads
+      that row and patches it in place. A topic the list has never seen means
+      one was created, and it reloads rather than guessing where TDLib would
+      order it.
+    - **The General topic is not an ordinary topic**, and a topic's creator is
+      not an ordinary member. General is never deleted and never renamed, it is
+      the only one that can be *hidden*, and hiding it is a request that takes
+      no topic id. A creator may edit and close their own topic without
+      `can_manage_topics` — the schema says so on both requests, and treating
+      it as an administrator-only action would take a control away from the
+      person who opened the topic.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
@@ -1735,14 +1777,20 @@ history parsing ever shows up somewhere that matters.
   `reportChatPhoto`, which needs a photo viewer to report *from*; and the
   sponsored-message, story and advertisement reports, none of whose subjects
   exist in this client at all.
-- Moderation gaps: forum topics are not implemented anywhere here, so the
-  `can_manage_topics` administrator right is never offered and `is_forum` is a
-  constant `false` at the one place that would consult it. The restriction
-  editor offers Unigram's five durations but not its custom-date entry, which
-  needs a date picker this client does not have. A member's tag can be set from
-  the administrator editor but there is no separate tag editor for ordinary
-  members (Unigram's `MemberTagEditPopup`). The chat photo still cannot be set
-  or removed, for the same reason as before: no image-picking surface.
+- Moderation gaps: the restriction editor offers Unigram's five durations but
+  not its custom-date entry, which needs a date picker this client does not
+  have. A member's tag can be set from the administrator editor but there is no
+  separate tag editor for ordinary members (Unigram's `MemberTagEditPopup`).
+  The chat photo still cannot be set or removed, for the same reason as before:
+  no image-picking surface.
+- Topic gaps: a topic's icon is a colour chosen at creation. Changing the icon
+  afterwards means a *custom emoji*, which `editForumTopic` takes and this
+  client does not offer — there is no custom-emoji picker here, and passing 0
+  would clear an icon rather than leave it, so the rename path passes "do not
+  touch" instead. `setPinnedForumTopics` (reordering the pinned ones) and
+  `getForumTopicLink` have no surface. `has_forum_tabs` is never requested:
+  tabs are a visual arrangement of the same topics and this client renders a
+  list either way.
 - Blocking gaps: the blocked list in Settings > Privacy lists and unblocks but
   cannot add someone (Unigram's `SettingsBlockedChatsViewModel.Block` picks
   them from a chat picker), a group's message sender cannot be blocked from
@@ -1765,11 +1813,11 @@ history parsing ever shows up somewhere that matters.
 - Multi-account gaps: no per-account unread badge in the account menu, no
   reordering of the account list.
 - Group and channel management surfaces Unigram has and this still does not:
-  the linked discussion chat, forum topics, the sticker set, profile colours,
-  boosts, statistics and revenue. The edit surface covers name, description,
+  the linked discussion chat, the sticker set, profile colours, boosts,
+  statistics and revenue. The edit surface covers name, description,
   public/private link, chat history for new members, the default member
-  permissions, Sign Messages, slow mode, aggressive anti-spam, the invite link,
-  restricted saving and deletion; the Members tab covers listing, adding,
+  permissions, Sign Messages, slow mode, aggressive anti-spam, Topics, the
+  invite link, restricted saving and deletion; the Members tab covers listing, adding,
   promoting, restricting, removing and reinstating, plus ownership transfer and
   the recent-actions event log.
 - Invite-link management: the primary link is created on demand

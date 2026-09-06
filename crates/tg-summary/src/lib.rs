@@ -18,9 +18,10 @@ use tg_core::permissions::SendRestriction;
 use tg_core::poll::PollProblem;
 use tg_core::profile::{MediaFilter, ProfileTab};
 use tg_core::session::OwnershipTransferReadiness;
+use tg_core::topics::{TopicAction, TopicNameProblem, MAX_TOPIC_NAME};
 use tg_core::types::{
     ButtonAction, ChatActionKind, ChatEvent, ChatEventAction, ChatMemberEntry, ChatMemberStatus,
-    MenuButton, MessageSender,
+    ForumTopic, MenuButton, MessageSender,
 };
 use tg_core::types::{
     Chat, ChatKind, ChatProfile, Draft, GroupCallParticipant, Message, MessageContent, SecretChat,
@@ -2448,6 +2449,7 @@ mod tests {
             video_chat: None,
             block_list: None,
             can_be_reported: false,
+            view_as_topics: false,
         }
     }
 
@@ -4177,5 +4179,214 @@ pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> 
         1 => format!("Also {}", done[0]),
         2 => format!("Also {} and {}", done[0], done[1]),
         _ => format!("Also {}, {} and {}", done[0], done[1], done[2]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forum topics
+// ---------------------------------------------------------------------------
+
+/// The whole narration of one topic row.
+///
+/// The row is a single accessible node, so everything that distinguishes it
+/// has to be inside this string, and the order is fixed and tested the way
+/// message narration's is: name → state → unread → preview. State comes
+/// before the count because "closed" changes what the topic *is*, and a
+/// closed topic with three unread messages is still closed.
+pub fn topic_row_label(topic: &ForumTopic) -> String {
+    let mut label = if topic.info.is_general {
+        // TDLib leaves the General topic's name to the client in some
+        // versions; naming it here means the first row is never blank.
+        let name = topic.info.name.trim();
+        if name.is_empty() {
+            "General".to_owned()
+        } else {
+            name.to_owned()
+        }
+    } else {
+        topic.info.name.trim().to_owned()
+    };
+    if label.is_empty() {
+        label = "Untitled topic".to_owned();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if topic.info.is_closed {
+        parts.push("closed".to_owned());
+    }
+    if topic.is_pinned {
+        parts.push("pinned".to_owned());
+    }
+    if topic.is_muted {
+        parts.push("muted".to_owned());
+    }
+    if topic.unread_mention_count > 0 {
+        parts.push(format!(
+            "{} {}",
+            topic.unread_mention_count,
+            if topic.unread_mention_count == 1 {
+                "mention"
+            } else {
+                "mentions"
+            }
+        ));
+    }
+    if topic.unread_count > 0 {
+        parts.push(format!("{} unread", topic.unread_count));
+    }
+    if let Some(message) = &topic.last_message {
+        let preview = content_summary(&message.content);
+        if !preview.trim().is_empty() {
+            parts.push(preview);
+        }
+    }
+    if parts.is_empty() {
+        return label;
+    }
+    format!("{label}, {}", parts.join(", "))
+}
+
+/// What the topic list says about itself once a page has loaded.
+pub fn topic_list_summary(shown: usize, total: i64, searching: bool) -> String {
+    if shown == 0 {
+        return if searching {
+            "No topics match".to_owned()
+        } else {
+            "No topics yet".to_owned()
+        };
+    }
+    let noun = if shown == 1 { "topic" } else { "topics" };
+    if !searching && total > shown as i64 {
+        return format!("{shown} of {total} topics");
+    }
+    format!("{shown} {noun}")
+}
+
+/// Said once the server has answered, naming the topic: the list under the
+/// cursor has already been rebuilt by then.
+pub fn topic_action_announcement(name: &str, action: TopicAction) -> String {
+    match action {
+        TopicAction::Open => format!("{name} opened"),
+        TopicAction::Edit => format!("{name} saved"),
+        TopicAction::Pin => format!("{name} pinned"),
+        TopicAction::Unpin => format!("{name} unpinned"),
+        TopicAction::Close => format!("{name} closed"),
+        TopicAction::Reopen => format!("{name} reopened"),
+        TopicAction::Hide => format!("{name} hidden"),
+        TopicAction::Unhide => format!("{name} shown"),
+        TopicAction::Mute => format!("{name} muted"),
+        TopicAction::Unmute => format!("{name} unmuted"),
+        TopicAction::MarkRead => format!("{name} marked as read"),
+        TopicAction::Delete => format!("{name} deleted"),
+    }
+}
+
+/// The question asked before a topic is deleted. Deleting a topic deletes
+/// every message in it, which is the part nobody can see from the row.
+pub fn topic_delete_body(name: &str) -> String {
+    format!(
+        "{name} and every message in it will be deleted for everyone. \
+         This cannot be undone."
+    )
+}
+
+/// What is wrong with a topic name, in the user's terms. Shown in the
+/// dialog's `Status` before the request, because TDLib's own rejection would
+/// arrive after the dialog had closed.
+pub fn topic_name_problem_text(problem: TopicNameProblem) -> String {
+    match problem {
+        TopicNameProblem::Empty => "A topic needs a name.".to_owned(),
+        TopicNameProblem::TooLong => {
+            format!("A topic name can be at most {MAX_TOPIC_NAME} characters.")
+        }
+    }
+}
+
+/// The name of one topic colour. Telegram gives them no names, so they are
+/// named by what they look like — a colour with no name is a radio button
+/// that cannot be chosen without sight.
+pub fn topic_color_label(color: i64) -> &'static str {
+    match color {
+        0x6F_B9F0 => "Blue",
+        0xFF_D67E => "Yellow",
+        0xCB_86DB => "Purple",
+        0x8E_EE98 => "Green",
+        0xFF_93B2 => "Pink",
+        0xFB_6F5F => "Red",
+        _ => "Colour",
+    }
+}
+
+#[cfg(test)]
+mod topic_summary_tests {
+    use super::*;
+    use tg_core::types::{ForumTopicIcon, ForumTopicInfo};
+
+    fn topic(name: &str) -> ForumTopic {
+        ForumTopic {
+            info: ForumTopicInfo {
+                chat_id: 1,
+                id: 2,
+                name: name.to_owned(),
+                icon: ForumTopicIcon::default(),
+                creation_date: 0,
+                creator_id: None,
+                is_general: false,
+                is_outgoing: false,
+                is_closed: false,
+                is_hidden: false,
+            },
+            last_message: None,
+            order: 0,
+            is_pinned: false,
+            unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_read_inbox_message_id: 0,
+            is_muted: false,
+            draft: None,
+        }
+    }
+
+    #[test]
+    fn a_quiet_topic_is_named_and_nothing_else() {
+        assert_eq!(topic_row_label(&topic("Announcements")), "Announcements");
+    }
+
+    #[test]
+    fn state_comes_before_the_count_because_it_changes_what_the_topic_is() {
+        let mut row = topic("Off topic");
+        row.info.is_closed = true;
+        row.is_muted = true;
+        row.unread_count = 3;
+        assert_eq!(topic_row_label(&row), "Off topic, closed, muted, 3 unread");
+    }
+
+    #[test]
+    fn a_nameless_topic_still_reads_as_something() {
+        let mut general = topic("");
+        general.info.is_general = true;
+        assert_eq!(topic_row_label(&general), "General");
+        assert_eq!(topic_row_label(&topic("   ")), "Untitled topic");
+    }
+
+    #[test]
+    fn mentions_are_counted_separately_from_ordinary_unread_messages() {
+        let mut row = topic("Support");
+        row.unread_mention_count = 1;
+        row.unread_count = 5;
+        assert_eq!(topic_row_label(&row), "Support, 1 mention, 5 unread");
+    }
+
+    #[test]
+    fn every_colour_has_a_name_because_a_radio_button_needs_one() {
+        for color in tg_core::topics::TOPIC_COLORS {
+            assert_ne!(topic_color_label(color), "Colour");
+        }
+    }
+
+    #[test]
+    fn the_delete_question_names_what_else_goes_with_the_topic() {
+        assert!(topic_delete_body("Off topic").contains("every message in it"));
     }
 }

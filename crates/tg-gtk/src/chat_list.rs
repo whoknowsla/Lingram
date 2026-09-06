@@ -737,6 +737,7 @@ impl Controller {
             }
             SemanticEvent::ChatUpdated { chat_id } => self.refresh_row(chat_id),
             SemanticEvent::HistoryChanged { .. }
+            | SemanticEvent::TopicUpdated { .. }
             | SemanticEvent::FileUpdated { .. }
             | SemanticEvent::CallUpdated { .. }
             | SemanticEvent::CallSignalingData { .. }

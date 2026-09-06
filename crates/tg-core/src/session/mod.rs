@@ -145,8 +145,10 @@ mod history;
 mod messaging;
 mod moderation;
 pub use moderation::{ChatAdministrator, OwnershipTransferReadiness};
+pub use topics::ForumTopicOffset;
 mod report;
 mod secret_chats;
+mod topics;
 
 impl Session {
     /// Creates the TDLib client, spawns the reducer, and nudges TDLib so the
@@ -256,6 +258,14 @@ fn history_request(
     request: &HistoryRequest,
 ) -> Value {
     match topic {
+        Some(MessageTopic::Forum(forum_topic_id)) => json!({
+            "@type": "getForumTopicHistory",
+            "chat_id": chat_id,
+            "forum_topic_id": forum_topic_id,
+            "from_message_id": request.from_message_id,
+            "offset": request.offset,
+            "limit": request.limit,
+        }),
         Some(MessageTopic::Thread(message_thread_id)) => json!({
             "@type": "getMessageThreadHistory",
             "chat_id": chat_id,

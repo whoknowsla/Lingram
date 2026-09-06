@@ -274,6 +274,25 @@ fn build(
         view.add(&permissions_page(&editor, &button));
     }
 
+    if sections.topics {
+        // Turning topics on changes what the chat *is* — its messages stop
+        // being one history — so it says what happens rather than only what
+        // it toggles.
+        let forum = switch_row(
+            "Topics",
+            "Messages are organised into topics instead of one conversation. \
+             Opening the group then shows its topic list.",
+            state.is_forum,
+        );
+        forum.switch.connect_active_notify({
+            let editor = Rc::clone(&editor);
+            move |toggle| {
+                editor.draft.borrow_mut().is_forum = toggle.is_active();
+            }
+        });
+        column.append(&forum.row);
+    }
+
     if sections.moderation {
         // Slow mode and the anti-spam filter both decide what *members* may
         // do, so they sit with the permissions row rather than with the

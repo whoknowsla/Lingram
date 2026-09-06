@@ -1,0 +1,945 @@
+//! A forum's topic list: the surface between the chat list and a topic's
+//! conversation.
+//!
+//! A forum supergroup has no single history, so opening one opens *this*
+//! instead of a conversation. Choosing a topic then opens the ordinary
+//! conversation scoped to it, and Escape unwinds one rung at a time — topic
+//! back to topic list, topic list back to chat list — which is the ladder
+//! this client uses everywhere else.
+//!
+//! Three things shape it:
+//!
+//! - **The list owns its rows.** `Store` is the reducer's mirror of chats and
+//!   messages and the reducer is its only writer, so topics are not in it. A
+//!   `TopicUpdated` event names one topic and this list re-reads that one from
+//!   TDLib — an id-only invalidation, exactly like every other event here,
+//!   with the re-read pointed somewhere else.
+//! - **A row is one accessible node** carrying the whole narration from
+//!   `tg_summary::topic_row_label`, because a topic list is read by arrowing
+//!   down it.
+//! - **What a row's menu offers is `tg_core::topics::topic_menu`**, so the
+//!   menu and the requests behind it cannot disagree — including the two
+//!   rules that are Telegram's rather than this client's: the General topic
+//!   is hidden rather than deleted, and a topic's creator may manage their
+//!   own topic without the administrator right.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use tg_core::actions::MenuEntry;
+use tg_core::events::{EventFilter, SemanticEvent};
+use tg_core::session::ForumTopicOffset;
+use tg_core::topics::{self, TopicAction, TopicContext};
+use tg_core::types::{ChatId, ChatMemberStatus, ForumTopic, ForumTopicId};
+use tg_core::Session;
+
+use crate::announcer::{Announcer, Class};
+use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::{focus, menu};
+
+/// How many topics one request asks for.
+const PAGE: i64 = 40;
+
+type TopicHandler = Rc<dyn Fn(ChatId, ForumTopicId, String)>;
+type CloseHandler = Rc<dyn Fn()>;
+
+pub struct Topics {
+    pub root: gtk::Widget,
+    pub list: gtk::ListBox,
+    controller: Rc<Controller>,
+}
+
+struct Controller {
+    session: Arc<Session>,
+    announcer: Announcer,
+    window: gtk::Window,
+    chat_id: Cell<ChatId>,
+    heading: gtk::Label,
+    status: gtk::Label,
+    search: gtk::SearchEntry,
+    new_button: gtk::Button,
+    list: gtk::ListBox,
+    /// The rows on screen, in the order they are drawn. A trailing "Load
+    /// more" is represented by `None` so one index maps to one row.
+    rows: RefCell<Vec<Option<ForumTopic>>>,
+    more_row: RefCell<Option<gtk::ListBoxRow>>,
+    offset: Cell<ForumTopicOffset>,
+    exhausted: Cell<bool>,
+    loading: Cell<bool>,
+    /// Stamped on every load, so an answer for a chat or a query the user has
+    /// left is dropped rather than drawn.
+    generation: Cell<u64>,
+    events_task: RefCell<Option<glib::JoinHandle<()>>>,
+    on_open: RefCell<Option<TopicHandler>>,
+    on_close: RefCell<Option<CloseHandler>>,
+    dialog_open: Cell<bool>,
+}
+
+impl Topics {
+    /// Called when a topic is chosen: the shell swaps the conversation in.
+    pub fn connect_open(&self, handler: impl Fn(ChatId, ForumTopicId, String) + 'static) {
+        *self.controller.on_open.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// Called when Escape leaves the topic list for the chat list.
+    pub fn connect_close(&self, handler: impl Fn() + 'static) {
+        *self.controller.on_close.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    pub fn open(&self, chat_id: ChatId) {
+        Controller::open(&self.controller, chat_id);
+    }
+
+    pub fn close(&self) {
+        Controller::close(&self.controller);
+    }
+
+    pub fn current_chat_id(&self) -> ChatId {
+        self.controller.chat_id.get()
+    }
+}
+
+pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> Rc<Topics> {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    root.set_margin_top(8);
+    root.set_margin_bottom(8);
+    root.set_margin_start(8);
+    root.set_margin_end(8);
+
+    let heading = gtk::Label::builder()
+        .label("Topics")
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["title-4"])
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    root.append(&heading);
+
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search topics"));
+    let search_label = gtk::Label::builder()
+        .label("Search topics")
+        .xalign(0.0)
+        .build();
+    search.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        search_label.upcast_ref()
+    ])]);
+    search.set_hexpand(true);
+    let new_button = gtk::Button::builder()
+        .label("New topic\u{2026}")
+        .visible(false)
+        .build();
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    controls.append(&search);
+    controls.append(&new_button);
+    root.append(&controls);
+
+    let status = gtk::Label::builder()
+        .label("")
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    root.append(&status);
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["navigation-sidebar"])
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label("Topics"),
+        gtk::accessible::Property::Description(
+            "Up and Down move between topics, Enter opens the focused topic, \
+             the Menu key or Shift F10 opens topic actions, Escape returns to \
+             the chat list, Tab leaves the list",
+        ),
+    ]);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&list)
+        .vexpand(true)
+        .build();
+    root.append(&scroller);
+
+    let controller = Rc::new(Controller {
+        session: Arc::clone(session),
+        announcer: announcer.clone(),
+        window: window.clone(),
+        chat_id: Cell::new(0),
+        heading,
+        status,
+        search: search.clone(),
+        new_button: new_button.clone(),
+        list: list.clone(),
+        rows: RefCell::new(Vec::new()),
+        more_row: RefCell::new(None),
+        offset: Cell::new(ForumTopicOffset::default()),
+        exhausted: Cell::new(false),
+        loading: Cell::new(false),
+        generation: Cell::new(0),
+        events_task: RefCell::new(None),
+        on_open: RefCell::new(None),
+        on_close: RefCell::new(None),
+        dialog_open: Cell::new(false),
+    });
+
+    focus::ignore_horizontal_arrows(&list);
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let search = search.clone();
+            move || Some(search.clone().upcast())
+        },
+        {
+            let new_button = new_button.clone();
+            let search = search.clone();
+            move || {
+                Some(if new_button.is_visible() {
+                    new_button.clone().upcast()
+                } else {
+                    search.clone().upcast()
+                })
+            }
+        },
+    );
+
+    list.connect_row_activated({
+        let controller = Rc::clone(&controller);
+        move |_, row| Controller::activate(&controller, row.index().max(0) as usize)
+    });
+    search.connect_search_changed({
+        let controller = Rc::clone(&controller);
+        move |_| Controller::reload(&controller)
+    });
+    new_button.connect_clicked({
+        let controller = Rc::clone(&controller);
+        move |_| Controller::present_editor(&controller, None)
+    });
+    wire_keys(&controller);
+
+    Rc::new(Topics {
+        root: root.upcast(),
+        list,
+        controller,
+    })
+}
+
+impl Controller {
+    fn open(controller: &Rc<Controller>, chat_id: ChatId) {
+        if controller.chat_id.replace(chat_id) == chat_id && !controller.rows.borrow().is_empty() {
+            focus::focus_list(&controller.list);
+            return;
+        }
+        controller.search.set_text("");
+        let title = controller
+            .session
+            .store
+            .chat(chat_id)
+            .map(|chat| chat.title)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Topics".to_owned());
+        controller.heading.set_label(&title);
+
+        // Subscribing before the first load, like every other surface here:
+        // a topic created between the request and the subscription would
+        // otherwise never appear.
+        Self::subscribe(controller, chat_id);
+        Self::update_new_button(controller);
+        Self::reload(controller);
+    }
+
+    fn close(controller: &Rc<Controller>) {
+        if let Some(task) = controller.events_task.borrow_mut().take() {
+            task.abort();
+        }
+        controller.chat_id.set(0);
+        controller.rows.borrow_mut().clear();
+        controller.more_row.replace(None);
+        while let Some(row) = controller.list.first_child() {
+            controller.list.remove(&row);
+        }
+    }
+
+    fn subscribe(controller: &Rc<Controller>, chat_id: ChatId) {
+        if let Some(task) = controller.events_task.borrow_mut().take() {
+            task.abort();
+        }
+        let mut events = controller.session.subscribe(EventFilter::Topics(chat_id));
+        let weak = Rc::downgrade(controller);
+        let task = glib::spawn_future_local(async move {
+            while let Some(event) = events.recv().await {
+                let Some(controller) = weak.upgrade() else {
+                    return;
+                };
+                if controller.chat_id.get() != chat_id {
+                    continue;
+                }
+                match event {
+                    SemanticEvent::TopicUpdated { topic_id, .. } => {
+                        Self::refresh_topic(&controller, topic_id).await;
+                    }
+                    // The chat itself changed: its title is this list's
+                    // heading, and turning topics off closes the surface.
+                    SemanticEvent::ChatUpdated { .. } => {
+                        if let Some(chat) = controller.session.store.chat(chat_id) {
+                            if !chat.title.trim().is_empty() {
+                                controller.heading.set_label(&chat.title);
+                            }
+                        }
+                        Self::update_new_button(&controller);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        *controller.events_task.borrow_mut() = Some(task);
+    }
+
+    /// Re-reads one topic and patches its row in place, so the reading
+    /// position never moves — the same rule the history's selection toggle
+    /// follows.
+    async fn refresh_topic(controller: &Rc<Controller>, topic_id: ForumTopicId) {
+        let chat_id = controller.chat_id.get();
+        let Ok(topic) = controller.session.forum_topic(chat_id, topic_id).await else {
+            // A topic that can no longer be read has usually been deleted.
+            Self::remove_topic(controller, topic_id);
+            return;
+        };
+        if controller.chat_id.get() != chat_id {
+            return;
+        }
+        if !topics::is_listed(&topic) {
+            Self::remove_topic(controller, topic_id);
+            return;
+        }
+        let index = controller
+            .rows
+            .borrow()
+            .iter()
+            .position(|row| row.as_ref().is_some_and(|row| row.info.id == topic_id));
+        match index {
+            Some(index) => {
+                if let Some(row) = controller.list.row_at_index(index as i32) {
+                    set_row_label(&row, &tg_summary::topic_row_label(&topic));
+                }
+                controller.rows.borrow_mut()[index] = Some(topic);
+            }
+            // A topic created while the list is open. Reloading is the honest
+            // answer: its place in the order is TDLib's to decide, and
+            // guessing it would put a new topic in the wrong place.
+            None => Self::reload(controller),
+        }
+    }
+
+    fn remove_topic(controller: &Rc<Controller>, topic_id: ForumTopicId) {
+        let index = controller
+            .rows
+            .borrow()
+            .iter()
+            .position(|row| row.as_ref().is_some_and(|row| row.info.id == topic_id));
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(row) = controller.list.row_at_index(index as i32) {
+            controller.list.remove(&row);
+        }
+        controller.rows.borrow_mut().remove(index);
+        Self::set_summary(controller);
+    }
+
+    fn reload(controller: &Rc<Controller>) {
+        controller.offset.set(ForumTopicOffset::default());
+        controller.exhausted.set(false);
+        controller.rows.borrow_mut().clear();
+        controller.more_row.replace(None);
+        while let Some(row) = controller.list.first_child() {
+            controller.list.remove(&row);
+        }
+        controller.status.set_label("Loading\u{2026}");
+        Self::load(controller);
+    }
+
+    fn load(controller: &Rc<Controller>) {
+        let chat_id = controller.chat_id.get();
+        if chat_id == 0 || controller.exhausted.get() || controller.loading.replace(true) {
+            controller.loading.set(false);
+            return;
+        }
+        let generation = controller.generation.get() + 1;
+        controller.generation.set(generation);
+        let query = controller.search.text().to_string();
+        let offset = controller.offset.get();
+        let controller = Rc::clone(controller);
+        glib::spawn_future_local(async move {
+            let result = controller
+                .session
+                .forum_topics(chat_id, &query, offset, PAGE)
+                .await;
+            if controller.generation.get() != generation || controller.chat_id.get() != chat_id {
+                return;
+            }
+            controller.loading.set(false);
+            let page = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "loading forum topics failed");
+                    controller.status.set_label("Topics could not be loaded");
+                    controller.announcer.announce(
+                        Class::Urgent,
+                        &format!("Topics could not be loaded: {error}"),
+                    );
+                    return;
+                }
+            };
+            if let Some(row) = controller.more_row.borrow_mut().take() {
+                controller.list.remove(&row);
+                controller.rows.borrow_mut().pop();
+            }
+            let mut topics: Vec<ForumTopic> =
+                page.topics.into_iter().filter(topics::is_listed).collect();
+            topics::sort(&mut topics);
+            for topic in &topics {
+                append_row(&controller.list, &tg_summary::topic_row_label(topic));
+                controller.rows.borrow_mut().push(Some(topic.clone()));
+            }
+            // TDLib pages this by a three-part cursor and signals the end by
+            // returning nothing, not by a flag.
+            if topics.is_empty() {
+                controller.exhausted.set(true);
+            } else {
+                controller.offset.set(ForumTopicOffset {
+                    date: page.next_offset_date,
+                    message_id: page.next_offset_message_id,
+                    topic_id: page.next_offset_topic_id,
+                });
+                let row = append_row(&controller.list, "Load more topics");
+                *controller.more_row.borrow_mut() = Some(row);
+                controller.rows.borrow_mut().push(None);
+            }
+            Self::set_summary(&controller);
+            focus::focus_list(&controller.list);
+        });
+    }
+
+    fn set_summary(controller: &Rc<Controller>) {
+        let shown = controller
+            .rows
+            .borrow()
+            .iter()
+            .filter(|row| row.is_some())
+            .count();
+        let searching = !controller.search.text().is_empty();
+        controller.status.set_label(&tg_summary::topic_list_summary(
+            shown,
+            shown as i64,
+            searching,
+        ));
+    }
+
+    fn update_new_button(controller: &Rc<Controller>) {
+        let chat_id = controller.chat_id.get();
+        let visible = controller
+            .session
+            .store
+            .chat(chat_id)
+            .map(|chat| {
+                let status = controller
+                    .session
+                    .store
+                    .member_status(&chat)
+                    .unwrap_or(ChatMemberStatus::Member);
+                topics::can_create_topic(status, chat.permissions.can_create_topics)
+            })
+            .unwrap_or(false);
+        controller.new_button.set_visible(visible);
+    }
+
+    fn activate(controller: &Rc<Controller>, index: usize) {
+        let topic = controller.rows.borrow().get(index).cloned().flatten();
+        match topic {
+            Some(topic) => {
+                let handler = controller.on_open.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(
+                        controller.chat_id.get(),
+                        topic.info.id,
+                        tg_summary::topic_row_label(&topic),
+                    );
+                }
+            }
+            None => Self::load(controller),
+        }
+    }
+
+    fn focused(controller: &Rc<Controller>) -> Option<(gtk::ListBoxRow, ForumTopic)> {
+        let row = controller
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .or_else(|| controller.list.selected_row())?;
+        let index = row.index().max(0) as usize;
+        let topic = controller.rows.borrow().get(index).cloned().flatten()?;
+        Some((row, topic))
+    }
+
+    fn open_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
+        let Some((row, topic)) = Self::focused(controller) else {
+            return;
+        };
+        let Some(chat) = controller.session.store.chat(controller.chat_id.get()) else {
+            return;
+        };
+        let context = TopicContext {
+            my_status: controller
+                .session
+                .store
+                .member_status(&chat)
+                .unwrap_or(ChatMemberStatus::Member),
+            my_id: controller.session.store.my_id(),
+            is_general: topic.info.is_general,
+            is_closed: topic.info.is_closed,
+            is_hidden: topic.info.is_hidden,
+            is_pinned: topic.is_pinned,
+            is_muted: topic.is_muted,
+            is_unread: topics::is_unread(&topic),
+            creator_id: topic.info.creator_id,
+        };
+        let lines: Vec<MenuLine> = topics::topic_menu(&context)
+            .into_iter()
+            .map(|entry| match entry {
+                MenuEntry::Separator => MenuLine::Separator,
+                MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                    id: action.id().to_owned(),
+                    label: action.label().to_owned(),
+                    accelerator: None,
+                }),
+            })
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let anchor = match point {
+            Some((x, y)) => Anchor::Point(x, y),
+            None => Anchor::Widget(row.upcast_ref()),
+        };
+        let acting = Rc::clone(controller);
+        let closing = Rc::clone(controller);
+        let name = topic.info.name.clone();
+        menu::present(
+            &controller.list,
+            anchor,
+            lines,
+            &format!("Actions for {name}"),
+            move |id| Self::run_action(&acting, id, &topic),
+            move || {
+                if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
+                    row.grab_focus();
+                } else {
+                    focus::focus_list(&closing.list);
+                }
+            },
+        );
+    }
+
+    fn run_action(controller: &Rc<Controller>, id: &str, topic: &ForumTopic) {
+        let action = [
+            TopicAction::Open,
+            TopicAction::Edit,
+            TopicAction::Pin,
+            TopicAction::Unpin,
+            TopicAction::Close,
+            TopicAction::Reopen,
+            TopicAction::Hide,
+            TopicAction::Unhide,
+            TopicAction::Mute,
+            TopicAction::Unmute,
+            TopicAction::MarkRead,
+            TopicAction::Delete,
+        ]
+        .into_iter()
+        .find(|action| action.id() == id);
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            TopicAction::Open => {
+                let handler = controller.on_open.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(
+                        controller.chat_id.get(),
+                        topic.info.id,
+                        tg_summary::topic_row_label(topic),
+                    );
+                }
+            }
+            TopicAction::Edit => Self::present_editor(controller, Some(topic.clone())),
+            TopicAction::Delete => Self::confirm_delete(controller, topic.clone()),
+            _ => Self::apply(controller, action, topic.clone()),
+        }
+    }
+
+    /// Runs one toggle and reports its outcome. Nothing is redrawn here: the
+    /// server answers with `updateForumTopic`, which the subscription turns
+    /// into a re-read of exactly that row.
+    fn apply(controller: &Rc<Controller>, action: TopicAction, topic: ForumTopic) {
+        let controller = Rc::clone(controller);
+        glib::spawn_future_local(async move {
+            let chat_id = controller.chat_id.get();
+            let id = topic.info.id;
+            let session = &controller.session;
+            let result = match action {
+                TopicAction::Pin => session.set_forum_topic_pinned(chat_id, id, true).await,
+                TopicAction::Unpin => session.set_forum_topic_pinned(chat_id, id, false).await,
+                TopicAction::Close => session.set_forum_topic_closed(chat_id, id, true).await,
+                TopicAction::Reopen => session.set_forum_topic_closed(chat_id, id, false).await,
+                // Hiding takes no topic id: it is the General topic's own
+                // request, and there is only one General topic per chat.
+                TopicAction::Hide => session.set_general_topic_hidden(chat_id, true).await,
+                TopicAction::Unhide => session.set_general_topic_hidden(chat_id, false).await,
+                TopicAction::Mute => session.set_forum_topic_muted(chat_id, id, true).await,
+                TopicAction::Unmute => session.set_forum_topic_muted(chat_id, id, false).await,
+                TopicAction::MarkRead => {
+                    session
+                        .read_forum_topic(
+                            chat_id,
+                            id,
+                            topic.last_message.as_ref().map(|m| m.id).unwrap_or(0),
+                        )
+                        .await
+                }
+                _ => return,
+            };
+            let name = tg_summary::topic_row_label(&topic);
+            match result {
+                Ok(()) => controller.announcer.announce(
+                    Class::Info,
+                    &tg_summary::topic_action_announcement(&topic.info.name, action),
+                ),
+                Err(error) => controller
+                    .announcer
+                    .announce(Class::Urgent, &format!("{name} was not changed: {error}")),
+            }
+        });
+    }
+
+    fn confirm_delete(controller: &Rc<Controller>, topic: ForumTopic) {
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Delete {}?", topic.info.name)),
+            Some(&tg_summary::topic_delete_body(&topic.info.name)),
+        );
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("delete", "Delete topic");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        // Cancel is the default: Enter must not delete a topic and everything
+        // in it.
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let controller = Rc::clone(controller);
+        glib::spawn_future_local(async move {
+            controller.dialog_open.set(true);
+            let answer = dialog.choose_future(Some(&controller.window)).await;
+            controller.dialog_open.set(false);
+            if answer != "delete" {
+                return;
+            }
+            let chat_id = controller.chat_id.get();
+            match controller
+                .session
+                .delete_forum_topic(chat_id, topic.info.id)
+                .await
+            {
+                Ok(()) => {
+                    controller.announcer.announce(
+                        Class::Info,
+                        &tg_summary::topic_action_announcement(
+                            &topic.info.name,
+                            TopicAction::Delete,
+                        ),
+                    );
+                    // TDLib publishes no update for a topic that is gone.
+                    Self::remove_topic(&controller, topic.info.id);
+                    focus::focus_list(&controller.list);
+                }
+                Err(error) => controller.announcer.announce(
+                    Class::Urgent,
+                    &format!("{} was not deleted: {error}", topic.info.name),
+                ),
+            }
+        });
+    }
+
+    /// The create/rename dialog. `existing` is `None` for a new topic.
+    fn present_editor(controller: &Rc<Controller>, existing: Option<ForumTopic>) {
+        let editing = existing.is_some();
+        let window = gtk::Window::builder()
+            .transient_for(&controller.window)
+            .modal(true)
+            .title(if editing { "Edit topic" } else { "New topic" })
+            .default_width(420)
+            .build();
+        window.update_property(&[gtk::accessible::Property::Modal(true)]);
+
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        content.append(
+            &gtk::Label::builder()
+                .label(if editing { "Edit topic" } else { "New topic" })
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["title-3"])
+                .accessible_role(gtk::AccessibleRole::Heading)
+                .build(),
+        );
+
+        let name_label = gtk::Label::builder().label("Name").xalign(0.0).build();
+        let name = gtk::Entry::builder()
+            .text(
+                existing
+                    .as_ref()
+                    .map(|topic| topic.info.name.as_str())
+                    .unwrap_or(""),
+            )
+            .build();
+        name.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+            name_label.upcast_ref()
+        ])]);
+        content.append(&name_label);
+        content.append(&name);
+
+        // The colour list only exists for a new topic: `editForumTopic`
+        // changes the custom emoji, never the colour, so a chooser there
+        // would be a control that changes nothing.
+        let colors = (!editing).then(|| {
+            let label = gtk::Label::builder().label("Colour").xalign(0.0).build();
+            let names: Vec<&str> = topics::TOPIC_COLORS
+                .iter()
+                .map(|color| tg_summary::topic_color_label(*color))
+                .collect();
+            let choice = gtk::DropDown::from_strings(&names);
+            choice.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.append(&label);
+            row.append(&choice);
+            content.append(&row);
+            choice
+        });
+
+        let status = gtk::Label::builder()
+            .label("")
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        status.set_accessible_role(gtk::AccessibleRole::Status);
+        content.append(&status);
+
+        let buttons = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .build();
+        let cancel = gtk::Button::with_label("Cancel");
+        let save = gtk::Button::builder()
+            .label(if editing { "Save" } else { "Create" })
+            .css_classes(["suggested-action"])
+            .sensitive(false)
+            .build();
+        buttons.append(&cancel);
+        buttons.append(&save);
+        content.append(&buttons);
+        window.set_child(Some(&content));
+
+        // The name is checked as it is typed and the reason is a `Status`,
+        // because TDLib's own rejection would arrive after the dialog closed.
+        let validate = {
+            let name = name.clone();
+            let save = save.clone();
+            let status = status.clone();
+            move || {
+                match topics::topic_name_problem(&name.text()) {
+                    Some(problem) => {
+                        // An empty box on a dialog just opened is not an
+                        // error yet; it only disables the button.
+                        if !name.text().is_empty() {
+                            status.set_label(&tg_summary::topic_name_problem_text(problem));
+                        } else {
+                            status.set_label("");
+                        }
+                        save.set_sensitive(false);
+                    }
+                    None => {
+                        status.set_label("");
+                        save.set_sensitive(true);
+                    }
+                }
+            }
+        };
+        validate();
+        name.connect_changed({
+            let validate = validate.clone();
+            move |_| validate()
+        });
+
+        cancel.connect_clicked({
+            let window = window.clone();
+            move |_| window.close()
+        });
+        save.connect_clicked({
+            let controller = Rc::clone(controller);
+            let window = window.clone();
+            let name = name.clone();
+            let status = status.clone();
+            let colors = colors.clone();
+            move |save| {
+                let text = name.text().trim().to_owned();
+                if topics::topic_name_problem(&text).is_some() {
+                    return;
+                }
+                let color = colors
+                    .as_ref()
+                    .and_then(|choice| {
+                        topics::TOPIC_COLORS
+                            .get(choice.selected() as usize)
+                            .copied()
+                    })
+                    .unwrap_or(topics::TOPIC_COLORS[0]);
+                save.set_sensitive(false);
+                status.set_label("Saving\u{2026}");
+                let controller = Rc::clone(&controller);
+                let window = window.clone();
+                let status = status.clone();
+                let save = save.clone();
+                let existing = existing.clone();
+                glib::spawn_future_local(async move {
+                    let chat_id = controller.chat_id.get();
+                    let result = match &existing {
+                        Some(topic) => controller
+                            .session
+                            // The icon is left alone: passing `None` keeps
+                            // whatever emoji the topic has, where passing 0
+                            // would clear it.
+                            .edit_forum_topic(chat_id, topic.info.id, &text, None)
+                            .await
+                            .map(|()| None),
+                        None => controller
+                            .session
+                            .create_forum_topic(
+                                chat_id,
+                                &text,
+                                tg_core::types::ForumTopicIcon {
+                                    color,
+                                    custom_emoji_id: 0,
+                                },
+                            )
+                            .await
+                            .map(Some),
+                    };
+                    match result {
+                        Ok(created) => {
+                            controller.announcer.announce(
+                                Class::Info,
+                                &if created.is_some() {
+                                    format!("Topic {text} created")
+                                } else {
+                                    format!("Topic renamed to {text}")
+                                },
+                            );
+                            window.close();
+                            Self::reload(&controller);
+                        }
+                        Err(error) => {
+                            let message = format!("The topic was not saved: {error}");
+                            status.set_label(&message);
+                            controller.announcer.announce(Class::Urgent, &message);
+                            save.set_sensitive(true);
+                        }
+                    }
+                });
+            }
+        });
+
+        controller.dialog_open.set(true);
+        let closing = Rc::clone(controller);
+        window.connect_close_request(move |_| {
+            closing.dialog_open.set(false);
+            glib::Propagation::Proceed
+        });
+        crate::chat_create::wire_escape(&window);
+        window.present();
+        name.grab_focus();
+    }
+}
+
+/// Escape and the context-menu key. Escape is bound on the *list* rather
+/// than on the window, so a dialog of this surface's own — the editor, the
+/// delete question — still owns it while it is up, which is the same rule the
+/// conversation follows.
+fn wire_keys(controller: &Rc<Controller>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let controller = Rc::clone(controller);
+        move |_, key, _, state| {
+            if menu::is_context_menu_key(key, state) {
+                Controller::open_menu(&controller, None);
+                return glib::Propagation::Stop;
+            }
+            if key == gtk::gdk::Key::Escape && !controller.dialog_open.get() {
+                let handler = controller.on_close.borrow().clone();
+                if let Some(handler) = handler {
+                    handler();
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    controller.list.add_controller(keys);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    click.connect_pressed({
+        let controller = Rc::clone(controller);
+        move |_, _, x, y| {
+            if let Some(row) = controller.list.row_at_y(y as i32) {
+                row.grab_focus();
+                controller.list.select_row(Some(&row));
+            }
+            Controller::open_menu(&controller, Some((x, y)));
+        }
+    });
+    controller.list.add_controller(click);
+}
+
+/// One accessible node per row: the row carries the whole narration and the
+/// label inside it is decoration.
+fn append_row(list: &gtk::ListBox, narration: &str) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(narration)
+        .wrap(true)
+        .xalign(0.0)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(12)
+        .margin_end(12)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let row = gtk::ListBoxRow::builder().child(&label).build();
+    row.update_property(&[gtk::accessible::Property::Label(narration)]);
+    list.append(&row);
+    row
+}
+
+fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
+    if let Some(label) = row.child().and_downcast::<gtk::Label>() {
+        label.set_label(narration);
+    }
+    row.update_property(&[gtk::accessible::Property::Label(narration)]);
+}

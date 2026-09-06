@@ -219,13 +219,10 @@ impl Session {
             "@type": "viewMessages",
             "chat_id": chat_id,
             "message_ids": message_ids,
-            "source": {
-                "@type": if topic.is_some() {
-                    "messageSourceMessageThreadHistory"
-                } else {
-                    "messageSourceChatHistory"
-                }
-            },
+            // A forum topic and a discussion thread are different sources,
+            // and so is neither: getting this wrong does not fail, it marks
+            // the wrong history read.
+            "source": {"@type": MessageTopic::message_source(topic)},
             "force_read": false,
         }));
     }

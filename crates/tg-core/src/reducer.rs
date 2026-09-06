@@ -313,6 +313,34 @@ impl Reducer {
             // nowhere else. `updateSecretChat` names only the secret chat id,
             // so the chat it belongs to is resolved before publishing — the
             // chat row and the open conversation both key off the chat id.
+            // Both forum updates are published as one id-only invalidation.
+            // `Store` does not mirror topics — it is the reducer's mirror of
+            // chats and messages, and a forum's topic list is a surface that
+            // pages its own rows — so the event says *which* topic changed
+            // and the list re-reads that one from TDLib.
+            "updateForumTopicInfo" => {
+                let info = &update["info"];
+                self.hub.publish(SemanticEvent::TopicUpdated {
+                    chat_id: info["chat_id"].as_i64().unwrap_or(0),
+                    topic_id: info["forum_topic_id"].as_i64().unwrap_or(0),
+                });
+            }
+            "updateForumTopic" => {
+                self.hub.publish(SemanticEvent::TopicUpdated {
+                    chat_id: update["chat_id"].as_i64().unwrap_or(0),
+                    topic_id: update["forum_topic_id"].as_i64().unwrap_or(0),
+                });
+            }
+            "updateChatViewAsTopics" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let view_as_topics = update["view_as_topics"].as_bool().unwrap_or(false);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.view_as_topics = view_as_topics)
+                {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             "updateSecretChat" => {
                 let secret = SecretChat::parse(&update["secret_chat"]);
                 let secret_chat_id = secret.id;

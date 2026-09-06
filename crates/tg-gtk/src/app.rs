@@ -678,7 +678,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     sidebar_box.append(&search.entry);
     sidebar_box.append(&sidebar_stack);
 
+    /// Opens a chat, optionally scoped to one of its forum topics.
+    type OpenScoped = Rc<dyn Fn(tg_core::types::ChatId, Option<(i64, String)>)>;
+
     let conversation_page = adw::NavigationPage::new(&chat_view.root, "Conversation");
+    // A forum supergroup has no single history, so opening one opens its
+    // topic list instead of a conversation. It is a page of its own in the
+    // same content slot: the split view already attaches and detaches one
+    // page there, and a forum simply has one more rung on the way in.
+    let topics = crate::topics::build(session, &announcer, window.upcast_ref::<gtk::Window>());
+    let topics_page = adw::NavigationPage::new(&topics.root, "Topics");
     let split = adw::NavigationSplitView::builder()
         .sidebar(&adw::NavigationPage::new(&sidebar_box, "Chats"))
         .build();
@@ -736,12 +745,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // layout and the AT-SPI tree while the user is on the chat list. The
     // separate window is hidden for the same reason.
     let split_weak = split.downgrade();
-    let open_conversation: Rc<dyn Fn(tg_core::types::ChatId)> = Rc::new({
+    // Opening a topic's conversation, from the topic list. Split out from
+    // `open_conversation` because it must not consult `shows_topics` again —
+    // that is what it just came from.
+    let open_scoped: OpenScoped = Rc::new({
         let conversation_page = conversation_page.clone();
         let conversation_window = conversation_window.clone();
         let chat_view = Rc::clone(&chat_view);
         let host = Rc::clone(&host);
-        move |chat_id| {
+        let split_weak = split_weak.clone();
+        move |chat_id, topic| {
             let Some(split) = split_weak.upgrade() else {
                 return;
             };
@@ -753,9 +766,57 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             if plan.present_window {
                 conversation_window.present();
             }
-            chat_view.open(chat_id);
+            match topic {
+                Some((topic_id, name)) => chat_view.open_topic(chat_id, topic_id, &name),
+                None => chat_view.open(chat_id),
+            }
         }
     });
+
+    let open_conversation: Rc<dyn Fn(tg_core::types::ChatId)> = Rc::new({
+        let topics_page = topics_page.clone();
+        let topics = Rc::clone(&topics);
+        let session = Arc::clone(session);
+        let open_scoped = Rc::clone(&open_scoped);
+        let split_weak = split_weak.clone();
+        move |chat_id| {
+            // A forum shows its topics, whichever host the conversation
+            // itself uses: the list is a step *before* the conversation, not
+            // a different place to put it.
+            if session.shows_topics(chat_id) {
+                let Some(split) = split_weak.upgrade() else {
+                    return;
+                };
+                split.set_content(Some(&topics_page));
+                split.set_show_content(true);
+                topics.open(chat_id);
+                return;
+            }
+            open_scoped(chat_id, None);
+        }
+    });
+    {
+        let open_scoped = Rc::clone(&open_scoped);
+        topics.connect_open(move |chat_id, topic_id, name| {
+            open_scoped(chat_id, Some((topic_id, name)));
+        });
+    }
+    {
+        // Escape at the topic list is the rung above the conversation's: it
+        // detaches the page and returns to the chat list, exactly as closing
+        // a conversation does.
+        let chats_list = chats.list.clone();
+        let split_weak = split_weak.clone();
+        let topics_for_close = Rc::clone(&topics);
+        topics.connect_close(move || {
+            topics_for_close.close();
+            if let Some(split) = split_weak.upgrade() {
+                split.set_show_content(false);
+                split.set_content(None::<&adw::NavigationPage>);
+            }
+            focus::focus_list(&chats_list);
+        });
+    }
     {
         let open = Rc::clone(&open_conversation);
         chats.connect_open(move |chat_id| open(chat_id));
@@ -1364,7 +1425,29 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let conversation_window = conversation_window.clone();
         let main_window = window.clone();
         let host = Rc::clone(&host);
+        let topics_for_return = Rc::clone(&topics);
+        let topics_page_for_return = topics_page.clone();
+        let returning_to_topics = Rc::clone(&chat_view);
         chat_view.connect_close(move || {
+            // A conversation opened from a topic list unwinds to that list,
+            // not to the chat list: one Escape, one rung.
+            if returning_to_topics.current_forum_topic_id().is_some()
+                && topics_for_return.current_chat_id() != 0
+            {
+                if let Some(split) = split.upgrade() {
+                    split.set_content(Some(&topics_page_for_return));
+                    split.set_show_content(true);
+                }
+                conversation_window.set_visible(false);
+                if matches!(
+                    host.get(),
+                    tg_core::interaction::ConversationHost::SeparateWindow
+                ) {
+                    main_window.present();
+                }
+                focus::focus_list(&topics_for_return.list);
+                return;
+            }
             let plan = tg_core::interaction::close_conversation(host.get());
             if plan.detach_inline_page {
                 if let Some(split) = split.upgrade() {

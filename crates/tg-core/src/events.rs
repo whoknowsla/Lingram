@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-use crate::types::{CallId, ChatId, ChatListKey, FileId, GroupCallId, MessageId, NotificationKey};
+use crate::types::{
+    CallId, ChatId, ChatListKey, FileId, ForumTopicId, GroupCallId, MessageId, NotificationKey,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatListChangeKind {
@@ -83,6 +85,13 @@ pub enum SemanticEvent {
     /// TDLib replaced the active-notification snapshot during startup or
     /// reconnect. Consumers suppress the replay and withdraw only these ids.
     NotificationsSynchronized { removed: Vec<NotificationKey> },
+    /// A forum topic of this chat was created, renamed, closed, pinned, read
+    /// or removed. Ids only, like every other event here: the topic list
+    /// re-reads the store.
+    TopicUpdated {
+        chat_id: ChatId,
+        topic_id: ForumTopicId,
+    },
 }
 
 impl SemanticEvent {
@@ -90,6 +99,7 @@ impl SemanticEvent {
         match self {
             SemanticEvent::ChatListChanged { chat_id, .. }
             | SemanticEvent::HistoryChanged { chat_id, .. }
+            | SemanticEvent::TopicUpdated { chat_id, .. }
             | SemanticEvent::ChatUpdated { chat_id } => Some(*chat_id),
             SemanticEvent::FileUpdated { .. }
             | SemanticEvent::CallUpdated { .. }
@@ -117,6 +127,8 @@ pub enum EventFilter {
     Calls,
     /// Desktop notification additions, replacements, and removals.
     Notifications,
+    /// One forum's topic list.
+    Topics(ChatId),
     /// Everything (tests, logging).
     All,
 }
@@ -129,6 +141,16 @@ impl EventFilter {
                 event,
                 SemanticEvent::ChatListChanged { .. } | SemanticEvent::ChatUpdated { .. }
             ),
+            // A forum's topic list is its own surface: it subscribes to one
+            // chat's topics and to nothing else, so a busy account does not
+            // wake it for every chat.
+            EventFilter::Topics(id) => {
+                event.chat_id() == Some(*id)
+                    && matches!(
+                        event,
+                        SemanticEvent::TopicUpdated { .. } | SemanticEvent::ChatUpdated { .. }
+                    )
+            }
             EventFilter::Chat(id) => {
                 event.chat_id() == Some(*id)
                     && matches!(
