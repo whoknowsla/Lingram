@@ -1115,6 +1115,13 @@ pub struct ChatProfile {
     /// here for the same reason `can_edit` is: the entry point must not exist
     /// where the request would be refused.
     pub can_report: bool,
+    /// Whether this account may read the chat's event log. TDLib refuses
+    /// `getChatEventLog` to anyone but an administrator, so the entry point
+    /// is absent rather than present and refused.
+    pub can_read_event_log: bool,
+    /// The supergroup behind this chat, 0 for anything else. The event log
+    /// and the spam reports address the supergroup, not the chat.
+    pub supergroup_id: i64,
 }
 
 /// One member of a group or channel, as the profile's Members tab shows them.

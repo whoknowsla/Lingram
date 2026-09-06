@@ -466,6 +466,16 @@ fn information_page(
         .label(ChatAction::Block { bot: false }.label())
         .visible(false)
         .build();
+    // Recent actions is a moderator's view of this chat, so it sits with the
+    // editor rather than with the things this window does to a person.
+    let log_button = gtk::Button::builder()
+        .label("Recent actions\u{2026}")
+        .visible(false)
+        .build();
+    log_button.update_property(&[gtk::accessible::Property::Description(
+        "What administrators have done here in the last 48 hours",
+    )]);
+
     // Reporting is about the chat, and it is the one control here that sends
     // something outside Telegram's own conversation, so it sits last.
     let report_button = gtk::Button::builder()
@@ -476,6 +486,7 @@ fn information_page(
         "Asks Telegram's moderators to look at this chat",
     )]);
     actions.append(&edit_button);
+    actions.append(&log_button);
     actions.append(&timer_button);
     actions.append(&key_button);
     actions.append(&block_button);
@@ -490,10 +501,13 @@ fn information_page(
             let timer_button = timer_button.clone();
             let key_button = key_button.clone();
             let block_button = block_button.clone();
+            let log_button = log_button.clone();
             let report_button = report_button.clone();
             move || {
                 Some(if edit_button.is_visible() {
                     edit_button.clone().upcast()
+                } else if log_button.is_visible() {
+                    log_button.clone().upcast()
                 } else if timer_button.is_visible() {
                     timer_button.clone().upcast()
                 } else if key_button.is_visible() {
@@ -613,6 +627,31 @@ fn information_page(
             Rc::clone(&dialog_open),
         );
     }
+    if profile.can_read_event_log {
+        log_button.set_visible(true);
+        let session_log = Arc::clone(session);
+        let announcer_log = announcer.clone();
+        let window_log = window.downgrade();
+        let title = tg_summary::profile_display_title(profile).to_owned();
+        let supergroup_id = profile.supergroup_id;
+        let dialog_open_log = Rc::clone(&dialog_open);
+        log_button.connect_clicked(move |_| {
+            let Some(window_log) = window_log.upgrade() else {
+                return;
+            };
+            dialog_open_log.set(true);
+            let closing = Rc::clone(&dialog_open_log);
+            crate::event_log::present(
+                &session_log,
+                &announcer_log,
+                &window_log,
+                chat_id,
+                supergroup_id,
+                &title,
+                Rc::new(move || closing.set(false)),
+            );
+        });
+    }
     if profile.can_report {
         report_button.set_visible(true);
         let session_report = Arc::clone(session);
@@ -647,6 +686,7 @@ fn information_page(
             || timer_button.is_visible()
             || key_button.is_visible()
             || block_button.is_visible()
+            || log_button.is_visible()
             || report_button.is_visible(),
     );
     page.upcast()

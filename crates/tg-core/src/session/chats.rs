@@ -407,6 +407,9 @@ impl Session {
                         chat.can_be_reported,
                         is_saved_messages,
                     ),
+                    // A one-to-one chat has no administrators and no log.
+                    can_read_event_log: false,
+                    supergroup_id: 0,
                 })
             }
             ChatKind::BasicGroup => {
@@ -445,6 +448,10 @@ impl Session {
                     can_block: false,
                     is_blocked: false,
                     can_report: crate::report::can_report_chat(chat.can_be_reported, false),
+                    // A basic group keeps no event log: TDLib's
+                    // `getChatEventLog` is a supergroup request.
+                    can_read_event_log: false,
+                    supergroup_id: 0,
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -482,6 +489,8 @@ impl Session {
                     can_block: false,
                     is_blocked: false,
                     can_report: crate::report::can_report_chat(chat.can_be_reported, false),
+                    can_read_event_log: ChatMemberStatus::parse(&group["status"]).is_privileged(),
+                    supergroup_id: chat.supergroup_id,
                 })
             }
         }

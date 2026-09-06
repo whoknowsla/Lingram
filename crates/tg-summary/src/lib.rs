@@ -2580,6 +2580,8 @@ mod tests {
             can_block: true,
             is_blocked: false,
             can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -2617,6 +2619,8 @@ mod tests {
             can_block: false,
             is_blocked: false,
             can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -3421,6 +3425,8 @@ mod tests {
             can_block: true,
             is_blocked: false,
             can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();

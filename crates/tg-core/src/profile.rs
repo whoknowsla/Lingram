@@ -138,6 +138,8 @@ mod tests {
             can_block: false,
             is_blocked: false,
             can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
         }
     }
 

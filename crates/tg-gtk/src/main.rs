@@ -20,6 +20,7 @@ mod chat_profile;
 mod chat_search;
 mod chat_view;
 mod emoji;
+mod event_log;
 mod focus;
 mod forward;
 mod group_calls;
