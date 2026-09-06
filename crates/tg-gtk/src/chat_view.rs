@@ -5488,6 +5488,13 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
                 format!("Delete {} messages?", ids.len())
             };
             let dialog = adw::AlertDialog::new(Some(&heading), Some("This cannot be undone."));
+
+            // The moderator's three extras, offered in the same dialog the
+            // way Unigram offers them: they are what somebody deleting spam
+            // wants in the same breath, and each is a box they can leave
+            // alone.
+            let extras = build_delete_extras(&inner, chat_id, &ids, &properties, &dialog);
+
             dialog.add_response("cancel", "Cancel");
             if properties.can_be_deleted_only_for_self {
                 dialog.add_response("me", "Delete for me");
@@ -5507,14 +5514,211 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
                 "me" => false,
                 _ => return,
             };
-            if let Err(e) = inner.session.delete_messages(chat_id, ids, revoke).await {
+            if let Err(e) = inner
+                .session
+                .delete_messages(chat_id, ids.clone(), revoke)
+                .await
+            {
                 inner
                     .announcer
                     .announce(Class::Urgent, &format!("Delete failed: {e}"));
+                return;
             }
             // Row removal + focus handling happen on updateDeleteMessages.
+            if let Some(extras) = extras {
+                run_delete_extras(&inner, chat_id, &ids, extras).await;
+            }
         }
     ));
+}
+
+/// The senders of a selection, and the check boxes a moderator may tick.
+struct DeleteExtrasUi {
+    senders: Vec<MessageSender>,
+    delete_all: Option<gtk::CheckButton>,
+    ban: Option<gtk::CheckButton>,
+    report_spam: Option<gtk::CheckButton>,
+}
+
+/// Adds the moderator check boxes to a delete dialog, or nothing at all where
+/// none of the three applies.
+fn build_delete_extras(
+    inner: &Rc<Inner>,
+    chat_id: ChatId,
+    ids: &[MessageId],
+    properties: &MessageProperties,
+    dialog: &adw::AlertDialog,
+) -> Option<DeleteExtrasUi> {
+    let chat = inner.session.store.chat(chat_id)?;
+    let my_id = inner.session.store.my_id();
+    let senders: Vec<MessageSender> = {
+        let loader = inner.loader.borrow();
+        let mut senders: Vec<MessageSender> = Vec::new();
+        for id in ids {
+            let message = loader.window.get_message(*id)?;
+            // TDLib splits the sender into two fields; either one identifies
+            // it, and `setChatMemberStatus` takes the union.
+            let sender = match message.sender_chat_id {
+                Some(sender_chat_id) => MessageSender::Chat(sender_chat_id),
+                None => MessageSender::User(message.sender_user_id?),
+            };
+            if !senders.contains(&sender) {
+                senders.push(sender);
+            }
+        }
+        senders
+    };
+    // Every sender must be somebody else: sweeping or banning oneself is not
+    // what this dialog is for, and Unigram excludes the account the same way.
+    let others_only = !senders.is_empty()
+        && senders
+            .iter()
+            .all(|sender| *sender != MessageSender::User(my_id));
+    let allowed = tg_core::moderation::delete_extras(
+        &chat.kind,
+        inner
+            .session
+            .store
+            .member_status(&chat)
+            .unwrap_or(tg_core::types::ChatMemberStatus::Member),
+        others_only,
+        properties.can_report_supergroup_spam,
+    );
+    if !allowed.any() {
+        return None;
+    }
+
+    let name = match senders.first() {
+        Some(MessageSender::User(user_id)) => inner
+            .session
+            .store
+            .user(*user_id)
+            .map(|user| user.full_name())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "this sender".to_owned()),
+        Some(MessageSender::Chat(sender_chat_id)) => inner
+            .session
+            .store
+            .with_chat(*sender_chat_id, |chat| chat.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "this sender".to_owned()),
+        None => "this sender".to_owned(),
+    };
+    let (sweep_label, ban_label, report_label) =
+        tg_summary::delete_extra_labels(&name, senders.len());
+
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let check = |label: &str, description: &str| {
+        let check = gtk::CheckButton::with_label(label);
+        check.update_property(&[gtk::accessible::Property::Description(description)]);
+        box_.append(&check);
+        check
+    };
+    let delete_all = allowed.delete_all.then(|| {
+        check(
+            &sweep_label,
+            "Removes every message they have posted in this chat, not only the ones selected",
+        )
+    });
+    let ban = allowed
+        .ban
+        .then(|| check(&ban_label, "They will not be able to rejoin on their own"));
+    let report_spam = allowed.report_spam.then(|| {
+        check(
+            &report_label,
+            "Sends the selected messages to Telegram's moderators",
+        )
+    });
+    dialog.set_extra_child(Some(&box_));
+    Some(DeleteExtrasUi {
+        senders,
+        delete_all,
+        ban,
+        report_spam,
+    })
+}
+
+/// Runs whichever extras were ticked, each as its own request.
+///
+/// Each is reported separately for the same reason the rights and the tag are
+/// in the member editor: they are separate writes, and one failing does not
+/// undo the others. The announcement names what actually happened.
+async fn run_delete_extras(
+    inner: &Rc<Inner>,
+    chat_id: ChatId,
+    ids: &[MessageId],
+    extras: DeleteExtrasUi,
+) {
+    let ticked =
+        |check: &Option<gtk::CheckButton>| check.as_ref().is_some_and(|check| check.is_active());
+    let sweep = ticked(&extras.delete_all);
+    let ban = ticked(&extras.ban);
+    let report = ticked(&extras.report_spam);
+    if !sweep && !ban && !report {
+        return;
+    }
+
+    let mut swept = sweep;
+    let mut banned = ban;
+    let mut failures: Vec<String> = Vec::new();
+    for sender in &extras.senders {
+        if sweep {
+            if let Err(error) = inner
+                .session
+                .delete_chat_messages_by_sender(chat_id, *sender)
+                .await
+            {
+                swept = false;
+                failures.push(format!("their other messages were not deleted: {error}"));
+            }
+        }
+        if ban {
+            let status = tg_core::types::ChatMemberStatus::Banned {
+                banned_until_date: 0,
+            };
+            if let Err(error) = inner
+                .session
+                .set_chat_member_status(chat_id, *sender, status)
+                .await
+            {
+                banned = false;
+                failures.push(format!("they were not removed: {error}"));
+            }
+        }
+    }
+
+    let mut reported = report;
+    if report {
+        let supergroup_id = inner
+            .session
+            .store
+            .chat(chat_id)
+            .map(|chat| chat.supergroup_id)
+            .unwrap_or(0);
+        if let Err(error) = inner
+            .session
+            .report_supergroup_spam(supergroup_id, ids)
+            .await
+        {
+            reported = false;
+            failures.push(format!("the spam report was not sent: {error}"));
+        }
+    }
+
+    let done = tg_summary::delete_extras_announcement(swept, banned, reported);
+    if failures.is_empty() {
+        if !done.is_empty() {
+            inner.announcer.announce(Class::Info, &done);
+        }
+        return;
+    }
+    // A partial result is urgent: the user believes they have dealt with
+    // somebody, and half of it did not happen.
+    let mut message = failures.join(". ");
+    if !done.is_empty() {
+        message = format!("{done}. But {message}");
+    }
+    inner.announcer.announce(Class::Urgent, &message);
 }
 
 /// Intersection of `messageProperties` over several messages: an action is

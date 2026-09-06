@@ -466,6 +466,58 @@ pub fn can_transfer_ownership(
         .all(|right| right.get(&rights))
 }
 
+/// What a moderator may do to the *senders* of the messages being deleted,
+/// beside deleting them.
+///
+/// Unigram puts all three in its delete dialog (`DeleteMessagesPopup`) rather
+/// than in a menu of their own, and that is the right place: they are the
+/// things somebody deleting spam wants in the same breath, and each is a
+/// check box they can leave alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeleteExtras {
+    /// Sweep every message these senders have posted here.
+    pub delete_all: bool,
+    /// Remove them from the chat.
+    pub ban: bool,
+    /// Report the messages to Telegram as spam (`reportSupergroupSpam`).
+    pub report_spam: bool,
+}
+
+impl DeleteExtras {
+    pub fn any(self) -> bool {
+        self.delete_all || self.ban || self.report_spam
+    }
+}
+
+/// Which of the three a delete dialog may offer.
+///
+/// All of them need a supergroup: `deleteChatMessagesBySender` and
+/// `reportSupergroupSpam` are supergroup requests, and a basic group's
+/// administrator cannot ban at all. None of them is offered for one's own
+/// messages — Unigram excludes the account itself from the sender list it
+/// builds these from.
+pub fn delete_extras(
+    kind: &ChatKind,
+    my_status: ChatMemberStatus,
+    // At least one message, and every sender is somebody else.
+    others_only: bool,
+    // `messageProperties.can_report_supergroup_spam`, intersected over the
+    // selection.
+    can_report_supergroup_spam: bool,
+) -> DeleteExtras {
+    if !matches!(kind, ChatKind::Supergroup { is_channel: false }) || !others_only {
+        return DeleteExtras::default();
+    }
+    let moderator = my_status.is_privileged() && my_status.rights().can_restrict_members;
+    DeleteExtras {
+        delete_all: moderator && my_status.rights().can_delete_messages,
+        ban: moderator,
+        // Reporting is not a moderator's privilege — any member may tell the
+        // administrators something is spam, and TDLib says so per message.
+        report_spam: can_report_supergroup_spam,
+    }
+}
+
 /// Telegram's own slow-mode choices, in seconds. `0` is off.
 ///
 /// These are the six the server accepts; a value the user cannot type is a
@@ -917,6 +969,46 @@ mod tests {
             ChatMemberStatus::administrator(full),
             true
         ));
+    }
+
+    #[test]
+    fn the_delete_dialogs_extras_need_a_supergroup_and_somebody_elses_messages() {
+        let moderator = admin(ChatAdministratorRights {
+            can_restrict_members: true,
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        });
+        let extras = delete_extras(&GROUP, moderator, true, true);
+        assert!(extras.delete_all && extras.ban && extras.report_spam);
+
+        // Own messages: none of the three.
+        assert_eq!(
+            delete_extras(&GROUP, moderator, false, true),
+            DeleteExtras::default()
+        );
+        // A channel and a basic group have no such requests.
+        assert_eq!(
+            delete_extras(&CHANNEL, moderator, true, true),
+            DeleteExtras::default()
+        );
+        assert_eq!(
+            delete_extras(&ChatKind::BasicGroup, moderator, true, true),
+            DeleteExtras::default()
+        );
+
+        // An ordinary member may still report spam, and nothing else.
+        let member = delete_extras(&GROUP, ChatMemberStatus::Member, true, true);
+        assert!(member.report_spam);
+        assert!(!member.ban && !member.delete_all);
+
+        // A moderator who may ban but not delete gets the ban only.
+        let restricted = admin(ChatAdministratorRights {
+            can_restrict_members: true,
+            ..ChatAdministratorRights::default()
+        });
+        let extras = delete_extras(&GROUP, restricted, true, false);
+        assert!(extras.ban);
+        assert!(!extras.delete_all && !extras.report_spam);
     }
 
     #[test]

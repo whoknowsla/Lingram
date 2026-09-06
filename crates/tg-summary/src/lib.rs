@@ -4139,3 +4139,43 @@ mod moderation_summary_tests {
         );
     }
 }
+
+/// The three moderator check boxes in the delete dialog, named after who they
+/// act on. One sender is named; several are counted, because a dialog cannot
+/// read out a list and still be a dialog.
+pub fn delete_extra_labels(sender: &str, sender_count: usize) -> (String, String, String) {
+    let who = match sender_count {
+        0 | 1 => sender.to_owned(),
+        n => format!("{n} senders"),
+    };
+    (
+        format!("Also delete everything else {who} posted here"),
+        match sender_count {
+            0 | 1 => format!("Remove {who} from the group"),
+            _ => format!("Remove {who} from the group"),
+        },
+        "Report as spam to Telegram".to_owned(),
+    )
+}
+
+/// Said after a delete that carried moderator actions, naming each one that
+/// was asked for. They are separate requests, so the sentence is built from
+/// what actually succeeded rather than from what was ticked.
+pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> String {
+    let mut done: Vec<&str> = Vec::new();
+    if swept {
+        done.push("their other messages deleted");
+    }
+    if banned {
+        done.push("removed from the group");
+    }
+    if reported {
+        done.push("reported as spam");
+    }
+    match done.len() {
+        0 => String::new(),
+        1 => format!("Also {}", done[0]),
+        2 => format!("Also {} and {}", done[0], done[1]),
+        _ => format!("Also {}, {} and {}", done[0], done[1], done[2]),
+    }
+}

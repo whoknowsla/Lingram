@@ -1559,6 +1559,92 @@ artifacts.
     needs every message to qualify (Unigram's `CanReportSelectedMessages`),
     which `combined_properties` already produces by intersecting the flag.
 
+70. **A member's status is written whole, so it has to be modelled whole.**
+    `setChatMemberStatus` replaces the status object, exactly as
+    `setChatPermissions` replaces the permissions object (invariant on the
+    chat editor). `ChatMemberStatus` used to carry five of TDLib's seventeen
+    administrator rights, which was correct while it was only ever read and
+    silently destructive the moment it was written back: a right this client
+    read but did not write would be revoked the first time anything else about
+    that administrator changed, and the only symptom is a moderator who
+    quietly cannot do their job any more. Every field is modelled now, with
+    one documented omission — `chatMemberStatusMember.member_until_date`,
+    which the schema says is *ignored* in `setChatMemberStatus`.
+
+    Four rules follow, all in `tg_core::moderation` and all ported from
+    Unigram rather than invented:
+
+    - **A right that is not applicable to this chat is written `false`, never
+      carried over.** Unigram's promote masks every one of them (`channel &&
+      _canEditMessages`, `!channel && _canPinMessages`), because a draft built
+      against one chat kind would otherwise send TDLib a right the chat cannot
+      honour. `applicable_rights` answers with *nothing* for a basic group —
+      the schema says its administrators hold all applicable rights, so that
+      editor is a confirmation, not a screenful of inert check boxes.
+    - **An administrator left holding nothing is a demotion.** Unigram's
+      `hasNoRights` turns the write into `chatMemberStatusMember`, which is
+      what the server does with it anyway; leaving it as an administrator with
+      an empty menu would be a lie about what they can do.
+    - **A restriction that takes nothing away is not a restriction.** TDLib
+      would store one granting the chat defaults and the member would read as
+      "restricted" for no reason, so it collapses back to an ordinary member.
+    - **Ownership goes only to someone who already holds every right.**
+      Unigram's precondition, which is really Telegram's: ownership is never
+      the first privilege somebody is given. `canTransferOwnership` is asked
+      *before* the password, because two of TDLib's three refusals are "come
+      back later" and finding that out after typing a password is the wrong
+      order.
+
+    The gating predicates are `ProfileMembersTabPage.xaml.cs`'s three
+    `_Loaded` methods line for line. They read shorter here only because
+    `ChatMemberStatus::rights` reports an owner as holding everything, which
+    is what TDLib's description of `chatMemberStatusCreator` says it is. One
+    exception is worth remembering: **promotion is deliberately not gated on
+    `can_be_edited`** — Unigram leaves it ungated too, the server decides, and
+    the editor it opens is read-only in that case.
+
+71. **The event log is read by arrowing down it, so one row is one sentence.**
+    TDLib has fifty-three `chatEventAction` variants carrying whole
+    `chatBackground`, `emojiStatus` and `chatLocation` objects.
+    `ChatEventAction` is a deliberate narrowing: each variant keeps exactly
+    what its sentence says, the message-carrying events keep their whole
+    `Message` so the row can read it, and an action this client does not model
+    keeps its `@type` and still produces a line — a gap in a log is worse than
+    a vague line, because the user cannot tell it is there.
+
+    Three things about the surface:
+
+    - **It pages by event id, not by offset**, so a log that grows while it is
+      being read neither skips nor repeats an entry. It also signals the end
+      by returning *nothing* rather than by a flag, so a short page is not the
+      end and only an empty one is.
+    - **A promotion or a restriction is named by its direction** — promoted,
+      dismissed, restricted, lifted, removed, added back — never as two lists
+      of rights. TDLib hands over an old and a new status; reading both out is
+      how a log becomes unreadable, and the direction is the only part anybody
+      acts on.
+    - **The one actionable line carries its action.** A message the aggressive
+      anti-spam filter deleted is the sole entry point for
+      `reportSupergroupAntiSpamFalsePositive`; those rows offer it and every
+      other row says it can be read but not acted on, rather than opening an
+      empty menu.
+
+72. **A moderator's extras belong in the delete dialog, not in a menu.**
+    Unigram puts "delete everything else from them", "remove them" and "report
+    as spam" in `DeleteMessagesPopup`, because they are what somebody clearing
+    spam wants in the same breath. Two lines the surface must not blur: all
+    three need a supergroup (`deleteChatMessagesBySender` and
+    `reportSupergroupSpam` are supergroup requests, and a basic group's
+    administrator cannot ban), and none is offered where any selected message
+    is this account's own. Reporting is *not* a moderator's privilege — any
+    member may tell the administrators something is spam, and TDLib says so
+    per message through `can_report_supergroup_spam`.
+
+    Each extra is its own request, so the announcement is built from what
+    actually succeeded rather than from what was ticked, and a partial result
+    is `Urgent`: the user believes they have dealt with somebody and half of it
+    did not happen.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
@@ -1640,14 +1726,23 @@ history parsing ever shows up somewhere that matters.
   and user-added poll options are not implemented. Paid reactions and browsing
   arbitrary custom emoji beyond TDLib's per-message top/recent/popular results
   are not implemented.
-- Reporting gaps: `reportChat` (a chat, one message, or a selection) is
-  implemented. Not implemented, and each for a reason: `reportSupergroupSpam`
-  and `reportSupergroupAntiSpamFalsePositive`, which need administrator
-  surfaces this client does not have (Unigram reaches the first only from its
-  ban/delete popup); `reportMessageReactions`, which needs a reaction sender to
-  act on and the profile's ban-and-report follow-up; `reportChatPhoto`, which
-  needs a photo viewer to report *from*; and the sponsored-message, story and
-  advertisement reports, none of whose subjects exist in this client at all.
+- Reporting gaps: `reportChat` (a chat, one message, or a selection),
+  `reportSupergroupSpam` (from the delete dialog) and
+  `reportSupergroupAntiSpamFalsePositive` (from Recent actions) are
+  implemented. Not implemented, and each for a reason:
+  `reportMessageReactions`, which needs a per-sender reaction list this client
+  does not build — its reaction region lists emoji and counts, not who reacted;
+  `reportChatPhoto`, which needs a photo viewer to report *from*; and the
+  sponsored-message, story and advertisement reports, none of whose subjects
+  exist in this client at all.
+- Moderation gaps: forum topics are not implemented anywhere here, so the
+  `can_manage_topics` administrator right is never offered and `is_forum` is a
+  constant `false` at the one place that would consult it. The restriction
+  editor offers Unigram's five durations but not its custom-date entry, which
+  needs a date picker this client does not have. A member's tag can be set from
+  the administrator editor but there is no separate tag editor for ordinary
+  members (Unigram's `MemberTagEditPopup`). The chat photo still cannot be set
+  or removed, for the same reason as before: no image-picking surface.
 - Blocking gaps: the blocked list in Settings > Privacy lists and unblocks but
   cannot add someone (Unigram's `SettingsBlockedChatsViewModel.Block` picks
   them from a chat picker), a group's message sender cannot be blocked from
@@ -1669,14 +1764,14 @@ history parsing ever shows up somewhere that matters.
 - Switching the chat surface between custom folders.
 - Multi-account gaps: no per-account unread badge in the account menu, no
   reordering of the account list.
-- Group and channel management surfaces Unigram has and this does not:
-  administrators, members and blocked users (adding, promoting, restricting,
-  banning), the recent-actions event log, the linked discussion chat, forum
-  topics, the sticker set, profile colours, boosts, statistics, revenue, and
-  slow mode. The edit surface covers name, description, public/private link,
-  chat history for new members, the default member permissions, Sign Messages,
-  the invite link, restricted saving and deletion. A chat photo cannot be set
-  from here either — there is no image-picking surface in this client yet.
+- Group and channel management surfaces Unigram has and this still does not:
+  the linked discussion chat, forum topics, the sticker set, profile colours,
+  boosts, statistics and revenue. The edit surface covers name, description,
+  public/private link, chat history for new members, the default member
+  permissions, Sign Messages, slow mode, aggressive anti-spam, the invite link,
+  restricted saving and deletion; the Members tab covers listing, adding,
+  promoting, restricting, removing and reinstating, plus ownership transfer and
+  the recent-actions event log.
 - Invite-link management: the primary link is created on demand
   (`replacePrimaryChatInviteLink`, which fills the primary slot —
   `createChatInviteLink` would add a second, ordinary link on every visit) and

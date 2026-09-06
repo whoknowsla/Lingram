@@ -458,6 +458,55 @@ and unblocking each change what another person may do to this account and
 neither is visible anywhere else afterwards. Settings > Privacy keeps the
 list of everyone blocked, which is where an unblock without a chat happens.
 
+**Moderating a group is three layers, like everything else.**
+`tg-core/src/moderation.rs` is the pure one: `member_menu` over three
+predicates ported from Unigram's `MemberPromote_Loaded` /
+`MemberRestrict_Loaded` / `MemberRemove_Loaded`, `applicable_rights` (a basic
+group answers *none* — the schema says its administrators hold all applicable
+rights), `promotion_status`, `restriction_status`, `can_transfer_ownership` and
+`delete_extras`. `tg-core/src/session/moderation.rs` is the TDLib boundary;
+`tg-gtk/src/members.rs` is the profile's Members tab, `member_edit.rs` the two
+editors, `event_log.rs` the recent actions.
+
+The load-bearing rule is invariant 70: **`setChatMemberStatus` replaces the
+whole status**, exactly as `setChatPermissions` replaces the whole permissions
+object, so `ChatMemberStatus` models every one of TDLib's seventeen
+administrator rights and both expiry dates. A right read but not written back
+is revoked, and the only symptom is a moderator who quietly cannot work any
+more. Three consequences: an inapplicable right is written `false` rather than
+carried over, an administrator left holding nothing is written as a demotion,
+and a restriction that takes nothing away collapses back to an ordinary member.
+Ownership goes only to someone who already holds every right, and
+`canTransferOwnership` is asked *before* the password — two of its three
+refusals are "come back later".
+
+Both editors **re-read the member's status from the server before building the
+window**, never from the row on screen: `can_be_edited` and the rights decide
+what the page may offer, the same rule the delete dialog follows for
+`can_be_deleted_for_all_users`.
+
+The Members tab is one list with a chooser rather than Unigram's four pages,
+the same decision the Media tab made and generation-stamped for the same
+reason. Restricted and Removed are absent without `can_restrict_members`,
+because TDLib refuses those filters outright.
+
+**Recent actions** (invariant 71) is read by arrowing down it, so one row is
+one sentence from `tg_summary::chat_event_sentence`. `ChatEventAction` is a
+deliberate narrowing of TDLib's fifty-three variants — each keeps what its
+sentence says, the message-carrying ones keep their `Message`, and an
+unmodelled action still produces a line rather than a gap. It pages by event
+id, not offset, and signals the end by returning nothing. A promotion or
+restriction is named by its *direction*, never as two lists of rights. The one
+actionable line is a message the anti-spam filter deleted, which is the sole
+entry point for `reportSupergroupAntiSpamFalsePositive`.
+
+**The delete dialog carries the moderator's three extras** (invariant 72) —
+sweep, remove, report as spam — because they are what somebody clearing spam
+wants in the same breath. All three need a supergroup and somebody else's
+messages; reporting is not a moderator's privilege, and is gated per message on
+`can_report_supergroup_spam`. Each is its own request, so the announcement is
+built from what succeeded, and a partial result is `Urgent`.
+
 **Reporting is a walk the server owns.** `reportChat` is not one request:
 the first carries no option, and TDLib answers with what it still needs — a
 choice from a list *it* supplies, a comment, or a selection of messages — and
