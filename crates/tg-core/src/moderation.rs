@@ -98,6 +98,15 @@ impl MemberContext {
         self.member_user_id != 0 && self.member_user_id == self.my_id
     }
 
+    /// Whether this member is a person at all. A member with no user id is a
+    /// *chat* posting as itself, and TDLib says such a member "can be only
+    /// Left or Banned" — so promoting or restricting one would send a status
+    /// the server does not accept for it. Removing and reinstating still
+    /// work, which is why this gates only the two editors.
+    fn is_user(&self) -> bool {
+        self.member_user_id != 0
+    }
+
     fn is_channel(&self) -> bool {
         matches!(self.kind, ChatKind::Supergroup { is_channel: true })
     }
@@ -117,7 +126,7 @@ impl MemberContext {
 
 /// May this account promote or edit this member's administrator rights?
 pub fn can_promote(context: &MemberContext) -> bool {
-    if context.member_status.is_creator() || context.is_self() {
+    if context.member_status.is_creator() || context.is_self() || !context.is_user() {
         return false;
     }
     context.my_status.is_privileged() && context.my_status.rights().can_promote_members
@@ -129,7 +138,11 @@ pub fn can_promote(context: &MemberContext) -> bool {
 /// supported in basic groups and channels", so the entry is absent rather
 /// than present and refused.
 pub fn can_restrict(context: &MemberContext) -> bool {
-    if context.member_status.is_creator() || context.member_is_locked() || context.is_self() {
+    if context.member_status.is_creator()
+        || context.member_is_locked()
+        || context.is_self()
+        || !context.is_user()
+    {
         return false;
     }
     if context.is_channel() || matches!(context.kind, ChatKind::BasicGroup) {
@@ -312,6 +325,7 @@ pub fn initial_promotion_rights(
     kind: &ChatKind,
     is_forum: bool,
     member_status: ChatMemberStatus,
+    actor: ChatAdministratorRights,
 ) -> ChatAdministratorRights {
     if let ChatMemberStatus::Administrator { rights, .. } = member_status {
         return rights;
@@ -324,6 +338,14 @@ pub fn initial_promotion_rights(
         if right == AdminRight::IsAnonymous {
             // Anonymity is a choice about how they appear, not a power. It
             // starts off, as it does in Unigram.
+            continue;
+        }
+        // Never more than the account doing the promoting holds: TDLib
+        // accepts only a subset of the actor's own privileges and rejects
+        // the *whole* request otherwise. Disabling those check boxes in the
+        // surface is not enough — a disabled box that is still ticked is
+        // still sent.
+        if !right.get(&actor) {
             continue;
         }
         right.set(&mut rights, true);
@@ -375,6 +397,11 @@ pub fn promotion_status(
 /// gap rather than approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestrictionDuration {
+    /// Keep the expiry the restriction already has. Offered only when there
+    /// is one — without it, reopening the editor on a temporary restriction
+    /// and pressing Save would silently make it permanent, because every
+    /// other entry is a *new* deadline measured from now.
+    Unchanged,
     Hour,
     Day,
     Week,
@@ -383,7 +410,7 @@ pub enum RestrictionDuration {
 }
 
 impl RestrictionDuration {
-    pub const ALL: [RestrictionDuration; 5] = [
+    const NEW: [RestrictionDuration; 5] = [
         RestrictionDuration::Hour,
         RestrictionDuration::Day,
         RestrictionDuration::Week,
@@ -391,11 +418,24 @@ impl RestrictionDuration {
         RestrictionDuration::Forever,
     ];
 
+    /// The entries the chooser offers. `existing_until` is the restriction's
+    /// current expiry, 0 for none or for a new restriction; a temporary one
+    /// gets a leading "leave unchanged" entry, which is then the default.
+    pub fn options(existing_until: i64) -> Vec<RestrictionDuration> {
+        let mut options = Vec::with_capacity(6);
+        if existing_until > 0 {
+            options.push(RestrictionDuration::Unchanged);
+        }
+        options.extend(RestrictionDuration::NEW);
+        options
+    }
+
     /// The Unix time TDLib wants, from a clock reading. Zero means forever,
     /// which is what the schema asks for and what Telegram shows as "never
     /// expires".
-    pub fn until(self, now: i64) -> i64 {
+    pub fn until(self, now: i64, existing_until: i64) -> i64 {
         match self {
+            RestrictionDuration::Unchanged => existing_until,
             RestrictionDuration::Hour => now + 60 * 60,
             RestrictionDuration::Day => now + 60 * 60 * 24,
             RestrictionDuration::Week => now + 60 * 60 * 24 * 7,
@@ -427,14 +467,46 @@ pub fn restriction_status(
     chat_permissions: ChatPermissions,
     chosen: ChatPermissions,
     until: i64,
+    // Whether they are in the chat. Read back from their current status
+    // rather than assumed: writing `true` for a restricted *non*-member
+    // silently adds them to the group, which is not what restricting them
+    // asked for.
+    is_member: bool,
 ) -> ChatMemberStatus {
     if chosen == chat_permissions {
-        return ChatMemberStatus::Member;
+        // Lifting a restriction on somebody who is not in the chat leaves
+        // them out of it; only a member becomes an ordinary member again.
+        return if is_member {
+            ChatMemberStatus::Member
+        } else {
+            ChatMemberStatus::Left
+        };
     }
     ChatMemberStatus::Restricted {
-        is_member: true,
+        is_member,
         restricted_until_date: until,
         permissions: chosen,
+    }
+}
+
+/// Whether this member is currently in the chat, for the restriction editor's
+/// round trip.
+pub fn restriction_is_member(status: ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Restricted { is_member, .. } => is_member,
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => false,
+        _ => true,
+    }
+}
+
+/// The expiry an existing restriction already carries, 0 when there is none.
+pub fn restriction_until(status: ChatMemberStatus) -> i64 {
+    match status {
+        ChatMemberStatus::Restricted {
+            restricted_until_date,
+            ..
+        } => restricted_until_date,
+        _ => 0,
     }
 }
 
@@ -697,6 +769,17 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_posting_as_itself_can_only_be_removed_or_reinstated() {
+        // TDLib: such a member "can be only Left or Banned", so promoting or
+        // restricting one would send a status it does not accept.
+        let mut c = context(GROUP, ChatMemberStatus::OWNER, ChatMemberStatus::Member);
+        c.member_user_id = 0;
+        assert!(!can_promote(&c));
+        assert!(!can_restrict(&c));
+        assert!(can_remove(&c));
+    }
+
+    #[test]
     fn a_channel_and_a_basic_group_cannot_restrict_at_all() {
         // chatMemberStatusRestricted is "not supported in basic groups and
         // channels", so the entry is absent rather than refused.
@@ -849,7 +932,8 @@ mod tests {
 
     #[test]
     fn a_new_administrator_cannot_appoint_further_ones() {
-        let rights = initial_promotion_rights(&GROUP, false, ChatMemberStatus::Member);
+        let rights =
+            initial_promotion_rights(&GROUP, false, ChatMemberStatus::Member, all_rights());
         assert!(rights.can_delete_messages);
         assert!(rights.can_restrict_members);
         assert!(!rights.can_promote_members);
@@ -860,16 +944,42 @@ mod tests {
             ..ChatAdministratorRights::default()
         };
         assert_eq!(
-            initial_promotion_rights(&GROUP, false, ChatMemberStatus::administrator(held)),
+            initial_promotion_rights(
+                &GROUP,
+                false,
+                ChatMemberStatus::administrator(held),
+                all_rights()
+            ),
             held
         );
+    }
+
+    #[test]
+    fn a_promotion_never_starts_from_more_than_the_actor_holds() {
+        // TDLib accepts only a subset of the actor's own privileges and
+        // rejects the whole request otherwise, so a right they lack must not
+        // even be ticked.
+        let actor = ChatAdministratorRights {
+            can_delete_messages: true,
+            can_restrict_members: true,
+            can_promote_members: true,
+            ..ChatAdministratorRights::default()
+        };
+        let rights = initial_promotion_rights(&GROUP, false, ChatMemberStatus::Member, actor);
+        assert!(rights.can_delete_messages);
+        assert!(rights.can_restrict_members);
+        assert!(!rights.can_change_info);
+        assert!(!rights.can_pin_messages);
+        // Still never the power to appoint further administrators, even
+        // though the actor has it.
+        assert!(!rights.can_promote_members);
     }
 
     #[test]
     fn a_restriction_that_takes_nothing_away_is_not_a_restriction() {
         let defaults = ChatPermissions::default();
         assert_eq!(
-            restriction_status(defaults, defaults, 0),
+            restriction_status(defaults, defaults, 0, true),
             ChatMemberStatus::Member
         );
         let muted = ChatPermissions {
@@ -877,13 +987,67 @@ mod tests {
             ..defaults
         };
         assert_eq!(
-            restriction_status(defaults, muted, 99),
+            restriction_status(defaults, muted, 99, true),
             ChatMemberStatus::Restricted {
                 is_member: true,
                 restricted_until_date: 99,
                 permissions: muted,
             }
         );
+    }
+
+    #[test]
+    fn restricting_somebody_never_adds_them_to_the_chat() {
+        let defaults = ChatPermissions::default();
+        let muted = ChatPermissions {
+            can_send_basic_messages: false,
+            ..defaults
+        };
+        // A restricted *non*-member stays out: writing is_member true would
+        // silently put them back in the group.
+        assert_eq!(
+            restriction_status(defaults, muted, 0, false),
+            ChatMemberStatus::Restricted {
+                is_member: false,
+                restricted_until_date: 0,
+                permissions: muted,
+            }
+        );
+        // And lifting their restriction leaves them out rather than joining
+        // them.
+        assert_eq!(
+            restriction_status(defaults, defaults, 0, false),
+            ChatMemberStatus::Left
+        );
+
+        assert!(restriction_is_member(ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: defaults,
+        }));
+        assert!(!restriction_is_member(ChatMemberStatus::Left));
+        assert!(!restriction_is_member(ChatMemberStatus::Banned {
+            banned_until_date: 0
+        }));
+    }
+
+    #[test]
+    fn an_existing_expiry_can_be_kept_rather_than_silently_made_permanent() {
+        let existing = ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 5_000,
+            permissions: ChatPermissions::NONE,
+        };
+        assert_eq!(restriction_until(existing), 5_000);
+        assert_eq!(restriction_until(ChatMemberStatus::Member), 0);
+
+        // A temporary restriction gets a "leave unchanged" entry first, so
+        // reopening the editor and saving does not turn it into forever.
+        let options = RestrictionDuration::options(5_000);
+        assert_eq!(options.first(), Some(&RestrictionDuration::Unchanged));
+        assert_eq!(RestrictionDuration::Unchanged.until(9_000, 5_000), 5_000);
+        // A new restriction has nothing to keep.
+        assert!(!RestrictionDuration::options(0).contains(&RestrictionDuration::Unchanged));
     }
 
     #[test]
@@ -908,9 +1072,9 @@ mod tests {
 
     #[test]
     fn forever_is_zero_and_everything_else_is_a_deadline() {
-        assert_eq!(RestrictionDuration::Forever.until(1_000), 0);
-        assert_eq!(RestrictionDuration::Hour.until(1_000), 1_000 + 3_600);
-        assert_eq!(RestrictionDuration::Week.until(0), 604_800);
+        assert_eq!(RestrictionDuration::Forever.until(1_000, 5_000), 0);
+        assert_eq!(RestrictionDuration::Hour.until(1_000, 0), 1_000 + 3_600);
+        assert_eq!(RestrictionDuration::Week.until(0, 0), 604_800);
     }
 
     #[test]

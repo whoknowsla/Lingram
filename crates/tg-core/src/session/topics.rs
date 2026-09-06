@@ -172,27 +172,45 @@ impl Session {
             .map(|_| ())
     }
 
-    /// Mutes or unmutes one topic. TDLib takes a whole
-    /// `chatNotificationSettings`, and `use_default_mute_for` is what makes
-    /// "unmute" mean "follow the chat" rather than "override it to zero" —
-    /// otherwise unmuting a topic would silently detach it from the chat's
-    /// own setting.
+    /// Mutes or unmutes one topic.
+    ///
+    /// `setForumTopicNotificationSettings` replaces the **whole**
+    /// `chatNotificationSettings` object — sixteen fields covering sound,
+    /// previews, story notifications and pinned/mention behaviour — so the
+    /// current object is read back and only the two mute fields are changed.
+    /// Sending a two-field object would silently answer "no" to every other
+    /// question, which is the same trap `setChatPermissions` and
+    /// `setChatMemberStatus` set.
+    ///
+    /// `use_default_mute_for` is what makes "unmute" mean *follow the chat*
+    /// rather than *override it to zero*.
     pub async fn set_forum_topic_muted(
         &self,
         chat_id: ChatId,
         topic_id: ForumTopicId,
         muted: bool,
     ) -> TdResult<()> {
+        let topic = self
+            .handle
+            .send_raw(json!({
+                "@type": "getForumTopic",
+                "chat_id": chat_id,
+                "forum_topic_id": topic_id,
+            }))
+            .await?;
+        let mut settings = topic["notification_settings"].clone();
+        if !settings.is_object() {
+            settings = json!({"@type": "chatNotificationSettings"});
+        }
+        settings["@type"] = json!("chatNotificationSettings");
+        settings["use_default_mute_for"] = json!(!muted);
+        settings["mute_for"] = json!(if muted { i32::MAX } else { 0 });
         self.handle
             .send_raw(json!({
                 "@type": "setForumTopicNotificationSettings",
                 "chat_id": chat_id,
                 "forum_topic_id": topic_id,
-                "notification_settings": {
-                    "@type": "chatNotificationSettings",
-                    "use_default_mute_for": !muted,
-                    "mute_for": if muted { i32::MAX } else { 0 },
-                },
+                "notification_settings": settings,
             }))
             .await
             .map(|_| ())
@@ -234,14 +252,23 @@ impl Session {
                 }))
                 .await?;
         }
-        self.handle
-            .send_raw(json!({
-                "@type": "readAllForumTopicMentions",
-                "chat_id": chat_id,
-                "forum_topic_id": topic_id,
-            }))
-            .await
-            .map(|_| ())
+        // All three kinds of unread, because `topics::is_unread` counts all
+        // three: clearing only the messages would announce success and leave
+        // the row still unread.
+        for request in [
+            "readAllForumTopicMentions",
+            "readAllForumTopicReactions",
+            "readAllForumTopicPollVotes",
+        ] {
+            self.handle
+                .send_raw(json!({
+                    "@type": request,
+                    "chat_id": chat_id,
+                    "forum_topic_id": topic_id,
+                }))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Turns a supergroup into a forum, or back. Creator-only in practice;
@@ -274,11 +301,13 @@ impl Session {
         let Some(chat) = self.store.chat(chat_id) else {
             return false;
         };
-        let is_forum = self
-            .store
-            .supergroup(chat.supergroup_id)
-            .is_some_and(|group| group.is_forum);
-        crate::topics::shows_topics(&chat.kind, is_forum, chat.view_as_topics)
+        let group = self.store.supergroup(chat.supergroup_id);
+        crate::topics::shows_topics(
+            &chat.kind,
+            group.as_ref().is_some_and(|group| group.is_forum),
+            group.as_ref().is_some_and(|group| group.has_forum_tabs),
+            chat.view_as_topics,
+        )
     }
 
     /// The scope a message belongs to inside a forum, for the surfaces that

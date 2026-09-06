@@ -458,6 +458,32 @@ and unblocking each change what another person may do to this account and
 neither is visible anywhere else afterwards. Settings > Privacy keeps the
 list of everyone blocked, which is where an unblock without a chat happens.
 
+**Three traps that make a request look right and do nothing.** All three cost
+a review round; invariants 74-76.
+
+- **TDLib sends `int64` as a JSON string.** `as_i64()` returns `None` and the
+  value becomes 0 — a wrong sort for an ordering key, a broken cursor for an
+  id. Use `types::parse_int64`.
+- **An optional object whose absence means "all" must be absent.**
+  `getChatEventLog.filters` is null for every event type; an all-false
+  `chatEventLogFilters` asks for *none* and the log comes back empty.
+- **Every whole-object write replaces the object.** `setChatPermissions`,
+  `setChatMemberStatus` and `setForumTopicNotificationSettings` all do. Read
+  the current object back and change the fields you mean —
+  `set_forum_topic_muted` edits the JSON it just fetched rather than modelling
+  sixteen fields it never reads. The same family: a promotion must be
+  intersected with the *actor's* own rights (TDLib rejects a superset outright,
+  and a disabled-but-ticked check box is still sent), and a restriction must
+  round-trip `is_member` and its expiry or it adds people back and turns
+  temporary bans permanent.
+
+**A reloading list invalidates what is in flight before it checks whether it
+is busy.** Bumping the generation after an early return on `loading` leaves the
+old request current, and its answer repopulates a list the user has left. The
+generation moves first, and a load asked for mid-flight is remembered and
+started when the one in the air lands. The topic list, the member list and the
+event log all follow this.
+
 **A forum is a scope, not a second kind of conversation.** TDLib models a
 forum's topics as a `MessageTopic` on almost every request the conversation
 already makes — history, drafts, search, reads and every send kind — which is

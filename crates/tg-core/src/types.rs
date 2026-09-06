@@ -843,6 +843,12 @@ pub struct Supergroup {
     /// Whether this supergroup is a forum — a chat whose messages live in
     /// topics rather than in one history.
     pub is_forum: bool,
+    /// Whether this forum presents its topics as tabs. It is load-bearing
+    /// rather than cosmetic: TDLib computes `chat.view_as_topics` as
+    /// `is_forum && !is_forum_tabs` (`MessagesManager.cpp:29674`), so a
+    /// tabbed forum reports *false* there and would otherwise open as a flat
+    /// chat with its topics unreachable.
+    pub has_forum_tabs: bool,
 }
 
 impl Supergroup {
@@ -855,6 +861,7 @@ impl Supergroup {
             join_to_send_messages: v["join_to_send_messages"].as_bool().unwrap_or(false),
             join_by_request: v["join_by_request"].as_bool().unwrap_or(false),
             is_forum: v["is_forum"].as_bool().unwrap_or(false),
+            has_forum_tabs: v["has_forum_tabs"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -2739,9 +2746,10 @@ impl Message {
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
             is_channel_post: v["is_channel_post"].as_bool().unwrap_or(false),
             is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
-            topic: (v["topic_id"]["@type"] == "messageTopicThread").then(|| {
-                MessageTopic::Thread(v["topic_id"]["message_thread_id"].as_i64().unwrap_or(0))
-            }),
+            // Both kinds: a forum message names its topic here too, and the
+            // conversation compares it against its own scope before showing
+            // the message.
+            topic: MessageTopic::parse(&v["topic_id"]),
             reply_info: MessageReplyInfo::parse(&v["interaction_info"]["reply_info"]),
             reply_to,
             sending_state,
@@ -3651,7 +3659,11 @@ pub struct ChatEvent {
 impl ChatEvent {
     pub fn parse(v: &Value) -> ChatEvent {
         ChatEvent {
-            id: v["id"].as_i64().unwrap_or(0),
+            // `chatEvent.id` is an int64, which TDLib's JSON interface
+            // encodes as a *string*. Reading it as a number leaves every
+            // event with id 0, and the log's cursor then asks for the newest
+            // page for ever.
+            id: parse_int64(&v["id"]),
             date: v["date"].as_i64().unwrap_or(0),
             member_id: MessageSender::parse(&v["member_id"]),
             action: ChatEventAction::parse(&v["action"]),
@@ -3818,6 +3830,10 @@ pub enum ChatEventAction {
     },
     ForumTopicPinned {
         name: String,
+        /// TDLib sends `new_topic_info` for a pin and leaves it null for an
+        /// unpin, naming the old topic instead. Without this the log said
+        /// "pinned" for both, with an empty name on the unpin.
+        pinned: bool,
     },
     /// An action this build of TDLib produced and this client does not model.
     /// Kept rather than dropped so the log has no silent holes.
@@ -4010,9 +4026,17 @@ impl ChatEventAction {
             "chatEventForumTopicDeleted" => ChatEventAction::ForumTopicDeleted {
                 name: topic_name("topic_info"),
             },
-            "chatEventForumTopicPinned" => ChatEventAction::ForumTopicPinned {
-                name: topic_name("new_topic_info"),
-            },
+            "chatEventForumTopicPinned" => {
+                let pinned = v["new_topic_info"].is_object();
+                ChatEventAction::ForumTopicPinned {
+                    name: topic_name(if pinned {
+                        "new_topic_info"
+                    } else {
+                        "old_topic_info"
+                    }),
+                    pinned,
+                }
+            }
             other => ChatEventAction::Unsupported(other.to_owned()),
         }
     }
@@ -4028,6 +4052,16 @@ impl ChatEventAction {
             _ => None,
         }
     }
+}
+
+/// TDLib's JSON interface encodes `int64` fields as strings. Reading one as a
+/// number silently yields zero, which for an id or an ordering key is not a
+/// wrong value but a broken one.
+fn parse_int64(v: &Value) -> i64 {
+    v.as_str()
+        .and_then(|text| text.parse().ok())
+        .or_else(|| v.as_i64())
+        .unwrap_or(0)
 }
 
 /// An invite link's own name, falling back to the link itself — an unnamed
@@ -4169,6 +4203,10 @@ pub struct ForumTopic {
     pub unread_count: i64,
     pub unread_mention_count: i64,
     pub unread_reaction_count: i64,
+    /// Messages in the topic whose poll votes have not been read. Carried
+    /// because it is part of "unread": a topic whose only unread activity is
+    /// poll votes would otherwise read as empty and offer no way to clear it.
+    pub unread_poll_vote_count: i64,
     pub last_read_inbox_message_id: MessageId,
     /// `notification_settings.mute_for > 0`, the same reduction the chat row
     /// makes.
@@ -4184,15 +4222,12 @@ impl ForumTopic {
                 .get("last_message")
                 .filter(|m| m.is_object())
                 .map(Message::parse),
-            order: v["order"]
-                .as_str()
-                .and_then(|order| order.parse().ok())
-                .or_else(|| v["order"].as_i64())
-                .unwrap_or(0),
+            order: parse_int64(&v["order"]),
             is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
             unread_count: v["unread_count"].as_i64().unwrap_or(0),
             unread_mention_count: v["unread_mention_count"].as_i64().unwrap_or(0),
             unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
+            unread_poll_vote_count: v["unread_poll_vote_count"].as_i64().unwrap_or(0),
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
             is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
             draft: v
@@ -4215,4 +4250,113 @@ pub struct ForumTopicPage {
     pub next_offset_date: i64,
     pub next_offset_message_id: MessageId,
     pub next_offset_topic_id: ForumTopicId,
+}
+
+#[cfg(test)]
+mod forum_parsing_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_event_id_survives_tdlibs_string_encoding() {
+        // TDLib's JSON interface sends `int64` as a string. Reading it as a
+        // number left every event with id 0, and the log's cursor then asked
+        // for the newest page for ever.
+        let event = ChatEvent::parse(&json!({
+            "id": "7455000000000",
+            "date": 10,
+            "member_id": {"@type": "messageSenderUser", "user_id": 3},
+            "action": {"@type": "chatEventMemberJoined"},
+        }));
+        assert_eq!(event.id, 7_455_000_000_000);
+        // A number is still accepted, because nothing guarantees the encoding.
+        assert_eq!(
+            ChatEvent::parse(&json!({"id": 42, "action": {"@type": "chatEventMemberLeft"}})).id,
+            42
+        );
+    }
+
+    #[test]
+    fn an_unpin_event_is_not_read_as_a_pin() {
+        // TDLib leaves `new_topic_info` null for an unpin and names the old
+        // topic instead.
+        let pinned = ChatEventAction::parse(&json!({
+            "@type": "chatEventForumTopicPinned",
+            "new_topic_info": {"name": "Rules"},
+        }));
+        assert_eq!(
+            pinned,
+            ChatEventAction::ForumTopicPinned {
+                name: "Rules".to_owned(),
+                pinned: true,
+            }
+        );
+        let unpinned = ChatEventAction::parse(&json!({
+            "@type": "chatEventForumTopicPinned",
+            "old_topic_info": {"name": "Rules"},
+        }));
+        assert_eq!(
+            unpinned,
+            ChatEventAction::ForumTopicPinned {
+                name: "Rules".to_owned(),
+                pinned: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_forum_message_names_the_topic_it_belongs_to() {
+        // Without this the conversation cannot tell one topic's messages
+        // from another's, and every live message in the forum is appended to
+        // whichever topic is on screen.
+        let message = Message::parse(&json!({
+            "id": 5,
+            "chat_id": 9,
+            "topic_id": {"@type": "messageTopicForum", "forum_topic_id": 12},
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+        }));
+        assert_eq!(message.topic, Some(MessageTopic::Forum(12)));
+        assert_eq!(message.topic.unwrap().forum_topic_id(), Some(12));
+        assert_eq!(message.topic.unwrap().thread_id(), None);
+    }
+
+    #[test]
+    fn the_message_source_names_the_scope_being_read() {
+        // A wrong source does not fail — it marks the wrong history read.
+        assert_eq!(
+            MessageTopic::message_source(Some(MessageTopic::Forum(1))),
+            "messageSourceForumTopicHistory"
+        );
+        assert_eq!(
+            MessageTopic::message_source(Some(MessageTopic::Thread(1))),
+            "messageSourceMessageThreadHistory"
+        );
+        assert_eq!(
+            MessageTopic::message_source(None),
+            "messageSourceChatHistory"
+        );
+    }
+
+    #[test]
+    fn a_topics_unread_poll_votes_are_parsed() {
+        let topic = ForumTopic::parse(&json!({
+            "info": {"chat_id": 1, "forum_topic_id": 2, "name": "Polls"},
+            "order": "900",
+            "unread_poll_vote_count": 3,
+        }));
+        assert_eq!(topic.unread_poll_vote_count, 3);
+        // `order` is an int64 too, so it takes the same string encoding.
+        assert_eq!(topic.order, 900);
+    }
+
+    #[test]
+    fn a_tabbed_forum_is_recognised_from_the_supergroup() {
+        let group = Supergroup::parse(&json!({
+            "id": 5,
+            "is_forum": true,
+            "has_forum_tabs": true,
+        }));
+        assert!(group.is_forum);
+        assert!(group.has_forum_tabs);
+    }
 }

@@ -289,12 +289,24 @@ impl Discussion {
 }
 
 /// A forum topic the conversation is scoped to.
+///
+/// It carries more than the id because three things about a topic are not
+/// derivable from the chat: its own draft (the forum's is a different one),
+/// whether it is closed, and who created it — which together decide whether
+/// there is a message box at all.
 #[derive(Debug, Clone)]
 struct ForumTopicScope {
     topic: MessageTopic,
     /// Kept rather than looked up: the header reads it on every refresh, and
     /// the topic list that opened it already had it.
     name: String,
+    /// The topic's own draft. Falling back to the chat's would put the
+    /// forum-wide draft into a topic that has one of its own.
+    draft: Option<Draft>,
+    is_closed: bool,
+    /// Whether this account opened the topic. A closed topic accepts messages
+    /// only from a topic manager or its creator.
+    is_mine: bool,
 }
 
 #[derive(Debug, Default)]
@@ -850,15 +862,20 @@ impl ChatView {
     /// Opens a forum topic: the same conversation, scoped so that history,
     /// drafts, search, reads and every send kind name the topic. Dropping the
     /// scope would act on the whole forum.
-    pub fn open_topic(&self, chat_id: ChatId, topic_id: tg_core::types::ForumTopicId, name: &str) {
+    pub fn open_topic(&self, chat_id: ChatId, topic: &tg_core::types::ForumTopic) {
+        let my_id = self.inner.session.store.my_id();
         open_scope(
             &self.inner,
             chat_id,
             None,
             None,
             Some(ForumTopicScope {
-                topic: MessageTopic::Forum(topic_id),
-                name: name.to_owned(),
+                topic: MessageTopic::Forum(topic.info.id),
+                name: tg_summary::topic_row_label(topic),
+                draft: topic.draft.clone(),
+                is_closed: topic.info.is_closed,
+                is_mine: topic.info.creator_id == Some(tg_core::types::MessageSender::User(my_id))
+                    && my_id != 0,
             }),
         );
     }
@@ -1209,6 +1226,19 @@ fn discussion_join_action(inner: &Rc<Inner>) -> Option<DiscussionJoin> {
 }
 
 fn scope_send_rights(inner: &Rc<Inner>, chat: &Chat) -> SendRights {
+    // A closed topic takes messages only from a topic manager or the person
+    // who opened it (`forumTopicInfo.is_closed`). Offering a message box to
+    // anybody else is offering a send that the server will refuse.
+    if let Some(scope) = inner.forum_topic.borrow().as_ref() {
+        let status = inner
+            .session
+            .store
+            .member_status(chat)
+            .unwrap_or(tg_core::types::ChatMemberStatus::Member);
+        if scope.is_closed && !scope.is_mine && !tg_core::topics::manages_topics(status) {
+            return SendRights::default();
+        }
+    }
     if inner.discussion.borrow().is_none() {
         return inner.session.store.send_rights(chat.id);
     }
@@ -1670,7 +1700,12 @@ fn open_scope(
     // Draft restore before focus, so the announcement follows focus text.
     let draft = match inner.discussion.borrow().as_ref() {
         Some(discussion) => discussion.draft.clone(),
-        None => chat.draft.clone(),
+        // A topic's draft, never the forum's: they are different drafts and
+        // TDLib keeps them apart.
+        None => match inner.forum_topic.borrow().as_ref() {
+            Some(scope) => scope.draft.clone(),
+            None => chat.draft.clone(),
+        },
     };
     apply_draft_to_ui(inner, draft.as_ref(), false);
 
@@ -2067,12 +2102,17 @@ fn is_discussion_source(inner: &Rc<Inner>, chat_id: ChatId, message_id: MessageI
         })
 }
 
+/// Whether a live message belongs to what is on screen.
+///
+/// Asked against `current_topic`, which covers both scopes: a forum's
+/// `updateNewMessage` arrives for every topic in the chat, so checking only
+/// the discussion scope would append other topics' messages to the one being
+/// read.
 fn message_belongs_to_scope(inner: &Rc<Inner>, message: &Message) -> bool {
-    inner
-        .discussion
-        .borrow()
-        .as_ref()
-        .is_none_or(|discussion| message.topic == Some(discussion.topic))
+    match current_topic(inner) {
+        Some(topic) => message.topic == Some(topic),
+        None => true,
+    }
 }
 
 fn on_new_message(inner: &Rc<Inner>, id: MessageId) {

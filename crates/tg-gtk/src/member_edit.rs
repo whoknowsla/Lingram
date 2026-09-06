@@ -123,10 +123,15 @@ fn build_admin_editor(
     content.append(&subtitle);
 
     let rights = moderation::applicable_rights(&facts.kind, facts.is_forum);
+    // Capped by what this account itself holds: TDLib accepts only a subset
+    // of the actor's own privileges and rejects the *whole* promotion
+    // otherwise. Making a check box insensitive is not enough — a disabled
+    // box that is still ticked is still sent.
     let draft = Rc::new(RefCell::new(moderation::initial_promotion_rights(
         &facts.kind,
         facts.is_forum,
         status,
+        facts.my_status.rights(),
     )));
     // What this account itself holds caps what it may hand out; the server
     // enforces it either way, and a check box that cannot be ticked is worth
@@ -613,13 +618,23 @@ fn build_restriction_editor(
         content.append(&check);
     }
 
+    // An existing expiry is offered as "leave unchanged" and preselected.
+    // Without it, reopening the editor on a temporary restriction and
+    // pressing Save would silently make it permanent: every other entry is a
+    // fresh deadline measured from now.
+    let existing_until = moderation::restriction_until(status);
+    let durations = RestrictionDuration::options(existing_until);
     let duration_label = gtk::Label::builder().label("Until").xalign(0.0).build();
-    let duration_names: Vec<&str> = RestrictionDuration::ALL
+    let duration_names: Vec<&str> = durations
         .iter()
         .map(|duration| tg_summary::restriction_duration_label(*duration))
         .collect();
     let duration = gtk::DropDown::from_strings(&duration_names);
-    duration.set_selected(RestrictionDuration::ALL.len() as u32 - 1);
+    duration.set_selected(if existing_until > 0 {
+        0
+    } else {
+        durations.len() as u32 - 1
+    });
     duration.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
         duration_label.upcast_ref()
     ])]);
@@ -668,16 +683,25 @@ fn build_restriction_editor(
         let status_label = status_label.clone();
         let draft = Rc::clone(&draft);
         let duration = duration.clone();
+        let durations = durations.clone();
         let facts = facts.clone();
         let member = member.clone();
         move |save| {
             let chosen = *draft.borrow();
-            let picked = RestrictionDuration::ALL
+            let picked = durations
                 .get(duration.selected() as usize)
                 .copied()
                 .unwrap_or(RestrictionDuration::Forever);
-            let until = picked.until(now_unix());
-            let new_status = moderation::restriction_status(facts.permissions, chosen, until);
+            let until = picked.until(now_unix(), existing_until);
+            // Membership is read back from their current status, never
+            // assumed: writing `true` for a restricted non-member would
+            // silently add them to the group.
+            let new_status = moderation::restriction_status(
+                facts.permissions,
+                chosen,
+                until,
+                moderation::restriction_is_member(status),
+            );
             save.set_sensitive(false);
             status_label.set_label("Saving\u{2026}");
             let session = Arc::clone(&session);

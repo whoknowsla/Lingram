@@ -1687,6 +1687,67 @@ artifacts.
       it as an administrator-only action would take a control away from the
       person who opened the topic.
 
+74. **TDLib's JSON interface sends `int64` as a *string*, and a "null means
+    all" field is not the same as an all-false object.** Two review findings,
+    one root: a request or a parse that looks right and silently returns
+    nothing.
+
+    `chatEvent.id` and `forumTopic.order` are `int64`, so `as_i64()` yields
+    `None` and the value becomes 0. For an ordering key that is a wrong sort;
+    for an *id* it is a broken cursor — every "Load older actions" asked for
+    the newest page again. `types::parse_int64` accepts both encodings, and
+    every new int64 field goes through it.
+
+    `getChatEventLog.filters` documents "pass **null** to get chat events of
+    all types". An all-false `chatEventLogFilters` is the opposite request —
+    it asks for none of them — so the unfiltered log came back empty. The
+    filter is an `Option` now, and "everything" is `None` rather than a
+    default-constructed object. The lesson generalises: an optional TDLib
+    object whose absence means *all* must be modelled as absent, never as a
+    zeroed value.
+
+75. **Every whole-object write has the same trap, and topics found a third
+    one.** `setChatPermissions`, `setChatMemberStatus` and now
+    `setForumTopicNotificationSettings` all replace the object entirely.
+    Muting a topic by sending two of `chatNotificationSettings`' sixteen
+    fields answered "no" to sound, previews, story notifications and
+    pinned/mention behaviour at the same time. The fix is the rule, not the
+    patch: **read the current object back and change the fields you mean**,
+    which `set_forum_topic_muted` does by editing the JSON it just fetched —
+    no modelling of fields this client never reads, and nothing silently
+    cleared.
+
+    Two more from the same family, both in moderation:
+
+    - **A promotion starts from what the *actor* holds**, intersected. TDLib
+      accepts only a subset of the promoting account's own privileges and
+      rejects the whole request otherwise. Making a check box insensitive is
+      not enough — a disabled box that is still ticked is still sent.
+    - **A restriction round-trips its membership and its expiry.** Writing
+      `is_member: true` unconditionally silently adds a restricted non-member
+      back to the group, and defaulting the duration chooser to *Forever*
+      turned any re-saved temporary restriction permanent. The chooser gains
+      a "leave unchanged" entry, offered only when there is an expiry to
+      keep, and it is then the default.
+
+76. **A list that reloads must invalidate what is already in flight, before
+    it decides it is busy.** The topic list, the member list and the event log
+    each bumped their generation *after* an early return on `loading`, so a
+    request already in the air stayed "current" and its answer repopulated a
+    list the user had left — the members of the previous filter under the new
+    chooser value, or the previous query's events. The generation now moves
+    first, unconditionally, and a load asked for while another is in flight is
+    remembered and started when that one lands (it cannot be cancelled).
+    Generation-stamping is only half of the pattern; this is the other half.
+
+    Two keyboard rules the same review caught, both in the topic list.
+    **Paging keeps the reading position**: the "Load more" row the user
+    activated is removed, so an unconditional `focus_list` threw them back to
+    the first topic after every page; focus goes to the first row of the new
+    page instead. And **the list is bounded**, like the Members and Recent
+    actions surfaces, so the AT-SPI tree stays a size a screen reader can
+    cross.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
@@ -1790,7 +1851,9 @@ history parsing ever shows up somewhere that matters.
   touch" instead. `setPinnedForumTopics` (reordering the pinned ones) and
   `getForumTopicLink` have no surface. `has_forum_tabs` is never requested:
   tabs are a visual arrangement of the same topics and this client renders a
-  list either way.
+  list either way — but `supergroup.has_forum_tabs` *is* read, because TDLib
+  computes `view_as_topics` as `is_forum && !is_forum_tabs`, so a tabbed forum
+  would otherwise open flat with its topics unreachable.
 - Blocking gaps: the blocked list in Settings > Privacy lists and unblocks but
   cannot add someone (Unigram's `SettingsBlockedChatsViewModel.Block` picks
   them from a chat picker), a group's message sender cannot be blocked from

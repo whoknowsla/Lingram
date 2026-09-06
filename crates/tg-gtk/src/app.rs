@@ -679,7 +679,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     sidebar_box.append(&sidebar_stack);
 
     /// Opens a chat, optionally scoped to one of its forum topics.
-    type OpenScoped = Rc<dyn Fn(tg_core::types::ChatId, Option<(i64, String)>)>;
+    type OpenScoped = Rc<dyn Fn(tg_core::types::ChatId, Option<tg_core::types::ForumTopic>)>;
 
     let conversation_page = adw::NavigationPage::new(&chat_view.root, "Conversation");
     // A forum supergroup has no single history, so opening one opens its
@@ -767,7 +767,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 conversation_window.present();
             }
             match topic {
-                Some((topic_id, name)) => chat_view.open_topic(chat_id, topic_id, &name),
+                Some(topic) => chat_view.open_topic(chat_id, &topic),
                 None => chat_view.open(chat_id),
             }
         }
@@ -779,6 +779,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let session = Arc::clone(session);
         let open_scoped = Rc::clone(&open_scoped);
         let split_weak = split_weak.clone();
+        let closing_view = Rc::clone(&chat_view);
         move |chat_id| {
             // A forum shows its topics, whichever host the conversation
             // itself uses: the list is a step *before* the conversation, not
@@ -787,6 +788,14 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 let Some(split) = split_weak.upgrade() else {
                     return;
                 };
+                // Close whatever conversation is open first. Swapping the
+                // page alone leaves `ChatView` holding the old chat and
+                // TDLib's `openChat` for it, so its notifications go on being
+                // suppressed as if it were still on screen — and in split
+                // view its window would still be showing it.
+                if closing_view.is_open() {
+                    closing_view.close();
+                }
                 split.set_content(Some(&topics_page));
                 split.set_show_content(true);
                 topics.open(chat_id);
@@ -797,8 +806,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     });
     {
         let open_scoped = Rc::clone(&open_scoped);
-        topics.connect_open(move |chat_id, topic_id, name| {
-            open_scoped(chat_id, Some((topic_id, name)));
+        topics.connect_open(move |chat_id, topic| {
+            open_scoped(chat_id, Some(topic));
         });
     }
     {

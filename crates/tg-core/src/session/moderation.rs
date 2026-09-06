@@ -240,13 +240,18 @@ impl Session {
     /// every page after it — TDLib pages this log by id rather than by
     /// offset, so a log that grows while it is being read does not skip or
     /// repeat entries.
+    ///
+    /// `filters` is an `Option` because the schema says "pass **null** to get
+    /// chat events of all types". An all-false `chatEventLogFilters` is not
+    /// the same request: it asks for none of them, and the log comes back
+    /// empty.
     pub async fn chat_event_log(
         &self,
         chat_id: ChatId,
         query: &str,
         from_event_id: i64,
         limit: i64,
-        filters: ChatEventLogFilters,
+        filters: Option<ChatEventLogFilters>,
         user_ids: &[UserId],
     ) -> TdResult<Vec<ChatEvent>> {
         let raw = self
@@ -257,7 +262,7 @@ impl Session {
                 "query": query,
                 "from_event_id": from_event_id,
                 "limit": limit.clamp(1, 100),
-                "filters": filters.to_json(),
+                "filters": filters.map(ChatEventLogFilters::to_json),
                 "user_ids": user_ids,
             }))
             .await?;

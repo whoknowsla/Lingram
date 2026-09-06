@@ -358,10 +358,11 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             sign_messages: false,
             invite_link: rights.can_invite_users,
             delete: creator,
-            // A basic group holds neither setting, but offering them is what
-            // makes the upgrade happen — the same reason its history and
-            // username rows exist.
-            moderation: rights.can_restrict_members,
+            // Absent, not offered-and-ignored. A basic group holds neither
+            // setting, and unlike the history and username rows these do not
+            // *cause* the upgrade — so a control here would take a slow-mode
+            // value, plan nothing, and report that nothing changed.
+            moderation: false,
             // A basic group is not a supergroup, and Telegram does not offer
             // the conversion in one step.
             topics: false,
@@ -605,19 +606,15 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
             draft.has_protected_content,
         ));
     }
-    // Both of these are supergroup settings, so they follow the upgrade for
-    // the same reason the username does: a basic group has nowhere to put
-    // them.
-    if sections.moderation
-        && draft.slow_mode_delay != state.slow_mode_delay
-        && (!state.is_basic_group() || upgrading)
-    {
+    // Supergroup settings, and `sections.moderation` is already false for a
+    // basic group, so there is no case here where the write would be planned
+    // against a chat that cannot hold it.
+    if sections.moderation && draft.slow_mode_delay != state.slow_mode_delay {
         changes.push(ChatEditChange::SlowModeDelay(draft.slow_mode_delay));
     }
     if sections.moderation
         && state.can_toggle_aggressive_anti_spam
         && draft.has_aggressive_anti_spam_enabled != state.has_aggressive_anti_spam_enabled
-        && (!state.is_basic_group() || upgrading)
     {
         changes.push(ChatEditChange::AggressiveAntiSpam(
             draft.has_aggressive_anti_spam_enabled,
@@ -989,27 +986,17 @@ mod moderation_section_tests {
     }
 
     #[test]
-    fn a_basic_group_becomes_a_supergroup_before_either_setting_is_written() {
+    fn a_basic_group_is_offered_neither_setting_at_all() {
+        // Unlike the history and username rows, neither of these *causes*
+        // the upgrade — so offering them here would take a slow-mode value,
+        // plan nothing, and report that nothing changed. Absent is the
+        // honest answer.
         let mut state = group();
         state.kind = ChatKind::BasicGroup;
+        assert!(!edit_sections(&state).moderation);
+
         let mut draft = ChatEditDraft::from_state(&state);
         draft.slow_mode_delay = 60;
-        // Nothing to upgrade *for* on its own: slow mode alone does not force
-        // the upgrade, because Unigram's upgrade triggers are the username
-        // and the history choice. The write is therefore skipped rather than
-        // sent to a chat that cannot hold it.
         assert!(plan(&state, &draft).is_empty());
-
-        draft.is_all_history_available = !state.is_all_history_available;
-        let changes = plan(&state, &draft);
-        let upgrade = changes
-            .iter()
-            .position(|change| *change == ChatEditChange::UpgradeToSupergroup)
-            .expect("the upgrade is planned");
-        let slow = changes
-            .iter()
-            .position(|change| *change == ChatEditChange::SlowModeDelay(60))
-            .expect("slow mode is planned");
-        assert!(upgrade < slow);
     }
 }

@@ -41,8 +41,12 @@ use crate::{focus, menu};
 
 /// How many topics one request asks for.
 const PAGE: i64 = 40;
+/// The most rows this list will ever hold, matching the Members and Recent
+/// actions surfaces: a bounded accessibility tree is a requirement here, not
+/// a nicety.
+const MAX_ROWS: usize = 500;
 
-type TopicHandler = Rc<dyn Fn(ChatId, ForumTopicId, String)>;
+type TopicHandler = Rc<dyn Fn(ChatId, ForumTopic)>;
 type CloseHandler = Rc<dyn Fn()>;
 
 pub struct Topics {
@@ -68,6 +72,11 @@ struct Controller {
     offset: Cell<ForumTopicOffset>,
     exhausted: Cell<bool>,
     loading: Cell<bool>,
+    /// A load asked for while another was in flight; the one in the air
+    /// starts it when it lands, because it cannot be cancelled.
+    pending: Cell<bool>,
+    /// `forumTopics.total_count`, so the status can say "40 of 200".
+    total: Cell<i64>,
     /// Stamped on every load, so an answer for a chat or a query the user has
     /// left is dropped rather than drawn.
     generation: Cell<u64>,
@@ -78,8 +87,11 @@ struct Controller {
 }
 
 impl Topics {
-    /// Called when a topic is chosen: the shell swaps the conversation in.
-    pub fn connect_open(&self, handler: impl Fn(ChatId, ForumTopicId, String) + 'static) {
+    /// Called when a topic is chosen. The *whole* topic is handed over, not
+    /// its id and label: the conversation needs its draft, whether it is
+    /// closed, and who created it, and re-fetching them would be a request
+    /// for something the list already had.
+    pub fn connect_open(&self, handler: impl Fn(ChatId, ForumTopic) + 'static) {
         *self.controller.on_open.borrow_mut() = Some(Rc::new(handler));
     }
 
@@ -178,6 +190,8 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         offset: Cell::new(ForumTopicOffset::default()),
         exhausted: Cell::new(false),
         loading: Cell::new(false),
+        pending: Cell::new(false),
+        total: Cell::new(0),
         generation: Cell::new(0),
         events_task: RefCell::new(None),
         on_open: RefCell::new(None),
@@ -227,6 +241,18 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
 }
 
 impl Controller {
+    /// Whether this account may manage topics here. It decides the menu and,
+    /// with it, whether a hidden General topic is still listed — its row
+    /// carries the only Unhide there is.
+    fn manages_topics(&self) -> bool {
+        self.session
+            .store
+            .chat(self.chat_id.get())
+            .and_then(|chat| self.session.store.member_status(&chat))
+            .map(topics::manages_topics)
+            .unwrap_or(false)
+    }
+
     fn open(controller: &Rc<Controller>, chat_id: ChatId) {
         if controller.chat_id.replace(chat_id) == chat_id && !controller.rows.borrow().is_empty() {
             focus::focus_list(&controller.list);
@@ -280,9 +306,20 @@ impl Controller {
                     SemanticEvent::TopicUpdated { topic_id, .. } => {
                         Self::refresh_topic(&controller, topic_id).await;
                     }
-                    // The chat itself changed: its title is this list's
-                    // heading, and turning topics off closes the surface.
                     SemanticEvent::ChatUpdated { .. } => {
+                        // Turning topics off — here or on another device —
+                        // leaves this list acting on a chat that no longer
+                        // has one, so the surface goes rather than lingering.
+                        if !controller.session.shows_topics(chat_id) {
+                            let handler = controller.on_close.borrow().clone();
+                            if let Some(handler) = handler {
+                                controller
+                                    .announcer
+                                    .announce(Class::Urgent, "This group no longer uses topics");
+                                handler();
+                            }
+                            return;
+                        }
                         if let Some(chat) = controller.session.store.chat(chat_id) {
                             if !chat.title.trim().is_empty() {
                                 controller.heading.set_label(&chat.title);
@@ -310,7 +347,7 @@ impl Controller {
         if controller.chat_id.get() != chat_id {
             return;
         }
-        if !topics::is_listed(&topic) {
+        if !topics::is_listed(&topic, controller.manages_topics()) {
             Self::remove_topic(controller, topic_id);
             return;
         }
@@ -352,6 +389,7 @@ impl Controller {
     fn reload(controller: &Rc<Controller>) {
         controller.offset.set(ForumTopicOffset::default());
         controller.exhausted.set(false);
+        controller.total.set(0);
         controller.rows.borrow_mut().clear();
         controller.more_row.replace(None);
         while let Some(row) = controller.list.first_child() {
@@ -363,12 +401,20 @@ impl Controller {
 
     fn load(controller: &Rc<Controller>) {
         let chat_id = controller.chat_id.get();
-        if chat_id == 0 || controller.exhausted.get() || controller.loading.replace(true) {
-            controller.loading.set(false);
-            return;
-        }
+        // The generation moves *first*, so a request already in flight is
+        // stale from this moment. Bumping it after the busy check would leave
+        // the old one current, and its answer would repopulate the list for a
+        // query — or a whole forum — the user has left.
         let generation = controller.generation.get() + 1;
         controller.generation.set(generation);
+        if chat_id == 0 || controller.exhausted.get() {
+            return;
+        }
+        if controller.loading.get() {
+            controller.pending.set(true);
+            return;
+        }
+        controller.loading.set(true);
         let query = controller.search.text().to_string();
         let offset = controller.offset.get();
         let controller = Rc::clone(controller);
@@ -377,10 +423,14 @@ impl Controller {
                 .session
                 .forum_topics(chat_id, &query, offset, PAGE)
                 .await;
+            controller.loading.set(false);
             if controller.generation.get() != generation || controller.chat_id.get() != chat_id {
+                if controller.pending.replace(false) {
+                    Self::load(&controller);
+                }
                 return;
             }
-            controller.loading.set(false);
+            controller.pending.set(false);
             let page = match result {
                 Ok(page) => page,
                 Err(error) => {
@@ -397,16 +447,32 @@ impl Controller {
                 controller.list.remove(&row);
                 controller.rows.borrow_mut().pop();
             }
-            let mut topics: Vec<ForumTopic> =
-                page.topics.into_iter().filter(topics::is_listed).collect();
+            // A hidden General topic stays for someone who can manage topics:
+            // its row carries the only Unhide there is.
+            let manages = controller.manages_topics();
+            let mut topics: Vec<ForumTopic> = page
+                .topics
+                .into_iter()
+                .filter(|topic| topics::is_listed(topic, manages))
+                .collect();
             topics::sort(&mut topics);
+            // Where the first of this page lands, so focus can continue there
+            // rather than being thrown back to the top of the list.
+            let first_new = controller.rows.borrow().len() as i32;
+            let had_rows = first_new > 0;
             for topic in &topics {
                 append_row(&controller.list, &tg_summary::topic_row_label(topic));
                 controller.rows.borrow_mut().push(Some(topic.clone()));
             }
+            controller.total.set(page.total_count);
             // TDLib pages this by a three-part cursor and signals the end by
             // returning nothing, not by a flag.
+            let capped = controller.rows.borrow().len() >= MAX_ROWS;
             if topics.is_empty() {
+                controller.exhausted.set(true);
+            } else if capped {
+                // Bounded like the other paged lists here, so the GTK and
+                // AT-SPI trees stay a size a screen reader can cross.
                 controller.exhausted.set(true);
             } else {
                 controller.offset.set(ForumTopicOffset {
@@ -419,7 +485,21 @@ impl Controller {
                 controller.rows.borrow_mut().push(None);
             }
             Self::set_summary(&controller);
-            focus::focus_list(&controller.list);
+            // Continue where the reading was: the "Load more" row the user
+            // activated has just been removed, and an unconditional
+            // `focus_list` would send them back to the first topic after
+            // every page.
+            match had_rows
+                .then(|| controller.list.row_at_index(first_new))
+                .flatten()
+            {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => {
+                    focus::focus_list(&controller.list);
+                }
+            }
         });
     }
 
@@ -433,8 +513,11 @@ impl Controller {
         let searching = !controller.search.text().is_empty();
         controller.status.set_label(&tg_summary::topic_list_summary(
             shown,
-            shown as i64,
+            // The server's own total, not the number drawn: a forum with more
+            // than one page would otherwise claim to be as big as its first.
+            controller.total.get(),
             searching,
+            controller.exhausted.get() && controller.total.get() > shown as i64,
         ));
     }
 
@@ -445,6 +528,8 @@ impl Controller {
             .store
             .chat(chat_id)
             .map(|chat| {
+                // The member's *effective* status, which for a restricted
+                // member is their own permission rather than the chat's.
                 let status = controller
                     .session
                     .store
@@ -462,11 +547,7 @@ impl Controller {
             Some(topic) => {
                 let handler = controller.on_open.borrow().clone();
                 if let Some(handler) = handler {
-                    handler(
-                        controller.chat_id.get(),
-                        topic.info.id,
-                        tg_summary::topic_row_label(&topic),
-                    );
+                    handler(controller.chat_id.get(), topic);
                 }
             }
             None => Self::load(controller),
@@ -567,11 +648,7 @@ impl Controller {
             TopicAction::Open => {
                 let handler = controller.on_open.borrow().clone();
                 if let Some(handler) = handler {
-                    handler(
-                        controller.chat_id.get(),
-                        topic.info.id,
-                        tg_summary::topic_row_label(topic),
-                    );
+                    handler(controller.chat_id.get(), topic.clone());
                 }
             }
             TopicAction::Edit => Self::present_editor(controller, Some(topic.clone())),

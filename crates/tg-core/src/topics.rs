@@ -34,12 +34,22 @@ pub const TOPIC_COLORS: [i64; 6] = [
 
 /// Whether this chat is a forum whose topic list should be shown.
 ///
-/// Both halves are needed and they mean different things: `is_forum` is what
-/// the chat *is*, `view_as_topics` is how it is meant to be read. TDLib keeps
-/// them apart because a forum can be read as one flat history, and this
-/// client honours that rather than forcing the list on.
-pub fn shows_topics(kind: &ChatKind, is_forum: bool, view_as_topics: bool) -> bool {
-    matches!(kind, ChatKind::Supergroup { is_channel: false }) && is_forum && view_as_topics
+/// `view_as_topics` alone is not the answer, and reading it that way hides a
+/// whole class of forum. TDLib computes it as
+/// `!view_as_messages && is_forum && !is_forum_tabs`
+/// (`MessagesManager.cpp:29674`), so a forum that presents its topics as
+/// *tabs* reports `view_as_topics == false` — and treating that as "read it
+/// flat" would leave every topic but one unreachable. Tabs and a list are two
+/// presentations of the same thing, and this client renders a list either way.
+pub fn shows_topics(
+    kind: &ChatKind,
+    is_forum: bool,
+    has_forum_tabs: bool,
+    view_as_topics: bool,
+) -> bool {
+    matches!(kind, ChatKind::Supergroup { is_channel: false })
+        && is_forum
+        && (view_as_topics || has_forum_tabs)
 }
 
 /// Whether this account may create topics here.
@@ -49,10 +59,23 @@ pub fn shows_topics(kind: &ChatKind, is_forum: bool, view_as_topics: bool) -> bo
 /// — which is why the chat permission is a parameter rather than an
 /// assumption.
 pub fn can_create_topic(status: ChatMemberStatus, members_can_create_topics: bool) -> bool {
-    if status.is_privileged() {
-        return status.rights().can_manage_topics;
+    match status {
+        ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
+            status.rights().can_manage_topics
+        }
+        // A restricted member carries their *own* permissions — that is what
+        // restricting them means — so the chat's default says nothing about
+        // them, and `createForumTopic` would refuse.
+        ChatMemberStatus::Restricted {
+            is_member,
+            permissions,
+            ..
+        } => is_member && permissions.can_create_topics,
+        // Somebody who is not in the chat cannot open a topic in it, whatever
+        // the chat allows its members.
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => false,
+        ChatMemberStatus::Member => members_can_create_topics,
     }
-    members_can_create_topics
 }
 
 /// What a topic's context menu may offer.
@@ -139,7 +162,7 @@ impl TopicContext {
     }
 
     fn manages_topics(&self) -> bool {
-        self.my_status.is_privileged() && self.my_status.rights().can_manage_topics
+        manages_topics(self.my_status)
     }
 
     /// Editing, closing and reopening: the administrator right, or one's own
@@ -220,15 +243,27 @@ pub fn sort(topics: &mut [ForumTopic]) {
 
 /// Whether a topic has anything unread at all.
 pub fn is_unread(topic: &ForumTopic) -> bool {
-    topic.unread_count > 0 || topic.unread_mention_count > 0 || topic.unread_reaction_count > 0
+    topic.unread_count > 0
+        || topic.unread_mention_count > 0
+        || topic.unread_reaction_count > 0
+        || topic.unread_poll_vote_count > 0
 }
 
-/// A hidden General topic is not shown in the list at all, which is what
-/// hiding it means. Every other topic stays visible whatever its state —
-/// a *closed* topic can still be read, and dropping it would lose the
-/// history.
-pub fn is_listed(topic: &ForumTopic) -> bool {
-    !(topic.info.is_general && topic.info.is_hidden)
+/// Whether a topic belongs in the list.
+///
+/// A hidden General topic is not shown to ordinary members, which is what
+/// hiding it means. It *is* shown to someone who can manage topics, because
+/// its row carries the only Unhide there is — dropping it would make the
+/// hiding irreversible from this client. Every other topic stays visible
+/// whatever its state: a closed topic can still be read.
+pub fn is_listed(topic: &ForumTopic, manages_topics: bool) -> bool {
+    !(topic.info.is_general && topic.info.is_hidden) || manages_topics
+}
+
+/// Whether this account may manage topics here, which is what decides both
+/// the hidden General row and most of the menu.
+pub fn manages_topics(status: ChatMemberStatus) -> bool {
+    status.is_privileged() && status.rights().can_manage_topics
 }
 
 /// What is wrong with a topic name, if anything. TDLib takes 1-128
@@ -254,7 +289,9 @@ pub fn topic_name_problem(name: &str) -> Option<TopicNameProblem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ChatAdministratorRights, ForumTopicIcon, ForumTopicId, ForumTopicInfo};
+    use crate::types::{
+        ChatAdministratorRights, ChatPermissions, ForumTopicIcon, ForumTopicId, ForumTopicInfo,
+    };
 
     const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
     const ME: UserId = 1;
@@ -310,6 +347,7 @@ mod tests {
             unread_count: 0,
             unread_mention_count: 0,
             unread_reaction_count: 0,
+            unread_poll_vote_count: 0,
             last_read_inbox_message_id: 0,
             is_muted: false,
             draft: None,
@@ -317,16 +355,69 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_list_needs_a_forum_group_that_is_meant_to_be_read_as_one() {
-        assert!(shows_topics(&GROUP, true, true));
-        assert!(!shows_topics(&GROUP, true, false));
-        assert!(!shows_topics(&GROUP, false, true));
+    fn a_topic_list_needs_a_forum_group() {
+        assert!(shows_topics(&GROUP, true, false, true));
+        assert!(!shows_topics(&GROUP, false, false, true));
         assert!(!shows_topics(
             &ChatKind::Supergroup { is_channel: true },
             true,
+            false,
             true
         ));
-        assert!(!shows_topics(&ChatKind::BasicGroup, true, true));
+        assert!(!shows_topics(&ChatKind::BasicGroup, true, false, true));
+    }
+
+    #[test]
+    fn a_tabbed_forum_still_shows_its_topics() {
+        // TDLib computes view_as_topics as `is_forum && !is_forum_tabs`
+        // (MessagesManager.cpp:29674), so a tabbed forum reports false there.
+        // Reading that as "show it flat" would leave every topic but one
+        // unreachable — tabs and a list are two presentations of one thing.
+        assert!(shows_topics(&GROUP, true, true, false));
+        // A forum the user has chosen to read as one history stays flat.
+        assert!(!shows_topics(&GROUP, true, false, false));
+    }
+
+    #[test]
+    fn only_somebody_who_can_manage_topics_still_sees_a_hidden_general() {
+        let mut general = topic(1, 0, false);
+        general.info.is_general = true;
+        general.info.is_hidden = true;
+        // Its row carries the only Unhide there is, so hiding General must
+        // not make itself irreversible.
+        assert!(is_listed(&general, true));
+        assert!(!is_listed(&general, false));
+    }
+
+    #[test]
+    fn creating_a_topic_needs_the_members_own_permission() {
+        let restricted = |can_create_topics| ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: ChatPermissions {
+                can_create_topics,
+                ..ChatPermissions::default()
+            },
+        };
+        // The chat's default says nothing about a restricted member.
+        assert!(!can_create_topic(restricted(false), true));
+        assert!(can_create_topic(restricted(true), false));
+        // Somebody who is not in the chat cannot open a topic in it.
+        assert!(!can_create_topic(ChatMemberStatus::Left, true));
+        assert!(!can_create_topic(
+            ChatMemberStatus::Banned {
+                banned_until_date: 0
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn unread_poll_votes_count_as_unread() {
+        let mut quiet = topic(1, 0, false);
+        assert!(!is_unread(&quiet));
+        quiet.unread_poll_vote_count = 1;
+        assert!(is_unread(&quiet));
     }
 
     #[test]
@@ -419,15 +510,15 @@ mod tests {
     fn only_a_hidden_general_topic_drops_out_of_the_list() {
         let mut general = topic(1, 0, false);
         general.info.is_general = true;
-        assert!(is_listed(&general));
+        assert!(is_listed(&general, false));
         general.info.is_hidden = true;
-        assert!(!is_listed(&general));
+        assert!(!is_listed(&general, false));
 
         // A closed topic stays: it can still be read, and dropping it would
         // lose the history.
         let mut closed = topic(2, 0, false);
         closed.info.is_closed = true;
-        assert!(is_listed(&closed));
+        assert!(is_listed(&closed, false));
     }
 
     #[test]

@@ -143,9 +143,10 @@ struct Controller {
     search: gtk::SearchEntry,
     rows: RefCell<Vec<Row>>,
     more_row: RefCell<Option<gtk::ListBoxRow>>,
-    /// Every kind, which TDLib reads as "all of them" — its filter object is
-    /// all-false by default and that means unfiltered.
-    filters: Cell<ChatEventLogFilters>,
+    /// Which kinds to show, or `None` for every kind. TDLib wants **null**
+    /// for "all types"; an all-false filter object asks for none of them and
+    /// comes back empty, which is not the same request at all.
+    filters: Cell<Option<ChatEventLogFilters>>,
     /// Whose actions to show; empty means everyone's.
     user_ids: RefCell<Vec<UserId>>,
     /// The id the next page starts from; 0 for the first.
@@ -153,6 +154,9 @@ struct Controller {
     shown: Cell<usize>,
     exhausted: Cell<bool>,
     loading: Cell<bool>,
+    /// A load asked for while another was in flight. The one in the air
+    /// cannot be cancelled, so it starts this one when it lands.
+    pending: Cell<bool>,
     generation: Cell<u64>,
 }
 
@@ -259,12 +263,13 @@ pub fn present(
         search: search.clone(),
         rows: RefCell::new(Vec::new()),
         more_row: RefCell::new(None),
-        filters: Cell::new(ChatEventLogFilters::default()),
+        filters: Cell::new(None),
         user_ids: RefCell::new(Vec::new()),
         from_event_id: Cell::new(0),
         shown: Cell::new(0),
         exhausted: Cell::new(false),
         loading: Cell::new(false),
+        pending: Cell::new(false),
         generation: Cell::new(0),
     });
 
@@ -334,12 +339,22 @@ fn reload(controller: &Rc<Controller>) {
 }
 
 fn load(controller: &Rc<Controller>) {
-    if controller.loading.replace(true) || controller.exhausted.get() {
-        controller.loading.set(false);
-        return;
-    }
+    // The generation moves *first*, so a request already in flight is stale
+    // from this moment. Bumping it after the busy check below would leave the
+    // old request current, and its answer would repopulate the list with
+    // results for a query or filter the user has left.
     let generation = controller.generation.get() + 1;
     controller.generation.set(generation);
+    if controller.exhausted.get() {
+        return;
+    }
+    if controller.loading.get() {
+        // Something is already in the air. Its answer is stale now, and it
+        // starts the replacement itself when it lands.
+        controller.pending.set(true);
+        return;
+    }
+    controller.loading.set(true);
     let query = controller.search.text().to_string();
     let from = controller.from_event_id.get();
     let filters = controller.filters.get();
@@ -350,12 +365,16 @@ fn load(controller: &Rc<Controller>) {
             .session
             .chat_event_log(controller.chat_id, &query, from, PAGE, filters, &user_ids)
             .await;
+        controller.loading.set(false);
         // The query or the filters moved on while this was in flight: this
         // answer describes a log nobody is looking at.
         if controller.generation.get() != generation {
+            if controller.pending.replace(false) {
+                load(&controller);
+            }
             return;
         }
-        controller.loading.set(false);
+        controller.pending.set(false);
         let events = match result {
             Ok(events) => events,
             Err(error) => {
@@ -378,6 +397,9 @@ fn load(controller: &Rc<Controller>) {
         // of fifty events from three administrators is three lookups.
         let names = resolve_names(&controller, &events).await;
         if controller.generation.get() != generation {
+            if controller.pending.replace(false) {
+                load(&controller);
+            }
             return;
         }
         for event in &events {
@@ -407,7 +429,7 @@ fn load(controller: &Rc<Controller>) {
 fn summary(controller: &Rc<Controller>, capped: bool) -> String {
     let shown = controller.shown.get();
     let filtered = !controller.search.text().is_empty()
-        || controller.filters.get() != ChatEventLogFilters::default()
+        || controller.filters.get().is_some()
         || !controller.user_ids.borrow().is_empty();
     if shown == 0 {
         return if filtered {
@@ -663,7 +685,7 @@ fn present_filters(controller: &Rc<Controller>) {
             .build(),
     );
 
-    let current = controller.filters.get();
+    let current = controller.filters.get().unwrap_or_default();
     let draft = Rc::new(Cell::new(current));
     let kinds = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -773,7 +795,7 @@ fn present_filters(controller: &Rc<Controller>) {
         let controller = Rc::clone(controller);
         let window = window.clone();
         move |_| {
-            controller.filters.set(ChatEventLogFilters::default());
+            controller.filters.set(None);
             controller.user_ids.borrow_mut().clear();
             window.close();
             reload(&controller);
@@ -785,7 +807,12 @@ fn present_filters(controller: &Rc<Controller>) {
         let draft = Rc::clone(&draft);
         let chosen = Rc::clone(&chosen);
         move |_| {
-            controller.filters.set(draft.get());
+            // An empty selection means "everything", which is null on the
+            // wire rather than an object that excludes every kind.
+            let kinds = draft.get();
+            controller
+                .filters
+                .set((kinds != ChatEventLogFilters::default()).then_some(kinds));
             *controller.user_ids.borrow_mut() = chosen.borrow().clone();
             window.close();
             reload(&controller);

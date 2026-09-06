@@ -3540,6 +3540,7 @@ pub fn admin_rights_footer(can_edit: bool) -> &'static str {
 /// How long a restriction or a removal lasts.
 pub fn restriction_duration_label(duration: RestrictionDuration) -> &'static str {
     match duration {
+        RestrictionDuration::Unchanged => "Leave unchanged",
         RestrictionDuration::Hour => "1 hour",
         RestrictionDuration::Day => "1 day",
         RestrictionDuration::Week => "1 week",
@@ -3919,8 +3920,11 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
         ChatEventAction::ForumTopicDeleted { name } => {
             format!("{actor} deleted the topic {name}")
         }
-        ChatEventAction::ForumTopicPinned { name } => {
+        ChatEventAction::ForumTopicPinned { name, pinned: true } => {
             format!("{actor} pinned the topic {name}")
+        }
+        ChatEventAction::ForumTopicPinned { name, .. } => {
+            format!("{actor} unpinned the topic {name}")
         }
         // A newer TDLib's action. The log says something happened and who did
         // it rather than skipping the line, which would leave a gap the user
@@ -4231,6 +4235,28 @@ pub fn topic_row_label(topic: &ForumTopic) -> String {
             }
         ));
     }
+    if topic.unread_reaction_count > 0 {
+        parts.push(format!(
+            "{} unread {}",
+            topic.unread_reaction_count,
+            if topic.unread_reaction_count == 1 {
+                "reaction"
+            } else {
+                "reactions"
+            }
+        ));
+    }
+    if topic.unread_poll_vote_count > 0 {
+        parts.push(format!(
+            "{} unread poll {}",
+            topic.unread_poll_vote_count,
+            if topic.unread_poll_vote_count == 1 {
+                "vote"
+            } else {
+                "votes"
+            }
+        ));
+    }
     if topic.unread_count > 0 {
         parts.push(format!("{} unread", topic.unread_count));
     }
@@ -4247,7 +4273,7 @@ pub fn topic_row_label(topic: &ForumTopic) -> String {
 }
 
 /// What the topic list says about itself once a page has loaded.
-pub fn topic_list_summary(shown: usize, total: i64, searching: bool) -> String {
+pub fn topic_list_summary(shown: usize, total: i64, searching: bool, truncated: bool) -> String {
     if shown == 0 {
         return if searching {
             "No topics match".to_owned()
@@ -4256,10 +4282,15 @@ pub fn topic_list_summary(shown: usize, total: i64, searching: bool) -> String {
         };
     }
     let noun = if shown == 1 { "topic" } else { "topics" };
-    if !searching && total > shown as i64 {
-        return format!("{shown} of {total} topics");
+    let mut text = if !searching && total > shown as i64 {
+        format!("{shown} of {total} topics")
+    } else {
+        format!("{shown} {noun}")
+    };
+    if truncated {
+        text.push_str(". This is as far as the list goes");
     }
-    format!("{shown} {noun}")
+    text
 }
 
 /// Said once the server has answered, naming the topic: the list under the
@@ -4342,6 +4373,7 @@ mod topic_summary_tests {
             unread_count: 0,
             unread_mention_count: 0,
             unread_reaction_count: 0,
+            unread_poll_vote_count: 0,
             last_read_inbox_message_id: 0,
             is_muted: false,
             draft: None,

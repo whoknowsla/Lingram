@@ -62,6 +62,9 @@ struct Controller {
     generation: Cell<u64>,
     loaded: Cell<i64>,
     loading: Cell<bool>,
+    /// A load asked for while another was in flight; the one in the air
+    /// starts it when it lands, because it cannot be cancelled.
+    pending: Cell<bool>,
     on_open_chat: Rc<dyn Fn(ChatId)>,
 }
 
@@ -193,6 +196,7 @@ pub fn build(
         generation: Cell::new(0),
         loaded: Cell::new(0),
         loading: Cell::new(false),
+        pending: Cell::new(false),
         on_open_chat,
     });
 
@@ -300,11 +304,16 @@ fn reload(controller: &Rc<Controller>) {
 }
 
 fn load(controller: &Rc<Controller>) {
-    if controller.loading.replace(true) {
-        return;
-    }
+    // The generation moves *first*. Bumping it after the busy check would
+    // leave a request already in flight current, and its answer would fill
+    // the list with members of the filter the user has just left.
     let generation = controller.generation.get() + 1;
     controller.generation.set(generation);
+    if controller.loading.get() {
+        controller.pending.set(true);
+        return;
+    }
+    controller.loading.set(true);
     let filter = controller.filter();
     let offset = controller.loaded.get();
     let controller = Rc::clone(controller);
@@ -313,12 +322,16 @@ fn load(controller: &Rc<Controller>) {
             .session
             .chat_members(controller.chat_id, filter, "", offset, PAGE)
             .await;
+        controller.loading.set(false);
         // The user has moved on: this answer describes a list nobody is
         // looking at, and drawing it would replace the one they are.
         if controller.generation.get() != generation {
+            if controller.pending.replace(false) {
+                load(&controller);
+            }
             return;
         }
-        controller.loading.set(false);
+        controller.pending.set(false);
         let page = match result {
             Ok(page) => page,
             Err(error) => {
