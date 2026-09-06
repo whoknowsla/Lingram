@@ -281,6 +281,10 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         can_block: tg_core::block::can_block(&chat.kind, controller.session.store.my_id()),
         is_blocked: chat.is_blocked(),
         peer_is_bot: peer_kind == Some(UserKind::Bot),
+        can_report: tg_core::report::can_report_chat(
+            chat.can_be_reported,
+            chat.is_saved_messages(controller.session.store.my_id()),
+        ),
     };
     let lines = chat_lines(&chat_menu(&context));
     if lines.is_empty() {
@@ -404,6 +408,7 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
         }
         "start-secret-chat" => start_secret_chat_flow(controller, chat),
         "block" | "unblock" => block_chat_flow(controller, chat, id == "block"),
+        "report" => report_chat_flow(controller, chat),
         "delete" => delete_chat_flow(controller, chat),
         other => tracing::debug!(action = other, "unhandled chat action"),
     }
@@ -511,6 +516,31 @@ fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
             ),
         }
     });
+}
+
+/// Opens the report walk for a whole chat. There is no confirmation before
+/// it: the walk's own first question *is* the confirmation, and it can be
+/// left with Escape without anything having been sent.
+fn report_chat_flow(controller: &Rc<Controller>, chat: Chat) {
+    let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
+    controller.set_modal(true);
+    let closing = Rc::clone(controller);
+    crate::report::present(
+        &controller.session,
+        &controller.announcer,
+        &controller.window,
+        chat.id,
+        chat.kind,
+        &title,
+        tg_core::report::ReportFlow::new(Vec::new()),
+        // A chat row has no selection to make; the dialog says where the
+        // messages would have to be chosen instead.
+        None,
+        Rc::new(move || {
+            closing.set_modal(false);
+            focus::focus_list(&closing.list);
+        }),
+    );
 }
 
 fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {

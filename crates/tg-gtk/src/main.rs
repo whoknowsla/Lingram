@@ -33,6 +33,7 @@ mod poll;
 mod prefs;
 #[cfg(test)]
 mod process_globals;
+mod report;
 mod search;
 mod secret;
 mod settings;

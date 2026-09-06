@@ -137,6 +137,7 @@ mod tests {
             secret_chat: None,
             can_block: false,
             is_blocked: false,
+            can_report: false,
         }
     }
 

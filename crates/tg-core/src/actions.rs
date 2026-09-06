@@ -36,6 +36,10 @@ pub enum MessageAction {
     SaveMedia,
     /// Retry a failed send.
     Retry,
+    /// Report this message to Telegram's moderators. Gated on
+    /// `messageProperties.can_report_chat` *and* the chat's own
+    /// `can_be_reported` (`report::can_report_message`).
+    Report,
 }
 
 /// What the Attach menu offers. Named for what the user is doing, not for
@@ -103,6 +107,10 @@ pub enum SelectionAction {
     ForwardAll,
     DeleteAll,
     CopyAll,
+    /// Reports every selected message together. Unigram requires all of them
+    /// to qualify (`CanReportSelectedMessages`) and so does
+    /// `report::can_report_selection`.
+    ReportAll,
     ClearSelection,
 }
 
@@ -128,6 +136,9 @@ pub enum ChatAction {
     Unblock {
         bot: bool,
     },
+    /// Reports this chat to Telegram's moderators. Gated on
+    /// `report::can_report_chat`, which is TDLib's own `chat.can_be_reported`.
+    Report,
     Delete,
 }
 
@@ -158,6 +169,7 @@ impl MessageAction {
             MessageAction::OpenPoll => "open-poll",
             MessageAction::SaveMedia => "save-media",
             MessageAction::Retry => "retry",
+            MessageAction::Report => "report",
         }
     }
 
@@ -179,6 +191,9 @@ impl MessageAction {
             MessageAction::OpenPoll => "Open poll".to_owned(),
             MessageAction::SaveMedia => "Save as…".to_owned(),
             MessageAction::Retry => "Try sending again".to_owned(),
+            // The ellipsis is the honest part: nothing is reported until the
+            // user has walked the moderators' own questions.
+            MessageAction::Report => "Report\u{2026}".to_owned(),
         }
     }
 
@@ -219,6 +234,7 @@ impl ChatAction {
             ChatAction::StartSecretChat => "start-secret-chat",
             ChatAction::Block { .. } => "block",
             ChatAction::Unblock { .. } => "unblock",
+            ChatAction::Report => "report",
             ChatAction::Delete => "delete",
         }
     }
@@ -241,6 +257,7 @@ impl ChatAction {
             // sends it `/start`. This client only unblocks, so the label says
             // only that: a button must not promise a message it never sends.
             ChatAction::Unblock { bot: true } => "Unblock bot",
+            ChatAction::Report => "Report\u{2026}",
             ChatAction::Delete => "Delete chat",
         }
     }
@@ -256,6 +273,7 @@ impl SelectionAction {
             SelectionAction::ForwardAll => "forward-all",
             SelectionAction::DeleteAll => "delete-all",
             SelectionAction::CopyAll => "copy-all",
+            SelectionAction::ReportAll => "report-all",
             SelectionAction::ClearSelection => "clear-selection",
         }
     }
@@ -268,6 +286,7 @@ impl SelectionAction {
             SelectionAction::ForwardAll => format!("Forward {count} {plural}…"),
             SelectionAction::DeleteAll => format!("Delete {count} {plural}"),
             SelectionAction::CopyAll => format!("Copy {count} {plural}"),
+            SelectionAction::ReportAll => format!("Report {count} {plural}\u{2026}"),
             SelectionAction::ClearSelection => "Clear selection".to_owned(),
         }
     }
@@ -296,6 +315,11 @@ pub struct MessageContext {
     pub can_react: bool,
     /// Present only for a channel post whose thread TDLib says can be opened.
     pub comment_count: Option<i64>,
+    /// `report::can_report_message` for this message: the chat's own
+    /// `can_be_reported` and this message's `can_report_chat` together.
+    /// Resolved by the caller because the message alone does not know the
+    /// chat's flag.
+    pub can_report: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -315,6 +339,8 @@ pub struct ChatContext {
     pub is_blocked: bool,
     /// Whether the peer is a bot, which changes only the wording.
     pub peer_is_bot: bool,
+    /// `report::can_report_chat` for this row.
+    pub can_report: bool,
 }
 
 /// What the selection as a whole allows.
@@ -324,6 +350,8 @@ pub struct SelectionContext {
     pub can_forward_all: bool,
     pub can_delete_all: bool,
     pub can_copy_any: bool,
+    /// `report::can_report_selection` over the whole selection.
+    pub can_report_all: bool,
 }
 
 /// Menu for a single focused message.
@@ -394,6 +422,14 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     }
     groups.push(copy);
 
+    // Last, and in a group of its own: reporting is the only entry that sends
+    // this message to people outside the conversation.
+    let mut report = Vec::new();
+    if context.can_report {
+        report.push(MessageAction::Report);
+    }
+    groups.push(report);
+
     flatten(groups)
 }
 
@@ -452,12 +488,16 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
             bot: context.peer_is_bot,
         }
     });
+    // Also its own group, and for the same reason the message entry is:
+    // this is the one item that sends the conversation to Telegram.
+    let report = context.can_report.then_some(ChatAction::Report);
     let delete = context.can_delete.then_some(ChatAction::Delete);
     flatten(vec![
         move_and_pin,
         state,
         secret.into_iter().collect(),
         block.into_iter().collect(),
+        report.into_iter().collect(),
         delete.into_iter().collect(),
     ])
 }
@@ -479,7 +519,12 @@ pub fn selection_menu(context: &SelectionContext) -> Vec<MenuEntry<SelectionActi
     if context.can_delete_all {
         bulk.push(SelectionAction::DeleteAll);
     }
-    flatten(vec![bulk, vec![SelectionAction::ClearSelection]])
+    let report = context.can_report_all.then_some(SelectionAction::ReportAll);
+    flatten(vec![
+        bulk,
+        report.into_iter().collect(),
+        vec![SelectionAction::ClearSelection],
+    ])
 }
 
 /// Joins non-empty groups with one separator between them.
@@ -630,6 +675,7 @@ mod tests {
             can_forward_all: true,
             can_delete_all: false,
             can_copy_any: true,
+            can_report_all: false,
         };
         let menu = selection_menu(&context);
         assert_eq!(
@@ -672,6 +718,59 @@ mod tests {
     }
 
     #[test]
+    fn reporting_is_offered_only_where_tdlib_allows_it() {
+        // Message menu: last, and its own group.
+        let mut context = MessageContext {
+            properties: MessageProperties {
+                can_get_link: true,
+                ..MessageProperties::default()
+            },
+            can_report: true,
+            ..MessageContext::default()
+        };
+        let entries = items(&message_menu(&context));
+        assert_eq!(entries.last(), Some(&MessageAction::Report));
+        context.can_report = false;
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::Report));
+
+        // Selection menu: counted like every other bulk entry.
+        let mut selection = SelectionContext {
+            count: 2,
+            can_forward_all: false,
+            can_delete_all: false,
+            can_copy_any: false,
+            can_report_all: true,
+        };
+        assert!(items(&selection_menu(&selection)).contains(&SelectionAction::ReportAll));
+        assert_eq!(
+            SelectionAction::ReportAll.label(2),
+            "Report 2 messages\u{2026}"
+        );
+        selection.can_report_all = false;
+        assert!(!items(&selection_menu(&selection)).contains(&SelectionAction::ReportAll));
+
+        // Chat menu: after the block entry, before the delete.
+        let mut chat = ChatContext {
+            list: ChatListKey::Main,
+            is_pinned: false,
+            is_muted: false,
+            is_unread: false,
+            can_delete: true,
+            can_start_secret_chat: false,
+            can_block: true,
+            is_blocked: false,
+            peer_is_bot: false,
+            can_report: true,
+        };
+        let entries = items(&chat_menu(&chat));
+        let position = |wanted: ChatAction| entries.iter().position(|item| *item == wanted);
+        assert!(position(ChatAction::Report) > position(ChatAction::Block { bot: false }));
+        assert!(position(ChatAction::Report) < position(ChatAction::Delete));
+        chat.can_report = false;
+        assert!(!items(&chat_menu(&chat)).contains(&ChatAction::Report));
+    }
+
+    #[test]
     fn chat_menu_reflects_list_and_server_state() {
         let menu = chat_menu(&ChatContext {
             list: ChatListKey::Archive,
@@ -683,6 +782,7 @@ mod tests {
             can_block: false,
             is_blocked: false,
             peer_is_bot: false,
+            can_report: false,
         });
         assert_eq!(
             items(&menu),
@@ -709,6 +809,7 @@ mod tests {
             can_block: true,
             is_blocked: false,
             peer_is_bot: false,
+            can_report: false,
         };
         assert!(items(&chat_menu(&context)).contains(&ChatAction::Block { bot: false }));
         context.is_blocked = true;

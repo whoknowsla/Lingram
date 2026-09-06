@@ -713,6 +713,12 @@ pub struct Chat {
     /// TDLib keeps it on the chat as well as on `userFullInfo`, and the chat
     /// is what every surface here already holds.
     pub block_list: Option<BlockList>,
+    /// Whether `reportChat` will be accepted for this chat at all. TDLib is
+    /// explicit that a chat may be reported "only from the chat action bar,
+    /// or if chat.can_be_reported", and Unigram gates every one of its report
+    /// entry points on the same flag (`ChatView.xaml.cs:3082`), so the entry
+    /// point is absent rather than present and refused.
+    pub can_be_reported: bool,
 }
 
 /// TDLib's `BlockList`. Blocking someone's *stories* is a different list from
@@ -773,6 +779,7 @@ impl Chat {
                 .unwrap_or(false),
             video_chat: VideoChat::parse(&v["video_chat"]),
             block_list: BlockList::parse(&v["block_list"]),
+            can_be_reported: v["can_be_reported"].as_bool().unwrap_or(false),
         }
     }
 
@@ -789,6 +796,17 @@ impl Chat {
     /// leaves messaging alone, so it must not take the message box away.
     pub fn is_blocked(&self) -> bool {
         self.block_list == Some(BlockList::Main)
+    }
+
+    /// Whether this is the chat with oneself. A secret chat cannot be one, but
+    /// the peer test is the same for both kinds, so the match covers both.
+    pub fn is_saved_messages(&self, my_id: UserId) -> bool {
+        match self.kind {
+            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
+                user_id != 0 && user_id == my_id
+            }
+            _ => false,
+        }
     }
 }
 
@@ -898,6 +916,11 @@ pub struct ChatProfile {
     /// Whether that peer is already on the main block list, which turns the
     /// profile's block control into its unblock.
     pub is_blocked: bool,
+    /// Whether this chat may be reported (`report::can_report_chat`, which is
+    /// TDLib's own `chat.can_be_reported` minus Saved Messages). Resolved
+    /// here for the same reason `can_edit` is: the entry point must not exist
+    /// where the request would be refused.
+    pub can_report: bool,
 }
 
 /// One member of a group or channel, as the profile's Members tab shows them.
@@ -2661,6 +2684,18 @@ pub struct MessageProperties {
     pub can_be_saved: bool,
     pub can_get_link: bool,
     pub can_get_message_thread: bool,
+    /// Whether this message may be named in a `reportChat` request. TDLib
+    /// points at this flag from `reportChat.message_ids` itself; an outgoing
+    /// or service message answers false, which is how the menu entry
+    /// disappears without this client deciding anything.
+    pub can_report_chat: bool,
+    /// Whether the reactions on this message may be reported through
+    /// `reportMessageReactions`.
+    pub can_report_reactions: bool,
+    /// Whether this message may be reported as spam to a supergroup's own
+    /// administrators (`reportSupergroupSpam`), which is a different request
+    /// from `reportChat` and needs administrator rights.
+    pub can_report_supergroup_spam: bool,
 }
 
 impl MessageProperties {
@@ -2676,6 +2711,9 @@ impl MessageProperties {
             can_be_saved: flag("can_be_saved"),
             can_get_link: flag("can_get_link"),
             can_get_message_thread: flag("can_get_message_thread"),
+            can_report_chat: flag("can_report_chat"),
+            can_report_reactions: flag("can_report_reactions"),
+            can_report_supergroup_spam: flag("can_report_supergroup_spam"),
         }
     }
 

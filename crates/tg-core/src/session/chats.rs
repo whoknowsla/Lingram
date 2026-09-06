@@ -403,6 +403,10 @@ impl Session {
                     secret_chat,
                     can_block: crate::block::can_block(&chat.kind, self.store.my_id()),
                     is_blocked: chat.is_blocked(),
+                    can_report: crate::report::can_report_chat(
+                        chat.can_be_reported,
+                        is_saved_messages,
+                    ),
                 })
             }
             ChatKind::BasicGroup => {
@@ -440,6 +444,7 @@ impl Session {
                     // its senders is a different surface.
                     can_block: false,
                     is_blocked: false,
+                    can_report: crate::report::can_report_chat(chat.can_be_reported, false),
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -476,6 +481,7 @@ impl Session {
                     secret_chat: None,
                     can_block: false,
                     is_blocked: false,
+                    can_report: crate::report::can_report_chat(chat.can_be_reported, false),
                 })
             }
         }

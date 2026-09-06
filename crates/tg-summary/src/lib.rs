@@ -1114,6 +1114,71 @@ pub fn block_announcement(title: &str, blocking: bool) -> String {
     }
 }
 
+/// The window title and heading of a report, naming what is being reported.
+/// A report of the whole chat and a report of three messages are different
+/// enough that the difference has to be spoken, not inferred from a count
+/// nobody reads out.
+pub fn report_window_title(message_count: usize) -> String {
+    match message_count {
+        0 => "Report chat".to_owned(),
+        1 => "Report message".to_owned(),
+        n => format!("Report {n} messages"),
+    }
+}
+
+/// What the report is about, said once at the top of the dialog so the user
+/// knows what leaves the app if they finish the walk.
+pub fn report_subject(title: &str, message_count: usize) -> String {
+    match message_count {
+        0 => format!("Reporting {title} to Telegram's moderators."),
+        1 => format!("Reporting one message in {title} to Telegram's moderators."),
+        n => format!("Reporting {n} messages in {title} to Telegram's moderators."),
+    }
+}
+
+/// The comment box's own name. Unigram's `Report2Comment` /
+/// `Report2CommentOptional` make the same distinction, and it is the whole
+/// difference between a field that must be filled and one that may be
+/// skipped — so it belongs in the name a screen reader reads, not only in a
+/// disabled button.
+pub fn report_comment_label(is_optional: bool) -> &'static str {
+    if is_optional {
+        "Comment (optional)"
+    } else {
+        "Comment"
+    }
+}
+
+/// The sentence under the comment box, which Unigram varies by chat kind
+/// (`Report2CommentInfoUser` / `Group` / `Channel`).
+pub fn report_comment_info(kind: &ChatKind) -> &'static str {
+    match kind {
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => {
+            "Please help the moderators by saying what is wrong with the person you are reporting."
+        }
+        ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => {
+            "Please help the moderators by saying what is wrong with the group you are reporting."
+        }
+        ChatKind::Supergroup { is_channel: true } => {
+            "Please help the moderators by saying what is wrong with the channel you are reporting."
+        }
+    }
+}
+
+/// Said when the report has reached the moderators. Unigram's `Reported2`
+/// says the same two things: it was received, and a person will look at it.
+pub fn report_sent() -> &'static str {
+    "Report sent. Telegram moderators will review it."
+}
+
+/// Said when the server answers `reportChatResultMessagesRequired`: the
+/// dialog closes and the conversation enters selection mode, which is a
+/// change of surface the user cannot see happen.
+pub fn report_choose_messages() -> &'static str {
+    "Choose the messages to report with the space bar, then report the \
+     selection from the message menu."
+}
+
 /// Human byte size with one decimal above the kilobyte.
 pub fn format_size(bytes: i64) -> String {
     const UNITS: [(&str, f64); 4] = [
@@ -2377,6 +2442,7 @@ mod tests {
             can_be_deleted_for_all_users: false,
             video_chat: None,
             block_list: None,
+            can_be_reported: false,
         }
     }
 
@@ -2498,6 +2564,7 @@ mod tests {
             can_get_members: false,
             can_block: true,
             is_blocked: false,
+            can_report: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -2534,6 +2601,7 @@ mod tests {
             can_get_members: true,
             can_block: false,
             is_blocked: false,
+            can_report: false,
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -3337,6 +3405,7 @@ mod tests {
             can_get_members: false,
             can_block: true,
             is_blocked: false,
+            can_report: false,
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();
@@ -3357,6 +3426,34 @@ mod tests {
         assert!(!block_confirmation_body("Helper", true, true).contains("call"));
         assert_eq!(block_announcement("Alice", true), "Alice blocked");
         assert_eq!(block_announcement("Alice", false), "Alice unblocked");
+    }
+
+    #[test]
+    fn a_report_says_what_it_is_about_before_it_asks_anything() {
+        assert_eq!(report_window_title(0), "Report chat");
+        assert_eq!(report_window_title(1), "Report message");
+        assert_eq!(report_window_title(4), "Report 4 messages");
+        assert!(report_subject("Alice", 0).contains("Reporting Alice"));
+        assert!(report_subject("Alice", 1).contains("one message"));
+        assert!(report_subject("Alice", 3).contains("3 messages"));
+    }
+
+    #[test]
+    fn an_optional_comment_says_so_in_its_own_name() {
+        // The difference has to be in the name, because that is all a screen
+        // reader reads when focus lands in the box.
+        assert_eq!(report_comment_label(true), "Comment (optional)");
+        assert_eq!(report_comment_label(false), "Comment");
+    }
+
+    #[test]
+    fn the_comment_hint_names_the_kind_of_chat_being_reported() {
+        assert!(report_comment_info(&ChatKind::Private { user_id: 7 }).contains("person"));
+        assert!(report_comment_info(&ChatKind::BasicGroup).contains("group"));
+        assert!(report_comment_info(&ChatKind::Supergroup { is_channel: false }).contains("group"));
+        assert!(
+            report_comment_info(&ChatKind::Supergroup { is_channel: true }).contains("channel")
+        );
     }
 
     #[test]

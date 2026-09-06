@@ -1514,6 +1514,51 @@ artifacts.
     player's timers with the loop that owns it — the application's behaviour is
     unchanged, since there the two are the same context.
 
+69. **A report is a walk the server owns, and the window opens only when it
+    asks something.** `reportChat` is not one request: the first call carries
+    no option, and TDLib answers with what it still needs — a choice from a
+    list *it* supplies, a written comment, or a selection of messages — and the
+    same request is repeated until it comes back `reportChatResultOk`. None of
+    the categories, their wording or the depth of the tree are known to this
+    client, which is why `tg_core::report` models the walk and not a fixed set
+    of reasons; hardcoding Telegram's current list is the same mistake as
+    hardcoding `messageProperties`.
+
+    Four consequences, three of them ported from Unigram's
+    `ReportChatPopup.xaml.cs`:
+
+    - **The first question is asked before any window exists.** Unigram keeps
+      its popup collapsed until the answer needs the user (`_collapsed`), and
+      `report::present` does the same by sending the first request and only
+      then building a window. A report the server accepts outright, or that
+      immediately asks for a message selection, therefore never opens and
+      closes a window under the user — which to a screen reader is a whole
+      context switch announced for nothing. The wait itself is announced
+      instead, because nothing on screen changes during it.
+    - **Back is history, not a request.** Every answered page is kept, so
+      stepping back re-shows a page the server already sent. Re-sending would
+      be a second report attempt, and the moderators would receive two.
+    - **`reportChatResultMessagesRequired` leaves the dialog and comes back.**
+      It is the one answer the window cannot satisfy: the messages have to be
+      picked in the conversation. The half-finished walk is parked in
+      `ChatView`'s `pending_report` (keyed by chat id), selection mode opens,
+      and reporting the selection resumes *that* walk — so the moderators'
+      questions are answered once. A surface with no selection to make (a chat
+      row, a profile) passes no resume callback and says where the messages
+      have to be chosen instead of closing on nothing.
+    - **The comment is refused when it is too long, never truncated.** TDLib
+      caps `reportChat.text` at 1024 characters; silently cutting a report in
+      half would send something the user did not write, so Send is disabled and
+      the `Status` label says by how much it is over. `clamp_report_text` at
+      the session boundary is a guard against a caller that skipped the check,
+      not the policy.
+
+    The entry points are TDLib's own flags and nothing else: `chat.can_be_reported`
+    for the chat row, the profile button and the whole conversation, and
+    `messageProperties.can_report_chat` on top of it for a message. A selection
+    needs every message to qualify (Unigram's `CanReportSelectedMessages`),
+    which `combined_properties` already produces by intersecting the flag.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
@@ -1595,6 +1640,14 @@ history parsing ever shows up somewhere that matters.
   and user-added poll options are not implemented. Paid reactions and browsing
   arbitrary custom emoji beyond TDLib's per-message top/recent/popular results
   are not implemented.
+- Reporting gaps: `reportChat` (a chat, one message, or a selection) is
+  implemented. Not implemented, and each for a reason: `reportSupergroupSpam`
+  and `reportSupergroupAntiSpamFalsePositive`, which need administrator
+  surfaces this client does not have (Unigram reaches the first only from its
+  ban/delete popup); `reportMessageReactions`, which needs a reaction sender to
+  act on and the profile's ban-and-report follow-up; `reportChatPhoto`, which
+  needs a photo viewer to report *from*; and the sponsored-message, story and
+  advertisement reports, none of whose subjects exist in this client at all.
 - Blocking gaps: the blocked list in Settings > Privacy lists and unblocks but
   cannot add someone (Unigram's `SettingsBlockedChatsViewModel.Block` picks
   them from a chat picker), a group's message sender cannot be blocked from

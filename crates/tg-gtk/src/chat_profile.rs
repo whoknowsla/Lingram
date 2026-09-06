@@ -453,10 +453,20 @@ fn information_page(
         .label(ChatAction::Block { bot: false }.label())
         .visible(false)
         .build();
+    // Reporting is about the chat, and it is the one control here that sends
+    // something outside Telegram's own conversation, so it sits last.
+    let report_button = gtk::Button::builder()
+        .label(ChatAction::Report.label())
+        .visible(false)
+        .build();
+    report_button.update_property(&[gtk::accessible::Property::Description(
+        "Asks Telegram's moderators to look at this chat",
+    )]);
     actions.append(&edit_button);
     actions.append(&timer_button);
     actions.append(&key_button);
     actions.append(&block_button);
+    actions.append(&report_button);
     page.append(&actions);
 
     focus::make_single_tab_stop(
@@ -467,6 +477,7 @@ fn information_page(
             let timer_button = timer_button.clone();
             let key_button = key_button.clone();
             let block_button = block_button.clone();
+            let report_button = report_button.clone();
             move || {
                 Some(if edit_button.is_visible() {
                     edit_button.clone().upcast()
@@ -476,6 +487,8 @@ fn information_page(
                     key_button.clone().upcast()
                 } else if block_button.is_visible() {
                     block_button.clone().upcast()
+                } else if report_button.is_visible() {
+                    report_button.clone().upcast()
                 } else {
                     close.clone().upcast()
                 })
@@ -584,14 +597,44 @@ fn information_page(
             &tg_summary::profile_display_title(profile),
             matches!(profile.user_kind, Some(UserKind::Bot)),
             profile.is_blocked,
-            dialog_open,
+            Rc::clone(&dialog_open),
         );
+    }
+    if profile.can_report {
+        report_button.set_visible(true);
+        let session_report = Arc::clone(session);
+        let announcer_report = announcer.clone();
+        let window_report = window.downgrade();
+        let title = tg_summary::profile_display_title(profile).to_owned();
+        let kind = profile.kind;
+        let dialog_open_report = Rc::clone(&dialog_open);
+        report_button.connect_clicked(move |_| {
+            let Some(window_report) = window_report.upgrade() else {
+                return;
+            };
+            dialog_open_report.set(true);
+            let closing = Rc::clone(&dialog_open_report);
+            crate::report::present(
+                &session_report,
+                &announcer_report,
+                &window_report,
+                chat_id,
+                kind,
+                &title,
+                tg_core::report::ReportFlow::new(Vec::new()),
+                // This window shows no messages, so there is no selection to
+                // make here; the dialog says where to make it.
+                None,
+                Rc::new(move || closing.set(false)),
+            );
+        });
     }
     actions.set_visible(
         edit_button.is_visible()
             || timer_button.is_visible()
             || key_button.is_visible()
-            || block_button.is_visible(),
+            || block_button.is_visible()
+            || report_button.is_visible(),
     );
     page.upcast()
 }

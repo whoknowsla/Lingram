@@ -29,6 +29,7 @@ pub mod playback;
 pub mod poll;
 pub mod profile;
 mod reducer;
+pub mod report;
 pub mod search;
 pub mod secret;
 pub mod selection;

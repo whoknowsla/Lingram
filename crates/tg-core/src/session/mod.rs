@@ -143,6 +143,7 @@ mod chats;
 mod files;
 mod history;
 mod messaging;
+mod report;
 mod secret_chats;
 
 impl Session {

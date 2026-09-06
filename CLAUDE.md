@@ -458,6 +458,26 @@ and unblocking each change what another person may do to this account and
 neither is visible anywhere else afterwards. Settings > Privacy keeps the
 list of everyone blocked, which is where an unblock without a chat happens.
 
+**Reporting is a walk the server owns.** `reportChat` is not one request:
+the first carries no option, and TDLib answers with what it still needs — a
+choice from a list *it* supplies, a comment, or a selection of messages — and
+the same request repeats until `reportChatResultOk`. So `tg-core/src/report.rs`
+models the walk (`ReportFlow`), never a fixed list of reasons, the way the
+message menu never hardcodes `messageProperties`. Entry points are TDLib's own
+flags: `chat.can_be_reported` for the chat row, the profile button and the
+conversation, plus `messageProperties.can_report_chat` for a message; a
+selection needs every message to qualify, which `combined_properties` already
+produces by intersecting the flag.
+
+Three rules, all invariant 69. **The first question is asked before any window
+exists** — Unigram keeps its popup collapsed until the answer needs the user,
+and a window opened and closed under a screen reader is a whole context switch
+announced for nothing. **Back is history, not a request**, or the moderators
+receive two reports. And **`reportChatResultMessagesRequired` leaves the
+dialog and comes back**: the half-finished walk is parked in `chat_view`'s
+`pending_report`, selection mode opens, and reporting the selection resumes
+that walk rather than starting over.
+
 Deleting a chat asks the same question Unigram asks: **"Also delete for
 {name}"**, a real check box in the dialog, offered only where TDLib honours a
 revoke (`permissions::delete_offers_revoke`: a private chat, another person,

@@ -183,6 +183,11 @@ struct Inner {
     programmatic_edit: Cell<bool>,
     /// Multi-select state (`interaction-invariants.md §9`).
     selection: RefCell<Selection>,
+    /// A report walk paused on `reportChatResultMessagesRequired`: the
+    /// moderators asked which messages, so the dialog closed and selection
+    /// mode opened. Reporting the selection resumes *this* walk rather than
+    /// starting a new one, so the questions already answered stay answered.
+    pending_report: RefCell<Option<(ChatId, tg_core::report::ReportFlow)>>,
     /// Enter sends (the default) or inserts a newline.
     send_by_enter: Cell<bool>,
     /// Report visible messages as read while scrolling.
@@ -709,6 +714,7 @@ pub fn build(
         unseen_below: Cell::new(0),
         programmatic_edit: Cell::new(false),
         selection: RefCell::new(Selection::default()),
+        pending_report: RefCell::new(None),
         send_by_enter: Cell::new(true),
         mark_read_on_scroll: Cell::new(true),
         player: Player::new(announcer, audio),
@@ -2987,6 +2993,7 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
                 secret_chat: None,
                 can_block: false,
                 is_blocked: false,
+                can_report: false,
             }
         }
     };
@@ -5533,6 +5540,11 @@ async fn combined_properties(
                 can_get_link: previous.can_get_link && properties.can_get_link,
                 can_get_message_thread: previous.can_get_message_thread
                     && properties.can_get_message_thread,
+                can_report_chat: previous.can_report_chat && properties.can_report_chat,
+                can_report_reactions: previous.can_report_reactions
+                    && properties.can_report_reactions,
+                can_report_supergroup_spam: previous.can_report_supergroup_spam
+                    && properties.can_report_supergroup_spam,
             },
         });
     }
@@ -5595,6 +5607,72 @@ fn toggle_selection(inner: &Rc<Inner>, id: MessageId) {
                 "Deselected"
             }
         ),
+    );
+}
+
+/// TDLib's own gate on every report entry point in this conversation.
+fn chat_can_be_reported(inner: &Rc<Inner>, chat_id: ChatId) -> bool {
+    inner.session.store.chat(chat_id).is_some_and(|chat| {
+        tg_core::report::can_report_chat(
+            chat.can_be_reported,
+            chat.is_saved_messages(inner.session.store.my_id()),
+        )
+    })
+}
+
+/// Opens the report walk for these messages, resuming one the moderators
+/// paused for a selection if there is one for this chat.
+fn report_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
+    let chat_id = inner.chat_id.get();
+    let Some(chat) = inner.session.store.chat(chat_id) else {
+        return;
+    };
+    let paused = inner
+        .pending_report
+        .borrow_mut()
+        .take()
+        .filter(|(paused_chat, _)| *paused_chat == chat_id)
+        .map(|(_, flow)| flow);
+    let flow = match paused {
+        Some(mut flow) => {
+            flow.with_messages(ids);
+            flow
+        }
+        None => tg_core::report::ReportFlow::new(ids),
+    };
+    let title = display_title(inner, &chat);
+    inner.dialog_open.set(true);
+    let resuming = Rc::clone(inner);
+    let closing = Rc::clone(inner);
+    crate::report::present(
+        &inner.session,
+        &inner.announcer,
+        &view_window(inner),
+        chat_id,
+        chat.kind,
+        &title,
+        flow,
+        Some(Rc::new(move |flow| {
+            // The moderators want specific messages. Park the walk, turn the
+            // history into check boxes, and say so — nothing about the
+            // rebuilt rows announces itself.
+            resuming.pending_report.replace(Some((chat_id, flow)));
+            if resuming.selection.borrow_mut().activate() {
+                rebuild_rows(&resuming);
+            }
+            resuming
+                .announcer
+                .announce(Class::Urgent, tg_summary::report_choose_messages());
+            focus::focus_list(&resuming.list);
+        })),
+        Rc::new(move || {
+            closing.dialog_open.set(false);
+            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
+                row.grab_focus();
+            } else {
+                focus::focus_list(&closing.list);
+            }
+        }),
     );
 }
 
@@ -5754,6 +5832,14 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                         can_forward_all: properties.can_be_forwarded,
                         can_delete_all: properties.can_be_deleted(),
                         can_copy_any: has_text,
+                        // `combined_properties` already intersects the flag
+                        // over the whole selection, which is the "every
+                        // message qualifies" rule `can_report_selection`
+                        // states.
+                        can_report_all: tg_core::report::can_report_selection(
+                            chat_can_be_reported(&inner, chat_id),
+                            &[properties],
+                        ),
                     };
                     (
                         selection_lines(&selection_menu(&context), ids.len()),
@@ -5808,6 +5894,10 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                             && properties.can_get_message_thread)
                             .then(|| message.reply_info.as_ref().map(|info| info.reply_count))
                             .flatten(),
+                        can_report: tg_core::report::can_report_message(
+                            chat_can_be_reported(&inner, chat_id),
+                            &properties,
+                        ),
                     };
                     (
                         message_lines(&message_menu(&context)),
@@ -5929,6 +6019,7 @@ fn run_message_action(
         ),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
+        "report" => report_flow(inner, vec![message.id]),
         other => tracing::debug!(action = other, "unhandled message action"),
     }
 }
@@ -6106,6 +6197,7 @@ fn run_selection_action(inner: &Rc<Inner>, id: &str, ids: &[MessageId]) {
                 rebuild_rows(inner);
             }
         }
+        "report-all" => report_flow(inner, ids.to_vec()),
         "clear-selection" => leave_selection(inner),
         other => tracing::debug!(action = other, "unhandled selection action"),
     }
