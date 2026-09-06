@@ -15,7 +15,10 @@
 //! The rules are Unigram's (`VoipGroupCall.cs`, `ChatGroupCallHeader.xaml.cs`,
 //! `GroupCallPage.xaml.cs`), ported rather than copied.
 
-use crate::types::{ChatKind, ChatMemberStatus, GroupCall, GroupCallParticipant, MessageSender};
+use crate::types::{
+    ChatAdministratorRights, ChatKind, ChatMemberStatus, GroupCall, GroupCallParticipant,
+    MessageSender,
+};
 
 /// What the chat's video-chat entry point offers, given who this user is and
 /// what TDLib says is running.
@@ -58,9 +61,12 @@ pub fn can_manage_video_chats(kind: &ChatKind, status: Option<ChatMemberStatus>)
         ChatKind::Private { .. } | ChatKind::Secret { .. } => false,
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => matches!(
             status,
-            Some(ChatMemberStatus::Creator)
+            Some(ChatMemberStatus::Creator { .. })
                 | Some(ChatMemberStatus::Administrator {
-                    can_manage_video_chats: true,
+                    rights: ChatAdministratorRights {
+                        can_manage_video_chats: true,
+                        ..
+                    },
                     ..
                 })
         ),
@@ -363,11 +369,12 @@ mod tests {
 
     fn admin(can_manage_video_chats: bool) -> Option<ChatMemberStatus> {
         Some(ChatMemberStatus::Administrator {
-            can_post_messages: true,
-            can_manage_video_chats,
-            can_change_info: false,
-            can_restrict_members: false,
-            can_invite_users: false,
+            can_be_edited: true,
+            rights: ChatAdministratorRights {
+                can_post_messages: true,
+                can_manage_video_chats,
+                ..ChatAdministratorRights::default()
+            },
         })
     }
 
@@ -516,7 +523,7 @@ mod tests {
         assert!(!can_manage_video_chats(&GROUP, admin(false)));
         assert!(can_manage_video_chats(
             &GROUP,
-            Some(ChatMemberStatus::Creator)
+            Some(ChatMemberStatus::OWNER)
         ));
         assert!(!can_manage_video_chats(
             &GROUP,
@@ -525,7 +532,7 @@ mod tests {
         // A one-to-one chat has a private call, never a video chat.
         assert!(!can_manage_video_chats(
             &ChatKind::Private { user_id: 7 },
-            Some(ChatMemberStatus::Creator)
+            Some(ChatMemberStatus::OWNER)
         ));
     }
 

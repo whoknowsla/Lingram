@@ -581,52 +581,246 @@ impl ChatPermissions {
     };
 }
 
-/// The user's own standing in a group or channel (TDLib `ChatMemberStatus`),
-/// narrowed to what deciding "may I post here" needs.
+/// TDLib's `chatAdministratorRights`, every field of it.
+///
+/// All seventeen are modelled for the same reason `ChatPermissions` models
+/// every field: `setChatMemberStatus` replaces the whole status object, so a
+/// right this client read but did not write back would be revoked the first
+/// time anything else about that administrator changed. Which of them the
+/// surface may *offer* is a separate question, answered by
+/// `moderation::grantable_rights`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatAdministratorRights {
+    pub can_manage_chat: bool,
+    /// Rename the chat, change its description, photo or username
+    /// (Unigram's `CanChangeInfo`).
+    pub can_change_info: bool,
+    pub can_post_messages: bool,
+    pub can_edit_messages: bool,
+    pub can_delete_messages: bool,
+    pub can_invite_users: bool,
+    /// Edit the default member permissions and restrict members (Unigram's
+    /// `CanRestrictMembers`), which is what gates the permissions editor and
+    /// every moderation action on another member.
+    pub can_restrict_members: bool,
+    pub can_pin_messages: bool,
+    pub can_manage_topics: bool,
+    pub can_promote_members: bool,
+    pub can_manage_video_chats: bool,
+    pub can_post_stories: bool,
+    pub can_edit_stories: bool,
+    pub can_delete_stories: bool,
+    pub can_manage_direct_messages: bool,
+    pub can_manage_tags: bool,
+    pub is_anonymous: bool,
+}
+
+impl ChatAdministratorRights {
+    pub fn parse(v: &Value) -> ChatAdministratorRights {
+        let flag = |name: &str| v[name].as_bool().unwrap_or(false);
+        ChatAdministratorRights {
+            can_manage_chat: flag("can_manage_chat"),
+            can_change_info: flag("can_change_info"),
+            can_post_messages: flag("can_post_messages"),
+            can_edit_messages: flag("can_edit_messages"),
+            can_delete_messages: flag("can_delete_messages"),
+            can_invite_users: flag("can_invite_users"),
+            can_restrict_members: flag("can_restrict_members"),
+            can_pin_messages: flag("can_pin_messages"),
+            can_manage_topics: flag("can_manage_topics"),
+            can_promote_members: flag("can_promote_members"),
+            can_manage_video_chats: flag("can_manage_video_chats"),
+            can_post_stories: flag("can_post_stories"),
+            can_edit_stories: flag("can_edit_stories"),
+            can_delete_stories: flag("can_delete_stories"),
+            can_manage_direct_messages: flag("can_manage_direct_messages"),
+            can_manage_tags: flag("can_manage_tags"),
+            is_anonymous: flag("is_anonymous"),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "@type": "chatAdministratorRights",
+            "can_manage_chat": self.can_manage_chat,
+            "can_change_info": self.can_change_info,
+            "can_post_messages": self.can_post_messages,
+            "can_edit_messages": self.can_edit_messages,
+            "can_delete_messages": self.can_delete_messages,
+            "can_invite_users": self.can_invite_users,
+            "can_restrict_members": self.can_restrict_members,
+            "can_pin_messages": self.can_pin_messages,
+            "can_manage_topics": self.can_manage_topics,
+            "can_promote_members": self.can_promote_members,
+            "can_manage_video_chats": self.can_manage_video_chats,
+            "can_post_stories": self.can_post_stories,
+            "can_edit_stories": self.can_edit_stories,
+            "can_delete_stories": self.can_delete_stories,
+            "can_manage_direct_messages": self.can_manage_direct_messages,
+            "can_manage_tags": self.can_manage_tags,
+            "is_anonymous": self.is_anonymous,
+        })
+    }
+
+    /// Whether any right at all is granted. Unigram treats an administrator
+    /// with none as a demotion (`SupergroupEditAdministratorViewModel`
+    /// `hasNoRights`), because that is what the server does with it.
+    pub fn any(self) -> bool {
+        self != ChatAdministratorRights::default()
+    }
+}
+
+/// A member's standing in a group or channel (TDLib `ChatMemberStatus`).
+///
+/// Every field TDLib carries is modelled, not only the ones "may I post here"
+/// needs: this type is now written back through `setChatMemberStatus`, which
+/// replaces the status wholesale. The one exception is
+/// `chatMemberStatusMember.member_until_date`, which the schema says is
+/// *ignored* in `setChatMemberStatus` — it describes an expiring subscription
+/// and cannot be corrupted by omission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatMemberStatus {
-    Creator,
+    Creator {
+        is_anonymous: bool,
+        is_member: bool,
+    },
     Administrator {
-        can_post_messages: bool,
-        can_manage_video_chats: bool,
-        /// Rename the chat, change its description, photo or username
-        /// (Unigram's `CanChangeInfo`).
-        can_change_info: bool,
-        /// Edit the default member permissions (Unigram's
-        /// `CanRestrictMembers`), which is what gates the permissions editor.
-        can_restrict_members: bool,
-        can_invite_users: bool,
+        /// Whether *this* account may change that administrator's rights.
+        /// TDLib decides it; Unigram gates every moderation entry on it.
+        can_be_edited: bool,
+        rights: ChatAdministratorRights,
     },
     #[default]
     Member,
     Restricted {
+        is_member: bool,
+        /// Unix time the restriction lifts, 0 for forever.
+        restricted_until_date: i64,
         permissions: ChatPermissions,
     },
     Left,
-    Banned,
+    Banned {
+        /// Unix time the ban lifts, 0 for forever. Always 0 in basic groups.
+        banned_until_date: i64,
+    },
 }
 
 impl ChatMemberStatus {
     pub fn parse(v: &Value) -> ChatMemberStatus {
         match v["@type"].as_str().unwrap_or("") {
-            "chatMemberStatusCreator" => ChatMemberStatus::Creator,
-            "chatMemberStatusAdministrator" => {
-                let right = |name: &str| v["rights"][name].as_bool().unwrap_or(false);
-                ChatMemberStatus::Administrator {
-                    can_post_messages: right("can_post_messages"),
-                    can_manage_video_chats: right("can_manage_video_chats"),
-                    can_change_info: right("can_change_info"),
-                    can_restrict_members: right("can_restrict_members"),
-                    can_invite_users: right("can_invite_users"),
-                }
-            }
+            "chatMemberStatusCreator" => ChatMemberStatus::Creator {
+                is_anonymous: v["is_anonymous"].as_bool().unwrap_or(false),
+                is_member: v["is_member"].as_bool().unwrap_or(true),
+            },
+            "chatMemberStatusAdministrator" => ChatMemberStatus::Administrator {
+                can_be_edited: v["can_be_edited"].as_bool().unwrap_or(false),
+                rights: ChatAdministratorRights::parse(&v["rights"]),
+            },
             "chatMemberStatusRestricted" => ChatMemberStatus::Restricted {
+                is_member: v["is_member"].as_bool().unwrap_or(false),
+                restricted_until_date: v["restricted_until_date"].as_i64().unwrap_or(0),
                 permissions: ChatPermissions::parse(&v["permissions"]),
             },
             "chatMemberStatusLeft" => ChatMemberStatus::Left,
-            "chatMemberStatusBanned" => ChatMemberStatus::Banned,
+            "chatMemberStatusBanned" => ChatMemberStatus::Banned {
+                banned_until_date: v["banned_until_date"].as_i64().unwrap_or(0),
+            },
             _ => ChatMemberStatus::Member,
         }
+    }
+
+    /// The shape `setChatMemberStatus` takes back.
+    pub fn to_json(self) -> Value {
+        match self {
+            ChatMemberStatus::Creator {
+                is_anonymous,
+                is_member,
+            } => json!({
+                "@type": "chatMemberStatusCreator",
+                "is_anonymous": is_anonymous,
+                "is_member": is_member,
+            }),
+            ChatMemberStatus::Administrator { rights, .. } => json!({
+                "@type": "chatMemberStatusAdministrator",
+                // `can_be_edited` is TDLib's answer about this account, not a
+                // right to hand back; the schema ignores it on the way in.
+                "rights": rights.to_json(),
+            }),
+            ChatMemberStatus::Member => json!({"@type": "chatMemberStatusMember"}),
+            ChatMemberStatus::Restricted {
+                is_member,
+                restricted_until_date,
+                permissions,
+            } => json!({
+                "@type": "chatMemberStatusRestricted",
+                "is_member": is_member,
+                "restricted_until_date": restricted_until_date,
+                "permissions": permissions.to_json(),
+            }),
+            ChatMemberStatus::Left => json!({"@type": "chatMemberStatusLeft"}),
+            ChatMemberStatus::Banned { banned_until_date } => json!({
+                "@type": "chatMemberStatusBanned",
+                "banned_until_date": banned_until_date,
+            }),
+        }
+    }
+
+    /// The rights this standing carries, with a creator's read as "all of
+    /// them": TDLib gives the owner every administrator privilege and says so
+    /// in `chatMemberStatusCreator`'s own description.
+    pub fn rights(self) -> ChatAdministratorRights {
+        match self {
+            ChatMemberStatus::Creator { is_anonymous, .. } => ChatAdministratorRights {
+                can_manage_chat: true,
+                can_change_info: true,
+                can_post_messages: true,
+                can_edit_messages: true,
+                can_delete_messages: true,
+                can_invite_users: true,
+                can_restrict_members: true,
+                can_pin_messages: true,
+                can_manage_topics: true,
+                can_promote_members: true,
+                can_manage_video_chats: true,
+                can_post_stories: true,
+                can_edit_stories: true,
+                can_delete_stories: true,
+                can_manage_direct_messages: true,
+                can_manage_tags: true,
+                is_anonymous,
+            },
+            ChatMemberStatus::Administrator { rights, .. } => rights,
+            _ => ChatAdministratorRights::default(),
+        }
+    }
+
+    /// An ordinary owner — a member of the chat, not anonymous. Named
+    /// because "the creator" is what almost every call site means, and
+    /// spelling both flags out each time buries the interesting one.
+    pub const OWNER: ChatMemberStatus = ChatMemberStatus::Creator {
+        is_anonymous: false,
+        is_member: true,
+    };
+
+    /// An administrator this account may edit, holding exactly `rights`.
+    pub fn administrator(rights: ChatAdministratorRights) -> ChatMemberStatus {
+        ChatMemberStatus::Administrator {
+            can_be_edited: true,
+            rights,
+        }
+    }
+
+    pub fn is_creator(self) -> bool {
+        matches!(self, ChatMemberStatus::Creator { .. })
+    }
+
+    pub fn is_administrator(self) -> bool {
+        matches!(self, ChatMemberStatus::Administrator { .. })
+    }
+
+    /// Creator or administrator: the two standings that can moderate at all.
+    pub fn is_privileged(self) -> bool {
+        self.is_creator() || self.is_administrator()
     }
 }
 

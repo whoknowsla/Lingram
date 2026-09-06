@@ -210,7 +210,7 @@ impl ChatEditState {
     }
 
     pub fn is_creator(&self) -> bool {
-        matches!(self.status, ChatMemberStatus::Creator)
+        self.status.is_creator()
     }
 }
 
@@ -227,21 +227,14 @@ pub struct EditRights {
 
 pub fn edit_rights(permissions: ChatPermissions, status: ChatMemberStatus) -> EditRights {
     match status {
-        ChatMemberStatus::Creator => EditRights {
-            can_change_info: true,
-            can_invite_users: true,
-            can_restrict_members: true,
-        },
-        ChatMemberStatus::Administrator {
-            can_change_info,
-            can_invite_users,
-            can_restrict_members,
-            ..
-        } => EditRights {
-            can_change_info,
-            can_invite_users,
-            can_restrict_members,
-        },
+        ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
+            let rights = status.rights();
+            EditRights {
+                can_change_info: rights.can_change_info,
+                can_invite_users: rights.can_invite_users,
+                can_restrict_members: rights.can_restrict_members,
+            }
+        }
         ChatMemberStatus::Member => EditRights {
             can_change_info: permissions.can_change_info,
             can_invite_users: permissions.can_invite_users,
@@ -254,7 +247,7 @@ pub fn edit_rights(permissions: ChatPermissions, status: ChatMemberStatus) -> Ed
             can_invite_users: own.can_invite_users,
             can_restrict_members: false,
         },
-        ChatMemberStatus::Left | ChatMemberStatus::Banned => EditRights::default(),
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => EditRights::default(),
     }
 }
 
@@ -335,7 +328,7 @@ pub fn edit_sections(state: &ChatEditState) -> EditSections {
 pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
     let rights = edit_rights(facts.permissions, facts.status);
     let is_channel = matches!(facts.kind, ChatKind::Supergroup { is_channel: true });
-    let creator = matches!(facts.status, ChatMemberStatus::Creator);
+    let creator = facts.status.is_creator();
 
     if matches!(facts.kind, ChatKind::BasicGroup) {
         return EditSections {
@@ -575,6 +568,7 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ChatAdministratorRights;
 
     fn supergroup(is_channel: bool) -> ChatEditState {
         ChatEditState {
@@ -591,7 +585,7 @@ mod tests {
             join_to_send_messages: false,
             join_by_request: false,
             permissions: ChatPermissions::default(),
-            status: ChatMemberStatus::Creator,
+            status: ChatMemberStatus::OWNER,
             invite_link: String::new(),
             member_count: 3,
         }
@@ -635,6 +629,8 @@ mod tests {
             edit_rights(
                 permissions,
                 ChatMemberStatus::Restricted {
+                    is_member: true,
+                    restricted_until_date: 0,
                     permissions: ChatPermissions::NONE,
                 }
             ),
@@ -717,13 +713,10 @@ mod tests {
             is_public: true,
             has_linked_chat: false,
             permissions: ChatPermissions::NONE,
-            status: ChatMemberStatus::Administrator {
-                can_post_messages: false,
-                can_manage_video_chats: false,
-                can_change_info: false,
-                can_restrict_members: false,
+            status: ChatMemberStatus::administrator(ChatAdministratorRights {
                 can_invite_users: true,
-            },
+                ..ChatAdministratorRights::default()
+            }),
         };
         assert!(edit_rights(facts.permissions, facts.status).can_invite_users);
         assert!(!edit_sections_for(facts).any());

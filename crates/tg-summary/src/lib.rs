@@ -516,10 +516,10 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
         label.push_str(", bot");
     }
     let standing = match member.status {
-        ChatMemberStatus::Creator => Some("creator"),
+        ChatMemberStatus::Creator { .. } => Some("creator"),
         ChatMemberStatus::Administrator { .. } => Some("administrator"),
         ChatMemberStatus::Restricted { .. } => Some("restricted"),
-        ChatMemberStatus::Banned => Some("banned"),
+        ChatMemberStatus::Banned { .. } => Some("banned"),
         ChatMemberStatus::Left => Some("left"),
         ChatMemberStatus::Member => None,
     };
@@ -2510,7 +2510,14 @@ mod tests {
             is_bot,
         };
         assert_eq!(
-            chat_member_label(&member("Ada", ChatMemberStatus::Creator, false)),
+            chat_member_label(&member(
+                "Ada",
+                ChatMemberStatus::Creator {
+                    is_anonymous: false,
+                    is_member: true,
+                },
+                false,
+            )),
             "Ada, creator"
         );
         // An ordinary member says nothing extra: it is the default, and

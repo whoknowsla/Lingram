@@ -76,22 +76,22 @@ pub fn send_rights(
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
         ),
-        ChatMemberStatus::Administrator {
-            can_post_messages, ..
-        } if is_channel => (can_post_messages, can_post_messages),
-        ChatMemberStatus::Creator | ChatMemberStatus::Administrator { .. } => (true, true),
-        ChatMemberStatus::Restricted { permissions } => (
+        ChatMemberStatus::Administrator { rights, .. } if is_channel => {
+            (rights.can_post_messages, rights.can_post_messages)
+        }
+        ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => (true, true),
+        ChatMemberStatus::Restricted { permissions, .. } => (
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
         ),
-        ChatMemberStatus::Left | ChatMemberStatus::Banned => (false, false),
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => (false, false),
     };
 
     let restriction = if text {
         None
     } else {
         Some(match status {
-            ChatMemberStatus::Left | ChatMemberStatus::Banned => SendRestriction::NotMember,
+            ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => SendRestriction::NotMember,
             _ if is_channel => SendRestriction::ChannelReadOnly,
             ChatMemberStatus::Restricted { .. } => SendRestriction::Restricted,
             _ => SendRestriction::GroupMuted,
@@ -188,10 +188,10 @@ pub fn attach_rights(
     let effective = match status {
         // A creator, or an administrator of anything the post right did not
         // already exclude, is not bound by the chat-wide permissions.
-        ChatMemberStatus::Creator | ChatMemberStatus::Administrator { .. } => {
+        ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
             ChatPermissions::default()
         }
-        ChatMemberStatus::Restricted { permissions } => permissions,
+        ChatMemberStatus::Restricted { permissions, .. } => permissions,
         _ => permissions,
     };
     AttachRights {
@@ -249,7 +249,7 @@ pub fn can_change_auto_delete(
         ChatKind::Private { .. } | ChatKind::Secret { .. } => !is_saved_messages,
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => matches!(
             status,
-            Some(ChatMemberStatus::Creator) | Some(ChatMemberStatus::Administrator { .. })
+            Some(ChatMemberStatus::Creator { .. }) | Some(ChatMemberStatus::Administrator { .. })
         ),
     }
 }
@@ -257,6 +257,7 @@ pub fn can_change_auto_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ChatAdministratorRights;
 
     const CHANNEL: ChatKind = ChatKind::Supergroup { is_channel: true };
     const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
@@ -303,18 +304,14 @@ mod tests {
         ));
         assert!(can_change_auto_delete(
             &GROUP,
-            Some(ChatMemberStatus::Creator),
+            Some(ChatMemberStatus::OWNER),
             false
         ));
         assert!(can_change_auto_delete(
             &CHANNEL,
-            Some(ChatMemberStatus::Administrator {
-                can_post_messages: false,
-                can_manage_video_chats: false,
-                can_change_info: false,
-                can_restrict_members: false,
-                can_invite_users: false,
-            }),
+            Some(ChatMemberStatus::administrator(
+                ChatAdministratorRights::default()
+            )),
             false
         ));
         assert!(!can_change_auto_delete(&ChatKind::BasicGroup, None, false));
@@ -363,13 +360,9 @@ mod tests {
         let denied = send_rights(
             &CHANNEL,
             ChatPermissions::NONE,
-            Some(ChatMemberStatus::Administrator {
-                can_post_messages: false,
-                can_manage_video_chats: false,
-                can_change_info: false,
-                can_restrict_members: false,
-                can_invite_users: false,
-            }),
+            Some(ChatMemberStatus::administrator(
+                ChatAdministratorRights::default(),
+            )),
         );
         assert!(!denied.text);
         assert_eq!(denied.restriction, Some(SendRestriction::ChannelReadOnly));
@@ -377,13 +370,10 @@ mod tests {
         let allowed = send_rights(
             &CHANNEL,
             ChatPermissions::NONE,
-            Some(ChatMemberStatus::Administrator {
+            Some(ChatMemberStatus::administrator(ChatAdministratorRights {
                 can_post_messages: true,
-                can_manage_video_chats: false,
-                can_change_info: false,
-                can_restrict_members: false,
-                can_invite_users: false,
-            }),
+                ..ChatAdministratorRights::default()
+            })),
         );
         assert!(allowed.text && allowed.voice);
     }
@@ -395,13 +385,9 @@ mod tests {
         let rights = send_rights(
             &GROUP,
             ChatPermissions::NONE,
-            Some(ChatMemberStatus::Administrator {
-                can_post_messages: false,
-                can_manage_video_chats: false,
-                can_change_info: false,
-                can_restrict_members: false,
-                can_invite_users: false,
-            }),
+            Some(ChatMemberStatus::administrator(
+                ChatAdministratorRights::default(),
+            )),
         );
         assert!(rights.text && rights.voice);
     }
@@ -422,6 +408,8 @@ mod tests {
             &GROUP,
             ChatPermissions::default(),
             Some(ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 0,
                 permissions: ChatPermissions::NONE,
             }),
         );
@@ -431,7 +419,12 @@ mod tests {
 
     #[test]
     fn leaving_removes_every_right() {
-        for status in [ChatMemberStatus::Left, ChatMemberStatus::Banned] {
+        for status in [
+            ChatMemberStatus::Left,
+            ChatMemberStatus::Banned {
+                banned_until_date: 0,
+            },
+        ] {
             let rights = send_rights(&GROUP, ChatPermissions::default(), Some(status));
             assert!(!rights.text && !rights.voice);
             assert_eq!(rights.restriction, Some(SendRestriction::NotMember));
@@ -502,6 +495,8 @@ mod tests {
             &GROUP,
             ChatPermissions::default(),
             Some(ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 0,
                 permissions: ChatPermissions {
                     can_send_basic_messages: true,
                     ..ChatPermissions::NONE
@@ -533,13 +528,10 @@ mod tests {
             !attach_rights(
                 &CHANNEL,
                 allowed,
-                Some(ChatMemberStatus::Administrator {
+                Some(ChatMemberStatus::administrator(ChatAdministratorRights {
                     can_post_messages: true,
-                    can_manage_video_chats: false,
-                    can_change_info: false,
-                    can_restrict_members: false,
-                    can_invite_users: false,
-                }),
+                    ..ChatAdministratorRights::default()
+                })),
                 PrivatePeer::default(),
             )
             .poll

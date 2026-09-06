@@ -2892,7 +2892,7 @@ fn open_public_chat(inner: &Rc<Inner>, username: &str, open_profile: bool, draft
             }
             (
                 ChatKind::BasicGroup | ChatKind::Supergroup { .. },
-                Some(ChatMemberStatus::Banned),
+                Some(ChatMemberStatus::Banned { .. }),
             ) => {
                 inner
                     .announcer
