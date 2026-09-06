@@ -466,6 +466,26 @@ pub fn can_transfer_ownership(
         .all(|right| right.get(&rights))
 }
 
+/// Telegram's own slow-mode choices, in seconds. `0` is off.
+///
+/// These are the six the server accepts; a value the user cannot type is a
+/// value the server cannot refuse, which is why this is a fixed list rather
+/// than a number field.
+pub const SLOW_MODE_DELAYS: [i64; 7] = [0, 10, 30, 60, 300, 900, 3600];
+
+/// The index of the chat's current slow mode in [`SLOW_MODE_DELAYS`],
+/// inserting it if another client set a value this list does not carry — the
+/// same rule the self-destruct timer follows, and for the same reason: the
+/// drop-down must not read "Off" while members are still being throttled.
+pub fn slow_mode_options(current: i64) -> Vec<i64> {
+    let mut options = SLOW_MODE_DELAYS.to_vec();
+    if current > 0 && !options.contains(&current) {
+        options.push(current);
+        options.sort_unstable();
+    }
+    options
+}
+
 /// Which member list a page is showing. TDLib's `SupergroupMembersFilter`,
 /// narrowed to the four Unigram gives a page of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -897,6 +917,14 @@ mod tests {
             ChatMemberStatus::administrator(full),
             true
         ));
+    }
+
+    #[test]
+    fn an_unfamiliar_slow_mode_is_kept_rather_than_redrawn_as_off() {
+        assert_eq!(slow_mode_options(0), SLOW_MODE_DELAYS.to_vec());
+        let options = slow_mode_options(45);
+        assert!(options.contains(&45));
+        assert!(options.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

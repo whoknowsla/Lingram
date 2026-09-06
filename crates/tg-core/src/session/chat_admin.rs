@@ -141,6 +141,13 @@ impl Session {
                         .unwrap_or("")
                         .to_owned(),
                     member_count: group["member_count"].as_i64().unwrap_or(0),
+                    // A basic group has neither; choosing either one is what
+                    // upgrades it, the same way its history choice does.
+                    slow_mode_delay: 0,
+                    has_aggressive_anti_spam_enabled: false,
+                    can_toggle_aggressive_anti_spam: full["can_toggle_aggressive_anti_spam"]
+                        .as_bool()
+                        .unwrap_or(false),
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -186,6 +193,13 @@ impl Session {
                         .as_i64()
                         .or_else(|| group["member_count"].as_i64())
                         .unwrap_or(0),
+                    slow_mode_delay: full["slow_mode_delay"].as_i64().unwrap_or(0),
+                    has_aggressive_anti_spam_enabled: full["has_aggressive_anti_spam_enabled"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    can_toggle_aggressive_anti_spam: full["can_toggle_aggressive_anti_spam"]
+                        .as_bool()
+                        .unwrap_or(false),
                 })
             }
             ChatKind::Private { .. } | ChatKind::Secret { .. } => Err(TdError::Decode(
@@ -285,6 +299,14 @@ impl Session {
             }
             ChatEditChange::UpgradeToSupergroup => {
                 return self.upgrade_to_supergroup(chat_id).await;
+            }
+            ChatEditChange::SlowModeDelay(seconds) => {
+                self.set_chat_slow_mode_delay(chat_id, *seconds).await?;
+            }
+            ChatEditChange::AggressiveAntiSpam(enabled) => {
+                let supergroup_id = self.supergroup_id(chat_id).await?;
+                self.set_aggressive_anti_spam(supergroup_id, *enabled)
+                    .await?;
             }
             ChatEditChange::AllHistoryAvailable(available) => {
                 let supergroup_id = self.supergroup_id(chat_id).await?;

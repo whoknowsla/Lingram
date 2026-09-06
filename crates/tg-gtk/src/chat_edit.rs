@@ -274,6 +274,61 @@ fn build(
         view.add(&permissions_page(&editor, &button));
     }
 
+    if sections.moderation {
+        // Slow mode and the anti-spam filter both decide what *members* may
+        // do, so they sit with the permissions row rather than with the
+        // chat's own settings.
+        let options = tg_core::moderation::slow_mode_options(state.slow_mode_delay);
+        let labels: Vec<String> = options
+            .iter()
+            .map(|seconds| tg_summary::slow_mode_label(*seconds))
+            .collect();
+        let model: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let choice = gtk::DropDown::from_strings(&model);
+        if let Some(index) = options
+            .iter()
+            .position(|value| *value == state.slow_mode_delay)
+        {
+            choice.set_selected(index as u32);
+        }
+        choice.connect_selected_notify({
+            let editor = Rc::clone(&editor);
+            let options = options.clone();
+            move |drop_down| {
+                let seconds = options
+                    .get(drop_down.selected() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                editor.draft.borrow_mut().slow_mode_delay = seconds;
+            }
+        });
+        column.append(&field(
+            "Slow mode",
+            &choice,
+            "How long a member must wait between messages. Administrators are \
+             not affected.",
+        ));
+
+        // Absent, not disabled, where Telegram will not honour it: TDLib
+        // offers the filter only above a member threshold of its own.
+        if state.can_toggle_aggressive_anti_spam {
+            let anti_spam = switch_row(
+                "Aggressive anti-spam",
+                "Lets Telegram delete more suspected spam automatically. It \
+                 sometimes deletes ordinary messages, which Recent actions \
+                 then lets you report.",
+                state.has_aggressive_anti_spam_enabled,
+            );
+            anti_spam.switch.connect_active_notify({
+                let editor = Rc::clone(&editor);
+                move |toggle| {
+                    editor.draft.borrow_mut().has_aggressive_anti_spam_enabled = toggle.is_active();
+                }
+            });
+            column.append(&anti_spam.row);
+        }
+    }
+
     if sections.sign_messages {
         let sign = switch_row(
             "Sign Messages",

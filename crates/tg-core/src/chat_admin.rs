@@ -179,6 +179,15 @@ pub struct ChatEditState {
     pub status: ChatMemberStatus,
     pub invite_link: String,
     pub member_count: i64,
+    /// Seconds a non-administrator must wait between messages, 0 for off.
+    /// Supergroups only; TDLib has no such setting for a channel or a basic
+    /// group.
+    pub slow_mode_delay: i64,
+    pub has_aggressive_anti_spam_enabled: bool,
+    /// `supergroupFullInfo.can_toggle_aggressive_anti_spam`. Telegram only
+    /// offers the filter above a member threshold of its own choosing, so the
+    /// switch is absent rather than present and refused.
+    pub can_toggle_aggressive_anti_spam: bool,
 }
 
 impl ChatEditState {
@@ -274,6 +283,10 @@ pub struct EditSections {
     pub invite_link: bool,
     /// Deleting the whole chat. Creator only.
     pub delete: bool,
+    /// Slow mode and the aggressive anti-spam filter. Groups only, and with
+    /// the same right the permissions page needs — both decide what ordinary
+    /// members may do, which is what `can_restrict_members` means.
+    pub moderation: bool,
 }
 
 impl EditSections {
@@ -286,6 +299,7 @@ impl EditSections {
     /// no invite-link row.
     pub fn any(self) -> bool {
         self.name
+            || self.moderation
             || self.chat_type
             || self.history
             || self.permissions
@@ -339,6 +353,10 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             sign_messages: false,
             invite_link: rights.can_invite_users,
             delete: creator,
+            // A basic group holds neither setting, but offering them is what
+            // makes the upgrade happen — the same reason its history and
+            // username rows exist.
+            moderation: rights.can_restrict_members,
         };
     }
     if matches!(
@@ -359,6 +377,7 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
         sign_messages: is_channel && rights.can_change_info,
         invite_link: rights.can_invite_users && !facts.is_public,
         delete: creator,
+        moderation: !is_channel && rights.can_restrict_members,
     }
 }
 
@@ -466,6 +485,8 @@ pub struct ChatEditDraft {
     pub show_message_sender: bool,
     pub has_protected_content: bool,
     pub permissions: ChatPermissions,
+    pub slow_mode_delay: i64,
+    pub has_aggressive_anti_spam_enabled: bool,
 }
 
 impl ChatEditDraft {
@@ -480,6 +501,8 @@ impl ChatEditDraft {
             show_message_sender: state.show_message_sender,
             has_protected_content: state.has_protected_content,
             permissions: state.permissions,
+            slow_mode_delay: state.slow_mode_delay,
+            has_aggressive_anti_spam_enabled: state.has_aggressive_anti_spam_enabled,
         }
     }
 }
@@ -501,6 +524,8 @@ pub enum ChatEditChange {
         show_message_sender: bool,
     },
     ProtectedContent(bool),
+    SlowModeDelay(i64),
+    AggressiveAntiSpam(bool),
 }
 
 /// The ordered writes that turn `state` into `draft`.
@@ -562,6 +587,24 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
             draft.has_protected_content,
         ));
     }
+    // Both of these are supergroup settings, so they follow the upgrade for
+    // the same reason the username does: a basic group has nowhere to put
+    // them.
+    if sections.moderation
+        && draft.slow_mode_delay != state.slow_mode_delay
+        && (!state.is_basic_group() || upgrading)
+    {
+        changes.push(ChatEditChange::SlowModeDelay(draft.slow_mode_delay));
+    }
+    if sections.moderation
+        && state.can_toggle_aggressive_anti_spam
+        && draft.has_aggressive_anti_spam_enabled != state.has_aggressive_anti_spam_enabled
+        && (!state.is_basic_group() || upgrading)
+    {
+        changes.push(ChatEditChange::AggressiveAntiSpam(
+            draft.has_aggressive_anti_spam_enabled,
+        ));
+    }
     changes
 }
 
@@ -588,6 +631,9 @@ mod tests {
             status: ChatMemberStatus::OWNER,
             invite_link: String::new(),
             member_count: 3,
+            slow_mode_delay: 0,
+            has_aggressive_anti_spam_enabled: false,
+            can_toggle_aggressive_anti_spam: true,
         }
     }
 
@@ -799,5 +845,108 @@ mod tests {
                 show_message_sender: false,
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod moderation_section_tests {
+    use super::*;
+    use crate::types::ChatAdministratorRights;
+
+    fn group() -> ChatEditState {
+        ChatEditState {
+            kind: ChatKind::Supergroup { is_channel: false },
+            title: "Team".into(),
+            description: String::new(),
+            username: String::new(),
+            active_usernames: Vec::new(),
+            is_all_history_available: true,
+            sign_messages: false,
+            show_message_sender: false,
+            has_linked_chat: false,
+            has_protected_content: false,
+            join_to_send_messages: false,
+            join_by_request: false,
+            permissions: ChatPermissions::default(),
+            status: ChatMemberStatus::OWNER,
+            invite_link: String::new(),
+            member_count: 20,
+            slow_mode_delay: 0,
+            has_aggressive_anti_spam_enabled: false,
+            can_toggle_aggressive_anti_spam: true,
+        }
+    }
+
+    #[test]
+    fn slow_mode_and_anti_spam_belong_to_groups_and_to_moderators() {
+        assert!(edit_sections(&group()).moderation);
+
+        let mut channel = group();
+        channel.kind = ChatKind::Supergroup { is_channel: true };
+        // A channel has no slow mode: only members post in a group.
+        assert!(!edit_sections(&channel).moderation);
+
+        let mut plain = group();
+        plain.status = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_change_info: true,
+            ..ChatAdministratorRights::default()
+        });
+        assert!(!edit_sections(&plain).moderation);
+    }
+
+    #[test]
+    fn only_changed_moderation_settings_are_written() {
+        let state = group();
+        let mut draft = ChatEditDraft::from_state(&state);
+        assert!(plan(&state, &draft).is_empty());
+
+        draft.slow_mode_delay = 30;
+        assert_eq!(
+            plan(&state, &draft),
+            vec![ChatEditChange::SlowModeDelay(30)]
+        );
+
+        draft.has_aggressive_anti_spam_enabled = true;
+        assert_eq!(
+            plan(&state, &draft),
+            vec![
+                ChatEditChange::SlowModeDelay(30),
+                ChatEditChange::AggressiveAntiSpam(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_anti_spam_switch_is_not_written_where_telegram_refuses_it() {
+        let mut state = group();
+        state.can_toggle_aggressive_anti_spam = false;
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.has_aggressive_anti_spam_enabled = true;
+        assert!(plan(&state, &draft).is_empty());
+    }
+
+    #[test]
+    fn a_basic_group_becomes_a_supergroup_before_either_setting_is_written() {
+        let mut state = group();
+        state.kind = ChatKind::BasicGroup;
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.slow_mode_delay = 60;
+        // Nothing to upgrade *for* on its own: slow mode alone does not force
+        // the upgrade, because Unigram's upgrade triggers are the username
+        // and the history choice. The write is therefore skipped rather than
+        // sent to a chat that cannot hold it.
+        assert!(plan(&state, &draft).is_empty());
+
+        draft.is_all_history_available = !state.is_all_history_available;
+        let changes = plan(&state, &draft);
+        let upgrade = changes
+            .iter()
+            .position(|change| *change == ChatEditChange::UpgradeToSupergroup)
+            .expect("the upgrade is planned");
+        let slow = changes
+            .iter()
+            .position(|change| *change == ChatEditChange::SlowModeDelay(60))
+            .expect("slow mode is planned");
+        assert!(upgrade < slow);
     }
 }
