@@ -143,6 +143,8 @@ mod chats;
 mod files;
 mod history;
 mod messaging;
+mod moderation;
+pub use moderation::{ChatAdministrator, OwnershipTransferReadiness};
 mod report;
 mod secret_chats;
 

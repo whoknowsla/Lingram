@@ -1,0 +1,914 @@
+//! Group and channel moderation: who may act on whom, and what the action is.
+//!
+//! Every decision here is a port of Unigram's, and every one of them is a
+//! *pure* function for the same reason the message menu is: the popup menu,
+//! the member list, the rights editor and the tests all have to agree about
+//! what this account may do, and a rule that lives in a widget callback
+//! cannot be checked.
+//!
+//! The three gating predicates are `ProfileMembersTabPage.xaml.cs`'s
+//! `MemberPromote_Loaded`, `MemberRestrict_Loaded` and `MemberRemove_Loaded`
+//! ported line for line. They read shorter here only because
+//! `ChatMemberStatus::rights` already reports a creator as holding every
+//! right, which is what TDLib's own description of `chatMemberStatusCreator`
+//! says it is — Unigram spells the owner out as a separate arm each time.
+//!
+//! Two rules are worth stating outright, because breaking either is silent:
+//!
+//! - **A right that is not applicable to this chat is written as `false`,
+//!   never carried over.** Unigram's promote does exactly this
+//!   (`channel && _canEditMessages`, `!channel && _canPinMessages`), and it
+//!   matters because a supergroup that was once a channel, or a draft built
+//!   from a member of another chat, would otherwise send TDLib a right the
+//!   chat cannot honour.
+//! - **An administrator left holding nothing is a demotion**, not an
+//!   administrator with an empty menu — Unigram's `hasNoRights` turns the
+//!   write into `chatMemberStatusMember`, which is what the server would do
+//!   with it anyway.
+
+use crate::actions::MenuEntry;
+use crate::types::{ChatAdministratorRights, ChatKind, ChatMemberStatus, ChatPermissions, UserId};
+
+/// What a member's context menu may offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberAction {
+    /// Open the private conversation with this person.
+    OpenChat,
+    /// Make them an administrator, or change the rights of one.
+    Promote { editing: bool },
+    /// Restrict what they may send, or change an existing restriction.
+    Restrict { editing: bool },
+    /// Remove them from the chat. TDLib has no "remove": Unigram writes
+    /// `chatMemberStatusBanned` and so does this, which is also what lets
+    /// them be added back.
+    Remove,
+    /// Lift a ban or a restriction, from the Removed and Restricted lists.
+    Reinstate,
+}
+
+impl MemberAction {
+    pub fn id(self) -> &'static str {
+        match self {
+            MemberAction::OpenChat => "member-open-chat",
+            MemberAction::Promote { .. } => "member-promote",
+            MemberAction::Restrict { .. } => "member-restrict",
+            MemberAction::Remove => "member-remove",
+            MemberAction::Reinstate => "member-reinstate",
+        }
+    }
+
+    /// `is_channel` changes only the wording, as it does in Unigram
+    /// (`ChannelRemoveUser` against `KickFromGroup`).
+    pub fn label(self, is_channel: bool) -> &'static str {
+        match self {
+            MemberAction::OpenChat => "Open chat",
+            MemberAction::Promote { editing: false } => "Promote to administrator\u{2026}",
+            MemberAction::Promote { editing: true } => "Edit administrator rights\u{2026}",
+            MemberAction::Restrict { editing: false } => "Restrict\u{2026}",
+            MemberAction::Restrict { editing: true } => "Change restrictions\u{2026}",
+            MemberAction::Remove if is_channel => "Remove from channel",
+            MemberAction::Remove => "Remove from group",
+            MemberAction::Reinstate => "Add back",
+        }
+    }
+
+    pub fn is_destructive(self) -> bool {
+        matches!(self, MemberAction::Remove)
+    }
+}
+
+/// Everything a decision about one member needs.
+#[derive(Debug, Clone, Copy)]
+pub struct MemberContext {
+    pub kind: ChatKind,
+    /// This account's own standing in the chat.
+    pub my_status: ChatMemberStatus,
+    pub member_status: ChatMemberStatus,
+    /// The member's user id, 0 when the member is a chat posting as itself —
+    /// which TDLib allows only as a Left or Banned member.
+    pub member_user_id: UserId,
+    /// `chatMember.inviter_user_id == my_id`. The only thing that lets a
+    /// basic group's administrator remove another administrator.
+    pub invited_by_me: bool,
+    pub my_id: UserId,
+}
+
+impl MemberContext {
+    fn is_self(&self) -> bool {
+        self.member_user_id != 0 && self.member_user_id == self.my_id
+    }
+
+    fn is_channel(&self) -> bool {
+        matches!(self.kind, ChatKind::Supergroup { is_channel: true })
+    }
+
+    /// TDLib refuses to edit an administrator this account did not appoint,
+    /// and says so before the request rather than after it.
+    fn member_is_locked(&self) -> bool {
+        matches!(
+            self.member_status,
+            ChatMemberStatus::Administrator {
+                can_be_edited: false,
+                ..
+            }
+        )
+    }
+}
+
+/// May this account promote or edit this member's administrator rights?
+pub fn can_promote(context: &MemberContext) -> bool {
+    if context.member_status.is_creator() || context.is_self() {
+        return false;
+    }
+    context.my_status.is_privileged() && context.my_status.rights().can_promote_members
+}
+
+/// May this account restrict what this member sends?
+///
+/// Never in a channel: `chatMemberStatusRestricted` is documented as "not
+/// supported in basic groups and channels", so the entry is absent rather
+/// than present and refused.
+pub fn can_restrict(context: &MemberContext) -> bool {
+    if context.member_status.is_creator() || context.member_is_locked() || context.is_self() {
+        return false;
+    }
+    if context.is_channel() || matches!(context.kind, ChatKind::BasicGroup) {
+        return false;
+    }
+    context.my_status.is_privileged() && context.my_status.rights().can_restrict_members
+}
+
+/// May this account remove this member?
+pub fn can_remove(context: &MemberContext) -> bool {
+    if context.member_status.is_creator() || context.member_is_locked() || context.is_self() {
+        return false;
+    }
+    // Unigram's one basic-group exception: an administrator there may remove
+    // only the members they invited themselves, whatever their rights say.
+    if matches!(context.kind, ChatKind::BasicGroup) && context.my_status.is_administrator() {
+        return context.invited_by_me;
+    }
+    context.my_status.is_privileged() && context.my_status.rights().can_restrict_members
+}
+
+/// The context menu for one member of a group or channel.
+///
+/// Removing is last and in a group of its own: it is the entry that takes
+/// somebody out of the chat, and it must not sit next to the two that only
+/// change what they may do inside it.
+pub fn member_menu(context: &MemberContext) -> Vec<MenuEntry<MemberAction>> {
+    let mut open = Vec::new();
+    if context.member_user_id != 0 && !context.is_self() {
+        open.push(MemberAction::OpenChat);
+    }
+
+    let mut rights = Vec::new();
+    if can_promote(context) {
+        rights.push(MemberAction::Promote {
+            editing: context.member_status.is_administrator(),
+        });
+    }
+    if can_restrict(context) {
+        rights.push(MemberAction::Restrict {
+            editing: matches!(context.member_status, ChatMemberStatus::Restricted { .. }),
+        });
+    }
+
+    // A member already out of the chat is put back rather than removed again.
+    let out = matches!(
+        context.member_status,
+        ChatMemberStatus::Banned { .. } | ChatMemberStatus::Left
+    );
+    let mut removal = Vec::new();
+    if out {
+        if can_remove(context) {
+            removal.push(MemberAction::Reinstate);
+        }
+    } else if can_remove(context) {
+        removal.push(MemberAction::Remove);
+    }
+
+    crate::actions::flatten_groups(vec![open, rights, removal])
+}
+
+/// One editable administrator right. `can_manage_chat` is deliberately not
+/// here: Unigram does not offer it either, TDLib derives it, and the field is
+/// still carried through the round trip by `ChatAdministratorRights`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminRight {
+    ChangeInfo,
+    PostMessages,
+    EditMessages,
+    DeleteMessages,
+    ManageDirectMessages,
+    InviteUsers,
+    PinMessages,
+    ManageTags,
+    ManageTopics,
+    RestrictMembers,
+    PromoteMembers,
+    ManageVideoChats,
+    PostStories,
+    EditStories,
+    DeleteStories,
+    IsAnonymous,
+}
+
+impl AdminRight {
+    pub fn get(self, rights: &ChatAdministratorRights) -> bool {
+        match self {
+            AdminRight::ChangeInfo => rights.can_change_info,
+            AdminRight::PostMessages => rights.can_post_messages,
+            AdminRight::EditMessages => rights.can_edit_messages,
+            AdminRight::DeleteMessages => rights.can_delete_messages,
+            AdminRight::ManageDirectMessages => rights.can_manage_direct_messages,
+            AdminRight::InviteUsers => rights.can_invite_users,
+            AdminRight::PinMessages => rights.can_pin_messages,
+            AdminRight::ManageTags => rights.can_manage_tags,
+            AdminRight::ManageTopics => rights.can_manage_topics,
+            AdminRight::RestrictMembers => rights.can_restrict_members,
+            AdminRight::PromoteMembers => rights.can_promote_members,
+            AdminRight::ManageVideoChats => rights.can_manage_video_chats,
+            AdminRight::PostStories => rights.can_post_stories,
+            AdminRight::EditStories => rights.can_edit_stories,
+            AdminRight::DeleteStories => rights.can_delete_stories,
+            AdminRight::IsAnonymous => rights.is_anonymous,
+        }
+    }
+
+    pub fn set(self, rights: &mut ChatAdministratorRights, value: bool) {
+        match self {
+            AdminRight::ChangeInfo => rights.can_change_info = value,
+            AdminRight::PostMessages => rights.can_post_messages = value,
+            AdminRight::EditMessages => rights.can_edit_messages = value,
+            AdminRight::DeleteMessages => rights.can_delete_messages = value,
+            AdminRight::ManageDirectMessages => rights.can_manage_direct_messages = value,
+            AdminRight::InviteUsers => rights.can_invite_users = value,
+            AdminRight::PinMessages => rights.can_pin_messages = value,
+            AdminRight::ManageTags => rights.can_manage_tags = value,
+            AdminRight::ManageTopics => rights.can_manage_topics = value,
+            AdminRight::RestrictMembers => rights.can_restrict_members = value,
+            AdminRight::PromoteMembers => rights.can_promote_members = value,
+            AdminRight::ManageVideoChats => rights.can_manage_video_chats = value,
+            AdminRight::PostStories => rights.can_post_stories = value,
+            AdminRight::EditStories => rights.can_edit_stories = value,
+            AdminRight::DeleteStories => rights.can_delete_stories = value,
+            AdminRight::IsAnonymous => rights.is_anonymous = value,
+        }
+    }
+}
+
+/// Which rights exist at all in this chat, in the order Unigram lists them.
+///
+/// A basic group answers with none: TDLib's own schema says "in basic groups,
+/// administrators have all applicable rights", and Unigram hides the whole
+/// panel there. A rights editor of unmovable check boxes would be a screenful
+/// of tab stops that change nothing.
+pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
+    let is_channel = match kind {
+        ChatKind::Supergroup { is_channel } => *is_channel,
+        _ => return Vec::new(),
+    };
+    let mut rights = vec![AdminRight::ChangeInfo];
+    if is_channel {
+        rights.push(AdminRight::PostMessages);
+        rights.push(AdminRight::EditMessages);
+    }
+    rights.push(AdminRight::DeleteMessages);
+    if is_channel {
+        rights.push(AdminRight::ManageDirectMessages);
+    }
+    rights.push(AdminRight::InviteUsers);
+    if !is_channel {
+        rights.push(AdminRight::PinMessages);
+        rights.push(AdminRight::ManageTags);
+    }
+    if is_forum {
+        rights.push(AdminRight::ManageTopics);
+    }
+    rights.push(AdminRight::RestrictMembers);
+    rights.push(AdminRight::PostStories);
+    rights.push(AdminRight::EditStories);
+    rights.push(AdminRight::DeleteStories);
+    if !is_channel {
+        rights.push(AdminRight::ManageVideoChats);
+    }
+    rights.push(AdminRight::PromoteMembers);
+    if !is_channel {
+        rights.push(AdminRight::IsAnonymous);
+    }
+    rights
+}
+
+/// The rights a promotion starts from.
+///
+/// An existing administrator keeps what they hold. Anybody else starts with
+/// everything applicable *except* the power to appoint further
+/// administrators, which is Unigram's rule
+/// (`CanPromoteMembers = member.Status is ChatMemberStatusCreator`) and
+/// Telegram's convention: handing out the right to hand out rights is the one
+/// thing a new administrator does not get by default.
+pub fn initial_promotion_rights(
+    kind: &ChatKind,
+    is_forum: bool,
+    member_status: ChatMemberStatus,
+) -> ChatAdministratorRights {
+    if let ChatMemberStatus::Administrator { rights, .. } = member_status {
+        return rights;
+    }
+    let mut rights = ChatAdministratorRights::default();
+    for right in applicable_rights(kind, is_forum) {
+        if right == AdminRight::PromoteMembers && !member_status.is_creator() {
+            continue;
+        }
+        if right == AdminRight::IsAnonymous {
+            // Anonymity is a choice about how they appear, not a power. It
+            // starts off, as it does in Unigram.
+            continue;
+        }
+        right.set(&mut rights, true);
+    }
+    rights
+}
+
+/// The status to write for a promotion, with every inapplicable right forced
+/// to `false` and an empty set turned into a demotion.
+///
+/// Both halves are Unigram's: the per-chat masking is its `channel && …` /
+/// `!channel && …` write, and the demotion is its `hasNoRights`.
+pub fn promotion_status(
+    kind: &ChatKind,
+    is_forum: bool,
+    current: ChatMemberStatus,
+    chosen: ChatAdministratorRights,
+) -> ChatMemberStatus {
+    let applicable = applicable_rights(kind, is_forum);
+
+    // The owner cannot be promoted; the only thing this dialog changes about
+    // them is whether they are shown as an ordinary member of the group.
+    if let ChatMemberStatus::Creator { is_member, .. } = current {
+        return ChatMemberStatus::Creator {
+            is_anonymous: applicable.contains(&AdminRight::IsAnonymous) && chosen.is_anonymous,
+            is_member,
+        };
+    }
+
+    // A basic group's administrators hold every right by definition, so there
+    // is nothing to mask and nothing that could come out empty.
+    if matches!(kind, ChatKind::BasicGroup) {
+        return ChatMemberStatus::administrator(ChatAdministratorRights::default());
+    }
+
+    let mut rights = ChatAdministratorRights::default();
+    for right in &applicable {
+        right.set(&mut rights, right.get(&chosen));
+    }
+    if !rights.any() {
+        return ChatMemberStatus::Member;
+    }
+    ChatMemberStatus::administrator(rights)
+}
+
+/// How long a restriction or a ban lasts. Unigram's list verbatim
+/// (`SupergroupEditRestrictedViewModel`), minus its custom-date entry — a
+/// date picker is a surface this client does not have, and is recorded as a
+/// gap rather than approximated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictionDuration {
+    Hour,
+    Day,
+    Week,
+    Month,
+    Forever,
+}
+
+impl RestrictionDuration {
+    pub const ALL: [RestrictionDuration; 5] = [
+        RestrictionDuration::Hour,
+        RestrictionDuration::Day,
+        RestrictionDuration::Week,
+        RestrictionDuration::Month,
+        RestrictionDuration::Forever,
+    ];
+
+    /// The Unix time TDLib wants, from a clock reading. Zero means forever,
+    /// which is what the schema asks for and what Telegram shows as "never
+    /// expires".
+    pub fn until(self, now: i64) -> i64 {
+        match self {
+            RestrictionDuration::Hour => now + 60 * 60,
+            RestrictionDuration::Day => now + 60 * 60 * 24,
+            RestrictionDuration::Week => now + 60 * 60 * 24 * 7,
+            RestrictionDuration::Month => now + 60 * 60 * 24 * 30,
+            RestrictionDuration::Forever => 0,
+        }
+    }
+}
+
+/// The permissions a restriction editor starts from: the member's own if they
+/// are already restricted, otherwise the chat's defaults — which is what
+/// "restrict" means, taking something away from what everybody has.
+pub fn initial_restriction(
+    chat_permissions: ChatPermissions,
+    member_status: ChatMemberStatus,
+) -> ChatPermissions {
+    match member_status {
+        ChatMemberStatus::Restricted { permissions, .. } => permissions,
+        _ => chat_permissions,
+    }
+}
+
+/// The status a restriction writes.
+///
+/// A restriction that takes nothing away is not a restriction: TDLib would
+/// store one that grants the chat defaults and the member would show as
+/// "restricted" for no reason, so it collapses back to an ordinary member.
+pub fn restriction_status(
+    chat_permissions: ChatPermissions,
+    chosen: ChatPermissions,
+    until: i64,
+) -> ChatMemberStatus {
+    if chosen == chat_permissions {
+        return ChatMemberStatus::Member;
+    }
+    ChatMemberStatus::Restricted {
+        is_member: true,
+        restricted_until_date: until,
+        permissions: chosen,
+    }
+}
+
+/// Whether this account may hand the chat over to this member.
+///
+/// Only an owner may, never to another owner, never to a bot or a deleted
+/// account, and — Unigram's rule, which is really Telegram's — only once the
+/// member already holds every right the chat has, so ownership is never the
+/// first privilege somebody is given.
+pub fn can_transfer_ownership(
+    kind: &ChatKind,
+    is_forum: bool,
+    my_status: ChatMemberStatus,
+    member_status: ChatMemberStatus,
+    member_is_regular_user: bool,
+) -> bool {
+    if !matches!(kind, ChatKind::Supergroup { .. }) {
+        return false;
+    }
+    if !my_status.is_creator() || member_status.is_creator() || !member_is_regular_user {
+        return false;
+    }
+    let rights = member_status.rights();
+    applicable_rights(kind, is_forum)
+        .into_iter()
+        // Anonymity is a presentation choice, not a power, so it is not a
+        // precondition for owning the chat.
+        .filter(|right| *right != AdminRight::IsAnonymous)
+        .all(|right| right.get(&rights))
+}
+
+/// Which member list a page is showing. TDLib's `SupergroupMembersFilter`,
+/// narrowed to the four Unigram gives a page of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemberFilter {
+    #[default]
+    Recent,
+    Administrators,
+    Restricted,
+    Banned,
+}
+
+impl MemberFilter {
+    pub const ALL: [MemberFilter; 4] = [
+        MemberFilter::Recent,
+        MemberFilter::Administrators,
+        MemberFilter::Restricted,
+        MemberFilter::Banned,
+    ];
+
+    pub fn td_type(self) -> &'static str {
+        match self {
+            MemberFilter::Recent => "supergroupMembersFilterRecent",
+            MemberFilter::Administrators => "supergroupMembersFilterAdministrators",
+            MemberFilter::Restricted => "supergroupMembersFilterRestricted",
+            MemberFilter::Banned => "supergroupMembersFilterBanned",
+        }
+    }
+
+    /// Whether the filter's request takes a `query` field. Sending one where
+    /// TDLib does not expect it is not an error, but leaving it out where it
+    /// is expected changes the request's shape.
+    pub fn takes_query(self) -> bool {
+        matches!(self, MemberFilter::Restricted | MemberFilter::Banned)
+    }
+
+    pub fn from_index(index: usize) -> MemberFilter {
+        MemberFilter::ALL
+            .get(index)
+            .copied()
+            .unwrap_or(MemberFilter::Recent)
+    }
+
+    /// The lists a basic group has: only its members. TDLib will not filter a
+    /// basic group's membership at all — `getSupergroupMembers` needs a
+    /// supergroup — so offering the chooser there would be a control that
+    /// cannot work.
+    pub fn available(kind: &ChatKind, can_restrict_members: bool) -> Vec<MemberFilter> {
+        if !matches!(kind, ChatKind::Supergroup { .. }) {
+            return vec![MemberFilter::Recent];
+        }
+        let mut filters = vec![MemberFilter::Recent, MemberFilter::Administrators];
+        // The restricted and removed lists are administrator-only in TDLib,
+        // which refuses the filters outright without the right.
+        if can_restrict_members {
+            filters.push(MemberFilter::Restricted);
+            filters.push(MemberFilter::Banned);
+        }
+        filters
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
+    const CHANNEL: ChatKind = ChatKind::Supergroup { is_channel: true };
+
+    const ME: UserId = 1;
+    const THEM: UserId = 2;
+
+    fn admin(rights: ChatAdministratorRights) -> ChatMemberStatus {
+        ChatMemberStatus::administrator(rights)
+    }
+
+    fn all_rights() -> ChatAdministratorRights {
+        ChatMemberStatus::OWNER.rights()
+    }
+
+    fn context(kind: ChatKind, mine: ChatMemberStatus, theirs: ChatMemberStatus) -> MemberContext {
+        MemberContext {
+            kind,
+            my_status: mine,
+            member_status: theirs,
+            member_user_id: THEM,
+            invited_by_me: false,
+            my_id: ME,
+        }
+    }
+
+    #[test]
+    fn nobody_may_act_on_the_owner_or_on_themselves() {
+        let mut c = context(GROUP, ChatMemberStatus::OWNER, ChatMemberStatus::OWNER);
+        assert!(!can_promote(&c));
+        assert!(!can_restrict(&c));
+        assert!(!can_remove(&c));
+
+        c.member_status = ChatMemberStatus::Member;
+        c.member_user_id = ME;
+        assert!(!can_promote(&c));
+        assert!(!can_restrict(&c));
+        assert!(!can_remove(&c));
+    }
+
+    #[test]
+    fn an_administrator_this_account_did_not_appoint_is_untouchable() {
+        let locked = ChatMemberStatus::Administrator {
+            can_be_edited: false,
+            rights: ChatAdministratorRights::default(),
+        };
+        let c = context(GROUP, ChatMemberStatus::OWNER, locked);
+        assert!(!can_restrict(&c));
+        assert!(!can_remove(&c));
+        // Promotion is deliberately *not* gated on can_be_edited, exactly as
+        // Unigram leaves it: the server decides, and the editor it opens is
+        // read-only in that case.
+        assert!(can_promote(&c));
+    }
+
+    #[test]
+    fn each_power_needs_the_matching_right() {
+        let promoter = admin(ChatAdministratorRights {
+            can_promote_members: true,
+            ..ChatAdministratorRights::default()
+        });
+        let restricter = admin(ChatAdministratorRights {
+            can_restrict_members: true,
+            ..ChatAdministratorRights::default()
+        });
+        let plain = admin(ChatAdministratorRights::default());
+
+        assert!(can_promote(&context(
+            GROUP,
+            promoter,
+            ChatMemberStatus::Member
+        )));
+        assert!(!can_promote(&context(
+            GROUP,
+            restricter,
+            ChatMemberStatus::Member
+        )));
+        assert!(can_restrict(&context(
+            GROUP,
+            restricter,
+            ChatMemberStatus::Member
+        )));
+        assert!(!can_restrict(&context(
+            GROUP,
+            promoter,
+            ChatMemberStatus::Member
+        )));
+        assert!(!can_remove(&context(
+            GROUP,
+            plain,
+            ChatMemberStatus::Member
+        )));
+    }
+
+    #[test]
+    fn a_channel_and_a_basic_group_cannot_restrict_at_all() {
+        // chatMemberStatusRestricted is "not supported in basic groups and
+        // channels", so the entry is absent rather than refused.
+        let c = context(CHANNEL, ChatMemberStatus::OWNER, ChatMemberStatus::Member);
+        assert!(!can_restrict(&c));
+        assert!(can_remove(&c));
+        let c = context(
+            ChatKind::BasicGroup,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::Member,
+        );
+        assert!(!can_restrict(&c));
+    }
+
+    #[test]
+    fn a_basic_groups_administrator_removes_only_their_own_invitees() {
+        let mut c = context(
+            ChatKind::BasicGroup,
+            admin(all_rights()),
+            ChatMemberStatus::Member,
+        );
+        assert!(!can_remove(&c));
+        c.invited_by_me = true;
+        assert!(can_remove(&c));
+        // The owner is not bound by it.
+        c.my_status = ChatMemberStatus::OWNER;
+        c.invited_by_me = false;
+        assert!(can_remove(&c));
+    }
+
+    #[test]
+    fn a_member_already_out_of_the_chat_is_added_back_not_removed_again() {
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+        let entries: Vec<MemberAction> =
+            member_menu(&context(GROUP, ChatMemberStatus::OWNER, banned))
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    MenuEntry::Item(action) => Some(action),
+                    MenuEntry::Separator => None,
+                })
+                .collect();
+        assert!(entries.contains(&MemberAction::Reinstate));
+        assert!(!entries.contains(&MemberAction::Remove));
+    }
+
+    #[test]
+    fn the_menu_names_what_it_is_about_to_do() {
+        let restricted = ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        let entries = member_menu(&context(GROUP, ChatMemberStatus::OWNER, restricted));
+        let items: Vec<MemberAction> = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(action) => Some(action),
+                MenuEntry::Separator => None,
+            })
+            .collect();
+        assert!(items.contains(&MemberAction::Restrict { editing: true }));
+        assert!(items.contains(&MemberAction::Promote { editing: false }));
+        assert_eq!(MemberAction::Remove.label(true), "Remove from channel");
+        assert_eq!(MemberAction::Remove.label(false), "Remove from group");
+    }
+
+    #[test]
+    fn a_right_the_chat_does_not_have_is_never_offered() {
+        let group = applicable_rights(&GROUP, false);
+        assert!(group.contains(&AdminRight::PinMessages));
+        assert!(group.contains(&AdminRight::IsAnonymous));
+        assert!(group.contains(&AdminRight::ManageVideoChats));
+        assert!(!group.contains(&AdminRight::PostMessages));
+        assert!(!group.contains(&AdminRight::ManageDirectMessages));
+        assert!(!group.contains(&AdminRight::ManageTopics));
+
+        let channel = applicable_rights(&CHANNEL, false);
+        assert!(channel.contains(&AdminRight::PostMessages));
+        assert!(channel.contains(&AdminRight::EditMessages));
+        assert!(channel.contains(&AdminRight::ManageDirectMessages));
+        assert!(!channel.contains(&AdminRight::PinMessages));
+        assert!(!channel.contains(&AdminRight::IsAnonymous));
+
+        assert!(applicable_rights(&GROUP, true).contains(&AdminRight::ManageTopics));
+        // A basic group's administrators hold everything; there is nothing to
+        // choose, so the editor shows no check boxes.
+        assert!(applicable_rights(&ChatKind::BasicGroup, false).is_empty());
+    }
+
+    #[test]
+    fn an_inapplicable_right_is_written_false_not_carried_over() {
+        // A full set, as if the draft came from a channel.
+        let status = promotion_status(&GROUP, false, ChatMemberStatus::Member, all_rights());
+        let ChatMemberStatus::Administrator { rights, .. } = status else {
+            panic!("expected an administrator");
+        };
+        assert!(rights.can_pin_messages);
+        assert!(!rights.can_post_messages);
+        assert!(!rights.can_manage_direct_messages);
+        assert!(!rights.can_manage_topics);
+    }
+
+    #[test]
+    fn an_administrator_left_holding_nothing_is_demoted() {
+        let status = promotion_status(
+            &GROUP,
+            false,
+            ChatMemberStatus::administrator(all_rights()),
+            ChatAdministratorRights::default(),
+        );
+        assert_eq!(status, ChatMemberStatus::Member);
+    }
+
+    #[test]
+    fn editing_the_owner_only_changes_whether_they_are_anonymous() {
+        let owner = ChatMemberStatus::Creator {
+            is_anonymous: false,
+            is_member: true,
+        };
+        let status = promotion_status(
+            &GROUP,
+            false,
+            owner,
+            ChatAdministratorRights {
+                is_anonymous: true,
+                ..ChatAdministratorRights::default()
+            },
+        );
+        assert_eq!(
+            status,
+            ChatMemberStatus::Creator {
+                is_anonymous: true,
+                is_member: true,
+            }
+        );
+        // A channel has no anonymity, so the same draft leaves it off.
+        let status = promotion_status(
+            &CHANNEL,
+            false,
+            owner,
+            ChatAdministratorRights {
+                is_anonymous: true,
+                ..ChatAdministratorRights::default()
+            },
+        );
+        assert_eq!(status, owner);
+    }
+
+    #[test]
+    fn a_new_administrator_cannot_appoint_further_ones() {
+        let rights = initial_promotion_rights(&GROUP, false, ChatMemberStatus::Member);
+        assert!(rights.can_delete_messages);
+        assert!(rights.can_restrict_members);
+        assert!(!rights.can_promote_members);
+        assert!(!rights.is_anonymous);
+        // An existing administrator keeps exactly what they hold.
+        let held = ChatAdministratorRights {
+            can_change_info: true,
+            ..ChatAdministratorRights::default()
+        };
+        assert_eq!(
+            initial_promotion_rights(&GROUP, false, ChatMemberStatus::administrator(held)),
+            held
+        );
+    }
+
+    #[test]
+    fn a_restriction_that_takes_nothing_away_is_not_a_restriction() {
+        let defaults = ChatPermissions::default();
+        assert_eq!(
+            restriction_status(defaults, defaults, 0),
+            ChatMemberStatus::Member
+        );
+        let muted = ChatPermissions {
+            can_send_basic_messages: false,
+            ..defaults
+        };
+        assert_eq!(
+            restriction_status(defaults, muted, 99),
+            ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 99,
+                permissions: muted,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restriction_starts_from_what_the_member_already_has() {
+        let defaults = ChatPermissions::default();
+        assert_eq!(
+            initial_restriction(defaults, ChatMemberStatus::Member),
+            defaults
+        );
+        assert_eq!(
+            initial_restriction(
+                defaults,
+                ChatMemberStatus::Restricted {
+                    is_member: true,
+                    restricted_until_date: 0,
+                    permissions: ChatPermissions::NONE,
+                }
+            ),
+            ChatPermissions::NONE
+        );
+    }
+
+    #[test]
+    fn forever_is_zero_and_everything_else_is_a_deadline() {
+        assert_eq!(RestrictionDuration::Forever.until(1_000), 0);
+        assert_eq!(RestrictionDuration::Hour.until(1_000), 1_000 + 3_600);
+        assert_eq!(RestrictionDuration::Week.until(0), 604_800);
+    }
+
+    #[test]
+    fn ownership_goes_only_to_someone_who_already_holds_everything() {
+        let full = all_rights();
+        assert!(can_transfer_ownership(
+            &GROUP,
+            false,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::administrator(full),
+            true
+        ));
+        // One right short.
+        let short = ChatAdministratorRights {
+            can_delete_messages: false,
+            ..full
+        };
+        assert!(!can_transfer_ownership(
+            &GROUP,
+            false,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::administrator(short),
+            true
+        ));
+        // Anonymity is not a precondition.
+        let not_anonymous = ChatAdministratorRights {
+            is_anonymous: false,
+            ..full
+        };
+        assert!(can_transfer_ownership(
+            &GROUP,
+            false,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::administrator(not_anonymous),
+            true
+        ));
+        // Not from an administrator, not to a bot, not in a basic group.
+        assert!(!can_transfer_ownership(
+            &GROUP,
+            false,
+            ChatMemberStatus::administrator(full),
+            ChatMemberStatus::administrator(full),
+            true
+        ));
+        assert!(!can_transfer_ownership(
+            &GROUP,
+            false,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::administrator(full),
+            false
+        ));
+        assert!(!can_transfer_ownership(
+            &ChatKind::BasicGroup,
+            false,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::administrator(full),
+            true
+        ));
+    }
+
+    #[test]
+    fn the_moderator_only_lists_are_offered_only_to_moderators() {
+        assert_eq!(
+            MemberFilter::available(&GROUP, false),
+            vec![MemberFilter::Recent, MemberFilter::Administrators]
+        );
+        assert_eq!(MemberFilter::available(&GROUP, true).len(), 4);
+        assert_eq!(
+            MemberFilter::available(&ChatKind::BasicGroup, true),
+            vec![MemberFilter::Recent]
+        );
+    }
+}

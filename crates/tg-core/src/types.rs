@@ -1124,6 +1124,17 @@ pub struct ChatMemberEntry {
     /// as itself in its discussion group. Such a member has no private chat
     /// to open, which is why the id is worth keeping distinguishable.
     pub user_id: UserId,
+    /// The sender TDLib addresses this member by. Kept beside `user_id`
+    /// because `setChatMemberStatus` takes the sender, and a member that is
+    /// a chat has no user id to rebuild it from.
+    pub member_id: MessageSender,
+    /// Who invited, promoted or banned them; 0 when TDLib does not know.
+    /// The only thing that lets a basic group's administrator remove another
+    /// member (`moderation::can_remove`).
+    pub inviter_user_id: UserId,
+    /// The member's tag, which is an administrator's custom title where they
+    /// are one. Empty when unset.
+    pub tag: String,
     pub name: String,
     /// `@username` without the sigil, empty when there is none.
     pub username: String,
@@ -3557,5 +3568,458 @@ mod tests {
             "serde derive straight from bytes: {derived:?} total, {:?} per page",
             derived.div_f64(pages)
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chat event log (recent actions)
+// ---------------------------------------------------------------------------
+
+/// One entry of a group's or channel's event log (TDLib `chatEvent`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatEvent {
+    pub id: i64,
+    /// Unix time the action happened.
+    pub date: i64,
+    /// Who did it.
+    pub member_id: Option<MessageSender>,
+    pub action: ChatEventAction,
+}
+
+impl ChatEvent {
+    pub fn parse(v: &Value) -> ChatEvent {
+        ChatEvent {
+            id: v["id"].as_i64().unwrap_or(0),
+            date: v["date"].as_i64().unwrap_or(0),
+            member_id: MessageSender::parse(&v["member_id"]),
+            action: ChatEventAction::parse(&v["action"]),
+        }
+    }
+}
+
+/// What happened, in the shape the narration needs.
+///
+/// This is a **deliberate narrowing** of TDLib's `ChatEventAction`, which has
+/// fifty-three variants carrying whole `chatBackground`, `emojiStatus`,
+/// `chatLocation` and `chatInviteLink` objects. What an event log is *for*
+/// here is one readable sentence per line, so each variant keeps exactly what
+/// its sentence says and nothing else — a background this client cannot draw
+/// contributes "changed the background" whether the object is carried or not.
+/// The two places that would be a loss are handled: the message-carrying
+/// events keep their whole `Message` so the row can read the message, and an
+/// unrecognised action keeps its `@type` rather than being dropped, so a
+/// newer TDLib still produces a line instead of a hole in the log.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatEventAction {
+    MessageEdited {
+        old: Box<Message>,
+        new: Box<Message>,
+    },
+    MessageDeleted {
+        message: Box<Message>,
+        /// The one flag that turns a log line into an action: it is the sole
+        /// entry point for `reportSupergroupAntiSpamFalsePositive`.
+        can_report_anti_spam_false_positive: bool,
+    },
+    MessagePinned {
+        message: Box<Message>,
+    },
+    MessageUnpinned {
+        message: Box<Message>,
+    },
+    PollStopped {
+        message: Box<Message>,
+    },
+    MemberJoined,
+    MemberJoinedByInviteLink {
+        link_name: String,
+    },
+    MemberJoinedByRequest {
+        approver_user_id: UserId,
+    },
+    MemberInvited {
+        user_id: UserId,
+        status: ChatMemberStatus,
+    },
+    MemberLeft,
+    MemberPromoted {
+        user_id: UserId,
+        old_status: ChatMemberStatus,
+        new_status: ChatMemberStatus,
+    },
+    MemberRestricted {
+        member_id: Option<MessageSender>,
+        old_status: ChatMemberStatus,
+        new_status: ChatMemberStatus,
+    },
+    MemberTagChanged {
+        user_id: UserId,
+        old_tag: String,
+        new_tag: String,
+    },
+    MemberSubscriptionExtended {
+        user_id: UserId,
+    },
+    TitleChanged {
+        old_title: String,
+        new_title: String,
+    },
+    DescriptionChanged {
+        old_description: String,
+        new_description: String,
+    },
+    UsernameChanged {
+        old_username: String,
+        new_username: String,
+    },
+    ActiveUsernamesChanged {
+        old_usernames: Vec<String>,
+        new_usernames: Vec<String>,
+    },
+    PhotoChanged {
+        removed: bool,
+    },
+    PermissionsChanged {
+        old_permissions: ChatPermissions,
+        new_permissions: ChatPermissions,
+    },
+    MessageAutoDeleteTimeChanged {
+        old_seconds: i64,
+        new_seconds: i64,
+    },
+    SlowModeDelayChanged {
+        old_seconds: i64,
+        new_seconds: i64,
+    },
+    LinkedChatChanged {
+        old_chat_id: ChatId,
+        new_chat_id: ChatId,
+    },
+    StickerSetChanged {
+        removed: bool,
+    },
+    CustomEmojiStickerSetChanged {
+        removed: bool,
+    },
+    AvailableReactionsChanged,
+    BackgroundChanged,
+    EmojiStatusChanged,
+    LocationChanged,
+    AccentColorChanged,
+    ProfileAccentColorChanged,
+    HasProtectedContentToggled(bool),
+    InvitesToggled(bool),
+    IsAllHistoryAvailableToggled(bool),
+    HasAggressiveAntiSpamEnabledToggled(bool),
+    SignMessagesToggled(bool),
+    ShowMessageSenderToggled(bool),
+    AutomaticTranslationToggled(bool),
+    InviteLinkEdited {
+        link_name: String,
+    },
+    InviteLinkRevoked {
+        link_name: String,
+    },
+    InviteLinkDeleted {
+        link_name: String,
+    },
+    VideoChatCreated,
+    VideoChatEnded,
+    VideoChatMuteNewParticipantsToggled(bool),
+    VideoChatParticipantIsMutedToggled {
+        participant_id: Option<MessageSender>,
+        is_muted: bool,
+    },
+    VideoChatParticipantVolumeLevelChanged {
+        participant_id: Option<MessageSender>,
+        /// Per mille, as TDLib reports it.
+        volume_level: i64,
+    },
+    IsForumToggled(bool),
+    ForumTopicCreated {
+        name: String,
+    },
+    ForumTopicEdited {
+        old_name: String,
+        new_name: String,
+    },
+    ForumTopicToggleIsClosed {
+        name: String,
+        is_closed: bool,
+    },
+    ForumTopicToggleIsHidden {
+        name: String,
+        is_hidden: bool,
+    },
+    ForumTopicDeleted {
+        name: String,
+    },
+    ForumTopicPinned {
+        name: String,
+    },
+    /// An action this build of TDLib produced and this client does not model.
+    /// Kept rather than dropped so the log has no silent holes.
+    Unsupported(String),
+}
+
+impl ChatEventAction {
+    pub fn parse(v: &Value) -> ChatEventAction {
+        let type_name = v["@type"].as_str().unwrap_or("");
+        let message = |key: &str| Box::new(Message::parse(&v[key]));
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+        let flag = |key: &str| v[key].as_bool().unwrap_or(false);
+        let number = |key: &str| v[key].as_i64().unwrap_or(0);
+        let link_name = |key: &str| invite_link_name(&v[key]);
+        let topic_name = |key: &str| v[key]["name"].as_str().unwrap_or("").to_owned();
+        let usernames = |key: &str| {
+            v[key]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        match type_name {
+            "chatEventMessageEdited" => ChatEventAction::MessageEdited {
+                old: message("old_message"),
+                new: message("new_message"),
+            },
+            "chatEventMessageDeleted" => ChatEventAction::MessageDeleted {
+                message: message("message"),
+                can_report_anti_spam_false_positive: flag("can_report_anti_spam_false_positive"),
+            },
+            "chatEventMessagePinned" => ChatEventAction::MessagePinned {
+                message: message("message"),
+            },
+            "chatEventMessageUnpinned" => ChatEventAction::MessageUnpinned {
+                message: message("message"),
+            },
+            "chatEventPollStopped" => ChatEventAction::PollStopped {
+                message: message("message"),
+            },
+            "chatEventMemberJoined" => ChatEventAction::MemberJoined,
+            "chatEventMemberJoinedByInviteLink" => ChatEventAction::MemberJoinedByInviteLink {
+                link_name: link_name("invite_link"),
+            },
+            "chatEventMemberJoinedByRequest" => ChatEventAction::MemberJoinedByRequest {
+                approver_user_id: number("approver_user_id"),
+            },
+            "chatEventMemberInvited" => ChatEventAction::MemberInvited {
+                user_id: number("user_id"),
+                status: ChatMemberStatus::parse(&v["status"]),
+            },
+            "chatEventMemberLeft" => ChatEventAction::MemberLeft,
+            "chatEventMemberPromoted" => ChatEventAction::MemberPromoted {
+                user_id: number("user_id"),
+                old_status: ChatMemberStatus::parse(&v["old_status"]),
+                new_status: ChatMemberStatus::parse(&v["new_status"]),
+            },
+            "chatEventMemberRestricted" => ChatEventAction::MemberRestricted {
+                member_id: MessageSender::parse(&v["member_id"]),
+                old_status: ChatMemberStatus::parse(&v["old_status"]),
+                new_status: ChatMemberStatus::parse(&v["new_status"]),
+            },
+            "chatEventMemberTagChanged" => ChatEventAction::MemberTagChanged {
+                user_id: number("user_id"),
+                old_tag: text("old_tag"),
+                new_tag: text("new_tag"),
+            },
+            "chatEventMemberSubscriptionExtended" => ChatEventAction::MemberSubscriptionExtended {
+                user_id: number("user_id"),
+            },
+            "chatEventTitleChanged" => ChatEventAction::TitleChanged {
+                old_title: text("old_title"),
+                new_title: text("new_title"),
+            },
+            "chatEventDescriptionChanged" => ChatEventAction::DescriptionChanged {
+                old_description: text("old_description"),
+                new_description: text("new_description"),
+            },
+            "chatEventUsernameChanged" => ChatEventAction::UsernameChanged {
+                old_username: text("old_username"),
+                new_username: text("new_username"),
+            },
+            "chatEventActiveUsernamesChanged" => ChatEventAction::ActiveUsernamesChanged {
+                old_usernames: usernames("old_usernames"),
+                new_usernames: usernames("new_usernames"),
+            },
+            "chatEventPhotoChanged" => ChatEventAction::PhotoChanged {
+                // TDLib sends a null photo when it was removed.
+                removed: !v["new_photo"].is_object(),
+            },
+            "chatEventPermissionsChanged" => ChatEventAction::PermissionsChanged {
+                old_permissions: ChatPermissions::parse(&v["old_permissions"]),
+                new_permissions: ChatPermissions::parse(&v["new_permissions"]),
+            },
+            "chatEventMessageAutoDeleteTimeChanged" => {
+                ChatEventAction::MessageAutoDeleteTimeChanged {
+                    old_seconds: number("old_message_auto_delete_time"),
+                    new_seconds: number("new_message_auto_delete_time"),
+                }
+            }
+            "chatEventSlowModeDelayChanged" => ChatEventAction::SlowModeDelayChanged {
+                old_seconds: number("old_slow_mode_delay"),
+                new_seconds: number("new_slow_mode_delay"),
+            },
+            "chatEventLinkedChatChanged" => ChatEventAction::LinkedChatChanged {
+                old_chat_id: number("old_linked_chat_id"),
+                new_chat_id: number("new_linked_chat_id"),
+            },
+            "chatEventStickerSetChanged" => ChatEventAction::StickerSetChanged {
+                removed: number("new_sticker_set_id") == 0,
+            },
+            "chatEventCustomEmojiStickerSetChanged" => {
+                ChatEventAction::CustomEmojiStickerSetChanged {
+                    removed: number("new_sticker_set_id") == 0,
+                }
+            }
+            "chatEventAvailableReactionsChanged" => ChatEventAction::AvailableReactionsChanged,
+            "chatEventBackgroundChanged" => ChatEventAction::BackgroundChanged,
+            "chatEventEmojiStatusChanged" => ChatEventAction::EmojiStatusChanged,
+            "chatEventLocationChanged" => ChatEventAction::LocationChanged,
+            "chatEventAccentColorChanged" => ChatEventAction::AccentColorChanged,
+            "chatEventProfileAccentColorChanged" => ChatEventAction::ProfileAccentColorChanged,
+            "chatEventHasProtectedContentToggled" => {
+                ChatEventAction::HasProtectedContentToggled(flag("has_protected_content"))
+            }
+            "chatEventInvitesToggled" => ChatEventAction::InvitesToggled(flag("can_invite_users")),
+            "chatEventIsAllHistoryAvailableToggled" => {
+                ChatEventAction::IsAllHistoryAvailableToggled(flag("is_all_history_available"))
+            }
+            "chatEventHasAggressiveAntiSpamEnabledToggled" => {
+                ChatEventAction::HasAggressiveAntiSpamEnabledToggled(flag(
+                    "has_aggressive_anti_spam_enabled",
+                ))
+            }
+            "chatEventSignMessagesToggled" => {
+                ChatEventAction::SignMessagesToggled(flag("sign_messages"))
+            }
+            "chatEventShowMessageSenderToggled" => {
+                ChatEventAction::ShowMessageSenderToggled(flag("show_message_sender"))
+            }
+            "chatEventAutomaticTranslationToggled" => {
+                ChatEventAction::AutomaticTranslationToggled(flag("has_automatic_translation"))
+            }
+            "chatEventInviteLinkEdited" => ChatEventAction::InviteLinkEdited {
+                link_name: link_name("new_invite_link"),
+            },
+            "chatEventInviteLinkRevoked" => ChatEventAction::InviteLinkRevoked {
+                link_name: link_name("invite_link"),
+            },
+            "chatEventInviteLinkDeleted" => ChatEventAction::InviteLinkDeleted {
+                link_name: link_name("invite_link"),
+            },
+            "chatEventVideoChatCreated" => ChatEventAction::VideoChatCreated,
+            "chatEventVideoChatEnded" => ChatEventAction::VideoChatEnded,
+            "chatEventVideoChatMuteNewParticipantsToggled" => {
+                ChatEventAction::VideoChatMuteNewParticipantsToggled(flag("mute_new_participants"))
+            }
+            "chatEventVideoChatParticipantIsMutedToggled" => {
+                ChatEventAction::VideoChatParticipantIsMutedToggled {
+                    participant_id: MessageSender::parse(&v["participant_id"]),
+                    is_muted: flag("is_muted"),
+                }
+            }
+            "chatEventVideoChatParticipantVolumeLevelChanged" => {
+                ChatEventAction::VideoChatParticipantVolumeLevelChanged {
+                    participant_id: MessageSender::parse(&v["participant_id"]),
+                    volume_level: number("volume_level"),
+                }
+            }
+            "chatEventIsForumToggled" => ChatEventAction::IsForumToggled(flag("is_forum")),
+            "chatEventForumTopicCreated" => ChatEventAction::ForumTopicCreated {
+                name: topic_name("topic_info"),
+            },
+            "chatEventForumTopicEdited" => ChatEventAction::ForumTopicEdited {
+                old_name: topic_name("old_topic_info"),
+                new_name: topic_name("new_topic_info"),
+            },
+            "chatEventForumTopicToggleIsClosed" => ChatEventAction::ForumTopicToggleIsClosed {
+                name: topic_name("topic_info"),
+                is_closed: v["topic_info"]["is_closed"].as_bool().unwrap_or(false),
+            },
+            "chatEventForumTopicToggleIsHidden" => ChatEventAction::ForumTopicToggleIsHidden {
+                name: topic_name("topic_info"),
+                is_hidden: v["topic_info"]["is_hidden"].as_bool().unwrap_or(false),
+            },
+            "chatEventForumTopicDeleted" => ChatEventAction::ForumTopicDeleted {
+                name: topic_name("topic_info"),
+            },
+            "chatEventForumTopicPinned" => ChatEventAction::ForumTopicPinned {
+                name: topic_name("new_topic_info"),
+            },
+            other => ChatEventAction::Unsupported(other.to_owned()),
+        }
+    }
+
+    /// The message an event carries, for the events that carry one.
+    pub fn message(&self) -> Option<&Message> {
+        match self {
+            ChatEventAction::MessageEdited { new, .. } => Some(new),
+            ChatEventAction::MessageDeleted { message, .. }
+            | ChatEventAction::MessagePinned { message }
+            | ChatEventAction::MessageUnpinned { message }
+            | ChatEventAction::PollStopped { message } => Some(message),
+            _ => None,
+        }
+    }
+}
+
+/// An invite link's own name, falling back to the link itself — an unnamed
+/// link is the common case and "revoked the invite link" with no way to tell
+/// which one is worse than a long URL.
+fn invite_link_name(v: &Value) -> String {
+    let name = v["name"].as_str().unwrap_or("");
+    if !name.trim().is_empty() {
+        return name.to_owned();
+    }
+    v["invite_link"].as_str().unwrap_or("").to_owned()
+}
+
+/// Which kinds of event the log returns. Every field defaults to *false*,
+/// which TDLib reads as "all of them" — so an unfiltered log is the empty
+/// object, and a filtered one names only what was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChatEventLogFilters {
+    pub message_edits: bool,
+    pub message_deletions: bool,
+    pub message_pins: bool,
+    pub member_joins: bool,
+    pub member_leaves: bool,
+    pub member_invites: bool,
+    pub member_promotions: bool,
+    pub member_restrictions: bool,
+    pub member_tag_changes: bool,
+    pub info_changes: bool,
+    pub setting_changes: bool,
+    pub invite_link_changes: bool,
+    pub video_chat_changes: bool,
+    pub forum_changes: bool,
+    pub subscription_extensions: bool,
+}
+
+impl ChatEventLogFilters {
+    pub fn to_json(self) -> Value {
+        json!({
+            "@type": "chatEventLogFilters",
+            "message_edits": self.message_edits,
+            "message_deletions": self.message_deletions,
+            "message_pins": self.message_pins,
+            "member_joins": self.member_joins,
+            "member_leaves": self.member_leaves,
+            "member_invites": self.member_invites,
+            "member_promotions": self.member_promotions,
+            "member_restrictions": self.member_restrictions,
+            "member_tag_changes": self.member_tag_changes,
+            "info_changes": self.info_changes,
+            "setting_changes": self.setting_changes,
+            "invite_link_changes": self.invite_link_changes,
+            "video_chat_changes": self.video_chat_changes,
+            "forum_changes": self.forum_changes,
+            "subscription_extensions": self.subscription_extensions,
+        })
     }
 }

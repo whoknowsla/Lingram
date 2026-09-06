@@ -1,0 +1,665 @@
+//! The profile's Members tab: the lists, and what a moderator may do from
+//! them.
+//!
+//! There is one list with a chooser rather than Unigram's four separate pages
+//! (Members, Administrators, Restricted, Removed). It is the same decision the
+//! Media tab already made here and for the same reason: a stable list of tabs
+//! whose *value* changes is one thing to learn, where a tab strip that grows
+//! and shrinks with the account's rights is a different shape every time.
+//!
+//! Three rules follow from that, and from the keyboard.
+//!
+//! - **The chooser is generation-stamped.** A `GtkDropDown` changes its value
+//!   as the arrows pass through it, so reaching "Removed" really does load
+//!   Administrators and Restricted on the way; a slow answer for a list the
+//!   user has left must not overwrite the one on screen.
+//! - **A list the server refuses is not offered.** `MemberFilter::available`
+//!   gates Restricted and Removed on `can_restrict_members`, because TDLib
+//!   refuses those filters outright without it.
+//! - **The member menu is the pure layer's**, so what the menu offers and
+//!   what the editors accept cannot drift.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use tg_core::actions::MenuEntry;
+use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
+use tg_core::types::{Chat, ChatId, ChatKind, ChatMemberEntry, ChatMemberStatus};
+use tg_core::Session;
+
+use crate::announcer::{Announcer, Class};
+use crate::member_edit::ChatFacts;
+use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::{focus, member_edit, menu};
+
+/// How many members one request asks for.
+const PAGE: i64 = 50;
+/// The cap the profile's other paged list uses, for the same reason: the
+/// accessibility tree stays bounded.
+const MAX_ROWS: usize = 500;
+
+/// Topics are not implemented in this client at all, so the topic-management
+/// right is never applicable. Named rather than written as a bare `false` so
+/// the reason survives.
+const IS_FORUM: bool = false;
+
+enum Row {
+    Member(Box<ChatMemberEntry>),
+    More,
+}
+
+struct Controller {
+    session: Arc<Session>,
+    announcer: Announcer,
+    window: gtk::Window,
+    chat_id: ChatId,
+    is_channel: bool,
+    list: gtk::ListBox,
+    status: gtk::Label,
+    rows: RefCell<Vec<Row>>,
+    more_row: RefCell<Option<gtk::ListBoxRow>>,
+    filters: Vec<MemberFilter>,
+    filter: Cell<usize>,
+    /// Stamped on every load so a slow answer for a filter the user has left
+    /// is dropped rather than drawn.
+    generation: Cell<u64>,
+    loaded: Cell<i64>,
+    loading: Cell<bool>,
+    on_open_chat: Rc<dyn Fn(ChatId)>,
+}
+
+impl Controller {
+    fn filter(&self) -> MemberFilter {
+        self.filters
+            .get(self.filter.get())
+            .copied()
+            .unwrap_or(MemberFilter::Recent)
+    }
+
+    /// The chat facts every decision and every editor needs, re-read from the
+    /// store rather than captured: an account promoted or demoted while the
+    /// window is open must not keep the menu it had.
+    fn facts(&self) -> Option<ChatFacts> {
+        let chat = self.session.store.chat(self.chat_id)?;
+        Some(ChatFacts {
+            chat_id: self.chat_id,
+            kind: chat.kind,
+            title: chat.title.clone(),
+            is_forum: IS_FORUM,
+            permissions: chat.permissions,
+            my_status: self
+                .session
+                .store
+                .member_status(&chat)
+                .unwrap_or(ChatMemberStatus::Member),
+        })
+    }
+}
+
+/// Builds the tab. `on_open_chat` opens a conversation with a member, which
+/// only the shell can do.
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    switcher: &adw::ViewSwitcher,
+    close: &gtk::Button,
+    window: &gtk::Window,
+    chat: &Chat,
+    on_open_chat: Rc<dyn Fn(ChatId)>,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let is_channel = matches!(chat.kind, ChatKind::Supergroup { is_channel: true });
+    let my_status = session
+        .store
+        .member_status(chat)
+        .unwrap_or(ChatMemberStatus::Member);
+    let filters = MemberFilter::available(&chat.kind, my_status.rights().can_restrict_members);
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+
+    // The chooser exists only where there is more than one list to choose
+    // between; a drop-down with one entry is a tab stop that does nothing.
+    let chooser = (filters.len() > 1).then(|| {
+        let label = gtk::Label::builder().label("Show").xalign(0.0).build();
+        let names: Vec<&str> = filters
+            .iter()
+            .map(|filter| tg_summary::member_filter_label(*filter, is_channel))
+            .collect();
+        let drop_down = gtk::DropDown::from_strings(&names);
+        // A `GtkDropDown` renames itself after its selection, so the name
+        // comes from the relation to a real label.
+        drop_down.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&label);
+        row.append(&drop_down);
+        page.append(&row);
+        drop_down
+    });
+
+    let status = gtk::Label::builder()
+        .label("Loading\u{2026}")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    page.append(&status);
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label(if is_channel { "Subscribers" } else { "Members" }),
+        gtk::accessible::Property::Description(
+            "Up and Down move between people, Enter copies a username, \
+             the Menu key or Shift F10 opens what can be done about them, \
+             a final Load more row fetches the next page",
+        ),
+    ]);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&list)
+        .vexpand(true)
+        .build();
+    page.append(&scroller);
+
+    // Adding people needs the right to invite them, and a channel calls them
+    // subscribers.
+    let add = gtk::Button::builder()
+        .label(if is_channel {
+            "Add subscribers\u{2026}"
+        } else {
+            "Add members\u{2026}"
+        })
+        .halign(gtk::Align::End)
+        .visible(my_status.rights().can_invite_users)
+        .build();
+    page.append(&add);
+
+    let controller = Rc::new(Controller {
+        session: Arc::clone(session),
+        announcer: announcer.clone(),
+        window: window.clone(),
+        chat_id: chat.id,
+        is_channel,
+        list: list.clone(),
+        status,
+        rows: RefCell::new(Vec::new()),
+        more_row: RefCell::new(None),
+        filters,
+        filter: Cell::new(0),
+        generation: Cell::new(0),
+        loaded: Cell::new(0),
+        loading: Cell::new(false),
+        on_open_chat,
+    });
+
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let add = add.clone();
+            let close = close.clone();
+            move || {
+                Some(if add.is_visible() {
+                    add.clone().upcast()
+                } else {
+                    close.clone().upcast()
+                })
+            }
+        },
+        {
+            let switcher = switcher.clone();
+            let chooser = chooser.clone();
+            move || {
+                Some(match &chooser {
+                    Some(drop_down) => drop_down.clone().upcast(),
+                    None => switcher.clone().upcast(),
+                })
+            }
+        },
+    );
+    focus::ignore_horizontal_arrows(&list);
+
+    if let Some(drop_down) = &chooser {
+        let controller = Rc::clone(&controller);
+        drop_down.connect_selected_notify(move |drop_down| {
+            let index = drop_down.selected() as usize;
+            if controller.filter.replace(index) == index {
+                return;
+            }
+            reload(&controller);
+        });
+    }
+
+    list.connect_row_activated({
+        let controller = Rc::clone(&controller);
+        move |list, row| {
+            let index = row.index().max(0) as usize;
+            // The borrow is released before anything is done about it: the
+            // load path writes to the same `RefCell`.
+            enum Activation {
+                Copy(String),
+                More,
+                None,
+            }
+            let activation = {
+                let rows = controller.rows.borrow();
+                match rows.get(index) {
+                    Some(Row::More) => Activation::More,
+                    Some(Row::Member(member)) if !member.username.is_empty() => {
+                        Activation::Copy(format!("@{}", member.username.trim_start_matches('@')))
+                    }
+                    _ => Activation::None,
+                }
+            };
+            match activation {
+                Activation::Copy(text) => {
+                    list.clipboard().set_text(&text);
+                    controller
+                        .announcer
+                        .announce(Class::Info, "Username copied");
+                }
+                Activation::More => load(&controller),
+                Activation::None => {}
+            }
+        }
+    });
+
+    wire_context_menu(&controller);
+
+    add.connect_clicked({
+        let controller = Rc::clone(&controller);
+        move |_| add_members(&controller)
+    });
+
+    // Loaded when the tab is first reached, not when the window opens.
+    let started = Cell::new(false);
+    let reveal: Rc<dyn Fn()> = Rc::new({
+        let controller = Rc::clone(&controller);
+        move || {
+            if !started.replace(true) {
+                load(&controller);
+            }
+        }
+    });
+    (page.upcast(), reveal)
+}
+
+/// Empties the list and starts the chosen one from the top.
+fn reload(controller: &Rc<Controller>) {
+    controller.loaded.set(0);
+    controller.rows.borrow_mut().clear();
+    controller.more_row.replace(None);
+    while let Some(row) = controller.list.first_child() {
+        controller.list.remove(&row);
+    }
+    controller.status.set_label("Loading\u{2026}");
+    load(controller);
+}
+
+fn load(controller: &Rc<Controller>) {
+    if controller.loading.replace(true) {
+        return;
+    }
+    let generation = controller.generation.get() + 1;
+    controller.generation.set(generation);
+    let filter = controller.filter();
+    let offset = controller.loaded.get();
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        let result = controller
+            .session
+            .chat_members(controller.chat_id, filter, "", offset, PAGE)
+            .await;
+        // The user has moved on: this answer describes a list nobody is
+        // looking at, and drawing it would replace the one they are.
+        if controller.generation.get() != generation {
+            return;
+        }
+        controller.loading.set(false);
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "loading chat members failed");
+                controller.status.set_label("This list could not be loaded");
+                controller.announcer.announce(
+                    Class::Urgent,
+                    &format!("This list could not be loaded: {error}"),
+                );
+                return;
+            }
+        };
+        // The trailing "Load more" row is dropped only once there is a page
+        // to put after it: removing it before the answer arrives strands the
+        // list on a transient failure.
+        if let Some(row) = controller.more_row.borrow_mut().take() {
+            controller.list.remove(&row);
+            controller.rows.borrow_mut().pop();
+        }
+        for member in &page.members {
+            append_member(&controller, member);
+        }
+        controller.loaded.set(offset + page.members.len() as i64);
+        let shown = controller.loaded.get() as usize;
+        let capped = shown >= MAX_ROWS;
+        if page.has_more && !capped {
+            let row = append_row(&controller.list, "Load more", "Load more");
+            *controller.more_row.borrow_mut() = Some(row);
+            controller.rows.borrow_mut().push(Row::More);
+        }
+        controller.status.set_label(&list_summary(
+            &controller,
+            shown,
+            page.total_count,
+            capped && page.has_more,
+        ));
+    });
+}
+
+fn list_summary(controller: &Rc<Controller>, shown: usize, total: i64, truncated: bool) -> String {
+    let filter = controller.filter();
+    let base = match filter {
+        MemberFilter::Recent => {
+            tg_summary::chat_member_summary(shown, total, controller.is_channel)
+        }
+        // The other three lists are small and named, so the count alone reads
+        // better than the members wording.
+        _ => {
+            let name = tg_summary::member_filter_label(filter, controller.is_channel);
+            if shown == 0 {
+                format!("No one is {}", name.to_lowercase())
+            } else {
+                format!("{shown} {}", name.to_lowercase())
+            }
+        }
+    };
+    if truncated {
+        format!("{base}. This is as far as the list goes")
+    } else {
+        base
+    }
+}
+
+fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
+    let mut narration = tg_summary::chat_member_label(member);
+    if !member.tag.trim().is_empty() {
+        narration.push_str(", titled ");
+        narration.push_str(member.tag.trim());
+    }
+    let spoken = if member.username.is_empty() {
+        narration.clone()
+    } else {
+        format!("{narration}, press Enter to copy username")
+    };
+    append_row(&controller.list, &narration, &spoken);
+    controller
+        .rows
+        .borrow_mut()
+        .push(Row::Member(Box::new(member.clone())));
+}
+
+/// One accessible node per row: the row carries the whole sentence and the
+/// label inside it is decoration.
+fn append_row(list: &gtk::ListBox, visible: &str, narration: &str) -> gtk::ListBoxRow {
+    let label = gtk::Label::builder()
+        .label(visible)
+        .wrap(true)
+        .xalign(0.0)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(12)
+        .margin_end(12)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let row = gtk::ListBoxRow::builder().child(&label).build();
+    row.update_property(&[gtk::accessible::Property::Label(narration)]);
+    list.append(&row);
+    row
+}
+
+fn wire_context_menu(controller: &Rc<Controller>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let controller = Rc::clone(controller);
+        move |_, key, _, state| {
+            if menu::is_context_menu_key(key, state) {
+                open_member_menu(&controller, None);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    controller.list.add_controller(keys);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    click.connect_pressed({
+        let controller = Rc::clone(controller);
+        move |_, _, x, y| {
+            if let Some(row) = controller.list.row_at_y(y as i32) {
+                row.grab_focus();
+                controller.list.select_row(Some(&row));
+            }
+            open_member_menu(&controller, Some((x, y)));
+        }
+    });
+    controller.list.add_controller(click);
+}
+
+fn focused_member(controller: &Rc<Controller>) -> Option<(gtk::ListBoxRow, ChatMemberEntry)> {
+    let row = controller
+        .list
+        .focus_child()
+        .and_downcast::<gtk::ListBoxRow>()
+        .or_else(|| controller.list.selected_row())?;
+    let index = row.index().max(0) as usize;
+    let rows = controller.rows.borrow();
+    match rows.get(index) {
+        Some(Row::Member(member)) => Some((row.clone(), (**member).clone())),
+        _ => None,
+    }
+}
+
+fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
+    let Some((row, member)) = focused_member(controller) else {
+        return;
+    };
+    let Some(facts) = controller.facts() else {
+        return;
+    };
+    let context = MemberContext {
+        kind: facts.kind,
+        my_status: facts.my_status,
+        member_status: member.status,
+        member_user_id: member.user_id,
+        invited_by_me: member.inviter_user_id != 0
+            && member.inviter_user_id == controller.session.store.my_id(),
+        my_id: controller.session.store.my_id(),
+    };
+    let lines: Vec<MenuLine> = moderation::member_menu(&context)
+        .into_iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
+                id: action.id().to_owned(),
+                label: action.label(controller.is_channel).to_owned(),
+                accelerator: None,
+            }),
+        })
+        .collect();
+    if lines.is_empty() {
+        // Nothing this account may do about this person. Saying so is better
+        // than a menu key that appears broken.
+        controller.announcer.announce(
+            Class::Info,
+            &format!("Nothing can be done about {} from here", member.name),
+        );
+        return;
+    }
+    let anchor = match point {
+        Some((x, y)) => Anchor::Point(x, y),
+        None => Anchor::Widget(row.upcast_ref()),
+    };
+    let acting = Rc::clone(controller);
+    let closing = Rc::clone(controller);
+    let member_for_action = member.clone();
+    menu::present(
+        &controller.list,
+        anchor,
+        lines,
+        &format!("Actions for {}", member.name),
+        move |id| run_member_action(&acting, id, &member_for_action, facts.clone()),
+        move || {
+            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
+                row.grab_focus();
+            } else {
+                focus::focus_list(&closing.list);
+            }
+        },
+    );
+}
+
+fn run_member_action(
+    controller: &Rc<Controller>,
+    id: &str,
+    member: &ChatMemberEntry,
+    facts: ChatFacts,
+) {
+    // Every editor reloads the list when it closes: a promotion, a
+    // restriction and a removal all change the row that was acted on, and
+    // nothing else would redraw it.
+    let after: Rc<dyn Fn()> = Rc::new({
+        let controller = Rc::clone(controller);
+        move || reload(&controller)
+    });
+    match id {
+        _ if id == MemberAction::OpenChat.id() => open_member_chat(controller, member),
+        _ if id == (MemberAction::Promote { editing: false }).id() => member_edit::present_admin(
+            &controller.session,
+            &controller.announcer,
+            &controller.window,
+            facts,
+            member.clone(),
+            after,
+        ),
+        _ if id == (MemberAction::Restrict { editing: false }).id() => {
+            member_edit::present_restriction(
+                &controller.session,
+                &controller.announcer,
+                &controller.window,
+                facts,
+                member.clone(),
+                after,
+            )
+        }
+        _ if id == MemberAction::Remove.id() => member_edit::confirm_removal(
+            &controller.session,
+            &controller.announcer,
+            &controller.window,
+            facts,
+            member.clone(),
+            after,
+        ),
+        _ if id == MemberAction::Reinstate.id() => member_edit::reinstate(
+            &controller.session,
+            &controller.announcer,
+            facts,
+            member.clone(),
+            after,
+        ),
+        other => tracing::debug!(action = other, "unhandled member action"),
+    }
+}
+
+fn open_member_chat(controller: &Rc<Controller>, member: &ChatMemberEntry) {
+    let user_id = member.user_id;
+    if user_id == 0 {
+        return;
+    }
+    let controller = Rc::clone(controller);
+    let name = member.name.clone();
+    glib::spawn_future_local(async move {
+        match controller.session.private_chat_id(user_id).await {
+            Ok(chat_id) => {
+                controller.window.close();
+                (controller.on_open_chat)(chat_id);
+            }
+            Err(error) => controller.announcer.announce(
+                Class::Urgent,
+                &format!("The chat with {name} could not be opened: {error}"),
+            ),
+        }
+    });
+}
+
+/// Adds people to the chat, one request each.
+///
+/// `addChatMember` is deliberately not batched into `addChatMembers`: privacy
+/// settings refuse per person, and a batch that partly succeeded could only be
+/// reported as a whole. One request each means the announcement can name who
+/// was added and who was not.
+fn add_members(controller: &Rc<Controller>) {
+    let controller = Rc::clone(controller);
+    crate::chat_create::pick_members(
+        &controller.session.clone(),
+        &controller.announcer.clone(),
+        &controller.window.clone(),
+        Vec::new(),
+        move |user_ids| {
+            if user_ids.is_empty() {
+                return;
+            }
+            let controller = Rc::clone(&controller);
+            glib::spawn_future_local(async move {
+                let mut added = 0usize;
+                let mut refused: Vec<String> = Vec::new();
+                for user_id in &user_ids {
+                    let name = controller
+                        .session
+                        .store
+                        .user(*user_id)
+                        .map(|user| user.full_name())
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| format!("User {user_id}"));
+                    match controller
+                        .session
+                        .add_chat_member(controller.chat_id, *user_id)
+                        .await
+                    {
+                        Ok(()) => added += 1,
+                        Err(_) => refused.push(name),
+                    }
+                }
+                let noun = if controller.is_channel {
+                    "subscriber"
+                } else {
+                    "member"
+                };
+                let mut message = match added {
+                    0 => "Nobody was added".to_owned(),
+                    1 => format!("1 {noun} added"),
+                    n => format!("{n} {noun}s added"),
+                };
+                if !refused.is_empty() {
+                    // Named, not counted: whose privacy settings refused is
+                    // the only part the user can do anything about.
+                    message.push_str(&format!(
+                        ". {} could not be added because of their privacy settings",
+                        refused.join(", ")
+                    ));
+                }
+                controller.announcer.announce(
+                    if refused.is_empty() {
+                        Class::Info
+                    } else {
+                        Class::Urgent
+                    },
+                    &message,
+                );
+                reload(&controller);
+            });
+        },
+    );
+}

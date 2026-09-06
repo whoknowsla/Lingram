@@ -21,6 +21,7 @@ pub mod links;
 pub mod loader;
 pub mod localtime;
 pub mod mentions;
+pub mod moderation;
 pub mod payment;
 pub mod people;
 pub mod permissions;

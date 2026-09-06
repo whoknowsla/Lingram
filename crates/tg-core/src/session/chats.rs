@@ -570,6 +570,8 @@ impl Session {
     pub async fn chat_members(
         &self,
         chat_id: ChatId,
+        filter: crate::moderation::MemberFilter,
+        query: &str,
         offset: i64,
         limit: i64,
     ) -> TdResult<ChatMemberPage> {
@@ -597,7 +599,11 @@ impl Session {
                     .send_raw(json!({
                         "@type": "getSupergroupMembers",
                         "supergroup_id": chat.supergroup_id,
-                        "filter": {"@type": "supergroupMembersFilterRecent"},
+                        "filter": if filter.takes_query() {
+                            json!({"@type": filter.td_type(), "query": query})
+                        } else {
+                            json!({"@type": filter.td_type()})
+                        },
                         "offset": offset,
                         "limit": limit,
                     }))
@@ -621,6 +627,8 @@ impl Session {
         let mut members = Vec::with_capacity(raw_members.len());
         for raw in &raw_members {
             let status = ChatMemberStatus::parse(&raw["status"]);
+            let inviter_user_id = raw["inviter_user_id"].as_i64().unwrap_or(0);
+            let tag = raw["tag"].as_str().unwrap_or("").to_owned();
             let entry = match MessageSender::parse(&raw["member_id"]) {
                 Some(MessageSender::User(user_id)) => {
                     let user = match self.store.user(user_id) {
@@ -637,6 +645,9 @@ impl Session {
                             let name = user.full_name();
                             ChatMemberEntry {
                                 user_id,
+                                member_id: MessageSender::User(user_id),
+                                inviter_user_id,
+                                tag: tag.clone(),
                                 name: if name.trim().is_empty() {
                                     format!("User {user_id}")
                                 } else {
@@ -653,6 +664,9 @@ impl Session {
                         }
                         None => ChatMemberEntry {
                             user_id,
+                            member_id: MessageSender::User(user_id),
+                            inviter_user_id,
+                            tag: tag.clone(),
                             name: format!("User {user_id}"),
                             username: String::new(),
                             status,
@@ -665,6 +679,9 @@ impl Session {
                 // private chat with a channel.
                 Some(MessageSender::Chat(sender_chat_id)) => ChatMemberEntry {
                     user_id: 0,
+                    member_id: MessageSender::Chat(sender_chat_id),
+                    inviter_user_id,
+                    tag: tag.clone(),
                     name: self
                         .store
                         .with_chat(sender_chat_id, |chat| chat.title.clone())

@@ -13,10 +13,15 @@ use tg_core::links::{
     label_reveals_target, link_host, ChatInvite, InviteChatKind, LinkAction, MessageLink,
 };
 use tg_core::mentions::MentionCandidate;
+use tg_core::moderation::{AdminRight, MemberFilter, RestrictionDuration};
 use tg_core::permissions::SendRestriction;
 use tg_core::poll::PollProblem;
 use tg_core::profile::{MediaFilter, ProfileTab};
-use tg_core::types::{ButtonAction, ChatActionKind, ChatMemberEntry, ChatMemberStatus, MenuButton};
+use tg_core::session::OwnershipTransferReadiness;
+use tg_core::types::{
+    ButtonAction, ChatActionKind, ChatEvent, ChatEventAction, ChatMemberEntry, ChatMemberStatus,
+    MenuButton, MessageSender,
+};
 use tg_core::types::{
     Chat, ChatKind, ChatProfile, Draft, GroupCallParticipant, Message, MessageContent, SecretChat,
     SecretChatState, SendingState, UserKind, UserPresence,
@@ -2504,6 +2509,9 @@ mod tests {
     fn a_member_row_carries_the_standing_that_explains_it() {
         let member = |name: &str, status, is_bot| ChatMemberEntry {
             user_id: 5,
+            member_id: tg_core::types::MessageSender::User(5),
+            inviter_user_id: 0,
+            tag: String::new(),
             name: name.to_owned(),
             username: String::new(),
             status,
@@ -3471,6 +3479,657 @@ mod tests {
         );
         assert!(
             send_restriction_reason(SendRestriction::Blocked { bot: true }).contains("this bot")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Moderation
+// ---------------------------------------------------------------------------
+
+/// The name of one administrator right, as the check box says it.
+///
+/// `is_channel` changes two of them, as it does in Unigram: a channel's
+/// information is "channel info", and adding users through a link is a
+/// different sentence from adding them directly.
+pub fn admin_right_label(right: AdminRight, is_channel: bool, invites_are_public: bool) -> String {
+    match right {
+        AdminRight::ChangeInfo if is_channel => "Change channel info".to_owned(),
+        AdminRight::ChangeInfo => "Change group info".to_owned(),
+        AdminRight::PostMessages => "Post messages".to_owned(),
+        AdminRight::EditMessages => "Edit messages of others".to_owned(),
+        AdminRight::DeleteMessages => "Delete messages of others".to_owned(),
+        AdminRight::ManageDirectMessages => "Manage direct messages".to_owned(),
+        // Unigram switches this label on the chat's own permissions: where
+        // everybody may already invite, an administrator's right is only the
+        // one to invite by link.
+        AdminRight::InviteUsers if invites_are_public => "Add users via link".to_owned(),
+        AdminRight::InviteUsers => "Add users".to_owned(),
+        AdminRight::PinMessages => "Pin messages".to_owned(),
+        AdminRight::ManageTags => "Manage tags".to_owned(),
+        AdminRight::ManageTopics => "Manage topics".to_owned(),
+        AdminRight::RestrictMembers => "Ban users".to_owned(),
+        AdminRight::PromoteMembers => "Add new administrators".to_owned(),
+        AdminRight::ManageVideoChats => "Manage video chats".to_owned(),
+        AdminRight::PostStories => "Post stories".to_owned(),
+        AdminRight::EditStories => "Edit stories of others".to_owned(),
+        AdminRight::DeleteStories => "Delete stories of others".to_owned(),
+        AdminRight::IsAnonymous => "Remain anonymous".to_owned(),
+    }
+}
+
+/// The sentence under the rights list, saying what this account may and may
+/// not change here.
+pub fn admin_rights_footer(can_edit: bool) -> &'static str {
+    if can_edit {
+        "An administrator can only be given rights this account holds itself."
+    } else {
+        "This administrator was appointed by someone else, so their rights \
+         cannot be changed from here."
+    }
+}
+
+/// How long a restriction or a removal lasts.
+pub fn restriction_duration_label(duration: RestrictionDuration) -> &'static str {
+    match duration {
+        RestrictionDuration::Hour => "1 hour",
+        RestrictionDuration::Day => "1 day",
+        RestrictionDuration::Week => "1 week",
+        RestrictionDuration::Month => "1 month",
+        RestrictionDuration::Forever => "Forever",
+    }
+}
+
+/// The name of one member list.
+pub fn member_filter_label(filter: MemberFilter, is_channel: bool) -> &'static str {
+    match filter {
+        MemberFilter::Recent if is_channel => "Subscribers",
+        MemberFilter::Recent => "Members",
+        MemberFilter::Administrators => "Administrators",
+        MemberFilter::Restricted => "Restricted",
+        MemberFilter::Banned => "Removed",
+    }
+}
+
+/// The heading of the question asked before removing somebody.
+pub fn member_removal_heading(name: &str, is_channel: bool) -> String {
+    if is_channel {
+        format!("Remove {name} from the channel?")
+    } else {
+        format!("Remove {name} from the group?")
+    }
+}
+
+/// Its body. Both halves of what a removal actually does are named, because
+/// neither is visible afterwards: they leave, and they cannot come back on
+/// their own.
+pub fn member_removal_body(name: &str, is_channel: bool) -> String {
+    let where_from = if is_channel { "channel" } else { "group" };
+    format!(
+        "{name} will be removed from the {where_from} and will not be able to \
+         rejoin on their own. You can add them back from the Removed list."
+    )
+}
+
+/// Said once the server has answered, naming the person: the list under the
+/// cursor has already changed by then.
+pub fn member_status_announcement(name: &str, status: &ChatMemberStatus) -> String {
+    match status {
+        ChatMemberStatus::Creator { .. } => format!("{name} is now the owner"),
+        ChatMemberStatus::Administrator { .. } => format!("{name} is now an administrator"),
+        ChatMemberStatus::Member => format!("{name} is now an ordinary member"),
+        ChatMemberStatus::Restricted { .. } => format!("{name} restricted"),
+        ChatMemberStatus::Left => format!("{name} removed"),
+        ChatMemberStatus::Banned { .. } => format!("{name} removed"),
+    }
+}
+
+/// The minimum interval between two members' messages.
+pub fn slow_mode_label(seconds: i64) -> String {
+    match seconds {
+        0 => "Off".to_owned(),
+        1 => "1 second".to_owned(),
+        s if s < 60 => format!("{s} seconds"),
+        60 => "1 minute".to_owned(),
+        s if s < 3600 => format!("{} minutes", s / 60),
+        3600 => "1 hour".to_owned(),
+        s => format!("{} hours", s / 3600),
+    }
+}
+
+/// What ownership transfer is not ready for, in the user's terms. Each of
+/// TDLib's three refusals is something they can act on, so each says what to
+/// do rather than only that it failed.
+pub fn ownership_transfer_blocked(readiness: OwnershipTransferReadiness) -> String {
+    match readiness {
+        OwnershipTransferReadiness::Ready => String::new(),
+        OwnershipTransferReadiness::PasswordNeeded => {
+            "Handing a chat over needs two-step verification on this account. \
+             Turn it on in Settings, Privacy and security, then try again."
+                .to_owned()
+        }
+        OwnershipTransferReadiness::PasswordTooFresh { retry_after } => format!(
+            "Two-step verification was changed too recently. Try again in {}.",
+            approximate_wait(retry_after)
+        ),
+        OwnershipTransferReadiness::SessionTooFresh { retry_after } => format!(
+            "This session signed in too recently. Try again in {}.",
+            approximate_wait(retry_after)
+        ),
+    }
+}
+
+/// The question asked before a chat changes hands. It names everything that
+/// is lost, because none of it can be taken back afterwards.
+pub fn ownership_transfer_body(name: &str, chat_title: &str, is_channel: bool) -> String {
+    let kind = if is_channel { "channel" } else { "group" };
+    format!(
+        "{name} will become the owner of {chat_title}. You will stay an \
+         administrator of the {kind}, but you will not be able to take \
+         ownership back, and only {name} will be able to delete it. This \
+         cannot be undone."
+    )
+}
+
+fn approximate_wait(seconds: i64) -> String {
+    match seconds {
+        s if s <= 0 => "a moment".to_owned(),
+        s if s < 60 => format!("{s} seconds"),
+        s if s < 3600 => format!("{} minutes", (s + 59) / 60),
+        s if s < 86_400 => format!("{} hours", (s + 3599) / 3600),
+        s => format!("{} days", (s + 86_399) / 86_400),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The event log
+// ---------------------------------------------------------------------------
+
+/// The second person an event names, when it names one. The surface resolves
+/// it to a name and hands it back to [`chat_event_sentence`]; an event with
+/// no second person passes an empty string.
+pub fn chat_event_subject(action: &ChatEventAction) -> Option<MessageSender> {
+    match action {
+        ChatEventAction::MemberInvited { user_id, .. }
+        | ChatEventAction::MemberPromoted { user_id, .. }
+        | ChatEventAction::MemberTagChanged { user_id, .. }
+        | ChatEventAction::MemberSubscriptionExtended { user_id }
+        | ChatEventAction::MemberJoinedByRequest {
+            approver_user_id: user_id,
+        } => Some(MessageSender::User(*user_id)),
+        ChatEventAction::MemberRestricted { member_id, .. }
+        | ChatEventAction::VideoChatParticipantIsMutedToggled {
+            participant_id: member_id,
+            ..
+        }
+        | ChatEventAction::VideoChatParticipantVolumeLevelChanged {
+            participant_id: member_id,
+            ..
+        } => *member_id,
+        _ => None,
+    }
+}
+
+/// One line of the event log.
+///
+/// The row is a single accessible node, so everything that explains the entry
+/// has to be inside this one string: who did it, what they did, to whom, and
+/// — where the event carries a message — what that message was. The order is
+/// fixed and tested, as message narration's is: actor, action, subject,
+/// detail.
+pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> String {
+    let actor = if actor.trim().is_empty() {
+        "Someone"
+    } else {
+        actor
+    };
+    let subject = if subject.trim().is_empty() {
+        "someone"
+    } else {
+        subject
+    };
+    let preview = |message: &Message| {
+        let summary = content_summary(&message.content);
+        if summary.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {summary}")
+        }
+    };
+    let changed = |what: &str, old: &str, new: &str| match (old.trim(), new.trim()) {
+        ("", "") => format!("{actor} changed the {what}"),
+        ("", new) => format!("{actor} set the {what} to {new}"),
+        (_, "") => format!("{actor} removed the {what}"),
+        (_, new) => format!("{actor} changed the {what} to {new}"),
+    };
+    let toggled = |on: bool, when_on: &str, when_off: &str| {
+        format!("{actor} {}", if on { when_on } else { when_off })
+    };
+
+    match &event.action {
+        ChatEventAction::MessageEdited { new, .. } => {
+            format!("{actor} edited a message{}", preview(new))
+        }
+        ChatEventAction::MessageDeleted { message, .. } => {
+            format!("{actor} deleted a message{}", preview(message))
+        }
+        ChatEventAction::MessagePinned { message } => {
+            format!("{actor} pinned a message{}", preview(message))
+        }
+        ChatEventAction::MessageUnpinned { message } => {
+            format!("{actor} unpinned a message{}", preview(message))
+        }
+        ChatEventAction::PollStopped { message } => {
+            format!("{actor} stopped a poll{}", preview(message))
+        }
+        ChatEventAction::MemberJoined => format!("{actor} joined"),
+        ChatEventAction::MemberJoinedByInviteLink { link_name } => {
+            format!("{actor} joined using the invite link {link_name}")
+        }
+        ChatEventAction::MemberJoinedByRequest { .. } => {
+            format!("{actor} joined after {subject} approved the request")
+        }
+        ChatEventAction::MemberInvited { .. } => format!("{actor} added {subject}"),
+        ChatEventAction::MemberLeft => format!("{actor} left"),
+        ChatEventAction::MemberPromoted {
+            old_status,
+            new_status,
+            ..
+        } => member_rights_sentence(actor, subject, *old_status, *new_status),
+        ChatEventAction::MemberRestricted {
+            old_status,
+            new_status,
+            ..
+        } => member_rights_sentence(actor, subject, *old_status, *new_status),
+        ChatEventAction::MemberTagChanged { new_tag, .. } if new_tag.trim().is_empty() => {
+            format!("{actor} removed {subject}'s tag")
+        }
+        ChatEventAction::MemberTagChanged { new_tag, .. } => {
+            format!("{actor} changed {subject}'s tag to {new_tag}")
+        }
+        ChatEventAction::MemberSubscriptionExtended { .. } => {
+            format!("{subject}'s subscription was extended")
+        }
+        ChatEventAction::TitleChanged { new_title, .. } => {
+            format!("{actor} changed the title to {new_title}")
+        }
+        ChatEventAction::DescriptionChanged {
+            old_description,
+            new_description,
+        } => changed("description", old_description, new_description),
+        ChatEventAction::UsernameChanged {
+            old_username,
+            new_username,
+        } => changed("link", old_username, new_username),
+        ChatEventAction::ActiveUsernamesChanged { new_usernames, .. } => {
+            if new_usernames.is_empty() {
+                format!("{actor} removed the public links")
+            } else {
+                format!(
+                    "{actor} changed the public links to {}",
+                    new_usernames.join(", ")
+                )
+            }
+        }
+        ChatEventAction::PhotoChanged { removed: true } => format!("{actor} removed the photo"),
+        ChatEventAction::PhotoChanged { removed: false } => format!("{actor} changed the photo"),
+        ChatEventAction::PermissionsChanged { .. } => {
+            format!("{actor} changed the default permissions")
+        }
+        ChatEventAction::MessageAutoDeleteTimeChanged { new_seconds, .. } => {
+            if *new_seconds == 0 {
+                format!("{actor} turned auto-delete off")
+            } else {
+                format!(
+                    "{actor} set auto-delete to {}",
+                    self_destruct_timer_label(*new_seconds)
+                )
+            }
+        }
+        ChatEventAction::SlowModeDelayChanged { new_seconds, .. } => {
+            if *new_seconds == 0 {
+                format!("{actor} turned slow mode off")
+            } else {
+                format!("{actor} set slow mode to {}", slow_mode_label(*new_seconds))
+            }
+        }
+        ChatEventAction::LinkedChatChanged { new_chat_id, .. } => {
+            if *new_chat_id == 0 {
+                format!("{actor} removed the linked chat")
+            } else {
+                format!("{actor} changed the linked chat")
+            }
+        }
+        ChatEventAction::StickerSetChanged { removed: true } => {
+            format!("{actor} removed the sticker set")
+        }
+        ChatEventAction::StickerSetChanged { removed: false } => {
+            format!("{actor} changed the sticker set")
+        }
+        ChatEventAction::CustomEmojiStickerSetChanged { removed: true } => {
+            format!("{actor} removed the custom emoji set")
+        }
+        ChatEventAction::CustomEmojiStickerSetChanged { removed: false } => {
+            format!("{actor} changed the custom emoji set")
+        }
+        ChatEventAction::AvailableReactionsChanged => {
+            format!("{actor} changed the available reactions")
+        }
+        ChatEventAction::BackgroundChanged => format!("{actor} changed the background"),
+        ChatEventAction::EmojiStatusChanged => format!("{actor} changed the emoji status"),
+        ChatEventAction::LocationChanged => format!("{actor} changed the location"),
+        ChatEventAction::AccentColorChanged => format!("{actor} changed the accent colour"),
+        ChatEventAction::ProfileAccentColorChanged => {
+            format!("{actor} changed the profile colour")
+        }
+        ChatEventAction::HasProtectedContentToggled(on) => toggled(
+            *on,
+            "turned restricted saving on",
+            "turned restricted saving off",
+        ),
+        ChatEventAction::InvitesToggled(on) => toggled(
+            *on,
+            "allowed members to add others",
+            "stopped members adding others",
+        ),
+        ChatEventAction::IsAllHistoryAvailableToggled(on) => toggled(
+            *on,
+            "made the history visible to new members",
+            "hid the history from new members",
+        ),
+        ChatEventAction::HasAggressiveAntiSpamEnabledToggled(on) => toggled(
+            *on,
+            "turned aggressive anti-spam on",
+            "turned aggressive anti-spam off",
+        ),
+        ChatEventAction::SignMessagesToggled(on) => toggled(
+            *on,
+            "turned signed messages on",
+            "turned signed messages off",
+        ),
+        ChatEventAction::ShowMessageSenderToggled(on) => toggled(
+            *on,
+            "started showing the author of each message",
+            "stopped showing the author of each message",
+        ),
+        ChatEventAction::AutomaticTranslationToggled(on) => toggled(
+            *on,
+            "turned automatic translation on",
+            "turned automatic translation off",
+        ),
+        ChatEventAction::InviteLinkEdited { link_name } => {
+            format!("{actor} edited the invite link {link_name}")
+        }
+        ChatEventAction::InviteLinkRevoked { link_name } => {
+            format!("{actor} revoked the invite link {link_name}")
+        }
+        ChatEventAction::InviteLinkDeleted { link_name } => {
+            format!("{actor} deleted the invite link {link_name}")
+        }
+        ChatEventAction::VideoChatCreated => format!("{actor} started a video chat"),
+        ChatEventAction::VideoChatEnded => format!("{actor} ended the video chat"),
+        ChatEventAction::VideoChatMuteNewParticipantsToggled(on) => toggled(
+            *on,
+            "muted new video chat participants by default",
+            "unmuted new video chat participants by default",
+        ),
+        ChatEventAction::VideoChatParticipantIsMutedToggled { is_muted: true, .. } => {
+            format!("{actor} muted {subject} in the video chat")
+        }
+        ChatEventAction::VideoChatParticipantIsMutedToggled { .. } => {
+            format!("{actor} unmuted {subject} in the video chat")
+        }
+        ChatEventAction::VideoChatParticipantVolumeLevelChanged { volume_level, .. } => {
+            format!(
+                "{actor} set {subject}'s video chat volume to {} per cent",
+                volume_level / 10
+            )
+        }
+        ChatEventAction::IsForumToggled(on) => {
+            toggled(*on, "turned topics on", "turned topics off")
+        }
+        ChatEventAction::ForumTopicCreated { name } => {
+            format!("{actor} created the topic {name}")
+        }
+        ChatEventAction::ForumTopicEdited { new_name, .. } => {
+            format!("{actor} edited the topic {new_name}")
+        }
+        ChatEventAction::ForumTopicToggleIsClosed {
+            name,
+            is_closed: true,
+        } => format!("{actor} closed the topic {name}"),
+        ChatEventAction::ForumTopicToggleIsClosed { name, .. } => {
+            format!("{actor} reopened the topic {name}")
+        }
+        ChatEventAction::ForumTopicToggleIsHidden {
+            name,
+            is_hidden: true,
+        } => format!("{actor} hid the topic {name}"),
+        ChatEventAction::ForumTopicToggleIsHidden { name, .. } => {
+            format!("{actor} showed the topic {name}")
+        }
+        ChatEventAction::ForumTopicDeleted { name } => {
+            format!("{actor} deleted the topic {name}")
+        }
+        ChatEventAction::ForumTopicPinned { name } => {
+            format!("{actor} pinned the topic {name}")
+        }
+        // A newer TDLib's action. The log says something happened and who did
+        // it rather than skipping the line, which would leave a gap the user
+        // cannot even tell is there.
+        ChatEventAction::Unsupported(_) => format!("{actor} changed something in this chat"),
+    }
+}
+
+/// Promotions and restrictions both come as an old and a new status, and what
+/// makes them readable is the *direction*: named as a promotion, a demotion,
+/// a restriction or its removal rather than as two lists of rights.
+fn member_rights_sentence(
+    actor: &str,
+    subject: &str,
+    old_status: ChatMemberStatus,
+    new_status: ChatMemberStatus,
+) -> String {
+    match (old_status, new_status) {
+        (_, ChatMemberStatus::Banned { .. }) => format!("{actor} removed {subject}"),
+        (ChatMemberStatus::Banned { .. }, _) => format!("{actor} added {subject} back"),
+        (_, ChatMemberStatus::Restricted { .. }) => format!("{actor} restricted {subject}"),
+        (ChatMemberStatus::Restricted { .. }, _) => {
+            format!("{actor} lifted the restrictions on {subject}")
+        }
+        (old, ChatMemberStatus::Administrator { .. }) if !old.is_administrator() => {
+            format!("{actor} promoted {subject} to administrator")
+        }
+        (ChatMemberStatus::Administrator { .. }, ChatMemberStatus::Administrator { .. }) => {
+            format!("{actor} changed {subject}'s administrator rights")
+        }
+        (ChatMemberStatus::Administrator { .. }, _) => {
+            format!("{actor} dismissed {subject} as administrator")
+        }
+        _ => format!("{actor} changed {subject}'s rights"),
+    }
+}
+
+#[cfg(test)]
+mod moderation_summary_tests {
+    use super::*;
+    use tg_core::types::{ChatAdministratorRights, ChatPermissions};
+
+    fn event(action: ChatEventAction) -> ChatEvent {
+        ChatEvent {
+            id: 1,
+            date: 0,
+            member_id: Some(MessageSender::User(7)),
+            action,
+        }
+    }
+
+    fn sentence(action: ChatEventAction) -> String {
+        chat_event_sentence(&event(action), "Ada", "Bob")
+    }
+
+    #[test]
+    fn a_rights_change_is_named_by_its_direction_not_by_its_fields() {
+        let admin = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_change_info: true,
+            ..ChatAdministratorRights::default()
+        });
+        let other = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        });
+        let restricted = ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+
+        let promoted = |old, new| {
+            sentence(ChatEventAction::MemberPromoted {
+                user_id: 9,
+                old_status: old,
+                new_status: new,
+            })
+        };
+        assert_eq!(
+            promoted(ChatMemberStatus::Member, admin),
+            "Ada promoted Bob to administrator"
+        );
+        assert_eq!(
+            promoted(admin, other),
+            "Ada changed Bob's administrator rights"
+        );
+        assert_eq!(
+            promoted(admin, ChatMemberStatus::Member),
+            "Ada dismissed Bob as administrator"
+        );
+        assert_eq!(
+            promoted(ChatMemberStatus::Member, restricted),
+            "Ada restricted Bob"
+        );
+        assert_eq!(
+            promoted(restricted, ChatMemberStatus::Member),
+            "Ada lifted the restrictions on Bob"
+        );
+        assert_eq!(
+            promoted(ChatMemberStatus::Member, banned),
+            "Ada removed Bob"
+        );
+        assert_eq!(
+            promoted(banned, ChatMemberStatus::Member),
+            "Ada added Bob back"
+        );
+    }
+
+    #[test]
+    fn a_toggle_says_which_way_it_went() {
+        assert_eq!(
+            sentence(ChatEventAction::HasAggressiveAntiSpamEnabledToggled(true)),
+            "Ada turned aggressive anti-spam on"
+        );
+        assert_eq!(
+            sentence(ChatEventAction::HasAggressiveAntiSpamEnabledToggled(false)),
+            "Ada turned aggressive anti-spam off"
+        );
+        assert_eq!(
+            sentence(ChatEventAction::IsAllHistoryAvailableToggled(false)),
+            "Ada hid the history from new members"
+        );
+    }
+
+    #[test]
+    fn setting_a_value_to_nothing_reads_as_removing_it() {
+        assert_eq!(
+            sentence(ChatEventAction::DescriptionChanged {
+                old_description: "old".to_owned(),
+                new_description: String::new(),
+            }),
+            "Ada removed the description"
+        );
+        assert_eq!(
+            sentence(ChatEventAction::DescriptionChanged {
+                old_description: String::new(),
+                new_description: "new".to_owned(),
+            }),
+            "Ada set the description to new"
+        );
+        assert_eq!(
+            sentence(ChatEventAction::SlowModeDelayChanged {
+                old_seconds: 30,
+                new_seconds: 0,
+            }),
+            "Ada turned slow mode off"
+        );
+    }
+
+    #[test]
+    fn an_action_this_client_does_not_model_still_produces_a_line() {
+        assert_eq!(
+            sentence(ChatEventAction::Unsupported(
+                "chatEventSomethingNew".to_owned()
+            )),
+            "Ada changed something in this chat"
+        );
+    }
+
+    #[test]
+    fn an_unknown_actor_is_named_rather_than_left_blank() {
+        let line = chat_event_sentence(&event(ChatEventAction::MemberJoined), "", "");
+        assert_eq!(line, "Someone joined");
+    }
+
+    #[test]
+    fn the_second_person_is_resolved_from_the_action_that_names_one() {
+        assert_eq!(
+            chat_event_subject(&ChatEventAction::MemberInvited {
+                user_id: 42,
+                status: ChatMemberStatus::Member,
+            }),
+            Some(MessageSender::User(42))
+        );
+        assert_eq!(chat_event_subject(&ChatEventAction::MemberJoined), None);
+    }
+
+    #[test]
+    fn slow_mode_reads_in_whole_units() {
+        assert_eq!(slow_mode_label(0), "Off");
+        assert_eq!(slow_mode_label(30), "30 seconds");
+        assert_eq!(slow_mode_label(60), "1 minute");
+        assert_eq!(slow_mode_label(300), "5 minutes");
+        assert_eq!(slow_mode_label(3600), "1 hour");
+    }
+
+    #[test]
+    fn every_ownership_refusal_says_what_to_do_about_it() {
+        assert!(
+            ownership_transfer_blocked(OwnershipTransferReadiness::PasswordNeeded)
+                .contains("two-step verification")
+        );
+        assert!(
+            ownership_transfer_blocked(OwnershipTransferReadiness::SessionTooFresh {
+                retry_after: 3_600
+            })
+            .contains("1 hours")
+        );
+        assert!(ownership_transfer_blocked(OwnershipTransferReadiness::Ready).is_empty());
+    }
+
+    #[test]
+    fn the_invite_right_changes_wording_with_the_chats_own_permissions() {
+        assert_eq!(
+            admin_right_label(AdminRight::InviteUsers, false, false),
+            "Add users"
+        );
+        assert_eq!(
+            admin_right_label(AdminRight::InviteUsers, false, true),
+            "Add users via link"
+        );
+        assert_eq!(
+            admin_right_label(AdminRight::ChangeInfo, true, false),
+            "Change channel info"
         );
     }
 }

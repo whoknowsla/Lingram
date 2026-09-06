@@ -308,7 +308,7 @@ fn set_members_label(button: &gtk::Button, count: usize) {
 /// The list is `tg_core::people::member_candidates` — conversations first,
 /// then contacts — rather than the address book alone, because an account
 /// with no contacts still has people it talks to.
-fn pick_members(
+pub(crate) fn pick_members(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,

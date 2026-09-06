@@ -527,6 +527,12 @@ pub fn selection_menu(context: &SelectionContext) -> Vec<MenuEntry<SelectionActi
     ])
 }
 
+/// Joins non-empty groups with one separator between them. Shared with
+/// `moderation`, which builds its member menu the same way.
+pub fn flatten_groups<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
+    flatten(groups)
+}
+
 /// Joins non-empty groups with one separator between them.
 fn flatten<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
     let mut out = Vec::new();

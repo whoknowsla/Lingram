@@ -48,24 +48,19 @@ const MAX_ROWS: usize = 500;
 /// time the tab is reached.
 type Reveal = (&'static str, Rc<dyn Fn()>);
 
-/// A row of a list that pages: either a real entry or the trailing
-/// "Load more" row, which is a row rather than a button so the list stays a
-/// single tab stop.
 /// What activating a row turned out to mean, resolved before the row list is
 /// borrowed again.
 enum Activation {
-    Copy(String, String),
     Open(MessageId),
     More,
 }
 
+/// A row of the Media list that pages: either a real result or the trailing
+/// "Load more" row, which is a row rather than a button so the list stays a
+/// single tab stop.
 enum PagedRow {
     /// A media result, which jumps the conversation to that message.
     Message(MessageId),
-    /// A member row that carries an identifier worth copying.
-    Copy(String, String),
-    /// Inert: a member with nothing to copy, or an information fact.
-    Inert,
     More,
 }
 
@@ -86,6 +81,10 @@ pub fn present(
     chat_id: ChatId,
     title: &str,
     on_open_message: impl Fn(MessageId) + 'static,
+    // Opens a conversation with somebody named in this window — a member of
+    // the group, reached from the Members tab. Distinct from
+    // `on_chat_replaced`, which is about *this* chat becoming another one.
+    on_open_chat: impl Fn(ChatId) + 'static,
     on_chat_replaced: impl Fn(ChatId) + 'static,
     on_close: impl Fn() + 'static,
 ) {
@@ -181,6 +180,7 @@ pub fn present(
     let announcer = announcer.clone();
     let on_chat_replaced: Rc<dyn Fn(ChatId)> = Rc::new(on_chat_replaced);
     let on_open_message: Rc<dyn Fn(MessageId)> = Rc::new(on_open_message);
+    let on_open_chat: Rc<dyn Fn(ChatId)> = Rc::new(on_open_chat);
     glib::spawn_future_local(async move {
         match session.chat_profile(chat_id).await {
             Ok(profile) => {
@@ -203,8 +203,21 @@ pub fn present(
                             Rc::clone(&dialog_open),
                         ),
                         ProfileTab::Members => {
-                            let (page, reveal) = members_page(
-                                &session, &announcer, &switcher, &close, chat_id, is_channel,
+                            // Built from the chat rather than from ids: the
+                            // member menu needs this account's own standing
+                            // and the chat's default permissions, neither of
+                            // which the profile carries.
+                            let Some(chat) = session.store.chat(chat_id) else {
+                                continue;
+                            };
+                            let (page, reveal) = crate::members::build(
+                                &session,
+                                &announcer,
+                                &switcher,
+                                &close,
+                                &window,
+                                &chat,
+                                Rc::clone(&on_open_chat),
                             );
                             reveals.push((tab_id(tab), reveal));
                             page
@@ -767,169 +780,6 @@ fn wire_profile_block(
 // ---------------------------------------------------------------------------
 // Members
 // ---------------------------------------------------------------------------
-
-fn members_page(
-    session: &Arc<Session>,
-    announcer: &Announcer,
-    switcher: &adw::ViewSwitcher,
-    close: &gtk::Button,
-    chat_id: ChatId,
-    is_channel: bool,
-) -> (gtk::Widget, Rc<dyn Fn()>) {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    // Its own `Status`, not the window's: two tabs writing to one status
-    // means whichever request finished last describes a page the user is not
-    // looking at, and a `Status` change is spoken.
-    let status = page_status(&page);
-    let (list, scroller) = paged_list(
-        if is_channel { "Subscribers" } else { "Members" },
-        "Use Up and Down to read each person. Enter copies a username. \
-         A final Load more row fetches the next page.",
-    );
-    page.append(&scroller);
-    focus::make_single_tab_stop(
-        &list,
-        {
-            let close = close.clone();
-            move || Some(close.clone().upcast())
-        },
-        {
-            let switcher = switcher.clone();
-            move || Some(switcher.clone().upcast())
-        },
-    );
-
-    let rows: Rc<RefCell<Vec<PagedRow>>> = Rc::new(RefCell::new(Vec::new()));
-    let more_row: Rc<RefCell<Option<gtk::ListBoxRow>>> = Rc::new(RefCell::new(None));
-    let loaded = Rc::new(Cell::new(0i64));
-    let loading = Rc::new(Cell::new(false));
-
-    // Weak, and deliberately so: the list owns the row-activated handler,
-    // the handler owns this closure, and a strong list here would close that
-    // ring and leak the whole page every time the window is opened.
-    let list_weak = list.downgrade();
-    let load = Rc::new({
-        let session = Arc::clone(session);
-        let announcer = announcer.clone();
-        let status = status.clone();
-        let list_weak = list_weak.clone();
-        let rows = Rc::clone(&rows);
-        let more_row = Rc::clone(&more_row);
-        let loaded = Rc::clone(&loaded);
-        let loading = Rc::clone(&loading);
-        move || {
-            if loading.get() {
-                return;
-            }
-            let Some(list) = list_weak.upgrade() else {
-                return;
-            };
-            loading.set(true);
-            let session = Arc::clone(&session);
-            let announcer = announcer.clone();
-            let status = status.clone();
-            let rows = Rc::clone(&rows);
-            let more_row = Rc::clone(&more_row);
-            let loaded = Rc::clone(&loaded);
-            let loading = Rc::clone(&loading);
-            glib::spawn_future_local(async move {
-                let offset = loaded.get();
-                let result = session.chat_members(chat_id, offset, PAGE).await;
-                loading.set(false);
-                match result {
-                    Ok(page) => {
-                        // The trailing "Load more" row is dropped only once
-                        // there is a page to put after it. Removing it before
-                        // the request is answered strands the list on a
-                        // transient failure: the cursor is still valid but
-                        // nothing on screen can ask for the next page again.
-                        take_more_row(&list, &rows, &more_row);
-                        for member in &page.members {
-                            let narration = tg_summary::chat_member_label(member);
-                            let copyable = (!member.username.is_empty())
-                                .then(|| format!("@{}", member.username.trim_start_matches('@')));
-                            let spoken = match &copyable {
-                                Some(_) => format!("{narration}, press Enter to copy username"),
-                                None => narration.clone(),
-                            };
-                            append_row(&list, &narration, &spoken, copyable.is_some());
-                            rows.borrow_mut().push(match copyable {
-                                Some(text) => PagedRow::Copy("Username".to_owned(), text),
-                                None => PagedRow::Inert,
-                            });
-                        }
-                        loaded.set(offset + page.members.len() as i64);
-                        let shown = loaded.get() as usize;
-                        let capped = shown >= MAX_ROWS;
-                        if page.has_more && !capped {
-                            *more_row.borrow_mut() =
-                                Some(append_row(&list, "Load more", "Load more", true));
-                            rows.borrow_mut().push(PagedRow::More);
-                        }
-                        let summary =
-                            tg_summary::chat_member_summary(shown, page.total_count, is_channel);
-                        // Setting the `Status` once, not twice: it is a live
-                        // region, and two writes in a row are two
-                        // announcements of the same thing.
-                        status.set_label(&if capped && page.has_more {
-                            format!("{summary}. This is as far as the list goes")
-                        } else {
-                            summary
-                        });
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "loading chat members failed");
-                        status.set_label("Members could not be loaded");
-                        announcer.announce(
-                            Class::Urgent,
-                            &format!("Members could not be loaded: {error}"),
-                        );
-                    }
-                }
-            });
-        }
-    });
-
-    {
-        let rows = Rc::clone(&rows);
-        let announcer = announcer.clone();
-        let load = Rc::clone(&load);
-        list.connect_row_activated(move |list, row| {
-            // The borrow is released before anything is done about it:
-            // `load` writes to the same `RefCell`, and holding a read borrow
-            // across the call is a panic waiting for a scheduling change.
-            let index = row.index().max(0) as usize;
-            let action = {
-                let rows = rows.borrow();
-                match rows.get(index) {
-                    Some(PagedRow::Copy(name, text)) => {
-                        Some(Activation::Copy(name.clone(), text.clone()))
-                    }
-                    Some(PagedRow::More) => Some(Activation::More),
-                    _ => None,
-                }
-            };
-            match action {
-                Some(Activation::Copy(name, text)) => {
-                    list.clipboard().set_text(&text);
-                    announcer.announce(Class::Info, &format!("{name} copied"));
-                }
-                Some(Activation::More) => load(),
-                _ => {}
-            }
-        });
-    }
-    // Loaded when the tab is first reached, not when the window opens: the
-    // profile is usually opened for the facts, and a request nobody asked
-    // for is a request nobody should pay for.
-    let started = Cell::new(false);
-    let reveal: Rc<dyn Fn()> = Rc::new(move || {
-        if !started.replace(true) {
-            load();
-        }
-    });
-    (page.upcast(), reveal)
-}
 
 // ---------------------------------------------------------------------------
 // Media

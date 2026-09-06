@@ -24,6 +24,8 @@ mod focus;
 mod forward;
 mod group_calls;
 mod media;
+mod member_edit;
+mod members;
 mod menu;
 mod message_text;
 mod mpv;

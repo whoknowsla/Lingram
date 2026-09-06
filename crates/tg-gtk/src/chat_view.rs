@@ -1476,6 +1476,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
             let closing = Rc::clone(&inner);
             let upgraded = Rc::clone(&inner);
             let jumping = Rc::clone(&inner);
+            let opening = Rc::clone(&inner);
             crate::chat_profile::present(
                 &inner.session,
                 &inner.announcer,
@@ -1483,6 +1484,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
                 chat_id,
                 &title,
                 move |message_id| jump_to_message(&jumping, message_id, None),
+                move |member_chat_id| open_chat(&opening, member_chat_id),
                 move |new_chat_id| open_chat(&upgraded, new_chat_id),
                 move || closing.dialog_open.set(false),
             );
@@ -3083,6 +3085,7 @@ fn present_chat_profile(inner: &Rc<Inner>, chat: &Chat) {
     // conversation has to follow it, or it stays open on a deactivated id.
     let upgraded = Rc::clone(inner);
     let jumping = Rc::clone(inner);
+    let opening = Rc::clone(inner);
     crate::chat_profile::present(
         &inner.session,
         &inner.announcer,
@@ -3090,6 +3093,7 @@ fn present_chat_profile(inner: &Rc<Inner>, chat: &Chat) {
         chat.id,
         &title,
         move |message_id| jump_to_message(&jumping, message_id, None),
+        move |member_chat_id| open_chat(&opening, member_chat_id),
         move |new_chat_id| open_chat(&upgraded, new_chat_id),
         move || closing.dialog_open.set(false),
     );
