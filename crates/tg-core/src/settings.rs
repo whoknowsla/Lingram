@@ -190,6 +190,12 @@ pub struct AppSettings {
     /// The rate a voice message starts playing at; Shift+Left/Right change
     /// it for the message in hand without changing this default.
     pub voice_playback_speed: f64,
+    /// Output level the media windows open at, 1.0 being the file's own.
+    /// Up and Down in a player change it, and the change is the preference:
+    /// a level chosen once is a level chosen for the next file too, the same
+    /// way the playback rate is. It is the player's own gain and never the
+    /// machine's output level, which the screen reader shares.
+    pub media_volume: f64,
     /// The microphone every part of the app records through: calls and voice
     /// messages alike. A live call can still be switched to another device
     /// from the call window without altering this preference.
@@ -215,6 +221,7 @@ impl Default for AppSettings {
             mark_read_on_scroll: true,
             split_view: false,
             voice_playback_speed: 1.0,
+            media_volume: 1.0,
             audio_input: DevicePreference::default(),
             audio_output: DevicePreference::default(),
             call_camera: DevicePreference::default(),
@@ -234,6 +241,10 @@ impl AppSettings {
         }
         self.font_scale = self.font_scale.clamp(min, max);
         self.voice_playback_speed = nearest_playback_speed(self.voice_playback_speed);
+        if !self.media_volume.is_finite() {
+            self.media_volume = 1.0;
+        }
+        self.media_volume = self.media_volume.clamp(0.0, 1.0);
         self
     }
 
@@ -278,6 +289,7 @@ mod tests {
             mark_read_on_scroll: false,
             split_view: true,
             voice_playback_speed: 1.5,
+            media_volume: 0.5,
             audio_input: DevicePreference {
                 name: "Studio microphone".into(),
                 id: "alsa_input.usb-studio".into(),
@@ -307,6 +319,26 @@ mod tests {
     #[test]
     fn split_view_is_off_until_it_is_asked_for() {
         assert!(!AppSettings::default().split_view);
+    }
+
+    /// The volume a player opens at is the one the last player was left at,
+    /// so a hand-edited or future file cannot produce a level the keyboard
+    /// cannot get back from — or a silent one that reads as a broken player.
+    #[test]
+    fn media_volume_is_clamped_to_a_level_a_player_can_use() {
+        let clamp = |value: f64| {
+            AppSettings {
+                media_volume: value,
+                ..AppSettings::default()
+            }
+            .sanitized()
+            .media_volume
+        };
+        assert_eq!(clamp(f64::NAN), 1.0);
+        assert_eq!(clamp(4.0), 1.0);
+        assert_eq!(clamp(-1.0), 0.0);
+        assert_eq!(clamp(0.5), 0.5);
+        assert_eq!(AppSettings::default().media_volume, 1.0);
     }
 
     #[test]

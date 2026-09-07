@@ -33,6 +33,7 @@ use tg_core::Session;
 use crate::announcer::{Announcer, Class};
 use crate::audio::Audio;
 use crate::mpv;
+use crate::prefs::Prefs;
 use crate::voice::{Player as GstPlayer, PlayerState};
 
 /// Position polling interval for the audio player. Slow enough not to fight
@@ -72,18 +73,42 @@ impl Drop for PendingDownload {
     }
 }
 
+/// The application-wide services every media surface needs: what speaks for
+/// it, what it plays through, and where the volume it is left at is kept.
+///
+/// They travel together because every one of them reaches the innermost
+/// player: the announcer says what a backend could not do, the devices are
+/// re-resolved at each backend start, and the volume is read when a player
+/// opens and written back when the user changes it.
+#[derive(Clone)]
+pub struct MediaEnv {
+    pub announcer: Announcer,
+    pub audio: Audio,
+    pub prefs: Prefs,
+}
+
+impl MediaEnv {
+    pub fn new(announcer: &Announcer, audio: &Audio, prefs: &Prefs) -> MediaEnv {
+        MediaEnv {
+            announcer: announcer.clone(),
+            audio: audio.clone(),
+            prefs: prefs.clone(),
+        }
+    }
+}
+
 /// Downloads the message's media if needed and opens the right surface for
 /// it: a picture window, a video window, an audio player, or the system
 /// handler for documents.
 pub fn open(
     session: &Arc<Session>,
-    announcer: &Announcer,
-    audio: &Audio,
+    env: &MediaEnv,
     pending_downloads: &PendingDownloads,
     parent: &gtk::Window,
     message: &Message,
     playback_speed: f64,
 ) {
+    let announcer = &env.announcer;
     let Some((kind, file)) = message.content.media() else {
         announcer.announce(Class::Info, "This message has nothing to open");
         return;
@@ -113,8 +138,8 @@ pub fn open(
     }
 
     let session = Arc::clone(session);
-    let announcer = announcer.clone();
-    let audio = audio.clone();
+    let env = env.clone();
+    let announcer = env.announcer.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
         // Keep the reservation until every success and failure path finishes.
@@ -147,12 +172,11 @@ pub fn open(
         match kind {
             MediaKind::Photo => present_photo(&parent, &announcer, &title, path, &caption),
             MediaKind::Video | MediaKind::Animation | MediaKind::VideoNote => {
-                present_video(&parent, &announcer, &audio, &title, path)
+                present_video(&parent, &env, &title, path)
             }
             MediaKind::Audio | MediaKind::Voice => present_audio(
                 &parent,
-                &announcer,
-                &audio,
+                &env,
                 &title,
                 path,
                 playback_speed,
@@ -704,6 +728,10 @@ struct PlayerCore {
     /// back from the backend, so it survives the libmpv-to-GStreamer
     /// fallback and reads the same whichever one is playing.
     volume: Cell<f64>,
+    /// Where the volume comes from and where it goes back to. A level the
+    /// user chose is a preference like any other: it opens the next file too,
+    /// rather than being forgotten with the window it was set in.
+    prefs: Prefs,
     listeners: RefCell<Vec<PlaybackStateHandler>>,
     announcer: Announcer,
     audio: Audio,
@@ -712,14 +740,15 @@ struct PlayerCore {
 }
 
 impl PlayerCore {
-    fn new(announcer: &Announcer, audio: &Audio, path: &str) -> Self {
+    fn new(env: &MediaEnv, path: &str) -> Self {
         Self {
             generation: Cell::new(0),
             state: Cell::new(PlayerState::Idle),
-            volume: Cell::new(1.0),
+            volume: Cell::new(env.prefs.get().media_volume),
+            prefs: env.prefs.clone(),
             listeners: RefCell::new(Vec::new()),
-            announcer: announcer.clone(),
-            audio: audio.clone(),
+            announcer: env.announcer.clone(),
+            audio: env.audio.clone(),
             path: path.to_owned(),
             opened_externally: Cell::new(false),
         }
@@ -747,7 +776,9 @@ impl PlayerCore {
     }
 
     fn set_volume(&self, volume: f64) {
-        self.volume.set(volume.clamp(0.0, 1.0));
+        let volume = volume.clamp(0.0, 1.0);
+        self.volume.set(volume);
+        self.prefs.record(|settings| settings.media_volume = volume);
     }
 
     /// Last resort: nothing here can play the file, so hand it to the desktop
@@ -775,13 +806,13 @@ enum VideoBackend {
 }
 
 impl VideoPlayer {
-    fn new(stack: &gtk::Stack, announcer: &Announcer, audio: &Audio, path: &str) -> Self {
+    fn new(stack: &gtk::Stack, env: &MediaEnv, path: &str) -> Self {
         let player = Self {
             inner: Rc::new(VideoPlayerInner {
                 backend: RefCell::new(None),
                 display: RefCell::new(None),
                 stack: stack.clone(),
-                core: PlayerCore::new(announcer, audio, path),
+                core: PlayerCore::new(env, path),
             }),
         };
         player.start_mpv();
@@ -1124,18 +1155,13 @@ fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) 
     });
 }
 
-fn present_video(
-    parent: &gtk::Window,
-    announcer: &Announcer,
-    audio: &Audio,
-    title: &str,
-    path: &str,
-) {
+fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) {
+    let announcer = &env.announcer;
     let (window, content) = shell(parent, announcer, title);
 
     let stack = gtk::Stack::builder().vexpand(true).hexpand(true).build();
     content.append(&stack);
-    let player = VideoPlayer::new(&stack, announcer, audio, path);
+    let player = VideoPlayer::new(&stack, env, path);
 
     let play = player_play_button(" video");
     content.append(&play);
@@ -1286,12 +1312,12 @@ enum AudioBackend {
 }
 
 impl AudioPlayer {
-    fn new(announcer: &Announcer, audio: &Audio, path: &str, rate: f64, prefer_mpv: bool) -> Self {
+    fn new(env: &MediaEnv, path: &str, rate: f64, prefer_mpv: bool) -> Self {
         let player = Self {
             inner: Rc::new(AudioPlayerInner {
                 backend: RefCell::new(None),
                 rate: Cell::new(rate),
-                core: PlayerCore::new(announcer, audio, path),
+                core: PlayerCore::new(env, path),
             }),
         };
         if prefer_mpv {
@@ -1517,13 +1543,13 @@ fn announce_mpv_fallback_once(announcer: &Announcer) {
 /// libmpv; voice messages deliberately stay on the GStreamer speech path.
 fn present_audio(
     parent: &gtk::Window,
-    announcer: &Announcer,
-    audio: &Audio,
+    env: &MediaEnv,
     title: &str,
     path: &str,
     rate: f64,
     prefer_mpv: bool,
 ) {
+    let announcer = &env.announcer;
     let (window, content) = shell(parent, announcer, title);
     window.set_default_size(520, 260);
 
@@ -1536,7 +1562,7 @@ fn present_audio(
         .build();
     content.append(&heading);
 
-    let player = AudioPlayer::new(announcer, audio, path, rate, prefer_mpv);
+    let player = AudioPlayer::new(env, path, rate, prefer_mpv);
 
     let play = player_play_button(" audio");
     content.append(&play);

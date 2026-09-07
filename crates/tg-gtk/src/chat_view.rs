@@ -207,6 +207,10 @@ struct Inner {
     /// The application's microphone and speaker, for the recorder and for the
     /// media windows this view opens.
     audio: crate::audio::Audio,
+    /// This client's own preferences. Held rather than only listened to,
+    /// because a media window both reads one — the volume it opens at — and
+    /// writes it back when the user changes it.
+    prefs: crate::prefs::Prefs,
     /// The rate a voice message starts at (the preference), and the rate the
     /// one in hand is playing at.
     default_speed: Cell<f64>,
@@ -749,6 +753,7 @@ pub fn build(
         player: Player::new(announcer, audio),
         pending_media_downloads: media::PendingDownloads::default(),
         audio: audio.clone(),
+        prefs: prefs.clone(),
         default_speed: Cell::new(1.0),
         recorder: RefCell::new(None),
         rights: Cell::new(SendRights::default()),
@@ -1898,7 +1903,7 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
         .borrow_mut()
         .window
         .reset_initial(messages, 0, false, false);
-    reconcile(inner, None);
+    reconcile(inner, ScrollAnchor::Free);
 
     let index = inner.loader.borrow().window.index_of(message_id);
     match index {
@@ -1913,6 +1918,32 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             .announce(Class::Info, "The linked message is no longer available"),
     }
     schedule_read_scan(inner);
+}
+
+/// The application-wide services a media window is built against.
+fn media_env(inner: &Rc<Inner>) -> media::MediaEnv {
+    media::MediaEnv::new(&inner.announcer, &inner.audio, &inner.prefs)
+}
+
+/// The newest message of whatever this conversation is scoped to: the
+/// discussion behind a channel post when there is one, otherwise the chat.
+///
+/// It is the only thing that can say whether the history has caught up with
+/// the present, so it is read fresh at every use rather than remembered —
+/// `HistoryLoader::apply_newer` explains what depends on that.
+fn scope_last_message_id(inner: &Rc<Inner>) -> Option<MessageId> {
+    if let Some(discussion) = inner.discussion.borrow().as_ref() {
+        return discussion
+            .reply_info
+            .as_ref()
+            .map(|info| info.last_message_id)
+            .filter(|id| *id != 0);
+    }
+    inner
+        .session
+        .store
+        .chat(inner.chat_id.get())
+        .and_then(|chat| chat.last_message.map(|message| message.id))
 }
 
 async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
@@ -1958,7 +1989,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             }
         }
     }
-    reconcile(inner, None);
+    reconcile(inner, ScrollAnchor::Free);
     if inner.empty_discussion_label.is_visible() {
         inner.announcer.announce(
             Class::Info,
@@ -2014,7 +2045,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                         .window
                         .replace_message(old_id, message);
                     if replaced {
-                        reconcile(inner, None);
+                        reconcile(inner, ScrollAnchor::Free);
                     }
                 }
                 // Cue only; the row already reads "sent … Not seen".
@@ -2034,7 +2065,7 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                         .borrow_mut()
                         .window
                         .replace_message(old_id, message);
-                    reconcile(inner, None);
+                    reconcile(inner, ScrollAnchor::Free);
                 }
                 let text = if error.is_empty() {
                     "Message not sent".to_owned()
@@ -2174,7 +2205,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         if let Some(chat) = inner.session.store.chat(chat_id) {
             sync_conversation_header(inner, &chat);
         }
-        reconcile(inner, None);
+        reconcile(inner, ScrollAnchor::Free);
         if is_own || at_bottom {
             scroll_to_bottom(inner);
         }
@@ -2235,7 +2266,7 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         clear_reaction_list(inner);
         clear_bot_list(inner);
     }
-    reconcile(inner, None);
+    reconcile(inner, ScrollAnchor::Free);
     if removed_comments > 0 {
         if let Some(discussion) = inner.discussion.borrow_mut().as_mut() {
             if let Some(reply_info) = discussion.reply_info.as_mut() {
@@ -2273,7 +2304,7 @@ async fn on_edited(inner: &Rc<Inner>, id: MessageId) {
     }
     if let Some(message) = message {
         if inner.loader.borrow_mut().window.update_message(message) {
-            reconcile(inner, None);
+            reconcile(inner, ScrollAnchor::Free);
             refresh_visible_reactions(inner, id);
             // A bot answering by editing its own message is the common case,
             // not an edge case: the menu has to follow it.
@@ -2383,11 +2414,38 @@ fn row_render_state(
     }
 }
 
+/// Which already-shown row reconciliation has to keep still.
+///
+/// A page arriving at one edge of the window moves everything at the other
+/// edge. Older rows are inserted above what is on screen; a newer page that
+/// fills the window cap has the same number of rows trimmed from above it
+/// instead (`HistoryWindow::trim`). Either way the history slides under the
+/// reader unless the offset is corrected afterwards, because GTK has no
+/// KeepLastItemInView (`interaction-invariants.md §4`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollAnchor {
+    /// Nothing above the viewport moved.
+    Free,
+    /// Hold the oldest row that was already shown: an older page is landing
+    /// above it.
+    OldestShown,
+    /// Hold the newest row that was already shown: a newer page is landing
+    /// below it, and may cost rows above it.
+    NewestShown,
+}
+
+/// The vertical offset of a rendered row inside the history list, or `None`
+/// when that key is not on screen or has not been allocated yet.
+fn row_offset(inner: &Rc<Inner>, key: &str) -> Option<f64> {
+    let index = inner.keys.borrow().iter().position(|k| k == key)?;
+    let row = inner.list.row_at_index(index as i32)?;
+    row.compute_bounds(&inner.list).map(|b| f64::from(b.y()))
+}
+
 /// Key-based reconciliation of the ListBox against the history window.
-/// Focus and scroll position survive; when `anchor_prepend` is set the
-/// scroll offset is corrected after allocation so the anchor row stays put
-/// (GTK has no KeepLastItemInView — `interaction-invariants.md §4`).
-fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
+/// Focus and scroll position survive; `anchor` names the row whose position
+/// is restored after allocation.
+fn reconcile(inner: &Rc<Inner>, anchor: ScrollAnchor) {
     let loader = inner.loader.borrow();
     let chat = ChatRowContext::read(inner);
     let now = now_unix();
@@ -2398,9 +2456,17 @@ fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
         .map(|row| (row_key(row), row, row_render_state(inner, row, chat, now)))
         .collect();
 
-    let vadj = inner.scroller.vadjustment();
-    let old_value = vadj.value();
-    let old_upper = vadj.upper();
+    // Captured before the ListBox is touched: where the anchor row sits now
+    // is the only thing the correction below has to reproduce.
+    let anchor_key = match anchor {
+        ScrollAnchor::Free => None,
+        ScrollAnchor::OldestShown => inner.keys.borrow().first().cloned(),
+        ScrollAnchor::NewestShown => inner.keys.borrow().last().cloned(),
+    };
+    let anchor_before = anchor_key
+        .as_ref()
+        .and_then(|key| row_offset(inner, key))
+        .zip(anchor_key);
 
     let mut keys = inner.keys.borrow_mut();
     // Pass 1: remove rows that disappeared.
@@ -2453,16 +2519,21 @@ fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
     drop(loader);
     sync_empty_discussion(inner);
 
-    if anchor_prepend.is_some() {
+    if let Some((before, key)) = anchor_before {
         // Restore the anchor after GTK re-allocates, in the same frame
-        // batch, so AT does not observe an intermediate position.
-        let scroller = inner.scroller.clone();
+        // batch, so AT does not observe an intermediate position. Following
+        // the row rather than the adjustment's own bounds is what makes this
+        // work in both directions: a page that adds fifty rows and trims
+        // fifty leaves `upper` where it was while moving everything on
+        // screen by fifty rows' worth of height.
+        let inner = Rc::clone(inner);
         glib::idle_add_local_once(move || {
-            let vadj = scroller.vadjustment();
-            let delta = vadj.upper() - old_upper;
-            if delta > 0.0 {
-                vadj.set_value(old_value + delta);
-            }
+            let Some(after) = row_offset(&inner, &key) else {
+                return;
+            };
+            let vadj = inner.scroller.vadjustment();
+            let limit = (vadj.upper() - vadj.page_size()).max(0.0);
+            vadj.set_value((vadj.value() + after - before).clamp(0.0, limit));
         });
     }
 }
@@ -2495,7 +2566,7 @@ fn rebuild_rows(inner: &Rc<Inner>) {
     }
     inner.keys.borrow_mut().clear();
     inner.rendered_rows.borrow_mut().clear();
-    reconcile(inner, None);
+    reconcile(inner, ScrollAnchor::Free);
     if let Some(key) = focused {
         let index = inner.keys.borrow().iter().position(|k| *k == key);
         if let Some(row) = index.and_then(|i| inner.list.row_at_index(i as i32)) {
@@ -4004,17 +4075,33 @@ fn run_load(inner: &Rc<Inner>, request: HistoryRequest, older: bool) {
             }
             match result {
                 Ok(messages) => {
-                    let delta = {
+                    // The scope's newest message is re-read here rather than
+                    // captured with the request: it is what decides whether
+                    // the present has been reached, and it moves while the
+                    // page is in flight.
+                    let last_message = scope_last_message_id(&inner);
+                    let outcome = {
                         let mut loader = inner.loader.borrow_mut();
                         if older {
                             loader.apply_older(messages)
                         } else {
-                            loader.apply_newer(messages)
+                            loader.apply_newer(messages, last_message)
                         }
                     };
-                    if delta.structural {
-                        reconcile(&inner, older.then_some(()));
+                    if outcome.delta.structural {
+                        let anchor = if older {
+                            ScrollAnchor::OldestShown
+                        } else {
+                            ScrollAnchor::NewestShown
+                        };
+                        reconcile(&inner, anchor);
                         schedule_read_scan(&inner);
+                    }
+                    // A page that added nothing moved no scrollbar, so the
+                    // scroll handler will not ask again. The loader decides
+                    // whether asking again is worthwhile.
+                    if let Some(retry) = outcome.retry {
+                        run_load(&inner, retry, older);
                     }
                 }
                 Err(e) => {
@@ -5294,8 +5381,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
             if message.content.media().is_some() {
                 media::open(
                     &inner.session,
-                    &inner.announcer,
-                    &inner.audio,
+                    &media_env(&inner),
                     &inner.pending_media_downloads,
                     &view_window(&inner),
                     &message,
@@ -6299,8 +6385,7 @@ fn run_message_action(
         "copy-link" => copy_link(inner, message.id),
         "open-media" => media::open(
             &inner.session,
-            &inner.announcer,
-            &inner.audio,
+            &media_env(inner),
             &inner.pending_media_downloads,
             &view_window(inner),
             message,
@@ -6590,7 +6675,7 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
                 *loader = HistoryLoader::new();
                 loader.window.reset_initial(messages, 0, false, false);
             }
-            reconcile(&inner, None);
+            reconcile(&inner, ScrollAnchor::Free);
             let index = inner.loader.borrow().window.index_of(target);
             match index {
                 Some(index) => {
@@ -6634,7 +6719,7 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
                 *loader = HistoryLoader::new();
                 loader.window.reset_initial(messages, 0, false, true);
             }
-            reconcile(&inner, None);
+            reconcile(&inner, ScrollAnchor::Free);
             inner.unseen_below.set(0);
             scroll_to_bottom(&inner);
             let index = inner.loader.borrow().window.index_of(focus_message);

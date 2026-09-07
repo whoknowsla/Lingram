@@ -1748,6 +1748,73 @@ artifacts.
     actions surfaces, so the AT-SPI tree stays a size a screen reader can
     cross.
 
+77. **"There is something newer than the read marker" is not "the newest
+    slice is loaded."** The initial history load anchors at the last-read
+    message and asks for half a page either side of it, so a slice that
+    reaches the present and one that stops seventy-five messages short look
+    identical by that test — both contain messages newer than the marker.
+    `HistoryLoader::apply_initial` latched `newest_loaded` on it anyway, and
+    `begin_newer` then refused every page for the life of the conversation:
+    with about a hundred unread, the reader arrowed down twenty-five messages
+    and the history simply stopped, until the chat was closed and reopened
+    with the marker advanced. It is unreachable with twenty-five unread or
+    fewer, which is why it survived.
+
+    Unigram asks the answerable question instead — `IsEndReached` compares
+    the last loaded message against `chat.LastMessage`
+    (`DialogViewModel.cs:702-721`) — and so does `reached_present` now. The
+    scope's newest message is re-read at every use rather than remembered,
+    because it moves, and `chat_view::scope_last_message_id` is the one place
+    that resolves it for a chat or the discussion behind a channel post.
+
+    Two rules follow, both about how far the answer is trusted:
+
+    - **A short page is repeated, not believed.** The schema says the number
+      of returned messages "is chosen by TDLib and can be smaller than the
+      specified limit", so a page that extended nothing is not the end of the
+      history — and nothing else will ask again, because pagination is driven
+      by the scroll adjustment and a page that added no rows moved nothing.
+      `PageOutcome::retry` repeats the identical request, bounded by
+      `EDGE_MAX_ATTEMPTS`, with the budget reset by every fresh ask and every
+      page that actually landed.
+    - **The newest edge still has to settle.** `newest_loaded` also decides
+      whether a live message may be inserted (`push_live`), so leaving it
+      false forever would trade a frozen history for a silent one. Reaching
+      the scope's newest message closes it at once; a scope that cannot name
+      one falls back to the older rule — nothing newer arrived — but only
+      once the repeats are spent. The oldest edge deliberately does not latch
+      that way: it gates requests only, so leaving it open costs one more ask
+      rather than a silent history.
+
+78. **A page landing at one edge of the window moves everything at the
+    other.** Reconciliation corrected the scroll offset from the
+    adjustment's own `upper`, which describes only the growth case, so it did
+    nothing once the window hit its 200-row cap and `HistoryWindow::trim`
+    started dropping a row from the far end for every row added. A newer page
+    then left `upper` where it was while moving the whole history up by fifty
+    rows' worth of height — the reader's row scrolled out of view, and the
+    viewport landed close enough to the end to ask for another page
+    immediately, and another. Invariant 77 is what made this reachable: the
+    conversation used to stall long before two hundred rows.
+
+    `ScrollAnchor` names the already-shown row that has to stay still —
+    the oldest for an older page, the newest for a newer one, each surviving
+    its own trim direction — and the offset is corrected by how far *that row*
+    moved. Following the row rather than the adjustment's bounds is what makes
+    it work in both directions.
+
+79. **A preference that is stepped by a held-down key is recorded, not
+    broadcast.** Player volume is one: `Prefs::update` runs every listener,
+    and those listeners are written for a settings page — reloading the CSS
+    provider, re-setting the colour scheme, rewriting an accessible
+    description — so five per cent of volume would restyle the window and
+    rewrite an AT property, twenty times on the way from full to silent.
+    Nothing reads the volume live; a player takes it when it opens. So
+    `Prefs::record` persists without notifying, and `PlayerCore` owns both
+    ends of it: the level a media window opens at, and the write-back when
+    Up or Down changes it. A volume chosen once is the volume the next file
+    opens at, which is what every other player on the desktop does.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

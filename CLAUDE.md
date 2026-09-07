@@ -484,6 +484,25 @@ generation moves first, and a load asked for mid-flight is remembered and
 started when the one in the air lands. The topic list, the member list and the
 event log all follow this.
 
+**The history knows it has caught up only by reaching the chat's newest
+message.** The initial load anchors at the read marker and asks for half a
+page either side, so "the slice holds something newer than the marker" is true
+of a window that stops seventy-five messages short — and believing it latched
+`newest_loaded`, after which `begin_newer` refused every page and a hundred-
+unread chat stopped advancing after twenty-five. `loader::reached_present`
+compares against the scope's own newest message instead (Unigram's
+`IsEndReached`), re-read at each use through
+`chat_view::scope_last_message_id` because it moves. Two rules ride on it: a
+page that extended nothing is TDLib's documented short answer and is
+*repeated* rather than believed — nothing else would ask, since pagination is
+driven by the scroll adjustment and a page that added no rows moved nothing —
+and the newest edge must still settle in the end, because `newest_loaded`
+gates live insertion too. The oldest edge does not latch that way; it gates
+requests only. Paging then reaches the 200-row cap, where `trim` drops a row
+from the far end for each row added, so `ScrollAnchor` corrects the offset by
+how far an already-shown row moved rather than by the adjustment's `upper`,
+which describes growth alone.
+
 **A forum is a scope, not a second kind of conversation.** TDLib models a
 forum's topics as a `MessageTopic` on almost every request the conversation
 already makes — history, drafts, search, reads and every send kind — which is
@@ -754,6 +773,15 @@ through `mpv::attach_tick` (thread-default) rather than
 `glib::timeout_add_local` (always the process default) for the same reason — a
 source left on the default context outlives its player and is later run by a
 thread it does not belong to.
+
+**A preference stepped by a held-down key is recorded, not broadcast.**
+`Prefs::update` runs every listener, and those are written for a settings
+page — reloading the CSS provider, re-setting the colour scheme, rewriting an
+accessible description — so routing player volume through it would restyle the
+window on every five per cent. `Prefs::record` persists without notifying, and
+nothing reads the volume live: `PlayerCore` takes `media_volume` when a player
+opens and writes it back when Up or Down changes it, so the level chosen for
+one file is the level the next one opens at.
 
 **Media playback** (`tg-gtk/src/{media,mpv}.rs`) is hybrid. Normal music and
 video first dynamically load libmpv client API 2.x and render video through a
