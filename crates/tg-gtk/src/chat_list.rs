@@ -12,6 +12,7 @@ use adw::prelude::*;
 use glib::clone;
 use tg_core::actions::{chat_menu, ChatAction, ChatContext, MenuEntry};
 use tg_core::events::{ChatListChangeKind, EventFilter, SemanticEvent};
+use tg_core::localtime::now_unix;
 use tg_core::types::{Chat, ChatId, ChatKind, ChatListKey, UserKind};
 use tg_core::Session;
 use tg_summary::ChatRowFacts;
@@ -550,11 +551,7 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
         // `can_be_deleted_for_all_users` decides whether the dialog offers
         // the choice at all, so a stale value would offer or withhold it
         // wrongly. Unigram calls `GetChat` in the same place.
-        let chat = controller
-            .session
-            .get_chat(chat.id)
-            .await
-            .unwrap_or(chat.clone());
+        let chat = controller.session.get_chat(chat.id).await.unwrap_or(chat);
         let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
         let detail = if matches!(
             chat.kind,
@@ -797,34 +794,30 @@ impl Controller {
                 let focused = self
                     .list
                     .row_at_index(index as i32)
-                    .map(|r| r.has_focus())
-                    .unwrap_or(false);
+                    .is_some_and(|r| r.has_focus());
                 let selected = self
                     .list
                     .selected_row()
-                    .map(|r| r.index() == index as i32)
-                    .unwrap_or(false);
-                {
+                    .is_some_and(|r| r.index() == index as i32);
+                let insert_at = {
                     let mut order = self.order.borrow_mut();
                     order.remove(index);
-                    let target = target.min(order.len());
-                    order.insert(target, chat_id);
-                }
+                    let at = target.min(order.len());
+                    order.insert(at, chat_id);
+                    at
+                };
                 if let Some(row) = self.list.row_at_index(index as i32) {
                     self.list.remove(&row);
                 }
                 let row = self.make_row(&chat);
-                let insert_at = self.order.borrow().iter().position(|&id| id == chat_id);
-                if let Some(at) = insert_at {
-                    self.list.insert(&row, at as i32);
-                    // Selection/focus follow the chat, not the index
-                    // (`ChatListViewModel` selection maintenance).
-                    if selected {
-                        self.list.select_row(Some(&row));
-                    }
-                    if focused {
-                        row.grab_focus();
-                    }
+                self.list.insert(&row, insert_at as i32);
+                // Selection/focus follow the chat, not the index
+                // (`ChatListViewModel` selection maintenance).
+                if selected {
+                    self.list.select_row(Some(&row));
+                }
+                if focused {
+                    row.grab_focus();
                 }
             }
             None => {
@@ -997,11 +990,4 @@ fn one_line(text: &str) -> String {
         .take(MAX_CHARS)
         .collect();
     flat.trim().to_owned()
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

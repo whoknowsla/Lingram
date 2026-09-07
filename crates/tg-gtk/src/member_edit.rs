@@ -23,6 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
+use tg_core::localtime::now_unix;
 use tg_core::moderation::{self, AdminRight, RestrictionDuration};
 use tg_core::types::{ChatId, ChatKind, ChatMemberEntry, ChatMemberStatus, ChatPermissions};
 use tg_core::Session;
@@ -860,11 +861,4 @@ fn heading(text: &str) -> gtk::Label {
         .css_classes(["title-3"])
         .accessible_role(gtk::AccessibleRole::Heading)
         .build()
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

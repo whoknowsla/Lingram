@@ -28,13 +28,11 @@ use tg_core::Session;
 use tg_summary::GroupCallEnd;
 
 use crate::announcer::{Announcer, Class};
+use crate::busy::BusyBroadcast;
 use crate::call_native::{
     next_device, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
 };
 use crate::prefs::Prefs;
-
-/// Notified when this coordinator takes or releases a call.
-type BusyListener = Rc<dyn Fn(bool)>;
 
 pub struct Coordinator {
     inner: Rc<Inner>,
@@ -50,8 +48,7 @@ struct Inner {
     active: RefCell<Option<ActiveCall>>,
     /// Mirror of `active.is_some()`, kept so a change can be reported once
     /// rather than on every update that touches the call.
-    busy: Cell<bool>,
-    busy_listeners: RefCell<Vec<BusyListener>>,
+    busy: BusyBroadcast,
     window: RefCell<Option<CallWindow>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// Whether the native-engine drain timer is currently installed.
@@ -142,8 +139,7 @@ impl Coordinator {
                 prefs: prefs.clone(),
                 native,
                 active: RefCell::new(None),
-                busy: Cell::new(false),
-                busy_listeners: RefCell::new(Vec::new()),
+                busy: BusyBroadcast::default(),
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
@@ -164,20 +160,11 @@ impl Coordinator {
     /// the same contract the one-to-one coordinator offers, so the shell can
     /// treat both kinds of call as one "in a call" fact.
     pub fn connect_busy_changed(&self, listener: impl Fn(bool) + 'static) {
-        let listener: BusyListener = Rc::new(listener);
-        listener(self.is_busy());
-        self.inner.busy_listeners.borrow_mut().push(listener);
+        self.inner.busy.connect(self.is_busy(), listener);
     }
 
     fn notify_busy(&self) {
-        let busy = self.is_busy();
-        if self.inner.busy.replace(busy) == busy {
-            return;
-        }
-        let listeners = self.inner.busy_listeners.borrow().clone();
-        for listener in listeners {
-            listener(busy);
-        }
+        self.inner.busy.set(self.is_busy());
     }
 
     /// Stops native media and callback polling before application-wide TDLib

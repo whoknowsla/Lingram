@@ -54,9 +54,24 @@ pub fn midday_of(day: i64) -> i64 {
     day * 86400 + 12 * 3600
 }
 
+/// Now, as unix seconds. Seven surfaces render a relative time and none of
+/// them may read the clock differently: `tg-summary` takes the instant as an
+/// argument precisely so there is one place that answers "what time is it".
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_is_after_the_2020s_began() {
+        assert!(now_unix() > 1_577_836_800);
+    }
 
     #[test]
     fn a_day_ordinal_names_the_same_date_it_came_from() {

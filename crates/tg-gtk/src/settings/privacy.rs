@@ -183,8 +183,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     .session
                     .password_state()
                     .await
-                    .map(|state| state.has_password)
-                    .unwrap_or(false);
+                    .is_ok_and(|state| state.has_password);
                 let ctx2 = Rc::clone(&ctx);
                 dialogs::two_step(&ctx, has_password, move || {
                     // Refresh the subtitle from the server, not from what we

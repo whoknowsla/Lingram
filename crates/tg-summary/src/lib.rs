@@ -1471,11 +1471,6 @@ fn trim_preview(text: &str, max_chars: usize) -> String {
     preview
 }
 
-/// True for private chats whose interlocutor kind means "Bot" in narration.
-pub fn is_bot_kind(kind: UserKind) -> bool {
-    kind == UserKind::Bot
-}
-
 // -- Bots -----------------------------------------------------------------
 
 /// Accessible name for one entry of a message's link list.
@@ -2227,11 +2222,6 @@ pub fn other_active_usernames_warning(names: &[&str]) -> String {
             many.join(", ")
         ),
     }
-}
-
-/// The public address a link becomes, which is what the user will share.
-pub fn public_link_text(username: &str) -> String {
-    format!("https://t.me/{username}")
 }
 
 pub fn delete_chat_label(is_channel: bool) -> &'static str {

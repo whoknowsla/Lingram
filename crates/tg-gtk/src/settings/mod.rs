@@ -40,6 +40,7 @@ use tg_core::Session;
 use crate::announcer::{Announcer, Class};
 use crate::focus;
 use crate::prefs::Prefs;
+use crate::widgets::page_shell;
 
 pub struct Settings {
     pub root: gtk::Widget,
@@ -221,18 +222,6 @@ pub fn build(
         root: view.upcast(),
         inner: navigation,
     }
-}
-
-/// Wraps a page's content in a header bar, so every category page carries a
-/// real Back button — reachable by Tab and named by libadwaita — and not only
-/// the Escape shortcut.
-fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarView {
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(content));
-    toolbar
 }
 
 // ---------------------------------------------------------------------------

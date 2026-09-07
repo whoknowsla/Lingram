@@ -31,6 +31,7 @@ use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
+use crate::widgets::page_shell;
 
 /// How long typing has to stop before the link is checked with the server.
 const USERNAME_CHECK_DELAY: Duration = Duration::from_millis(600);
@@ -1037,15 +1038,6 @@ impl Editor {
 // ---------------------------------------------------------------------------
 // Small shared pieces
 // ---------------------------------------------------------------------------
-
-fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarView {
-    let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(content));
-    toolbar
-}
 
 /// A labelled field. The relation rather than a `Label` property, because an
 /// entry and a drop-down both rename themselves from their own contents.

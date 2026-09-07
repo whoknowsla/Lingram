@@ -11,6 +11,7 @@ mod atspi_fixture;
 mod attach;
 mod audio;
 mod auth;
+mod busy;
 mod call_native;
 mod calls;
 mod chat_create;
@@ -43,6 +44,7 @@ mod settings;
 mod sounds;
 mod topics;
 mod voice;
+mod widgets;
 
 use std::rc::Rc;
 

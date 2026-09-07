@@ -5,9 +5,7 @@
 //! wire, state in the store.
 
 use super::*;
-use crate::types::{
-    ForumTopic, ForumTopicIcon, ForumTopicId, ForumTopicInfo, ForumTopicPage, MessageTopic,
-};
+use crate::types::{ForumTopic, ForumTopicIcon, ForumTopicId, ForumTopicInfo, ForumTopicPage};
 
 /// The cursor `getForumTopics` pages by. TDLib needs all three parts, and a
 /// first request passes the zeroes this default carries.
@@ -308,12 +306,5 @@ impl Session {
             group.as_ref().is_some_and(|group| group.has_forum_tabs),
             chat.view_as_topics,
         )
-    }
-
-    /// The scope a message belongs to inside a forum, for the surfaces that
-    /// open a single message (a search hit, a notification) and have to land
-    /// in the right topic rather than in the whole forum.
-    pub fn topic_of(&self, message: &Message) -> Option<MessageTopic> {
-        message.topic
     }
 }

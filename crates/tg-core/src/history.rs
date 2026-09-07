@@ -284,18 +284,19 @@ impl HistoryWindow {
     /// Server-confirmed deletion. Returns indices that were removed
     /// (pre-removal positions of the message rows).
     pub fn remove_messages(&mut self, ids: &[MessageId]) -> Vec<usize> {
-        let removed: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.message_id().map(|id| ids.contains(&id)).unwrap_or(false))
-            .map(|(i, _)| i)
-            .collect();
+        let mut removed: Vec<usize> = Vec::new();
+        let mut index = 0;
+        self.rows.retain(|r| {
+            let doomed = r.message_id().is_some_and(|id| ids.contains(&id));
+            if doomed {
+                removed.push(index);
+            }
+            index += 1;
+            !doomed
+        });
         if removed.is_empty() {
             return removed;
         }
-        self.rows
-            .retain(|r| r.message_id().map(|id| !ids.contains(&id)).unwrap_or(true));
         self.normalize();
         removed
     }

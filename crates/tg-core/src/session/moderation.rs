@@ -8,7 +8,6 @@
 //! that somebody they removed is still posting.
 
 use super::*;
-use crate::moderation::MemberFilter;
 use crate::types::{ChatEvent, ChatEventLogFilters, MessageSender};
 
 impl Session {
@@ -75,8 +74,7 @@ impl Session {
             .await?;
         let failed = raw["failed_to_add_members"]
             .as_array()
-            .map(|items| !items.is_empty())
-            .unwrap_or(false);
+            .is_some_and(|items| !items.is_empty());
         if failed {
             return Err(TdError::Api {
                 code: 400,
@@ -309,17 +307,6 @@ impl Session {
             .send_raw(json!({"@type": "getUser", "user_id": user_id}))
             .await?;
         Ok(User::parse(&raw))
-    }
-
-    /// Whether this chat's member lists can be filtered at all, which is what
-    /// decides the list chooser's contents together with the account's own
-    /// rights.
-    pub fn member_filters(&self, chat: &Chat) -> Vec<MemberFilter> {
-        let status = self.store.member_status(chat);
-        MemberFilter::available(
-            &chat.kind,
-            status.is_some_and(|status| status.rights().can_restrict_members),
-        )
     }
 }
 

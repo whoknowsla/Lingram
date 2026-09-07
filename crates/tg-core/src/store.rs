@@ -62,10 +62,6 @@ impl ChatListIndex {
             .collect()
     }
 
-    pub fn all(&self) -> Vec<ChatId> {
-        self.entries.iter().rev().map(|&(_, id)| id).collect()
-    }
-
     /// 0-based position of a chat in the ordered list.
     pub fn position_of(&self, chat_id: ChatId) -> Option<usize> {
         let order = *self.orders.get(&chat_id)?;
@@ -162,11 +158,6 @@ impl Store {
             .cloned()
     }
 
-    /// The secret chat behind a chat id, resolved through the chat's type.
-    pub fn secret_chat_for(&self, chat_id: ChatId) -> Option<SecretChat> {
-        self.secret_chat(self.chat(chat_id)?.kind.secret_chat_id()?)
-    }
-
     /// The chat carrying a given secret chat. `updateSecretChat` names only
     /// the secret chat id, but every consumer keys off the chat id, so the
     /// reducer resolves it here before publishing.
@@ -189,11 +180,6 @@ impl Store {
             .expect("group calls lock")
             .get(&id)
             .cloned()
-    }
-
-    /// The call bound to a chat, resolved through `chat.video_chat`.
-    pub fn group_call_for_chat(&self, chat_id: ChatId) -> Option<GroupCall> {
-        self.group_call(self.chat(chat_id)?.video_chat?.group_call_id)
     }
 
     /// The chat a group call belongs to. `updateGroupCall` names only the
@@ -377,8 +363,7 @@ impl Store {
             | crate::types::ChatKind::Secret { user_id, .. } => crate::permissions::PrivatePeer {
                 is_bot: self
                     .user(user_id)
-                    .map(|user| user.kind == crate::types::UserKind::Bot)
-                    .unwrap_or(false),
+                    .is_some_and(|user| user.kind == crate::types::UserKind::Bot),
                 is_self: user_id == self.my_id(),
             },
             _ => crate::permissions::PrivatePeer::default(),
@@ -818,7 +803,7 @@ mod tests {
         idx.set_order(1, 100);
         idx.set_order(2, 300);
         idx.set_order(3, 100); // tie with chat 1 → higher id first
-        assert_eq!(idx.all(), vec![2, 3, 1]);
+        assert_eq!(idx.range(0, idx.len()), vec![2, 3, 1]);
     }
 
     #[test]
@@ -836,9 +821,9 @@ mod tests {
         let mut idx = ChatListIndex::default();
         idx.set_order(1, 100);
         idx.set_order(2, 200);
-        assert_eq!(idx.all(), vec![2, 1]);
+        assert_eq!(idx.range(0, idx.len()), vec![2, 1]);
         assert!(idx.set_order(1, 300));
-        assert_eq!(idx.all(), vec![1, 2]);
+        assert_eq!(idx.range(0, idx.len()), vec![1, 2]);
         assert!(!idx.set_order(1, 300)); // no-op
         assert_eq!(idx.position_of(2), Some(1));
     }

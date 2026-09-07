@@ -28,6 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
+use tg_core::localtime::now_unix;
 use tg_core::types::{
     ChatEvent, ChatEventAction, ChatEventLogFilters, ChatId, MessageSender, UserId,
 };
@@ -36,6 +37,7 @@ use tg_core::Session;
 use crate::announcer::{Announcer, Class};
 use crate::chat_create::wire_escape;
 use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::widgets::append_narration_row as append_row;
 use crate::{focus, menu};
 
 /// How many events one request asks for. TDLib caps this at 100.
@@ -533,24 +535,6 @@ fn append_event(
     });
 }
 
-/// One accessible node per row.
-fn append_row(list: &gtk::ListBox, narration: &str) -> gtk::ListBoxRow {
-    let label = gtk::Label::builder()
-        .label(narration)
-        .wrap(true)
-        .xalign(0.0)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(12)
-        .margin_end(12)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    let row = gtk::ListBoxRow::builder().child(&label).build();
-    row.update_property(&[gtk::accessible::Property::Label(narration)]);
-    list.append(&row);
-    row
-}
-
 fn wire_context_menu(controller: &Rc<Controller>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -898,11 +882,4 @@ fn flag_is_set(filters: &ChatEventLogFilters, flag: EventFilterFlag) -> bool {
         EventFilterFlag::ForumChanges => filters.forum_changes,
         EventFilterFlag::SubscriptionExtensions => filters.subscription_extensions,
     }
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

@@ -421,7 +421,7 @@ fn preferred_backend(devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
         }
     }
     let mut chosen = if pulse.is_empty() { alsa } else { pulse };
-    chosen.sort_by_key(|device| device.name.to_lowercase());
+    chosen.sort_by_cached_key(|device| device.name.to_lowercase());
     chosen.dedup_by(|a, b| a.id == b.id);
     chosen
 }

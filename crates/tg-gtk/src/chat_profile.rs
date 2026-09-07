@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::actions::ChatAction;
+use tg_core::localtime::now_unix;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
 use tg_core::types::{ChatId, ChatKind, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
 use tg_core::Session;
@@ -632,7 +633,7 @@ fn information_page(
         let session_log = Arc::clone(session);
         let announcer_log = announcer.clone();
         let window_log = window.downgrade();
-        let title = tg_summary::profile_display_title(profile).to_owned();
+        let title = tg_summary::profile_display_title(profile);
         let supergroup_id = profile.supergroup_id;
         let dialog_open_log = Rc::clone(&dialog_open);
         log_button.connect_clicked(move |_| {
@@ -657,7 +658,7 @@ fn information_page(
         let session_report = Arc::clone(session);
         let announcer_report = announcer.clone();
         let window_report = window.downgrade();
-        let title = tg_summary::profile_display_title(profile).to_owned();
+        let title = tg_summary::profile_display_title(profile);
         let kind = profile.kind;
         let dialog_open_report = Rc::clone(&dialog_open);
         report_button.connect_clicked(move |_| {
@@ -1055,11 +1056,4 @@ fn media_page(
         }
     });
     (page.upcast(), reveal)
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }

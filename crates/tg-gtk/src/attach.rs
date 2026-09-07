@@ -414,11 +414,7 @@ fn create_poll(ctx: Rc<Ctx>) {
                     // Typing into the last row reveals the next empty one, so
                     // the number of answers grows by typing rather than by
                     // finding a button.
-                    let is_last = answer_rows
-                        .borrow()
-                        .last()
-                        .map(|last| last == row)
-                        .unwrap_or(false);
+                    let is_last = answer_rows.borrow().last().is_some_and(|last| last == row);
                     if is_last && !row.text().trim().is_empty() {
                         if let Some(add) = add_again.borrow().clone() {
                             add();

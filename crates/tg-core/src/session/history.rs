@@ -127,7 +127,7 @@ impl Session {
         if reactions.iter().any(|reaction| reaction.needs_premium) {
             let premium = match self.store.user(self.store.my_id()) {
                 Some(me) => me.is_premium,
-                None => self.get_me().await.map(|me| me.is_premium).unwrap_or(false),
+                None => self.get_me().await.is_ok_and(|me| me.is_premium),
             };
             if !premium {
                 reactions.retain(|reaction| !reaction.needs_premium);

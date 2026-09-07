@@ -18,15 +18,13 @@ use tg_core::types::{Call, CallDiscardReason, CallId, CallState, UserId};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
+use crate::busy::BusyBroadcast;
 use crate::call_native::{
     next_device, ConnectionState, Control, DeviceInventory, DeviceKind, Engine, MediaDevice,
     NativeEvent, NativeLibrary, VideoFrame,
 };
 use crate::prefs::Prefs;
 use crate::sounds::{CallEffect, CallSounds};
-
-/// Notified when this coordinator takes or releases a call.
-type BusyListener = Rc<dyn Fn(bool)>;
 
 pub struct Coordinator {
     inner: Rc<Inner>,
@@ -43,8 +41,7 @@ struct Inner {
     active: RefCell<Option<ActiveCall>>,
     /// Mirror of `active.is_some()`, kept so a change can be reported once
     /// rather than on every update that touches the call.
-    busy: Cell<bool>,
-    busy_listeners: RefCell<Vec<BusyListener>>,
+    busy: BusyBroadcast,
     /// Outgoing requests canceled before `createCall` returned an id.
     canceled_outgoing: RefCell<std::collections::HashSet<UserId>>,
     window: RefCell<Option<CallWindow>>,
@@ -150,8 +147,7 @@ impl Coordinator {
                 native,
                 sounds: CallSounds::new(audio),
                 active: RefCell::new(None),
-                busy: Cell::new(false),
-                busy_listeners: RefCell::new(Vec::new()),
+                busy: BusyBroadcast::default(),
                 canceled_outgoing: RefCell::new(std::collections::HashSet::new()),
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
@@ -294,25 +290,13 @@ impl Coordinator {
     /// duration: only one call runs at a time, so a second Start button would
     /// be a control that cannot act.
     pub fn connect_busy_changed(&self, listener: impl Fn(bool) + 'static) {
-        let listener: BusyListener = Rc::new(listener);
-        listener(self.is_busy());
-        self.inner.busy_listeners.borrow_mut().push(listener);
+        self.inner.busy.connect(self.is_busy(), listener);
     }
 
-    /// Fires the listeners when — and only when — the call state actually
-    /// changed. Called after every transition that creates or drops the
-    /// active call.
+    /// Republishes the call state. Called after every transition that creates
+    /// or drops the active call; the latch decides whether anything changed.
     fn notify_busy(&self) {
-        let busy = self.is_busy();
-        if self.inner.busy.replace(busy) == busy {
-            return;
-        }
-        // Clone before calling out: a listener rebuilds the conversation
-        // header, which reads this coordinator back.
-        let listeners = self.inner.busy_listeners.borrow().clone();
-        for listener in listeners {
-            listener(busy);
-        }
+        self.inner.busy.set(self.is_busy());
     }
 
     pub fn native(&self) -> Option<NativeLibrary> {

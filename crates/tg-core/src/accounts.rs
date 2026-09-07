@@ -285,7 +285,7 @@ fn session_directories(data_dir: &Path) -> Vec<u32> {
     };
     let mut ids: Vec<u32> = entries
         .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .collect();
     ids.sort_unstable();

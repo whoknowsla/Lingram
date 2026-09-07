@@ -22,12 +22,13 @@ use tg_core::actions::{
 use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
-use tg_core::history::Row;
+use tg_core::history::{is_failed, Row};
 use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
 };
 use tg_core::loader::{HistoryLoader, HistoryRequest, PAGE_SIZE};
+use tg_core::localtime::now_unix;
 use tg_core::mentions::{self, MentionCandidate};
 use tg_core::permissions::{AttachRights, DiscussionJoin, SendRestriction, SendRights};
 use tg_core::selection::Selection;
@@ -1928,10 +1929,12 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
                 (info.last_message_id != 0).then_some(info.last_message_id),
             )
         })
-        .unwrap_or((
-            chat.last_read_inbox_message_id,
-            chat.last_message.as_ref().map(|message| message.id),
-        ));
+        .unwrap_or_else(|| {
+            (
+                chat.last_read_inbox_message_id,
+                chat.last_message.as_ref().map(|message| message.id),
+            )
+        });
     let mut request = inner
         .loader
         .borrow_mut()
@@ -2133,8 +2136,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
             .session
             .store
             .chat(chat_id)
-            .map(|c| c.is_muted)
-            .unwrap_or(false);
+            .is_some_and(|c| c.is_muted);
         if !muted {
             inner.sounds.play(Effect::Received);
         }
@@ -2199,8 +2201,7 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
     let focused_deleted = focused_key
         .as_deref()
         .and_then(parse_message_key)
-        .map(|id| ids.contains(&id))
-        .unwrap_or(false);
+        .is_some_and(|id| ids.contains(&id));
     let focus_index = focused_key
         .as_ref()
         .and_then(|k| inner.keys.borrow().iter().position(|key| key == k));
@@ -2213,7 +2214,7 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
             ComposerHeader::Edit { message_id, .. } => Some(*message_id),
             ComposerHeader::None => None,
         };
-        if header_target.map(|t| ids.contains(&t)).unwrap_or(false) {
+        if header_target.is_some_and(|t| ids.contains(&t)) {
             composer.cancel_header();
             drop(composer);
             sync_header_ui(inner);
@@ -2424,7 +2425,7 @@ fn reconcile(inner: &Rc<Inner>, anchor_prepend: Option<()>) {
     // window is up to 200 rows wide.
     let desired_len = desired.len();
     for (index, (key, row, state)) in desired.into_iter().enumerate() {
-        let present = keys.get(index).map(|k| *k == key).unwrap_or(false);
+        let present = keys.get(index).is_some_and(|k| *k == key);
         if present {
             let needs_render = inner.rendered_rows.borrow().needs_render(&key, &state);
             if needs_render {
@@ -4102,8 +4103,7 @@ fn run_read_scan(inner: &Rc<Inner>) {
                 .borrow()
                 .window
                 .get_message(message_id)
-                .map(|m| m.sending_state == SendingState::Sent)
-                .unwrap_or(false);
+                .is_some_and(|m| m.sending_state == SendingState::Sent);
             if sent {
                 ids.push(message_id);
             }
@@ -4430,8 +4430,7 @@ fn start_edit_last(inner: &Rc<Inner>) {
                 .session
                 .get_message_properties(chat_id, message.id)
                 .await
-                .map(|p| p.can_be_edited)
-                .unwrap_or(false);
+                .is_ok_and(|p| p.can_be_edited);
             if inner.chat_id.get() != chat_id {
                 return;
             }
@@ -5416,8 +5415,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                                     .session
                                     .get_message_properties(chat_id, message.id)
                                     .await
-                                    .map(|p| p.can_be_edited)
-                                    .unwrap_or(false);
+                                    .is_ok_and(|p| p.can_be_edited);
                                 if editable && inner.chat_id.get() == chat_id {
                                     begin_edit_ui(&inner, &message);
                                 } else {
@@ -5433,7 +5431,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 }
                 Key::F5 => {
                     if let Some(message) = message {
-                        if matches!(message.sending_state, SendingState::Failed { .. }) {
+                        if is_failed(&message) {
                             resend(&inner, message.id);
                             return glib::Propagation::Stop;
                         }
@@ -6419,12 +6417,11 @@ fn present_reaction_picker(
                 .borrow()
                 .window
                 .get_message(message_id)
-                .map(|latest| {
+                .is_some_and(|latest| {
                     latest.reactions.iter().any(|existing| {
                         existing.is_chosen && existing.reaction_type == reaction.reaction_type
                     })
-                })
-                .unwrap_or(false);
+                });
             window.close();
             glib::spawn_future_local(clone!(
                 #[strong]
@@ -6671,13 +6668,6 @@ fn current_focus_key(inner: &Rc<Inner>) -> Option<String> {
         .focus_child()
         .and_downcast::<gtk::ListBoxRow>()
         .map(|row| row.widget_name().to_string())
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use glib::clone;
 use gtk::prelude::*;
+use tg_core::localtime::now_unix;
 use tg_core::types::{ChatId, ChatMessageSearchOffset, Message, MessageId, MessageTopic};
 use tg_core::Session;
 
@@ -415,11 +416,4 @@ fn clear_rows(inner: &Rc<Inner>) {
         inner.list.remove(&child);
     }
     inner.rows.borrow_mut().clear();
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }

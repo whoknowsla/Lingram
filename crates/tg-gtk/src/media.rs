@@ -690,9 +690,14 @@ struct VideoPlayer {
     inner: Rc<VideoPlayerInner>,
 }
 
-struct VideoPlayerInner {
-    backend: RefCell<Option<VideoBackend>>,
-    display: RefCell<Option<gtk::Widget>>,
+/// The bookkeeping every player keeps whichever backend is behind it.
+///
+/// Both players fall back from libmpv to GStreamer and then to the system
+/// player, so the generation that invalidates a late answer, the reported
+/// state, the volume that has to survive a backend swap, and the one-shot
+/// escape hatch are identical in each. They were written twice; a rule fixed
+/// in one copy silently missed the other.
+struct PlayerCore {
     generation: Cell<u64>,
     state: Cell<PlayerState>,
     /// Output level, 1.0 being the file's own. Owned here rather than read
@@ -700,11 +705,67 @@ struct VideoPlayerInner {
     /// fallback and reads the same whichever one is playing.
     volume: Cell<f64>,
     listeners: RefCell<Vec<PlaybackStateHandler>>,
-    stack: gtk::Stack,
     announcer: Announcer,
     audio: Audio,
     path: String,
     opened_externally: Cell<bool>,
+}
+
+impl PlayerCore {
+    fn new(announcer: &Announcer, audio: &Audio, path: &str) -> Self {
+        Self {
+            generation: Cell::new(0),
+            state: Cell::new(PlayerState::Idle),
+            volume: Cell::new(1.0),
+            listeners: RefCell::new(Vec::new()),
+            announcer: announcer.clone(),
+            audio: audio.clone(),
+            path: path.to_owned(),
+            opened_externally: Cell::new(false),
+        }
+    }
+
+    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    /// Invalidates whatever is in flight: a backend answering for an earlier
+    /// generation is answering for a file the user has left.
+    fn next_generation(&self) -> u64 {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        generation
+    }
+
+    fn set_state(&self, state: PlayerState) {
+        if self.state.replace(state) == state {
+            return;
+        }
+        for listener in self.listeners.borrow().clone() {
+            listener(state);
+        }
+    }
+
+    fn set_volume(&self, volume: f64) {
+        self.volume.set(volume.clamp(0.0, 1.0));
+    }
+
+    /// Last resort: nothing here can play the file, so hand it to the desktop
+    /// once and say so.
+    fn final_failure(&self, message: &str) {
+        self.set_state(PlayerState::Idle);
+        self.announcer.announce(Class::Urgent, message);
+        if !self.opened_externally.replace(true) {
+            open_externally(&self.path, &self.announcer);
+        }
+    }
+}
+
+struct VideoPlayerInner {
+    backend: RefCell<Option<VideoBackend>>,
+    display: RefCell<Option<gtk::Widget>>,
+    stack: gtk::Stack,
+    core: PlayerCore,
 }
 
 #[derive(Clone)]
@@ -719,15 +780,8 @@ impl VideoPlayer {
             inner: Rc::new(VideoPlayerInner {
                 backend: RefCell::new(None),
                 display: RefCell::new(None),
-                generation: Cell::new(0),
-                state: Cell::new(PlayerState::Idle),
-                volume: Cell::new(1.0),
-                listeners: RefCell::new(Vec::new()),
                 stack: stack.clone(),
-                announcer: announcer.clone(),
-                audio: audio.clone(),
-                path: path.to_owned(),
-                opened_externally: Cell::new(false),
+                core: PlayerCore::new(announcer, audio, path),
             }),
         };
         player.start_mpv();
@@ -735,11 +789,11 @@ impl VideoPlayer {
     }
 
     fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
-        self.inner.listeners.borrow_mut().push(Rc::new(handler));
+        self.inner.core.connect_state(handler);
     }
 
     fn state(&self) -> PlayerState {
-        self.inner.state.get()
+        self.inner.core.state.get()
     }
 
     fn toggle(&self) -> PlayerState {
@@ -786,18 +840,18 @@ impl VideoPlayer {
     }
 
     fn volume(&self) -> f64 {
-        self.inner.volume.get()
+        self.inner.core.volume.get()
     }
 
     fn set_volume(&self, volume: f64) {
-        self.inner.volume.set(volume.clamp(0.0, 1.0));
+        self.inner.core.set_volume(volume);
         self.apply_volume();
     }
 
     /// Pushes the stored level at whichever backend is in hand. Called again
     /// after every backend start, because neither one inherits it.
     fn apply_volume(&self) {
-        let volume = self.inner.volume.get();
+        let volume = self.inner.core.volume.get();
         match self.backend() {
             Some(VideoBackend::Mpv(player)) => {
                 if let Err(error) = player.set_volume(volume) {
@@ -825,12 +879,12 @@ impl VideoPlayer {
     }
 
     fn start_mpv(&self) {
-        let device = self.inner.audio.mpv_output();
+        let device = self.inner.core.audio.mpv_output();
         let player = match mpv::Player::new(true, device.as_deref()) {
             Ok(player) => player,
             Err(error) => {
                 tracing::info!(error = %error, "optional libmpv video backend is unavailable");
-                announce_mpv_fallback_once(&self.inner.announcer);
+                announce_mpv_fallback_once(&self.inner.core.announcer);
                 self.start_gstreamer();
                 return;
             }
@@ -839,7 +893,10 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     VideoPlayer { inner }.set_state(state);
                 }
             });
@@ -847,8 +904,11 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
-                    inner.announcer.announce(Class::Info, "Finished");
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
+                    inner.core.announcer.announce(Class::Info, "Finished");
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -856,12 +916,15 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |error| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     VideoPlayer { inner }.fallback_from_mpv(error);
                 }
             });
         }
-        let area = player.video_widget(&self.inner.path);
+        let area = player.video_widget(&self.inner.core.path);
         *self.inner.backend.borrow_mut() = Some(VideoBackend::Mpv(player));
         self.apply_volume();
         self.show_display(area.upcast());
@@ -870,10 +933,10 @@ impl VideoPlayer {
     fn start_gstreamer(&self) {
         let generation = self.next_generation();
         let weak = Rc::downgrade(&self.inner);
-        probe_gstreamer(&self.inner.path, move |probe| {
+        probe_gstreamer(&self.inner.core.path, move |probe| {
             let Some(inner) = weak
                 .upgrade()
-                .filter(|inner| inner.generation.get() == generation)
+                .filter(|inner| inner.core.generation.get() == generation)
             else {
                 return;
             };
@@ -890,7 +953,7 @@ impl VideoPlayer {
     }
 
     fn finish_start_gstreamer(&self, generation: u64) {
-        let media = gtk::MediaFile::for_filename(&self.inner.path);
+        let media = gtk::MediaFile::for_filename(&self.inner.core.path);
         let picture = gtk::Picture::for_paintable(&media);
         picture.set_can_shrink(true);
         picture.set_vexpand(true);
@@ -899,7 +962,10 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             media.connect_playing_notify(move |media| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     let state = if media.is_playing() {
                         PlayerState::Playing
                     } else {
@@ -912,8 +978,11 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             media.connect_ended_notify(move |_| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
-                    inner.announcer.announce(Class::Info, "Finished");
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
+                    inner.core.announcer.announce(Class::Info, "Finished");
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -924,7 +993,10 @@ impl VideoPlayer {
                 let Some(error) = media.error() else {
                     return;
                 };
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     tracing::warn!(error = %error, "GStreamer video fallback failed");
                     VideoPlayer { inner }
                         .final_failure(&playback_failure_message(&error.to_string(), &[]));
@@ -935,12 +1007,12 @@ impl VideoPlayer {
         self.apply_volume();
         self.show_display(picture.upcast());
         media.play();
-        self.inner.audio.route_foreign_streams();
+        self.inner.core.audio.route_foreign_streams();
     }
 
     fn fallback_from_mpv(&self, error: String) {
         tracing::warn!(error = %error, "libmpv video playback failed; trying GStreamer");
-        self.inner.announcer.announce(
+        self.inner.core.announcer.announce(
             Class::Info,
             "libmpv could not play this video; trying GStreamer",
         );
@@ -951,11 +1023,7 @@ impl VideoPlayer {
     }
 
     fn final_failure(&self, message: &str) {
-        self.set_state(PlayerState::Idle);
-        self.inner.announcer.announce(Class::Urgent, message);
-        if !self.inner.opened_externally.replace(true) {
-            open_externally(&self.inner.path, &self.inner.announcer);
-        }
+        self.inner.core.final_failure(message);
     }
 
     fn show_display(&self, widget: gtk::Widget) {
@@ -967,18 +1035,11 @@ impl VideoPlayer {
     }
 
     fn next_generation(&self) -> u64 {
-        let generation = self.inner.generation.get().wrapping_add(1);
-        self.inner.generation.set(generation);
-        generation
+        self.inner.core.next_generation()
     }
 
     fn set_state(&self, state: PlayerState) {
-        if self.inner.state.replace(state) == state {
-            return;
-        }
-        for listener in self.inner.listeners.borrow().clone() {
-            listener(state);
-        }
+        self.inner.core.set_state(state);
     }
 }
 
@@ -1214,17 +1275,8 @@ struct AudioPlayer {
 
 struct AudioPlayerInner {
     backend: RefCell<Option<AudioBackend>>,
-    generation: Cell<u64>,
-    state: Cell<PlayerState>,
     rate: Cell<f64>,
-    /// See `VideoPlayerInner::volume`: owned here so it survives the
-    /// libmpv-to-GStreamer fallback.
-    volume: Cell<f64>,
-    listeners: RefCell<Vec<PlaybackStateHandler>>,
-    announcer: Announcer,
-    audio: Audio,
-    path: String,
-    opened_externally: Cell<bool>,
+    core: PlayerCore,
 }
 
 #[derive(Clone)]
@@ -1238,15 +1290,8 @@ impl AudioPlayer {
         let player = Self {
             inner: Rc::new(AudioPlayerInner {
                 backend: RefCell::new(None),
-                generation: Cell::new(0),
-                state: Cell::new(PlayerState::Idle),
                 rate: Cell::new(rate),
-                volume: Cell::new(1.0),
-                listeners: RefCell::new(Vec::new()),
-                announcer: announcer.clone(),
-                audio: audio.clone(),
-                path: path.to_owned(),
-                opened_externally: Cell::new(false),
+                core: PlayerCore::new(announcer, audio, path),
             }),
         };
         if prefer_mpv {
@@ -1258,11 +1303,11 @@ impl AudioPlayer {
     }
 
     fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
-        self.inner.listeners.borrow_mut().push(Rc::new(handler));
+        self.inner.core.connect_state(handler);
     }
 
     fn state(&self) -> PlayerState {
-        self.inner.state.get()
+        self.inner.core.state.get()
     }
 
     fn rate(&self) -> f64 {
@@ -1315,16 +1360,16 @@ impl AudioPlayer {
     }
 
     fn volume(&self) -> f64 {
-        self.inner.volume.get()
+        self.inner.core.volume.get()
     }
 
     fn set_volume(&self, volume: f64) {
-        self.inner.volume.set(volume.clamp(0.0, 1.0));
+        self.inner.core.set_volume(volume);
         self.apply_volume();
     }
 
     fn apply_volume(&self) {
-        let volume = self.inner.volume.get();
+        let volume = self.inner.core.volume.get();
         match self.backend() {
             Some(AudioBackend::Mpv(player)) => {
                 if let Err(error) = player.set_volume(volume) {
@@ -1351,12 +1396,12 @@ impl AudioPlayer {
     }
 
     fn start_mpv(&self) {
-        let device = self.inner.audio.mpv_output();
+        let device = self.inner.core.audio.mpv_output();
         let player = match mpv::Player::new(false, device.as_deref()) {
             Ok(player) => player,
             Err(error) => {
                 tracing::info!(error = %error, "optional libmpv audio backend is unavailable");
-                announce_mpv_fallback_once(&self.inner.announcer);
+                announce_mpv_fallback_once(&self.inner.core.announcer);
                 self.start_gstreamer();
                 return;
             }
@@ -1365,7 +1410,10 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     AudioPlayer { inner }.set_state(state);
                 }
             });
@@ -1373,8 +1421,11 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
-                    inner.announcer.announce(Class::Info, "Finished");
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
+                    inner.core.announcer.announce(Class::Info, "Finished");
                     AudioPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -1382,25 +1433,31 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |error| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     AudioPlayer { inner }.fallback_from_mpv(error);
                 }
             });
         }
         *self.inner.backend.borrow_mut() = Some(AudioBackend::Mpv(player.clone()));
         self.apply_volume();
-        if let Err(error) = player.load_audio(&self.inner.path, self.inner.rate.get()) {
+        if let Err(error) = player.load_audio(&self.inner.core.path, self.inner.rate.get()) {
             self.fallback_from_mpv(error);
         }
     }
 
     fn start_gstreamer(&self) {
         let generation = self.next_generation();
-        let player = GstPlayer::new(&self.inner.announcer, &self.inner.audio);
+        let player = GstPlayer::new(&self.inner.core.announcer, &self.inner.core.audio);
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     AudioPlayer { inner }.set_state(state);
                 }
             });
@@ -1408,19 +1465,22 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |message| {
-                if let Some(inner) = weak.upgrade().filter(|i| i.generation.get() == generation) {
+                if let Some(inner) = weak
+                    .upgrade()
+                    .filter(|i| i.core.generation.get() == generation)
+                {
                     AudioPlayer { inner }.final_failure(&message);
                 }
             });
         }
         *self.inner.backend.borrow_mut() = Some(AudioBackend::Gstreamer(player.clone()));
         self.apply_volume();
-        player.play("window", &self.inner.path, self.inner.rate.get());
+        player.play("window", &self.inner.core.path, self.inner.rate.get());
     }
 
     fn fallback_from_mpv(&self, error: String) {
         tracing::warn!(error = %error, "libmpv audio playback failed; trying GStreamer");
-        self.inner.announcer.announce(
+        self.inner.core.announcer.announce(
             Class::Info,
             "libmpv could not play this audio; trying GStreamer",
         );
@@ -1431,26 +1491,15 @@ impl AudioPlayer {
     }
 
     fn final_failure(&self, message: &str) {
-        self.set_state(PlayerState::Idle);
-        self.inner.announcer.announce(Class::Urgent, message);
-        if !self.inner.opened_externally.replace(true) {
-            open_externally(&self.inner.path, &self.inner.announcer);
-        }
+        self.inner.core.final_failure(message);
     }
 
     fn next_generation(&self) -> u64 {
-        let generation = self.inner.generation.get().wrapping_add(1);
-        self.inner.generation.set(generation);
-        generation
+        self.inner.core.next_generation()
     }
 
     fn set_state(&self, state: PlayerState) {
-        if self.inner.state.replace(state) == state {
-            return;
-        }
-        for listener in self.inner.listeners.borrow().clone() {
-            listener(state);
-        }
+        self.inner.core.set_state(state);
     }
 }
 

@@ -612,8 +612,7 @@ fn sweep_old_recordings(directory: &std::path::Path) {
         let stale = entry
             .metadata()
             .and_then(|meta| meta.modified())
-            .map(|modified| modified.elapsed().map(|age| age > KEEP).unwrap_or(false))
-            .unwrap_or(false);
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > KEEP));
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }

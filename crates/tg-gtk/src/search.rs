@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use glib::clone;
 use gtk::prelude::*;
+use tg_core::localtime::now_unix;
 use tg_core::search::{build_rows, result_count, SearchRow};
 use tg_core::types::{ChatId, ChatKind, UserKind};
 use tg_core::Session;
@@ -288,11 +289,4 @@ fn facts_for(inner: &Rc<Inner>, chat: &tg_core::types::Chat) -> ChatRowFacts {
         .secret_chat_id()
         .and_then(|id| inner.session.store.secret_chat(id));
     facts
-}
-
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }

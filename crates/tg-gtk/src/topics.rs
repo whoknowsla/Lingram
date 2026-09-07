@@ -37,6 +37,7 @@ use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::widgets::append_narration_row as append_row;
 use crate::{focus, menu};
 
 /// How many topics one request asks for.
@@ -249,8 +250,7 @@ impl Controller {
             .store
             .chat(self.chat_id.get())
             .and_then(|chat| self.session.store.member_status(&chat))
-            .map(topics::manages_topics)
-            .unwrap_or(false)
+            .is_some_and(topics::manages_topics)
     }
 
     fn open(controller: &Rc<Controller>, chat_id: ChatId) {
@@ -523,21 +523,16 @@ impl Controller {
 
     fn update_new_button(controller: &Rc<Controller>) {
         let chat_id = controller.chat_id.get();
-        let visible = controller
-            .session
-            .store
-            .chat(chat_id)
-            .map(|chat| {
-                // The member's *effective* status, which for a restricted
-                // member is their own permission rather than the chat's.
-                let status = controller
-                    .session
-                    .store
-                    .member_status(&chat)
-                    .unwrap_or(ChatMemberStatus::Member);
-                topics::can_create_topic(status, chat.permissions.can_create_topics)
-            })
-            .unwrap_or(false);
+        let visible = controller.session.store.chat(chat_id).is_some_and(|chat| {
+            // The member's *effective* status, which for a restricted
+            // member is their own permission rather than the chat's.
+            let status = controller
+                .session
+                .store
+                .member_status(&chat)
+                .unwrap_or(ChatMemberStatus::Member);
+            topics::can_create_topic(status, chat.permissions.can_create_topics)
+        });
         controller.new_button.set_visible(visible);
     }
 
@@ -993,25 +988,6 @@ fn wire_keys(controller: &Rc<Controller>) {
         }
     });
     controller.list.add_controller(click);
-}
-
-/// One accessible node per row: the row carries the whole narration and the
-/// label inside it is decoration.
-fn append_row(list: &gtk::ListBox, narration: &str) -> gtk::ListBoxRow {
-    let label = gtk::Label::builder()
-        .label(narration)
-        .wrap(true)
-        .xalign(0.0)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(12)
-        .margin_end(12)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    let row = gtk::ListBoxRow::builder().child(&label).build();
-    row.update_property(&[gtk::accessible::Property::Label(narration)]);
-    list.append(&row);
-    row
 }
 
 fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
