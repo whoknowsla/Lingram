@@ -32,7 +32,7 @@ use crate::accounts::AccountManager;
 use crate::announcer::{Announcer, Class};
 use crate::prefs::Prefs;
 use crate::{
-    auth, calls, chat_list, chat_view, focus, group_calls, notifications, search, settings,
+    auth, calls, chat_list, chat_view, focus, group_calls, menu, notifications, search, settings,
 };
 
 /// One account's entire user interface.
@@ -639,6 +639,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         .margin_start(6)
         .margin_end(6)
         .build();
+    menu::keep_focus_in_button_menu(&navigation_button);
     navigation_button.update_property(&[
         gtk::accessible::Property::Label("Navigation menu"),
         gtk::accessible::Property::Description(

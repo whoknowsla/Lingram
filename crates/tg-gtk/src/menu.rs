@@ -94,6 +94,7 @@ pub fn present(
     popover.insert_action_group("menu", Some(&group));
     popover.update_property(&[gtk::accessible::Property::Label(accessible_label)]);
     popover.set_parent(&parent);
+    keep_focus_in_menu(&popover);
 
     match anchor {
         Anchor::Widget(widget) => {
@@ -121,9 +122,122 @@ pub fn present(
     popover.popup();
 }
 
+/// Takes the popover's own scroller out of the focus chain.
+///
+/// Every `GtkPopoverMenu` wraps its items in a `GtkScrolledWindow`, and that
+/// scroller is focusable. With two or more items GTK wraps from the last back
+/// to the first and nobody ever reaches it; with a single item there is
+/// nothing to wrap to, so Down leaves the item for the scroller — a node Orca
+/// reads as "scroll pane", where the arrows scroll a menu that does not
+/// scroll and no direction leads back to the item, leaving Escape as the only
+/// way out. Verified on GTK 4.22.
+///
+/// The scroller is left in the accessibility tree (`Presentation` on a
+/// container would drop the items with it); it only stops taking focus, which
+/// costs nothing — arrowing between items scrolls a long menu on its own.
+pub fn keep_focus_in_menu(popover: &gtk::PopoverMenu) {
+    fn defuse(widget: &gtk::Widget) {
+        if let Some(scroller) = widget.downcast_ref::<gtk::ScrolledWindow>() {
+            scroller.set_focusable(false);
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            defuse(&current);
+            child = current.next_sibling();
+        }
+    }
+    defuse(popover.upcast_ref());
+}
+
+/// The same rule for a menu hung off a `GtkMenuButton`, whose popover the
+/// button builds for itself.
+pub fn keep_focus_in_button_menu(button: &gtk::MenuButton) {
+    if let Some(popover) = button.popover().and_downcast::<gtk::PopoverMenu>() {
+        keep_focus_in_menu(&popover);
+    }
+}
+
 /// True for the two key combinations that mean "open the context menu" —
 /// the Menu (application) key and Shift+F10, matching Windows.
 pub fn is_context_menu_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     matches!(key, gtk::gdk::Key::Menu)
         || (key == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn popover_of(parent: &gtk::Widget) -> gtk::PopoverMenu {
+        let mut child = parent.first_child();
+        while let Some(current) = child {
+            if let Some(popover) = current.downcast_ref::<gtk::PopoverMenu>() {
+                return popover.clone();
+            }
+            child = current.next_sibling();
+        }
+        panic!("the menu should be parented to the list it was opened from");
+    }
+
+    /// Counts the focusable widgets of each kind in the popover: the scroller
+    /// that must not take focus, and the items that must.
+    fn focusable(popover: &gtk::PopoverMenu) -> (usize, usize) {
+        fn walk(widget: &gtk::Widget, counts: &mut (usize, usize)) {
+            if widget.is_focusable() {
+                if widget.downcast_ref::<gtk::ScrolledWindow>().is_some() {
+                    counts.0 += 1;
+                } else {
+                    counts.1 += 1;
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, counts);
+                child = current.next_sibling();
+            }
+        }
+        let mut counts = (0, 0);
+        walk(popover.upcast_ref(), &mut counts);
+        counts
+    }
+
+    /// A menu of one item is where GTK's own wrapping does not save us: with
+    /// nothing to wrap to, Down leaves the item for the popover's scroller,
+    /// which Orca reads as "scroll pane" and which no arrow key leads back
+    /// out of. This is the members list's non-administrator menu — one
+    /// *Open chat* — so the scroller must be out of the focus chain and the
+    /// item must still be in it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_menu_keeps_its_scroller_out_of_the_focus_chain() {
+        // `gtk::init` takes the default main context, which is one per
+        // process.
+        let _globals = crate::process_globals::lock();
+        gtk::init().expect("GTK display");
+        let window = gtk::Window::new();
+        let list = gtk::ListBox::new();
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&gtk::Label::new(Some("Grace"))));
+        list.append(&row);
+        window.set_child(Some(&list));
+
+        present(
+            &list,
+            Anchor::Widget(row.upcast_ref()),
+            vec![MenuLine::Item(MenuItem {
+                id: "open-chat".to_owned(),
+                label: "Open chat".to_owned(),
+                accelerator: None,
+            })],
+            "Actions for Grace",
+            |_| {},
+            || {},
+        );
+
+        let popover = popover_of(list.upcast_ref());
+        let (scrollers, items) = focusable(&popover);
+        assert_eq!(scrollers, 0, "the popover's scroller must not take focus");
+        assert_eq!(items, 1, "the one menu item must still take focus");
+        popover.popdown();
+    }
 }

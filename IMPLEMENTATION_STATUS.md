@@ -1815,6 +1815,25 @@ artifacts.
     Up or Down changes it. A volume chosen once is the volume the next file
     opens at, which is what every other player on the desktop does.
 
+80. **A menu of one item is where `GtkPopoverMenu`'s focus wrapping stops.**
+    Every popover menu wraps its items in a `GtkScrolledWindow` that is
+    itself focusable. With two or more items GTK wraps from the last item
+    back to the first and nobody reaches that scroller; with one item there
+    is nothing to wrap to, so Down leaves the item for the scroller — Orca
+    says "scroll pane", the arrows scroll a menu that does not scroll, no
+    direction leads back to the item, and Escape is the only way out. Found
+    on the members list's non-administrator menu, whose single entry is
+    *Open chat*, and reproduced on GTK 4.22 with plain GTK widgets and no
+    Lingram code. `menu::keep_focus_in_menu` takes the scroller out of the
+    focus chain right after the popover is parented, and every context menu
+    goes through it because they all go through `menu::present`; the two
+    `GtkMenuButton` menus (the navigation menu, and a call's device
+    choosers, which hold a single entry when no device is enumerated) get it
+    through `menu::keep_focus_in_button_menu`. The scroller keeps its place
+    in the accessibility tree — `Presentation` on a container would take the
+    items with it (invariant 2) — it only stops taking focus, which costs
+    nothing, since arrowing between items scrolls a long menu on its own.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

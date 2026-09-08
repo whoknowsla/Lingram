@@ -1819,6 +1819,7 @@ pub(crate) fn device_choice(
         .halign(gtk::Align::Fill)
         .build();
     button.insert_action_group("device", Some(&actions));
+    crate::menu::keep_focus_in_button_menu(&button);
     let current = choices.get(selected as usize).and_then(Clone::clone);
     set_device_label(&button, label_text, current.as_ref());
     button.update_property(&[gtk::accessible::Property::Description(&format!(
