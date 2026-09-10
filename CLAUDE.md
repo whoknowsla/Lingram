@@ -947,7 +947,10 @@ announcement is a missing control, not a cosmetic gap.
 - **The TDLib database key is in the platform secret store**
   (`tg-core/src/keystore.rs`, `oo7`), filed by database directory, resolved in
   `reducer::bootstrap_client` before `setTdlibParameters`. No secret store:
-  unchanged, but said — never silently stored in the clear.
+  unchanged, but said — never silently stored in the clear. Anything sent
+  before `setTdlibParameters` is sent, never awaited: TDLib parks it until the
+  parameters arrive, and awaiting it hung every account at start-up
+  (invariant 91).
 - **An account directory is retired only after `authorizationStateClosed` was
   observed** (`Session::close` answers whether it was), by renaming it out of
   the numeric namespace before deleting it. Account ids are persisted and never

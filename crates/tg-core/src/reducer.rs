@@ -788,11 +788,8 @@ impl Reducer {
     }
 
     fn send_tdlib_parameters(&self) {
-        // The whole bootstrap runs as one task rather than four detached
-        // sends, because the key lookup below is asynchronous and because
-        // Unigram's order — options first, then parameters
-        // (`ClientService.Initialize`) — is only actually an order if the
-        // requests are sequenced.
+        // One task, because the key lookup it waits on is asynchronous. The
+        // options go out first, unawaited (see `send_initial_options`).
         let handle = self.handle.clone();
         let bootstrap = self.bootstrap.clone();
         crate::session::runtime().spawn(async move { bootstrap_client(handle, bootstrap).await });
@@ -816,27 +813,7 @@ impl Reducer {
 ///   the reason, because a client that quietly kept the key next to the data
 ///   it protects would be claiming a protection it does not have.
 async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
-    for (name, value) in [
-        (
-            "online",
-            json!({"@type": "optionValueBoolean", "value": false}),
-        ),
-        (
-            "use_pfs",
-            json!({"@type": "optionValueBoolean", "value": true}),
-        ),
-        (
-            "notification_group_count_max",
-            json!({"@type": "optionValueInteger", "value": 25}),
-        ),
-    ] {
-        if let Err(e) = handle
-            .send_raw(json!({"@type": "setOption", "name": name, "value": value}))
-            .await
-        {
-            tracing::warn!(option = name, error = %e, "setOption failed");
-        }
-    }
+    send_initial_options(&handle);
 
     let directory = std::path::PathBuf::from(&bootstrap.database_directory);
     let lookup = crate::keystore::lookup(&directory).await;
@@ -920,6 +897,37 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     }
 }
 
+/// The options every client starts with, in Unigram's order: before the
+/// parameters (`ClientService.Initialize`).
+///
+/// Sent, never awaited. Until `setTdlibParameters` has opened the database,
+/// TDLib parks a `setOption` unanswered (`Td::run_request` queues it as a
+/// pre-authentication request; `Td::init` runs it), so waiting for these
+/// answers first waits forever — every account stuck before sign-in, with
+/// nothing logged. They must still *arrive* first: `Td::init` applies the
+/// queued options before the managers and the MTProto header are built, while
+/// one arriving after the parameters waits until those exist.
+/// `send_detached` puts each on the wire before it returns, so the order of
+/// these calls is the order TDLib sees.
+fn send_initial_options(handle: &TdHandle) {
+    for (name, value) in [
+        (
+            "online",
+            json!({"@type": "optionValueBoolean", "value": false}),
+        ),
+        (
+            "use_pfs",
+            json!({"@type": "optionValueBoolean", "value": true}),
+        ),
+        (
+            "notification_group_count_max",
+            json!({"@type": "optionValueInteger", "value": 25}),
+        ),
+    ] {
+        handle.send_detached(json!({"@type": "setOption", "name": name, "value": value}));
+    }
+}
+
 async fn send_parameters(
     handle: &TdHandle,
     bootstrap: &BootstrapConfig,
@@ -963,5 +971,110 @@ fn merge_positions(chat: &mut Chat, positions: &[ChatPosition]) {
         if position.order != 0 {
             chat.positions.push(*position);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use td_client::TdRuntime;
+
+    use super::*;
+
+    /// Everything below is answered locally by TDLib; opening an empty
+    /// database takes milliseconds. Past this, a request is stuck.
+    const PATIENCE: Duration = Duration::from_secs(15);
+
+    /// Joins the process-global receive thread and removes the test database
+    /// however the test ends. A failed assertion unwinds past anything written
+    /// after it, and a failure is exactly when a client is likely still open;
+    /// `shutdown_global` closes any such client before it joins.
+    struct Teardown {
+        directory: std::path::PathBuf,
+    }
+
+    impl Drop for Teardown {
+        fn drop(&mut self) {
+            TdRuntime::shutdown_global();
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    /// A real TDLib client, because the failure is TDLib's queueing rule and
+    /// no stand-in would reproduce it: before `setTdlibParameters`, a
+    /// `setOption` is held unanswered until the database is open. Waiting for
+    /// that answer before sending the parameters is how every account once
+    /// sat at start-up forever, with a window and nothing in it.
+    ///
+    /// The only test in this binary that touches TDLib, so it can end by
+    /// joining the process-global receive thread — leaving it running while
+    /// the process exits races TDLib's own teardown.
+    #[test]
+    fn the_start_up_options_do_not_hold_back_the_parameters() {
+        let _ = td_client::execute(&json!({
+            "@type": "setLogVerbosityLevel",
+            "new_verbosity_level": 0,
+        }));
+        // Declared before the Tokio runtime so it drops after it, with no
+        // task left holding a handle when the receive thread is joined.
+        let teardown = Teardown {
+            directory: std::env::temp_dir()
+                .join(format!("lingram-bootstrap-{}", std::process::id())),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+
+        runtime.block_on(async {
+            let (handle, mut updates) = TdRuntime::global().create_client();
+            let (protection_tx, _protection) = watch::channel(StorageProtection::Unknown);
+            let bootstrap = BootstrapConfig {
+                api_id: 1,
+                api_hash: "test".to_owned(),
+                database_directory: teardown.directory.to_string_lossy().into_owned(),
+                use_test_dc: true,
+                protection_tx,
+            };
+
+            send_initial_options(&handle);
+            let opened = tokio::time::timeout(PATIENCE, send_parameters(&handle, &bootstrap, ""))
+                .await
+                .expect("setTdlibParameters was never answered: something waited for TDLib first");
+            opened.expect("TDLib refused the parameters");
+
+            // Sent early is not enough; they have to have been applied.
+            let option = tokio::time::timeout(
+                PATIENCE,
+                handle.send_raw(json!({
+                    "@type": "getOption",
+                    "name": "notification_group_count_max",
+                })),
+            )
+            .await
+            .expect("getOption was never answered")
+            .expect("getOption failed");
+            let value = &option["value"];
+            let count = value
+                .as_str()
+                .and_then(|text| text.parse::<i64>().ok())
+                .or_else(|| value.as_i64());
+            assert_eq!(count, Some(25), "the start-up options were not applied");
+
+            handle
+                .send_raw(json!({"@type": "close"}))
+                .await
+                .expect("close");
+            tokio::time::timeout(PATIENCE, async {
+                while let Some(update) = updates.recv().await {
+                    if update["authorization_state"]["@type"] == "authorizationStateClosed" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("TDLib never reported the client closed");
+        });
     }
 }

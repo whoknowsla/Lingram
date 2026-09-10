@@ -1959,7 +1959,11 @@ file log verbosity 1, stderr not redirected).
     opens with the empty key it has, and `setDatabaseEncryptionKey`
     re-encrypts it in place. The key is stored *before* that call, so an
     interrupted migration converges — a stored key TDLib refuses falls back
-    to the empty key and the second half runs again with the same key. This
+    to the empty key and the second half runs again with the same key. (In
+    practice TDLib does not refuse that key: `Binlog::init` re-encrypts an
+    unencrypted binlog it is opened with a key for, and `TdDb` re-keys
+    `db.sqlite` to match, so the stored key finishes the migration on its
+    own; the fallback is for a key TDLib genuinely rejects.) This
     is Unigram's own design (the Windows credential vault), not a divergence.
     Where there is no secret store nothing changes and it is said:
     `Session::storage_protection`, a Settings > Privacy and security row, and
@@ -2025,6 +2029,23 @@ file log verbosity 1, stderr not redirected).
     cache is saved, so one compromised build script could rewrite the
     `libtdjson.so` that ships in the tarball. `cargo audit --deny warnings`
     gates the release and runs weekly against an unchanged lockfile.
+
+91. **Nothing sent before `setTdlibParameters` may be awaited before it.**
+    Until the parameters arrive TDLib answers only a few test requests;
+    everything on its pre-authentication list — `setOption`, `getOption`,
+    the proxy and language-pack requests — is parked unanswered until the
+    database is open (`Td::run_request` queues it, `Td::init` runs it). The
+    security bootstrap awaited its three `setOption`s before sending the
+    parameters, so every account waited on an answer that needed the
+    parameters first: the window opened with nothing behind it, nothing was
+    logged, the keyring was never asked and no database was touched. The
+    options must still *arrive* first — `Td::init` applies queued options
+    before the managers and the MTProto header are built, while one sent
+    after the parameters waits until those exist — so `send_initial_options`
+    sends them detached, and `TdHandle::send_detached` hands a request to
+    TDLib before it returns, making the order of the calls the order TDLib
+    sees. `reducer::tests::the_start_up_options_do_not_hold_back_the_parameters`
+    drives a real TDLib client through it.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

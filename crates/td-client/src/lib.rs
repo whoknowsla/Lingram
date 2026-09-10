@@ -222,7 +222,13 @@ impl TdHandle {
 
     /// Sends a raw JSON request and awaits the correlated response.
     /// The `@extra` field is managed here; callers must not set it.
-    pub async fn send_raw(&self, mut request: Value) -> TdResult<Value> {
+    pub async fn send_raw(&self, request: Value) -> TdResult<Value> {
+        let response = self.dispatch(request);
+        into_result(response.await.map_err(|_| TdError::ClientClosed)?)
+    }
+
+    /// Hands a request to TDLib now and returns where its answer will land.
+    fn dispatch(&self, mut request: Value) -> oneshot::Receiver<Value> {
         let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
         let obj = request
             .as_object_mut()
@@ -244,9 +250,7 @@ impl TdHandle {
         let payload = CString::new(serde_json::to_vec(&request).expect("serializable request"))
             .expect("TDLib JSON contains no NUL bytes");
         unsafe { ffi::td_send(self.client_id, payload.as_ptr()) };
-
-        let response = rx.await.map_err(|_| TdError::ClientClosed)?;
-        into_result(response)
+        rx
     }
 
     /// [`TdHandle::send_raw`] for a request carrying a password, a recovery
@@ -311,11 +315,20 @@ impl TdHandle {
 
     /// Fire-and-forget send for functions whose response is irrelevant
     /// (e.g. `setOption` during bootstrap). Errors surface only in the log.
+    ///
+    /// The request reaches TDLib before this returns; only the wait for its
+    /// answer is spawned. So detached requests keep their place in line with
+    /// every send that follows them, which bootstrap relies on: its options
+    /// must arrive before `setTdlibParameters`, yet cannot be awaited there.
     pub fn send_detached(&self, request: Value) {
-        let handle = self.clone();
+        let ty = request["@type"].as_str().unwrap_or("?").to_owned();
+        let response = self.dispatch(request);
         tokio::spawn(async move {
-            let ty = request["@type"].as_str().unwrap_or("?").to_owned();
-            if let Err(e) = handle.send_raw(request).await {
+            let result = response
+                .await
+                .map_err(|_| TdError::ClientClosed)
+                .and_then(into_result);
+            if let Err(e) = result {
                 tracing::warn!(request = %ty, error = %e, "detached TDLib request failed");
             }
         });
