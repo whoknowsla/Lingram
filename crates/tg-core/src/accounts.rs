@@ -104,6 +104,11 @@ struct Persisted {
     active: u32,
     #[serde(default)]
     accounts: Vec<AccountRecord>,
+    /// The next id to hand out, persisted so removing an account cannot make
+    /// its number available again. Absent in files written before this
+    /// existed, where it is recovered from the surviving ids.
+    #[serde(default)]
+    next_id: u32,
 }
 
 /// The registry, backed by `accounts.json` in the data directory.
@@ -112,6 +117,7 @@ pub struct Registry {
     data_dir: PathBuf,
     accounts: Vec<AccountRecord>,
     active: u32,
+    next_id: u32,
 }
 
 impl Registry {
@@ -141,11 +147,18 @@ impl Registry {
 
         let accounts = reconcile(persisted.accounts, &session_directories(data_dir));
         let active = resolve_active(&accounts, persisted.active);
-        Registry {
+        let next_id = next_id(persisted.next_id, &accounts);
+        let registry = Registry {
             data_dir: data_dir.to_path_buf(),
             accounts,
             active,
-        }
+            next_id,
+        };
+        // A database that was renamed out of the way but could not be
+        // deleted last time is deleted now. It is already unreachable —
+        // this only stops it taking up space indefinitely.
+        registry.sweep_retired();
+        registry
     }
 
     pub fn accounts(&self) -> &[AccountRecord] {
@@ -189,8 +202,11 @@ impl Registry {
         if !self.can_add() {
             return None;
         }
-        let record = AccountRecord::new(next_id(&self.accounts));
-        if let Err(e) = std::fs::create_dir_all(self.directory_for(record.id)) {
+        let record = AccountRecord::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        // Owner-only: this directory becomes one person's whole message
+        // database, contact cache and secret-chat key material.
+        if let Err(e) = crate::private_files::create_dir_all(&self.directory_for(record.id)) {
             tracing::warn!(error = %e, account = record.id, "could not create account directory");
         }
         self.accounts.push(record.clone());
@@ -214,13 +230,64 @@ impl Registry {
         Some(self.active)
     }
 
-    /// Deletes an account's database directory. Only safe once its TDLib
-    /// client has reported `authorizationStateClosed`.
-    pub fn delete_directory(&self, id: u32) {
+    /// Puts an account's database beyond reach and then deletes it. Only safe
+    /// once its TDLib client has reported `authorizationStateClosed`.
+    ///
+    /// The rename is the load-bearing half, and it is why this is not a plain
+    /// `remove_dir_all`. A directory walk is not atomic: TDLib writing a
+    /// journal file into it mid-walk gives `ENOTEMPTY`, and a permission or
+    /// space error does the same. The old code swallowed that, dropped the
+    /// record anyway, and left an intact database in the numeric namespace —
+    /// which [`reconcile`] then *adopts* on the next launch, so an account
+    /// the user removed came back signed in. Moving it out of that namespace
+    /// first is one `rename` syscall: it either happens or it does not, and
+    /// afterwards nothing can adopt what is left.
+    ///
+    /// `Err` means the account is still reachable and its record must be
+    /// kept. A failure of the delete *after* a successful rename is not an
+    /// error by that definition — the data is orphaned, logged, and cleaned
+    /// up by the next call.
+    pub fn retire_directory(&self, id: u32) -> std::io::Result<()> {
         let path = self.directory_for(id);
-        if let Err(e) = std::fs::remove_dir_all(&path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(error = %e, path = %path.display(), "could not delete account directory");
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // Not a number, so `session_directories` never sees it again.
+        let retired = self.data_dir.join(format!("removed-{id}-{stamp}"));
+        std::fs::rename(&path, &retired)?;
+        if let Err(e) = std::fs::remove_dir_all(&retired) {
+            tracing::warn!(
+                error = %e, path = %retired.display(),
+                "account database was retired but could not be deleted; it is orphaned"
+            );
+        }
+        Ok(())
+    }
+
+    /// Removes anything a previous [`Registry::retire_directory`] could not
+    /// finish deleting. Cheap, and it runs at load so an orphan does not
+    /// outlive the session that made it.
+    pub fn sweep_retired(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.data_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("removed-") {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(error = %e, "an orphaned account database is still there");
             }
         }
     }
@@ -267,6 +334,7 @@ impl Registry {
         let persisted = Persisted {
             active: self.active,
             accounts: self.accounts.clone(),
+            next_id: self.next_id,
         };
         let written = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -318,10 +386,20 @@ pub fn reconcile(persisted: Vec<AccountRecord>, directories: &[u32]) -> Vec<Acco
     accounts
 }
 
-/// Unigram's allocation rule: one past the highest id ever used, so a number
-/// is not recycled onto a different person's database.
-fn next_id(accounts: &[AccountRecord]) -> u32 {
-    accounts.iter().map(|a| a.id).max().map_or(0, |max| max + 1)
+/// Unigram's allocation rule: one past the highest id **ever** used, so a
+/// number is not recycled onto a different person's database.
+///
+/// "Ever" is the whole point and it is why the counter is persisted rather
+/// than derived. Taking `max` over the accounts that survive hands a removed
+/// account's number straight back — `[0, 1]`, remove `1`, and the next `add`
+/// is `1` again, pointing at the directory that was just retired and at the
+/// shell's cached surface for it.
+///
+/// `persisted` is 0 in a registry written before the counter existed; the
+/// surviving ids are the best evidence available there.
+fn next_id(persisted: u32, accounts: &[AccountRecord]) -> u32 {
+    let from_accounts = accounts.iter().map(|a| a.id).max().map_or(0, |max| max + 1);
+    persisted.max(from_accounts)
 }
 
 fn resolve_active(accounts: &[AccountRecord], preferred: u32) -> u32 {
@@ -419,14 +497,69 @@ mod tests {
         assert_eq!(accounts[1], AccountRecord::new(0));
     }
 
+    /// The invariant the doc comment claims, which the old `max(surviving)`
+    /// rule did not hold: a number handed out once is never handed out again,
+    /// including after the account holding it is removed.
     #[test]
     fn ids_are_never_recycled() {
-        let accounts = vec![record(0, 1), record(3, 2)];
-        assert_eq!(next_id(&accounts), 4);
-        assert_eq!(next_id(&[]), 0);
-        // Removing the highest still does not hand its number out again while
-        // the lower one survives.
-        assert_eq!(next_id(&[record(0, 1)]), 1);
+        // A registry with no counter yet derives one from what is there.
+        assert_eq!(next_id(0, &[record(0, 1), record(3, 2)]), 4);
+        assert_eq!(next_id(0, &[]), 0);
+
+        // Accounts 0 and 1 existed; 1 was removed. Its number must not come
+        // back, or the "new empty slot" is the old account's directory and
+        // the shell's cached surface for it.
+        assert_eq!(next_id(2, &[record(0, 1)]), 2);
+
+        // The persisted counter wins even when it is the only evidence, and
+        // never goes backwards.
+        assert_eq!(next_id(9, &[record(0, 1)]), 9);
+        assert_eq!(next_id(1, &[record(0, 1), record(5, 2)]), 6);
+    }
+
+    #[test]
+    fn a_removed_account_number_is_not_handed_out_again() {
+        let dir = temp_dir("recycle");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        {
+            let mut registry = Registry::load(&dir);
+            let first = registry.accounts()[0].id;
+            let second = registry.add().expect("second slot").id;
+            assert_ne!(first, second);
+            registry.remove(second);
+            registry.retire_directory(second).expect("retire");
+            let third = registry.add().expect("third slot").id;
+            assert_ne!(third, second, "a removed id came back");
+        }
+        // And it survives a restart, which is the case `max(surviving)` got
+        // wrong even when the same process would have got it right.
+        {
+            let mut registry = Registry::load(&dir);
+            let fourth = registry.add().expect("fourth slot").id;
+            assert!(fourth >= 3, "next id went backwards to {fourth}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory left in the numeric namespace is adopted on the next
+    /// launch, which is how a removed account returned signed in. Retiring
+    /// renames it out of that namespace first, so a failure to delete costs
+    /// disk space rather than the removal itself.
+    #[test]
+    fn a_retired_directory_cannot_be_adopted() {
+        let dir = temp_dir("retire");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let registry = Registry::load(&dir);
+        let path = registry.directory_for(0);
+        std::fs::create_dir_all(&path).expect("account dir");
+        std::fs::write(path.join("td.binlog"), b"x").expect("payload");
+
+        registry.retire_directory(0).expect("retire");
+        assert!(!path.exists());
+        assert!(session_directories(&dir).is_empty());
+        // Retiring what is not there is not an error.
+        registry.retire_directory(0).expect("idempotent");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

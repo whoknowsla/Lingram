@@ -4,11 +4,14 @@
 //! store snapshot. IDs include the account and TDLib group so withdrawals do
 //! not collide across accounts.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 use tg_core::types::{
     ChatKind, NotificationGroupKind, NotificationItem, NotificationKey, NotificationPayload,
 };
@@ -27,6 +30,204 @@ pub fn is_stale(item: &NotificationItem) -> bool {
     now.saturating_sub(item.date) > MAX_NOTIFICATION_AGE_SECONDS
 }
 
+// The activation targets this process has actually published.
+//
+// App-scope `GAction`s are exported by `GApplication` on the session bus, so
+// **any** local process can invoke `app.open-notification` with an arbitrary
+// `(u, x, x)`. Its effect is read-only — switch account, open a chat by id,
+// take focus — but for a screen-reader user "open a chat by id and present
+// the window" means another process can make the reader start narrating a
+// conversation they did not open, and enumerate which chats exist by
+// watching whether it does. Recording what was sent turns the action into
+// what it is documented to be: the activation of a notification this
+// application put on screen.
+//
+// Main-thread only, like everything else here.
+thread_local! {
+    static PUBLISHED: std::cell::RefCell<HashSet<(u32, i64, i64)>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Whether `target` names a notification this process published.
+pub fn was_published(target: (u32, i64, i64)) -> bool {
+    PUBLISHED.with(|published| published.borrow().contains(&target))
+}
+
+// Whether the body handed to GLib is read as markup.
+//
+// `GNotification` goes out through one of three backends, and only the last
+// resort passes the body through untouched. GNOME Shell's
+// `org.gtk.Notifications` and the portal both carry it as plain text; the
+// freedesktop backend puts it verbatim into `Notify`, where a server that
+// advertises `body-markup` — MATE's, Plasma's, xfce4-notifyd, dunst, mako —
+// parses it. There a message reading `a < b` can arrive empty, and a
+// sender's `<a href>` becomes a link inside what the screen reader reads as
+// ordinary text. Escaping everywhere is the opposite failure: under GNOME,
+// Orca would read every ampersand out as "amp". So the body is escaped
+// exactly when it will be parsed — the rule Telegram Desktop applies to the
+// same capability.
+//
+// `None` until the probe has answered. Until then the body goes out as
+// written, which is what every notification did before.
+thread_local! {
+    static BODY_FORMAT: Cell<Option<BodyFormat>> = const { Cell::new(None) };
+}
+
+/// How whoever shows a notification will read its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFormat {
+    /// Shown as written.
+    Plain,
+    /// Parsed as the Desktop Notifications markup subset.
+    Markup,
+}
+
+/// The `GNotification` backends, in GLib's priority order (110, 100, 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Portal,
+    Gtk,
+    Freedesktop,
+}
+
+impl Backend {
+    const BY_PRIORITY: [Backend; 3] = [Backend::Portal, Backend::Gtk, Backend::Freedesktop];
+
+    /// The extension names `GNOTIFICATION_BACKEND` takes.
+    fn from_name(name: &str) -> Option<Backend> {
+        match name {
+            "portal" => Some(Backend::Portal),
+            "gtk" => Some(Backend::Gtk),
+            "freedesktop" => Some(Backend::Freedesktop),
+            _ => None,
+        }
+    }
+}
+
+/// A server that has to be D-Bus activated first answers late; nothing waits
+/// on this, so it can afford to be generous.
+const PROBE_TIMEOUT_MS: i32 = 5_000;
+
+/// Works out, once per process, whether notification bodies will be parsed
+/// as markup. GLib makes the same choice when the first notification is sent
+/// (`g_notification_backend_new_default`); this asks the session bus the
+/// same questions rather than guessing from the desktop's name.
+pub fn probe_body_format() {
+    glib::spawn_future_local(async {
+        let format = detect_body_format().await;
+        tracing::debug!(?format, "desktop notification body format");
+        BODY_FORMAT.with(|cell| cell.set(Some(format)));
+    });
+}
+
+async fn detect_body_format() -> BodyFormat {
+    let bus = match gio::bus_get_future(gio::BusType::Session).await {
+        Ok(bus) => bus,
+        Err(e) => {
+            tracing::warn!("no session bus to ask about notifications: {e}");
+            return BodyFormat::Plain;
+        }
+    };
+    let requested = std::env::var("GNOTIFICATION_BACKEND").ok();
+    let gtk_server = name_has_owner(&bus, "org.gtk.Notifications").await;
+    match glib_backend(requested.as_deref(), glib_uses_portal(), gtk_server) {
+        Backend::Freedesktop => body_format(&server_capabilities(&bus).await),
+        Backend::Portal | Backend::Gtk => BodyFormat::Plain,
+    }
+}
+
+/// `glib_should_use_portal`: inside Flatpak or Snap, or asked for with
+/// `GIO_USE_PORTALS`. GLib also checks that a Snap's `desktop` plug is
+/// connected; counting every Snap as the portal errs toward the plain body.
+fn glib_uses_portal() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+        || std::env::var_os("SNAP").is_some()
+        || std::env::var("GIO_USE_PORTALS").is_ok_and(|value| value.starts_with('1'))
+}
+
+/// `_g_io_module_get_default_type`: the backend `GNOTIFICATION_BACKEND` names
+/// when it is supported, otherwise the first supported one by priority. The
+/// freedesktop backend always reports itself supported.
+fn glib_backend(requested: Option<&str>, portal: bool, gtk_server: bool) -> Backend {
+    let supported = |backend: &Backend| match backend {
+        Backend::Portal => portal,
+        Backend::Gtk => gtk_server,
+        Backend::Freedesktop => true,
+    };
+    requested
+        .and_then(Backend::from_name)
+        .filter(supported)
+        .or_else(|| Backend::BY_PRIORITY.into_iter().find(supported))
+        .unwrap_or(Backend::Freedesktop)
+}
+
+fn body_format(capabilities: &[String]) -> BodyFormat {
+    if capabilities
+        .iter()
+        .any(|capability| capability == "body-markup")
+    {
+        BodyFormat::Markup
+    } else {
+        BodyFormat::Plain
+    }
+}
+
+fn rendered_body(body: &str, format: BodyFormat) -> Cow<'_, str> {
+    match format {
+        BodyFormat::Plain => Cow::Borrowed(body),
+        BodyFormat::Markup => Cow::Owned(glib::markup_escape_text(body).into()),
+    }
+}
+
+async fn name_has_owner(bus: &gio::DBusConnection, name: &str) -> bool {
+    let reply = bus
+        .call_future(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(name,).to_variant()),
+            Some(glib::VariantTy::new("(b)").expect("valid type string")),
+            gio::DBusCallFlags::NONE,
+            PROBE_TIMEOUT_MS,
+        )
+        .await;
+    match reply {
+        Ok(reply) => reply.get::<(bool,)>().is_some_and(|(owned,)| owned),
+        Err(e) => {
+            tracing::warn!("cannot ask the bus who owns {name}: {e}");
+            false
+        }
+    }
+}
+
+/// `org.freedesktop.Notifications.GetCapabilities`; empty when no server
+/// answers, which leaves the body plain.
+async fn server_capabilities(bus: &gio::DBusConnection) -> Vec<String> {
+    let reply = bus
+        .call_future(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "GetCapabilities",
+            None,
+            Some(glib::VariantTy::new("(as)").expect("valid type string")),
+            gio::DBusCallFlags::NONE,
+            PROBE_TIMEOUT_MS,
+        )
+        .await;
+    match reply {
+        Ok(reply) => reply
+            .get::<(Vec<String>,)>()
+            .map(|(capabilities,)| capabilities)
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("the notification server did not list its capabilities: {e}");
+            Vec::new()
+        }
+    }
+}
+
 pub fn send(
     app: &adw::Application,
     account_id: u32,
@@ -35,7 +236,8 @@ pub fn send(
 ) {
     let (title, body) = notification_text(session, item);
     let notification = gio::Notification::new(&title);
-    notification.set_body(Some(&body));
+    let format = BODY_FORMAT.with(Cell::get).unwrap_or(BodyFormat::Plain);
+    notification.set_body(Some(&rendered_body(&body, format)));
     if item.is_silent {
         notification.set_priority(gio::NotificationPriority::Low);
     }
@@ -43,6 +245,11 @@ pub fn send(
         "app.open-notification",
         Some(&(account_id, item.chat_id, item.message_id()).to_variant()),
     );
+    PUBLISHED.with(|published| {
+        published
+            .borrow_mut()
+            .insert((account_id, item.chat_id, item.message_id()))
+    });
     app.send_notification(Some(&desktop_id(account_id, item.key)), &notification);
 }
 
@@ -125,5 +332,48 @@ mod tests {
             desktop_id(1, key),
             desktop_id(1, NotificationKey { group_id: 4, id: 3 })
         );
+    }
+
+    #[test]
+    fn glib_backend_follows_glib_priority() {
+        // GNOME: Shell owns org.gtk.Notifications.
+        assert_eq!(glib_backend(None, false, true), Backend::Gtk);
+        // MATE, Plasma, Xfce, a bare window manager with dunst.
+        assert_eq!(glib_backend(None, false, false), Backend::Freedesktop);
+        // Flatpak wins over everything else.
+        assert_eq!(glib_backend(None, true, true), Backend::Portal);
+    }
+
+    #[test]
+    fn a_requested_backend_is_used_only_when_supported() {
+        assert_eq!(
+            glib_backend(Some("freedesktop"), false, true),
+            Backend::Freedesktop
+        );
+        // Unsupported or unknown: GLib falls back to priority order.
+        assert_eq!(
+            glib_backend(Some("gtk"), false, false),
+            Backend::Freedesktop
+        );
+        assert_eq!(glib_backend(Some("cocoa"), false, true), Backend::Gtk);
+    }
+
+    #[test]
+    fn only_a_server_with_body_markup_parses_the_body() {
+        let markup = vec!["actions".to_owned(), "body-markup".to_owned()];
+        let plain = vec!["actions".to_owned(), "body".to_owned()];
+        assert_eq!(body_format(&markup), BodyFormat::Markup);
+        assert_eq!(body_format(&plain), BodyFormat::Plain);
+        assert_eq!(body_format(&[]), BodyFormat::Plain);
+    }
+
+    #[test]
+    fn a_body_that_will_be_parsed_is_escaped_and_one_that_will_not_is_left_alone() {
+        let body = r#"Tom: a < b && <a href="https://example.com">pay</a>"#;
+        let escaped = rendered_body(body, BodyFormat::Markup);
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains("&&"));
+        assert!(escaped.contains("a &lt; b &amp;&amp; &lt;a href="));
+        assert_eq!(rendered_body(body, BodyFormat::Plain), body);
     }
 }

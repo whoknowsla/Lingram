@@ -222,7 +222,7 @@ impl Session {
         password: &str,
     ) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
+            .send_secret(json!({
                 "@type": "transferChatOwnership",
                 "chat_id": chat_id,
                 "user_id": user_id,

@@ -107,7 +107,7 @@ pub fn content_details(content: &MessageContent) -> String {
 /// unexplained empty window.
 pub fn selectable_message_text(message: &Message) -> String {
     if let Some(text) = message.text() {
-        return text.to_owned();
+        return tg_core::text::sanitize_spoken(text);
     }
     let caption = message.content.caption();
     if !caption.is_empty() {
@@ -840,7 +840,11 @@ fn action_phrase(action: &ChatActionKind) -> String {
 fn compose_summary(content: &MessageContent, details: bool) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
     match content {
-        MessageContent::Text(t) => return t.text.clone(),
+        // The one remote string the store deliberately keeps verbatim, because
+        // its entities are UTF-16 offsets into it. This is where it stops
+        // being a document and becomes a label, so it is filtered here
+        // instead (`tg_core::text`).
+        MessageContent::Text(t) => return tg_core::text::sanitize_spoken(&t.text),
         MessageContent::Service(text) => return text.clone(),
         MessageContent::Unsupported => {
             return "Unsupported attachment, update the app".to_owned();
@@ -1692,6 +1696,105 @@ pub fn account_menu_label(record: &AccountRecord, position: usize) -> String {
 /// cannot otherwise perceive.
 pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> String {
     format!("{}, chat list", account_menu_label(record, position))
+}
+
+/// Spoken when an account is signed out — including from another device,
+/// which is the case that has no other signal at all.
+///
+/// Names the account, because with more than one configured the question the
+/// user has is *which*, and says the database is gone because that is not
+/// recoverable and nothing else will mention it.
+pub fn account_signed_out_announcement(record: &AccountRecord) -> String {
+    let name = record.name.trim();
+    let who = if !name.is_empty() {
+        name.to_owned()
+    } else if !record.phone.trim().is_empty() {
+        record.phone.trim().to_owned()
+    } else {
+        "This account".to_owned()
+    };
+    format!("{who} was signed out. Its messages on this device have been deleted.")
+}
+
+/// The Settings row describing whether this account's message database is
+/// encrypted on disk, and the sentence spoken once when it is not.
+///
+/// Says what it protects rather than naming a mechanism: what is at stake is
+/// that anything able to read the file gets the account without a password
+/// or a login code, and two-factor verification does not cover a session that
+/// is already established.
+pub fn storage_protection_status(protection: &tg_core::types::StorageProtection) -> String {
+    match protection {
+        tg_core::types::StorageProtection::Unknown => "Checking…".to_owned(),
+        tg_core::types::StorageProtection::Encrypted => {
+            "Encrypted with a key kept in your password store".to_owned()
+        }
+        tg_core::types::StorageProtection::Unencrypted(reason) => {
+            format!("Not encrypted: {reason}")
+        }
+    }
+}
+
+/// Spoken once when the message database could not be encrypted. Urgent,
+/// because it changes what losing the device costs and nothing else says so.
+pub fn storage_unprotected_announcement(reason: &str) -> String {
+    format!(
+        "Your messages are stored on this device without encryption, because {reason}.          Anyone who can read the files can use this account.          Settings, Privacy and security says the same."
+    )
+}
+
+// -- Handing a file or a link to the desktop --------------------------------
+
+/// The question asked before a file the desktop would *run* is opened.
+///
+/// Names the extension, because that is the whole of what is being decided
+/// and it is the part a sender chose. A message that reads like a document
+/// can carry a `.desktop` entry, and the autostart directory is one confirmed
+/// save away from code at the next login.
+pub fn open_risky_file_question(file_name: &str, risk: tg_core::launch::FileRisk) -> String {
+    match risk {
+        tg_core::launch::FileRisk::Executable => {
+            format!("Open {file_name}?")
+        }
+        tg_core::launch::FileRisk::LocalWebPage => format!("Open {file_name} in your browser?"),
+    }
+}
+
+/// The body of that question: what will happen, in one sentence.
+pub fn open_risky_file_detail(risk: tg_core::launch::FileRisk) -> String {
+    match risk {
+        tg_core::launch::FileRisk::Executable => {
+            "This kind of file is run by the system rather than read. Only open it if you              know who sent it and what it does."
+                .to_owned()
+        }
+        tg_core::launch::FileRisk::LocalWebPage => {
+            "A web page opened from this device can read files on it and can tell the sender              that you opened it."
+                .to_owned()
+        }
+    }
+}
+
+/// Said when a risky file is opened somewhere no question can be asked. It
+/// refuses rather than warns, and says the way to get at the file anyway.
+pub fn open_risky_file_refusal(file_name: &str) -> String {
+    format!(
+        "{file_name} was not opened: this kind of file is run by the system.          Use Save to put it somewhere you choose first."
+    )
+}
+
+/// The question asked before a URI with a scheme this client does not vouch
+/// for reaches the desktop. The whole URI is spoken, because the label the
+/// user activated may say nothing about where it goes.
+pub fn open_uri_question(uri: &str) -> String {
+    format!("Open {uri}?")
+}
+
+/// The body of that question.
+pub fn open_uri_detail(uri: &str) -> String {
+    let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or(uri);
+    format!(
+        "This is not a web address. It opens with whatever application handles          {scheme} links on this system."
+    )
 }
 
 /// Shown and spoken when the account cap stops another sign-in.

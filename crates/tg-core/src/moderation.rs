@@ -228,6 +228,27 @@ pub enum AdminRight {
 }
 
 impl AdminRight {
+    /// Every variant, for the passes that have to consider all of them
+    /// rather than only the ones a particular chat offers.
+    pub const ALL: [AdminRight; 16] = [
+        AdminRight::ChangeInfo,
+        AdminRight::PostMessages,
+        AdminRight::EditMessages,
+        AdminRight::DeleteMessages,
+        AdminRight::ManageDirectMessages,
+        AdminRight::InviteUsers,
+        AdminRight::PinMessages,
+        AdminRight::ManageTags,
+        AdminRight::ManageTopics,
+        AdminRight::RestrictMembers,
+        AdminRight::PromoteMembers,
+        AdminRight::ManageVideoChats,
+        AdminRight::PostStories,
+        AdminRight::EditStories,
+        AdminRight::DeleteStories,
+        AdminRight::IsAnonymous,
+    ];
+
     pub fn get(self, rights: &ChatAdministratorRights) -> bool {
         match self {
             AdminRight::ChangeInfo => rights.can_change_info,
@@ -328,7 +349,15 @@ pub fn initial_promotion_rights(
     actor: ChatAdministratorRights,
 ) -> ChatAdministratorRights {
     if let ChatMemberStatus::Administrator { rights, .. } = member_status {
-        return rights;
+        // Intersected with the actor's own, exactly as a fresh promotion is.
+        // TDLib accepts only a subset of the caller's privileges and rejects
+        // the *whole* request otherwise, so an existing administrator holding
+        // one right this account lacks made every save fail — and the editor
+        // rendered that right as insensitive-but-**ticked**, because setting
+        // sensitivity is not setting state, so nothing on screen explained
+        // it. Dropping it here means the save succeeds and the right this
+        // account cannot grant is simply not among the ones it grants.
+        return intersect(rights, actor);
     }
     let mut rights = ChatAdministratorRights::default();
     for right in applicable_rights(kind, is_forum) {
@@ -351,6 +380,23 @@ pub fn initial_promotion_rights(
         right.set(&mut rights, true);
     }
     rights
+}
+
+/// Every right in `held` that `actor` also holds.
+fn intersect(
+    held: ChatAdministratorRights,
+    actor: ChatAdministratorRights,
+) -> ChatAdministratorRights {
+    let mut kept = ChatAdministratorRights::default();
+    for right in AdminRight::ALL {
+        if right.get(&held) && right.get(&actor) {
+            right.set(&mut kept, true);
+        }
+    }
+    // Anonymity says how somebody appears rather than what they may do, and
+    // it is not one of the rights TDLib checks against the caller's own.
+    kept.is_anonymous = held.is_anonymous;
+    kept
 }
 
 /// The status to write for a promotion, with every inapplicable right forced
@@ -973,6 +1019,50 @@ mod tests {
         // Still never the power to appoint further administrators, even
         // though the actor has it.
         assert!(!rights.can_promote_members);
+    }
+
+    /// The same cap applies when *editing* somebody who is already an
+    /// administrator, not only when promoting a member. Carrying their
+    /// rights over verbatim meant every save failed — TDLib rejects the whole
+    /// request over one right the caller lacks — while the editor showed that
+    /// right as a ticked check box the user could not untick, because it set
+    /// sensitivity and not state.
+    #[test]
+    fn editing_an_administrator_never_sends_more_than_the_actor_holds() {
+        let held = ChatAdministratorRights {
+            can_change_info: true,
+            can_delete_messages: true,
+            can_restrict_members: true,
+            is_anonymous: true,
+            ..ChatAdministratorRights::default()
+        };
+        let actor = ChatAdministratorRights {
+            can_delete_messages: true,
+            can_restrict_members: true,
+            ..ChatAdministratorRights::default()
+        };
+        let start =
+            initial_promotion_rights(&GROUP, false, ChatMemberStatus::administrator(held), actor);
+        assert!(start.can_delete_messages);
+        assert!(start.can_restrict_members);
+        assert!(
+            !start.can_change_info,
+            "a right the actor does not hold must not be sent back"
+        );
+        // Anonymity is how they appear, not a power the server checks against
+        // the caller, so it survives.
+        assert!(start.is_anonymous);
+
+        // An actor who holds everything changes nothing.
+        assert_eq!(
+            initial_promotion_rights(
+                &GROUP,
+                false,
+                ChatMemberStatus::administrator(held),
+                all_rights()
+            ),
+            held
+        );
     }
 
     #[test]

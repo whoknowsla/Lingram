@@ -365,7 +365,7 @@ impl Player {
             self.inner.announcer.announce(Class::Urgent, &message);
             let path = self.inner.path.borrow().clone();
             if !path.is_empty() {
-                crate::media::open_externally(&path, &self.inner.announcer);
+                crate::media::open_externally(None, &path, &self.inner.announcer);
             }
             return;
         }
@@ -446,7 +446,9 @@ impl Recorder {
         if !ensure_gstreamer() {
             return Err("Recording is unavailable on this system".to_owned());
         }
-        std::fs::create_dir_all(directory)
+        // Owner-only: these are recordings of the user's own voice, and they
+        // sit in the cache for a day after they are sent.
+        tg_core::private_files::create_dir_all(directory)
             .map_err(|e| format!("Could not prepare the recording folder: {e}"))?;
         sweep_old_recordings(directory);
         let path = directory.join(format!(
@@ -538,6 +540,12 @@ impl Recorder {
         let _ = self.pipeline.set_state(gst::State::Null);
 
         let waveform = tg_core::waveform::pack(&self.levels.borrow());
+        // GStreamer's `filesink` has no mode property, so the recording is
+        // created with the process umask (`0644` by default) and narrowed
+        // here — the first moment the file is complete and closed.
+        if let Err(e) = tg_core::private_files::restrict(&self.path) {
+            tracing::warn!(error = %e, "could not restrict the recording's permissions");
+        }
         let path = self.path.to_string_lossy().into_owned();
         match std::fs::metadata(&self.path) {
             Ok(meta) if meta.len() > 0 => Ok(Recording {
@@ -565,18 +573,79 @@ impl Recorder {
 /// `level` sits in the middle purely to gather the waveform other clients
 /// draw; it passes the audio through untouched.
 fn build_encoder(location: &str) -> Result<gst::Bin, String> {
-    let description = format!(
-        "audioconvert ! audioresample \
-         ! audio/x-raw,channels=1,rate=48000 \
-         ! level interval={interval} \
-         ! opusenc bitrate=32000 \
-         ! oggmux ! filesink location=\"{location}\"",
-        interval = 1_000_000_000 / LEVEL_HZ,
-    );
-    gst::parse::bin_from_description(&description, true).map_err(|e| {
-        tracing::warn!(error = %e, "recording pipeline could not be built");
+    // Every element is built and linked here rather than parsed from a launch
+    // string, so the file path arrives as a *property*. In a launch string a
+    // `"` or a `\` in the cache directory closes the quoted `location` and
+    // the rest of the path is parsed as pipeline syntax. That needs control of
+    // this process's environment, which already implies code execution — so it
+    // is hardening rather than a live bug — but the microphone source is built
+    // separately for exactly this reason and the file was the one exception.
+    let unavailable = |what: &'static str| {
+        move |e: glib::BoolError| {
+            tracing::warn!(element = what, error = %e, "recording pipeline could not be built");
+            "This system has no working audio recorder".to_owned()
+        }
+    };
+    let convert = gst::ElementFactory::make("audioconvert")
+        .build()
+        .map_err(unavailable("audioconvert"))?;
+    let resample = gst::ElementFactory::make("audioresample")
+        .build()
+        .map_err(unavailable("audioresample"))?;
+    // Telegram voice notes are mono 48 kHz Opus.
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("audio/x-raw")
+                .field("channels", 1i32)
+                .field("rate", 48_000i32)
+                .build(),
+        )
+        .build()
+        .map_err(unavailable("capsfilter"))?;
+    // `level` passes the audio through untouched; it is here only to gather
+    // the waveform other clients draw.
+    let level = gst::ElementFactory::make("level")
+        .property("interval", 1_000_000_000u64 / LEVEL_HZ)
+        .build()
+        .map_err(unavailable("level"))?;
+    let encoder = gst::ElementFactory::make("opusenc")
+        .property("bitrate", 32_000i32)
+        .build()
+        .map_err(unavailable("opusenc"))?;
+    let muxer = gst::ElementFactory::make("oggmux")
+        .build()
+        .map_err(unavailable("oggmux"))?;
+    let sink = gst::ElementFactory::make("filesink")
+        .property("location", location)
+        .build()
+        .map_err(unavailable("filesink"))?;
+
+    let bin = gst::Bin::new();
+    let chain = [&convert, &resample, &caps, &level, &encoder, &muxer, &sink];
+    bin.add_many(chain).map_err(|e| {
+        tracing::warn!(error = %e, "recording pipeline could not be assembled");
         "This system has no working audio recorder".to_owned()
-    })
+    })?;
+    gst::Element::link_many(chain).map_err(|e| {
+        tracing::warn!(error = %e, "recording pipeline could not be linked");
+        "This system has no working audio recorder".to_owned()
+    })?;
+
+    // The caller links the microphone to this bin, so the head of the chain
+    // has to be reachable from outside it.
+    let entry = convert
+        .static_pad("sink")
+        .ok_or_else(|| "This system has no working audio recorder".to_owned())?;
+    let ghost = gst::GhostPad::with_target(&entry).map_err(|e| {
+        tracing::warn!(error = %e, "recording pipeline has no input");
+        "This system has no working audio recorder".to_owned()
+    })?;
+    bin.add_pad(&ghost).map_err(|e| {
+        tracing::warn!(error = %e, "recording pipeline input could not be exposed");
+        "This system has no working audio recorder".to_owned()
+    })?;
+    Ok(bin)
 }
 
 /// Converts the loudest channel's peak (dBFS, ≤ 0) into 0.0..=1.0.
@@ -622,6 +691,41 @@ fn sweep_old_recordings(directory: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recording chain really links, with a path that would have broken a
+    /// launch string.
+    ///
+    /// `#[ignore]`d and holding `process_globals::lock` like the other
+    /// diagnostics here: it initialises GStreamer, which is one per process.
+    /// It builds and links elements only — no device is opened and the
+    /// pipeline is never played — so it needs the plugins installed but no
+    /// microphone.
+    #[test]
+    #[ignore = "initialises GStreamer; run deliberately"]
+    fn the_recording_chain_links_with_a_path_a_launch_string_would_break() {
+        let _globals = crate::process_globals::lock();
+        assert!(ensure_gstreamer(), "GStreamer is not available");
+        let hostile = r#"/tmp/lin gram" ! fakesink name=x \/voice.ogg"#;
+        let bin = build_encoder(hostile).expect("the chain builds");
+        assert!(
+            bin.static_pad("sink").is_some(),
+            "the microphone has nowhere to link to"
+        );
+        let sink = bin
+            .by_name("filesink0")
+            .or_else(|| {
+                bin.iterate_elements()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e.factory().is_some_and(|f| f.name() == "filesink"))
+            })
+            .expect("the file sink is in the bin");
+        assert_eq!(
+            sink.property::<Option<String>>("location").as_deref(),
+            Some(hostile),
+            "the path must survive verbatim as a property"
+        );
+    }
 
     #[test]
     fn successful_rate_retry_is_not_repeated_by_its_own_completion() {

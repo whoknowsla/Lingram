@@ -247,10 +247,17 @@ pub fn can_change_auto_delete(
 ) -> bool {
     match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => !is_saved_messages,
-        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => matches!(
-            status,
-            Some(ChatMemberStatus::Creator { .. }) | Some(ChatMemberStatus::Administrator { .. })
-        ),
+        // "Someone who may change its info", as the doc above says and as
+        // Unigram's flyout gate does — not merely someone with a badge. An
+        // administrator without `can_change_info` is refused by the server,
+        // and this project's own rule is that a control which is always
+        // refused must not exist: a user who cannot see it grey out gets a
+        // tab stop, a dialog and an error instead of an answer.
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => match status {
+            Some(ChatMemberStatus::Creator { .. }) => true,
+            Some(ChatMemberStatus::Administrator { rights, .. }) => rights.can_change_info,
+            _ => false,
+        },
     }
 }
 
@@ -307,11 +314,22 @@ mod tests {
             Some(ChatMemberStatus::OWNER),
             false
         ));
-        assert!(can_change_auto_delete(
+        // An administrator badge is not the gate; `can_change_info` is. The
+        // server refuses the rest, and a control that is always refused is
+        // worse than no control for a user who cannot see it grey out.
+        assert!(!can_change_auto_delete(
             &CHANNEL,
             Some(ChatMemberStatus::administrator(
                 ChatAdministratorRights::default()
             )),
+            false
+        ));
+        assert!(can_change_auto_delete(
+            &CHANNEL,
+            Some(ChatMemberStatus::administrator(ChatAdministratorRights {
+                can_change_info: true,
+                ..ChatAdministratorRights::default()
+            })),
             false
         ));
         assert!(!can_change_auto_delete(&ChatKind::BasicGroup, None, false));

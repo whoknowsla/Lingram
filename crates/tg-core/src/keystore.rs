@@ -1,0 +1,222 @@
+//! Where the TDLib database encryption key lives.
+//!
+//! Until this module existed, `setTdlibParameters` was answered with an empty
+//! `database_encryption_key`, which is `DbKey::empty()` inside TDLib and
+//! means **no binlog encryption**. `td.binlog` is where TDLib keeps the
+//! MTProto authorization key and the key that decrypts `db.sqlite`, so
+//! anything able to read that one file has full, immediate access to the
+//! account: no password, no login code, and two-factor authentication does
+//! not protect a session that is already established. It also yields the
+//! message database, the contact cache and — `use_secret_chats` is on —
+//! secret-chat key material.
+//!
+//! The protection was Unix mode `0600` and nothing else, which is defeated by
+//! an unencrypted backup or `rsync` of `$HOME`, cloud sync of the home
+//! directory, a resold device without full-disk encryption, a
+//! `systemd-coredump` capture, hibernation to unencrypted swap, and any other
+//! process running as the same uid — which on a desktop is every application
+//! the user runs.
+//!
+//! This is also a divergence from the reference client that the project's own
+//! rules do not allow: Unigram holds its database key in the Windows
+//! credential vault. The Linux equivalent is the Secret Service (gnome-keyring,
+//! KWallet, or a portal in a sandbox), reached here through `oo7`.
+//!
+//! **Nothing here fails a sign-in.** A machine with no secret store still
+//! runs — it reports [`Protection::Unencrypted`] and the surface says so,
+//! which is the "degrade explicitly and tell the user" half of the rule.
+//! Silently storing the key in the clear while looking encrypted would be
+//! worse than the state this replaces.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use base64::Engine as _;
+use zeroize::Zeroizing;
+
+/// Bytes of key material. TDLib accepts any length; 32 is what its own
+/// documentation and every other client use.
+const KEY_BYTES: usize = 32;
+
+/// What the user is told about the database on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Protection {
+    /// No client has reported yet.
+    #[default]
+    Unknown,
+    /// The binlog is encrypted with a key held in the platform secret store.
+    Encrypted,
+    /// It is not, and this is why. The sentence is fit to be shown as-is.
+    Unencrypted(String),
+}
+
+/// A database encryption key. Zeroized on drop and never logged; there is no
+/// `Debug`, deliberately, because `Zeroizing`'s own `Debug` delegates to the
+/// value it wraps.
+#[derive(Clone)]
+pub struct DatabaseKey(Zeroizing<Vec<u8>>);
+
+impl DatabaseKey {
+    /// 32 bytes from the operating system's CSPRNG.
+    pub fn generate() -> Result<DatabaseKey, String> {
+        let mut bytes = Zeroizing::new(vec![0u8; KEY_BYTES]);
+        getrandom::fill(&mut bytes)
+            .map_err(|e| format!("no source of randomness on this system: {e}"))?;
+        Ok(DatabaseKey(bytes))
+    }
+
+    /// The form a TDLib `bytes` field takes in JSON.
+    pub fn to_tdlib_bytes(&self) -> Zeroizing<String> {
+        Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*self.0))
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<DatabaseKey> {
+        (!bytes.is_empty()).then(|| DatabaseKey(Zeroizing::new(bytes.to_vec())))
+    }
+}
+
+/// What the secret store had to say about one account's database.
+pub enum Lookup {
+    /// A key is on record. Open the database with it.
+    Found(DatabaseKey),
+    /// Nothing on record, and the store is writable. Open with an empty key
+    /// and migrate: an existing database was created unencrypted, and a new
+    /// one has nothing to lose.
+    Absent,
+    /// There is no usable secret store. The database stays as it is.
+    Unavailable(String),
+}
+
+/// The attributes one account's key is filed under.
+///
+/// Keyed by the **database directory**, not by the account id. The key
+/// belongs to a set of files, and account ids are a registry concern: a
+/// registry rebuilt from disk can renumber, and filing the key under a number
+/// would hand it to whichever database inherited it.
+fn attributes(database_directory: &Path) -> HashMap<&'static str, String> {
+    HashMap::from([
+        ("application", "lingram".to_owned()),
+        ("purpose", "tdlib-database".to_owned()),
+        (
+            "database",
+            database_directory.to_string_lossy().into_owned(),
+        ),
+    ])
+}
+
+async fn keyring() -> Result<oo7::Keyring, String> {
+    let keyring = oo7::Keyring::new()
+        .await
+        .map_err(|e| format!("no password store is available on this system ({e})"))?;
+    keyring
+        .unlock()
+        .await
+        .map_err(|e| format!("the password store is locked ({e})"))?;
+    Ok(keyring)
+}
+
+/// Reads the key for one database directory.
+pub async fn lookup(database_directory: &Path) -> Lookup {
+    let keyring = match keyring().await {
+        Ok(keyring) => keyring,
+        Err(reason) => return Lookup::Unavailable(reason),
+    };
+    let items = match keyring.search_items(&attributes(database_directory)).await {
+        Ok(items) => items,
+        Err(e) => {
+            return Lookup::Unavailable(format!("the password store could not be read ({e})"))
+        }
+    };
+    for item in items {
+        // A locked collection answers here rather than at `unlock`.
+        let Ok(secret) = item.secret().await else {
+            continue;
+        };
+        if let Some(key) = DatabaseKey::from_bytes(secret.as_bytes()) {
+            return Lookup::Found(key);
+        }
+    }
+    Lookup::Absent
+}
+
+/// Files a key against one database directory, replacing any previous one.
+///
+/// Called **before** `setDatabaseEncryptionKey`, and that order is
+/// deliberate. A crash between the two leaves a stored key and a database
+/// that is still unencrypted, which the next start recovers from: opening
+/// with the stored key fails, the empty key is tried, and the migration runs
+/// again with the same key. The reverse order loses the key to a database
+/// that has already been re-encrypted with it, which nothing can recover.
+pub async fn remember(database_directory: &Path, key: &DatabaseKey) -> Result<(), String> {
+    let keyring = keyring().await?;
+    keyring
+        .create_item(
+            &format!(
+                "Lingram message database ({})",
+                database_directory
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "account".to_owned())
+            ),
+            &attributes(database_directory),
+            oo7::Secret::from(key.0.to_vec()),
+            true,
+        )
+        .await
+        .map_err(|e| format!("the key could not be saved to the password store ({e})"))
+}
+
+/// Drops the key for a database that has been retired. Best-effort: a key
+/// left behind protects nothing that still exists, and a database restored
+/// from a backup would want it.
+pub async fn forget(database_directory: &Path) {
+    let Ok(keyring) = keyring().await else {
+        return;
+    };
+    if let Err(e) = keyring.delete(&attributes(database_directory)).await {
+        tracing::debug!(error = %e, "could not remove a retired database key");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generated_key_is_thirty_two_random_bytes() {
+        let first = DatabaseKey::generate().expect("randomness");
+        let second = DatabaseKey::generate().expect("randomness");
+        assert_eq!(first.0.len(), KEY_BYTES);
+        assert_ne!(first.0, second.0, "two keys must not be the same");
+        assert!(first.0.iter().any(|&b| b != 0), "the key is all zeroes");
+    }
+
+    /// TDLib's `bytes` fields are base64 in JSON; a raw byte string there is
+    /// silently a different key.
+    #[test]
+    fn the_tdlib_form_is_base64_of_the_key() {
+        let key = DatabaseKey(Zeroizing::new(vec![0, 1, 2, 253, 254, 255]));
+        assert_eq!(&*key.to_tdlib_bytes(), "AAEC/f7/");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&*key.to_tdlib_bytes())
+            .expect("round trip");
+        assert_eq!(decoded, *key.0);
+    }
+
+    /// The key is filed against the files it encrypts. Account ids are
+    /// reassigned by a registry rebuilt from disk; a directory is not.
+    #[test]
+    fn keys_are_filed_by_database_directory() {
+        let one = attributes(Path::new("/home/u/.local/share/lingram/0"));
+        let two = attributes(Path::new("/home/u/.local/share/lingram/1"));
+        assert_ne!(one["database"], two["database"]);
+        assert_eq!(one["application"], "lingram");
+        assert_eq!(one["purpose"], "tdlib-database");
+    }
+
+    #[test]
+    fn an_empty_secret_is_not_a_key() {
+        assert!(DatabaseKey::from_bytes(&[]).is_none());
+        assert!(DatabaseKey::from_bytes(&[7]).is_some());
+    }
+}

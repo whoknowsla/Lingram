@@ -38,16 +38,21 @@ pub struct AccountManager {
     // the registry back, and a live `RefCell` borrow would panic.
     list_changed: RefCell<Vec<ListListener>>,
     session_replaced: RefCell<Vec<SessionListener>>,
+    account_removed: RefCell<Vec<SessionListener>>,
+    signed_out: RefCell<Vec<SignedOutListener>>,
     shutdown: RefCell<Vec<ShutdownListener>>,
 }
 
 type ListListener = Rc<dyn Fn()>;
 type SessionListener = Rc<dyn Fn(u32)>;
+type SignedOutListener = Rc<dyn Fn(AccountRecord)>;
 type ShutdownListener = Rc<dyn Fn()>;
 
 impl AccountManager {
     pub fn new(credentials: ApiCredentials, data_dir: PathBuf) -> Rc<AccountManager> {
-        std::fs::create_dir_all(&data_dir).ok();
+        if let Err(e) = tg_core::private_files::create_dir_all(&data_dir) {
+            tracing::warn!(error = %e, "could not create the data directory");
+        }
         Rc::new(AccountManager {
             credentials,
             registry: RefCell::new(Registry::load(&data_dir)),
@@ -58,6 +63,8 @@ impl AccountManager {
             shutting_down: Cell::new(false),
             list_changed: RefCell::new(Vec::new()),
             session_replaced: RefCell::new(Vec::new()),
+            account_removed: RefCell::new(Vec::new()),
+            signed_out: RefCell::new(Vec::new()),
             shutdown: RefCell::new(Vec::new()),
         })
     }
@@ -192,29 +199,72 @@ impl AccountManager {
         Some(record.id)
     }
 
-    /// Forgets an account: closes its client, deletes its database, and
-    /// hands activity to whatever remains. Returns the id now active.
+    /// Forgets an account: closes its client, retires its database, and
+    /// hands activity to whatever remains. Returns the id now active, or
+    /// `None` when the account could not safely be let go of.
     ///
-    /// The order matters — TDLib holds the database open, so the directory
-    /// can only go once the client has reported `Closed`.
+    /// The order is the whole of this function and every step of it is a
+    /// precondition for the next:
+    ///
+    /// 1. Close the TDLib client and **wait for it to say so**. The wait is
+    ///    bounded, so it can end without a confirmation — a stall or a large
+    ///    binlog flush is enough — and deleting the database then corrupts
+    ///    what a live client is still writing. An unconfirmed close keeps the
+    ///    account; the next launch finds an intact database and reconciles.
+    /// 2. Retire the directory, which renames it out of the numeric namespace
+    ///    before deleting it. A delete that fails after the record is gone
+    ///    leaves a database [`tg_core::accounts::reconcile`] *adopts* on the
+    ///    next launch, which is how a removed account came back signed in.
+    /// 3. Only then drop the record and tell the shell, which is holding a
+    ///    live surface built on the session just closed.
     pub async fn remove(self: Rc<Self>, id: u32) -> Option<u32> {
         if self.registry.borrow().len() <= 1 {
             return None;
         }
         self.closing.borrow_mut().insert(id);
         let session = self.sessions.borrow_mut().remove(&id);
-        if let Some(session) = session {
-            session.close().await;
-        }
-        let next = self.registry.borrow_mut().remove(id);
-        if let Some(next) = next {
-            self.registry.borrow().delete_directory(id);
-            self.closing.borrow_mut().remove(&id);
-            self.notify_list();
-            return Some(next);
-        }
+        let closed = match session {
+            Some(session) => session.close().await,
+            // No client was ever created for this slot, so nothing holds the
+            // database open.
+            None => true,
+        };
+        // Each registry borrow is taken and released around the awaits
+        // below: this manager runs on the GTK main thread and a listener
+        // reading the registry back would otherwise find it already borrowed.
+        let outcome = if !closed {
+            tracing::warn!(
+                account = id,
+                "TDLib did not confirm it closed; keeping the account and its database"
+            );
+            None
+        } else {
+            let directory = self.registry.borrow().directory_for(id);
+            let retired = self.registry.borrow().retire_directory(id);
+            match retired {
+                Err(e) => {
+                    tracing::warn!(
+                        account = id, error = %e,
+                        "could not retire the account database; keeping the account"
+                    );
+                    None
+                }
+                Ok(()) => {
+                    // The database is gone, so its key protects nothing.
+                    tg_core::keystore::forget(&directory).await;
+                    self.registry.borrow_mut().remove(id)
+                }
+            }
+        };
         self.closing.borrow_mut().remove(&id);
-        None
+        if outcome.is_some() {
+            // The shell still has this account's chat list, conversation and
+            // composer parented and visible, built on the `Arc<Session>` that
+            // was just closed, over a database that no longer exists.
+            self.notify_account_removed(id);
+            self.notify_list();
+        }
+        outcome
     }
 
     // -- Notifications -----------------------------------------------------
@@ -230,6 +280,26 @@ impl AccountManager {
     /// stale and must be rebuilt.
     pub fn connect_session_replaced(&self, f: impl Fn(u32) + 'static) {
         self.session_replaced.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Runs when an account has been forgotten and its database retired.
+    ///
+    /// Separate from [`AccountManager::connect_list_changed`], which only
+    /// says the menu would read differently. This one says a specific
+    /// account's `Session` is dead and every widget built on it has to go:
+    /// rebuilding the menu around a surface that is still on screen is what
+    /// left a signed-out account's conversation visible with its database
+    /// already deleted.
+    pub fn connect_account_removed(&self, f: impl Fn(u32) + 'static) {
+        self.account_removed.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Runs when TDLib reports that an account was signed out — including
+    /// from another device, which is the case with no other signal at all.
+    /// Carries the record as it was, because by the time a listener runs the
+    /// account may already be gone from the registry.
+    pub fn connect_signed_out(&self, f: impl Fn(AccountRecord) + 'static) {
+        self.signed_out.borrow_mut().push(Rc::new(f));
     }
 
     /// Registers UI/native cleanup which must run before account clients are
@@ -249,6 +319,20 @@ impl AccountManager {
         let listeners: Vec<Rc<dyn Fn(u32)>> = self.session_replaced.borrow().clone();
         for listener in listeners {
             listener(id);
+        }
+    }
+
+    fn notify_account_removed(&self, id: u32) {
+        let listeners: Vec<Rc<dyn Fn(u32)>> = self.account_removed.borrow().clone();
+        for listener in listeners {
+            listener(id);
+        }
+    }
+
+    fn notify_signed_out(&self, record: AccountRecord) {
+        let listeners: Vec<SignedOutListener> = self.signed_out.borrow().clone();
+        for listener in listeners {
+            listener(record.clone());
         }
     }
 
@@ -274,6 +358,14 @@ impl AccountManager {
                 };
                 match state {
                     AuthState::Ready => manager.cache_identity(id, &session).await,
+                    // A slot back at the phone-number page is signed out,
+                    // whatever the registry still remembers about it. TDLib's
+                    // log-out empties the database without removing the
+                    // directory, so `reconcile` keeps the record and the
+                    // account menu goes on naming the previous holder — their
+                    // display name and phone number — on a slot anybody can
+                    // now sign in to.
+                    AuthState::WaitPhoneNumber => manager.forget_identity(id),
                     AuthState::Closed => {
                         // `Closed` alone says nothing: a sign-out, a client
                         // this type is retiring and the application stopping
@@ -285,6 +377,13 @@ impl AccountManager {
                             deliberately_closing: manager.closing.borrow().contains(&id),
                             logged_out: session.logged_out(),
                         }) {
+                            // Said before the removal runs, so the record is
+                            // still there to name. A session revoked from
+                            // another device removes an account and retires
+                            // its database with no other perceivable signal.
+                            if let Some(record) = manager.record(id) {
+                                manager.notify_signed_out(record);
+                            }
                             manager.handle_signed_out(id);
                         }
                         return;
@@ -316,6 +415,22 @@ impl AccountManager {
         if changed {
             self.notify_list();
         }
+    }
+
+    /// Drops the cached name and phone number of a slot that is back at the
+    /// sign-in screen. Cheap and idempotent: the registry answers whether
+    /// anything actually changed.
+    fn forget_identity(&self, id: u32) {
+        let stale = self
+            .registry
+            .borrow()
+            .get(id)
+            .is_some_and(|record| record.is_authorized());
+        if !stale {
+            return;
+        }
+        self.registry.borrow_mut().clear_identity(id);
+        self.notify_list();
     }
 
     /// A signed-out account is forgotten — unless it is the last one, which

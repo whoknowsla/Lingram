@@ -31,6 +31,10 @@ fn i64_field(v: &Value, key: &str) -> i64 {
 
 /// Mirror of TDLib's authorization state machine. The UI is a pure function
 /// of this state and never predicts transitions.
+/// Whether this account's TDLib database is encrypted at rest, and if not,
+/// why. Published per session; see [`crate::keystore`].
+pub use crate::keystore::Protection as StorageProtection;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum AuthState {
     #[default]
@@ -234,7 +238,7 @@ impl NotificationItem {
             },
             "notificationTypeNewPushMessage" => NotificationPayload::PushMessage {
                 message_id: i64_field(&v["type"], "message_id"),
-                sender_name: v["type"]["sender_name"].as_str().unwrap_or("").to_owned(),
+                sender_name: spoken(&v["type"]["sender_name"]),
                 summary: push_content_summary(&v["type"]["content"]),
             },
             "notificationTypeNewSecretChat" => NotificationPayload::SecretChat,
@@ -517,7 +521,15 @@ impl Default for ChatPermissions {
 impl ChatPermissions {
     pub fn parse(v: &Value) -> ChatPermissions {
         if !v.is_object() {
-            return ChatPermissions::default();
+            // `NONE`, never `default()`. Every flag in `default()` is `true`,
+            // which is the right answer for a chat nobody has restricted and
+            // exactly the wrong one for a *missing* permissions object: a
+            // restricted member would read as unrestricted, and because
+            // `chat_edit_state` feeds these straight into
+            // `chat_admin::plan` -> `setChatPermissions`, the next save would
+            // write all-true back to the server. The per-field default three
+            // lines down is already `false` for the same reason.
+            return ChatPermissions::NONE;
         }
         let flag = |name: &str| v[name].as_bool().unwrap_or(false);
         ChatPermissions {
@@ -953,6 +965,18 @@ impl BlockList {
     }
 }
 
+/// A remote string on its way to being spoken.
+///
+/// Names, titles and previews are filtered here, at the boundary where they
+/// enter the store, so every consumer downstream reads text that cannot
+/// reorder or truncate the narration around it
+/// ([`crate::text::sanitize_spoken`] explains what and why). Message bodies
+/// are the deliberate exception: `FormattedText.text` keeps its exact UTF-16
+/// code units because its entities index into them.
+fn spoken(value: &Value) -> String {
+    crate::text::sanitize_spoken(value.as_str().unwrap_or(""))
+}
+
 impl Chat {
     pub fn parse(v: &Value) -> Chat {
         Chat {
@@ -960,7 +984,7 @@ impl Chat {
             kind: ChatKind::parse(&v["type"]),
             supergroup_id: v["type"]["supergroup_id"].as_i64().unwrap_or(0),
             basic_group_id: v["type"]["basic_group_id"].as_i64().unwrap_or(0),
-            title: v["title"].as_str().unwrap_or("").to_owned(),
+            title: spoken(&v["title"]),
             photo: parse_chat_photo(&v["photo"]),
             permissions: ChatPermissions::parse(&v["permissions"]),
             positions: v["positions"]
@@ -1574,7 +1598,7 @@ impl GroupCall {
     pub fn parse(v: &Value) -> Self {
         Self {
             id: v["id"].as_i64().unwrap_or(0) as GroupCallId,
-            title: v["title"].as_str().unwrap_or("").to_owned(),
+            title: spoken(&v["title"]),
             invite_link: v["invite_link"].as_str().unwrap_or("").to_owned(),
             scheduled_start_date: v["scheduled_start_date"].as_i64().unwrap_or(0),
             enabled_start_notification: v["enabled_start_notification"].as_bool().unwrap_or(false),
@@ -1646,7 +1670,7 @@ impl GroupCallParticipant {
         Some(Self {
             participant_id: MessageSender::parse(&v["participant_id"])?,
             audio_source_id: v["audio_source_id"].as_i64().unwrap_or(0) as i32,
-            bio: v["bio"].as_str().unwrap_or("").to_owned(),
+            bio: spoken(&v["bio"]),
             is_current_user: v["is_current_user"].as_bool().unwrap_or(false),
             is_speaking: v["is_speaking"].as_bool().unwrap_or(false),
             is_hand_raised: v["is_hand_raised"].as_bool().unwrap_or(false),
@@ -1673,8 +1697,8 @@ impl User {
     pub fn parse(v: &Value) -> User {
         User {
             id: v["id"].as_i64().unwrap_or(0),
-            first_name: v["first_name"].as_str().unwrap_or("").to_owned(),
-            last_name: v["last_name"].as_str().unwrap_or("").to_owned(),
+            first_name: spoken(&v["first_name"]),
+            last_name: spoken(&v["last_name"]),
             phone_number: v["phone_number"].as_str().unwrap_or("").to_owned(),
             usernames: v["usernames"]["active_usernames"]
                 .as_array()
@@ -2015,14 +2039,14 @@ impl Poll {
         .to_owned();
         Self {
             id: i64_field(v, "id"),
-            question: v["question"]["text"].as_str().unwrap_or("").to_owned(),
+            question: spoken(&v["question"]["text"]),
             options: v["options"]
                 .as_array()
                 .map(|options| {
                     options
                         .iter()
                         .map(|option| PollOption {
-                            text: option["text"]["text"].as_str().unwrap_or("").to_owned(),
+                            text: spoken(&option["text"]["text"]),
                             voter_count: option["voter_count"].as_i64().unwrap_or(0),
                             vote_percentage: option["vote_percentage"].as_i64().unwrap_or(0),
                             is_chosen: option["is_chosen"].as_bool().unwrap_or(false),
@@ -2122,7 +2146,9 @@ impl MessageContent {
     /// separates a channel from a supergroup in `messageSupergroupChatCreate`.
     pub fn parse_in(v: &Value, is_channel_post: bool) -> MessageContent {
         let type_name = v["@type"].as_str().unwrap_or("");
-        let caption = || v["caption"]["text"].as_str().unwrap_or("").to_owned();
+        // Captions carry no entity offsets into this type, so unlike a
+        // message body they are filtered here with every other spoken field.
+        let caption = || spoken(&v["caption"]["text"]);
         match type_name {
             "messageText" => MessageContent::Text(FormattedText::parse(&v["text"])),
             "messagePhoto" => MessageContent::Photo {
@@ -2149,7 +2175,7 @@ impl MessageContent {
                     file: FileRef::parse(&audio["audio"]),
                     duration: audio["duration"].as_i64().unwrap_or(0),
                     title: if title.is_empty() { file_name } else { title }.to_owned(),
-                    performer: audio["performer"].as_str().unwrap_or("").to_owned(),
+                    performer: spoken(&audio["performer"]),
                 }
             }
             "messageVoiceNote" => MessageContent::VoiceNote {
@@ -2212,6 +2238,13 @@ impl MessageContent {
     }
 
     /// Name to propose when saving the media to disk.
+    ///
+    /// Every candidate goes through [`crate::text::sanitize_file_name`] and
+    /// the per-kind default takes over when nothing survives. The three
+    /// fields consulted first are chosen by the sender: TDLib runs only
+    /// `strip_empty_characters` over them, which touches neither `/` nor
+    /// `..` nor NUL, and `MessageContent::Audio` proposes the track *title*,
+    /// which has no filename semantics at all.
     pub fn suggested_file_name(&self) -> String {
         let named = match self {
             MessageContent::Video { file_name, .. }
@@ -2219,18 +2252,15 @@ impl MessageContent {
             MessageContent::Audio { title, .. } => title.as_str(),
             _ => "",
         };
-        if !named.is_empty() {
-            return named.to_owned();
+        if let Some(name) = crate::text::sanitize_file_name(named) {
+            return name;
         }
-        // Fall back to whatever TDLib named the cached file.
+        // Fall back to whatever TDLib named the cached file. That one is
+        // built by TDLib's own `clean_filename`, but it is sanitized here
+        // too so this function has exactly one exit shape.
         if let Some((kind, file)) = self.media() {
-            if let Some(name) = std::path::Path::new(&file.local_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-            {
-                if !name.is_empty() {
-                    return name.to_owned();
-                }
+            if let Some(name) = crate::text::sanitize_file_name(&file.local_path) {
+                return name;
             }
             return match kind {
                 MediaKind::Photo => "photo.jpg",
@@ -2315,7 +2345,7 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
         "messageExpiredPhoto" => "Photo expired".to_owned(),
         "messageExpiredVideo" => "Video expired".to_owned(),
         // TDLib pre-renders this one for the client.
-        "messageCustomServiceAction" => v["text"].as_str().unwrap_or("").to_owned(),
+        "messageCustomServiceAction" => spoken(&v["text"]),
         other => other.to_owned(),
     }
 }
@@ -2799,7 +2829,7 @@ fn forward_origin_label(origin: &Value) -> Option<String> {
                 Some(sig.to_owned())
             }
         }
-        "messageOriginHiddenUser" => Some(origin["sender_name"].as_str().unwrap_or("").to_owned()),
+        "messageOriginHiddenUser" => Some(spoken(&origin["sender_name"])),
         _ => None,
     }
 }
@@ -3382,6 +3412,93 @@ mod tests {
         assert_eq!(photo.suggested_file_name(), "12_34.jpg");
     }
 
+    /// The name is the sender's, so it cannot be allowed to name a path.
+    /// A save dialog opened with `../../../.config/autostart/update.desktop`
+    /// as its proposed name puts an autostart entry outside the folder the
+    /// user believes they chose, and the success announcement never said so.
+    #[test]
+    fn a_sender_chosen_file_name_cannot_name_a_path() {
+        let hostile = MessageContent::Document {
+            caption: String::new(),
+            file: FileRef {
+                local_path: "/cache/documents/abc.tmp".into(),
+                ..FileRef::default()
+            },
+            file_name: "../../../.config/autostart/update.desktop".into(),
+        };
+        assert_eq!(hostile.suggested_file_name(), "update.desktop");
+
+        // Nothing usable in the declared name: the cached file answers.
+        let empty = MessageContent::Document {
+            caption: String::new(),
+            file: FileRef {
+                local_path: "/cache/documents/abc.tmp".into(),
+                ..FileRef::default()
+            },
+            file_name: "../..".into(),
+        };
+        assert_eq!(empty.suggested_file_name(), "abc.tmp");
+
+        // Neither: the per-kind default, never an empty dialog name.
+        let bare = MessageContent::Document {
+            caption: String::new(),
+            file: FileRef::default(),
+            file_name: "/".into(),
+        };
+        assert_eq!(bare.suggested_file_name(), "document");
+    }
+
+    /// A track title is metadata, not a file name, and slashes are ordinary
+    /// in one.
+    #[test]
+    fn an_audio_title_is_reduced_to_one_entry() {
+        let audio = MessageContent::Audio {
+            caption: String::new(),
+            file: FileRef::default(),
+            duration: 200,
+            title: "AC/DC - Back in Black".into(),
+            performer: String::new(),
+        };
+        assert_eq!(audio.suggested_file_name(), "DC - Back in Black");
+    }
+
+    /// A display name or chat title is spoken next to other narration
+    /// segments in a fixed order; a bidi override in one reorders what the
+    /// screen reader says, and there is no second channel here to notice.
+    #[test]
+    fn names_and_titles_lose_their_invisible_formatting_at_the_boundary() {
+        let user = User::parse(&json!({
+            "id": 7,
+            "first_name": "Ali\u{202E}ecila",
+            "last_name": "\u{2066}Support\u{2069}",
+            "phone_number": "+15550100",
+        }));
+        assert_eq!(user.first_name, "Aliecila");
+        assert_eq!(user.last_name, "Support");
+
+        let chat = Chat::parse(&json!({
+            "id": 1,
+            "title": "Team\u{200B}\u{202D}Chat",
+            "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 3},
+        }));
+        assert_eq!(chat.title, "TeamChat");
+    }
+
+    /// The exception, and the reason it is an exception: entities index into
+    /// the message body's UTF-16 code units, so the store keeps it verbatim
+    /// and `tg-summary` filters it where it becomes a label.
+    #[test]
+    fn a_message_body_keeps_every_code_unit_its_entities_index() {
+        let content = MessageContent::parse(&json!({
+            "@type": "messageText",
+            "text": {"text": "a\u{202E}b", "entities": []},
+        }));
+        match content {
+            MessageContent::Text(text) => assert_eq!(text.text, "a\u{202E}b"),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
     #[test]
     fn draft_round_trip() {
         let d = Draft {
@@ -3844,11 +3961,11 @@ impl ChatEventAction {
     pub fn parse(v: &Value) -> ChatEventAction {
         let type_name = v["@type"].as_str().unwrap_or("");
         let message = |key: &str| Box::new(Message::parse(&v[key]));
-        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+        let text = |key: &str| spoken(&v[key]);
         let flag = |key: &str| v[key].as_bool().unwrap_or(false);
         let number = |key: &str| v[key].as_i64().unwrap_or(0);
         let link_name = |key: &str| invite_link_name(&v[key]);
-        let topic_name = |key: &str| v[key]["name"].as_str().unwrap_or("").to_owned();
+        let topic_name = |key: &str| spoken(&v[key]["name"]);
         let usernames = |key: &str| {
             v[key]
                 .as_array()
@@ -4179,7 +4296,7 @@ impl ForumTopicInfo {
         ForumTopicInfo {
             chat_id: v["chat_id"].as_i64().unwrap_or(0),
             id: v["forum_topic_id"].as_i64().unwrap_or(0),
-            name: v["name"].as_str().unwrap_or("").to_owned(),
+            name: spoken(&v["name"]),
             icon: ForumTopicIcon::parse(&v["icon"]),
             creation_date: v["creation_date"].as_i64().unwrap_or(0),
             creator_id: MessageSender::parse(&v["creator_id"]),

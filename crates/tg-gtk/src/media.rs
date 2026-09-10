@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use adw::prelude::{AlertDialogExt as _, AlertDialogExtManual as _};
 use gstreamer as gst;
 use gtk::gio;
 use gtk::prelude::*;
@@ -182,7 +183,7 @@ pub fn open(
                 playback_speed,
                 prefers_mpv_audio(kind),
             ),
-            MediaKind::Document => open_externally(path, &announcer),
+            MediaKind::Document => open_externally(Some(&parent), path, &announcer),
         }
     });
 }
@@ -526,10 +527,59 @@ fn abort_profile_file_task(state: &Rc<ProfilePhotoViewer>) {
 /// Hands the file to whatever the desktop registered for it. This is the
 /// document path, the "Open in media player" button, and the fallback when
 /// GStreamer has no decoder for the format.
-pub fn open_externally(path: &str, announcer: &Announcer) {
+///
+/// A file the desktop would *run* rather than read is confirmed first
+/// (`tg_core::launch::file_risk`), and `parent` is what makes that possible:
+/// where there is no window to hang a dialog off — a playback fallback deep
+/// inside a player — the risky file is refused instead, which is the same
+/// "refuse rather than warn" shape `attach.rs` uses. Handing it over anyway
+/// with a spoken warning would be a warning nobody hears: the confirmation
+/// this replaces was `Chatter`, which is silent at the default verbosity.
+pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Announcer) {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned());
+    match tg_core::launch::file_risk(&name) {
+        None => launch_file(path, announcer),
+        Some(risk) => {
+            let Some(parent) = parent.cloned() else {
+                announcer.announce(Class::Urgent, &tg_summary::open_risky_file_refusal(&name));
+                return;
+            };
+            let path = path.to_owned();
+            let announcer = announcer.clone();
+            glib::spawn_future_local(async move {
+                let dialog = adw::AlertDialog::new(
+                    Some(&tg_summary::open_risky_file_question(&name, risk)),
+                    Some(&tg_summary::open_risky_file_detail(risk)),
+                );
+                dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
+                // Cancel is the default and the close response: the user got
+                // here expecting a document to be read to them.
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
+                if dialog.choose_future(Some(&parent)).await == "open" {
+                    launch_file(&path, &announcer);
+                } else {
+                    announcer.announce(Class::Info, "Not opened");
+                }
+            });
+        }
+    }
+}
+
+/// The launch itself, once the policy has allowed it.
+///
+/// Announced at `Info`, not `Chatter`: something outside Lingram is now
+/// running with this user's privileges, and `Chatter` is silent at the
+/// default verbosity tier, so the old confirmation gave no signal at all
+/// under normal settings.
+fn launch_file(path: &str, announcer: &Announcer) {
     let uri = gio::File::for_path(path).uri();
     match gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
-        Ok(()) => announcer.announce(Class::Chatter, "Opened in your default application"),
+        Ok(()) => announcer.announce(Class::Info, "Opened in your default application"),
         Err(e) => {
             tracing::warn!(error = %e, "launching the default application failed");
             announcer.announce(
@@ -584,16 +634,13 @@ pub fn save(
             return;
         };
         match std::fs::copy(&source, &destination) {
-            Ok(_) => announcer.announce(
-                Class::Info,
-                &format!(
-                    "Saved as {}",
-                    destination
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ),
-            ),
+            // The whole path, not the basename. A sighted user reads the
+            // folder off the dialog they just confirmed; here the
+            // announcement is the only account of where the file went, and
+            // the proposed name came from the sender.
+            Ok(_) => {
+                announcer.announce(Class::Info, &format!("Saved as {}", destination.display()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "saving media failed");
                 announcer.announce(Class::Urgent, &format!("Could not save the file: {e}"));
@@ -787,7 +834,7 @@ impl PlayerCore {
         self.set_state(PlayerState::Idle);
         self.announcer.announce(Class::Urgent, message);
         if !self.opened_externally.replace(true) {
-            open_externally(&self.path, &self.announcer);
+            open_externally(None, &self.path, &self.announcer);
         }
     }
 }
@@ -1934,7 +1981,7 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     let announcer = announcer.clone();
     let window = window.clone();
     button.connect_clicked(move |_| {
-        open_externally(&path, &announcer);
+        open_externally(Some(&window), &path, &announcer);
         window.close();
     });
     button

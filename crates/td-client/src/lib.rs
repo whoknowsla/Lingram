@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::{Zeroize, Zeroizing};
 
 /// A TDLib API error, returned as a value (never panics across the binding).
 #[derive(Debug, Clone, thiserror::Error)]
@@ -248,6 +249,59 @@ impl TdHandle {
         into_result(response)
     }
 
+    /// [`TdHandle::send_raw`] for a request carrying a password, a recovery
+    /// code or a card field.
+    ///
+    /// Identical on the wire; the difference is what is left in memory
+    /// afterwards. The ordinary path produces three unzeroized heap
+    /// allocations that outlive the call - the `Value`'s own `String`,
+    /// `serde_json::to_vec`'s buffer, and `CString`'s copy of that - and a
+    /// freed allocation keeps its bytes until something reuses them, which
+    /// puts the plaintext within reach of a `systemd-coredump` capture or of
+    /// unencrypted swap after hibernation. `Zeroizing<String>` at the call
+    /// site is correct as far as it goes, and it stops here, at the
+    /// serialization boundary.
+    ///
+    /// So: the buffer is `Zeroizing`, the terminator is appended to it rather
+    /// than copied into a second allocation by `CString`, and the request is
+    /// taken **by value** so every string inside it can be wiped before it
+    /// drops. TDLib parses the payload during `td_send`, so it does not have
+    /// to outlive the call.
+    pub async fn send_secret(&self, mut request: Value) -> TdResult<Value> {
+        let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
+        let obj = request
+            .as_object_mut()
+            .expect("TDLib request must be a JSON object");
+        obj.insert("@extra".into(), Value::from(extra));
+
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .responses
+            .lock()
+            .expect("responses lock poisoned")
+            .insert(extra, tx);
+
+        // Only the type, as everywhere else - never the payload.
+        tracing::trace!(
+            request = request["@type"].as_str().unwrap_or("?"),
+            extra,
+            "td_send (secret)"
+        );
+        let mut payload =
+            Zeroizing::new(serde_json::to_vec(&request).expect("serializable request"));
+        zeroize_strings(&mut request);
+        drop(request);
+        // `serde_json` escapes an embedded NUL as an escape sequence rather
+        // than a raw byte, so these bytes contain none and the one pushed
+        // here is the only terminator.
+        payload.push(0);
+        unsafe { ffi::td_send(self.client_id, payload.as_ptr().cast()) };
+        drop(payload);
+
+        let response = rx.await.map_err(|_| TdError::ClientClosed)?;
+        into_result(response)
+    }
+
     /// Typed send: serializes `f`, decodes the response as `F::Output`.
     pub async fn send<F: TdFunction>(&self, f: F) -> TdResult<F::Output> {
         let request = serde_json::to_value(&f).expect("serializable function");
@@ -265,6 +319,20 @@ impl TdHandle {
                 tracing::warn!(request = %ty, error = %e, "detached TDLib request failed");
             }
         });
+    }
+}
+
+/// Overwrites every string inside a JSON value in place.
+///
+/// `serde_json::Value` hands out no way to wipe its `String`s, so this walks
+/// the tree. Keys are left alone: they are TDLib field names, all of them
+/// compile-time constants at the call sites this serves.
+fn zeroize_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_strings),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| zeroize_strings(v)),
+        _ => {}
     }
 }
 

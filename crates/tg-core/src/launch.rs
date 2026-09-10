@@ -1,0 +1,254 @@
+//! What this client is willing to hand to the desktop, and what it asks
+//! about first.
+//!
+//! Two surfaces, one rule: a file or a URI chosen by a stranger must not
+//! reach `gio` unexamined. Unigram can be unguarded here because the UWP
+//! `Launcher` API refuses executable types *itself*
+//! (`Telegram/Services/StorageService.cs:165`); `gio::AppInfo::
+//! launch_default_for_uri` and `gtk::UriLauncher` refuse nothing, so the
+//! platform guarantee the reference client leans on does not exist here and
+//! the rule has to be ported rather than inherited.
+//!
+//! It matters more than in a sighted client. Enter on a document downloads it
+//! and launches the desktop's handler for whatever extension the sender
+//! chose; the only feedback was a `Chatter`-class "Opened in your default
+//! application", and `Chatter` is silent at the default verbosity tier. A
+//! user who expected a document to be read to them had no signal at all that
+//! something ran.
+
+/// Why a file is not opened without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRisk {
+    /// The desktop would run it: a script, a binary, an installer, or a
+    /// `.desktop` entry — which is also the shape of the autostart attack a
+    /// crafted file name aims at.
+    Executable,
+    /// The browser would open it with a `file://` origin, from which a page
+    /// can read local files and reveal the reader's address.
+    LocalWebPage,
+}
+
+/// Extensions the desktop executes, or hands to an interpreter that does.
+///
+/// Ported from tdesktop's `Data::IsExecutableName`
+/// (`data/data_document_resolver.cpp`), which is the same decision on the
+/// same platform. Its Linux list is extended with the interpreted-script and
+/// Windows-executable extensions, because a `.py` runs here through its
+/// shebang handler and a `.exe` runs through Wine where that is installed —
+/// tdesktop only omits them because it applies a per-platform list.
+const EXECUTABLE: &[&str] = &[
+    "action", "apk", "app", "appimage", "bat", "bin", "cmd", "com", "command", "cpl", "csh", "deb",
+    "desktop", "exe", "hta", "jar", "js", "jse", "ksh", "lnk", "msc", "msi", "msp", "out", "pet",
+    "php", "pif", "pkg", "pl", "ps1", "pup", "py", "pyc", "pyw", "rb", "reg", "rpm", "run", "scf",
+    "scpt", "scr", "sct", "sh", "shar", "slp", "url", "vb", "vbe", "vbs", "workflow", "wsf", "wsh",
+    "zsh",
+];
+
+/// Extensions a browser opens as a page from a local origin.
+///
+/// tdesktop keeps this as a separate list (`IsIpRevealingName`) and so does
+/// this client: the risk is different and so is the sentence the user hears.
+const LOCAL_WEB_PAGE: &[&str] = &[
+    "htm",
+    "html",
+    "mht",
+    "mhtml",
+    "shtml",
+    "svg",
+    "webarchive",
+    "xhtm",
+    "xhtml",
+];
+
+/// Whether opening this file should be confirmed first, and why.
+///
+/// The name is matched, not the content type: the content type the desktop
+/// resolves comes from the extension anyway, and the extension is the part
+/// the sender chose.
+pub fn file_risk(name: &str) -> Option<FileRisk> {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.trim().to_ascii_lowercase())?;
+    if extension.is_empty() {
+        return None;
+    }
+    if EXECUTABLE.contains(&extension.as_str()) {
+        return Some(FileRisk::Executable);
+    }
+    if LOCAL_WEB_PAGE.contains(&extension.as_str()) {
+        return Some(FileRisk::LocalWebPage);
+    }
+    None
+}
+
+/// What to do with a URI a message wants opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UriPolicy {
+    /// Hand it to the desktop as it stands.
+    Open(String),
+    /// Ask first, naming the whole URI. The scheme is not one this client
+    /// vouches for, and the label the user read may say nothing about it.
+    Confirm(String),
+}
+
+/// Schemes this client hands over without asking.
+///
+/// Deliberately short. `http`/`https` are what a link in a message is for;
+/// `mailto` and `tel` are what the e-mail and phone-number entities build
+/// themselves, so they are this client's own strings rather than a sender's.
+const ALLOWED_SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
+
+/// Classifies a URI before it reaches `gtk::UriLauncher`.
+///
+/// The gap this closes is specific. TDLib validates `textEntityTypeTextUrl`
+/// — `LinkManager::check_link` reaches `parse_url`, which rejects everything
+/// but `http`/`https` and its own host-restricted `tg:`/`ton:` — but
+/// `textEntityTypeUrl` carries only an offset and a length, and *the URL is
+/// the message text*. Nothing re-checks its content on the server-supplied
+/// path, so the safety of the link surface rested entirely on a Telegram
+/// *server* behaviour this repository never asserts. TDLib's own detector
+/// also accepts `ftp`, so a non-web URI reaching gvfs is reachable by design
+/// rather than by exploit.
+///
+/// A bare host with no scheme is a shape TDLib's detector really does
+/// produce (`example.com` with no `https://`), and it is read as `https`
+/// rather than refused — every Telegram client treats it that way, and
+/// leaving it schemeless would hand `gio` something it resolves as a path.
+pub fn uri_policy(uri: &str) -> UriPolicy {
+    let trimmed = uri.trim();
+    match scheme_of(trimmed) {
+        Some(scheme) if ALLOWED_SCHEMES.contains(&scheme.as_str()) => {
+            UriPolicy::Open(trimmed.to_owned())
+        }
+        Some(_) => UriPolicy::Confirm(trimmed.to_owned()),
+        // No scheme at all: a bare host from TDLib's URL detector.
+        None => UriPolicy::Open(format!("https://{trimmed}")),
+    }
+}
+
+/// The scheme of `uri`, lowercased, or `None` when it has none.
+///
+/// Parsed by hand rather than by string search, because the point is to
+/// answer the same question `gio` will: RFC 3986 says a scheme is a letter
+/// followed by letters, digits, `+`, `-` or `.`, terminated by `:`. A `:`
+/// that appears after a `/`, `?` or `#` is inside a path or a query and is
+/// not a scheme at all.
+fn scheme_of(uri: &str) -> Option<String> {
+    let mut chars = uri.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    for (index, c) in chars {
+        match c {
+            ':' => return Some(uri[..index].to_ascii_lowercase()),
+            c if c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.' => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_documents_open_without_a_question() {
+        for name in ["report.pdf", "notes.txt", "photo.jpg", "archive.zip"] {
+            assert_eq!(file_risk(name), None, "{name}");
+        }
+        // No extension at all is not a reason to ask: the desktop has
+        // nothing to resolve a handler from either.
+        assert_eq!(file_risk("README"), None);
+        assert_eq!(file_risk("trailing."), None);
+    }
+
+    /// The attack the confirmation exists for: a file whose handler runs it.
+    #[test]
+    fn executables_and_scripts_are_confirmed() {
+        for name in [
+            "update.desktop",
+            "invoice.jar",
+            "notes.py",
+            "setup.exe",
+            "installer.msi",
+            "start.sh",
+            "tool.AppImage",
+            "app.run",
+            "script.PL",
+        ] {
+            assert_eq!(file_risk(name), Some(FileRisk::Executable), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_pages_are_confirmed_for_their_own_reason() {
+        for name in ["invoice.html", "page.htm", "drawing.svg"] {
+            assert_eq!(file_risk(name), Some(FileRisk::LocalWebPage), "{name}");
+        }
+    }
+
+    #[test]
+    fn web_mail_and_phone_go_straight_to_the_desktop() {
+        assert_eq!(
+            uri_policy("https://example.com/a?b#c"),
+            UriPolicy::Open("https://example.com/a?b#c".to_owned())
+        );
+        assert_eq!(
+            uri_policy("HTTP://example.com"),
+            UriPolicy::Open("HTTP://example.com".to_owned())
+        );
+        assert_eq!(
+            uri_policy("mailto:a@b.co"),
+            UriPolicy::Open("mailto:a@b.co".to_owned())
+        );
+        assert_eq!(
+            uri_policy("tel:+15550100"),
+            UriPolicy::Open("tel:+15550100".to_owned())
+        );
+    }
+
+    /// `textEntityTypeUrl` is the message text itself and TDLib never
+    /// re-checks it, so anything here is a scheme a sender picked.
+    #[test]
+    fn every_other_scheme_is_confirmed_first() {
+        for uri in [
+            "file:///etc/passwd",
+            "smb://attacker.example/share",
+            "nfs://attacker.example/export",
+            "javascript:alert(1)",
+            "ftp://files.example/x",
+            "zoommtg://start",
+            "data:text/html,<script>",
+        ] {
+            assert_eq!(uri_policy(uri), UriPolicy::Confirm(uri.to_owned()), "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_bare_host_is_read_as_https() {
+        assert_eq!(
+            uri_policy("example.com/page"),
+            UriPolicy::Open("https://example.com/page".to_owned())
+        );
+        // A colon inside a path is not a scheme.
+        assert_eq!(
+            uri_policy("example.com/a:b"),
+            UriPolicy::Open("https://example.com/a:b".to_owned())
+        );
+    }
+
+    #[test]
+    fn scheme_parsing_follows_the_uri_grammar() {
+        assert_eq!(scheme_of("https://x"), Some("https".to_owned()));
+        assert_eq!(
+            scheme_of("view-source:https://x"),
+            Some("view-source".to_owned())
+        );
+        assert_eq!(scheme_of("1abc:x"), None);
+        assert_eq!(scheme_of("no-colon-here"), None);
+        assert_eq!(scheme_of("path/to:file"), None);
+        assert_eq!(scheme_of(""), None);
+    }
+}

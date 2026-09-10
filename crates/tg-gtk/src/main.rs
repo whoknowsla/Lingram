@@ -22,6 +22,7 @@ mod chat_search;
 mod chat_view;
 mod emoji;
 mod event_log;
+mod ffi;
 mod focus;
 mod forward;
 mod group_calls;
@@ -75,8 +76,19 @@ fn main() -> glib::ExitCode {
         }
     };
 
-    let base = data_dir();
-    std::fs::create_dir_all(&base).ok();
+    let base = match data_dir() {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("lingram: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    // Owner-only: this directory holds every account's message database and
+    // the registry naming who is signed in, phone numbers included.
+    if let Err(e) = tg_core::private_files::create_dir_all(&base) {
+        eprintln!("lingram: cannot create {}: {e}", base.display());
+        return glib::ExitCode::FAILURE;
+    }
     // TDLib file log configured before any client exists (Unigram order);
     // verbosity 1 = errors only, no payloads or credentials.
     tg_core::td_init_logging(base.join("tdlib.log").to_string_lossy().as_ref(), 1);
@@ -84,10 +96,12 @@ fn main() -> glib::ExitCode {
     // Accounts are discovered from disk here, but their TDLib clients are
     // only created once the GTK main context is running: each session installs
     // a `spawn_future_local` watcher.
+    let base_for_prefs = base.clone();
     let accounts = accounts::AccountManager::new(credentials, base);
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     let shutdown_accounts = Rc::clone(&accounts);
+    let prefs_dir = base_for_prefs;
     app.connect_activate(move |app| {
         // A second launch of an already-running Lingram activates the primary
         // instance instead of starting its own. Building another window there
@@ -102,7 +116,7 @@ fn main() -> glib::ExitCode {
         }
         // Preferences are per-process, loaded once the GTK main context
         // exists so listeners can touch widgets.
-        let prefs = prefs::Prefs::load(data_dir());
+        let prefs = prefs::Prefs::load(prefs_dir.clone());
         accounts.start();
         app::build_window(app, &accounts, &prefs);
     });

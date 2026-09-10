@@ -121,6 +121,7 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
 
     install_account_actions(&shell);
     install_notification_action(&shell);
+    notifications::probe_body_format();
     shell.sync_notification_watchers();
 
     // A replaced session (the sign-out of a single-account install starts a
@@ -137,6 +138,42 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
             if shell.showing.get() == Some(id) {
                 shell.showing.set(None);
                 shell.show(id);
+            }
+        });
+    }
+    // A forgotten account's surface is built on a closed `Arc<Session>` over
+    // a database that has just been retired. Rebuilding the menus around it
+    // is not enough: without this the chat list, open conversation, history
+    // and composer of an account that no longer exists stayed on screen and
+    // visible, with the account radio pointing somewhere else — which is the
+    // exact state "sign out" exists to prevent.
+    {
+        let shell = Rc::downgrade(&shell);
+        accounts.connect_account_removed(move |id| {
+            let Some(shell) = shell.upgrade() else {
+                return;
+            };
+            shell.discard_view(id);
+            shell.stop_notification_watcher(id);
+            if shell.showing.get() == Some(id) {
+                // `showing` deliberately still names the removed account:
+                // that is what makes `show` treat this as a switch and say
+                // where the user has landed. It is stale, and `show` knows
+                // a `showing` with no view is stale.
+                shell.show(shell.accounts.active());
+            }
+        });
+    }
+    // A session revoked from another device is a security-relevant event
+    // with no other perceivable signal here.
+    {
+        let shell = Rc::downgrade(&shell);
+        accounts.connect_signed_out(move |record| {
+            if let Some(shell) = shell.upgrade() {
+                shell.announcer.announce(
+                    Class::Urgent,
+                    &tg_summary::account_signed_out_announcement(&record),
+                );
             }
         });
     }
@@ -193,7 +230,47 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     }
 
     shell.show(accounts.active());
+    warn_once_if_storage_is_unprotected(&shell);
     window.present();
+}
+
+/// Says once, at start-up, when the message database could not be encrypted.
+///
+/// The answer is settled asynchronously — the key comes from the platform
+/// secret store, which may need unlocking — so this waits for it rather than
+/// reading a value that is still `Unknown`. Once per process and only for the
+/// account on screen: four accounts on a machine with no password store have
+/// one problem, not four, and a background account must not speak.
+fn warn_once_if_storage_is_unprotected(shell: &Rc<Shell>) {
+    thread_local! {
+        static SAID: Cell<bool> = const { Cell::new(false) };
+    }
+    let Some(session) = shell.accounts.session(shell.accounts.active()) else {
+        return;
+    };
+    let announcer = shell.announcer.clone();
+    glib::spawn_future_local(async move {
+        let mut protection = session.storage_protection();
+        loop {
+            let state = protection.borrow_and_update().clone();
+            match state {
+                tg_core::types::StorageProtection::Unknown => {}
+                tg_core::types::StorageProtection::Encrypted => return,
+                tg_core::types::StorageProtection::Unencrypted(reason) => {
+                    if !SAID.with(|said| said.replace(true)) {
+                        announcer.announce(
+                            Class::Urgent,
+                            &tg_summary::storage_unprotected_announcement(&reason),
+                        );
+                    }
+                    return;
+                }
+            }
+            if protection.changed().await.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// The two genuinely global actions. They live on the window because there is
@@ -246,6 +323,16 @@ fn install_notification_action(shell: &Rc<Shell>) {
             let Some(shell) = shell.upgrade() else {
                 return;
             };
+            // This action is exported on the session bus, so the parameter is
+            // not necessarily one of ours: it is only an activation if it
+            // names a notification this process actually published.
+            if !notifications::was_published((account_id, chat_id, _message_id)) {
+                tracing::warn!(
+                    account = account_id,
+                    "ignoring an open-notification activation this application did not send"
+                );
+                return;
+            }
             shell.switch(account_id);
             if let Some(view) = shell.view(account_id) {
                 (view.open_chat)(chat_id);
@@ -273,7 +360,13 @@ impl Shell {
     /// account with no spoken confirmation is invisible to this app's user.
     fn show(self: &Rc<Self>, id: u32) {
         let previous = self.showing.get();
-        if previous == Some(id) {
+        // `showing` names the account whose surface is parented and visible.
+        // When that surface has been discarded the name outlives the thing,
+        // and returning early here leaves the stack showing whatever child
+        // happens to be left — or, once an id is reused, silently re-presents
+        // a removed account's cached surface as the new empty slot.
+        let showing_is_live = previous.is_some_and(|id| self.views.borrow().contains_key(&id));
+        if previous == Some(id) && showing_is_live {
             return;
         }
         let Some(session) = self.accounts.session(id) else {
@@ -376,6 +469,14 @@ impl Shell {
             if !self.notification_tasks.borrow().contains_key(&id) {
                 self.start_notification_watcher(id);
             }
+        }
+    }
+
+    /// Stops one account's notification watcher. Its `Arc<Session>` is dead
+    /// and its database gone, so the task can only ever fail from here.
+    fn stop_notification_watcher(&self, id: u32) {
+        if let Some(task) = self.notification_tasks.borrow_mut().remove(&id) {
+            task.abort();
         }
     }
 

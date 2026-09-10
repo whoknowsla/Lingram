@@ -1039,7 +1039,32 @@ struct CallbackContext {
 
 /// Owns the userdata pointer registered with NTgCalls. It is constructed on
 /// the media worker (so a failed thread spawn simply drops the original Box)
-/// and is dropped only after `run_*_engine` has destroyed the native instance.
+/// and outlives `run_*_engine`'s destruction of the native instance.
+///
+/// **The allocation is deliberately never freed.** The Rust-side ordering is
+/// correct and careful — this guard is constructed before the engine loop is
+/// entered, so it outlives `InstanceGuard`'s `ntg_destroy`, and `ntg_destroy`
+/// is fully synchronous in the pinned build. What that ordering cannot
+/// establish is whether `NTgCalls::~NTgCalls()` **joins** every WebRTC and
+/// media thread able to enter `frame_callback`, `connection_callback`,
+/// `signaling_callback` or `remote_source_callback`. If one of them is in
+/// flight when the destructor returns, freeing here is a use-after-free on a
+/// media thread — the callbacks dereference this very pointer — and it would
+/// land in a foreign thread's stack trace with nothing pointing back here.
+///
+/// The ntgcalls 2.2.5 source says it does not. `~NTgCalls`,
+/// `CallInterface::stop` and `StreamManager::close` each *assign `nullptr`*
+/// to their callbacks under a mutex, and none joins the threads that invoke
+/// them. `framesCallback` is called straight from the media thread with no
+/// lock at all — the C build's `THREAD_SAFE` is an empty scope — so nothing
+/// orders an in-flight callback before the destructor returns. Calling
+/// `ntg_stop` first, as both engines do, closes the connection before the
+/// instance goes, which narrows the window but was not written as a fence.
+///
+/// The cost of not freeing is one `CallbackContext` per call: two handles,
+/// tens of bytes, bounded by how many calls a session makes. That is the
+/// cheaper side of the trade by a wide margin, and it is the fix rather than
+/// a stopgap.
 struct CallbackGuard(*mut CallbackContext);
 
 impl CallbackGuard {
@@ -1049,14 +1074,6 @@ impl CallbackGuard {
 
     fn as_ptr(&self) -> *mut CallbackContext {
         self.0
-    }
-}
-
-impl Drop for CallbackGuard {
-    fn drop(&mut self) {
-        // SAFETY: new is the sole constructor and transfers exactly one Box
-        // into this guard. The pointer is never reclaimed anywhere else.
-        unsafe { drop(Box::from_raw(self.0)) };
     }
 }
 
@@ -1562,28 +1579,74 @@ fn c_string(value: &str) -> Result<CString, String> {
     CString::new(value).map_err(|_| "A media device or server name contains a NUL byte".into())
 }
 
+/// How long a native engine operation may take before it is reported as
+/// failed rather than waited on. See [`wait_async`].
+const ASYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 unsafe extern "C" fn async_callback(user_data: *mut c_void) {
-    let sender = Box::from_raw(user_data.cast::<mpsc::Sender<()>>());
-    let _ = sender.send(());
+    crate::ffi::guard("async_callback", (), || {
+        let sender = Box::from_raw(user_data.cast::<mpsc::Sender<()>>());
+        let _ = sender.send(());
+    });
 }
 
+/// Runs one NTgCalls operation and waits for its promise.
+///
+/// The wait is **bounded**, and everything the engine can still write to is
+/// heap-allocated because of it. This is reached from `Engine::drop` and
+/// `GroupEngine::drop`, which run on the GTK main thread: a promise NTgCalls
+/// never resolves used to park the worker forever and freeze the window,
+/// which is the one outcome this project's "announce failure, never hang"
+/// posture does not allow.
+///
+/// Giving up on a wait is not the same as the operation being over, and that
+/// is what shapes the allocation. NTgCalls holds `user_data`, `error_code`
+/// and `error_message` for as long as the operation is outstanding, so if
+/// they were stack locals a late promise would write through them after this
+/// frame had gone — trading a frozen window for corrupted stack, which is
+/// worse. They are boxed instead, and a timeout leaks all three deliberately:
+/// three small allocations, once, on a path that is already reporting the
+/// engine as broken.
 unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let user_data = Box::into_raw(Box::new(tx));
-    let mut error_code = -4;
-    let mut error_message: *mut c_char = ptr::null_mut();
+    let error_code = Box::into_raw(Box::new(-4 as c_int));
+    let error_message = Box::into_raw(Box::new(ptr::null_mut::<c_char>()));
+    // Reclaims all three. Only ever called once the engine can no longer
+    // write through them.
+    let reclaim = |code: *mut c_int, message: *mut *mut c_char| {
+        let code = *Box::from_raw(code);
+        let message = *Box::from_raw(message);
+        (code, message)
+    };
+
     let immediate = invoke(NtgAsync {
         user_data: user_data.cast(),
-        error_code: &mut error_code,
-        error_message: &mut error_message,
+        error_code,
+        error_message,
         promise: async_callback,
     });
     if immediate != 0 {
+        // A non-zero return means the operation never started, so nothing
+        // will be written and nothing will call the promise.
         drop(Box::from_raw(user_data));
+        reclaim(error_code, error_message);
         return Err(format!("Native call engine error {immediate}"));
     }
-    rx.recv()
-        .map_err(|_| "The native call engine ended an operation unexpectedly".to_owned())?;
+    match rx.recv_timeout(ASYNC_TIMEOUT) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // The operation is still outstanding: the sender inside NTgCalls
+            // owns `user_data`, and the engine may still write both
+            // out-parameters. Everything stays allocated.
+            return Err("The native call engine did not answer in time".to_owned());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("The native call engine ended an operation unexpectedly".to_owned());
+        }
+    }
+    // The promise fired, so the engine is done with all three.
+    let (error_code, error_message) = reclaim(error_code, error_message);
     let message = if error_message.is_null() {
         String::new()
     } else {
@@ -1618,12 +1681,14 @@ unsafe extern "C" fn signaling_callback(
     size: c_int,
     user_data: *mut c_void,
 ) {
-    if data.is_null() || size <= 0 || user_data.is_null() {
-        return;
-    }
-    let context = &*user_data.cast::<CallbackContext>();
-    let data = std::slice::from_raw_parts(data, size as usize).to_vec();
-    let _ = context.events.send(NativeEvent::Signaling(data));
+    crate::ffi::guard("signaling_callback", (), || {
+        if data.is_null() || size <= 0 || user_data.is_null() {
+            return;
+        }
+        let context = &*user_data.cast::<CallbackContext>();
+        let data = std::slice::from_raw_parts(data, size as usize).to_vec();
+        let _ = context.events.send(NativeEvent::Signaling(data));
+    });
 }
 
 unsafe extern "C" fn connection_callback(
@@ -1632,18 +1697,20 @@ unsafe extern "C" fn connection_callback(
     info: NtgNetworkInfo,
     user_data: *mut c_void,
 ) {
-    if user_data.is_null() {
-        return;
-    }
-    let state = match info.state {
-        NTG_STATE_CONNECTING => ConnectionState::Connecting,
-        NTG_STATE_CONNECTED => ConnectionState::Connected,
-        NTG_STATE_TIMEOUT | NTG_STATE_FAILED => ConnectionState::Failed,
-        NTG_STATE_CLOSED => ConnectionState::Closed,
-        _ => return,
-    };
-    let context = &*user_data.cast::<CallbackContext>();
-    let _ = context.events.send(NativeEvent::Connection(state));
+    crate::ffi::guard("connection_callback", (), || {
+        if user_data.is_null() {
+            return;
+        }
+        let state = match info.state {
+            NTG_STATE_CONNECTING => ConnectionState::Connecting,
+            NTG_STATE_CONNECTED => ConnectionState::Connected,
+            NTG_STATE_TIMEOUT | NTG_STATE_FAILED => ConnectionState::Failed,
+            NTG_STATE_CLOSED => ConnectionState::Closed,
+            _ => return,
+        };
+        let context = &*user_data.cast::<CallbackContext>();
+        let _ = context.events.send(NativeEvent::Connection(state));
+    });
 }
 
 unsafe extern "C" fn remote_source_callback(
@@ -1652,29 +1719,32 @@ unsafe extern "C" fn remote_source_callback(
     source: NtgRemoteSource,
     user_data: *mut c_void,
 ) {
-    if user_data.is_null() {
-        return;
-    }
-    let stream = match source.device {
-        NTG_STREAM_MICROPHONE => RemoteStream::Microphone,
-        NTG_STREAM_CAMERA => RemoteStream::Camera,
-        NTG_STREAM_SCREEN => RemoteStream::Screen,
-        // The speaker slot names a local rendering device, never a stream the
-        // peer sends, so nothing about it can be reported as their doing.
-        _ => return,
-    };
-    let state = match source.state {
-        NTG_STATUS_ACTIVE => RemoteStreamState::Active,
-        NTG_STATUS_PAUSED => RemoteStreamState::Paused,
-        _ => RemoteStreamState::Inactive,
-    };
-    let context = &*user_data.cast::<CallbackContext>();
-    let _ = context
-        .events
-        .send(NativeEvent::RemoteMedia(RemoteMediaChange {
-            stream,
-            state,
-        }));
+    crate::ffi::guard("remote_source_callback", (), || {
+        if user_data.is_null() {
+            return;
+        }
+        let stream = match source.device {
+            NTG_STREAM_MICROPHONE => RemoteStream::Microphone,
+            NTG_STREAM_CAMERA => RemoteStream::Camera,
+            NTG_STREAM_SCREEN => RemoteStream::Screen,
+            // The speaker slot names a local rendering device, never a stream
+            // the peer sends, so nothing about it can be reported as their
+            // doing.
+            _ => return,
+        };
+        let state = match source.state {
+            NTG_STATUS_ACTIVE => RemoteStreamState::Active,
+            NTG_STATUS_PAUSED => RemoteStreamState::Paused,
+            _ => RemoteStreamState::Inactive,
+        };
+        let context = &*user_data.cast::<CallbackContext>();
+        let _ = context
+            .events
+            .send(NativeEvent::RemoteMedia(RemoteMediaChange {
+                stream,
+                state,
+            }));
+    });
 }
 
 unsafe extern "C" fn frame_callback(
@@ -1686,29 +1756,37 @@ unsafe extern "C" fn frame_callback(
     size: u64,
     user_data: *mut c_void,
 ) {
-    if device != NTG_STREAM_CAMERA || frames.is_null() || size == 0 || user_data.is_null() {
-        return;
-    }
-    let context = &*user_data.cast::<CallbackContext>();
-    let frames = std::slice::from_raw_parts(frames, size as usize);
-    let Some(frame) = frames
-        .iter()
-        .find(|frame| !frame.data.is_null() && frame.size_data > 0)
-    else {
-        return;
-    };
-    let copied = VideoFrame {
-        width: frame.frame_data.width,
-        height: frame.frame_data.height,
-        rotation: frame.frame_data.rotation,
-        data: std::slice::from_raw_parts(frame.data, frame.size_data as usize).to_vec(),
-    };
-    let mut latest = context.frames.lock().expect("call frames lock");
-    if mode == NTG_STREAM_CAPTURE {
-        latest.local = Some(copied);
-    } else {
-        latest.remote = Some(copied);
-    }
+    crate::ffi::guard("frame_callback", (), || {
+        if device != NTG_STREAM_CAMERA || frames.is_null() || size == 0 || user_data.is_null() {
+            return;
+        }
+        let context = &*user_data.cast::<CallbackContext>();
+        let frames = std::slice::from_raw_parts(frames, size as usize);
+        let Some(frame) = frames
+            .iter()
+            .find(|frame| !frame.data.is_null() && frame.size_data > 0)
+        else {
+            return;
+        };
+        let copied = VideoFrame {
+            width: frame.frame_data.width,
+            height: frame.frame_data.height,
+            rotation: frame.frame_data.rotation,
+            data: std::slice::from_raw_parts(frame.data, frame.size_data as usize).to_vec(),
+        };
+        // Poisoning is adopted: the slots hold only the latest frame, which
+        // the next frame replaces whole, so there is no invariant a panic
+        // elsewhere could have left half-kept.
+        let mut latest = context
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mode == NTG_STREAM_CAPTURE {
+            latest.local = Some(copied);
+        } else {
+            latest.remote = Some(copied);
+        }
+    });
 }
 
 struct InstanceGuard<'a> {
@@ -1993,7 +2071,16 @@ impl Api {
                 match loaded {
                     Ok(api) => return Ok(api),
                     Err(error) => {
-                        libc::dlclose(handle);
+                        // The handle is deliberately leaked here too, exactly
+                        // as the success path leaks it. This library's ELF
+                        // constructors have already run by the time a symbol
+                        // is looked up, and it statically contains GLib and
+                        // WebRTC (see the DEEPBIND comment above): those
+                        // constructors register GObject types, may install
+                        // `atexit` handlers, and may start threads. Unloading
+                        // leaves every one of those pointing into a freed
+                        // mapping. A leaked mapping on a path that is about
+                        // to report "calling is unavailable" costs nothing.
                         errors.push(format!("{}: {error}", path.display()));
                     }
                 }
@@ -2110,6 +2197,18 @@ fn library_candidates() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("LINGRAM_NTGCALLS_LIB") {
         paths.push(PathBuf::from(path));
     }
+    // The build tree, and *only* in a development build.
+    //
+    // `env!("CARGO_MANIFEST_DIR")` resolves at compile time, so a release
+    // binary embedded the build machine's absolute path — the builder's
+    // username included — and then tried it ahead of `/usr/local/lib` and
+    // `/usr/lib`. `dlopen` runs a library's ELF constructors before any
+    // symbol is checked, so on any machine where that path is writable by
+    // somebody else (a shared build host, a checkout under `/tmp`, a
+    // group-writable `/srv`) they get arbitrary code inside Lingram at the
+    // next call attempt. The release layout is covered by the `$ORIGIN`
+    // rpath, and `LINGRAM_NTGCALLS_LIB` covers anything else.
+    #[cfg(debug_assertions)]
     paths.push(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/ntgcalls/lib/libntgcalls.so"),
     );
@@ -2137,6 +2236,13 @@ unsafe fn optional_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T
 }
 
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    // `transmute_copy` reads `size_of::<T>()` bytes out of an 8-byte local
+    // and, unlike `transmute`, checks no sizes. Every `T` instantiated today
+    // is a bare `extern "C"` fn pointer, so this holds; a future wider one
+    // would otherwise read past the end of `pointer` silently.
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+    }
     libc::dlerror();
     let pointer = libc::dlsym(handle, name.as_ptr().cast());
     if pointer.is_null() {

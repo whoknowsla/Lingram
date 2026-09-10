@@ -109,6 +109,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         combos.push((setting, combo, combo_row));
     }
 
+    // -- Message database on disk ------------------------------------------
+    // Read from the session rather than remembered: the answer is settled
+    // asynchronously during bootstrap, and a machine whose password store is
+    // unlocked later gives a different one.
+    let storage_row = super::action_row("Messages stored on this device", "Checking…");
+    row.add_row(&storage_row);
+
     // -- Two-step verification --------------------------------------------
     let (password_row, password_button) =
         button_row("Two-step verification", "Reading…", "Change…");
@@ -125,6 +132,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         let blocked_rows = Rc::clone(&blocked_rows);
         let password_row = password_row.clone();
         let blocked_header = blocked_header.clone();
+        let storage_row = storage_row.clone();
         move || {
             for (setting, combo, combo_row) in combos.clone() {
                 let ctx = Rc::clone(&ctx);
@@ -142,6 +150,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     });
                 });
             }
+
+            storage_row.set_subtitle(&tg_summary::storage_protection_status(
+                &ctx.session.storage_protection().borrow(),
+            ));
 
             let ctx_password = Rc::clone(&ctx);
             let password_row = password_row.clone();

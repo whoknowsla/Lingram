@@ -174,6 +174,10 @@ impl Announcer {
             state.last.insert(class, (now, message.to_owned()));
         }
         self.target().announce(message, class.priority());
-        tracing::debug!(?class, message, "announced");
+        // The class and the length, never the text: announcements carry
+        // names, previews and message content, and a desktop launch sends
+        // stderr to the systemd journal. The same rule as td-client, which
+        // logs a request's `@type` and nothing else.
+        tracing::debug!(?class, chars = message.chars().count(), "announced");
     }
 }

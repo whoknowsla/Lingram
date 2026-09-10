@@ -7,6 +7,8 @@
 //!
 //! This crate's own preferences live in `settings.rs` instead.
 
+use std::fmt;
+
 use serde_json::Value;
 
 use crate::types::UserId;
@@ -234,9 +236,37 @@ pub struct PrivacyRules {
     pub allowed_users: Vec<UserId>,
     /// People who may never see it, whatever `base` says.
     pub restricted_users: Vec<UserId>,
+    /// Every rule of the last response this client does not model, kept in
+    /// the order TDLib sent them.
+    ///
+    /// `setUserPrivacySettingRules` replaces the whole vector, and the schema
+    /// has eleven rule kinds against the five with an Everybody/Contacts/
+    /// Nobody/always/never answer here. The six left over —
+    /// `AllowBots`, `AllowPremiumUsers`, `AllowChatMembers`,
+    /// `RestrictContacts`, `RestrictBots` and `RestrictChatMembers` — are set
+    /// from other clients, and three of them are the *restricting*
+    /// direction: dropping them lets people the user specifically excluded
+    /// see their last-seen, place calls, or add them to groups. Nothing is
+    /// announced when that happens, because from this client's point of view
+    /// the write succeeded.
+    ///
+    /// This is the same round-trip [`ScopeSettings`] does, and the same rule
+    /// `ChatPermissions` and `ChatMemberStatus` follow: read the object back,
+    /// change the fields you mean, write all of it.
+    pub carried: Vec<Value>,
 }
 
 impl PrivacyRules {
+    /// Rule kinds this client edits and therefore rewrites from its own
+    /// fields. Everything else in the response is carried through untouched.
+    const MODELLED: [&'static str; 5] = [
+        "userPrivacySettingRuleAllowUsers",
+        "userPrivacySettingRuleRestrictUsers",
+        "userPrivacySettingRuleAllowAll",
+        "userPrivacySettingRuleAllowContacts",
+        "userPrivacySettingRuleRestrictAll",
+    ];
+
     pub fn parse(v: &Value) -> PrivacyRules {
         let mut rules = PrivacyRules::default();
         let Some(list) = v["rules"].as_array() else {
@@ -250,7 +280,8 @@ impl PrivacyRules {
                     .map(|a| a.iter().filter_map(Value::as_i64).collect())
                     .unwrap_or_default()
             };
-            match rule["@type"].as_str().unwrap_or("") {
+            let kind = rule["@type"].as_str().unwrap_or("");
+            match kind {
                 "userPrivacySettingRuleAllowUsers" => {
                     rules.allowed_users.extend(ids("user_ids"));
                 }
@@ -271,6 +302,11 @@ impl PrivacyRules {
                     rules.base = PrivacyRule::Nobody;
                     base_seen = true;
                 }
+                // A rule kind with no control here. It still has to be
+                // written back, so it is kept exactly as it arrived.
+                _ if !PrivacyRules::MODELLED.contains(&kind) && rule.is_object() => {
+                    rules.carried.push(rule.clone());
+                }
                 _ => {}
             }
         }
@@ -280,8 +316,17 @@ impl PrivacyRules {
         rules
     }
 
+    /// Rebuilds the whole rule vector: this client's exceptions, then every
+    /// rule it does not model in the order the server sent them, then the
+    /// broad answer.
+    ///
+    /// TDLib evaluates in order and stops at the first match, so the
+    /// catch-all is last or it swallows everything — that ordering is the
+    /// reason this type exists rather than a bare `Vec<Value>`. The carried
+    /// rules sit between: they are exceptions too, and must reach TDLib
+    /// before the answer they are exceptions to.
     pub fn to_json(&self) -> Value {
-        let mut list = Vec::with_capacity(3);
+        let mut list = Vec::with_capacity(3 + self.carried.len());
         if !self.allowed_users.is_empty() {
             list.push(serde_json::json!({
                 "@type": "userPrivacySettingRuleAllowUsers",
@@ -294,6 +339,7 @@ impl PrivacyRules {
                 "user_ids": self.restricted_users,
             }));
         }
+        list.extend(self.carried.iter().cloned());
         list.push(self.base.to_json()["rules"][0].clone());
         serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
     }
@@ -360,11 +406,38 @@ pub struct ProxyEntry {
     pub is_enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProxyKind {
     Socks5 { username: String, password: String },
     Http { username: String, password: String },
     Mtproto { secret: String },
+}
+
+/// Hand-written so a proxy password or an MTProto secret cannot reach a log
+/// line through a derived `Debug`.
+///
+/// The same rule `ApiCredentials` follows, and for the same reason: nothing
+/// formats this today, which is precisely when a derived `Debug` gets added
+/// to a struct that contains it and nobody notices.
+impl fmt::Debug for ProxyKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProxyKind::Socks5 { username, .. } => f
+                .debug_struct("Socks5")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            ProxyKind::Http { username, .. } => f
+                .debug_struct("Http")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            ProxyKind::Mtproto { .. } => f
+                .debug_struct("Mtproto")
+                .field("secret", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 impl ProxyKind {
@@ -812,6 +885,7 @@ mod tests {
             base: PrivacyRule::Contacts,
             allowed_users: vec![7],
             restricted_users: vec![9, 11],
+            carried: Vec::new(),
         };
         let json = rules.to_json();
         let types: Vec<&str> = json["rules"]
@@ -833,6 +907,55 @@ mod tests {
             rules.describe(),
             "My contacts, 1 always allowed, 2 never allowed"
         );
+    }
+
+    /// `setUserPrivacySettingRules` replaces the whole vector, and the
+    /// schema has eleven rule kinds to this client's five. Changing the
+    /// broad answer here used to drop the other six — three of which are the
+    /// *restricting* direction, so people the user had specifically excluded
+    /// silently regained access, with nothing announced.
+    #[test]
+    fn rule_kinds_this_client_does_not_model_survive_a_write() {
+        let response = serde_json::json!({
+            "@type": "userPrivacySettingRules",
+            "rules": [
+                {"@type": "userPrivacySettingRuleRestrictChatMembers", "chat_ids": [-100, -200]},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [7]},
+                {"@type": "userPrivacySettingRuleRestrictBots"},
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.base, PrivacyRule::Contacts);
+        assert_eq!(rules.allowed_users, vec![7]);
+        assert_eq!(rules.carried.len(), 2);
+
+        // The user changes only the broad answer, as the settings page does.
+        rules.base = PrivacyRule::Nobody;
+        let written = rules.to_json();
+        let types: Vec<&str> = written["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["@type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleRestrictBots",
+                "userPrivacySettingRuleRestrictAll",
+            ],
+            "a carried rule must reach TDLib before the catch-all it excepts"
+        );
+        // Carried verbatim, payload and all.
+        assert_eq!(
+            written["rules"][1]["chat_ids"],
+            serde_json::json!([-100, -200])
+        );
+        // And a second round trip is stable.
+        assert_eq!(PrivacyRules::parse(&written), rules);
     }
 
     #[test]

@@ -3270,20 +3270,60 @@ fn nonempty_chat_title(title: &str) -> String {
     }
 }
 
-/// Hands a URI to the desktop. Announced either way: a handler that silently
-/// does nothing is indistinguishable from a key that did not register.
+/// Hands a URI to the desktop, after deciding whether this client will.
+///
+/// `tg_core::launch::uri_policy` is the gate and the reason it exists is
+/// narrow: TDLib validates `textEntityTypeTextUrl` but not
+/// `textEntityTypeUrl`, whose URL *is the message text* and is never
+/// re-checked on the server-supplied path. Without a scheme allowlist the
+/// safety of this surface rests on a Telegram server behaviour nothing here
+/// asserts, and TDLib's own detector accepts `ftp` by design. `file://`
+/// opens local content, `smb://` and `nfs://` can trigger outbound
+/// authentication, and an app-registered scheme invokes a third-party
+/// handler.
+///
+/// Announced either way: a handler that silently does nothing is
+/// indistinguishable from a key that did not register.
 fn open_external(inner: &Rc<Inner>, uri: &str) {
-    let launcher = gtk::UriLauncher::new(uri);
+    match tg_core::launch::uri_policy(uri) {
+        tg_core::launch::UriPolicy::Open(uri) => launch_uri(inner, uri),
+        tg_core::launch::UriPolicy::Confirm(uri) => {
+            let inner = Rc::clone(inner);
+            glib::spawn_future_local(async move {
+                // The whole URI, not its host: `link_host` answers with the
+                // part before the first slash, which for `javascript:` or
+                // `data:` is the payload rather than a destination.
+                let dialog = adw::AlertDialog::new(
+                    Some(&tg_summary::open_uri_question(&uri)),
+                    Some(&tg_summary::open_uri_detail(&uri)),
+                );
+                dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
+                inner.dialog_open.set(true);
+                let response = dialog.choose_future(Some(&view_window(&inner))).await;
+                inner.dialog_open.set(false);
+                if response == "open" {
+                    launch_uri(&inner, uri);
+                } else {
+                    inner.announcer.announce(Class::Info, "Not opened");
+                }
+            });
+        }
+    }
+}
+
+fn launch_uri(inner: &Rc<Inner>, uri: String) {
+    let launcher = gtk::UriLauncher::new(&uri);
     let inner = Rc::clone(inner);
-    let announced = uri.to_owned();
     launcher.launch(
         Some(&view_window(&inner)),
         gtk::gio::Cancellable::NONE,
         move |result| match result {
-            Ok(()) => inner.announcer.announce(
-                Class::Info,
-                &format!("Opened {}", links::link_host(&announced)),
-            ),
+            Ok(()) => inner
+                .announcer
+                .announce(Class::Info, &format!("Opened {}", links::link_host(&uri))),
             Err(error) => inner
                 .announcer
                 .announce(Class::Urgent, &format!("Could not open the link: {error}")),

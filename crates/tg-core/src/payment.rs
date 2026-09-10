@@ -613,11 +613,14 @@ async fn smart_glocal_token(
     tokenize_url: &str,
     card: &ValidatedCard,
 ) -> Result<String, PaymentError> {
-    let endpoint = secure_url(tokenize_url)?;
-    let response = http_client()?
-        .post(endpoint)
-        .header("X-PUBLIC-TOKEN", public_token)
-        .json(&json!({
+    let endpoint = smart_glocal_endpoint(tokenize_url)?;
+    // Serialized into a buffer this function owns and wipes, rather than
+    // through `.json(&json!(...))`. That path leaves the number and the
+    // security code in a `Value` and in serde's own buffer, neither of which
+    // is zeroized, on top of the copy reqwest keeps. Only reqwest's own copy
+    // is out of reach from here.
+    let body = Zeroizing::new(
+        serde_json::to_vec(&json!({
             "card": {
                 "number": card.number.as_str(),
                 "expiration_month": format!("{:02}", card.expiry_month),
@@ -625,6 +628,13 @@ async fn smart_glocal_token(
                 "security_code": card.security_code.as_str(),
             }
         }))
+        .map_err(|_| PaymentError::InvalidProviderResponse)?,
+    );
+    let response = http_client()?
+        .post(endpoint)
+        .header("X-PUBLIC-TOKEN", public_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
@@ -643,9 +653,17 @@ async fn smart_glocal_token(
     Ok(json!({"type": "card", "token": token}).to_string())
 }
 
+/// The client every tokenization request goes through.
+///
+/// It follows no redirect. The address is checked before the request is sent
+/// (`secure_url`, `smart_glocal_endpoint`), and a 307 or 308 would re-send the
+/// card to a location that check never saw; no tokenizer answers a card with
+/// a redirect.
 fn http_client() -> Result<reqwest::Client, PaymentError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| PaymentError::Network)
 }
@@ -653,6 +671,42 @@ fn http_client() -> Result<reqwest::Client, PaymentError> {
 fn secure_url(value: &str) -> Result<reqwest::Url, PaymentError> {
     let url = reqwest::Url::parse(value).map_err(|_| PaymentError::InsecureProvider)?;
     if url.scheme() != "https" || url.host_str().is_none() {
+        return Err(PaymentError::InsecureProvider);
+    }
+    Ok(url)
+}
+
+/// The host SmartGlocal tokenization is allowed to reach.
+const SMART_GLOCAL_DOMAIN: &str = "smart-glocal.com";
+/// The one path on it that takes a card.
+const SMART_GLOCAL_PATH: &str = "/cds/v1/tokenize/card";
+
+/// Validates the server-supplied SmartGlocal tokenization address against the
+/// **parsed** URL, not against the string.
+///
+/// TDLib gates `tokenize_url` with `begins_with("https://")` and
+/// `ends_with(".smart-glocal.com/cds/v1/tokenize/card")`
+/// (`td/telegram/Payments.cpp`), both of which are raw string tests. A
+/// merchant that sets
+///
+/// ```text
+/// https://attacker.example/collect?x=.smart-glocal.com/cds/v1/tokenize/card
+/// ```
+///
+/// passes both — the suffix is in the query string — and the request body
+/// carries the full card number, expiry and security code. A `#` fragment
+/// does the same. So the host and path are checked here, after parsing, and
+/// this client does not wait on upstream for it: tokenization exists
+/// precisely so cardholder data never reaches anybody but the tokenizer.
+fn smart_glocal_endpoint(value: &str) -> Result<reqwest::Url, PaymentError> {
+    let url = secure_url(value)?;
+    let host = url.host_str().ok_or(PaymentError::InsecureProvider)?;
+    let host_matches = host == SMART_GLOCAL_DOMAIN
+        || host
+            .strip_suffix(SMART_GLOCAL_DOMAIN)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    if !host_matches || url.path() != SMART_GLOCAL_PATH {
+        tracing::warn!("refusing a SmartGlocal tokenization address outside its own domain");
         return Err(PaymentError::InsecureProvider);
     }
     Ok(url)
@@ -870,6 +924,40 @@ mod tests {
             Err(PaymentError::InsecureProvider)
         ));
         assert!(secure_url("https://payments.example/token").is_ok());
+    }
+
+    /// The bypass this check exists for: TDLib's own gate is a prefix/suffix
+    /// test on the raw string, so the allowed suffix in a query string or
+    /// fragment satisfies it while the request goes somewhere else entirely.
+    #[test]
+    fn smart_glocal_rejects_a_host_that_only_looks_right() {
+        for hostile in [
+            "https://attacker.example/collect?x=.smart-glocal.com/cds/v1/tokenize/card",
+            "https://attacker.example/collect#.smart-glocal.com/cds/v1/tokenize/card",
+            "https://attacker.example/.smart-glocal.com/cds/v1/tokenize/card",
+            "https://notsmart-glocal.com/cds/v1/tokenize/card",
+            "https://smart-glocal.com.attacker.example/cds/v1/tokenize/card",
+            "http://api.smart-glocal.com/cds/v1/tokenize/card",
+            "https://api.smart-glocal.com/cds/v1/collect",
+        ] {
+            assert!(
+                matches!(
+                    smart_glocal_endpoint(hostile),
+                    Err(PaymentError::InsecureProvider)
+                ),
+                "accepted {hostile}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_glocal_accepts_its_own_domain() {
+        for allowed in [
+            "https://api.smart-glocal.com/cds/v1/tokenize/card",
+            "https://smart-glocal.com/cds/v1/tokenize/card",
+        ] {
+            assert!(smart_glocal_endpoint(allowed).is_ok(), "refused {allowed}");
+        }
     }
 
     #[test]

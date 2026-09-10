@@ -14,7 +14,7 @@ use std::path::Path;
 /// is created if needed.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(directory)?;
+    crate::private_files::create_dir_all(directory)?;
 
     let name = path
         .file_name()
@@ -23,7 +23,12 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     let temporary = directory.join(format!(".{name}.{}.tmp", std::process::id()));
 
     let write = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
+        // Owner-only, and set at creation rather than after: `accounts.json`
+        // carries every signed-in account's display name and phone number,
+        // and the window between a `0644` create and a later `chmod` is a
+        // window anybody on the machine can read it in. `rename` preserves
+        // the temporary file's mode, so doing it here covers the target too.
+        let mut file = crate::private_files::create_file(&temporary)?;
         file.write_all(contents)?;
         // The rename below only orders the directory entry; without this the
         // new name can become visible while its bytes are still in flight.
@@ -54,6 +59,10 @@ mod tests {
         write_atomic(&path, b"{\"a\":2}").expect("replacement");
 
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "{\"a\":2}");
+        assert!(
+            crate::private_files::is_privately_owned(&path).expect("stat"),
+            "the registry and the settings file are owner-only"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .expect("dir")
             .flatten()

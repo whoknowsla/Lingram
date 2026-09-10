@@ -62,7 +62,7 @@ impl Session {
 
     pub async fn submit_password(&self, password: Zeroizing<String>) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
+            .send_secret(json!({
                 "@type": "checkAuthenticationPassword",
                 "password": &*password,
             }))
@@ -82,7 +82,7 @@ impl Session {
         recovery_code: Zeroizing<String>,
     ) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
+            .send_secret(json!({
                 "@type": "checkAuthenticationPasswordRecoveryCode",
                 "recovery_code": &*recovery_code,
             }))
@@ -97,7 +97,7 @@ impl Session {
         new_hint: &str,
     ) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
+            .send_secret(json!({
                 "@type": "recoverAuthenticationPassword",
                 "recovery_code": &*recovery_code,
                 "new_password": &*new_password,
@@ -126,18 +126,28 @@ impl Session {
     /// Shuts the TDLib client down and waits for it to let go of the
     /// database, then drops its update route.
     ///
-    /// Deleting an account directory before this resolves corrupts the
-    /// database TDLib still has open, so account removal must await it. The
-    /// wait is bounded: a client that never reports `Closed` must not wedge
-    /// the account switch, and the worst case of giving up early is a stale
-    /// directory, not a crash.
+    /// **Resolves to whether `authorizationStateClosed` was actually
+    /// observed**, and that answer is load-bearing rather than
+    /// informational. Deleting an account directory while TDLib still holds
+    /// the database open corrupts what it is writing, and the timeout below
+    /// means "gave up waiting", not "finished": a network stall or a large
+    /// binlog flush is enough to exceed it while the client is very much
+    /// alive. Account removal deletes a database on the strength of this, so
+    /// it has to be able to tell the two apart — [`crate::accounts::Registry::retire_directory`]
+    /// is only safe after a `true`.
+    ///
+    /// The wait stays bounded: a client that never reports `Closed` must not
+    /// wedge the account switch. The cost of giving up early is now a
+    /// database left on disk, which the next launch reconciles, rather than a
+    /// half-deleted one.
     ///
     /// The returned future is runtime-agnostic — the work runs on the tg-core
     /// runtime, so the GTK main loop can await it directly.
-    pub fn close(&self) -> impl std::future::Future<Output = ()> + 'static {
+    pub fn close(&self) -> impl std::future::Future<Output = bool> + 'static {
         let handle = self.handle.clone();
         let mut auth = self.auth_rx.clone();
         let task = runtime().spawn(async move {
+            let mut confirmed = true;
             if *auth.borrow_and_update() != AuthState::Closed {
                 if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
                     tracing::debug!(error = %e, "close request failed");
@@ -145,19 +155,32 @@ impl Session {
                 let closed = async {
                     while *auth.borrow_and_update() != AuthState::Closed {
                         if auth.changed().await.is_err() {
-                            break;
+                            // The sender is gone, so no further state will
+                            // ever arrive. Nothing confirms the database was
+                            // released.
+                            return false;
                         }
                     }
+                    true
                 };
-                if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
-                    tracing::warn!("TDLib client did not report closed in time");
-                }
+                confirmed = match tokio::time::timeout(CLOSE_TIMEOUT, closed).await {
+                    Ok(reached) => reached,
+                    Err(_) => {
+                        tracing::warn!("TDLib client did not report closed in time");
+                        false
+                    }
+                };
             }
             TdRuntime::global().unregister_client(handle.client_id());
+            confirmed
         });
         async move {
-            if let Err(e) = task.await {
-                tracing::warn!(error = %e, "close task failed");
+            match task.await {
+                Ok(confirmed) => confirmed,
+                Err(e) => {
+                    tracing::warn!(error = %e, "close task failed");
+                    false
+                }
             }
         }
     }

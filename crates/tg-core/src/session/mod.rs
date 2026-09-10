@@ -114,6 +114,7 @@ pub struct Session {
     pub hub: EventHub,
     auth_rx: watch::Receiver<AuthState>,
     connection_rx: watch::Receiver<ConnectionState>,
+    protection_rx: watch::Receiver<StorageProtection>,
     handle: TdHandle,
     messages: Arc<Mutex<MessageCache>>,
     /// Per-file gates keep simultaneous consumers from issuing the same
@@ -155,12 +156,18 @@ impl Session {
     /// authorization state machine starts (first request triggers
     /// `authorizationStateWaitTdlibParameters`).
     pub fn start(credentials: &ApiCredentials, session_dir: std::path::PathBuf) -> Arc<Session> {
-        std::fs::create_dir_all(&session_dir).ok();
+        // Owner-only. TDLib creates its own files `0640` inside this, so the
+        // directory mode is what actually keeps the binlog — which holds the
+        // MTProto authorization key — away from other users of the machine.
+        if let Err(e) = crate::private_files::create_dir_all(&session_dir) {
+            tracing::warn!(error = %e, "could not create the session directory");
+        }
         let (handle, updates) = TdRuntime::global().create_client();
         let store = Arc::new(Store::default());
         let hub = EventHub::default();
         let (auth_tx, auth_rx) = watch::channel(AuthState::WaitTdlibParameters);
         let (connection_tx, connection_rx) = watch::channel(ConnectionState::Connecting);
+        let (protection_tx, protection_rx) = watch::channel(StorageProtection::Unknown);
         let messages = Arc::new(Mutex::new(MessageCache::default()));
         let logged_out = Arc::new(AtomicBool::new(false));
 
@@ -177,6 +184,7 @@ impl Session {
                 api_hash: credentials.api_hash.clone(),
                 database_directory: session_dir.to_string_lossy().into_owned(),
                 use_test_dc: std::env::var_os("LINGRAM_TEST_DC").is_some(),
+                protection_tx,
             },
             messages: Arc::clone(&messages),
             logged_out: Arc::clone(&logged_out),
@@ -188,6 +196,7 @@ impl Session {
             hub,
             auth_rx,
             connection_rx,
+            protection_rx,
             handle,
             messages,
             download_locks: files::DownloadLocks::default(),
@@ -211,6 +220,15 @@ impl Session {
 
     pub fn connection_state(&self) -> watch::Receiver<ConnectionState> {
         self.connection_rx.clone()
+    }
+
+    /// Whether this account's message database is encrypted at rest.
+    ///
+    /// A `watch`, not a one-off, because the answer is settled asynchronously
+    /// during bootstrap: the key comes from the platform secret store, which
+    /// may have to be unlocked first.
+    pub fn storage_protection(&self) -> watch::Receiver<StorageProtection> {
+        self.protection_rx.clone()
     }
 
     pub fn subscribe(

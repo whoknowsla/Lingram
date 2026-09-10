@@ -167,7 +167,7 @@ impl Session {
             "set_recovery_email_address": recovery_email.is_some(),
             "new_recovery_email_address": recovery_email.unwrap_or(""),
         });
-        let v = self.handle.send_raw(request.take()).await?;
+        let v = self.handle.send_secret(request.take()).await?;
         Ok(PasswordState::parse(&v))
     }
 

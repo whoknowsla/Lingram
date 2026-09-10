@@ -268,8 +268,15 @@ impl AppSettings {
         }
     }
 
+    /// Writes the sanitized form. serde_json writes a non-finite float as
+    /// `null`, which does not read back as one, and `load` answers an
+    /// unreadable file with every preference at its default — so a NaN in
+    /// one field would reset all of them at the next start. A serialization
+    /// failure is returned rather than written as an empty file, which would
+    /// do the same.
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        let text = serde_json::to_string_pretty(&self.clone().sanitized())
+            .map_err(std::io::Error::other)?;
         crate::persist::write_atomic(&Self::path(data_dir), text.as_bytes())
     }
 }
@@ -299,6 +306,27 @@ mod tests {
         };
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_non_finite_value_does_not_reset_every_other_preference() {
+        // serde_json writes NaN as `null`, `null` does not read back as an
+        // f64, and an unreadable file loads as all defaults.
+        let dir = std::env::temp_dir().join(format!("lingram-nan-{}", std::process::id()));
+        let settings = AppSettings {
+            sound_cues: false,
+            split_view: true,
+            font_scale: f64::NAN,
+            media_volume: f64::INFINITY,
+            ..AppSettings::default()
+        };
+        settings.save(&dir).expect("settings saved");
+        let loaded = AppSettings::load(&dir);
+        assert!(!loaded.sound_cues);
+        assert!(loaded.split_view);
+        assert_eq!(loaded.font_scale, 1.0);
+        assert_eq!(loaded.media_volume, 1.0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

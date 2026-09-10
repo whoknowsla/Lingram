@@ -755,15 +755,26 @@ impl Player {
 
 impl Drop for PlayerInner {
     fn drop(&mut self) {
-        if let Some(render) = self.render.get_mut().take() {
-            unsafe {
-                (self.api.render_context_set_update_callback)(
-                    render.as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-                (self.api.render_context_free)(render.as_ptr());
-            }
+        // Deliberately *not* freeing the render context here.
+        //
+        // `render_gl.h` requires the GL context to be current when
+        // `mpv_render_context_free` runs, and this drop has no idea which
+        // context is. The ordinary path honours it — `connect_unrealize`
+        // calls `make_current()` and then `free_render_context()` — and it is
+        // the path that actually runs, because that handler holds a strong
+        // `Player`. Reaching here with a live render context therefore means
+        // either the widget was destroyed without emitting `unrealize` or
+        // `make_current()` failed, and in both cases calling into the GL
+        // renderer with the wrong context current is a crash inside the
+        // driver rather than the leak it replaces.
+        //
+        // `terminate_destroy` below is safe regardless: it is the plain
+        // client API, and it releases the render context's own reference.
+        if self.render.get_mut().take().is_some() {
+            tracing::warn!(
+                "a libmpv render context outlived its GL area; leaving it to \
+                 mpv_terminate_destroy rather than freeing it off-context"
+            );
         }
         unsafe { (self.api.terminate_destroy)(self.handle.as_ptr()) };
     }
@@ -786,26 +797,30 @@ fn set_option(
 }
 
 unsafe extern "C" fn render_update(data: *mut c_void) {
-    if let Some(pending) = data.cast::<AtomicBool>().as_ref() {
-        pending.store(true, Ordering::Release);
-    }
+    crate::ffi::guard("render_update", (), || {
+        if let Some(pending) = data.cast::<AtomicBool>().as_ref() {
+            pending.store(true, Ordering::Release);
+        }
+    });
 }
 
 unsafe extern "C" fn opengl_get_proc_address(
     context: *mut c_void,
     name: *const c_char,
 ) -> *mut c_void {
-    if context.is_null() || name.is_null() {
-        return ptr::null_mut();
-    }
-    let api = &*context.cast::<Api>();
-    let name = name.cast::<u8>();
-    let pointer = (api.epoxy_egl_get_proc_address)(name);
-    if pointer.is_null() {
-        (api.epoxy_glx_get_proc_address)(name)
-    } else {
-        pointer
-    }
+    crate::ffi::guard("opengl_get_proc_address", ptr::null_mut(), || {
+        if context.is_null() || name.is_null() {
+            return ptr::null_mut();
+        }
+        let api = &*context.cast::<Api>();
+        let name = name.cast::<u8>();
+        let pointer = (api.epoxy_egl_get_proc_address)(name);
+        if pointer.is_null() {
+            (api.epoxy_glx_get_proc_address)(name)
+        } else {
+            pointer
+        }
+    })
 }
 
 /// Runs `tick` every `interval` on the main context this player belongs to,
@@ -872,6 +887,13 @@ fn open_first(candidates: &[PathBuf]) -> Result<(*mut c_void, String), String> {
 }
 
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    // `transmute_copy` reads `size_of::<T>()` bytes out of an 8-byte local
+    // and, unlike `transmute`, checks no sizes. Every `T` instantiated today
+    // is a bare `extern "C"` fn pointer, so this holds; a future wider one
+    // would otherwise read past the end of `pointer` silently.
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+    }
     libc::dlerror();
     let pointer = libc::dlsym(handle, name.as_ptr().cast());
     if pointer.is_null() {

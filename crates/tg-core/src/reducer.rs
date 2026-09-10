@@ -96,11 +96,14 @@ pub(crate) struct Reducer {
 
 /// Everything needed to answer `authorizationStateWaitTdlibParameters`.
 /// Holds the api credentials; this struct is never logged.
+#[derive(Clone)]
 pub(crate) struct BootstrapConfig {
     pub api_id: i32,
     pub api_hash: String,
     pub database_directory: String,
     pub use_test_dc: bool,
+    /// Published once the database's encryption state is settled.
+    pub protection_tx: watch::Sender<StorageProtection>,
 }
 
 pub(crate) async fn run(mut reducer: Reducer, mut updates: mpsc::UnboundedReceiver<Value>) {
@@ -785,35 +788,156 @@ impl Reducer {
     }
 
     fn send_tdlib_parameters(&self) {
-        // Order mirrors Unigram: options first, then parameters
-        // (`ClientService.Initialize`). Every client starts offline.
-        self.handle.send_detached(json!({
-            "@type": "setOption",
-            "name": "online",
-            "value": {"@type": "optionValueBoolean", "value": false},
-        }));
-        self.handle.send_detached(json!({
-            "@type": "setOption",
-            "name": "use_pfs",
-            "value": {"@type": "optionValueBoolean", "value": true},
-        }));
-        self.handle.send_detached(json!({
-            "@type": "setOption",
-            "name": "notification_group_count_max",
-            "value": {"@type": "optionValueInteger", "value": 25},
-        }));
-        self.handle.send_detached(json!({
+        // The whole bootstrap runs as one task rather than four detached
+        // sends, because the key lookup below is asynchronous and because
+        // Unigram's order — options first, then parameters
+        // (`ClientService.Initialize`) — is only actually an order if the
+        // requests are sequenced.
+        let handle = self.handle.clone();
+        let bootstrap = self.bootstrap.clone();
+        crate::session::runtime().spawn(async move { bootstrap_client(handle, bootstrap).await });
+    }
+}
+
+/// Answers `authorizationStateWaitTdlibParameters`, with the database
+/// encryption key resolved from the platform secret store.
+///
+/// Three outcomes, and the migration is the interesting one:
+///
+/// * **A key is on record.** It opens the database. Should TDLib refuse it —
+///   which happens when a previous run stored the key but did not finish
+///   re-encrypting — the empty key is tried and the same key is written
+///   again, so both halves of an interrupted migration converge.
+/// * **No key on record.** The database opens with an empty key, which is how
+///   every existing installation's already is, and
+///   `setDatabaseEncryptionKey` then re-encrypts it in place — so this is
+///   deployable without forcing anybody to sign in again.
+/// * **No secret store.** Nothing changes and [`StorageProtection`] carries
+///   the reason, because a client that quietly kept the key next to the data
+///   it protects would be claiming a protection it does not have.
+async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
+    for (name, value) in [
+        (
+            "online",
+            json!({"@type": "optionValueBoolean", "value": false}),
+        ),
+        (
+            "use_pfs",
+            json!({"@type": "optionValueBoolean", "value": true}),
+        ),
+        (
+            "notification_group_count_max",
+            json!({"@type": "optionValueInteger", "value": 25}),
+        ),
+    ] {
+        if let Err(e) = handle
+            .send_raw(json!({"@type": "setOption", "name": name, "value": value}))
+            .await
+        {
+            tracing::warn!(option = name, error = %e, "setOption failed");
+        }
+    }
+
+    let directory = std::path::PathBuf::from(&bootstrap.database_directory);
+    let lookup = crate::keystore::lookup(&directory).await;
+
+    let (opened_with_key, pending) = match lookup {
+        crate::keystore::Lookup::Found(key) => {
+            match send_parameters(&handle, &bootstrap, &key.to_tdlib_bytes()).await {
+                Ok(()) => (true, None),
+                Err(e) => {
+                    // The database predates the key that is on record: a
+                    // previous migration stored the key and then did not
+                    // finish. Open it as it actually is and redo the second
+                    // half with the very same key.
+                    tracing::warn!(error = %e, "the stored database key was refused; retrying unencrypted");
+                    match send_parameters(&handle, &bootstrap, "").await {
+                        Ok(()) => (false, Some(key)),
+                        Err(e) => {
+                            report_unencrypted(
+                                &bootstrap,
+                                format!("the database could not be opened ({e})"),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        crate::keystore::Lookup::Absent => {
+            if let Err(e) = send_parameters(&handle, &bootstrap, "").await {
+                report_unencrypted(
+                    &bootstrap,
+                    format!("the database could not be opened ({e})"),
+                );
+                return;
+            }
+            match crate::keystore::DatabaseKey::generate() {
+                Ok(key) => (false, Some(key)),
+                Err(reason) => {
+                    report_unencrypted(&bootstrap, reason);
+                    return;
+                }
+            }
+        }
+        crate::keystore::Lookup::Unavailable(reason) => {
+            if let Err(e) = send_parameters(&handle, &bootstrap, "").await {
+                tracing::warn!(error = %e, "setTdlibParameters failed");
+            }
+            report_unencrypted(&bootstrap, reason);
+            return;
+        }
+    };
+
+    if opened_with_key {
+        let _ = bootstrap.protection_tx.send(StorageProtection::Encrypted);
+        return;
+    }
+    let Some(key) = pending else {
+        return;
+    };
+    // Stored first: see `keystore::remember` for why this order is the
+    // recoverable one.
+    if let Err(reason) = crate::keystore::remember(&directory, &key).await {
+        report_unencrypted(&bootstrap, reason);
+        return;
+    }
+    match handle
+        .send_raw(json!({
+            "@type": "setDatabaseEncryptionKey",
+            "new_encryption_key": &*key.to_tdlib_bytes(),
+        }))
+        .await
+    {
+        Ok(_) => {
+            let _ = bootstrap.protection_tx.send(StorageProtection::Encrypted);
+            tracing::info!("the message database is encrypted with a key from the password store");
+        }
+        Err(e) => report_unencrypted(
+            &bootstrap,
+            format!("the database could not be encrypted ({e})"),
+        ),
+    }
+}
+
+async fn send_parameters(
+    handle: &TdHandle,
+    bootstrap: &BootstrapConfig,
+    encryption_key: &str,
+) -> Result<(), td_client::TdError> {
+    handle
+        .send_raw(json!({
             "@type": "setTdlibParameters",
-            "use_test_dc": self.bootstrap.use_test_dc,
-            "database_directory": self.bootstrap.database_directory,
+            "use_test_dc": bootstrap.use_test_dc,
+            "database_directory": bootstrap.database_directory,
             "files_directory": "",
-            "database_encryption_key": "",
+            "database_encryption_key": encryption_key,
             "use_file_database": true,
             "use_chat_info_database": true,
             "use_message_database": true,
             "use_secret_chats": true,
-            "api_id": self.bootstrap.api_id,
-            "api_hash": self.bootstrap.api_hash,
+            "api_id": bootstrap.api_id,
+            "api_hash": bootstrap.api_hash,
             "system_language_code": std::env::var("LANG")
                 .ok()
                 .and_then(|l| l.split(['_', '.']).next().map(str::to_owned))
@@ -821,8 +945,16 @@ impl Reducer {
             "device_model": "Desktop",
             "system_version": "Linux",
             "application_version": env!("CARGO_PKG_VERSION"),
-        }));
-    }
+        }))
+        .await
+        .map(drop)
+}
+
+fn report_unencrypted(bootstrap: &BootstrapConfig, reason: String) {
+    tracing::warn!(%reason, "the message database is not encrypted at rest");
+    let _ = bootstrap
+        .protection_tx
+        .send(StorageProtection::Unencrypted(reason));
 }
 
 fn merge_positions(chat: &mut Chat, positions: &[ChatPosition]) {
