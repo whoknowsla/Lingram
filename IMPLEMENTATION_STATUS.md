@@ -117,7 +117,12 @@ screen-reader-only regression, so they are stated here explicitly.
    pane vanish from the tree entirely. It is used only on decorative leaves.
 3. **A `Status` region's accessible name must stay its live text.** Giving the
    connection label a fixed name made Orca announce "Connection status"
-   instead of the state that changed.
+   instead of the state that changed. On GTK 4.14 — Ubuntu 24.04's, the
+   oldest supported — the Status role is *name-prohibited*
+   (`gtkatcontext.c`), so there the live text reaches AT-SPI only through the
+   Text interface; 4.22 also exposes it as the name. A check must read both
+   (`status_text` in `scripts/check_atspi.py`), or it cannot pass on the CI
+   runner — which is why the Accessibility workflow had failed on every run.
 4. **Rows must never be nameless.** `chat_display_title` falls back from
    `chat.title` to the interlocutor's name to "Deleted account"/"Unnamed
    chat"; TDLib leaves the title empty for deleted accounts, which produced

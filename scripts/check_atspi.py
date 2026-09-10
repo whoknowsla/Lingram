@@ -25,6 +25,27 @@ def children(node):
             yield child
 
 
+def text_contents(node) -> str:
+    """The node's AT-SPI Text interface contents, or "" where it has none."""
+    try:
+        count = Atspi.Text.get_character_count(node)
+        return Atspi.Text.get_text(node, 0, count) or ""
+    except Exception:
+        return ""
+
+
+def status_text(node) -> str:
+    """What a screen reader reads for a status: its name, or failing that its text.
+
+    GTK 4.14 — Ubuntu 24.04's, and the oldest this project supports — marks
+    GTK_ACCESSIBLE_ROLE_STATUS name-prohibited (gtkatcontext.c), so a status
+    label there has no name and carries its live text through the Text
+    interface alone. GTK 4.22 exposes the same text as the name. Reading only
+    the name made this check impossible to pass on the CI runner.
+    """
+    return (node.get_name() or "") or text_contents(node)
+
+
 def walk(root):
     pending = [root]
     seen = set()
@@ -189,7 +210,7 @@ def assert_tree(root) -> None:
             f"roles are {security_roles!r}"
         )
     statuses = [node for node in nodes if node.get_role_name() == "status bar"]
-    if not any("valid card number" in (node.get_name() or "") for node in statuses):
+    if not any("valid card number" in status_text(node) for node in statuses):
         raise AssertionError("card validation problem is not exposed as a live status")
 
     for name in ("Chat list", "Message history", "Poll answers"):
