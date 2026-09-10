@@ -619,11 +619,26 @@ injecting synthetic key events would steal the user's focus.
 ## Credentials
 
 Single module: `crates/tg-core/src/config.rs`. Resolution: compile-time env
-(GitHub Secrets in release builds) → process env → `.env` (auto-created with
-dev defaults on first run, so a fresh clone works). `ApiCredentials` redacts
-`Debug`; nothing logs payloads (td-client traces `@type` only; TDLib file log
-verbosity 1, stderr not redirected). `.env` is gitignored and absent from
-artifacts.
+(GitHub Secrets in release builds) → process env → `.env` from a fixed list
+(`LINGRAM_ENV_FILE`, `$XDG_CONFIG_HOME/lingram/.env`, the executable's
+directory, and the workspace root in debug builds only), each refused unless
+this user owns it and nobody else can write to it. When none exists, an empty
+`.env` is created at the XDG path with mode `0600` and loading fails naming it.
+
+No credential is compiled into the repository any more. The pair that was —
+the `DEV_ENV_FILE` literal, present in every revision since `4bb231e` — is
+still in the git history. The repository has been private since it was
+created and never published, so the pair was not replaced and the history was
+not rewritten (that would rewrite a collaborator's branches and remove
+nothing from their clone). **Before the repository is ever made public, the
+history must be scrubbed first**; the exact commands are in `secrep.md` H-1.
+Release builds take the pair from the repository's Actions secrets. What this
+section used to say — that `.env` being gitignored kept the values out of CI
+and artifacts — was true of the file and false of the values.
+
+`ApiCredentials` redacts `Debug`; nothing logs payloads (td-client traces
+`@type` only, the announcer logs an announcement's class and length; TDLib
+file log verbosity 1, stderr not redirected).
 
 ## Deliberate divergences from the docs
 
@@ -1833,6 +1848,178 @@ artifacts.
     in the accessibility tree — `Presentation` on a container would take the
     items with it (invariant 2) — it only stops taking focus, which costs
     nothing, since arrowing between items scrolls a long menu on its own.
+
+81. **No remote string reaches a filesystem path or a URI handler
+    unvalidated.** (`secrep.md` H-3, M-9, M-10.) Three places hand the
+    desktop something a sender chose, and each goes through `tg_core` first.
+    - *A save name.* `text::sanitize_file_name` reduces every candidate —
+      `document.file_name`, `video.file_name`, and `audio.title`, which has
+      no filename semantics at all — to one path component, maps TDLib's own
+      forbidden set and every control character to `_`, and falls back to a
+      per-kind default. TDLib's `clean_filename` guards only its own cache
+      path; the names it hands the API have been through
+      `strip_empty_characters`, which touches neither `/`, `..` nor NUL. The
+      save announcement speaks the **whole destination path**, because it is
+      the only account of where a file went. *Divergence:* Unigram asks TDLib
+      (`getSuggestedFileName`); this client sanitizes locally and
+      synchronously, since the dialog needs the name to be built and the rule
+      is small enough to test exhaustively.
+    - *A downloaded file.* `launch::file_risk` ports Telegram Desktop's
+      `IsExecutableName` and `IsIpRevealingName` lists, extended with the
+      interpreted-script and Windows extensions that run here through a
+      shebang handler or Wine. A risky file asks first, with **Cancel** as
+      the default and close response, naming the extension; with no window to
+      hang the question off it is refused and Save is suggested. The launch
+      announcement is `Info`, not `Chatter`, which is silent at the default
+      tier. *Divergence:* Unigram launches unguarded because UWP's `Launcher`
+      refuses executable types itself; `gio::AppInfo::launch_default_for_uri`
+      refuses nothing, so the rule comes from the other reference client.
+    - *A link.* `launch::uri_policy` opens `http`, `https`, `mailto` and
+      `tel`, reads a scheme-less host from TDLib's URL detector as `https`,
+      and asks about anything else, naming the **whole** URI — `link_host`
+      would read a `javascript:` payload out as if it were a destination.
+      TDLib validates `textEntityTypeTextUrl` but not `textEntityTypeUrl`,
+      whose URL *is* the message text, so the allowlist is what stands
+      between a sender and the desktop's scheme handlers.
+
+82. **Remote text is cleaned where it becomes a label, not where it is still
+    a document.** (M-12, L-31.) `text::sanitize_spoken` removes the bidi
+    controls (U+202A–U+202E, U+2066–U+2069, U+200E/U+200F, U+061C), the
+    zero-width characters, U+FEFF and every C0/C1 control except the tab and
+    newline the narration itself uses. Names, titles, bios, captions, poll
+    text, topic names and event-log text are cleaned as they enter the store.
+    The message body is the deliberate exception: `FormattedText` entities
+    are UTF-16 offsets into its exact code units, so removing a character at
+    parse time would move every link, mention and bold span after it. It is
+    cleaned in `tg-summary` (`compose_summary`, `selectable_message_text`)
+    where it stops being a document. TDLib strips a right-to-left override
+    only from file names, and none of the isolates anywhere; the screen
+    reader is this user's only channel, so a name that reorders what it
+    speaks has no second signal to be caught by.
+
+    A desktop notification's body is escaped for a related reason, and only
+    where it will be parsed. GLib's freedesktop backend puts the body into
+    `Notify` verbatim, and a server advertising `body-markup` — MATE's,
+    Plasma's, xfce4-notifyd, dunst, mako — parses it: `a < b` can arrive
+    empty, and a sender's `<a href>` becomes a link. GNOME's
+    `org.gtk.Notifications` and the portal show it as written, and escaping
+    there would have Orca read "amp" for every ampersand.
+    `notifications::probe_body_format` repeats GLib's own backend choice
+    (`GNOTIFICATION_BACKEND`, then portal → gtk → freedesktop by priority)
+    over the session bus and asks the freedesktop server for its
+    capabilities — Telegram Desktop's rule for the same capability.
+
+83. **Privacy rules are the whole-object rule's fourth instance** (M-6;
+    invariant 75 is the rule). `setUserPrivacySettingRules` replaces the rule
+    list, and `PrivacyRules` models five of TDLib's eleven kinds. The other
+    six — allowing or restricting bots, chat members and contacts, and
+    allowing premium users — were dropped by the first edit made here,
+    silently re-exposing last-seen or calls to people excluded from another
+    device. `PrivacyRules::carried` keeps each unmodelled rule verbatim, and
+    the outgoing list is rebuilt exceptions → carried → catch-all, because
+    TDLib applies the first rule that matches and a carried exception must
+    still come before the broad answer.
+
+84. **An account's database is retired only after its client has confirmed
+    closing, and its number is never handed out again.** (H-5, M-7, M-8,
+    L-27, L-28.) Four defects compounded on one path, so the rules are stated
+    together.
+    - `Session::close` answers whether `authorizationStateClosed` was
+      *observed*. On a timeout the record and the directory both stay and the
+      next launch reconciles: deleting files a live TDLib still holds is the
+      likeliest way for a delete to fail half-way.
+    - `Registry::retire_directory` renames the directory out of the numeric
+      namespace before deleting it — one atomic step — so a delete that fails
+      leaves nothing `reconcile` would adopt back as a signed-in account.
+      `sweep_retired` clears what is left at start-up.
+    - `next_id` is persisted in `accounts.json` and only moves forward.
+      Derived from the surviving ids, it recycled a removed account's number
+      onto the next added slot, which then presented the old account.
+    - Removal is a shell event (`AccountManager::connect_account_removed`):
+      the surface is discarded, its notification watcher stopped, and the
+      account actually active is shown — a `showing` with no view behind it
+      is stale, not "already showing". A sign-out is announced `Urgent`
+      while the record can still name it, and a slot back at the phone-number
+      page forgets the cached display name and phone number.
+
+85. **The database key lives in the platform secret store, filed by database
+    directory.** (H-2.) With an empty `database_encryption_key`, `td.binlog`
+    holds the MTProto authorization key and the key to `db.sqlite` in the
+    clear, and two-step verification does not protect a session that already
+    exists. `tg-core/src/keystore.rs` keeps 32 random bytes through `oo7`
+    (Secret Service, or the portal), keyed by the directory rather than the
+    account id so a renumbered registry cannot pair one database with
+    another's key, and `reducer::bootstrap_client` resolves it before
+    `setTdlibParameters`. Migration needs no new login: an existing database
+    opens with the empty key it has, and `setDatabaseEncryptionKey`
+    re-encrypts it in place. The key is stored *before* that call, so an
+    interrupted migration converges — a stored key TDLib refuses falls back
+    to the empty key and the second half runs again with the same key. This
+    is Unigram's own design (the Windows credential vault), not a divergence.
+    Where there is no secret store nothing changes and it is said:
+    `Session::storage_protection`, a Settings > Privacy and security row, and
+    one `Urgent` announcement per process.
+
+86. **A secret is serialized into a buffer this process wipes.** (M-13,
+    L-18.) A `Zeroizing<String>` protects nothing once `json!` has copied it
+    into a `Value` and `CString` has copied that again. `TdHandle::send_secret`
+    serializes into a `Zeroizing<Vec<u8>>`, appends the terminator itself
+    rather than letting `CString` make a copy, and takes the request by value
+    so every string in it is wiped before it drops. Every request carrying a
+    password, a recovery code or an ownership-transfer password goes through
+    it. The SmartGlocal card body is built the same way; only reqwest's own
+    copy is out of reach. `CardInput` and `ValidatedCard` derive no `Debug` —
+    `Zeroizing`'s delegates to the inner value — and `ProxyKind` redacts its
+    own.
+
+87. **Everything this client creates on disk is private from the moment it
+    exists.** (M-11.) `tg_core::private_files` creates directories `0700` and
+    files `0600` *at creation*, never by a later `chmod`, so there is no
+    window in which they are readable: the data directory, every account
+    directory, `persist::write_atomic` (which covers `accounts.json`, holding
+    phone numbers, and `settings.json` at once, since `rename` keeps the
+    temporary file's mode), and the voice-recording directory. GStreamer's
+    `filesink` has no mode property, so `Recorder::finish` narrows the
+    recording itself. The `.env` loader refuses a file this user does not own
+    or that anyone else can write (`is_privately_owned`).
+
+88. **A native callback never unwinds into C.** (L-31.) NTgCalls calls back
+    from its media threads with what a remote peer sent and libmpv from its
+    render thread, and since Rust 1.81 a panic crossing `extern "C"` aborts
+    the process — safe, and still a way for one malformed event to end a
+    call and the application with it. Every callback body runs through
+    `ffi::guard`, which drops that event, answers a fallback to the C side
+    and logs. The frame callback adopts a poisoned lock rather than
+    `expect`ing it: its slots hold only the latest frame, which the next one
+    replaces whole.
+
+89. **Payment tokenization trusts the parsed address, follows no redirect, and
+    uses the system's trust roots.** (H-4, L-30.) TDLib gates SmartGlocal's
+    server-supplied `tokenize_url` with raw `begins_with`/`ends_with` string
+    tests, which a query string or a fragment satisfies, and the request body
+    is the full card number and security code. `smart_glocal_endpoint` checks
+    the *parsed* host — the domain or a dot-separated subdomain of it — and
+    the exact path. The HTTP client follows no redirect, since a 307 or 308
+    would re-send the card past that check, and is `https_only`. reqwest uses
+    `rustls-tls-native-roots`: a root the distribution or an administrator
+    distrusts stops being trusted when the system updates, not when this
+    binary is next rebuilt.
+
+90. **The release workflow publishes what users download, so nothing in it
+    runs by a name someone else can move.** (M-14.) Every action is pinned to
+    a commit SHA with its version in a trailing comment, and Dependabot
+    proposes updates after a seven-day cooldown. The Rust toolchain comes from
+    the runner's `rustup` rather than a branch-pinned action, and the release
+    is created with the runner's own `gh`. The jobs are split by what they
+    hold: TDLib is compiled with a read-only token and no secrets; the build
+    job sees the credentials only in the one step that bakes them in, and has
+    no write token; the one job with `contents: write` compiles and runs
+    nothing of the project's. A release **never restores TDLib from the
+    Actions cache**: a tag build can restore what the accessibility workflow
+    saved on `main`, and that job compiles the whole crate tree before the
+    cache is saved, so one compromised build script could rewrite the
+    `libtdjson.so` that ships in the tarball. `cargo audit --deny warnings`
+    gates the release and runs weekly against an unchanged lockfile.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

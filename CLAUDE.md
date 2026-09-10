@@ -57,9 +57,15 @@ accessibility bridge on when launching for inspection), and
 normally entered through `scripts/check-atspi.sh`).
 
 Credentials load from exactly one place: `tg_core::config`. It resolves
-compile-time env (CI secrets) → process env → `.env`, auto-creating `.env` with
-dev defaults so a fresh clone runs. `ApiCredentials`'s `Debug` prints
-`<redacted>`; nothing may log a request payload (td-client logs `@type` only).
+compile-time env (CI secrets) → process env → `.env` from a *fixed* list —
+`LINGRAM_ENV_FILE`, `$XDG_CONFIG_HOME/lingram/.env`, the executable's
+directory, and the workspace root in debug builds only — never the working
+directory or its ancestors, and each candidate is refused unless the current
+user owns it and nobody else can write it. **No credential is compiled into
+the repository**: a fresh clone gets an empty `0600` `.env` at the XDG path and
+a `ConfigError::Missing` naming it. `ApiCredentials`'s `Debug` prints
+`<redacted>`; nothing may log a request payload (td-client logs `@type` only),
+and the announcer logs an announcement's class and length, never its text.
 
 ## Finding your way around the code
 
@@ -916,6 +922,50 @@ speaker in the slot named `speaker` — as its name invites — negotiates a cal
 with no incoming audio: the other person hears you, you hear nothing, and
 nothing anywhere reports an error. `audio_device_for` is the one place that
 decision is made, and it is unit-tested.
+
+## Security architecture
+
+A security audit (`secrep.md`, 2026-09-09) produced these rules; each is
+numbered in `IMPLEMENTATION_STATUS.md` (invariants 81-90) with its reasons. The
+threat model has one twist worth keeping in mind: where a sighted user would
+*see* that something is wrong — a save location, a spoofed name, a launched
+file — this user hears only what the application says. So a missing
+announcement is a missing control, not a cosmetic gap.
+
+- **No remote string reaches a path or a URI handler unvalidated.** A save
+  name goes through `tg_core::text::sanitize_file_name` (TDLib's API-facing
+  file names are *not* cleaned) and the save announcement speaks the whole
+  destination path. A downloaded file goes through `launch::file_risk` before
+  `media::open_externally` hands it to the desktop, and a risky one asks with
+  Cancel as the default. A link goes through `launch::uri_policy`: `http`,
+  `https`, `mailto`, `tel` open; anything else asks, naming the whole URI.
+- **Remote text is cleaned where it becomes a label.** `text::sanitize_spoken`
+  strips bidi and invisible characters from names and titles as they enter the
+  store, and from the message body only in `tg-summary` — entity offsets are
+  UTF-16 into the body's exact code units. A notification body is escaped only
+  where the server parses markup (`notifications::probe_body_format`).
+- **The TDLib database key is in the platform secret store**
+  (`tg-core/src/keystore.rs`, `oo7`), filed by database directory, resolved in
+  `reducer::bootstrap_client` before `setTdlibParameters`. No secret store:
+  unchanged, but said — never silently stored in the clear.
+- **An account directory is retired only after `authorizationStateClosed` was
+  observed** (`Session::close` answers whether it was), by renaming it out of
+  the numeric namespace before deleting it. Account ids are persisted and never
+  reused. Removal is a shell event that discards the surface.
+- **A secret is serialized into a buffer that is wiped.** Any request carrying
+  a password or recovery code uses `TdHandle::send_secret`, not `send_raw`.
+  Types holding card fields derive no `Debug`.
+- **Files this client creates are private from creation**: go through
+  `tg_core::private_files`, never `std::fs::create_dir_all` / `File::create`.
+- **A native callback never unwinds into C**: every `extern "C" fn` body runs
+  in `ffi::guard`.
+- **Payments** check the *parsed* tokenizer host and path, follow no redirect,
+  and use the system trust store.
+- **CI**: actions are pinned to commit SHAs (Dependabot keeps them current); the
+  release job that holds `contents: write` compiles nothing, the one with the
+  credentials has no write token, and release builds never restore TDLib from
+  the Actions cache. `cargo audit --deny warnings` gates releases and runs
+  weekly.
 
 ## Accessibility architecture
 

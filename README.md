@@ -30,11 +30,21 @@ cargo run --release -p tg-gtk
 Alternatively point `TDJSON_LIB_DIR` at a directory containing
 `libtdjson.so`.
 
-On first run a `.env` file with development API credentials is created
-automatically, so the project works immediately after cloning. For your own
-deployments, replace the values (see `.env.example`) with credentials from
-<https://my.telegram.org/apps>. Release builds bake credentials from the
-build environment instead (GitHub Actions secrets).
+A source build needs Telegram API credentials of your own: register an
+application at <https://my.telegram.org/apps>. None ship with the project. If
+none are found, the first run creates an empty `~/.config/lingram/.env`
+(mode `0600`), prints its path and exits; put `TELEGRAM_API_ID` and
+`TELEGRAM_API_HASH` in it (see `.env.example`). The same two variables in the
+environment, a file named by `LINGRAM_ENV_FILE`, or a `.env` beside the
+executable work as well, and debug builds also read the workspace root's
+`.env`. A `.env` is read only if you own it and nobody else can write to it,
+and it is never looked for in the working directory. Release builds bake
+credentials from the build environment instead (GitHub Actions secrets).
+
+A release tarball carries `libtdjson.so` beside the binary, and the binary
+looks in its own directory first for it, for `libntgcalls.so` and for
+`libmpv.so.2`. Extract it somewhere only you can write to: anyone who can
+write to that directory can put code into Lingram.
 
 Phone-number sign-in is the default authentication path. The phone page also
 offers **Sign in with QR code** as a secondary choice. TDLib-driven email-code
