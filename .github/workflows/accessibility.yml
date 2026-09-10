@@ -1,9 +1,15 @@
 name: Accessibility
 
+# Every action is pinned to a full commit SHA with its version in a trailing
+# comment; Dependabot (.github/dependabot.yml) keeps the pins current.
+
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 env:
   TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
@@ -12,7 +18,9 @@ jobs:
   atspi:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -25,7 +33,7 @@ jobs:
 
       - name: Cache TDLib
         id: tdlib-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/td/tdlib-install
           key: tdlib-${{ env.TD_COMMIT }}-${{ runner.os }}
@@ -42,7 +50,9 @@ jobs:
           cp -P third_party/td/build-ci/libtdjson.so* third_party/td/tdlib-install/lib/
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Check AT-SPI tree
         run: scripts/check-atspi.sh

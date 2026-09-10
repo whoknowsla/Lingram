@@ -1,0 +1,19 @@
+# Keeps the SHA-pinned actions in .github/workflows current. Dependabot reads
+# the version from each pin's trailing comment and rewrites both together.
+#
+# The cooldown holds a fresh release back for a week: a compromised action
+# release is usually found and pulled within days, and the release workflow
+# holds the credentials and publishes what users download.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"

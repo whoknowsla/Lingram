@@ -1,11 +1,27 @@
-# Release workflow: builds on tag push, gates on fmt/clippy/tests, and
-# publishes a tarball containing the binary + libtdjson.
+# Release workflow: builds on tag push, gates on the dependency audit and on
+# fmt/clippy/tests, and publishes a tarball containing the binary + libtdjson.
+#
+# The work is split so that no job holds more than it needs:
+#
+#   tdlib    clones and compiles TDLib — external C++ — with a read-only token
+#            and no secrets, and hands the library forward as an artifact.
+#   audit    RustSec over Cargo.lock (audit.yml, called).
+#   build    runs the gates and the release build. Read-only token; the
+#            credentials exist only in the environment of the one step that
+#            bakes them in.
+#   publish  the only job with `contents: write`. It compiles nothing, runs
+#            no project code and sees no secret: it uploads what `build` made.
 #
 # Credentials: TELEGRAM_API_ID / TELEGRAM_API_HASH come from repository
-# secrets and are baked into the release binary at compile time by the
-# config module (crates/tg-core/src/config.rs). They are exported as env
-# vars only for cargo steps and are never echoed; the local `.env` file is
-# gitignored and therefore never present in CI or in artifacts.
+# secrets and are baked into the release binary at compile time by the config
+# module (crates/tg-core/src/config.rs). They are never echoed. No credential
+# is committed to the repository, so a build without these secrets produces a
+# binary that asks for an `.env` rather than one carrying somebody else's.
+#
+# Every action is pinned to a full commit SHA with its version in a trailing
+# comment; Dependabot (.github/dependabot.yml) keeps the pins current. A tag
+# or a branch can be moved by whoever controls the action's repository, and
+# this workflow publishes what users download.
 
 name: Release
 
@@ -14,35 +30,32 @@ on:
     tags:
       - "v*"
 
+permissions: {}
+
 env:
   # Stock tdlib/td commit this release links against (see
   # third_party layout in README). Bump deliberately.
   TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
 
 jobs:
-  release:
+  tdlib:
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install system dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev gperf cmake ninja-build \
-            zlib1g-dev libssl-dev
+            gperf cmake ninja-build zlib1g-dev libssl-dev
 
-      - name: Cache TDLib
-        id: tdlib-cache
-        uses: actions/cache@v4
-        with:
-          path: third_party/td/tdlib-install
-          key: tdlib-${{ env.TD_COMMIT }}-${{ runner.os }}
-
+      # Built from the pinned commit every time, never restored from the
+      # Actions cache. A tag build can restore any cache written on the
+      # default branch, and the accessibility workflow writes this path there
+      # after compiling the whole crate tree in the same job — a build script
+      # that rewrote libtdjson.so before the cache was saved would ship inside
+      # the release tarball. Releases are rare; the build time is the price.
       - name: Build TDLib
-        if: steps.tdlib-cache.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/tdlib/td.git third_party/td/src
           git -C third_party/td/src checkout "$TD_COMMIT"
@@ -52,10 +65,57 @@ jobs:
           mkdir -p third_party/td/tdlib-install/lib
           cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      # Tarred first: an artifact upload does not keep symbolic links, and
+      # libtdjson.so is one.
+      - name: Package TDLib
+        run: tar -C third_party/td -czf tdlib-install.tar.gz tdlib-install
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          components: rustfmt, clippy
+          name: tdlib
+          path: tdlib-install.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  audit:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/audit.yml
+
+  build:
+    needs: [tdlib, audit]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.assemble.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tdlib
+
+      - name: Unpack TDLib
+        run: |
+          mkdir -p third_party/td
+          tar -C third_party/td -xzf tdlib-install.tar.gz
+          rm tdlib-install.tar.gz
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt,clippy --no-self-update
+          rustup default stable
 
       - name: Format check
         run: cargo fmt --all --check
@@ -73,6 +133,7 @@ jobs:
         run: cargo build --release -p tg-gtk
 
       - name: Assemble artifact
+        id: assemble
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
@@ -82,10 +143,31 @@ jobs:
           cp -P third_party/td/tdlib-install/lib/libtdjson.so* "$staging/"
           cp README.md LICENSE "$staging/" 2>/dev/null || cp README.md "$staging/"
           tar czf "$staging.tar.gz" "$staging"
-          echo "ARTIFACT=$staging.tar.gz" >> "$GITHUB_ENV"
+          echo "artifact=$staging.tar.gz" >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          files: ${{ env.ARTIFACT }}
-          generate_release_notes: true
+          name: release
+          path: ${{ steps.assemble.outputs.artifact }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release and attach the tarball
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release
+
+      # The runner's own `gh`, not a third-party action: this is the one job
+      # holding a write-scoped token, and it runs nothing it does not need.
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ARTIFACT" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
