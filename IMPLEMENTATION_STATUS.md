@@ -2047,6 +2047,32 @@ file log verbosity 1, stderr not redirected).
     sees. `reducer::tests::the_start_up_options_do_not_hold_back_the_parameters`
     drives a real TDLib client through it.
 
+92. **The GTK main loop is not a Tokio runtime, and the secret store and a
+    dying TDLib client both assume one.** Cancelling an account being added
+    did nothing at all: the sign-in surface disappeared from the stack and
+    the shell never came back to the account the user had left. Two separate
+    causes on the one path, both of which end a `glib::spawn_future_local`
+    future silently — a panic there kills that future and nothing else, so
+    there is no crash and no log line to go on. First, `oo7` reaches the
+    Secret Service through `zbus`, built here with its Tokio backend and no
+    `async-io`, so everything `zbus` starts internally is a `tokio::task`
+    spawn, which *panics* off a runtime instead of returning an error;
+    `AccountManager::remove` awaited `keystore::forget` on the GTK thread and
+    died on its first poll, before the registry record was dropped and before
+    the shell was notified. So no entry point in `keystore` is an `async fn`
+    any more: each returns a `'static` future from `on_runtime`, which puts
+    the work on the tg-core runtime and leaves only the waiting to the caller
+    — the contract `Session::close` already had. Second, `Session::close`
+    awaited the `close` request *outside* its own `CLOSE_TIMEOUT`, and a
+    client retired before its `setTdlibParameters` lands never answers it
+    (invariant 91), so the bound never got a chance to run. The send now sits
+    inside the timed region; giving up there keeps the account and its
+    database, which the next launch reconciles.
+    `keystore::tests::secret_store_work_runs_on_the_core_runtime_whatever_awaits_it`
+    covers the first with `spawn_blocking`, which panics in the same place as
+    `zbus` and needs no D-Bus — a test that talked to the real keyring could
+    put an unlock prompt in front of anyone running `cargo test`.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

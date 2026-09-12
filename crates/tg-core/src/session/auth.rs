@@ -141,6 +141,15 @@ impl Session {
     /// database left on disk, which the next launch reconciles, rather than a
     /// half-deleted one.
     ///
+    /// **The request itself is inside that bound**, not before it. TDLib parks
+    /// everything sent ahead of `setTdlibParameters` until the parameters
+    /// arrive (invariant 91), and a client that is retired in that window —
+    /// cancelling an account that was added seconds ago is the way to reach
+    /// it — never answers the `close` at all. Awaiting the send on its own
+    /// therefore had no bound, and the timeout below never got a chance to
+    /// run: account removal hung for the life of the process, which is what
+    /// left "cancel adding this account" doing nothing.
+    ///
     /// The returned future is runtime-agnostic — the work runs on the tg-core
     /// runtime, so the GTK main loop can await it directly.
     pub fn close(&self) -> impl std::future::Future<Output = bool> + 'static {
@@ -149,10 +158,10 @@ impl Session {
         let task = runtime().spawn(async move {
             let mut confirmed = true;
             if *auth.borrow_and_update() != AuthState::Closed {
-                if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
-                    tracing::debug!(error = %e, "close request failed");
-                }
                 let closed = async {
+                    if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
+                        tracing::debug!(error = %e, "close request failed");
+                    }
                     while *auth.borrow_and_update() != AuthState::Closed {
                         if auth.changed().await.is_err() {
                             // The sender is gone, so no further state will

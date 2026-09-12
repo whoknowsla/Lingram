@@ -29,6 +29,7 @@
 //! worse than the state this replaces.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -104,6 +105,36 @@ fn attributes(database_directory: &Path) -> HashMap<&'static str, String> {
     ])
 }
 
+/// Runs one secret-store operation on the tg-core runtime, whatever executor
+/// is waiting for the answer.
+///
+/// This is the whole reason nothing in this module is a plain `async fn`, and
+/// it is load-bearing rather than tidiness. `oo7` reaches the Secret Service
+/// over D-Bus through `zbus`, compiled here with its Tokio backend and no
+/// `async-io`, so every task `zbus` starts internally is a `tokio::task`
+/// spawn — which **panics** off a runtime instead of returning an error. The
+/// GTK main loop is not a Tokio runtime, and a panic inside
+/// `glib::spawn_future_local` kills that one future and nothing else: no
+/// crash, no log line, just the rest of the caller never running. That is
+/// what wedged "cancel adding this account" — the sign-in surface was
+/// discarded, then `keystore::forget` died on its first poll, so the account
+/// was never dropped from the registry and the shell was never told to show
+/// the account the user came back to.
+///
+/// The work runs on the tg-core runtime; only the waiting happens on the
+/// caller's. Same contract as [`crate::Session::close`], for the same reason.
+fn on_runtime<T, F>(work: F) -> impl Future<Output = Result<T, String>> + 'static
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let task = crate::runtime().spawn(work);
+    async move {
+        task.await
+            .map_err(|e| format!("the password store could not be reached ({e})"))
+    }
+}
+
 async fn keyring() -> Result<oo7::Keyring, String> {
     let keyring = oo7::Keyring::new()
         .await
@@ -116,7 +147,13 @@ async fn keyring() -> Result<oo7::Keyring, String> {
 }
 
 /// Reads the key for one database directory.
-pub async fn lookup(database_directory: &Path) -> Lookup {
+pub fn lookup(database_directory: &Path) -> impl Future<Output = Lookup> + 'static {
+    let directory = database_directory.to_path_buf();
+    let task = on_runtime(async move { read(&directory).await });
+    async move { task.await.unwrap_or_else(Lookup::Unavailable) }
+}
+
+async fn read(database_directory: &Path) -> Lookup {
     let keyring = match keyring().await {
         Ok(keyring) => keyring,
         Err(reason) => return Lookup::Unavailable(reason),
@@ -147,7 +184,17 @@ pub async fn lookup(database_directory: &Path) -> Lookup {
 /// with the stored key fails, the empty key is tried, and the migration runs
 /// again with the same key. The reverse order loses the key to a database
 /// that has already been re-encrypted with it, which nothing can recover.
-pub async fn remember(database_directory: &Path, key: &DatabaseKey) -> Result<(), String> {
+pub fn remember(
+    database_directory: &Path,
+    key: &DatabaseKey,
+) -> impl Future<Output = Result<(), String>> + 'static {
+    let directory = database_directory.to_path_buf();
+    let key = key.clone();
+    let task = on_runtime(async move { write(&directory, &key).await });
+    async move { task.await.and_then(|written| written) }
+}
+
+async fn write(database_directory: &Path, key: &DatabaseKey) -> Result<(), String> {
     let keyring = keyring().await?;
     keyring
         .create_item(
@@ -169,7 +216,15 @@ pub async fn remember(database_directory: &Path, key: &DatabaseKey) -> Result<()
 /// Drops the key for a database that has been retired. Best-effort: a key
 /// left behind protects nothing that still exists, and a database restored
 /// from a backup would want it.
-pub async fn forget(database_directory: &Path) {
+pub fn forget(database_directory: &Path) -> impl Future<Output = ()> + 'static {
+    let directory = database_directory.to_path_buf();
+    let task = on_runtime(async move { erase(&directory).await });
+    async move {
+        let _ = task.await;
+    }
+}
+
+async fn erase(database_directory: &Path) {
     let Ok(keyring) = keyring().await else {
         return;
     };
@@ -181,6 +236,52 @@ pub async fn forget(database_directory: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Polls a future to completion on a plain thread. Deliberately not a
+    /// Tokio runtime: this is what `glib::spawn_future_local` is, and what
+    /// every caller on the GTK main thread hands these futures to.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    /// The secret store is reached through `zbus`, whose internal spawns
+    /// panic off a Tokio runtime rather than failing — and the GTK main loop
+    /// is not one. `spawn_blocking` stands in for those spawns here, because
+    /// it panics in exactly the same place and needs no D-Bus: a test that
+    /// talked to the real keyring could put an unlock prompt in front of a
+    /// user running `cargo test`.
+    ///
+    /// Awaiting this off a runtime is what "cancel adding this account" does.
+    #[test]
+    fn secret_store_work_runs_on_the_core_runtime_whatever_awaits_it() {
+        let answer = block_on(on_runtime(async {
+            tokio::task::spawn_blocking(|| KEY_BYTES)
+                .await
+                .expect("the blocking task ran")
+        }));
+        assert_eq!(answer.expect("the runtime took the work"), KEY_BYTES);
+    }
 
     #[test]
     fn a_generated_key_is_thirty_two_random_bytes() {
