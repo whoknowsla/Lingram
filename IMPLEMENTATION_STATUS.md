@@ -2073,6 +2073,34 @@ file log verbosity 1, stderr not redirected).
     `zbus` and needs no D-Bus — a test that talked to the real keyring could
     put an unlock prompt in front of anyone running `cargo test`.
 
+93. **TDLib will not re-encrypt the database of a client that has not signed
+    in.** `setDatabaseEncryptionKey` appears in none of TDLib's three
+    exemption lists — `Td::is_preinitialization_request`,
+    `Td::is_preauthentication_request`, `is_authentication_request` — so
+    `Td::request` answers it `401 Unauthorized` until
+    `auth_manager_->is_authorized()`, which is `authorizationStateReady`
+    (`Td.cpp:365`, handler at `Requests.cpp:2046`). `bootstrap_client` sent it
+    immediately after `setTdlibParameters`, which is the one moment no client
+    is authorized yet, so the migration failed and the app said so out loud:
+    "Not encrypted: the database could not be encrypted (TDLib error 401:
+    Unauthorized)", spoken `Urgent`. Worse, it did not heal — the key was
+    written to the secret store first, so every later launch found it,
+    watched TDLib refuse it against a database that was still unencrypted,
+    reopened with the empty key and re-ran the same refused migration. An
+    account added and signed into through this client therefore *never* got
+    an encrypted binlog, which is the whole of invariant 85.
+    `bootstrap_client` now waits for `AuthState::Ready` before it writes the
+    key or sends the request; the sign-in screen is part of that wait, not a
+    failure of it, and only a closed client or a dead reducer ends it.
+    `StorageProtection` stays `Unknown` — "Checking…" — meanwhile, rather than
+    publishing a verdict the client is not yet able to reach. Costs a
+    signed-in account nothing: it is `Ready` in the same breath.
+    `reducer::tests::the_start_up_options_do_not_hold_back_the_parameters`
+    asserts the 401 against a real TDLib, because the rule is TDLib's and
+    those lists are the only place it is written down;
+    `the_migration_waits_through_the_sign_in_screen` and
+    `a_client_that_goes_away_never_migrates` cover the wait itself.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

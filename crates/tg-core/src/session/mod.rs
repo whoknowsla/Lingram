@@ -185,6 +185,7 @@ impl Session {
                 database_directory: session_dir.to_string_lossy().into_owned(),
                 use_test_dc: std::env::var_os("LINGRAM_TEST_DC").is_some(),
                 protection_tx,
+                auth_rx: auth_rx.clone(),
             },
             messages: Arc::clone(&messages),
             logged_out: Arc::clone(&logged_out),

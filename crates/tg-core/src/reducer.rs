@@ -104,6 +104,11 @@ pub(crate) struct BootstrapConfig {
     pub use_test_dc: bool,
     /// Published once the database's encryption state is settled.
     pub protection_tx: watch::Sender<StorageProtection>,
+    /// This client's authorization state. `setDatabaseEncryptionKey` is not
+    /// one of TDLib's pre-authentication requests, so the migration in
+    /// [`bootstrap_client`] cannot even be attempted until this reaches
+    /// [`AuthState::Ready`].
+    pub auth_rx: watch::Receiver<AuthState>,
 }
 
 pub(crate) async fn run(mut reducer: Reducer, mut updates: mpsc::UnboundedReceiver<Value>) {
@@ -812,6 +817,12 @@ impl Reducer {
 /// * **No secret store.** Nothing changes and [`StorageProtection`] carries
 ///   the reason, because a client that quietly kept the key next to the data
 ///   it protects would be claiming a protection it does not have.
+///
+/// Both migrating outcomes then wait for `authorizationStateReady` before
+/// touching the key, because TDLib refuses `setDatabaseEncryptionKey` from an
+/// unauthorized client (see [`authorized`]). Until then [`StorageProtection`]
+/// stays `Unknown` — "Checking…" — rather than claiming a verdict the client
+/// is not yet in a position to have reached.
 async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     send_initial_options(&handle);
 
@@ -873,8 +884,26 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     let Some(key) = pending else {
         return;
     };
-    // Stored first: see `keystore::remember` for why this order is the
-    // recoverable one.
+    // Re-encrypting the database is not something an unauthorized client may
+    // do. `setDatabaseEncryptionKey` is absent from all three of TDLib's
+    // exemptions — `Td::is_preinitialization_request`,
+    // `Td::is_preauthentication_request` and `is_authentication_request` — so
+    // `Td::request` answers it with 401 Unauthorized until
+    // `auth_manager_->is_authorized()`, which is `authorizationStateReady`
+    // (`Td.cpp:365`). Sending it straight after `setTdlibParameters` meant an
+    // account that had not signed in yet could never encrypt its database,
+    // and said so out loud: "Not encrypted: the database could not be
+    // encrypted (TDLib error 401: Unauthorized)". It did not heal on the next
+    // launch either, because the key was already in the store by then, so
+    // every start re-ran the same refused migration.
+    //
+    // Waiting costs a signed-in account nothing — it is `Ready` within the
+    // same breath — and costs a new account only the sign-in it was going to
+    // do anyway. The key is still written to the store immediately before the
+    // request, which is the recoverable order (`keystore::remember`).
+    if !authorized(bootstrap.auth_rx.clone()).await {
+        return;
+    }
     if let Err(reason) = crate::keystore::remember(&directory, &key).await {
         report_unencrypted(&bootstrap, reason);
         return;
@@ -958,6 +987,27 @@ async fn send_parameters(
         .map(drop)
 }
 
+/// Waits for this client to reach [`AuthState::Ready`].
+///
+/// `false` means it never will: the client closed, or its reducer is gone.
+/// Every other state is a step on the way there, including the sign-in
+/// screen, which is where a newly added account sits for as long as the user
+/// takes to type a phone number.
+async fn authorized(mut auth: watch::Receiver<AuthState>) -> bool {
+    loop {
+        // Scoped: the borrow must not be held across the await below.
+        let state = auth.borrow_and_update().clone();
+        match state {
+            AuthState::Ready => return true,
+            AuthState::Closed => return false,
+            _ => {}
+        }
+        if auth.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
 fn report_unencrypted(bootstrap: &BootstrapConfig, reason: String) {
     tracing::warn!(%reason, "the message database is not encrypted at rest");
     let _ = bootstrap
@@ -985,6 +1035,46 @@ mod tests {
     /// Everything below is answered locally by TDLib; opening an empty
     /// database takes milliseconds. Past this, a request is stuck.
     const PATIENCE: Duration = Duration::from_secs(15);
+
+    /// The sign-in screen is not a failure to authorize, it is the wait. A
+    /// newly added account sits there for as long as the user takes to type a
+    /// phone number, and the migration has to still be there afterwards —
+    /// giving up would leave that account's database unencrypted for good.
+    #[tokio::test]
+    async fn the_migration_waits_through_the_sign_in_screen() {
+        let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
+        let waiting = tokio::spawn(authorized(auth_rx));
+
+        auth_tx.send_replace(AuthState::WaitRegistration);
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting.is_finished(),
+            "it gave up before the user signed in"
+        );
+
+        auth_tx.send_replace(AuthState::Ready);
+        assert!(
+            tokio::time::timeout(PATIENCE, waiting)
+                .await
+                .expect("the wait never ended")
+                .expect("the wait task panicked"),
+            "signing in did not release the migration"
+        );
+    }
+
+    /// Both ways a client can stop existing. Waiting forever on either would
+    /// hold the bootstrap task — and the key it is carrying — for the life of
+    /// the process.
+    #[tokio::test]
+    async fn a_client_that_goes_away_never_migrates() {
+        let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
+        auth_tx.send_replace(AuthState::Closed);
+        assert!(!authorized(auth_rx).await);
+
+        let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
+        drop(auth_tx);
+        assert!(!authorized(auth_rx).await);
+    }
 
     /// Joins the process-global receive thread and removes the test database
     /// however the test ends. A failed assertion unwinds past anything written
@@ -1030,12 +1120,14 @@ mod tests {
         runtime.block_on(async {
             let (handle, mut updates) = TdRuntime::global().create_client();
             let (protection_tx, _protection) = watch::channel(StorageProtection::Unknown);
+            let (_auth_tx, auth_rx) = watch::channel(AuthState::WaitTdlibParameters);
             let bootstrap = BootstrapConfig {
                 api_id: 1,
                 api_hash: "test".to_owned(),
                 database_directory: teardown.directory.to_string_lossy().into_owned(),
                 use_test_dc: true,
                 protection_tx,
+                auth_rx,
             };
 
             send_initial_options(&handle);
@@ -1061,6 +1153,28 @@ mod tests {
                 .and_then(|text| text.parse::<i64>().ok())
                 .or_else(|| value.as_i64());
             assert_eq!(count, Some(25), "the start-up options were not applied");
+
+            // The same client, still unauthorized, pins the other half of the
+            // bootstrap's contract: TDLib refuses to re-encrypt the database
+            // of a client that has not signed in. This is why
+            // `bootstrap_client` waits for `AuthState::Ready` before it sends
+            // the request, and it is asserted against a real TDLib because it
+            // is TDLib's rule, not this crate's — the exemption lists in
+            // `Td.cpp` are the only place it is written down.
+            let refused = tokio::time::timeout(
+                PATIENCE,
+                handle.send_raw(json!({
+                    "@type": "setDatabaseEncryptionKey",
+                    "new_encryption_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                })),
+            )
+            .await
+            .expect("setDatabaseEncryptionKey was never answered")
+            .expect_err("an unauthorized client must not be able to change the database key");
+            assert!(
+                refused.to_string().contains("401"),
+                "expected 401 Unauthorized, got: {refused}"
+            );
 
             handle
                 .send_raw(json!({"@type": "close"}))

@@ -950,7 +950,17 @@ announcement is a missing control, not a cosmetic gap.
   unchanged, but said — never silently stored in the clear. Anything sent
   before `setTdlibParameters` is sent, never awaited: TDLib parks it until the
   parameters arrive, and awaiting it hung every account at start-up
-  (invariant 91).
+  (invariant 91). The other half — `setDatabaseEncryptionKey`, which migrates
+  a database that opened with the empty key — waits for
+  `authorizationStateReady`: TDLib exempts it from none of its three
+  pre-authorization lists and answers 401 to a client that has not signed in,
+  so an account added through this client never got an encrypted binlog
+  (invariant 93). And nothing in `keystore.rs` is a plain `async fn`: `oo7`
+  reaches the secret store through a tokio-only `zbus`, whose internal spawns
+  *panic* off a runtime, so every entry point hands its work to the tg-core
+  runtime and returns a future any executor can await — the GTK main loop is
+  not one, and a panic inside `glib::spawn_future_local` kills that future
+  silently (invariant 92).
 - **An account directory is retired only after `authorizationStateClosed` was
   observed** (`Session::close` answers whether it was), by renaming it out of
   the numeric namespace before deleting it. Account ids are persisted and never
