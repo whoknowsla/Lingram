@@ -208,35 +208,10 @@ fn row_chat_id(row: &gtk::ListBoxRow) -> ChatId {
 }
 
 fn wire_context_menu(controller: &Rc<Controller>) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[strong]
-        controller,
-        move |_, key, _, state| {
-            if menu::is_context_menu_key(key, state) {
-                open_context_menu(&controller, None);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        }
-    ));
-    controller.list.add_controller(keys);
-
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    click.connect_pressed(clone!(
-        #[strong]
-        controller,
-        move |_, _, x, y| {
-            if let Some(row) = controller.list.row_at_y(y as i32) {
-                row.grab_focus();
-                controller.list.select_row(Some(&row));
-            }
-            open_context_menu(&controller, Some((x, y)));
-        }
-    ));
-    controller.list.add_controller(click);
+    menu::wire_list_context_menu(&controller.list, {
+        let controller = Rc::clone(controller);
+        move |point| open_context_menu(&controller, point)
+    });
 }
 
 fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
@@ -948,23 +923,7 @@ impl Controller {
 
     fn facts_for(&self, chat: &Chat) -> ChatRowFacts {
         let my_id = self.session.store.my_id();
-        let mut facts = ChatRowFacts::default();
-        if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
-            facts.is_saved_messages = user_id == my_id && user_id != 0;
-            self.session.store.with_user(user_id, |user| {
-                facts.is_bot = user.kind == UserKind::Bot;
-                facts.is_online = user.is_online && user_id != my_id;
-                // TDLib leaves `chat.title` empty for deleted accounts; the
-                // user record still carries whatever name is known.
-                facts.fallback_title = user.full_name();
-            });
-        }
-        // A secret chat row says where its key exchange has got to instead of
-        // a message preview, so the row needs the secret chat itself.
-        facts.secret_chat = chat
-            .kind
-            .secret_chat_id()
-            .and_then(|id| self.session.store.secret_chat(id));
+        let mut facts = peer_facts(&self.session, chat);
         if let Some(last) = &chat.last_message {
             facts.last_is_own =
                 last.is_outgoing || (last.sender_user_id == Some(my_id) && my_id != 0);
@@ -979,6 +938,32 @@ impl Controller {
         }
         facts
     }
+}
+
+/// The facts about a chat's other side that its narration needs and the chat
+/// itself does not carry: who the person is, and how far a secret chat's key
+/// exchange has got. Every surface that names a chat row builds these, and
+/// they must agree — the same chat may be on screen in two of them at once.
+pub(crate) fn peer_facts(session: &Session, chat: &Chat) -> ChatRowFacts {
+    let my_id = session.store.my_id();
+    let mut facts = ChatRowFacts::default();
+    if let Some(user_id) = chat.kind.peer_user_id() {
+        facts.is_saved_messages = user_id == my_id && user_id != 0;
+        session.store.with_user(user_id, |user| {
+            facts.is_bot = user.kind == UserKind::Bot;
+            facts.is_online = user.is_online && user_id != my_id;
+            // TDLib leaves `chat.title` empty for deleted accounts; the user
+            // record still carries whatever name is known.
+            facts.fallback_title = user.full_name();
+        });
+    }
+    // A secret chat row says where its key exchange has got to instead of a
+    // message preview, so the row needs the secret chat itself.
+    facts.secret_chat = chat
+        .kind
+        .secret_chat_id()
+        .and_then(|id| session.store.secret_chat(id));
+    facts
 }
 
 /// Collapses a message preview to a single short line for display.

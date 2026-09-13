@@ -94,7 +94,7 @@ pub fn present(
         .build();
     loading.set_accessible_role(gtk::AccessibleRole::Status);
     window.set_child(Some(&loading));
-    crate::chat_create::wire_escape(&window);
+    crate::focus::wire_escape(&window);
     // This window does most of its talking through the announcer — status,
     // page names, save results — so it has to be the node they come from.
     announcer.add_root(&window);

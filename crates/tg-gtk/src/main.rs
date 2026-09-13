@@ -43,6 +43,7 @@ mod search;
 mod secret;
 mod settings;
 mod sounds;
+mod timers;
 mod topics;
 mod voice;
 mod widgets;

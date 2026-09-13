@@ -32,17 +32,7 @@ fn shell(ctx: &Rc<Ctx>, title: &str) -> (gtk::Window, gtk::Box) {
     content.set_margin_end(12);
     window.set_child(Some(&content));
 
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let closable = window.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            closable.close();
-            return glib::Propagation::Stop;
-        }
-        glib::Propagation::Proceed
-    });
-    window.add_controller(keys);
+    crate::focus::wire_escape(&window);
     (window, content)
 }
 
@@ -96,11 +86,7 @@ fn pick(
     buttons.append(&save);
     content.append(&buttons);
 
-    cancel.connect_clicked(clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
     save.connect_clicked(clone!(
         #[weak]
         window,
@@ -245,11 +231,7 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     buttons.append(&save);
     content.append(&buttons);
 
-    cancel.connect_clicked(clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
     save.connect_clicked(clone!(
@@ -369,11 +351,7 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     buttons.append(&save);
     content.append(&buttons);
 
-    cancel.connect_clicked(clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
     save.connect_clicked(clone!(
@@ -471,11 +449,7 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     buttons.append(&next);
     content.append(&buttons);
 
-    cancel.connect_clicked(clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
     next.connect_clicked(clone!(

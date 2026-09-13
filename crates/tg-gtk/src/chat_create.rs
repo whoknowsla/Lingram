@@ -167,11 +167,7 @@ pub fn present(
         move |_| revalidate()
     });
 
-    cancel.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
 
     let on_created = Rc::new(on_created);
     create.connect_clicked({
@@ -259,7 +255,7 @@ pub fn present(
         }
     });
 
-    wire_escape(&window);
+    focus::wire_escape(&window);
     // Announcements while this window is on screen have to come *from* it, or
     // they are emitted in the window the user just left.
     announcer.add_root(&window);
@@ -391,11 +387,7 @@ pub(crate) fn pick_members(
         root.append(&buttons);
         window.set_child(Some(&root));
 
-        cancel.connect_clicked(glib::clone!(
-            #[weak]
-            window,
-            move |_| window.close()
-        ));
+        crate::widgets::close_on_click(&cancel, &window);
         save.connect_clicked(glib::clone!(
             #[weak]
             window,
@@ -429,32 +421,10 @@ pub(crate) fn pick_members(
                 move || Some(save.clone().upcast())
             },
         );
-        wire_escape(&window);
+        focus::wire_escape(&window);
         window.present();
         if !focus::focus_list(&list) {
             save.grab_focus();
         }
     });
-}
-
-/// Escape closes the window, in the capture phase so it never reaches the
-/// chat surface's own Escape ladder behind it.
-pub(crate) fn wire_escape(window: &gtk::Window) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    window.add_controller(keys);
 }

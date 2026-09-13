@@ -142,11 +142,7 @@ pub fn present(
     root.append(&close);
     window.set_child(Some(&root));
 
-    close.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&close, &window);
     // Set while one of this window's own confirmations is up: this Escape
     // runs in the capture phase, so without the guard the first Escape out of
     // a dialog would close the whole information window instead of the
@@ -323,33 +319,6 @@ fn paged_list(label: &str, description: &str) -> (gtk::ListBox, gtk::ScrolledWin
     (list, scroller)
 }
 
-/// One row: a single accessible node whose name is the whole sentence, with
-/// the visible label marked `Presentation` so it is not read twice.
-fn append_row(
-    list: &gtk::ListBox,
-    visible: &str,
-    narration: &str,
-    activatable: bool,
-) -> gtk::ListBoxRow {
-    let label = gtk::Label::builder()
-        .label(visible)
-        .xalign(0.0)
-        .wrap(true)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(12)
-        .margin_end(12)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    let row = gtk::ListBoxRow::builder()
-        .child(&label)
-        .activatable(activatable)
-        .build();
-    row.update_property(&[gtk::accessible::Property::Label(narration)]);
-    list.append(&row);
-    row
-}
-
 /// Removes the trailing "Load more" row, if there is one, so the next page
 /// can be appended after the rows it already has.
 fn take_more_row(
@@ -410,7 +379,7 @@ fn information_page(
 
     let rows: Rc<Vec<ProfileRow>> = Rc::new(tg_summary::chat_profile_rows(profile, now_unix()));
     for row in rows.iter() {
-        append_row(
+        crate::widgets::append_labelled_row(
             &list,
             &format!("{}: {}", row.name, row.value),
             &row.narration(),
@@ -982,7 +951,9 @@ fn media_page(
                             let sender = session.store.sender_name(message);
                             let narration =
                                 tg_summary::message_search_result_label(message, &sender, now);
-                            append_row(&list, &narration, &narration, true);
+                            crate::widgets::append_labelled_row(
+                                &list, &narration, &narration, true,
+                            );
                             rows.borrow_mut().push(PagedRow::Message(message.id));
                         }
                         shown.set(shown.get() + page.messages.len());
@@ -990,8 +961,12 @@ fn media_page(
                         let capped = shown.get() >= MAX_ROWS;
                         let more = next.borrow().is_some() && !page.messages.is_empty();
                         if more && !capped {
-                            *more_row.borrow_mut() =
-                                Some(append_row(&list, "Load more", "Load more", true));
+                            *more_row.borrow_mut() = Some(crate::widgets::append_labelled_row(
+                                &list,
+                                "Load more",
+                                "Load more",
+                                true,
+                            ));
                             rows.borrow_mut().push(PagedRow::More);
                         }
                         let summary =

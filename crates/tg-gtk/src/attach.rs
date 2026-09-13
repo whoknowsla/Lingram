@@ -237,13 +237,8 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
         .build();
     group.add(&as_file);
 
-    let too_long = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label"])
-        .build();
-    too_long.set_accessible_role(gtk::AccessibleRole::Status);
+    let too_long = crate::widgets::status_label("");
+    too_long.add_css_class("dim-label");
     too_long.set_visible(false);
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -340,13 +335,8 @@ fn create_poll(ctx: Rc<Ctx>) {
     // Says what is still missing. A Status role is read when its text
     // changes without moving focus, which is exactly right for a rule the
     // user runs into while typing.
-    let problem_label = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label"])
-        .build();
-    problem_label.set_accessible_role(gtk::AccessibleRole::Status);
+    let problem_label = crate::widgets::status_label("");
+    problem_label.add_css_class("dim-label");
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
     form.append(&question_group);

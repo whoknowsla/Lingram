@@ -109,18 +109,7 @@ impl Invoice {
     fn parse(v: &Value) -> Self {
         Invoice {
             currency: text(v, "currency"),
-            price_parts: v["price_parts"]
-                .as_array()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .map(|part| PricePart {
-                            label: text(part, "label"),
-                            amount: part["amount"].as_i64().unwrap_or(0),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            price_parts: price_parts(&v["price_parts"]),
             subscription_period: v["subscription_period"].as_i64().unwrap_or(0) as i32,
             max_tip_amount: v["max_tip_amount"].as_i64().unwrap_or(0),
             suggested_tip_amounts: i64_list(&v["suggested_tip_amounts"]),
@@ -320,18 +309,7 @@ impl ShippingOption {
         ShippingOption {
             id: text(v, "id"),
             title: text(v, "title"),
-            price_parts: v["price_parts"]
-                .as_array()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .map(|part| PricePart {
-                            label: text(part, "label"),
-                            amount: part["amount"].as_i64().unwrap_or(0),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            price_parts: price_parts(&v["price_parts"]),
         }
     }
 
@@ -785,6 +763,22 @@ fn current_year_month() -> (u32, u32) {
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     let year = year + i64::from(month <= 2);
     (year as u32, month as u32)
+}
+
+/// TDLib's `labeledPricePart` array: what an invoice or a shipping option is
+/// made of, in the order the server listed it.
+fn price_parts(v: &Value) -> Vec<PricePart> {
+    v.as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .map(|part| PricePart {
+                    label: text(part, "label"),
+                    amount: part["amount"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text(v: &Value, key: &str) -> String {

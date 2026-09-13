@@ -2,6 +2,8 @@
 
 use gtk::prelude::*;
 
+use crate::focus;
+
 /// Presents `text` in a modal text view. The text view receives initial focus
 /// so keyboard and screen-reader users can immediately read, select, and copy
 /// without crossing decorative controls first.
@@ -64,28 +66,8 @@ pub fn present(parent: &gtk::Window, text: &str, on_close: impl Fn() + 'static) 
     root.append(&close);
     window.set_child(Some(&root));
 
-    close.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    window.add_controller(keys);
+    crate::widgets::close_on_click(&close, &window);
+    focus::wire_escape(&window);
     window.connect_close_request(move |_| {
         on_close();
         glib::Propagation::Proceed

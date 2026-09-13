@@ -149,12 +149,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     controls.append(&new_button);
     root.append(&controls);
 
-    let status = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status.set_accessible_role(gtk::AccessibleRole::Status);
+    let status = crate::widgets::status_label("");
     root.append(&status);
 
     let list = gtk::ListBox::builder()
@@ -753,14 +748,7 @@ impl Controller {
             .build();
         window.update_property(&[gtk::accessible::Property::Modal(true)]);
 
-        let content = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(10)
-            .margin_top(18)
-            .margin_bottom(18)
-            .margin_start(18)
-            .margin_end(18)
-            .build();
+        let content = crate::widgets::dialog_content(10);
         content.append(
             &gtk::Label::builder()
                 .label(if editing { "Edit topic" } else { "New topic" })
@@ -804,19 +792,10 @@ impl Controller {
             choice
         });
 
-        let status = gtk::Label::builder()
-            .label("")
-            .wrap(true)
-            .xalign(0.0)
-            .build();
-        status.set_accessible_role(gtk::AccessibleRole::Status);
+        let status = crate::widgets::status_label("");
         content.append(&status);
 
-        let buttons = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk::Align::End)
-            .build();
+        let buttons = crate::widgets::button_row();
         let cancel = gtk::Button::with_label("Cancel");
         let save = gtk::Button::builder()
             .label(if editing { "Save" } else { "Create" })
@@ -943,7 +922,7 @@ impl Controller {
             closing.dialog_open.set(false);
             glib::Propagation::Proceed
         });
-        crate::chat_create::wire_escape(&window);
+        crate::focus::wire_escape(&window);
         window.present();
         name.grab_focus();
     }

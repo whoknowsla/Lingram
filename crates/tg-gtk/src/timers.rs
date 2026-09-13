@@ -1,0 +1,40 @@
+//! Restartable timers.
+//!
+//! Several surfaces here wait for typing to stop before they act: a search
+//! that ran per keystroke would fire a request for every prefix, and a read
+//! marker or draft written per scroll or per character would do the same to
+//! the server. Each of them holds the pending timer so the next keystroke can
+//! cancel it, and each of them has to clear that field when the timer fires —
+//! a stale id left there is later removed as if it were still pending.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk::glib;
+
+/// Restarts `owner`'s debounce timer: anything still pending is cancelled,
+/// and `run` fires after `delay` unless another call restarts it first.
+///
+/// `timer` names the field the pending id lives in, which is cleared before
+/// `run` is called. The owner is held weakly, so a surface that has closed
+/// takes its timer with it.
+pub fn debounce<T: 'static>(
+    owner: &Rc<T>,
+    timer: fn(&T) -> &RefCell<Option<glib::SourceId>>,
+    delay: Duration,
+    run: impl FnOnce(&Rc<T>) + 'static,
+) {
+    if let Some(pending) = timer(owner).borrow_mut().take() {
+        pending.remove();
+    }
+    let weak = Rc::downgrade(owner);
+    let id = glib::timeout_add_local_once(delay, move || {
+        let Some(owner) = weak.upgrade() else {
+            return;
+        };
+        timer(&owner).borrow_mut().take();
+        run(&owner);
+    });
+    *timer(owner).borrow_mut() = Some(id);
+}

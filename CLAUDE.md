@@ -1068,6 +1068,19 @@ property never survives; use the `labelled-by` relation to a real label widget.
 Dialog fields do the same. Non-standard key maps go in `Description` (GTK asks
 for `HELP_TEXT`, but gtk4-rs 0.11 does not bind it and Orca reads `Description`).
 
+**Where the shapes these rules describe actually live.** Each of them is one
+function, and a second copy is a second chance to get the rule wrong:
+`tg-gtk/src/widgets.rs` builds the rows (`append_narration_row`,
+`append_labelled_row`, `append_compact_row` — one accessible node, the label
+inside it `Presentation`), the re-readable `status_label`, a hand-built
+window's `dialog_content` and `button_row`, and `close_on_click`;
+`focus.rs` owns the keyboard policy, including `wire_escape`;
+`menu.rs` owns `wire_list_context_menu` (the capture-phase menu key, and the
+click that moves focus and selection first); `timers.rs` owns `debounce`;
+`announcer.rs` owns the policy matrix. In tg-core, `completion.rs` is the half
+the `/` and `@` completions share, and `types.rs` holds the TDLib field
+decoders — `parse_int64` above all, the one CLAUDE.md has always pointed at.
+
 `IMPLEMENTATION_STATUS.md` holds the numbered list of these invariants plus every
 documented divergence from the design docs. **Read it before changing UI code and
 update it when you learn a new one** — that file is how this knowledge survives

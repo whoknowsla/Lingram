@@ -14,9 +14,8 @@ use glib::clone;
 use gtk::prelude::*;
 use tg_core::localtime::now_unix;
 use tg_core::search::{build_rows, result_count, SearchRow};
-use tg_core::types::{ChatId, ChatKind, UserKind};
+use tg_core::types::ChatId;
 use tg_core::Session;
-use tg_summary::ChatRowFacts;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -174,18 +173,12 @@ impl Search {
 }
 
 fn schedule_query(inner: &Rc<Inner>, query: String) {
-    if let Some(timer) = inner.timer.borrow_mut().take() {
-        timer.remove();
-    }
-    let weak = Rc::downgrade(inner);
-    let id = glib::timeout_add_local_once(Duration::from_millis(DEBOUNCE_MS), move || {
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        inner.timer.borrow_mut().take();
-        run_query(&inner, query);
-    });
-    *inner.timer.borrow_mut() = Some(id);
+    crate::timers::debounce(
+        inner,
+        |inner| &inner.timer,
+        Duration::from_millis(DEBOUNCE_MS),
+        move |inner| run_query(inner, query),
+    );
 }
 
 fn run_query(inner: &Rc<Inner>, query: String) {
@@ -250,7 +243,7 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                 inner.rows.borrow_mut().push(None);
             }
             SearchRow::Chat(chat) => {
-                let facts = facts_for(inner, chat);
+                let facts = crate::chat_list::peer_facts(&inner.session, chat);
                 let title = gtk::Label::builder()
                     .label(tg_summary::chat_display_title(chat, &facts))
                     .halign(gtk::Align::Start)
@@ -271,22 +264,4 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
             }
         }
     }
-}
-
-fn facts_for(inner: &Rc<Inner>, chat: &tg_core::types::Chat) -> ChatRowFacts {
-    let my_id = inner.session.store.my_id();
-    let mut facts = ChatRowFacts::default();
-    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
-        facts.is_saved_messages = user_id == my_id && user_id != 0;
-        if let Some(user) = inner.session.store.user(user_id) {
-            facts.is_bot = user.kind == UserKind::Bot;
-            facts.is_online = user.is_online && user_id != my_id;
-            facts.fallback_title = user.full_name();
-        }
-    }
-    facts.secret_chat = chat
-        .kind
-        .secret_chat_id()
-        .and_then(|id| inner.session.store.secret_chat(id));
-    facts
 }

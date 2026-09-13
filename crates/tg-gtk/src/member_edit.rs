@@ -30,7 +30,7 @@ use tg_core::Session;
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
-use crate::chat_create::wire_escape;
+use crate::focus::wire_escape;
 
 /// The chat facts both editors need and neither can derive from a member.
 #[derive(Clone)]
@@ -208,19 +208,10 @@ fn build_admin_editor(
         entry
     });
 
-    let status_label = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status_label.set_accessible_role(gtk::AccessibleRole::Status);
+    let status_label = crate::widgets::status_label("");
     content.append(&status_label);
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::End)
-        .build();
+    let buttons = crate::widgets::button_row();
     let transfer = gtk::Button::builder()
         .label("Transfer ownership\u{2026}")
         .visible(moderation::can_transfer_ownership(
@@ -459,19 +450,10 @@ fn ask_password(
     content.append(&label);
     content.append(&entry);
 
-    let status = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status.set_accessible_role(gtk::AccessibleRole::Status);
+    let status = crate::widgets::status_label("");
     content.append(&status);
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::End)
-        .build();
+    let buttons = crate::widgets::button_row();
     let cancel = gtk::Button::with_label("Cancel");
     let confirm = gtk::Button::builder()
         .label("Transfer ownership")
@@ -644,19 +626,10 @@ fn build_restriction_editor(
     duration_row.append(&duration);
     content.append(&duration_row);
 
-    let status_label = gtk::Label::builder()
-        .label("")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status_label.set_accessible_role(gtk::AccessibleRole::Status);
+    let status_label = crate::widgets::status_label("");
     content.append(&status_label);
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::End)
-        .build();
+    let buttons = crate::widgets::button_row();
     let cancel = gtk::Button::with_label("Cancel");
     let save = gtk::Button::builder()
         .label("Save")
@@ -843,14 +816,7 @@ pub fn reinstate(
 }
 
 fn column() -> gtk::Box {
-    gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(18)
-        .margin_end(18)
-        .build()
+    crate::widgets::dialog_content(10)
 }
 
 fn heading(text: &str) -> gtk::Label {

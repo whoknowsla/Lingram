@@ -41,14 +41,7 @@ pub fn present(
         .build();
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
+    let content = crate::widgets::dialog_content(12);
     let heading = gtk::Label::builder()
         .label(&poll.question)
         .wrap(true)
@@ -58,12 +51,7 @@ pub fn present(
         .build();
     content.append(&heading);
 
-    let status = gtk::Label::builder()
-        .label(poll_status(&poll, can_vote))
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status.set_accessible_role(gtk::AccessibleRole::Status);
+    let status = crate::widgets::status_label(poll_status(&poll, can_vote));
     content.append(&status);
 
     let list = gtk::ListBox::builder()
@@ -124,11 +112,7 @@ pub fn present(
         .build();
     content.append(&scroller);
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::End)
-        .build();
+    let buttons = crate::widgets::button_row();
     let vote = gtk::Button::builder()
         .label("Vote")
         .css_classes(["suggested-action"])

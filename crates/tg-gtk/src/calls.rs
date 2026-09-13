@@ -23,6 +23,7 @@ use crate::call_native::{
     next_devices, ConnectionState, Control, DeviceInventory, DeviceKind, Engine, MediaDevice,
     NativeEvent, NativeLibrary, VideoFrame,
 };
+use crate::focus;
 use crate::prefs::Prefs;
 use crate::sounds::{CallEffect, CallSounds};
 
@@ -1585,28 +1586,8 @@ fn present_encryption_emoji(
         button.clipboard().set_text(&copied);
         announcer_copy.announce(Class::Chatter, "Encryption key copied");
     });
-    close.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    window.add_controller(keys);
+    crate::widgets::close_on_click(&close, &window);
+    focus::wire_escape(&window);
     // While this dialog is up it is the active toplevel, so the call window
     // registered with the announcer is not: without this, "Encryption key
     // copied" would be emitted from the shell window the user is not in.

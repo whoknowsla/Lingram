@@ -2827,26 +2827,9 @@ fn populate_bot_list(inner: &Rc<Inner>, items: &[BotItem]) {
                 gtk::AccessibleRole::Link,
             ),
         };
-        // The visual label is Presentation so the row is one accessible node
-        // and the summary is not read twice.
-        let visual = gtk::Label::builder()
-            .label(&text)
-            .halign(gtk::Align::Start)
-            .margin_top(4)
-            .margin_bottom(4)
-            .margin_start(8)
-            .margin_end(8)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
         // A role cannot change after construction, so the row is built with
         // the one that matches what activating it does.
-        let row = gtk::ListBoxRow::builder()
-            .child(&visual)
-            .activatable(true)
-            .accessible_role(role)
-            .build();
-        row.update_property(&[gtk::accessible::Property::Label(&text)]);
-        inner.bot_list.append(&row);
+        crate::widgets::append_compact_row(&inner.bot_list, &text, Some(role), true);
     }
     let first = inner.bot_list.row_at_index(0);
     inner.bot_list.select_row(first.as_ref());
@@ -3539,21 +3522,7 @@ fn render_completion(inner: &Rc<Inner>, matches: Vec<CompletionItem>) {
                     tg_summary::mention_candidate_label(candidate)
                 }
             };
-            let visual = gtk::Label::builder()
-                .label(&text)
-                .halign(gtk::Align::Start)
-                .margin_top(4)
-                .margin_bottom(4)
-                .margin_start(8)
-                .margin_end(8)
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            let row = gtk::ListBoxRow::builder()
-                .child(&visual)
-                .activatable(true)
-                .build();
-            row.update_property(&[gtk::accessible::Property::Label(&text)]);
-            inner.command_list.append(&row);
+            crate::widgets::append_compact_row(&inner.command_list, &text, None, true);
         }
         *inner.command_matches.borrow_mut() = matches;
         let first = inner.command_list.row_at_index(0);
@@ -3945,21 +3914,7 @@ fn populate_reaction_list(inner: &Rc<Inner>, message: &Message) {
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| reaction.reaction_type.fallback_label());
         let text = tg_summary::reaction_label(&emoji, reaction.total_count, reaction.is_chosen);
-        let visual = gtk::Label::builder()
-            .label(&text)
-            .halign(gtk::Align::Start)
-            .margin_top(4)
-            .margin_bottom(4)
-            .margin_start(8)
-            .margin_end(8)
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
-        let row = gtk::ListBoxRow::builder()
-            .child(&visual)
-            .activatable(false)
-            .build();
-        row.update_property(&[gtk::accessible::Property::Label(&text)]);
-        inner.reaction_list.append(&row);
+        crate::widgets::append_compact_row(&inner.reaction_list, &text, None, false);
     }
     let target = selected_index.unwrap_or(0).max(0);
     let selected = inner
@@ -4185,18 +4140,12 @@ fn scroll_to_row(inner: &Rc<Inner>, index: usize) {
 /// partially visible row counts only when it is the final row; sent only
 /// while the window is active; synthetic and unsent rows excluded.
 fn schedule_read_scan(inner: &Rc<Inner>) {
-    if let Some(timer) = inner.read_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    let inner_weak = Rc::downgrade(inner);
-    let id = glib::timeout_add_local_once(Duration::from_millis(READ_DEBOUNCE_MS), move || {
-        let Some(inner) = inner_weak.upgrade() else {
-            return;
-        };
-        inner.read_timer.borrow_mut().take();
-        run_read_scan(&inner);
-    });
-    *inner.read_timer.borrow_mut() = Some(id);
+    crate::timers::debounce(
+        inner,
+        |inner| &inner.read_timer,
+        Duration::from_millis(READ_DEBOUNCE_MS),
+        run_read_scan,
+    );
 }
 
 fn run_read_scan(inner: &Rc<Inner>) {
@@ -4688,17 +4637,12 @@ fn apply_draft_to_ui(inner: &Rc<Inner>, draft: Option<&Draft>, remote: bool) {
 }
 
 fn schedule_draft_flush(inner: &Rc<Inner>) {
-    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    let inner_weak = Rc::downgrade(inner);
-    let id = glib::timeout_add_local_once(Duration::from_millis(DRAFT_DEBOUNCE_MS), move || {
-        if let Some(inner) = inner_weak.upgrade() {
-            inner.draft_timer.borrow_mut().take();
-            flush_draft(&inner);
-        }
-    });
-    *inner.draft_timer.borrow_mut() = Some(id);
+    crate::timers::debounce(
+        inner,
+        |inner| &inner.draft_timer,
+        Duration::from_millis(DRAFT_DEBOUNCE_MS),
+        flush_draft,
+    );
 }
 
 fn flush_draft(inner: &Rc<Inner>) {
@@ -5193,6 +5137,14 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
         }
     ));
 
+    wire_shift_tab_to_history(inner, &inner.discussion_join_button);
+}
+
+/// Shift+Tab from a control standing where the message box would be — Join,
+/// or Unblock — goes back to the history, which is the region before it in
+/// the tab order. Captured, because the button's own handler would otherwise
+/// let GTK walk to whatever happens to follow.
+fn wire_shift_tab_to_history(inner: &Rc<Inner>, widget: &impl IsA<gtk::Widget>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
@@ -5210,7 +5162,7 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
             }
         }
     ));
-    inner.discussion_join_button.add_controller(keys);
+    widget.as_ref().add_controller(keys);
 }
 
 /// The conversation's own unblock. It asks the same question the chat list
@@ -5282,24 +5234,7 @@ fn wire_unblock(inner: &Rc<Inner>) {
         }
     ));
 
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, key, _, state| {
-            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
-            if key == gtk::gdk::Key::ISO_Left_Tab
-                || (matches!(key, gtk::gdk::Key::Tab | gtk::gdk::Key::KP_Tab) && shift)
-            {
-                focus_history_edge(&inner, false);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    inner.unblock_button.add_controller(keys);
+    wire_shift_tab_to_history(inner, &inner.unblock_button);
 }
 
 /// Applies what the chat allows: no message box at all where the user cannot
@@ -6573,22 +6508,7 @@ fn present_reaction_picker(
         }
     ));
 
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        }
-    ));
-    window.add_controller(keys);
+    focus::wire_escape(&window);
     focus::ignore_horizontal_arrows(&list);
     inner.dialog_open.set(true);
     window.connect_close_request(clone!(

@@ -35,7 +35,7 @@ use tg_core::types::{
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
-use crate::chat_create::wire_escape;
+use crate::focus::wire_escape;
 use crate::menu::{Anchor, MenuItem, MenuLine};
 use crate::widgets::append_narration_row as append_row;
 use crate::{focus, menu};
@@ -181,14 +181,7 @@ pub fn present(
         .build();
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
+    let content = crate::widgets::dialog_content(10);
     content.append(
         &gtk::Label::builder()
             .label(format!("Recent actions in {chat_title}"))
@@ -223,12 +216,7 @@ pub fn present(
     search_row.append(&filters_button);
     content.append(&search_row);
 
-    let status = gtk::Label::builder()
-        .label("Loading\u{2026}")
-        .wrap(true)
-        .xalign(0.0)
-        .build();
-    status.set_accessible_role(gtk::AccessibleRole::Status);
+    let status = crate::widgets::status_label("Loading\u{2026}");
     content.append(&status);
 
     let list = gtk::ListBox::builder()
@@ -536,33 +524,10 @@ fn append_event(
 }
 
 fn wire_context_menu(controller: &Rc<Controller>) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
+    menu::wire_list_context_menu(&controller.list, {
         let controller = Rc::clone(controller);
-        move |_, key, _, state| {
-            if menu::is_context_menu_key(key, state) {
-                open_event_menu(&controller, None);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        }
+        move |point| open_event_menu(&controller, point)
     });
-    controller.list.add_controller(keys);
-
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    click.connect_pressed({
-        let controller = Rc::clone(controller);
-        move |_, _, x, y| {
-            if let Some(row) = controller.list.row_at_y(y as i32) {
-                row.grab_focus();
-                controller.list.select_row(Some(&row));
-            }
-            open_event_menu(&controller, Some((x, y)));
-        }
-    });
-    controller.list.add_controller(click);
 }
 
 fn open_event_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
@@ -644,14 +609,7 @@ fn present_filters(controller: &Rc<Controller>) {
         .build();
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
 
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(18)
-        .margin_end(18)
-        .build();
+    let content = crate::widgets::dialog_content(10);
     content.append(
         &gtk::Label::builder()
             .label("Filter recent actions")
@@ -731,11 +689,7 @@ fn present_filters(controller: &Rc<Controller>) {
         .build();
     content.append(&people_scroller);
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::End)
-        .build();
+    let buttons = crate::widgets::button_row();
     let clear = gtk::Button::with_label("Show everything");
     let cancel = gtk::Button::with_label("Cancel");
     let apply = gtk::Button::builder()

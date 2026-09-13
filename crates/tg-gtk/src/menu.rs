@@ -159,6 +159,45 @@ pub fn keep_focus_in_button_menu(button: &gtk::MenuButton) {
 
 /// True for the two key combinations that mean "open the context menu" —
 /// the Menu (application) key and Shift+F10, matching Windows.
+/// Wires a list's two ways of asking for a context menu.
+///
+/// The key controller captures, because `gtk::ListBox` binds the menu key at
+/// class level and would otherwise answer first. A secondary click moves
+/// focus and selection to the row under the pointer before the menu opens,
+/// so the menu, the selection and what the screen reader last named are the
+/// same row.
+pub fn wire_list_context_menu(list: &gtk::ListBox, open: impl Fn(Option<(f64, f64)>) + 'static) {
+    let open = Rc::new(open);
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let open = Rc::clone(&open);
+        move |_, key, _, state| {
+            if is_context_menu_key(key, state) {
+                open(None);
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    list.add_controller(keys);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    click.connect_pressed({
+        let list = list.clone();
+        move |_, _, x, y| {
+            if let Some(row) = list.row_at_y(y as i32) {
+                row.grab_focus();
+                list.select_row(Some(&row));
+            }
+            open(Some((x, y)));
+        }
+    });
+    list.add_controller(click);
+}
+
 pub fn is_context_menu_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     matches!(key, gtk::gdk::Key::Menu)
         || (key == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK))

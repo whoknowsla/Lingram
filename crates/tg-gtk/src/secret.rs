@@ -11,6 +11,7 @@ use tg_core::types::{ChatId, ChatKind, SecretChat};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
+use crate::focus::wire_escape;
 
 /// The key fingerprint, read-only and selectable.
 ///
@@ -101,11 +102,7 @@ pub fn present_encryption_key(
         button.clipboard().set_text(&copied);
         announcer_copy.announce(Class::Chatter, "Encryption key copied");
     });
-    close.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&close, &window);
     wire_escape(&window);
     window.connect_close_request(move |_| {
         on_close();
@@ -208,11 +205,7 @@ pub fn present_self_destruct_timer(
     root.append(&buttons);
     window.set_child(Some(&root));
 
-    cancel.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&cancel, &window);
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let chosen = drop_down.clone();
@@ -265,24 +258,4 @@ pub fn present_self_destruct_timer(
     });
     window.present();
     drop_down.grab_focus();
-}
-
-fn wire_escape(window: &gtk::Window) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(glib::clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    window.add_controller(keys);
 }

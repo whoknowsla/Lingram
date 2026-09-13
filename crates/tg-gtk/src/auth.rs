@@ -13,7 +13,7 @@ use glib::clone;
 use gtk::prelude::*;
 use qrcode::{Color, QrCode};
 use tg_core::types::AuthState;
-use tg_core::{describe_auth_error, Session};
+use tg_core::{describe_auth_error, Session, TdError};
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
@@ -76,6 +76,15 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
         },
         button,
     )
+}
+
+/// Reports a sign-in failure: the sentence is shown inline on the page and
+/// spoken urgently, because an error that only appears visually is an error
+/// this client's user never learns about.
+fn report_error(error: &TdError, error_label: &gtk::Label, announcer: &Announcer) {
+    let text = describe_auth_error(error);
+    error_label.set_label(&text);
+    announcer.announce(Class::Urgent, &text);
 }
 
 pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cancel>) -> AuthView {
@@ -308,9 +317,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 match session.request_qr_authentication(&[]).await {
                     Ok(()) => error_label.set_label(""),
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                         button.set_sensitive(true);
                         button.grab_focus();
                     }
@@ -357,9 +364,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 match result {
                     Ok(()) => error_label.set_label(""),
                     Err(e) => {
-                        let text = describe_auth_error(&e);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&e, &error_label, &announcer);
                         entry.grab_focus();
                     }
                 }
@@ -402,9 +407,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 match result {
                     Ok(()) => error_label.set_label(""),
                     Err(e) => {
-                        let text = describe_auth_error(&e);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&e, &error_label, &announcer);
                         entry.grab_focus();
                     }
                 }
@@ -441,9 +444,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 match result {
                     Ok(()) => announcer.announce(Class::Info, "A new code was requested"),
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                     }
                 }
             });
@@ -473,9 +474,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             glib::spawn_future_local(async move {
                 entry.set_sensitive(true);
                 if let Err(error) = session.submit_email_address(&text).await {
-                    let text = describe_auth_error(&error);
-                    error_label.set_label(&text);
-                    announcer.announce(Class::Urgent, &text);
+                    report_error(&error, &error_label, &announcer);
                     entry.grab_focus();
                 } else {
                     error_label.set_label("");
@@ -516,9 +515,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             glib::spawn_future_local(async move {
                 entry.set_sensitive(true);
                 if let Err(error) = session.submit_email_code(&text).await {
-                    let text = describe_auth_error(&error);
-                    error_label.set_label(&text);
-                    announcer.announce(Class::Urgent, &text);
+                    report_error(&error, &error_label, &announcer);
                     entry.grab_focus();
                 } else {
                     error_label.set_label("");
@@ -555,9 +552,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 match result {
                     Ok(()) => announcer.announce(Class::Info, "A new email code was requested"),
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                     }
                 }
             });
@@ -592,9 +587,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                         entry.set_text("");
                     }
                     Err(e) => {
-                        let text = describe_auth_error(&e);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&e, &error_label, &announcer);
                         entry.grab_focus();
                     }
                 }
@@ -645,9 +638,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                         entry.grab_focus();
                     }
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                         button.grab_focus();
                     }
                 }
@@ -700,9 +691,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                         new_password_entry.grab_focus();
                     }
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                         entry.grab_focus();
                     }
                 }
@@ -788,9 +777,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                         hint_entry.set_text("");
                     }
                     Err(error) => {
-                        let text = describe_auth_error(&error);
-                        error_label.set_label(&text);
-                        announcer.announce(Class::Urgent, &text);
+                        report_error(&error, &error_label, &announcer);
                         password_entry.grab_focus();
                     }
                 }
@@ -831,9 +818,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             let announcer = announcer.clone();
             glib::spawn_future_local(async move {
                 if let Err(e) = session.register(&first, &last).await {
-                    let text = describe_auth_error(&e);
-                    error_label.set_label(&text);
-                    announcer.announce(Class::Urgent, &text);
+                    report_error(&e, &error_label, &announcer);
                 }
             });
         }

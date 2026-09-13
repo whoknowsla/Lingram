@@ -15,9 +15,8 @@ use std::time::Duration;
 use glib::clone;
 use gtk::prelude::*;
 use tg_core::search::{build_rows, SearchRow};
-use tg_core::types::{ChatId, ChatKind, ChatListKey, MessageId, UserKind};
+use tg_core::types::{ChatId, ChatListKey, MessageId};
 use tg_core::Session;
-use tg_summary::ChatRowFacts;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -132,22 +131,7 @@ pub fn present(
     ));
     entry.add_controller(entry_keys);
 
-    let escape = gtk::EventControllerKey::new();
-    escape.set_propagation_phase(gtk::PropagationPhase::Capture);
-    escape.connect_key_pressed(clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        }
-    ));
-    window.add_controller(escape);
+    focus::wire_escape(&window);
 
     list.connect_row_activated(clone!(
         #[strong]
@@ -228,30 +212,26 @@ fn render_recent(picker: &Rc<Picker>) {
 }
 
 fn schedule_query(picker: &Rc<Picker>, query: String) {
-    if let Some(timer) = picker.timer.borrow_mut().take() {
-        timer.remove();
-    }
-    let weak = Rc::downgrade(picker);
-    let id = glib::timeout_add_local_once(Duration::from_millis(DEBOUNCE_MS), move || {
-        let Some(picker) = weak.upgrade() else {
-            return;
-        };
-        picker.timer.borrow_mut().take();
-        let generation = picker.generation.get() + 1;
-        picker.generation.set(generation);
-        glib::spawn_future_local(clone!(
-            #[strong]
-            picker,
-            async move {
-                let results = picker.session.search_chats(&query).await;
-                if picker.generation.get() != generation {
-                    return;
+    crate::timers::debounce(
+        picker,
+        |picker| &picker.timer,
+        Duration::from_millis(DEBOUNCE_MS),
+        move |picker| {
+            let generation = picker.generation.get() + 1;
+            picker.generation.set(generation);
+            glib::spawn_future_local(clone!(
+                #[strong]
+                picker,
+                async move {
+                    let results = picker.session.search_chats(&query).await;
+                    if picker.generation.get() != generation {
+                        return;
+                    }
+                    render(&picker, &build_rows(&results));
                 }
-                render(&picker, &build_rows(&results));
-            }
-        ));
-    });
-    *picker.timer.borrow_mut() = Some(id);
+            ));
+        },
+    );
 }
 
 fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
@@ -279,7 +259,7 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                 picker.rows.borrow_mut().push(None);
             }
             SearchRow::Chat(chat) => {
-                let facts = facts_for(picker, chat);
+                let facts = crate::chat_list::peer_facts(&picker.session, chat);
                 let title = tg_summary::chat_display_title(chat, &facts);
                 let label = gtk::Label::builder()
                     .label(&title)
@@ -299,17 +279,4 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
             }
         }
     }
-}
-
-fn facts_for(picker: &Rc<Picker>, chat: &tg_core::types::Chat) -> ChatRowFacts {
-    let my_id = picker.session.store.my_id();
-    let mut facts = ChatRowFacts::default();
-    if let ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } = chat.kind {
-        facts.is_saved_messages = user_id == my_id && user_id != 0;
-        if let Some(user) = picker.session.store.user(user_id) {
-            facts.is_bot = user.kind == UserKind::Bot;
-            facts.fallback_title = user.full_name();
-        }
-    }
-    facts
 }

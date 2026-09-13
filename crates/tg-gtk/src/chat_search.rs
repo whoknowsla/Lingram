@@ -185,28 +185,8 @@ pub fn present(
         });
     }
 
-    close.connect_clicked(clone!(
-        #[weak]
-        window,
-        move |_| window.close()
-    ));
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[weak]
-        window,
-        #[upgrade_or]
-        glib::Propagation::Proceed,
-        move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                window.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        }
-    ));
-    window.add_controller(keys);
+    crate::widgets::close_on_click(&close, &window);
+    focus::wire_escape(&window);
     focus::ignore_horizontal_arrows(&list);
     focus::make_single_tab_stop(
         &list,
@@ -254,15 +234,12 @@ fn schedule_query(inner: &Rc<Inner>, query: String) {
         return;
     }
     inner.status.set_label("Searching…");
-    let weak = Rc::downgrade(inner);
-    let id = glib::timeout_add_local_once(Duration::from_millis(DEBOUNCE_MS), move || {
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        inner.timer.borrow_mut().take();
-        request_page(&inner, query, generation, None, false);
-    });
-    *inner.timer.borrow_mut() = Some(id);
+    crate::timers::debounce(
+        inner,
+        |inner| &inner.timer,
+        Duration::from_millis(DEBOUNCE_MS),
+        move |inner| request_page(inner, query, generation, None, false),
+    );
 }
 
 fn load_more(inner: &Rc<Inner>) {

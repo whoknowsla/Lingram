@@ -103,3 +103,25 @@ pub fn ignore_horizontal_arrows(widget: &impl IsA<gtk::Widget>) {
     });
     widget.as_ref().add_controller(controller);
 }
+
+/// Escape closes the window, in the capture phase so it never reaches the
+/// chat surface's own Escape ladder behind it.
+pub fn wire_escape(window: &gtk::Window) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                window.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    ));
+    window.add_controller(keys);
+}
