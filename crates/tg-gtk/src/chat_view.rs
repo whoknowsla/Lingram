@@ -518,10 +518,8 @@ pub fn build(
         .selection_mode(gtk::SelectionMode::Single)
         .build();
     bot_list.update_property(&[
-        gtk::accessible::Property::Label("Buttons and links in focused message"),
-        gtk::accessible::Property::Description(
-            "Up and Down move between them, Enter activates. Shift Tab returns to the message.",
-        ),
+        gtk::accessible::Property::Label(tg_summary::bot_items_region_label()),
+        gtk::accessible::Property::Description(tg_summary::bot_items_region_description()),
     ]);
     let bot_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)

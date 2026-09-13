@@ -55,15 +55,25 @@ pub struct ChatRowFacts {
 /// The name to show and speak for a chat. Never empty: a row with no name is
 /// unusable with a screen reader.
 pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
-    if facts.is_saved_messages {
+    display_title(
+        facts.is_saved_messages,
+        chat.kind,
+        &[&chat.title, &facts.fallback_title],
+    )
+}
+
+/// The name to show, whatever the caller could find: the first name that is
+/// not blank, and otherwise what the kind of chat makes of having none.
+fn display_title(is_saved_messages: bool, kind: ChatKind, names: &[&str]) -> String {
+    if is_saved_messages {
         return "Saved Messages".to_owned();
     }
-    for candidate in [chat.title.trim(), facts.fallback_title.trim()] {
+    for candidate in names.iter().map(|name| name.trim()) {
         if !candidate.is_empty() {
             return candidate.to_owned();
         }
     }
-    match chat.kind {
+    match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => "Deleted account".to_owned(),
         _ => "Unnamed chat".to_owned(),
     }
@@ -74,17 +84,7 @@ pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
 /// every name field empty — so a control built from `profile.title` alone
 /// would ask "Block ?" and announce " blocked".
 pub fn profile_display_title(profile: &ChatProfile) -> String {
-    if profile.is_saved_messages {
-        return "Saved Messages".to_owned();
-    }
-    let title = profile.title.trim();
-    if !title.is_empty() {
-        return title.to_owned();
-    }
-    match profile.kind {
-        ChatKind::Private { .. } | ChatKind::Secret { .. } => "Deleted account".to_owned(),
-        _ => "Unnamed chat".to_owned(),
-    }
+    display_title(profile.is_saved_messages, profile.kind, &[&profile.title])
 }
 
 /// Content summary, mirroring `Automation.GetSummary(details: false)`: the
@@ -119,13 +119,49 @@ pub fn selectable_message_text(message: &Message) -> String {
 /// Accessible label for one entry in the focus-only reaction list. Reactions
 /// intentionally do not enter `message_row_label`: arrowing through history
 /// stays concise, while Tab exposes these counted entries on demand.
-pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String {
-    let count = total_count.max(0);
-    let noun = if count == 1 { "reaction" } else { "reactions" };
-    if is_chosen {
-        format!("{emoji}: {count} {noun}, you reacted")
+/// A name with the blanks taken out: the trimmed text, or the fallback when
+/// there is nothing left of it. Remote names are routinely empty here — a
+/// deleted account, a topic TDLib leaves to the client, an account whose
+/// `getMe` has not answered — and a blank label is unusable by ear.
+fn trimmed_or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        fallback
     } else {
-        format!("{emoji}: {count} {noun}")
+        trimmed
+    }
+}
+
+/// What a group's people are called. A channel has subscribers, everything
+/// else has members, and the two are never mixed in one sentence.
+fn member_noun(is_channel: bool) -> &'static str {
+    if is_channel {
+        "subscriber"
+    } else {
+        "member"
+    }
+}
+
+/// "1 reaction" / "3 reactions". Every counted noun this crate speaks takes
+/// a plain "s" plural, and one place to say so keeps a mismatched one from
+/// being read out.
+fn plural<N>(count: N, unit: &str) -> String
+where
+    N: std::fmt::Display + PartialEq + From<u8>,
+{
+    if count == N::from(1) {
+        format!("1 {unit}")
+    } else {
+        format!("{count} {unit}s")
+    }
+}
+
+pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String {
+    let count = plural(total_count.max(0), "reaction");
+    if is_chosen {
+        format!("{emoji}: {count}, you reacted")
+    } else {
+        format!("{emoji}: {count}")
     }
 }
 
@@ -280,8 +316,7 @@ pub fn emoji_category_announcement(index: usize) -> String {
 pub fn comments_label(reply_count: i64) -> String {
     match reply_count.max(0) {
         0 => "Leave a comment".to_owned(),
-        1 => "1 comment".to_owned(),
-        count => format!("{count} comments"),
+        count => plural(count, "comment"),
     }
 }
 
@@ -290,8 +325,7 @@ pub fn comments_label(reply_count: i64) -> String {
 pub fn comments_title(reply_count: i64) -> String {
     match reply_count.max(0) {
         0 => "Comments".to_owned(),
-        1 => "1 comment".to_owned(),
-        count => format!("{count} comments"),
+        count => plural(count, "comment"),
     }
 }
 
@@ -392,16 +426,15 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         rows.push(ProfileRow::copyable("Phone", number.clone(), number));
     }
     if let Some(presence) = profile.presence {
+        // The header's "just now" and "N minutes ago" steps are deliberately
+        // absent here: a row that is read on demand says the time, and an
+        // unknown presence gets no row at all rather than a guess.
         let value = match presence {
-            UserPresence::Online => Some("Online".to_owned()),
+            UserPresence::Unknown => None,
             UserPresence::Offline(timestamp) if timestamp > 0 => {
                 Some(format!("Last seen {}", relative_time(timestamp, now_unix)))
             }
-            UserPresence::Offline(_) => Some("Offline".to_owned()),
-            UserPresence::Recently => Some("Last seen recently".to_owned()),
-            UserPresence::LastWeek => Some("Last seen within a week".to_owned()),
-            UserPresence::LastMonth => Some("Last seen within a month".to_owned()),
-            UserPresence::Unknown => None,
+            other => Some(user_presence_label(other, now_unix)),
         };
         if let Some(value) = value {
             rows.push(ProfileRow::plain("Status", value));
@@ -409,15 +442,9 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
     }
     if let Some(count) = profile.member_count.filter(|count| *count >= 0) {
         let channel = profile.kind.is_channel();
-        let singular = if channel { "subscriber" } else { "member" };
-        let plural = if channel { "subscribers" } else { "members" };
         rows.push(ProfileRow::plain(
             if channel { "Subscribers" } else { "Members" },
-            if count == 1 {
-                format!("1 {singular}")
-            } else {
-                format!("{count} {plural}")
-            },
+            plural(count, member_noun(channel)),
         ));
     }
     if profile.is_premium {
@@ -538,19 +565,14 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
 
 /// What the Members list says about itself once a page has loaded.
 pub fn chat_member_summary(shown: usize, total: i64, is_channel: bool) -> String {
-    let noun = |count: i64| match (is_channel, count) {
-        (true, 1) => "subscriber",
-        (true, _) => "subscribers",
-        (false, 1) => "member",
-        (false, _) => "members",
-    };
+    let noun = member_noun(is_channel);
     if shown == 0 {
-        return format!("No {} listed", noun(0));
+        return format!("No {noun}s listed");
     }
     if total > shown as i64 {
-        format!("{shown} of {total} {}", noun(total))
+        format!("{shown} of {}", plural(total, noun))
     } else {
-        format!("{shown} {}", noun(shown as i64))
+        plural(shown as i64, noun)
     }
 }
 
@@ -565,13 +587,7 @@ pub fn chat_invite_preview(invite: &ChatInvite) -> String {
         "Group".to_owned()
     }];
     if invite.member_count > 0 {
-        let noun = match (channel, invite.member_count) {
-            (true, 1) => "subscriber",
-            (true, _) => "subscribers",
-            (false, 1) => "member",
-            (false, _) => "members",
-        };
-        parts.push(format!("{} {noun}", invite.member_count));
+        parts.push(plural(invite.member_count, member_noun(channel)));
     }
     if !invite.description.trim().is_empty() {
         parts.push(invite.description.trim().to_owned());
@@ -642,13 +658,6 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
 /// out in full words because it is read aloud. Unigram's `Locale.FormatTtl`
 /// abbreviates ("5s"), which a screen reader says as "five ess".
 pub fn self_destruct_timer_label(seconds: i64) -> String {
-    fn plural(count: i64, unit: &str) -> String {
-        if count == 1 {
-            format!("1 {unit}")
-        } else {
-            format!("{count} {unit}s")
-        }
-    }
     match seconds {
         s if s <= 0 => "Off".to_owned(),
         s if s < 60 => plural(s, "second"),
@@ -712,12 +721,7 @@ pub fn user_presence_label(presence: UserPresence, now_unix: i64) -> String {
             if elapsed < 60 {
                 "Last seen just now".to_owned()
             } else if elapsed < 60 * 60 {
-                let minutes = elapsed / 60;
-                if minutes == 1 {
-                    "Last seen 1 minute ago".to_owned()
-                } else {
-                    format!("Last seen {minutes} minutes ago")
-                }
+                format!("Last seen {} ago", plural(elapsed / 60, "minute"))
             } else {
                 format!("Last seen {}", relative_time(timestamp, now_unix))
             }
@@ -776,13 +780,7 @@ pub fn conversation_header_status(
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
             let mut parts = Vec::with_capacity(2);
             if member_count > 0 {
-                let channel = kind.is_channel();
-                parts.push(match (channel, member_count) {
-                    (true, 1) => "1 subscriber".to_owned(),
-                    (true, count) => format!("{count} subscribers"),
-                    (false, 1) => "1 member".to_owned(),
-                    (false, count) => format!("{count} members"),
-                });
+                parts.push(plural(member_count, member_noun(kind.is_channel())));
             }
             // Unigram suppresses 0 and 1: seeing yourself as the sole online
             // member adds no useful information.
@@ -966,12 +964,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
                 parts.push("Final results".to_owned());
             }
             if details && poll.total_voter_count > 0 {
-                let noun = if poll.total_voter_count == 1 {
-                    "vote"
-                } else {
-                    "votes"
-                };
-                parts.push(format!("{} {noun}", poll.total_voter_count));
+                parts.push(plural(poll.total_voter_count, "vote"));
             }
         }
         MessageContent::Other { kind, caption } => {
@@ -1023,8 +1016,7 @@ pub fn format_duration(seconds: i64) -> String {
 
 /// The rate as it appears in a menu or on a control: "1×", "1.25×".
 pub fn playback_speed_label(rate: f64) -> String {
-    let trimmed = format!("{rate}");
-    format!("{trimmed}×")
+    format!("{rate}×")
 }
 
 /// The rate as it is *said*. "×" is read out by screen readers as anything
@@ -1191,24 +1183,14 @@ pub fn report_choose_messages() -> &'static str {
 
 /// Human byte size with one decimal above the kilobyte.
 pub fn format_size(bytes: i64) -> String {
-    const UNITS: [(&str, f64); 4] = [
-        ("GB", 1_073_741_824.0),
-        ("MB", 1_048_576.0),
-        ("KB", 1024.0),
-        ("bytes", 1.0),
-    ];
+    const UNITS: [(&str, f64); 3] = [("GB", 1_073_741_824.0), ("MB", 1_048_576.0), ("KB", 1024.0)];
     let value = bytes.max(0) as f64;
     for (unit, scale) in UNITS {
         if value >= scale {
-            let scaled = value / scale;
-            return if scale == 1.0 {
-                format!("{bytes} bytes")
-            } else {
-                format!("{scaled:.1} {unit}")
-            };
+            return format!("{:.1} {unit}", value / scale);
         }
     }
-    "0 bytes".to_owned()
+    format!("{} bytes", bytes.max(0))
 }
 
 /// Chat-list row narration, spoken order per
@@ -1248,20 +1230,12 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
 
     // Badges.
     if chat.unread_count > 0 {
-        parts.push(if chat.unread_count == 1 {
-            "1 new message".into()
-        } else {
-            format!("{} new messages", chat.unread_count)
-        });
+        parts.push(plural(chat.unread_count, "new message"));
     } else if chat.is_marked_as_unread {
         parts.push("Marked unread".into());
     }
     if chat.unread_mention_count > 0 {
-        parts.push(if chat.unread_mention_count == 1 {
-            "1 mention".into()
-        } else {
-            format!("{} mentions", chat.unread_mention_count)
-        });
+        parts.push(plural(chat.unread_mention_count, "mention"));
     }
     if chat.unread_reaction_count > 0 {
         parts.push("New reactions".into());
@@ -1521,22 +1495,15 @@ pub fn menu_button_label(button: &MenuButton) -> String {
     }
 }
 
-/// Names the bot-menu region so its purpose is clear on arrival, and says how
-/// big it is — a menu of unknown length is one a user has to walk blind.
-pub fn menu_region_label(count: usize) -> String {
-    if count == 1 {
-        "Bot menu, 1 button".to_owned()
-    } else {
-        format!("Bot menu, {count} buttons")
-    }
+/// Names the region that holds a message's buttons and links, and says how
+/// it is worked — it is one Tab stop, and its rows are reached with the
+/// arrows rather than by tabbing on.
+pub fn bot_items_region_label() -> &'static str {
+    "Buttons and links in focused message"
 }
 
-pub fn links_region_label(count: usize) -> String {
-    if count == 1 {
-        "Links in this message, 1 link".to_owned()
-    } else {
-        format!("Links in this message, {count} links")
-    }
+pub fn bot_items_region_description() -> &'static str {
+    "Up and Down move between them, Enter activates. Shift Tab returns to the message."
 }
 
 /// One row of the `/` command popup: the command as it would be typed, then
@@ -1598,12 +1565,7 @@ pub fn command_popup_announcement(matches: usize) -> String {
 /// own to report: the rows changed, not the focus. One utterance carries that
 /// the menu changed, how big it is now, and what is under the cursor.
 pub fn menu_updated_announcement(count: usize, focused: &str) -> String {
-    let size = if count == 1 {
-        "1 button".to_owned()
-    } else {
-        format!("{count} buttons")
-    };
-    format!("Menu updated, {size}. {focused}")
+    format!("Menu updated, {}. {focused}", plural(count, "button"))
 }
 
 /// Spoken every time the `/` list's selection moves.
@@ -1705,14 +1667,7 @@ pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> S
 /// user has is *which*, and says the database is gone because that is not
 /// recoverable and nothing else will mention it.
 pub fn account_signed_out_announcement(record: &AccountRecord) -> String {
-    let name = record.name.trim();
-    let who = if !name.is_empty() {
-        name.to_owned()
-    } else if !record.phone.trim().is_empty() {
-        record.phone.trim().to_owned()
-    } else {
-        "This account".to_owned()
-    };
+    let who = trimmed_or(&record.name, trimmed_or(&record.phone, "This account"));
     format!("{who} was signed out. Its messages on this device have been deleted.")
 }
 
@@ -1860,11 +1815,7 @@ pub fn video_chat_entry_label(entry: &VideoChatEntry, now_unix: i64) -> Option<S
 
 /// "3 participants", with the singular TDLib's count needs.
 pub fn participant_phrase(count: i64) -> String {
-    if count == 1 {
-        "1 participant".to_owned()
-    } else {
-        format!("{count} participants")
-    }
+    plural(count, "participant")
 }
 
 /// The call window's status line: what the connection is doing, then who is
@@ -2313,18 +2264,14 @@ pub fn username_availability_message(result: UsernameAvailability, username: &st
 /// private, because another live link remains that this surface cannot touch
 /// (a collectible username, typically).
 pub fn other_active_usernames_warning(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => format!(
-            "This chat also stays reachable at {one}, which Lingram cannot remove, so it \
-             will not become private."
-        ),
-        many => format!(
-            "This chat also stays reachable at {}, which Lingram cannot remove, so it will \
-             not become private.",
-            many.join(", ")
-        ),
+    if names.is_empty() {
+        return String::new();
     }
+    format!(
+        "This chat also stays reachable at {}, which Lingram cannot remove, so it will \
+         not become private.",
+        names.join(", ")
+    )
 }
 
 pub fn delete_chat_label(is_channel: bool) -> &'static str {
@@ -2356,8 +2303,7 @@ pub fn delete_chat_confirmation(is_channel: bool, title: &str) -> String {
 pub fn chat_edit_saved_announcement(applied: usize) -> String {
     match applied {
         0 => "Nothing was changed".to_owned(),
-        1 => "1 change saved".to_owned(),
-        n => format!("{n} changes saved"),
+        n => format!("{} saved", plural(n, "change")),
     }
 }
 
@@ -2547,6 +2493,99 @@ mod tests {
     }
 
     const NOW: i64 = 1_700_000_000;
+
+    /// Every counted phrase now comes from one helper, so the singular of
+    /// each is pinned here: "3 mentions" read as "3 mention" is the kind of
+    /// thing only a listener notices.
+    #[test]
+    fn counted_phrases_keep_their_singular_and_plural() {
+        let mut row = chat("Group");
+        row.unread_count = 1;
+        assert!(chat_row_label(&row, &ChatRowFacts::default(), NOW).contains("1 new message"));
+        row.unread_count = 4;
+        assert!(chat_row_label(&row, &ChatRowFacts::default(), NOW).contains("4 new messages"));
+        row.unread_count = 0;
+        row.unread_mention_count = 1;
+        assert!(chat_row_label(&row, &ChatRowFacts::default(), NOW).contains("1 mention"));
+        row.unread_mention_count = 3;
+        assert!(chat_row_label(&row, &ChatRowFacts::default(), NOW).contains("3 mentions"));
+
+        assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
+        assert_eq!(reaction_label("👍", 2, false), "👍: 2 reactions");
+        assert_eq!(comments_label(1), "1 comment");
+        assert_eq!(comments_label(5), "5 comments");
+        assert_eq!(comments_title(0), "Comments");
+        assert_eq!(participant_phrase(1), "1 participant");
+        assert_eq!(participant_phrase(9), "9 participants");
+        assert_eq!(
+            menu_updated_announcement(1, "Play"),
+            "Menu updated, 1 button. Play"
+        );
+        assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
+        assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
+        assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
+    }
+
+    /// A channel has subscribers and a group has members, in every sentence
+    /// that counts them.
+    #[test]
+    fn counted_people_are_named_after_the_kind_of_chat() {
+        assert_eq!(chat_member_summary(0, 0, false), "No members listed");
+        assert_eq!(chat_member_summary(0, 0, true), "No subscribers listed");
+        assert_eq!(chat_member_summary(1, 1, false), "1 member");
+        assert_eq!(chat_member_summary(5, 20, false), "5 of 20 members");
+        assert_eq!(chat_member_summary(5, 20, true), "5 of 20 subscribers");
+        assert_eq!(
+            conversation_header_status(
+                ChatKind::Supergroup { is_channel: true },
+                None,
+                None,
+                1,
+                0,
+                &[],
+                None,
+                NOW,
+            ),
+            "1 subscriber"
+        );
+        assert_eq!(
+            conversation_header_status(ChatKind::BasicGroup, None, None, 4, 0, &[], None, NOW),
+            "4 members"
+        );
+    }
+
+    /// The last-seen steps a header takes and the file sizes a message names:
+    /// both are read out, and both changed shape when their duplicated
+    /// arithmetic was collapsed.
+    #[test]
+    fn presence_steps_and_file_sizes_read_the_same_as_before() {
+        assert_eq!(user_presence_label(UserPresence::Online, NOW), "Online");
+        assert_eq!(
+            user_presence_label(UserPresence::Offline(NOW - 30), NOW),
+            "Last seen just now"
+        );
+        assert_eq!(
+            user_presence_label(UserPresence::Offline(NOW - 60), NOW),
+            "Last seen 1 minute ago"
+        );
+        assert_eq!(
+            user_presence_label(UserPresence::Offline(NOW - 300), NOW),
+            "Last seen 5 minutes ago"
+        );
+        assert_eq!(
+            user_presence_label(UserPresence::Offline(0), NOW),
+            "Offline"
+        );
+
+        assert_eq!(format_size(0), "0 bytes");
+        assert_eq!(format_size(-5), "0 bytes");
+        assert_eq!(format_size(1), "1 bytes");
+        assert_eq!(format_size(1023), "1023 bytes");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1_572_864), "1.5 MB");
+        assert_eq!(playback_speed_label(1.0), "1×");
+        assert_eq!(playback_speed_label(1.25), "1.25×");
+    }
 
     #[test]
     fn search_result_keeps_reactions_and_delivery_state_silent() {
@@ -3108,9 +3147,6 @@ mod tests {
 
     #[test]
     fn region_labels_count_what_they_contain() {
-        assert_eq!(menu_region_label(1), "Bot menu, 1 button");
-        assert!(menu_region_label(3).contains("3 buttons"));
-        assert!(links_region_label(1).contains("1 link"));
         assert!(command_popup_announcement(0).contains("No matching"));
         assert!(command_popup_announcement(4).contains("4 commands"));
     }
@@ -3873,8 +3909,9 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
                 )
             }
         }
-        ChatEventAction::PhotoChanged { removed: true } => format!("{actor} removed the photo"),
-        ChatEventAction::PhotoChanged { removed: false } => format!("{actor} changed the photo"),
+        ChatEventAction::PhotoChanged { removed } => {
+            toggled(*removed, "removed the photo", "changed the photo")
+        }
         ChatEventAction::PermissionsChanged { .. } => {
             format!("{actor} changed the default permissions")
         }
@@ -3895,25 +3932,21 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
                 format!("{actor} set slow mode to {}", slow_mode_label(*new_seconds))
             }
         }
-        ChatEventAction::LinkedChatChanged { new_chat_id, .. } => {
-            if *new_chat_id == 0 {
-                format!("{actor} removed the linked chat")
-            } else {
-                format!("{actor} changed the linked chat")
-            }
-        }
-        ChatEventAction::StickerSetChanged { removed: true } => {
-            format!("{actor} removed the sticker set")
-        }
-        ChatEventAction::StickerSetChanged { removed: false } => {
-            format!("{actor} changed the sticker set")
-        }
-        ChatEventAction::CustomEmojiStickerSetChanged { removed: true } => {
-            format!("{actor} removed the custom emoji set")
-        }
-        ChatEventAction::CustomEmojiStickerSetChanged { removed: false } => {
-            format!("{actor} changed the custom emoji set")
-        }
+        ChatEventAction::LinkedChatChanged { new_chat_id, .. } => toggled(
+            *new_chat_id == 0,
+            "removed the linked chat",
+            "changed the linked chat",
+        ),
+        ChatEventAction::StickerSetChanged { removed } => toggled(
+            *removed,
+            "removed the sticker set",
+            "changed the sticker set",
+        ),
+        ChatEventAction::CustomEmojiStickerSetChanged { removed } => toggled(
+            *removed,
+            "removed the custom emoji set",
+            "changed the custom emoji set",
+        ),
         ChatEventAction::AvailableReactionsChanged => {
             format!("{actor} changed the available reactions")
         }
@@ -4249,10 +4282,7 @@ pub fn delete_extra_labels(sender: &str, sender_count: usize) -> (String, String
     };
     (
         format!("Also delete everything else {who} posted here"),
-        match sender_count {
-            0 | 1 => format!("Remove {who} from the group"),
-            _ => format!("Remove {who} from the group"),
-        },
+        format!("Remove {who} from the group"),
         "Report as spam to Telegram".to_owned(),
     )
 }
@@ -4291,21 +4321,17 @@ pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> 
 /// before the count because "closed" changes what the topic *is*, and a
 /// closed topic with three unread messages is still closed.
 pub fn topic_row_label(topic: &ForumTopic) -> String {
-    let mut label = if topic.info.is_general {
-        // TDLib leaves the General topic's name to the client in some
-        // versions; naming it here means the first row is never blank.
-        let name = topic.info.name.trim();
-        if name.is_empty() {
-            "General".to_owned()
+    // TDLib leaves the General topic's name to the client in some versions;
+    // naming it here means the first row is never blank.
+    let label = trimmed_or(
+        &topic.info.name,
+        if topic.info.is_general {
+            "General"
         } else {
-            name.to_owned()
-        }
-    } else {
-        topic.info.name.trim().to_owned()
-    };
-    if label.is_empty() {
-        label = "Untitled topic".to_owned();
-    }
+            "Untitled topic"
+        },
+    )
+    .to_owned();
 
     let mut parts: Vec<String> = Vec::new();
     if topic.info.is_closed {
@@ -4318,37 +4344,13 @@ pub fn topic_row_label(topic: &ForumTopic) -> String {
         parts.push("muted".to_owned());
     }
     if topic.unread_mention_count > 0 {
-        parts.push(format!(
-            "{} {}",
-            topic.unread_mention_count,
-            if topic.unread_mention_count == 1 {
-                "mention"
-            } else {
-                "mentions"
-            }
-        ));
+        parts.push(plural(topic.unread_mention_count, "mention"));
     }
     if topic.unread_reaction_count > 0 {
-        parts.push(format!(
-            "{} unread {}",
-            topic.unread_reaction_count,
-            if topic.unread_reaction_count == 1 {
-                "reaction"
-            } else {
-                "reactions"
-            }
-        ));
+        parts.push(plural(topic.unread_reaction_count, "unread reaction"));
     }
     if topic.unread_poll_vote_count > 0 {
-        parts.push(format!(
-            "{} unread poll {}",
-            topic.unread_poll_vote_count,
-            if topic.unread_poll_vote_count == 1 {
-                "vote"
-            } else {
-                "votes"
-            }
-        ));
+        parts.push(plural(topic.unread_poll_vote_count, "unread poll vote"));
     }
     if topic.unread_count > 0 {
         parts.push(format!("{} unread", topic.unread_count));
