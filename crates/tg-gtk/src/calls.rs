@@ -20,7 +20,7 @@ use tg_core::Session;
 use crate::announcer::{Announcer, Class};
 use crate::busy::BusyBroadcast;
 use crate::call_native::{
-    next_device, ConnectionState, Control, DeviceInventory, DeviceKind, Engine, MediaDevice,
+    next_devices, ConnectionState, Control, DeviceInventory, DeviceKind, Engine, MediaDevice,
     NativeEvent, NativeLibrary, VideoFrame,
 };
 use crate::prefs::Prefs;
@@ -77,29 +77,17 @@ struct ActiveCall {
 }
 
 impl ActiveCall {
+    /// A call TDLib has already named. `pending` is the same call before it
+    /// has one, so only the server-owned fields differ.
     fn new(call: &Call, prefs: &Prefs) -> Self {
-        let settings = prefs.get();
         Self {
             id: call.id,
-            user_id: call.user_id,
             is_outgoing: call.is_outgoing,
-            is_video: call.is_video,
-            muted: false,
-            camera_enabled: call.is_video,
-            microphone: settings.audio_input,
-            speaker: settings.audio_output,
-            camera: settings.call_camera,
-            applied_microphone: None,
-            applied_speaker: None,
-            engine: None,
-            last_signal: 0,
-            connected_at: None,
-            terminal: false,
-            remote_microphone_muted: None,
-            remote_camera_on: None,
+            ..Self::pending(call.user_id, call.is_video, prefs)
         }
     }
 
+    /// An outgoing call whose id has not come back yet.
     fn pending(user_id: UserId, is_video: bool, prefs: &Prefs) -> Self {
         let settings = prefs.get();
         Self {
@@ -216,24 +204,18 @@ impl Coordinator {
         let Some(active) = active_ref.as_mut() else {
             return;
         };
-        // `next_device` decides both whether there is anything to move to and
-        // whether moving is an improvement; a hardware list that changed
+        // `next_devices` decides both whether there is anything to move to
+        // and whether moving is an improvement; a hardware list that changed
         // around the devices in use is not a reason to touch the call.
-        let microphone = next_device(
+        let Some((microphone, speaker)) = next_devices(
             &inventory,
-            DeviceKind::Microphone,
             &microphone_preference,
-            active.applied_microphone.as_ref(),
-        );
-        let speaker = next_device(
-            &inventory,
-            DeviceKind::Speaker,
             &speaker_preference,
+            active.applied_microphone.as_ref(),
             active.applied_speaker.as_ref(),
-        );
-        if microphone.is_none() && speaker.is_none() {
+        ) else {
             return;
-        }
+        };
         active.microphone = microphone_preference;
         active.speaker = speaker_preference;
         let camera = selected_device(Some(native), DeviceKind::Camera, &active.camera);
@@ -792,14 +774,7 @@ impl Coordinator {
             }
             active.user_id
         };
-        let name = self
-            .inner
-            .session
-            .store
-            .user(user_id)
-            .map(|user| user.full_name())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_default();
+        let name = user_name(&self.inner.session, user_id).unwrap_or_default();
         if let Some(message) = tg_summary::remote_media_announcement(&name, change) {
             self.inner.announcer.announce(Class::Info, &message);
         }
@@ -851,9 +826,7 @@ impl Coordinator {
             .borrow()
             .as_ref()
             .map(|active| active.user_id)
-            .and_then(|user_id| self.inner.session.store.user(user_id))
-            .map(|user| user.full_name())
-            .filter(|name| !name.trim().is_empty())
+            .and_then(|user_id| user_name(&self.inner.session, user_id))
             .unwrap_or_default();
         if let Some(window) = self.inner.window.borrow().as_ref() {
             window.set_encryption(&text, &name);
@@ -866,14 +839,8 @@ impl Coordinator {
 
     fn ensure_window(self: &Rc<Self>, user_id: UserId, is_video: bool) {
         if self.inner.window.borrow().is_none() {
-            let title = self
-                .inner
-                .session
-                .store
-                .user(user_id)
-                .map(|user| user.full_name())
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| "Telegram user".into());
+            let title =
+                user_name(&self.inner.session, user_id).unwrap_or_else(|| "Telegram user".into());
             let inventory = self
                 .inner
                 .native
@@ -1391,46 +1358,11 @@ impl CallWindow {
         content.append(&devices);
         window.set_content(Some(&content));
 
-        accept.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.accept();
-                }
-            }
-        });
-        decline.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.discard(false);
-                }
-            }
-        });
-        end.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.discard(false);
-                }
-            }
-        });
-        mute.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.toggle_mute();
-                }
-            }
-        });
-        camera.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.toggle_camera();
-                }
-            }
-        });
+        on_click(&accept, &coordinator, |c| c.accept());
+        on_click(&decline, &coordinator, |c| c.discard(false));
+        on_click(&end, &coordinator, |c| c.discard(false));
+        on_click(&mute, &coordinator, |c| c.toggle_mute());
+        on_click(&camera, &coordinator, |c| c.toggle_camera());
         encryption.connect_clicked({
             let coordinator = coordinator.clone();
             let window = window.clone();
@@ -1548,17 +1480,40 @@ impl CallWindow {
     }
 
     fn set_identity(&self, user_id: UserId, is_video: bool, session: &Session) {
-        let title = session
-            .store
-            .user(user_id)
-            .map(|user| user.full_name())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Telegram user".into());
+        let title = user_name(session, user_id).unwrap_or_else(|| "Telegram user".into());
         self.person.set_label(&title);
         self.call_type
             .set_label(if is_video { "Video call" } else { "Voice call" });
         self.window.set_title(Some(&format!("Call with {title}")));
     }
+}
+
+/// Wires a button to a coordinator method, holding the coordinator weakly:
+/// the window outlives a call, and a strong handle here would keep the
+/// coordinator alive through it.
+pub(crate) fn on_click<C: 'static>(
+    button: &gtk::Button,
+    owner: &Weak<C>,
+    action: impl Fn(&Rc<C>) + 'static,
+) {
+    let owner = owner.clone();
+    button.connect_clicked(move |_| {
+        if let Some(owner) = owner.upgrade() {
+            action(&owner);
+        }
+    });
+}
+
+/// The other person's name as the store knows it, or `None` when there is
+/// nothing usable there. What an unnamed peer is called is the caller's
+/// choice: a window title says "Telegram user", a sentence that would read
+/// oddly with a placeholder in it leaves the name out.
+pub(crate) fn user_name(session: &Session, user_id: UserId) -> Option<String> {
+    session
+        .store
+        .user(user_id)
+        .map(|user| user.full_name())
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// The call's verification emoji, in a field that can be selected and

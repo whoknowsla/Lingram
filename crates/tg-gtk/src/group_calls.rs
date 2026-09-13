@@ -30,7 +30,7 @@ use tg_summary::GroupCallEnd;
 use crate::announcer::{Announcer, Class};
 use crate::busy::BusyBroadcast;
 use crate::call_native::{
-    next_device, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
+    next_devices, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
 };
 use crate::prefs::Prefs;
 
@@ -214,21 +214,15 @@ impl Coordinator {
         let Some(active) = active.as_mut() else {
             return;
         };
-        let microphone = next_device(
+        let Some((microphone, speaker)) = next_devices(
             &inventory,
-            DeviceKind::Microphone,
             &active.microphone,
-            active.applied_microphone.as_ref(),
-        );
-        let speaker = next_device(
-            &inventory,
-            DeviceKind::Speaker,
             &active.speaker,
+            active.applied_microphone.as_ref(),
             active.applied_speaker.as_ref(),
-        );
-        if microphone.is_none() && speaker.is_none() {
+        ) else {
             return;
-        }
+        };
         let microphone = microphone.or_else(|| active.applied_microphone.clone());
         let speaker = speaker.or_else(|| active.applied_speaker.clone());
         send_devices(active, microphone, speaker);
@@ -278,11 +272,42 @@ impl Coordinator {
 
     /// Whether this coordinator is currently in the given call.
     pub fn is_in(&self, group_call_id: GroupCallId) -> bool {
+        self.active_call_id() == Some(group_call_id)
+    }
+
+    /// One participant of the call in hand, with whether this account may
+    /// manage it — the pair every participant decision in
+    /// `tg_core::group_call` is made from.
+    fn participant_rights(
+        &self,
+        group_call_id: GroupCallId,
+        participant_id: MessageSender,
+    ) -> Option<(GroupCallParticipant, bool)> {
+        let participant = self
+            .inner
+            .session
+            .store
+            .group_call_participants(group_call_id)
+            .into_iter()
+            .find(|item| item.participant_id == participant_id)?;
+        let can_manage = self
+            .inner
+            .session
+            .store
+            .group_call(group_call_id)
+            .is_some_and(|call| call.can_be_managed);
+        Some((participant, can_manage))
+    }
+
+    /// The call this coordinator is holding, if it is holding one. Every
+    /// request below needs it and none of them may keep the borrow while
+    /// awaiting, so the read is short and returns a copy.
+    fn active_call_id(&self) -> Option<GroupCallId> {
         self.inner
             .active
             .borrow()
             .as_ref()
-            .is_some_and(|active| active.group_call_id == group_call_id)
+            .map(|active| active.group_call_id)
     }
 
     /// The single entry point the chat surface uses: it hands over the
@@ -774,13 +799,7 @@ impl Coordinator {
     }
 
     fn toggle_hand(self: &Rc<Self>, participant_id: MessageSender, raised: bool) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -819,28 +838,11 @@ impl Coordinator {
             self.announce("No participant is selected", Class::Urgent);
             return;
         };
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
-        let can_manage = self
-            .inner
-            .session
-            .store
-            .group_call(group_call_id)
-            .is_some_and(|call| call.can_be_managed);
-        let Some(participant) = self
-            .inner
-            .session
-            .store
-            .group_call_participants(group_call_id)
-            .into_iter()
-            .find(|item| item.participant_id == participant_id)
+        let Some((participant, can_manage)) =
+            self.participant_rights(group_call_id, participant_id)
         else {
             return;
         };
@@ -856,13 +858,7 @@ impl Coordinator {
     }
 
     fn mute_participant(self: &Rc<Self>, participant_id: MessageSender, muted: bool) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -890,13 +886,7 @@ impl Coordinator {
     }
 
     fn leave(self: &Rc<Self>) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -907,13 +897,7 @@ impl Coordinator {
     }
 
     fn end_for_everyone(self: &Rc<Self>) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -932,13 +916,7 @@ impl Coordinator {
     }
 
     fn copy_invite_link(self: &Rc<Self>) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -1269,13 +1247,7 @@ impl Coordinator {
     /// engine's own stop failed, so the call's participants stop being offered
     /// a stream that is no longer produced.
     fn end_screen_sharing(self: &Rc<Self>) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         self.end_screen_sharing_for(group_call_id);
@@ -1373,13 +1345,7 @@ impl Coordinator {
     }
 
     fn refresh_participants(self: &Rc<Self>) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
-        else {
+        let Some(group_call_id) = self.active_call_id() else {
             return;
         };
         let participants = self
@@ -1407,13 +1373,7 @@ impl Coordinator {
 
     fn sender_name(&self, sender: MessageSender) -> String {
         match sender {
-            MessageSender::User(user_id) => self
-                .inner
-                .session
-                .store
-                .user(user_id)
-                .map(|user| user.full_name())
-                .filter(|name| !name.trim().is_empty())
+            MessageSender::User(user_id) => crate::calls::user_name(&self.inner.session, user_id)
                 .unwrap_or_else(|| "Telegram user".into()),
             MessageSender::Chat(chat_id) => self
                 .inner
@@ -1434,31 +1394,14 @@ impl Coordinator {
         participant_id: MessageSender,
         anchor: crate::menu::Anchor<'_>,
     ) {
-        let Some(group_call_id) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.group_call_id)
+        let Some(group_call_id) = self.active_call_id() else {
+            return;
+        };
+        let Some((participant, can_manage)) =
+            self.participant_rights(group_call_id, participant_id)
         else {
             return;
         };
-        let Some(participant) = self
-            .inner
-            .session
-            .store
-            .group_call_participants(group_call_id)
-            .into_iter()
-            .find(|item| item.participant_id == participant_id)
-        else {
-            return;
-        };
-        let can_manage = self
-            .inner
-            .session
-            .store
-            .group_call(group_call_id)
-            .is_some_and(|call| call.can_be_managed);
         let name = self.sender_name(participant_id);
         let actions = group_call::participant_actions(&participant, can_manage);
         if actions.is_empty() {
@@ -1653,46 +1596,11 @@ impl CallWindow {
         content.append(&devices);
         window.set_content(Some(&content));
 
-        mute.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.toggle_mute();
-                }
-            }
-        });
-        share.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.toggle_screen_share();
-                }
-            }
-        });
-        invite.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.copy_invite_link();
-                }
-            }
-        });
-        leave.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.leave();
-                }
-            }
-        });
-        end.connect_clicked({
-            let coordinator = coordinator.clone();
-            move |_| {
-                if let Some(coordinator) = coordinator.upgrade() {
-                    coordinator.end_for_everyone();
-                }
-            }
-        });
+        crate::calls::on_click(&mute, &coordinator, |c| c.toggle_mute());
+        crate::calls::on_click(&share, &coordinator, |c| c.toggle_screen_share());
+        crate::calls::on_click(&invite, &coordinator, |c| c.copy_invite_link());
+        crate::calls::on_click(&leave, &coordinator, |c| c.leave());
+        crate::calls::on_click(&end, &coordinator, |c| c.end_for_everyone());
         window.connect_close_request({
             let coordinator = coordinator.clone();
             move |_| {

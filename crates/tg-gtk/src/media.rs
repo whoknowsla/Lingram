@@ -787,6 +787,14 @@ struct PlayerCore {
 }
 
 impl PlayerCore {
+    /// Whether this is still the load the caller was registered for. A
+    /// backend that has been replaced — by a fallback, or by the next file —
+    /// goes on sending events, and acting on one would report the state of
+    /// something nobody is playing.
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.get() == generation
+    }
+
     fn new(env: &MediaEnv, path: &str) -> Self {
         Self {
             generation: Cell::new(0),
@@ -971,10 +979,7 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     VideoPlayer { inner }.set_state(state);
                 }
             });
@@ -982,10 +987,7 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     inner.core.announcer.announce(Class::Info, "Finished");
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
@@ -994,10 +996,7 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |error| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     VideoPlayer { inner }.fallback_from_mpv(error);
                 }
             });
@@ -1040,10 +1039,7 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             media.connect_playing_notify(move |media| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     let state = if media.is_playing() {
                         PlayerState::Playing
                     } else {
@@ -1056,10 +1052,7 @@ impl VideoPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             media.connect_ended_notify(move |_| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     inner.core.announcer.announce(Class::Info, "Finished");
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
@@ -1071,10 +1064,7 @@ impl VideoPlayer {
                 let Some(error) = media.error() else {
                     return;
                 };
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     tracing::warn!(error = %error, "GStreamer video fallback failed");
                     VideoPlayer { inner }
                         .final_failure(&playback_failure_message(&error.to_string(), &[]));
@@ -1483,10 +1473,7 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     AudioPlayer { inner }.set_state(state);
                 }
             });
@@ -1494,10 +1481,7 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     inner.core.announcer.announce(Class::Info, "Finished");
                     AudioPlayer { inner }.set_state(PlayerState::Idle);
                 }
@@ -1506,10 +1490,7 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |error| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     AudioPlayer { inner }.fallback_from_mpv(error);
                 }
             });
@@ -1527,10 +1508,7 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_state(move |state| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     AudioPlayer { inner }.set_state(state);
                 }
             });
@@ -1538,10 +1516,7 @@ impl AudioPlayer {
         {
             let weak = Rc::downgrade(&self.inner);
             player.connect_failure(move |message| {
-                if let Some(inner) = weak
-                    .upgrade()
-                    .filter(|i| i.core.generation.get() == generation)
-                {
+                if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     AudioPlayer { inner }.final_failure(&message);
                 }
             });

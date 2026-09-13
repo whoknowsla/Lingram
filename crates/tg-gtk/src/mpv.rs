@@ -886,20 +886,11 @@ fn open_first(candidates: &[PathBuf]) -> Result<(*mut c_void, String), String> {
     Err(errors.join("; "))
 }
 
+/// What this module says when `dlerror` reports nothing.
+const NO_DL_DETAIL: &str = "dynamic loader returned no detail";
+
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
-    // `transmute_copy` reads `size_of::<T>()` bytes out of an 8-byte local
-    // and, unlike `transmute`, checks no sizes. Every `T` instantiated today
-    // is a bare `extern "C"` fn pointer, so this holds; a future wider one
-    // would otherwise read past the end of `pointer` silently.
-    const {
-        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
-    }
-    libc::dlerror();
-    let pointer = libc::dlsym(handle, name.as_ptr().cast());
-    if pointer.is_null() {
-        return Err(dl_error());
-    }
-    Ok(std::mem::transmute_copy(&pointer))
+    crate::ffi::symbol(handle, name, NO_DL_DETAIL)
 }
 
 unsafe fn pointer_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
@@ -912,14 +903,7 @@ unsafe fn pointer_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T,
 }
 
 fn dl_error() -> String {
-    unsafe {
-        let error = libc::dlerror();
-        if error.is_null() {
-            "dynamic loader returned no detail".to_owned()
-        } else {
-            CStr::from_ptr(error).to_string_lossy().into_owned()
-        }
-    }
+    unsafe { crate::ffi::dl_error(NO_DL_DETAIL) }
 }
 
 #[cfg(test)]

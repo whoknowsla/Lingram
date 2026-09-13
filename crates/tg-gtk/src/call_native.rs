@@ -218,6 +218,39 @@ pub fn next_device(
     )
 }
 
+/// The microphone and speaker a call in progress should move to, or `None`
+/// when neither has anything better to go to.
+///
+/// The pair is decided together because moving one device is a mid-call
+/// operation worth doing only when something really changed: a hardware list
+/// that shuffled around the devices already in use is not a reason to touch
+/// the call. The microphone is resolved first, so the two run in the order
+/// the engine is given them.
+pub fn next_devices(
+    inventory: &DeviceInventory,
+    microphone_preference: &DevicePreference,
+    speaker_preference: &DevicePreference,
+    applied_microphone: Option<&MediaDevice>,
+    applied_speaker: Option<&MediaDevice>,
+) -> Option<(Option<MediaDevice>, Option<MediaDevice>)> {
+    let microphone = next_device(
+        inventory,
+        DeviceKind::Microphone,
+        microphone_preference,
+        applied_microphone,
+    );
+    let speaker = next_device(
+        inventory,
+        DeviceKind::Speaker,
+        speaker_preference,
+        applied_speaker,
+    );
+    if microphone.is_none() && speaker.is_none() {
+        return None;
+    }
+    Some((microphone, speaker))
+}
+
 fn next_device_with_default(
     inventory: &DeviceInventory,
     kind: DeviceKind,
@@ -723,22 +756,7 @@ unsafe fn run_group_engine(
             // An administrator's mute is forced onto this microphone here, so
             // a failure that went unreported would say "muted by an
             // administrator" while the microphone kept transmitting.
-            GroupCommand::Mute(muted) => {
-                let function = if muted { api.mute } else { api.unmute };
-                let requested = wait_async(|future| function(ptr, key, future));
-                apply_media_control(
-                    api,
-                    ptr,
-                    key,
-                    Control::Mute,
-                    MediaRequest {
-                        muted: Some(muted),
-                        ..MediaRequest::default()
-                    },
-                    requested,
-                    events,
-                );
-            }
+            GroupCommand::Mute(muted) => apply_mute(api, ptr, key, muted, events),
             GroupCommand::Devices {
                 microphone,
                 speaker,
@@ -818,11 +836,9 @@ unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(Strin
         .ok_or("This media engine cannot share a screen")?;
     let mut buffer: *mut c_char = ptr::null_mut();
     wait_async(|future| init(ptr, key, &mut buffer, future))?;
-    if buffer.is_null() {
-        return Err("The media engine produced no screen sharing payload".into());
-    }
-    let payload = CStr::from_ptr(buffer).to_string_lossy().into_owned();
-    api.delete_array(buffer);
+    let payload = api
+        .take_string(buffer)
+        .ok_or("The media engine produced no screen sharing payload")?;
     let audio_source_id = join_payload_source(&payload)
         .ok_or("The screen sharing payload carries no audio source")?;
     Ok((payload, audio_source_id))
@@ -833,11 +849,9 @@ unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(Strin
 unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, String> {
     let mut buffer: *mut c_char = ptr::null_mut();
     wait_async(|future| (api.create_group)(ptr, key, &mut buffer, future))?;
-    if buffer.is_null() {
-        return Err("The native call engine produced no join payload".into());
-    }
-    let payload = CStr::from_ptr(buffer).to_string_lossy().into_owned();
-    api.delete_array(buffer);
+    let payload = api
+        .take_string(buffer)
+        .ok_or("The native call engine produced no join payload")?;
     Ok(payload)
 }
 
@@ -862,26 +876,12 @@ unsafe fn set_group_sources(
     config: &GroupEngineConfig,
     mode: c_int,
 ) -> Result<(), String> {
-    let device = if mode == NTG_STREAM_PLAYBACK {
-        config.speaker.as_ref()
-    } else {
-        config.microphone.as_ref()
-    };
+    let device = audio_device_for(mode, config.microphone.as_ref(), config.speaker.as_ref());
     let input = device
         .map(|device| c_string(&device.metadata))
         .transpose()?;
-    let mut audio = input.as_ref().map(|input| NtgAudioDescription {
-        media_source: NTG_DEVICE,
-        input: input.as_ptr().cast_mut(),
-        sample_rate: CALL_SAMPLE_RATE,
-        channel_count: CALL_CHANNELS,
-        keep_open: false,
-    });
-    let direction = if mode == NTG_STREAM_PLAYBACK {
-        "playback"
-    } else {
-        "capture"
-    };
+    let mut audio = input.as_ref().map(device_audio);
+    let direction = stream_direction(mode);
     match device {
         Some(device) => tracing::info!(
             direction,
@@ -1140,22 +1140,7 @@ unsafe fn run_engine(
                 });
                 report_control(events, Control::Signaling, result);
             }
-            Command::Mute(muted) => {
-                let function = if muted { api.mute } else { api.unmute };
-                let requested = wait_async(|future| function(ptr, config.user_id, future));
-                apply_media_control(
-                    api,
-                    ptr,
-                    config.user_id,
-                    Control::Mute,
-                    MediaRequest {
-                        muted: Some(muted),
-                        ..MediaRequest::default()
-                    },
-                    requested,
-                    events,
-                );
-            }
+            Command::Mute(muted) => apply_mute(api, ptr, config.user_id, muted, events),
             Command::Devices {
                 microphone,
                 speaker,
@@ -1371,6 +1356,29 @@ unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
 }
 
 /// Publishes a mid-call control failure without ending the call.
+/// Mutes or unmutes this side's microphone and reports what the engine says
+/// the microphone is doing afterwards — never what the request returned
+/// (invariant 65).
+///
+/// # Safety
+/// `ptr` must be a live engine pointer owned by the calling worker.
+unsafe fn apply_mute(api: &Api, ptr: usize, key: i64, muted: bool, events: &EventSink) {
+    let function = if muted { api.mute } else { api.unmute };
+    let requested = wait_async(|future| function(ptr, key, future));
+    apply_media_control(
+        api,
+        ptr,
+        key,
+        Control::Mute,
+        MediaRequest {
+            muted: Some(muted),
+            ..MediaRequest::default()
+        },
+        requested,
+        events,
+    );
+}
+
 fn report_control(events: &EventSink, control: Control, result: Result<(), String>) {
     if let Err(message) = result {
         let _ = events.send(NativeEvent::ControlFailed { control, message });
@@ -1393,11 +1401,37 @@ type EventSink = mpsc::Sender<NativeEvent>;
 /// with no incoming audio: the other person hears you, you hear nothing, and
 /// nothing reports an error. Its video counterpart was always right, which is
 /// why video calls showed the remote picture while sounding one-way.
-fn audio_device_for(mode: c_int, config: &EngineConfig) -> Option<&MediaDevice> {
+fn audio_device_for<'a>(
+    mode: c_int,
+    microphone: Option<&'a MediaDevice>,
+    speaker: Option<&'a MediaDevice>,
+) -> Option<&'a MediaDevice> {
     if mode == NTG_STREAM_PLAYBACK {
-        config.speaker.as_ref()
+        speaker
     } else {
-        config.microphone.as_ref()
+        microphone
+    }
+}
+
+/// Which way this stream runs, for the log line that says which device it
+/// reached.
+fn stream_direction(mode: c_int) -> &'static str {
+    if mode == NTG_STREAM_PLAYBACK {
+        "playback"
+    } else {
+        "capture"
+    }
+}
+
+/// The audio description for a local device. The returned struct borrows
+/// `input`'s buffer, so that `CString` has to outlive it.
+fn device_audio(input: &CString) -> NtgAudioDescription {
+    NtgAudioDescription {
+        media_source: NTG_DEVICE,
+        input: input.as_ptr().cast_mut(),
+        sample_rate: CALL_SAMPLE_RATE,
+        channel_count: CALL_CHANNELS,
+        keep_open: false,
     }
 }
 
@@ -1408,7 +1442,7 @@ unsafe fn set_sources(
     config: &EngineConfig,
     mode: c_int,
 ) -> Result<(), String> {
-    let audio_device = audio_device_for(mode, config);
+    let audio_device = audio_device_for(mode, config.microphone.as_ref(), config.speaker.as_ref());
     let audio_input = audio_device
         .map(|device| c_string(&device.metadata))
         .transpose()?;
@@ -1418,13 +1452,7 @@ unsafe fn set_sources(
         .map(|device| c_string(&device.metadata))
         .transpose()?;
 
-    let mut audio = audio_input.as_ref().map(|input| NtgAudioDescription {
-        media_source: NTG_DEVICE,
-        input: input.as_ptr().cast_mut(),
-        sample_rate: CALL_SAMPLE_RATE,
-        channel_count: CALL_CHANNELS,
-        keep_open: false,
-    });
+    let mut audio = audio_input.as_ref().map(device_audio);
     let mut camera = if config.is_video {
         if mode == NTG_STREAM_CAPTURE {
             config
@@ -1457,11 +1485,7 @@ unsafe fn set_sources(
     // hardware, not account data, and this is the only line that can
     // distinguish "the call is silent" from "the call is playing into a
     // device that is not the one you are listening to".
-    let direction = if mode == NTG_STREAM_PLAYBACK {
-        "playback"
-    } else {
-        "capture"
-    };
+    let direction = stream_direction(mode);
     match audio_device {
         Some(device) => tracing::info!(
             direction,
@@ -2102,12 +2126,11 @@ impl Api {
         let get_version = self.get_version?;
         let mut buffer: *mut c_char = ptr::null_mut();
         unsafe {
-            if get_version(&mut buffer) != 0 || buffer.is_null() {
+            if get_version(&mut buffer) != 0 {
                 return None;
             }
-            let version = CStr::from_ptr(buffer).to_string_lossy().into_owned();
-            self.delete_array(buffer);
-            (!version.is_empty()).then_some(version)
+            self.take_string(buffer)
+                .filter(|version| !version.is_empty())
         }
     }
 
@@ -2190,6 +2213,18 @@ impl Api {
             (self.delete_array)(value.cast());
         }
     }
+
+    /// Copies a string the library allocated and frees it with the library's
+    /// own deleter, which is the only one that may free it. `None` for a null
+    /// pointer, which every one of these calls can return.
+    unsafe fn take_string(&self, value: *mut c_char) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        let copied = CStr::from_ptr(value).to_string_lossy().into_owned();
+        self.delete_array(value);
+        Some(copied)
+    }
 }
 
 fn library_candidates() -> Vec<PathBuf> {
@@ -2235,20 +2270,12 @@ unsafe fn optional_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T
     }
 }
 
+/// What this module says when `dlerror` reports nothing. It can reach an
+/// urgent announcement, so it is a sentence rather than a code.
+const NO_DL_DETAIL: &str = "unknown dynamic-loader error";
+
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
-    // `transmute_copy` reads `size_of::<T>()` bytes out of an 8-byte local
-    // and, unlike `transmute`, checks no sizes. Every `T` instantiated today
-    // is a bare `extern "C"` fn pointer, so this holds; a future wider one
-    // would otherwise read past the end of `pointer` silently.
-    const {
-        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
-    }
-    libc::dlerror();
-    let pointer = libc::dlsym(handle, name.as_ptr().cast());
-    if pointer.is_null() {
-        return Err(dl_error());
-    }
-    Ok(std::mem::transmute_copy(&pointer))
+    crate::ffi::symbol(handle, name, NO_DL_DETAIL)
 }
 
 unsafe fn copy_string_array(api: &Api, values: *mut *mut c_char, size: c_int) -> Vec<String> {
@@ -2258,9 +2285,8 @@ unsafe fn copy_string_array(api: &Api, values: *mut *mut c_char, size: c_int) ->
     let mut copied = Vec::with_capacity(size.max(0) as usize);
     if size > 0 {
         for value in std::slice::from_raw_parts(values, size as usize) {
-            if !value.is_null() {
-                copied.push(CStr::from_ptr(*value).to_string_lossy().into_owned());
-                api.delete_array(*value);
+            if let Some(copied_value) = api.take_string(*value) {
+                copied.push(copied_value);
             }
         }
     }
@@ -2280,22 +2306,10 @@ unsafe fn copy_devices(
     let mut copied = Vec::with_capacity(size.max(0) as usize);
     if size > 0 {
         for device in std::slice::from_raw_parts(values, size as usize) {
-            let name = if device.name.is_null() {
-                "Unnamed device".into()
-            } else {
-                let name = CStr::from_ptr(device.name).to_string_lossy().into_owned();
-                api.delete_array(device.name);
-                name
-            };
-            let metadata = if device.metadata.is_null() {
-                String::new()
-            } else {
-                let metadata = CStr::from_ptr(device.metadata)
-                    .to_string_lossy()
-                    .into_owned();
-                api.delete_array(device.metadata);
-                metadata
-            };
+            let name = api
+                .take_string(device.name)
+                .unwrap_or_else(|| "Unnamed device".into());
+            let metadata = api.take_string(device.metadata).unwrap_or_default();
             copied.push(MediaDevice {
                 name,
                 metadata: normalized_metadata(kind, metadata),
@@ -2307,12 +2321,7 @@ unsafe fn copy_devices(
 }
 
 unsafe fn dl_error() -> String {
-    let error = libc::dlerror();
-    if error.is_null() {
-        "unknown dynamic-loader error".into()
-    } else {
-        CStr::from_ptr(error).to_string_lossy().into_owned()
-    }
+    crate::ffi::dl_error(NO_DL_DETAIL)
 }
 
 #[cfg(test)]
@@ -2338,6 +2347,35 @@ mod tests {
             name: id.into(),
             id: id.into(),
         }
+    }
+
+    /// The pair is decided together: a change to either side is a reason to
+    /// re-push both, and a change to neither must leave the call alone.
+    #[test]
+    fn a_pair_of_devices_moves_only_when_one_of_them_has_somewhere_to_go() {
+        let inventory = microphones(&["usb-headset", "built-in"]);
+        let current = microphone("usb-headset");
+        assert_eq!(
+            next_devices(
+                &inventory,
+                &named("usb-headset"),
+                &named("speakers"),
+                Some(&current),
+                None,
+            ),
+            None,
+            "nothing changed for either side"
+        );
+        let (microphone_move, speaker_move) = next_devices(
+            &inventory,
+            &named("built-in"),
+            &named("speakers"),
+            Some(&current),
+            None,
+        )
+        .expect("the microphone has somewhere to go");
+        assert_eq!(microphone_move, Some(microphone("built-in")));
+        assert_eq!(speaker_move, None, "the speaker was not in the inventory");
     }
 
     #[test]
@@ -2591,11 +2629,21 @@ mod tests {
         };
 
         assert_eq!(
-            audio_device_for(NTG_STREAM_PLAYBACK, &config).map(MediaDevice::id),
+            audio_device_for(
+                NTG_STREAM_PLAYBACK,
+                config.microphone.as_ref(),
+                config.speaker.as_ref()
+            )
+            .map(MediaDevice::id),
             Some("out".to_owned())
         );
         assert_eq!(
-            audio_device_for(NTG_STREAM_CAPTURE, &config).map(MediaDevice::id),
+            audio_device_for(
+                NTG_STREAM_CAPTURE,
+                config.microphone.as_ref(),
+                config.speaker.as_ref()
+            )
+            .map(MediaDevice::id),
             Some("in".to_owned())
         );
     }
