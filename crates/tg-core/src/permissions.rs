@@ -68,7 +68,7 @@ pub fn send_rights(
     permissions: ChatPermissions,
     status: Option<ChatMemberStatus>,
 ) -> SendRights {
-    let is_channel = matches!(kind, ChatKind::Supergroup { is_channel: true });
+    let is_channel = kind.is_channel();
     let status = status.unwrap_or(ChatMemberStatus::Member);
 
     let (text, voice) = match status {

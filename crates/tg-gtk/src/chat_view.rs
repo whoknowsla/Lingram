@@ -3176,7 +3176,7 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
     if response != "join" {
         return;
     }
-    let kind = if matches!(chat.kind, ChatKind::Supergroup { is_channel: true }) {
+    let kind = if chat.kind.is_channel() {
         InviteChatKind::Channel
     } else {
         InviteChatKind::Group

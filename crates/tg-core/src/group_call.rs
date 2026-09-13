@@ -85,7 +85,7 @@ pub fn entry(
     video_chat: Option<crate::types::VideoChat>,
     call: Option<&GroupCall>,
 ) -> VideoChatEntry {
-    let is_channel = matches!(kind, ChatKind::Supergroup { is_channel: true });
+    let is_channel = kind.is_channel();
     let manage = can_manage_video_chats(kind, status);
 
     let Some(video_chat) = video_chat else {
@@ -346,16 +346,6 @@ fn sender_key(sender: MessageSender) -> (u8, i64) {
     match sender {
         MessageSender::User(id) => (0, id),
         MessageSender::Chat(id) => (1, id),
-    }
-}
-
-/// The `audio_source_id` to report to `setGroupCallParticipantIsSpeaking`.
-/// TDLib wants 0 for the current user and the real source for anyone else.
-pub fn speaking_source(participant: &GroupCallParticipant) -> i32 {
-    if participant.is_current_user {
-        0
-    } else {
-        participant.audio_source_id
     }
 }
 
@@ -717,14 +707,6 @@ mod tests {
         assert!(left
             .iter()
             .all(|item| item.participant_id != MessageSender::User(3)));
-    }
-
-    #[test]
-    fn the_current_user_reports_a_zero_speaking_source() {
-        let mut me = participant(1, "5");
-        me.is_current_user = true;
-        assert_eq!(speaking_source(&me), 0);
-        assert_eq!(speaking_source(&participant(2, "5")), 2);
     }
 
     /// The shortcut and the menu are derived from the same TDLib facts, so

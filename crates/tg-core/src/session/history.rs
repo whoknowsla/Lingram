@@ -173,11 +173,7 @@ impl Session {
         let mut labels = std::collections::HashMap::new();
         if let Some(stickers) = response["stickers"].as_array() {
             for sticker in stickers {
-                let raw_id = &sticker["full_type"]["custom_emoji_id"];
-                let id = raw_id
-                    .as_i64()
-                    .or_else(|| raw_id.as_str().and_then(|value| value.parse().ok()))
-                    .unwrap_or(0);
+                let id = parse_int64(&sticker["full_type"]["custom_emoji_id"]);
                 if id != 0 {
                     labels.insert(id, sticker["emoji"].as_str().unwrap_or("").to_owned());
                 }

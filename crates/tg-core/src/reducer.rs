@@ -182,23 +182,14 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let position = ChatPosition::parse(&update["position"]);
                 self.writer.with_chat_mut(chat_id, |c| {
-                    c.positions.retain(|p| p.list != position.list);
-                    if position.order != 0 {
-                        c.positions.push(position);
-                    }
+                    merge_positions(c, std::slice::from_ref(&position));
                 });
                 self.apply_positions(chat_id, std::slice::from_ref(&position));
             }
             "updateChatLastMessage" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let last = update
-                    .get("last_message")
-                    .filter(|m| m.is_object())
-                    .map(Message::parse);
-                let positions: Vec<ChatPosition> = update["positions"]
-                    .as_array()
-                    .map(|a| a.iter().map(ChatPosition::parse).collect())
-                    .unwrap_or_default();
+                let last = crate::types::object_field(update, "last_message").map(Message::parse);
+                let positions = crate::types::parse_positions(&update["positions"]);
                 self.writer.with_chat_mut(chat_id, |c| {
                     c.last_message = last;
                     merge_positions(c, &positions);
@@ -209,14 +200,8 @@ impl Reducer {
             }
             "updateChatDraftMessage" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let draft = update
-                    .get("draft_message")
-                    .filter(|d| d.is_object())
-                    .map(Draft::parse);
-                let positions: Vec<ChatPosition> = update["positions"]
-                    .as_array()
-                    .map(|a| a.iter().map(ChatPosition::parse).collect())
-                    .unwrap_or_default();
+                let draft = crate::types::object_field(update, "draft_message").map(Draft::parse);
+                let positions = crate::types::parse_positions(&update["positions"]);
                 self.writer.with_chat_mut(chat_id, |c| {
                     c.draft = draft;
                     merge_positions(c, &positions);
@@ -274,10 +259,7 @@ impl Reducer {
             }
             "updateChatNotificationSettings" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let muted = update["notification_settings"]["mute_for"]
-                    .as_i64()
-                    .unwrap_or(0)
-                    > 0;
+                let muted = crate::types::parse_is_muted(update);
                 self.writer.with_chat_mut(chat_id, |c| c.is_muted = muted);
                 self.publish_row_updated(chat_id);
             }
@@ -502,10 +484,7 @@ impl Reducer {
             }
             "updateNewCallSignalingData" => {
                 let call_id = update["call_id"].as_i64().unwrap_or(0) as CallId;
-                let data = update["data"]
-                    .as_str()
-                    .and_then(crate::waveform::decode_base64)
-                    .unwrap_or_default();
+                let data = crate::types::parse_bytes(&update["data"]);
                 let sequence = self.writer.push_call_signal(call_id, data);
                 self.hub
                     .publish(SemanticEvent::CallSignalingData { call_id, sequence });
@@ -514,15 +493,7 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let message_id = update["message_id"].as_i64().unwrap_or(0);
                 let is_pinned = update["is_pinned"].as_bool().unwrap_or(false);
-                self.messages.lock().expect("message cache lock").update(
-                    chat_id,
-                    message_id,
-                    |cached| cached.is_pinned = is_pinned,
-                );
-                self.hub.publish(SemanticEvent::HistoryChanged {
-                    chat_id,
-                    change: HistoryChange::Edited(message_id),
-                });
+                self.edit_cached(chat_id, message_id, |cached| cached.is_pinned = is_pinned);
             }
             "updateMessageInteractionInfo" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -530,21 +501,12 @@ impl Reducer {
                 let reply_info = crate::types::MessageReplyInfo::parse(
                     &update["interaction_info"]["reply_info"],
                 );
-                let reactions = update["interaction_info"]["reactions"]["reactions"]
-                    .as_array()
-                    .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
-                    .unwrap_or_default();
-                self.messages.lock().expect("message cache lock").update(
-                    chat_id,
-                    message_id,
-                    |cached| {
-                        cached.reply_info = reply_info;
-                        cached.reactions = reactions;
-                    },
+                let reactions = crate::types::parse_reactions(
+                    &update["interaction_info"]["reactions"]["reactions"],
                 );
-                self.hub.publish(SemanticEvent::HistoryChanged {
-                    chat_id,
-                    change: HistoryChange::Edited(message_id),
+                self.edit_cached(chat_id, message_id, |cached| {
+                    cached.reply_info = reply_info;
+                    cached.reactions = reactions;
                 });
             }
             "updateNewMessage" => {
@@ -561,10 +523,7 @@ impl Reducer {
                 let message = Message::parse(&update["message"]);
                 let old_id = update["old_message_id"].as_i64().unwrap_or(0);
                 let (chat_id, new_id) = (message.chat_id, message.id);
-                let mut cache = self.messages.lock().expect("message cache lock");
-                cache.remove(chat_id, old_id);
-                cache.insert(message);
-                drop(cache);
+                self.replace_cached(chat_id, old_id, message);
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::SendSucceeded { old_id, new_id },
@@ -581,10 +540,7 @@ impl Reducer {
                         true,
                     ),
                 };
-                let mut cache = self.messages.lock().expect("message cache lock");
-                cache.remove(chat_id, old_id);
-                cache.insert(message);
-                drop(cache);
+                self.replace_cached(chat_id, old_id, message);
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::SendFailed {
@@ -598,29 +554,21 @@ impl Reducer {
             "updateMessageContent" | "updateMessageEdited" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let message_id = update["message_id"].as_i64().unwrap_or(0);
-                self.messages.lock().expect("message cache lock").update(
-                    chat_id,
-                    message_id,
-                    |cached| {
-                        if ty == "updateMessageContent" {
-                            // The cached message knows whether it is a
-                            // channel post; the update does not carry it.
-                            cached.content = MessageContent::parse_in(
-                                &update["new_content"],
-                                cached.is_channel_post,
-                            );
-                            cached.content_type = update["new_content"]["@type"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_owned();
-                        } else {
-                            cached.edit_date = update["edit_date"].as_i64().unwrap_or(0);
-                        }
-                    },
-                );
-                self.hub.publish(SemanticEvent::HistoryChanged {
-                    chat_id,
-                    change: HistoryChange::Edited(message_id),
+                self.edit_cached(chat_id, message_id, |cached| {
+                    if ty == "updateMessageContent" {
+                        // The cached message knows whether it is a channel
+                        // post; the update does not carry it.
+                        cached.content = MessageContent::parse_in(
+                            &update["new_content"],
+                            cached.is_channel_post,
+                        );
+                        cached.content_type = update["new_content"]["@type"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                    } else {
+                        cached.edit_date = update["edit_date"].as_i64().unwrap_or(0);
+                    }
                 });
             }
             "updateDeleteMessages" => {
@@ -649,6 +597,29 @@ impl Reducer {
                 tracing::trace!(update = %ty, "unhandled update");
             }
         }
+    }
+
+    /// Edits a cached message and tells the history that it changed.
+    ///
+    /// The cache lock is released before the event goes out, and the event is
+    /// published whether or not this chat's message was cached: a consumer
+    /// re-reads the store either way (ADR-2).
+    fn edit_cached(&self, chat_id: ChatId, message_id: MessageId, edit: impl FnOnce(&mut Message)) {
+        self.messages
+            .lock()
+            .expect("message cache lock")
+            .update(chat_id, message_id, edit);
+        self.hub.publish(SemanticEvent::HistoryChanged {
+            chat_id,
+            change: HistoryChange::Edited(message_id),
+        });
+    }
+
+    /// Replaces a message the server has given a new id, under one lock.
+    fn replace_cached(&self, chat_id: ChatId, old_id: MessageId, message: Message) {
+        let mut cache = self.messages.lock().expect("message cache lock");
+        cache.remove(chat_id, old_id);
+        cache.insert(message);
     }
 
     fn cache_message(&self, message: Message) {
@@ -746,13 +717,10 @@ impl Reducer {
     }
 
     fn publish_user_chat_updated(&self, user_id: UserId) {
-        for chat_id in self.writer.chats_matching(|chat| {
-            matches!(
-                chat.kind,
-                ChatKind::Private { user_id: id } | ChatKind::Secret { user_id: id, .. }
-                    if id == user_id
-            )
-        }) {
+        for chat_id in self
+            .writer
+            .chats_matching(|chat| chat.kind.peer_user_id() == Some(user_id))
+        {
             self.publish_row_updated(chat_id);
             self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
         }

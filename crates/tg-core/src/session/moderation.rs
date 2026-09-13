@@ -293,21 +293,6 @@ impl Session {
             })
             .unwrap_or_default())
     }
-
-    /// One user, from the store when it is there and from TDLib when it is
-    /// not. The event log needs names for ids it has never seen: an
-    /// administrator who acted and then left is in no chat this account
-    /// holds.
-    pub async fn fetch_user(&self, user_id: UserId) -> TdResult<User> {
-        if let Some(user) = self.store.user(user_id) {
-            return Ok(user);
-        }
-        let raw = self
-            .handle
-            .send_raw(json!({"@type": "getUser", "user_id": user_id}))
-            .await?;
-        Ok(User::parse(&raw))
-    }
 }
 
 /// TDLib's `CanTransferOwnershipResult`.

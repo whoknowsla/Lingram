@@ -26,7 +26,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use tg_core::actions::MenuEntry;
 use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
-use tg_core::types::{Chat, ChatId, ChatKind, ChatMemberEntry, ChatMemberStatus};
+use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -114,7 +114,7 @@ pub fn build(
     chat: &Chat,
     on_open_chat: Rc<dyn Fn(ChatId)>,
 ) -> (gtk::Widget, Rc<dyn Fn()>) {
-    let is_channel = matches!(chat.kind, ChatKind::Supergroup { is_channel: true });
+    let is_channel = chat.kind.is_channel();
     let my_status = session
         .store
         .member_status(chat)

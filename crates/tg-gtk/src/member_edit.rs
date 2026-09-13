@@ -48,7 +48,7 @@ pub struct ChatFacts {
 
 impl ChatFacts {
     fn is_channel(&self) -> bool {
-        matches!(self.kind, ChatKind::Supergroup { is_channel: true })
+        self.kind.is_channel()
     }
 }
 

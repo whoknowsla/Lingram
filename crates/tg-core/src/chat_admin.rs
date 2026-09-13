@@ -194,7 +194,7 @@ pub struct ChatEditState {
 
 impl ChatEditState {
     pub fn is_channel(&self) -> bool {
-        matches!(self.kind, ChatKind::Supergroup { is_channel: true })
+        self.kind.is_channel()
     }
 
     pub fn is_basic_group(&self) -> bool {
@@ -218,10 +218,6 @@ impl ChatEditState {
             .map(String::as_str)
             .filter(|name| !name.eq_ignore_ascii_case(&self.username))
             .collect()
-    }
-
-    pub fn is_creator(&self) -> bool {
-        self.status.is_creator()
     }
 }
 
@@ -346,7 +342,7 @@ pub fn edit_sections(state: &ChatEditState) -> EditSections {
 
 pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
     let rights = edit_rights(facts.permissions, facts.status);
-    let is_channel = matches!(facts.kind, ChatKind::Supergroup { is_channel: true });
+    let is_channel = facts.kind.is_channel();
     let creator = facts.status.is_creator();
 
     if matches!(facts.kind, ChatKind::BasicGroup) {

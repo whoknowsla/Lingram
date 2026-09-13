@@ -78,12 +78,8 @@ impl Session {
             if let Ok(top) = top {
                 if let Some(chat_ids) = top["chat_ids"].as_array() {
                     for id in chat_ids.iter().filter_map(Value::as_i64) {
-                        let guest_chat = match self.store.chat(id) {
-                            Some(chat) => chat,
-                            None => match self.get_chat(id).await {
-                                Ok(chat) => chat,
-                                Err(_) => continue,
-                            },
+                        let Ok(guest_chat) = self.chat_or_fetch(id).await else {
+                            continue;
                         };
                         let user_id = match guest_chat.kind {
                             ChatKind::Private { user_id } => user_id,
@@ -141,15 +137,7 @@ impl Session {
     }
 
     async fn mention_candidate(&self, user_id: UserId) -> Option<MentionCandidate> {
-        let user = match self.store.user(user_id) {
-            Some(user) => user,
-            None => self
-                .handle
-                .send_raw(json!({"@type": "getUser", "user_id": user_id}))
-                .await
-                .ok()
-                .map(|raw| User::parse(&raw))?,
-        };
+        let user = self.fetch_user(user_id).await.ok()?;
         Some(MentionCandidate::from(&user))
     }
 
@@ -268,16 +256,6 @@ impl Session {
             ))
             .await?;
         Ok(payment::PaymentResult::parse(&response))
-    }
-
-    pub async fn edit_text(
-        &self,
-        chat_id: ChatId,
-        message_id: MessageId,
-        text: &str,
-    ) -> TdResult<()> {
-        self.edit_formatted_text(chat_id, message_id, &FormattedText::plain(text))
-            .await
     }
 
     pub async fn edit_formatted_text(

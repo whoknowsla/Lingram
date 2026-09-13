@@ -105,18 +105,7 @@ impl Session {
 
         match chat.kind {
             ChatKind::BasicGroup => {
-                let (group, full) = tokio::join!(
-                    self.handle.send_raw(json!({
-                        "@type": "getBasicGroup",
-                        "basic_group_id": chat.basic_group_id,
-                    })),
-                    self.handle.send_raw(json!({
-                        "@type": "getBasicGroupFullInfo",
-                        "basic_group_id": chat.basic_group_id,
-                    })),
-                );
-                let group = group?;
-                let full = full?;
+                let (group, full) = self.basic_group_with_full_info(chat.basic_group_id).await?;
                 Ok(ChatEditState {
                     kind: chat.kind,
                     title: chat.title,
@@ -136,10 +125,7 @@ impl Session {
                     join_by_request: false,
                     permissions: chat.permissions,
                     status: ChatMemberStatus::parse(&group["status"]),
-                    invite_link: full["invite_link"]["invite_link"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
+                    invite_link: invite_link(&full),
                     member_count: group["member_count"].as_i64().unwrap_or(0),
                     // A basic group has neither; choosing either one is what
                     // upgrades it, the same way its history choice does.
@@ -152,18 +138,7 @@ impl Session {
                 })
             }
             ChatKind::Supergroup { .. } => {
-                let (group, full) = tokio::join!(
-                    self.handle.send_raw(json!({
-                        "@type": "getSupergroup",
-                        "supergroup_id": chat.supergroup_id,
-                    })),
-                    self.handle.send_raw(json!({
-                        "@type": "getSupergroupFullInfo",
-                        "supergroup_id": chat.supergroup_id,
-                    })),
-                );
-                let group = group?;
-                let full = full?;
+                let (group, full) = self.supergroup_with_full_info(chat.supergroup_id).await?;
                 Ok(ChatEditState {
                     kind: chat.kind,
                     title: chat.title,
@@ -186,10 +161,7 @@ impl Session {
                     join_by_request: group["join_by_request"].as_bool().unwrap_or(false),
                     permissions: chat.permissions,
                     status: ChatMemberStatus::parse(&group["status"]),
-                    invite_link: full["invite_link"]["invite_link"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
+                    invite_link: invite_link(&full),
                     member_count: full["member_count"]
                         .as_i64()
                         .or_else(|| group["member_count"].as_i64())
@@ -415,13 +387,5 @@ impl Session {
 /// `usernames.active_usernames` — the links a chat can actually be reached
 /// by, which is a different question from which one this client may edit.
 fn parse_active_usernames(usernames: &Value) -> Vec<String> {
-    usernames["active_usernames"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    parse_string_list(&usernames["active_usernames"])
 }

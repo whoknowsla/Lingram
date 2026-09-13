@@ -108,7 +108,7 @@ impl MemberContext {
     }
 
     fn is_channel(&self) -> bool {
-        matches!(self.kind, ChatKind::Supergroup { is_channel: true })
+        self.kind.is_channel()
     }
 
     /// TDLib refuses to edit an administrator this account did not appoint,

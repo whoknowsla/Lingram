@@ -30,24 +30,18 @@ impl Session {
         let parts = crate::composer::split_formatted_text(&formatted, limit);
         let mut first = true;
         for part in parts {
-            let mut request = json!({
-                "@type": "sendMessage",
-                "chat_id": chat_id,
-                "topic_id": topic.map(MessageTopic::to_json),
-                "input_message_content": {
+            // Only the first part carries the reply header: the rest are
+            // continuations of the same message, not replies of their own.
+            let request = attachment_request(
+                chat_id,
+                topic,
+                reply_to.filter(|_| first),
+                json!({
                     "@type": "inputMessageText",
                     "text": part.to_json(),
                     "clear_draft": first,
-                },
-            });
-            if first {
-                if let Some(id) = reply_to {
-                    request["reply_to"] = json!({
-                        "@type": "inputMessageReplyToMessage",
-                        "message_id": id,
-                    });
-                }
-            }
+                }),
+            );
             self.handle.send_raw(request).await?;
             first = false;
         }

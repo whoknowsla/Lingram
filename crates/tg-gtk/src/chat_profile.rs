@@ -25,7 +25,7 @@ use adw::prelude::*;
 use tg_core::actions::ChatAction;
 use tg_core::localtime::now_unix;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
-use tg_core::types::{ChatId, ChatKind, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
+use tg_core::types::{ChatId, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
 use tg_core::Session;
 use tg_summary::ProfileRow;
 
@@ -185,7 +185,7 @@ pub fn present(
     glib::spawn_future_local(async move {
         match session.chat_profile(chat_id).await {
             Ok(profile) => {
-                let is_channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+                let is_channel = profile.kind.is_channel();
                 // A page loads when its tab is first reached. `reveal` is
                 // that trigger, keyed by the stack child name.
                 let mut reveals: Vec<Reveal> = Vec::new();
@@ -578,7 +578,7 @@ fn information_page(
         });
     }
     if profile.can_edit {
-        let is_channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+        let is_channel = profile.kind.is_channel();
         let label = tg_summary::chat_edit_title(is_channel);
         edit_button.set_label(label);
         edit_button.update_property(&[

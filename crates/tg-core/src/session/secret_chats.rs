@@ -30,27 +30,8 @@ impl Session {
             .ok_or_else(|| {
                 TdError::Decode("createNewSecretChat returned no chat identifier".into())
             })?;
-
-        while self.store.chat(chat_id).is_none() {
-            match events.recv().await {
-                Some(event) if event.chat_id() == Some(chat_id) => {}
-                Some(_) => continue,
-                None => return Err(TdError::ClientClosed),
-            }
-        }
+        self.wait_for_chat(chat_id, &mut events).await?;
         Ok(chat_id)
-    }
-
-    /// Cancels a secret chat. The chat itself stays in the list, in
-    /// `SecretChatState::Closed`; removing it is `delete_chat`.
-    pub async fn close_secret_chat(&self, secret_chat_id: SecretChatId) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "closeSecretChat",
-                "secret_chat_id": secret_chat_id,
-            }))
-            .await
-            .map(drop)
     }
 
     /// Sets the self-destruct timer, in seconds; 0 turns it off. TDLib

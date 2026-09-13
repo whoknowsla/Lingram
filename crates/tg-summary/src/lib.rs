@@ -408,7 +408,7 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         }
     }
     if let Some(count) = profile.member_count.filter(|count| *count >= 0) {
-        let channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+        let channel = profile.kind.is_channel();
         let singular = if channel { "subscriber" } else { "member" };
         let plural = if channel { "subscribers" } else { "members" };
         rows.push(ProfileRow::plain(
@@ -587,7 +587,7 @@ pub fn chat_invite_preview(invite: &ChatInvite) -> String {
 /// Accessible body for a public group/channel that was resolved by username
 /// but this account has not joined yet.
 pub fn public_chat_join_preview(profile: &ChatProfile) -> String {
-    let channel = matches!(profile.kind, ChatKind::Supergroup { is_channel: true });
+    let channel = profile.kind.is_channel();
     let invite = ChatInvite {
         chat_id: 0,
         kind: if channel {
@@ -776,7 +776,7 @@ pub fn conversation_header_status(
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
             let mut parts = Vec::with_capacity(2);
             if member_count > 0 {
-                let channel = matches!(kind, ChatKind::Supergroup { is_channel: true });
+                let channel = kind.is_channel();
                 parts.push(match (channel, member_count) {
                     (true, 1) => "1 subscriber".to_owned(),
                     (true, count) => format!("{count} subscribers"),

@@ -220,55 +220,6 @@ impl Session {
             .map(drop)
     }
 
-    /// Tells TDLib this source is speaking, which is what moves a participant
-    /// up the list and fills `recent_speakers`.
-    pub async fn set_group_call_participant_is_speaking(
-        &self,
-        group_call_id: GroupCallId,
-        audio_source: i32,
-        is_speaking: bool,
-    ) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "setGroupCallParticipantIsSpeaking",
-                "group_call_id": group_call_id,
-                "audio_source": audio_source,
-                "is_speaking": is_speaking,
-            }))
-            .await
-            .map(drop)
-    }
-
-    pub async fn set_video_chat_title(
-        &self,
-        group_call_id: GroupCallId,
-        title: &str,
-    ) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "setVideoChatTitle",
-                "group_call_id": group_call_id,
-                "title": title,
-            }))
-            .await
-            .map(drop)
-    }
-
-    pub async fn toggle_video_chat_mute_new_participants(
-        &self,
-        group_call_id: GroupCallId,
-        mute_new_participants: bool,
-    ) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "toggleVideoChatMuteNewParticipants",
-                "group_call_id": group_call_id,
-                "mute_new_participants": mute_new_participants,
-            }))
-            .await
-            .map(drop)
-    }
-
     pub async fn get_video_chat_invite_link(
         &self,
         group_call_id: GroupCallId,
@@ -283,40 +234,6 @@ impl Session {
             }))
             .await?;
         Ok(response["url"].as_str().unwrap_or("").to_owned())
-    }
-
-    /// The identities this chat lets the user join a video chat as. A channel
-    /// admin can appear as the channel; most chats answer with just oneself.
-    pub async fn video_chat_available_participants(
-        &self,
-        chat_id: ChatId,
-    ) -> TdResult<Vec<MessageSender>> {
-        let response = self
-            .handle
-            .send_raw(json!({
-                "@type": "getVideoChatAvailableParticipants",
-                "chat_id": chat_id,
-            }))
-            .await?;
-        Ok(response["senders"]
-            .as_array()
-            .map(|items| items.iter().filter_map(MessageSender::parse).collect())
-            .unwrap_or_default())
-    }
-
-    pub async fn set_video_chat_default_participant(
-        &self,
-        chat_id: ChatId,
-        participant_id: MessageSender,
-    ) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "setVideoChatDefaultParticipant",
-                "chat_id": chat_id,
-                "default_participant_id": participant_id.to_json(),
-            }))
-            .await
-            .map(drop)
     }
 
     pub async fn accept_call(&self, call_id: CallId, protocol: &CallProtocol) -> TdResult<()> {
@@ -511,25 +428,6 @@ impl Session {
         if me.id == 0 {
             return Err(TdError::Decode("getMe returned no user identifier".into()));
         }
-        let mut events = self.subscribe(EventFilter::ChatList);
-        let response = self
-            .handle
-            .send_raw(create_private_chat_request(me.id))
-            .await?;
-        let chat_id = response["id"]
-            .as_i64()
-            .filter(|id| *id != 0)
-            .ok_or_else(|| {
-                TdError::Decode("createPrivateChat returned no chat identifier".into())
-            })?;
-
-        while self.store.chat(chat_id).is_none() {
-            match events.recv().await {
-                Some(event) if event.chat_id() == Some(chat_id) => {}
-                Some(_) => continue,
-                None => return Err(TdError::ClientClosed),
-            }
-        }
-        Ok(chat_id)
+        self.private_chat_id(me.id).await
     }
 }

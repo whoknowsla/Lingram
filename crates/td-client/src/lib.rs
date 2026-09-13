@@ -227,8 +227,9 @@ impl TdHandle {
         into_result(response.await.map_err(|_| TdError::ClientClosed)?)
     }
 
-    /// Hands a request to TDLib now and returns where its answer will land.
-    fn dispatch(&self, mut request: Value) -> oneshot::Receiver<Value> {
+    /// Stamps a request with its `@extra` and records where the answer for it
+    /// is to be delivered (ADR-1 correlation).
+    fn register(&self, request: &mut Value) -> (u64, oneshot::Receiver<Value>) {
         let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
         let obj = request
             .as_object_mut()
@@ -241,7 +242,12 @@ impl TdHandle {
             .lock()
             .expect("responses lock poisoned")
             .insert(extra, tx);
+        (extra, rx)
+    }
 
+    /// Hands a request to TDLib now and returns where its answer will land.
+    fn dispatch(&self, mut request: Value) -> oneshot::Receiver<Value> {
+        let (extra, rx) = self.register(&mut request);
         tracing::trace!(
             request = request["@type"].as_str().unwrap_or("?"),
             extra,
@@ -272,18 +278,7 @@ impl TdHandle {
     /// drops. TDLib parses the payload during `td_send`, so it does not have
     /// to outlive the call.
     pub async fn send_secret(&self, mut request: Value) -> TdResult<Value> {
-        let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
-        let obj = request
-            .as_object_mut()
-            .expect("TDLib request must be a JSON object");
-        obj.insert("@extra".into(), Value::from(extra));
-
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .responses
-            .lock()
-            .expect("responses lock poisoned")
-            .insert(extra, tx);
+        let (extra, rx) = self.register(&mut request);
 
         // Only the type, as everywhere else - never the payload.
         tracing::trace!(

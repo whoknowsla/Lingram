@@ -296,30 +296,9 @@ impl HistoryLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FormattedText, MessageContent, SendingState};
 
     fn msg(id: MessageId) -> Message {
-        Message {
-            id,
-            chat_id: 1,
-            sender_user_id: Some(5),
-            sender_chat_id: None,
-            date: 1_700_000_000 + id,
-            edit_date: 0,
-            is_outgoing: false,
-            is_channel_post: false,
-            is_pinned: false,
-            topic: None,
-            reply_info: None,
-            reply_to: None,
-            sending_state: SendingState::Sent,
-            content: MessageContent::Text(FormattedText::plain("x")),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: crate::types::ReplyMarkup::default(),
-        }
+        crate::types::test_message(id, 1_700_000_000 + id, 5, false)
     }
 
     #[test]

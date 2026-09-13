@@ -72,6 +72,25 @@ pub struct WindowDelta {
     pub structural: bool,
 }
 
+impl WindowDelta {
+    /// A load that added nothing: the view has no anchoring to do.
+    pub const UNCHANGED: WindowDelta = WindowDelta {
+        prepended: 0,
+        appended: 0,
+        structural: false,
+    };
+}
+
+/// A message row as it arrives. `normalize` recomputes the sender-block flags
+/// for the whole window afterwards, so both start true.
+fn fresh_row(message: Message) -> Row {
+    Row::Message(MessageEntry {
+        message,
+        is_first: true,
+        is_last: true,
+    })
+}
+
 #[derive(Default)]
 pub struct HistoryWindow {
     rows: Vec<Row>,
@@ -157,11 +176,7 @@ impl HistoryWindow {
             if divider_target == Some(m.id) {
                 self.rows.push(Row::UnreadDivider);
             }
-            self.rows.push(Row::Message(MessageEntry {
-                message: m,
-                is_first: true,
-                is_last: true,
-            }));
+            self.rows.push(fresh_row(m));
         }
         self.oldest_loaded = oldest_loaded;
         self.newest_loaded = newest_loaded;
@@ -185,22 +200,9 @@ impl HistoryWindow {
         }
         if inserted == 0 {
             self.normalize();
-            return WindowDelta {
-                prepended: 0,
-                appended: 0,
-                structural: false,
-            };
+            return WindowDelta::UNCHANGED;
         }
-        let entries: Vec<Row> = fresh
-            .into_iter()
-            .map(|m| {
-                Row::Message(MessageEntry {
-                    message: m,
-                    is_first: true,
-                    is_last: true,
-                })
-            })
-            .collect();
+        let entries: Vec<Row> = fresh.into_iter().map(fresh_row).collect();
         self.rows.splice(0..0, entries);
         self.trim(LoadDirection::Older);
         self.normalize();
@@ -227,19 +229,11 @@ impl HistoryWindow {
         }
         if inserted == 0 {
             self.normalize();
-            return WindowDelta {
-                prepended: 0,
-                appended: 0,
-                structural: false,
-            };
+            return WindowDelta::UNCHANGED;
         }
         let before = self.rows.len();
         for m in fresh {
-            self.rows.push(Row::Message(MessageEntry {
-                message: m,
-                is_first: true,
-                is_last: true,
-            }));
+            self.rows.push(fresh_row(m));
         }
         self.trim(LoadDirection::Newer);
         self.normalize();
@@ -250,14 +244,11 @@ impl HistoryWindow {
         }
     }
 
-    /// Inserts one live message. Caller must ensure `newest_loaded` — live
-    /// messages are discarded otherwise (`interaction-invariants.md §7`).
-    pub fn push_live(&mut self, message: Message) -> bool {
-        if !self.newest_loaded || self.contains(message.id) {
-            return false;
-        }
-        // Insert in id order scanning from the tail (messages almost always
-        // arrive newest-last, mirroring Unigram's `NextIndexOf`).
+    /// Inserts a message at its place in id order, scanning from the tail
+    /// (messages almost always arrive newest-last, mirroring Unigram's
+    /// `NextIndexOf`). Rows before the insertion point that are separators
+    /// belong to the previous block.
+    fn insert_in_order(&mut self, message: Message) {
         let mut at = self.rows.len();
         while at > 0 {
             if let Some(id) = self.rows[at - 1].message_id() {
@@ -267,15 +258,16 @@ impl HistoryWindow {
             }
             at -= 1;
         }
-        // Rows before `at` that are separators belong to the previous block.
-        self.rows.insert(
-            at,
-            Row::Message(MessageEntry {
-                message,
-                is_first: true,
-                is_last: true,
-            }),
-        );
+        self.rows.insert(at, fresh_row(message));
+    }
+
+    /// Inserts one live message. Caller must ensure `newest_loaded` — live
+    /// messages are discarded otherwise (`interaction-invariants.md §7`).
+    pub fn push_live(&mut self, message: Message) -> bool {
+        if !self.newest_loaded || self.contains(message.id) {
+            return false;
+        }
+        self.insert_in_order(message);
         self.trim(LoadDirection::Newer);
         self.normalize();
         true
@@ -308,23 +300,7 @@ impl HistoryWindow {
         };
         // Id changes may require repositioning; remove + reinsert in order.
         self.rows.remove(at);
-        let mut insert_at = self.rows.len();
-        while insert_at > 0 {
-            if let Some(id) = self.rows[insert_at - 1].message_id() {
-                if id < message.id {
-                    break;
-                }
-            }
-            insert_at -= 1;
-        }
-        self.rows.insert(
-            insert_at,
-            Row::Message(MessageEntry {
-                message,
-                is_first: true,
-                is_last: true,
-            }),
-        );
+        self.insert_in_order(message);
         self.normalize();
         true
     }
@@ -478,37 +454,9 @@ pub fn is_failed(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::MessageContent;
-
-    fn msg(id: MessageId, date: i64, sender: i64, outgoing: bool) -> Message {
-        Message {
-            id,
-            chat_id: 1,
-            sender_user_id: Some(sender),
-            sender_chat_id: None,
-            date,
-            edit_date: 0,
-            is_outgoing: outgoing,
-            is_channel_post: false,
-            is_pinned: false,
-            topic: None,
-            reply_info: None,
-            reply_to: None,
-            sending_state: SendingState::Sent,
-            content: MessageContent::Text(crate::types::FormattedText::plain(format!("m{id}"))),
-            is_service: false,
-            content_type: "messageText".into(),
-            forward_origin: None,
-            reactions: Vec::new(),
-            reply_markup: crate::types::ReplyMarkup::default(),
-        }
-    }
-
-    const DAY: i64 = 86400;
     // Noon UTC keeps local_day stable across ±14 h time zones in tests.
-    fn noon(day: i64) -> i64 {
-        day * DAY + 12 * 3600
-    }
+    use crate::localtime::midday_of as noon;
+    use crate::types::test_message as msg;
 
     #[test]
     fn date_separator_between_days() {

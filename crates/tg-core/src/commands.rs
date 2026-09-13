@@ -57,26 +57,8 @@ fn is_command_char(c: char) -> bool {
 /// `None` closes the popup — which is also what happens as soon as a space is
 /// typed, because the word is finished and anything after it is an argument.
 pub fn active_query(text: &str, caret: usize) -> Option<CommandQuery> {
-    let chars: Vec<char> = text.chars().collect();
-    let caret = caret.min(chars.len());
-    // Walk back over the command-like characters to find the slash.
-    let mut index = caret;
-    while index > 0 && is_command_char(chars[index - 1]) {
-        index -= 1;
-    }
-    if index == 0 || chars[index - 1] != '/' {
-        return None;
-    }
-    let slash = index - 1;
-    // A slash only starts a command at the beginning of the message or after
-    // whitespace: `http://x/y` and `12/34` are not commands.
-    if slash > 0 && !chars[slash - 1].is_whitespace() {
-        return None;
-    }
-    Some(CommandQuery {
-        start: slash,
-        prefix: chars[index..caret].iter().collect(),
-    })
+    let (start, prefix) = crate::completion::trigger_query(text, caret, '/', is_command_char)?;
+    Some(CommandQuery { start, prefix })
 }
 
 /// The commands that still match what has been typed, in the order the bot
@@ -98,14 +80,9 @@ pub fn matching<'a>(commands: &'a [BotCommand], query: &CommandQuery) -> Vec<&'a
 /// first pressing space — while Enter still sends immediately, trailing space
 /// and all, because TDLib trims it.
 pub fn complete(text: &str, query: &CommandQuery, command: &BotCommand) -> (String, usize) {
-    let chars: Vec<char> = text.chars().collect();
-    let head: String = chars[..query.start].iter().collect();
-    let consumed = query.start + 1 + query.prefix.chars().count();
-    let tail: String = chars[consumed.min(chars.len())..].iter().collect();
+    let (head, tail) = crate::completion::split_around(text, query.start, &query.prefix);
     let inserted = format!("{} ", command.typed());
     let caret = query.start + inserted.chars().count();
-    // A space already sitting after the caret must not be doubled.
-    let tail = tail.strip_prefix(' ').unwrap_or(&tail);
     (format!("{head}{inserted}{tail}"), caret)
 }
 

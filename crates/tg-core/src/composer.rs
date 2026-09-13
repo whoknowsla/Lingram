@@ -160,10 +160,7 @@ impl Composer {
             ),
             None => (String::new(), serde_json::Value::Array(Vec::new()), None),
         };
-        let current_reply = match &self.header {
-            ComposerHeader::Reply { message_id, .. } => Some(*message_id),
-            _ => None,
-        };
+        let current_reply = self.reply_to();
         if self.text == new_text && self.entities == new_entities && current_reply == new_reply {
             return false;
         }
@@ -200,10 +197,7 @@ impl Composer {
     }
 
     fn snapshot(&self) -> Option<Draft> {
-        let reply = match &self.header {
-            ComposerHeader::Reply { message_id, .. } => Some(*message_id),
-            _ => None,
-        };
+        let reply = self.reply_to();
         let draft = Draft {
             reply_to_message_id: reply,
             text: self.formatted_text(),

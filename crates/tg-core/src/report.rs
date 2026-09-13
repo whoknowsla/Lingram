@@ -46,10 +46,7 @@ pub struct ReportOption {
 impl ReportOption {
     pub fn parse(v: &serde_json::Value) -> ReportOption {
         ReportOption {
-            id: v["id"]
-                .as_str()
-                .and_then(crate::waveform::decode_base64)
-                .unwrap_or_default(),
+            id: crate::types::parse_bytes(&v["id"]),
             text: v["text"].as_str().unwrap_or("").to_owned(),
         }
     }
@@ -85,10 +82,7 @@ impl ReportChatResult {
                     .unwrap_or_default(),
             }),
             "reportChatResultTextRequired" => Some(ReportChatResult::TextRequired {
-                option_id: v["option_id"]
-                    .as_str()
-                    .and_then(crate::waveform::decode_base64)
-                    .unwrap_or_default(),
+                option_id: crate::types::parse_bytes(&v["option_id"]),
                 is_optional: v["is_optional"].as_bool().unwrap_or(false),
             }),
             "reportChatResultMessagesRequired" => Some(ReportChatResult::MessagesRequired),

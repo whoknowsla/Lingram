@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::types::UserId;
+use crate::types::{parse_int64, UserId};
 
 /// The three notification scopes TDLib exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,10 +629,7 @@ pub struct StickerSet {
 impl StickerSet {
     pub fn parse(v: &Value) -> StickerSet {
         StickerSet {
-            id: match &v["id"] {
-                Value::String(s) => s.parse().unwrap_or(0),
-                other => other.as_i64().unwrap_or(0),
-            },
+            id: parse_int64(&v["id"]),
             title: v["title"].as_str().unwrap_or("").to_owned(),
             count: v["size"].as_i64().unwrap_or(0),
         }
@@ -680,10 +677,7 @@ pub struct WebSession {
 impl WebSession {
     pub fn parse(v: &Value) -> WebSession {
         WebSession {
-            id: match &v["id"] {
-                Value::String(s) => s.parse().unwrap_or(0),
-                other => other.as_i64().unwrap_or(0),
-            },
+            id: parse_int64(&v["id"]),
             domain: v["domain_name"].as_str().unwrap_or("").to_owned(),
             browser: v["browser"].as_str().unwrap_or("").to_owned(),
             platform: v["platform"].as_str().unwrap_or("").to_owned(),
@@ -731,10 +725,7 @@ pub struct ActiveSession {
 impl ActiveSession {
     pub fn parse(v: &Value) -> ActiveSession {
         ActiveSession {
-            id: match &v["id"] {
-                Value::String(s) => s.parse().unwrap_or(0),
-                other => other.as_i64().unwrap_or(0),
-            },
+            id: parse_int64(&v["id"]),
             is_current: v["is_current"].as_bool().unwrap_or(false),
             application_name: v["application_name"].as_str().unwrap_or("").to_owned(),
             application_version: v["application_version"].as_str().unwrap_or("").to_owned(),

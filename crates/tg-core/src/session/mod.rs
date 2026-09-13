@@ -247,6 +247,63 @@ impl Session {
             .get(chat_id, message_id)
     }
 
+    /// One user, from the store when it is there and from TDLib when it is
+    /// not. The event log needs names for ids it has never seen: an
+    /// administrator who acted and then left is in no chat this account
+    /// holds.
+    pub async fn fetch_user(&self, user_id: UserId) -> TdResult<User> {
+        if let Some(user) = self.store.user(user_id) {
+            return Ok(user);
+        }
+        let raw = self
+            .handle
+            .send_raw(json!({"@type": "getUser", "user_id": user_id}))
+            .await?;
+        Ok(User::parse(&raw))
+    }
+
+    /// One chat, from the store when it is there and from TDLib when it is
+    /// not. A chat the user reached by id — a link, a notification, a
+    /// mention — may be opened before any list holds it.
+    pub async fn chat_or_fetch(&self, chat_id: ChatId) -> TdResult<Chat> {
+        match self.store.chat(chat_id) {
+            Some(chat) => Ok(chat),
+            None => self.get_chat(chat_id).await,
+        }
+    }
+
+    /// A basic group and its full info, fetched together. Both surfaces that
+    /// read a group need the pair: the group carries the status and member
+    /// count, the full info the description and invite link.
+    async fn basic_group_with_full_info(&self, basic_group_id: i64) -> TdResult<(Value, Value)> {
+        let (group, full) = tokio::join!(
+            self.handle.send_raw(json!({
+                "@type": "getBasicGroup",
+                "basic_group_id": basic_group_id,
+            })),
+            self.handle.send_raw(json!({
+                "@type": "getBasicGroupFullInfo",
+                "basic_group_id": basic_group_id,
+            })),
+        );
+        Ok((group?, full?))
+    }
+
+    /// A supergroup or channel and its full info, fetched together.
+    async fn supergroup_with_full_info(&self, supergroup_id: i64) -> TdResult<(Value, Value)> {
+        let (group, full) = tokio::join!(
+            self.handle.send_raw(json!({
+                "@type": "getSupergroup",
+                "supergroup_id": supergroup_id,
+            })),
+            self.handle.send_raw(json!({
+                "@type": "getSupergroupFullInfo",
+                "supergroup_id": supergroup_id,
+            })),
+        );
+        Ok((group?, full?))
+    }
+
     /// Fire-and-forget request from any thread.
     fn spawn_send(&self, request: Value) {
         let handle = self.handle.clone();
@@ -437,11 +494,11 @@ fn voice_note_request(
     duration: i64,
     waveform: &[u8],
 ) -> Value {
-    let mut request = json!({
-        "@type": "sendMessage",
-        "chat_id": chat_id,
-        "topic_id": topic.map(MessageTopic::to_json),
-        "input_message_content": {
+    attachment_request(
+        chat_id,
+        topic,
+        reply_to,
+        json!({
             "@type": "inputMessageVoiceNote",
             "voice_note": {
                 "@type": "inputVoiceNote",
@@ -450,15 +507,8 @@ fn voice_note_request(
                 "waveform": crate::waveform::base64(waveform),
             },
             "caption": {"@type": "formattedText", "text": "", "entities": []},
-        },
-    });
-    if let Some(id) = reply_to {
-        request["reply_to"] = json!({
-            "@type": "inputMessageReplyToMessage",
-            "message_id": id,
-        });
-    }
-    request
+        }),
+    )
 }
 
 fn parse_bot_commands(commands: &Value, bot_username: &str) -> Vec<BotCommand> {

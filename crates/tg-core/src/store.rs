@@ -358,16 +358,15 @@ impl Store {
         let Some(chat) = self.chat(chat_id) else {
             return crate::permissions::AttachRights::default();
         };
-        let peer = match chat.kind {
-            crate::types::ChatKind::Private { user_id }
-            | crate::types::ChatKind::Secret { user_id, .. } => crate::permissions::PrivatePeer {
+        let peer = chat.kind.peer_user_id().map_or_else(
+            crate::permissions::PrivatePeer::default,
+            |user_id| crate::permissions::PrivatePeer {
                 is_bot: self
                     .user(user_id)
                     .is_some_and(|user| user.kind == crate::types::UserKind::Bot),
                 is_self: user_id == self.my_id(),
             },
-            _ => crate::permissions::PrivatePeer::default(),
-        };
+        );
         let status = self.member_status(&chat);
         crate::permissions::attach_rights(&chat.kind, chat.permissions, status, peer)
     }
@@ -383,45 +382,32 @@ impl Store {
     /// Max message length in UTF-16 code units; TDLib default 4096 until the
     /// option arrives.
     pub fn message_text_length_max(&self) -> usize {
-        let v = self
-            .options
-            .read()
-            .expect("options lock")
-            .message_text_length_max;
-        if v > 0 {
-            v as usize
-        } else {
-            4096
-        }
+        self.positive_option(|options| options.message_text_length_max, 4096)
     }
 
     /// Maximum answers TDLib will accept in one poll; the Telegram default
     /// until `updateOption` says otherwise.
     pub fn poll_answer_count_max(&self) -> usize {
-        let v = self
-            .options
-            .read()
-            .expect("options lock")
-            .poll_answer_count_max;
-        if v > 0 {
-            v as usize
-        } else {
-            crate::poll::MAX_OPTIONS
-        }
+        self.positive_option(
+            |options| options.poll_answer_count_max,
+            crate::poll::MAX_OPTIONS,
+        )
     }
 
     /// Max attachment caption length in UTF-16 code units; TDLib's
     /// non-premium default until the option arrives.
     pub fn message_caption_length_max(&self) -> usize {
-        let v = self
-            .options
-            .read()
-            .expect("options lock")
-            .message_caption_length_max;
-        if v > 0 {
-            v as usize
+        self.positive_option(|options| options.message_caption_length_max, 1024)
+    }
+
+    /// A TDLib limit, or the documented default until `updateOption` brings
+    /// the real one. An option this client has not been told is 0.
+    fn positive_option(&self, pick: fn(&Options) -> i64, default: usize) -> usize {
+        let value = pick(&self.options.read().expect("options lock"));
+        if value > 0 {
+            value as usize
         } else {
-            1024
+            default
         }
     }
 
@@ -716,12 +702,7 @@ impl StoreWriter {
 
     pub(crate) fn set_option(&self, name: &str, value: &serde_json::Value) {
         let mut options = self.store.options.write().expect("options lock");
-        let as_i64 = || {
-            value["value"]
-                .as_i64()
-                .or_else(|| value["value"].as_str().and_then(|s| s.parse().ok()))
-                .unwrap_or(0)
-        };
+        let as_i64 = || crate::types::parse_int64(&value["value"]);
         match name {
             "my_id" => options.my_id = as_i64(),
             "message_text_length_max" => options.message_text_length_max = as_i64(),

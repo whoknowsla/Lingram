@@ -126,14 +126,8 @@ impl Session {
             .unwrap_or_default();
         let mut users = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(user) = self.store.user(id) {
+            if let Ok(user) = self.fetch_user(id).await {
                 users.push(user);
-            } else if let Ok(v) = self
-                .handle
-                .send_raw(json!({"@type": "getUser", "user_id": id}))
-                .await
-            {
-                users.push(User::parse(&v));
             }
         }
         Ok(users)

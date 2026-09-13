@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::types::parse_int64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductInfo {
     pub title: String,
@@ -226,7 +228,7 @@ pub struct PaymentForm {
 
 impl PaymentForm {
     pub fn parse(v: &Value) -> Result<Self, PaymentError> {
-        let id = int64(&v["id"]);
+        let id = parse_int64(&v["id"]);
         if id == 0 {
             return Err(PaymentError::InvalidForm);
         }
@@ -787,12 +789,6 @@ fn current_year_month() -> (u32, u32) {
 
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_owned()
-}
-
-fn int64(v: &Value) -> i64 {
-    v.as_i64()
-        .or_else(|| v.as_str().and_then(|value| value.parse().ok()))
-        .unwrap_or(0)
 }
 
 fn i64_list(v: &Value) -> Vec<i64> {

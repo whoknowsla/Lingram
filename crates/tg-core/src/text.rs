@@ -81,14 +81,6 @@ pub fn sanitize_spoken(input: &str) -> String {
         .collect()
 }
 
-/// Whether `sanitize_spoken` would change this string. Cheap enough to gate a
-/// clone on, and the answer a test wants.
-pub fn needs_sanitizing(input: &str) -> bool {
-    input
-        .chars()
-        .any(|c| is_invisible_formatting(c) || is_stray_control(c))
-}
-
 /// Characters TDLib's own `clean_filename` refuses, plus the path separator
 /// this client cares about most.
 const FORBIDDEN_IN_NAME: &[char] = &['/', '\\', ':', '<', '>', '"', '|', '?', '*', '&'];

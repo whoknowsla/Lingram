@@ -17,8 +17,85 @@ pub type UserId = i64;
 pub type FileId = i32;
 pub type CallId = i32;
 
-fn i64_field(v: &Value, key: &str) -> i64 {
-    match &v[key] {
+/// One ordinary text message, for the tests of the layers that arrange
+/// messages rather than parse them.
+#[cfg(test)]
+pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: bool) -> Message {
+    Message {
+        id,
+        chat_id: 1,
+        sender_user_id: Some(sender),
+        sender_chat_id: None,
+        date,
+        edit_date: 0,
+        is_outgoing: outgoing,
+        is_channel_post: false,
+        is_pinned: false,
+        topic: None,
+        reply_info: None,
+        reply_to: None,
+        sending_state: SendingState::Sent,
+        content: MessageContent::Text(FormattedText::plain(format!("m{id}"))),
+        is_service: false,
+        content_type: "messageText".into(),
+        forward_origin: None,
+        reactions: Vec::new(),
+        reply_markup: ReplyMarkup::default(),
+    }
+}
+
+/// TDLib's `chatPosition` array, in the order the server gave it.
+pub(crate) fn parse_positions(v: &Value) -> Vec<ChatPosition> {
+    v.as_array()
+        .map(|items| items.iter().map(ChatPosition::parse).collect())
+        .unwrap_or_default()
+}
+
+/// An object-valued field, absent when TDLib sent nothing or sent a value of
+/// another shape.
+pub(crate) fn object_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).filter(|value| value.is_object())
+}
+
+/// TDLib's `chatNotificationSettings.mute_for`, reduced to the muted flag
+/// every surface here reads.
+pub(crate) fn parse_is_muted(v: &Value) -> bool {
+    v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0
+}
+
+/// TDLib's `messageReactions.reactions`, in the order the server gave them.
+pub(crate) fn parse_reactions(v: &Value) -> Vec<MessageReaction> {
+    v.as_array()
+        .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
+        .unwrap_or_default()
+}
+
+/// A TDLib `bytes` field, which travels base64-encoded; empty when absent or
+/// malformed.
+pub(crate) fn parse_bytes(v: &Value) -> Vec<u8> {
+    v.as_str()
+        .and_then(crate::waveform::decode_base64)
+        .unwrap_or_default()
+}
+
+/// A TDLib array of strings; empty when the field is absent or holds
+/// anything else.
+pub(crate) fn parse_string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A TDLib `int64`, which arrives as a JSON string; a number is accepted too.
+/// Anything else, or text that is not a number, is 0.
+pub(crate) fn parse_int64(v: &Value) -> i64 {
+    match v {
         Value::Number(n) => n.as_i64().unwrap_or(0),
         Value::String(s) => s.parse().unwrap_or(0),
         _ => 0,
@@ -237,7 +314,7 @@ impl NotificationItem {
                 show_preview: v["type"]["show_preview"].as_bool().unwrap_or(false),
             },
             "notificationTypeNewPushMessage" => NotificationPayload::PushMessage {
-                message_id: i64_field(&v["type"], "message_id"),
+                message_id: parse_int64(&v["type"]["message_id"]),
                 sender_name: spoken(&v["type"]["sender_name"]),
                 summary: push_content_summary(&v["type"]["content"]),
             },
@@ -347,7 +424,7 @@ impl ChatPosition {
     pub fn parse(v: &Value) -> ChatPosition {
         ChatPosition {
             list: ChatListKey::parse(&v["list"]),
-            order: i64_field(v, "order"),
+            order: parse_int64(&v["order"]),
             is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
         }
     }
@@ -390,6 +467,11 @@ impl ChatKind {
 
     /// The person on the other side of a one-to-one chat. `None` for a group
     /// or a channel, which have no single peer to name, block or call.
+    /// Whether this chat is a broadcast channel rather than a group.
+    pub fn is_channel(&self) -> bool {
+        matches!(self, ChatKind::Supergroup { is_channel: true })
+    }
+
     pub fn peer_user_id(&self) -> Option<UserId> {
         match self {
             ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => Some(*user_id),
@@ -453,10 +535,7 @@ impl SecretChat {
             is_outbound: v["is_outbound"].as_bool().unwrap_or(false),
             // TDLib carries `bytes` fields base64-encoded over the JSON
             // interface, the same as a voice note's waveform.
-            key_hash: v["key_hash"]
-                .as_str()
-                .and_then(crate::waveform::decode_base64)
-                .unwrap_or_default(),
+            key_hash: parse_bytes(&v["key_hash"]),
             layer: v["layer"].as_i64().unwrap_or(0) as i32,
         }
     }
@@ -987,25 +1066,16 @@ impl Chat {
             title: spoken(&v["title"]),
             photo: parse_chat_photo(&v["photo"]),
             permissions: ChatPermissions::parse(&v["permissions"]),
-            positions: v["positions"]
-                .as_array()
-                .map(|a| a.iter().map(ChatPosition::parse).collect())
-                .unwrap_or_default(),
-            last_message: v
-                .get("last_message")
-                .filter(|m| m.is_object())
-                .map(Message::parse),
-            draft: v
-                .get("draft_message")
-                .filter(|d| d.is_object())
-                .map(Draft::parse),
+            positions: parse_positions(&v["positions"]),
+            last_message: object_field(v, "last_message").map(Message::parse),
+            draft: object_field(v, "draft_message").map(Draft::parse),
             unread_count: v["unread_count"].as_i64().unwrap_or(0),
             unread_mention_count: v["unread_mention_count"].as_i64().unwrap_or(0),
             unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
             last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
-            is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
+            is_muted: parse_is_muted(v),
             online_member_count: 0,
             message_auto_delete_time: v["message_auto_delete_time"].as_i64().unwrap_or(0),
             can_be_deleted_only_for_self: v["can_be_deleted_only_for_self"]
@@ -1039,12 +1109,9 @@ impl Chat {
     /// Whether this is the chat with oneself. A secret chat cannot be one, but
     /// the peer test is the same for both kinds, so the match covers both.
     pub fn is_saved_messages(&self, my_id: UserId) -> bool {
-        match self.kind {
-            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
-                user_id != 0 && user_id == my_id
-            }
-            _ => false,
-        }
+        self.kind
+            .peer_user_id()
+            .is_some_and(|user_id| user_id != 0 && user_id == my_id)
     }
 }
 
@@ -1061,10 +1128,7 @@ pub(crate) fn parse_chat_photo(v: &Value) -> Option<ChatPhoto> {
         .filter(|file| file.is_object())
         .map(FileRef::parse)
         .unwrap_or_default();
-    let minithumbnail = v["minithumbnail"]["data"]
-        .as_str()
-        .and_then(crate::waveform::decode_base64)
-        .unwrap_or_default();
+    let minithumbnail = parse_bytes(&v["minithumbnail"]["data"]);
     Some(ChatPhoto {
         small,
         big,
@@ -1315,16 +1379,7 @@ impl CallProtocol {
             udp_reflector: v["udp_reflector"].as_bool().unwrap_or(false),
             min_layer: v["min_layer"].as_i64().unwrap_or(65) as i32,
             max_layer: v["max_layer"].as_i64().unwrap_or(92) as i32,
-            library_versions: v["library_versions"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            library_versions: parse_string_list(&v["library_versions"]),
         }
     }
 
@@ -1368,10 +1423,7 @@ impl CallServer {
     fn parse(v: &Value) -> Self {
         let kind = match v["type"]["@type"].as_str().unwrap_or("") {
             "callServerTypeTelegramReflector" => CallServerType::TelegramReflector {
-                peer_tag: v["type"]["peer_tag"]
-                    .as_str()
-                    .and_then(crate::waveform::decode_base64)
-                    .unwrap_or_default(),
+                peer_tag: parse_bytes(&v["type"]["peer_tag"]),
                 is_tcp: v["type"]["is_tcp"].as_bool().unwrap_or(false),
             },
             "callServerTypeWebrtc" => CallServerType::Webrtc {
@@ -1383,7 +1435,7 @@ impl CallServer {
             _ => CallServerType::Unsupported,
         };
         Self {
-            id: i64_field(v, "id"),
+            id: parse_int64(&v["id"]),
             ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
             ipv6_address: v["ipv6_address"].as_str().unwrap_or("").to_owned(),
             port: v["port"].as_i64().unwrap_or(0) as i32,
@@ -1459,20 +1511,8 @@ impl CallState {
                     .map(|items| items.iter().map(CallServer::parse).collect())
                     .unwrap_or_default(),
                 config: v["config"].as_str().unwrap_or("").to_owned(),
-                encryption_key: v["encryption_key"]
-                    .as_str()
-                    .and_then(crate::waveform::decode_base64)
-                    .unwrap_or_default(),
-                emojis: v["emojis"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                encryption_key: parse_bytes(&v["encryption_key"]),
+                emojis: parse_string_list(&v["emojis"]),
                 allow_p2p: v["allow_p2p"].as_bool().unwrap_or(false),
                 custom_parameters: v["custom_parameters"].as_str().unwrap_or("").to_owned(),
             },
@@ -1507,7 +1547,7 @@ impl Call {
     pub fn parse(v: &Value) -> Self {
         Self {
             id: v["id"].as_i64().unwrap_or(0) as CallId,
-            unique_id: i64_field(v, "unique_id"),
+            unique_id: parse_int64(&v["unique_id"]),
             user_id: v["user_id"].as_i64().unwrap_or(0),
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
             is_video: v["is_video"].as_bool().unwrap_or(false),
@@ -1700,16 +1740,7 @@ impl User {
             first_name: spoken(&v["first_name"]),
             last_name: spoken(&v["last_name"]),
             phone_number: v["phone_number"].as_str().unwrap_or("").to_owned(),
-            usernames: v["usernames"]["active_usernames"]
-                .as_array()
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            usernames: parse_string_list(&v["usernames"]["active_usernames"]),
             kind: match v["type"]["@type"].as_str().unwrap_or("") {
                 "userTypeBot" => UserKind::Bot,
                 "userTypeDeleted" => UserKind::Deleted,
@@ -1727,6 +1758,14 @@ impl User {
         } else {
             format!("{} {}", self.first_name, self.last_name)
         }
+    }
+
+    /// The first of this user's usernames without its `@`, or empty.
+    pub fn first_username(&self) -> String {
+        self.usernames
+            .first()
+            .map(|name| name.trim_start_matches('@').to_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -1787,9 +1826,9 @@ impl ReactionType {
             "reactionTypeEmoji" => Some(ReactionType::Emoji(
                 v["emoji"].as_str().unwrap_or("").to_owned(),
             )),
-            "reactionTypeCustomEmoji" => {
-                Some(ReactionType::CustomEmoji(i64_field(v, "custom_emoji_id")))
-            }
+            "reactionTypeCustomEmoji" => Some(ReactionType::CustomEmoji(parse_int64(
+                &v["custom_emoji_id"],
+            ))),
             "reactionTypePaid" => Some(ReactionType::Paid),
             _ => None,
         }
@@ -1915,13 +1954,13 @@ impl FileRef {
     pub fn parse(v: &Value) -> FileRef {
         FileRef {
             id: v["id"].as_i64().unwrap_or(0) as FileId,
-            size: i64_field(v, "size"),
-            expected_size: i64_field(v, "expected_size"),
+            size: parse_int64(&v["size"]),
+            expected_size: parse_int64(&v["expected_size"]),
             local_path: v["local"]["path"].as_str().unwrap_or("").to_owned(),
             is_downloading_completed: v["local"]["is_downloading_completed"]
                 .as_bool()
                 .unwrap_or(false),
-            downloaded_size: i64_field(&v["local"], "downloaded_size"),
+            downloaded_size: parse_int64(&v["local"]["downloaded_size"]),
         }
     }
 
@@ -2038,7 +2077,7 @@ impl Poll {
         }
         .to_owned();
         Self {
-            id: i64_field(v, "id"),
+            id: parse_int64(&v["id"]),
             question: spoken(&v["question"]["text"]),
             options: v["options"]
                 .as_array()
@@ -2790,10 +2829,7 @@ impl Message {
             is_service: is_service_content(&content_type),
             content_type,
             forward_origin,
-            reactions: v["interaction_info"]["reactions"]["reactions"]
-                .as_array()
-                .map(|items| items.iter().filter_map(MessageReaction::parse).collect())
-                .unwrap_or_default(),
+            reactions: parse_reactions(&v["interaction_info"]["reactions"]["reactions"]),
             reply_markup: ReplyMarkup::parse(&v["reply_markup"]),
         }
     }
@@ -3966,17 +4002,7 @@ impl ChatEventAction {
         let number = |key: &str| v[key].as_i64().unwrap_or(0);
         let link_name = |key: &str| invite_link_name(&v[key]);
         let topic_name = |key: &str| spoken(&v[key]["name"]);
-        let usernames = |key: &str| {
-            v[key]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let usernames = |key: &str| parse_string_list(&v[key]);
         match type_name {
             "chatEventMessageEdited" => ChatEventAction::MessageEdited {
                 old: message("old_message"),
@@ -4174,13 +4200,6 @@ impl ChatEventAction {
 /// TDLib's JSON interface encodes `int64` fields as strings. Reading one as a
 /// number silently yields zero, which for an id or an ordering key is not a
 /// wrong value but a broken one.
-fn parse_int64(v: &Value) -> i64 {
-    v.as_str()
-        .and_then(|text| text.parse().ok())
-        .or_else(|| v.as_i64())
-        .unwrap_or(0)
-}
-
 /// An invite link's own name, falling back to the link itself — an unnamed
 /// link is the common case and "revoked the invite link" with no way to tell
 /// which one is worse than a long URL.
@@ -4257,11 +4276,7 @@ impl ForumTopicIcon {
     pub fn parse(v: &Value) -> ForumTopicIcon {
         ForumTopicIcon {
             color: v["color"].as_i64().unwrap_or(0),
-            custom_emoji_id: v["custom_emoji_id"]
-                .as_str()
-                .and_then(|id| id.parse().ok())
-                .or_else(|| v["custom_emoji_id"].as_i64())
-                .unwrap_or(0),
+            custom_emoji_id: parse_int64(&v["custom_emoji_id"]),
         }
     }
 
@@ -4335,10 +4350,7 @@ impl ForumTopic {
     pub fn parse(v: &Value) -> ForumTopic {
         ForumTopic {
             info: ForumTopicInfo::parse(&v["info"]),
-            last_message: v
-                .get("last_message")
-                .filter(|m| m.is_object())
-                .map(Message::parse),
+            last_message: object_field(v, "last_message").map(Message::parse),
             order: parse_int64(&v["order"]),
             is_pinned: v["is_pinned"].as_bool().unwrap_or(false),
             unread_count: v["unread_count"].as_i64().unwrap_or(0),
@@ -4346,11 +4358,8 @@ impl ForumTopic {
             unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
             unread_poll_vote_count: v["unread_poll_vote_count"].as_i64().unwrap_or(0),
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
-            is_muted: v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0,
-            draft: v
-                .get("draft_message")
-                .filter(|d| d.is_object())
-                .map(Draft::parse),
+            is_muted: parse_is_muted(v),
+            draft: object_field(v, "draft_message").map(Draft::parse),
         }
     }
 

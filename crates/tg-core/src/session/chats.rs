@@ -128,14 +128,8 @@ impl Session {
         }
         let mut recent = Vec::with_capacity(recent_ids.len());
         for user_id in recent_ids {
-            if let Some(user) = self.store.user(user_id) {
+            if let Ok(user) = self.fetch_user(user_id).await {
                 recent.push(user);
-            } else if let Ok(v) = self
-                .handle
-                .send_raw(json!({"@type": "getUser", "user_id": user_id}))
-                .await
-            {
-                recent.push(User::parse(&v));
             }
         }
 
@@ -264,33 +258,27 @@ impl Session {
     /// Joins a public group or channel that has already been resolved by
     /// username.
     pub async fn join_chat(&self, chat_id: ChatId) -> TdResult<ChatJoin> {
-        let mut events = self.subscribe(EventFilter::ChatList);
-        let response = self.handle.send_raw(join_chat_request(chat_id)).await?;
-        let result = ChatJoin::parse(&response);
-        if let ChatJoin::Joined(joined_id) = result {
-            self.wait_for_chat(joined_id, &mut events).await?;
-            Ok(ChatJoin::Joined(joined_id))
-        } else {
-            Ok(result)
-        }
+        self.join_and_wait(join_chat_request(chat_id)).await
     }
 
     /// Joins through the exact invite string TDLib returned from
     /// `getInternalLinkType`; reassembling its hash would lose subscription
     /// and join-request semantics.
     pub async fn join_chat_by_invite(&self, invite_link: &str) -> TdResult<ChatJoin> {
+        self.join_and_wait(join_chat_by_invite_request(invite_link))
+            .await
+    }
+
+    /// Sends a join request and, when it joined, waits for the reducer to
+    /// hold the chat before handing its id back.
+    async fn join_and_wait(&self, request: Value) -> TdResult<ChatJoin> {
         let mut events = self.subscribe(EventFilter::ChatList);
-        let response = self
-            .handle
-            .send_raw(join_chat_by_invite_request(invite_link))
-            .await?;
+        let response = self.handle.send_raw(request).await?;
         let result = ChatJoin::parse(&response);
         if let ChatJoin::Joined(chat_id) = result {
             self.wait_for_chat(chat_id, &mut events).await?;
-            Ok(ChatJoin::Joined(chat_id))
-        } else {
-            Ok(result)
         }
+        Ok(result)
     }
 
     /// Creates or retrieves the ordinary private chat for an id-based
@@ -338,10 +326,7 @@ impl Session {
     /// title. This mirrors Unigram's profile navigation while keeping raw
     /// TDLib objects below the GTK boundary.
     pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
-        let chat = match self.store.chat(chat_id) {
-            Some(chat) => chat,
-            None => self.get_chat(chat_id).await?,
-        };
+        let chat = self.chat_or_fetch(chat_id).await?;
         let is_saved_messages = match chat.kind {
             ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
                 user_id != 0 && user_id == self.store.my_id()
@@ -413,18 +398,7 @@ impl Session {
                 })
             }
             ChatKind::BasicGroup => {
-                let (group, full) = tokio::join!(
-                    self.handle.send_raw(json!({
-                        "@type": "getBasicGroup",
-                        "basic_group_id": chat.basic_group_id,
-                    })),
-                    self.handle.send_raw(json!({
-                        "@type": "getBasicGroupFullInfo",
-                        "basic_group_id": chat.basic_group_id,
-                    })),
-                );
-                let group = group?;
-                let full = full?;
+                let (group, full) = self.basic_group_with_full_info(chat.basic_group_id).await?;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -455,18 +429,7 @@ impl Session {
                 })
             }
             ChatKind::Supergroup { .. } => {
-                let (group, full) = tokio::join!(
-                    self.handle.send_raw(json!({
-                        "@type": "getSupergroup",
-                        "supergroup_id": chat.supergroup_id,
-                    })),
-                    self.handle.send_raw(json!({
-                        "@type": "getSupergroupFullInfo",
-                        "supergroup_id": chat.supergroup_id,
-                    })),
-                );
-                let group = group?;
-                let full = full?;
+                let (group, full) = self.supergroup_with_full_info(chat.supergroup_id).await?;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -530,10 +493,7 @@ impl Session {
         next: Option<&ChatMessageSearchOffset>,
         limit: i64,
     ) -> TdResult<ChatMessageSearchPage> {
-        let chat = match self.store.chat(chat_id) {
-            Some(chat) => chat,
-            None => self.get_chat(chat_id).await?,
-        };
+        let chat = self.chat_or_fetch(chat_id).await?;
         let secret = matches!(chat.kind, ChatKind::Secret { .. });
         let request = chat_message_search_request(chat_id, topic, query, secret, next, limit, None);
         let response = self.handle.send_raw(request).await?;
@@ -584,10 +544,7 @@ impl Session {
         offset: i64,
         limit: i64,
     ) -> TdResult<ChatMemberPage> {
-        let chat = match self.store.chat(chat_id) {
-            Some(chat) => chat,
-            None => self.get_chat(chat_id).await?,
-        };
+        let chat = self.chat_or_fetch(chat_id).await?;
         let (raw_members, total_count, has_more) = match chat.kind {
             ChatKind::BasicGroup => {
                 let full = self
@@ -640,47 +597,20 @@ impl Session {
             let tag = raw["tag"].as_str().unwrap_or("").to_owned();
             let entry = match MessageSender::parse(&raw["member_id"]) {
                 Some(MessageSender::User(user_id)) => {
-                    let user = match self.store.user(user_id) {
-                        Some(user) => Some(user),
-                        None => self
-                            .handle
-                            .send_raw(json!({"@type": "getUser", "user_id": user_id}))
-                            .await
-                            .ok()
-                            .map(|v| User::parse(&v)),
-                    };
-                    match user {
-                        Some(user) => {
-                            let name = user.full_name();
-                            ChatMemberEntry {
-                                user_id,
-                                member_id: MessageSender::User(user_id),
-                                inviter_user_id,
-                                tag: tag.clone(),
-                                name: if name.trim().is_empty() {
-                                    format!("User {user_id}")
-                                } else {
-                                    name
-                                },
-                                username: user
-                                    .usernames
-                                    .first()
-                                    .map(|name| name.trim_start_matches('@').to_owned())
-                                    .unwrap_or_default(),
-                                status,
-                                is_bot: user.kind == UserKind::Bot,
-                            }
-                        }
-                        None => ChatMemberEntry {
-                            user_id,
-                            member_id: MessageSender::User(user_id),
-                            inviter_user_id,
-                            tag: tag.clone(),
-                            name: format!("User {user_id}"),
-                            username: String::new(),
-                            status,
-                            is_bot: false,
-                        },
+                    let user = self.fetch_user(user_id).await.ok();
+                    ChatMemberEntry {
+                        user_id,
+                        member_id: MessageSender::User(user_id),
+                        inviter_user_id,
+                        tag: tag.clone(),
+                        name: user
+                            .as_ref()
+                            .map(User::full_name)
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| format!("User {user_id}")),
+                        username: user.as_ref().map(User::first_username).unwrap_or_default(),
+                        status,
+                        is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
                     }
                 }
                 // A chat posting as itself: name it from the store if it is

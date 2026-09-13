@@ -91,11 +91,7 @@ pub fn member_candidates(
         out.push(PersonCandidate {
             user_id: user.id,
             name,
-            username: user
-                .usernames
-                .first()
-                .map(|name| name.trim_start_matches('@').to_owned())
-                .unwrap_or_default(),
+            username: user.first_username(),
             kind: user.kind,
             is_contact,
         });

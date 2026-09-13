@@ -92,23 +92,8 @@ fn is_mention_char(c: char) -> bool {
 /// Finds a mention query only where Unigram permits an autocomplete entity:
 /// at the start of the text or immediately after whitespace.
 pub fn active_query(text: &str, caret: usize) -> Option<MentionQuery> {
-    let chars: Vec<char> = text.chars().collect();
-    let caret = caret.min(chars.len());
-    let mut index = caret;
-    while index > 0 && is_mention_char(chars[index - 1]) {
-        index -= 1;
-    }
-    if index == 0 || chars[index - 1] != '@' {
-        return None;
-    }
-    let at = index - 1;
-    if at > 0 && !chars[at - 1].is_whitespace() {
-        return None;
-    }
-    Some(MentionQuery {
-        start: at,
-        prefix: chars[index..caret].iter().collect(),
-    })
+    let (start, prefix) = crate::completion::trigger_query(text, caret, '@', is_mention_char)?;
+    Some(MentionQuery { start, prefix })
 }
 
 /// Metadata for a username-less mention. Offsets and lengths use UTF-16,
@@ -135,11 +120,7 @@ pub fn complete(
     query: &MentionQuery,
     candidate: &MentionCandidate,
 ) -> MentionCompletion {
-    let chars: Vec<char> = text.chars().collect();
-    let head: String = chars[..query.start].iter().collect();
-    let consumed = query.start + 1 + query.prefix.chars().count();
-    let tail: String = chars[consumed.min(chars.len())..].iter().collect();
-    let tail = tail.strip_prefix(' ').unwrap_or(&tail);
+    let (head, tail) = crate::completion::split_around(text, query.start, &query.prefix);
 
     let (inserted, named_mention) = match candidate.matching_username(&query.prefix) {
         Some(username) => (format!("@{username}"), None),
