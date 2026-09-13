@@ -1355,7 +1355,6 @@ unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
     })
 }
 
-/// Publishes a mid-call control failure without ending the call.
 /// Mutes or unmutes this side's microphone and reports what the engine says
 /// the microphone is doing afterwards — never what the request returned
 /// (invariant 65).
@@ -1379,6 +1378,7 @@ unsafe fn apply_mute(api: &Api, ptr: usize, key: i64, muted: bool, events: &Even
     );
 }
 
+/// Publishes a mid-call control failure without ending the call.
 fn report_control(events: &EventSink, control: Control, result: Result<(), String>) {
     if let Err(message) = result {
         let _ = events.send(NativeEvent::ControlFailed { control, message });
@@ -2217,6 +2217,11 @@ impl Api {
     /// Copies a string the library allocated and frees it with the library's
     /// own deleter, which is the only one that may free it. `None` for a null
     /// pointer, which every one of these calls can return.
+    ///
+    /// # Safety
+    /// `value` must be null or a live NUL-terminated string this library
+    /// allocated and has not freed; it is freed here, so no caller may use it
+    /// afterwards.
     unsafe fn take_string(&self, value: *mut c_char) -> Option<String> {
         if value.is_null() {
             return None;

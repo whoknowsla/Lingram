@@ -217,9 +217,6 @@ pub fn present(
 }
 
 fn schedule_query(inner: &Rc<Inner>, query: String) {
-    if let Some(timer) = inner.timer.borrow_mut().take() {
-        timer.remove();
-    }
     let query = query.trim().to_owned();
     let generation = inner.generation.get() + 1;
     inner.generation.set(generation);
@@ -228,6 +225,12 @@ fn schedule_query(inner: &Rc<Inner>, query: String) {
     *inner.query.borrow_mut() = query.clone();
     clear_rows(inner);
     if query.is_empty() {
+        // Nothing to search for, so the pending search is dropped rather than
+        // rescheduled: `debounce` below is what cancels it on every other
+        // keystroke.
+        if let Some(timer) = inner.timer.borrow_mut().take() {
+            timer.remove();
+        }
         inner
             .status
             .set_label("Type a word or phrase to search this conversation");

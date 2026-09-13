@@ -362,7 +362,7 @@ fn load(controller: &Rc<Controller>) {
                 &controller.list,
                 "Load more",
                 "Load more",
-                false,
+                true,
             );
             *controller.more_row.borrow_mut() = Some(row);
             controller.rows.borrow_mut().push(Row::More);
@@ -411,7 +411,7 @@ fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
     } else {
         format!("{narration}, press Enter to copy username")
     };
-    crate::widgets::append_labelled_row(&controller.list, &narration, &spoken, false);
+    crate::widgets::append_labelled_row(&controller.list, &narration, &spoken, true);
     controller
         .rows
         .borrow_mut()

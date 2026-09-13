@@ -2101,6 +2101,24 @@ file log verbosity 1, stderr not redirected).
     `the_migration_waits_through_the_sign_in_screen` and
     `a_client_that_goes_away_never_migrates` cover the wait itself.
 
+94. **A `GtkListBoxRow` is activatable unless something says otherwise, and
+    `row-activated` is the only way most of these lists answer Enter.**
+    `GtkListBoxRow:activatable` defaults to `TRUE`, so a row built as
+    `gtk::ListBoxRow::builder().child(&label).build()` answers Enter and a row
+    built with `.activatable(false)` silently does not — `row-activated` never
+    fires, and the list's handler is dead. Consolidating the row builders into
+    `widgets::append_labelled_row` passed `false` for the callers that had
+    been relying on the default, which took Enter away from the topic list,
+    the members list, the recent-actions log and every "Load more" row in
+    them, while the member row's own accessible name went on saying "press
+    Enter to copy username". Nothing could see it: `scripts/check-atspi.sh`
+    reads roles, names and states, and activation is none of those. The five
+    call sites now pass `true` explicitly, and
+    `widgets::tests::a_narration_row_still_answers_enter` — a display test,
+    `#[ignore]`d like the other GTK ones — pins all five row shapes. The rule
+    is the one invariant 12 states from the other side: a role is a promise
+    about the keyboard, and so is a name that tells the user what Enter does.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

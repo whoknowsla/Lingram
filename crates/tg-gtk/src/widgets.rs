@@ -23,15 +23,18 @@ pub fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarV
 /// narration and the label inside it is decoration, or a screen reader reads
 /// the text twice.
 pub fn append_narration_row(list: &gtk::ListBox, narration: &str) -> gtk::ListBoxRow {
-    append_labelled_row(list, narration, narration, false)
+    append_labelled_row(list, narration, narration, true)
 }
 
 /// The same row where what is shown and what is spoken differ — a profile
 /// row shows a value and says what it is for, a member row shows a name and
 /// says the standing with it.
 ///
-/// `activatable` is a promise about Enter: a row that answers it says so, and
-/// a row of plain fact is left inert rather than silently doing nothing.
+/// `activatable` is a promise about Enter, and `GtkListBoxRow` promises it by
+/// default: a row that answers Enter passes `true` — anything less and
+/// `row-activated` never fires, so the list's own handler is dead — and a row
+/// of plain fact passes `false` to be plainly inert rather than silently
+/// doing nothing.
 pub fn append_labelled_row(
     list: &gtk::ListBox,
     visible: &str,
@@ -136,4 +139,27 @@ pub fn close_on_click(button: &gtk::Button, window: &gtk::Window) {
         window,
         move |_| window.close()
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `GtkListBoxRow` is activatable by default, and every list built here
+    /// that answers Enter relies on it: `row-activated` does not fire on a
+    /// row that is not. A helper that quietly passed `false` would leave a
+    /// member row saying "press Enter to copy" while Enter did nothing, and
+    /// no test of the tree's roles or names would notice.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_narration_row_still_answers_enter() {
+        let _globals = crate::process_globals::lock();
+        gtk::init().expect("GTK display");
+        let list = gtk::ListBox::new();
+        assert!(append_narration_row(&list, "Grace, member").is_activatable());
+        assert!(append_labelled_row(&list, "Grace", "Grace, member", true).is_activatable());
+        assert!(!append_labelled_row(&list, "Joined", "Joined in May", false).is_activatable());
+        assert!(append_compact_row(&list, "Open", None, true).is_activatable());
+        assert!(!append_compact_row(&list, "3 reactions", None, false).is_activatable());
+    }
 }

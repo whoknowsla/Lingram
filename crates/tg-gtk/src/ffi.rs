@@ -49,8 +49,9 @@ pub(crate) unsafe fn dl_error(no_detail: &str) -> String {
 /// One symbol of a library opened with `dlopen`, as a function pointer.
 ///
 /// # Safety
-/// `handle` must be a live `dlopen` handle and `T` the symbol's real
-/// signature; calling a mistyped one is undefined behaviour.
+/// `handle` must be a live `dlopen` handle, `name` NUL-terminated (it is
+/// handed to `dlsym` as it stands), and `T` the symbol's real signature;
+/// calling a mistyped one is undefined behaviour.
 pub(crate) unsafe fn symbol<T: Copy>(
     handle: *mut std::ffi::c_void,
     name: &[u8],
