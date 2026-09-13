@@ -43,10 +43,7 @@ impl Session {
                 "limit": limit.clamp(1, 100),
             }))
             .await?;
-        let topics: Vec<ForumTopic> = raw["topics"]
-            .as_array()
-            .map(|items| items.iter().map(ForumTopic::parse).collect())
-            .unwrap_or_default();
+        let topics: Vec<ForumTopic> = parse_list(&raw["topics"], ForumTopic::parse);
         Ok(ForumTopicPage {
             total_count: raw["total_count"].as_i64().unwrap_or(topics.len() as i64),
             topics,

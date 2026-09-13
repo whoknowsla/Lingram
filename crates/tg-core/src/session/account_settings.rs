@@ -169,10 +169,7 @@ impl Session {
 
     pub async fn proxies(&self) -> TdResult<Vec<ProxyEntry>> {
         let v = self.handle.send_raw(json!({"@type": "getProxies"})).await?;
-        Ok(v["proxies"]
-            .as_array()
-            .map(|list| list.iter().map(ProxyEntry::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&v["proxies"], ProxyEntry::parse))
     }
 
     pub async fn add_proxy(
@@ -229,10 +226,7 @@ impl Session {
         } else {
             &v
         };
-        Ok(list
-            .as_array()
-            .map(|items| items.iter().map(ChatFolder::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(list, ChatFolder::parse))
     }
 
     pub async fn create_chat_folder(&self, title: &str, chat_ids: Vec<ChatId>) -> TdResult<()> {
@@ -314,10 +308,7 @@ impl Session {
                 "sticker_type": {"@type": "stickerTypeRegular"},
             }))
             .await?;
-        Ok(v["sets"]
-            .as_array()
-            .map(|list| list.iter().map(StickerSet::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&v["sets"], StickerSet::parse))
     }
 
     pub async fn remove_sticker_set(&self, set_id: i64) -> TdResult<()> {
@@ -337,10 +328,7 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getLocalizationTargetInfo", "only_local": false}))
             .await?;
-        Ok(v["language_packs"]
-            .as_array()
-            .map(|list| list.iter().map(Language::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&v["language_packs"], Language::parse))
     }
 
     /// Language affects the strings TDLib itself produces and what the server
@@ -392,10 +380,7 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getConnectedWebsites"}))
             .await?;
-        Ok(v["websites"]
-            .as_array()
-            .map(|list| list.iter().map(WebSession::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&v["websites"], WebSession::parse))
     }
 
     pub async fn disconnect_website(&self, website_id: i64) -> TdResult<()> {
@@ -417,10 +402,7 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getActiveSessions"}))
             .await?;
-        Ok(v["sessions"]
-            .as_array()
-            .map(|list| list.iter().map(ActiveSession::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&v["sessions"], ActiveSession::parse))
     }
 
     pub async fn terminate_session(&self, session_id: i64) -> TdResult<()> {

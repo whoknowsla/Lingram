@@ -264,10 +264,7 @@ impl Session {
                 "user_ids": user_ids,
             }))
             .await?;
-        Ok(raw["events"]
-            .as_array()
-            .map(|events| events.iter().map(ChatEvent::parse).collect())
-            .unwrap_or_default())
+        Ok(parse_list(&raw["events"], ChatEvent::parse))
     }
 
     /// The administrators of a chat, which is the one member list a basic

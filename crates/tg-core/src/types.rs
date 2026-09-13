@@ -78,6 +78,16 @@ pub(crate) fn parse_bytes(v: &Value) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// A TDLib array parsed item by item; empty when the field is absent or holds
+/// anything but an array. Every list this client reads off a response has the
+/// same shape, and a missing list is an empty one rather than an error — the
+/// surface says "none" either way.
+pub(crate) fn parse_list<T>(v: &Value, parse: fn(&Value) -> T) -> Vec<T> {
+    v.as_array()
+        .map(|items| items.iter().map(parse).collect())
+        .unwrap_or_default()
+}
+
 /// A TDLib array of strings; empty when the field is absent or holds
 /// anything else.
 pub(crate) fn parse_string_list(v: &Value) -> Vec<String> {
