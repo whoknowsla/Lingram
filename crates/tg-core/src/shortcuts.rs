@@ -1,0 +1,1093 @@
+//! Keyboard shortcuts: which commands have one, what each defaults to, where
+//! its key is heard, and which keys the user may give it instead.
+//!
+//! Unigram keeps the same table in `ShortcutsService.cs` — a command enum, a
+//! default per command, overrides read back from a `shortcuts.json` — and its
+//! answer to a key that is already taken is to take it (`Update` replaces
+//! whatever the chord held). This module ports that model and adds the two
+//! things a keyboard-only user needs from it that Unigram leaves out:
+//!
+//! * **A key that would break typing or moving is refused outright**
+//!   ([`accepts`]). Unigram refuses a bare modifier and a bare key other than
+//!   F1–F24 (`TryGetShortcut`); here that is the rule for every command heard
+//!   while a text field may have focus, and the message history — a list,
+//!   where `r` has always meant Reply — may also have plain keys.
+//! * **Nothing loses its key in silence.** Taking a chord reports who held it
+//!   ([`Keymap::conflicts`]), so the editor can say so before the user
+//!   confirms and the settings file records the loser as having none.
+//!
+//! No GTK. A key is a GDK key *name* (`"a"`, `"F5"`, `"Return"`) — what the
+//! settings file stores and what `tg-gtk` turns a key event into.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// One thing a shortcut can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Command {
+    ShowChats,
+    ShowSettings,
+    SearchChats,
+    SearchConversation,
+    Attach,
+    EmojiPicker,
+    RecordVoice,
+    Reply,
+    Edit,
+    Forward,
+    OpenComments,
+    Delete,
+    CopyText,
+    SaveFile,
+    RetrySend,
+    ReadText,
+    JumpToNewest,
+    AnswerCall,
+    DeclineCall,
+    MuteMicrophone,
+    ReturnToCall,
+    ShareScreen,
+    MuteParticipant,
+}
+
+/// The groups the Settings page lists, in the order it lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// Heard anywhere on the account's surface.
+    General,
+    /// Heard anywhere in an open conversation.
+    Conversation,
+    /// Heard while a message in the history has focus.
+    History,
+    /// Heard during a call.
+    Calls,
+}
+
+impl Category {
+    pub const ALL: [Category; 4] = [
+        Category::General,
+        Category::Conversation,
+        Category::History,
+        Category::Calls,
+    ];
+
+    /// The category's commands, in the order the page lists them.
+    pub fn commands(self) -> Vec<Command> {
+        Command::ALL
+            .into_iter()
+            .filter(|command| command.category() == self)
+            .collect()
+    }
+
+    /// Stable name for a page tag and in tests.
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::General => "general",
+            Category::Conversation => "conversation",
+            Category::History => "history",
+            Category::Calls => "calls",
+        }
+    }
+}
+
+/// Which window a command's key is listened for in. Everything in the main
+/// window — the conversation, its history, and split view's conversation
+/// window — is one place: their handlers are nested, and a window-level
+/// capture handler sees a key before the history list below it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Main,
+    CallWindow,
+    VideoChat,
+}
+
+/// When a command's key is live. A call's keys are heard only while there is
+/// a call, and while there is one they are heard first (the call handlers
+/// capture at the window), so a call command may share a chord with an
+/// everyday one — the shape of Ctrl+Shift+A, which answers while a call rings
+/// and attaches otherwise. Two commands of the same layer may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Always,
+    DuringCall,
+}
+
+/// Which keys a command may be given ([`accepts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    /// Heard while a text field may have focus, so a plain key would be typed
+    /// and not reach it — and would stop being typable if it did.
+    Modified,
+    /// Heard only while the message list has focus, where nothing is typed.
+    ListKey,
+}
+
+impl Command {
+    pub const ALL: [Command; 23] = [
+        Command::ShowChats,
+        Command::ShowSettings,
+        Command::SearchChats,
+        Command::SearchConversation,
+        Command::Attach,
+        Command::EmojiPicker,
+        Command::RecordVoice,
+        Command::Reply,
+        Command::Edit,
+        Command::Forward,
+        Command::OpenComments,
+        Command::Delete,
+        Command::CopyText,
+        Command::SaveFile,
+        Command::RetrySend,
+        Command::ReadText,
+        Command::JumpToNewest,
+        Command::AnswerCall,
+        Command::DeclineCall,
+        Command::MuteMicrophone,
+        Command::ReturnToCall,
+        Command::ShareScreen,
+        Command::MuteParticipant,
+    ];
+
+    /// Stable name the settings file keys a change by. Never rename one: a
+    /// renamed id is a user's shortcut quietly reset.
+    pub fn id(self) -> &'static str {
+        match self {
+            Command::ShowChats => "show-chats",
+            Command::ShowSettings => "show-settings",
+            Command::SearchChats => "search-chats",
+            Command::SearchConversation => "search-conversation",
+            Command::Attach => "attach",
+            Command::EmojiPicker => "emoji-picker",
+            Command::RecordVoice => "record-voice",
+            Command::Reply => "reply",
+            Command::Edit => "edit",
+            Command::Forward => "forward",
+            Command::OpenComments => "open-comments",
+            Command::Delete => "delete",
+            Command::CopyText => "copy-text",
+            Command::SaveFile => "save-file",
+            Command::RetrySend => "retry-send",
+            Command::ReadText => "read-text",
+            Command::JumpToNewest => "jump-to-newest",
+            Command::AnswerCall => "answer-call",
+            Command::DeclineCall => "decline-call",
+            Command::MuteMicrophone => "mute-microphone",
+            Command::ReturnToCall => "return-to-call",
+            Command::ShareScreen => "share-screen",
+            Command::MuteParticipant => "mute-participant",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Command> {
+        Command::ALL.into_iter().find(|command| command.id() == id)
+    }
+
+    pub fn category(self) -> Category {
+        match self {
+            Command::ShowChats
+            | Command::ShowSettings
+            | Command::SearchChats
+            | Command::SearchConversation => Category::General,
+            Command::Attach | Command::EmojiPicker | Command::RecordVoice => Category::Conversation,
+            Command::Reply
+            | Command::Edit
+            | Command::Forward
+            | Command::OpenComments
+            | Command::Delete
+            | Command::CopyText
+            | Command::SaveFile
+            | Command::RetrySend
+            | Command::ReadText
+            | Command::JumpToNewest => Category::History,
+            Command::AnswerCall
+            | Command::DeclineCall
+            | Command::MuteMicrophone
+            | Command::ReturnToCall
+            | Command::ShareScreen
+            | Command::MuteParticipant => Category::Calls,
+        }
+    }
+
+    /// The key this client has always used, before anyone changed it.
+    pub fn default_chord(self) -> Chord {
+        match self {
+            Command::ShowChats => Chord::control("1"),
+            Command::ShowSettings => Chord::control("2"),
+            Command::SearchChats => Chord::control("k"),
+            Command::SearchConversation => Chord::control("f"),
+            Command::Attach => Chord::control_shift("a"),
+            Command::EmojiPicker => Chord::control_shift("e"),
+            Command::RecordVoice => Chord::control("r"),
+            Command::Reply => Chord::plain("r"),
+            Command::Edit => Chord::plain("e"),
+            Command::Forward => Chord::plain("f"),
+            Command::OpenComments => Chord::plain("c"),
+            Command::Delete => Chord::plain("Delete"),
+            Command::CopyText => Chord::control("c"),
+            Command::SaveFile => Chord::control("s"),
+            Command::RetrySend => Chord::plain("F5"),
+            Command::ReadText => Chord::control("Return"),
+            Command::JumpToNewest => Chord::control("End"),
+            Command::AnswerCall => Chord::control_shift("a"),
+            Command::DeclineCall => Chord::control_shift("d"),
+            Command::MuteMicrophone => Chord::control_shift("m"),
+            Command::ReturnToCall => Chord::control_shift("c"),
+            Command::ShareScreen => Chord::control_shift("s"),
+            Command::MuteParticipant => Chord::control("m"),
+        }
+    }
+
+    fn places(self) -> &'static [Place] {
+        match self {
+            Command::AnswerCall | Command::DeclineCall => &[Place::Main, Place::CallWindow],
+            Command::MuteMicrophone => &[Place::Main, Place::CallWindow, Place::VideoChat],
+            Command::ShareScreen | Command::MuteParticipant => &[Place::VideoChat],
+            _ => &[Place::Main],
+        }
+    }
+
+    fn layer(self) -> Layer {
+        match self.category() {
+            Category::Calls => Layer::DuringCall,
+            _ => Layer::Always,
+        }
+    }
+
+    fn policy(self) -> Policy {
+        match self.category() {
+            Category::History => Policy::ListKey,
+            _ => Policy::Modified,
+        }
+    }
+
+    /// Whether both commands can be heard in the same window.
+    fn reaches(self, other: Command) -> bool {
+        self.places()
+            .iter()
+            .any(|place| other.places().contains(place))
+    }
+
+    /// Whether the two may not share a chord: the same layer, within reach of
+    /// each other, so one of them would never be heard.
+    fn collides(self, other: Command) -> bool {
+        self != other && self.layer() == other.layer() && self.reaches(other)
+    }
+}
+
+/// A key and the modifiers held with it.
+///
+/// Super, Hyper and Meta have no field on purpose: the window manager owns
+/// them (the owner's i3 runs on Super), so a chord that needs one is not a
+/// chord this client can promise to hear.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Chord {
+    key: String,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Chord {
+    /// A chord from a GDK key name. Letters are folded to lower case, with
+    /// Shift carried as a modifier the way GTK's accelerators carry it, and
+    /// the keypad is folded onto the keys it duplicates, so keypad 1 is 1.
+    pub fn new(key: &str, control: bool, alt: bool, shift: bool) -> Chord {
+        Chord {
+            key: normalize_key(key),
+            control,
+            alt,
+            shift,
+        }
+    }
+
+    fn plain(key: &str) -> Chord {
+        Chord::new(key, false, false, false)
+    }
+
+    fn control(key: &str) -> Chord {
+        Chord::new(key, true, false, false)
+    }
+
+    fn control_shift(key: &str) -> Chord {
+        Chord::new(key, true, false, true)
+    }
+
+    /// The GDK name of the key, without modifiers.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn has_modifier(&self) -> bool {
+        self.control || self.alt || self.shift
+    }
+
+    /// A modifier or lock key on its own: half a chord, still being pressed.
+    pub fn is_modifier_only(&self) -> bool {
+        is_modifier_key(&self.key)
+    }
+
+    /// Reads the accelerator form [`Chord::to_accelerator`] writes, which is
+    /// also GTK's (`<Control><Shift>a`). `None` for anything else, including
+    /// a chord that needs Super.
+    pub fn parse(text: &str) -> Option<Chord> {
+        let mut rest = text.trim();
+        let (mut control, mut alt, mut shift) = (false, false, false);
+        while let Some(after) = rest.strip_prefix('<') {
+            let (name, tail) = after.split_once('>')?;
+            match name.to_ascii_lowercase().as_str() {
+                "control" | "ctrl" | "primary" => control = true,
+                "alt" | "mod1" => alt = true,
+                "shift" => shift = true,
+                _ => return None,
+            }
+            rest = tail;
+        }
+        if rest.is_empty() || rest.contains(['<', '>']) {
+            return None;
+        }
+        Some(Chord::new(rest, control, alt, shift))
+    }
+
+    /// GTK's accelerator syntax, modifiers in a fixed order: what the
+    /// settings file stores and what a menu's `accel` attribute reads.
+    pub fn to_accelerator(&self) -> String {
+        let mut text = String::new();
+        if self.control {
+            text.push_str("<Control>");
+        }
+        if self.alt {
+            text.push_str("<Alt>");
+        }
+        if self.shift {
+            text.push_str("<Shift>");
+        }
+        text.push_str(&self.key);
+        text
+    }
+}
+
+fn normalize_key(key: &str) -> String {
+    let mut chars = key.chars();
+    if let (Some(letter), None) = (chars.next(), chars.next()) {
+        if letter.is_ascii_alphabetic() {
+            return letter.to_ascii_lowercase().to_string();
+        }
+    }
+    let folded = match key {
+        "ISO_Left_Tab" | "KP_Tab" => "Tab",
+        "KP_Enter" => "Return",
+        "KP_Delete" => "Delete",
+        "KP_Insert" => "Insert",
+        "KP_Home" => "Home",
+        "KP_End" => "End",
+        "KP_Page_Up" | "KP_Prior" | "Prior" => "Page_Up",
+        "KP_Page_Down" | "KP_Next" | "Next" => "Page_Down",
+        "KP_Left" => "Left",
+        "KP_Right" => "Right",
+        "KP_Up" => "Up",
+        "KP_Down" => "Down",
+        "KP_Space" => "space",
+        "KP_Add" => "plus",
+        "KP_Subtract" => "minus",
+        "KP_Multiply" => "asterisk",
+        "KP_Divide" => "slash",
+        "KP_Decimal" => "period",
+        "KP_Separator" => "comma",
+        "KP_Equal" => "equal",
+        other => match other.strip_prefix("KP_") {
+            Some(digit) if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => digit,
+            _ => other,
+        },
+    };
+    folded.to_owned()
+}
+
+fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Shift_L"
+            | "Shift_R"
+            | "Control_L"
+            | "Control_R"
+            | "Alt_L"
+            | "Alt_R"
+            | "Meta_L"
+            | "Meta_R"
+            | "Super_L"
+            | "Super_R"
+            | "Hyper_L"
+            | "Hyper_R"
+            | "ISO_Level3_Shift"
+            | "ISO_Level5_Shift"
+            | "ISO_Group_Shift"
+            | "ISO_Next_Group"
+            | "ISO_Prev_Group"
+            | "Mode_switch"
+            | "Caps_Lock"
+            | "Shift_Lock"
+            | "Num_Lock"
+            | "Scroll_Lock"
+    )
+}
+
+/// F1 to F24, the one kind of plain key Unigram lets any shortcut have.
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number))
+}
+
+/// The keys that move a caret or a list cursor.
+fn is_navigation(key: &str) -> bool {
+    matches!(
+        key,
+        "Left" | "Right" | "Up" | "Down" | "Home" | "End" | "Page_Up" | "Page_Down" | "Begin"
+    )
+}
+
+/// Keys that already mean something everywhere, whatever is held with them:
+/// Escape leaves, Tab moves between regions, Space and the Menu key are what
+/// a row's role promises, Backspace edits, and Insert is the screen reader's
+/// own modifier.
+fn is_reserved_key(key: &str) -> bool {
+    is_modifier_key(key)
+        || key.starts_with("dead_")
+        || matches!(
+            key,
+            "Escape" | "Tab" | "BackSpace" | "space" | "Menu" | "Insert" | "VoidSymbol"
+        )
+}
+
+/// What a text field does with Control held: select all, copy, paste, cut,
+/// undo, redo, GTK's Unicode entry (Control Shift U) and its emoji chooser
+/// (Control period, Control semicolon). A shortcut on one of these would
+/// take it from every message box and search field.
+fn is_text_editing(chord: &Chord) -> bool {
+    if !chord.control || chord.alt {
+        return false;
+    }
+    matches!(
+        (chord.key(), chord.shift),
+        (
+            "a" | "c" | "v" | "x" | "z" | "y" | "period" | "semicolon",
+            false
+        ) | ("z" | "u", true)
+    )
+}
+
+/// Whether `command` may be given `chord`.
+///
+/// Every command refuses a modifier on its own, the reserved keys, Shift+F10
+/// (the context-menu key) and a bare Enter (it activates a row, and in the
+/// shortcut editor it confirms). Past that it depends on where the command is
+/// heard:
+///
+/// * **Anywhere a text field may have focus** — every command outside the
+///   message history — needs Control or Alt, or a function key, because a
+///   plain or Shift-only key would be typed instead of reaching it. The
+///   caret keys, Enter, Delete and a text field's own Control shortcuts are
+///   refused for the same reason.
+/// * **The message history** is a list where nothing is typed, so plain keys
+///   are allowed there, as `r` for Reply has always been; only the keys that
+///   move the list cursor need Control or Alt.
+pub fn accepts(command: Command, chord: &Chord) -> bool {
+    let key = chord.key();
+    if is_reserved_key(key) {
+        return false;
+    }
+    if key == "F10" && chord.shift && !chord.control && !chord.alt {
+        return false;
+    }
+    if key == "Return" && !chord.has_modifier() {
+        return false;
+    }
+    match command.policy() {
+        Policy::ListKey => !is_navigation(key) || chord.control || chord.alt,
+        Policy::Modified => {
+            if is_navigation(key) || matches!(key, "Return" | "Delete") || is_text_editing(chord) {
+                return false;
+            }
+            chord.control || chord.alt || is_function_key(key)
+        }
+    }
+}
+
+/// Every command's chord once the user's changes are applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    chords: BTreeMap<Command, Option<Chord>>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Keymap::new(&Overrides::default())
+    }
+}
+
+impl Keymap {
+    /// Applies `overrides` to the defaults.
+    ///
+    /// A chord is never handed out twice within reach of itself: the user's
+    /// own choices claim theirs first, then the defaults, each in table order,
+    /// and whatever finds its chord already claimed goes without. That is
+    /// what keeps a chord the user moved onto one command from also being a
+    /// later version's new default for another — the user's choice wins — and
+    /// what makes a hand-edited file that repeats a chord harmless.
+    pub fn new(overrides: &Overrides) -> Keymap {
+        let wanted: Vec<(Command, Option<Chord>, bool)> = Command::ALL
+            .into_iter()
+            .map(|command| match overrides.choice(command) {
+                Some(chord) => (command, chord, true),
+                None => (command, Some(command.default_chord()), false),
+            })
+            .collect();
+        let mut chords = BTreeMap::new();
+        let mut claimed: Vec<(Command, Chord)> = Vec::new();
+        for users_turn in [true, false] {
+            for (command, chord, chosen) in &wanted {
+                if *chosen != users_turn {
+                    continue;
+                }
+                let chord = chord.clone().filter(|chord| {
+                    !claimed
+                        .iter()
+                        .any(|(holder, held)| held == chord && command.collides(*holder))
+                });
+                if let Some(chord) = &chord {
+                    claimed.push((*command, chord.clone()));
+                }
+                chords.insert(*command, chord);
+            }
+        }
+        Keymap { chords }
+    }
+
+    /// The command's chord, or `None` when it has been left without one.
+    pub fn chord(&self, command: Command) -> Option<&Chord> {
+        self.chords.get(&command).and_then(Option::as_ref)
+    }
+
+    pub fn matches(&self, command: Command, chord: &Chord) -> bool {
+        self.chord(command) == Some(chord)
+    }
+
+    /// The first of `commands` that `chord` is bound to.
+    pub fn command_among(&self, chord: &Chord, commands: &[Command]) -> Option<Command> {
+        commands
+            .iter()
+            .copied()
+            .find(|command| self.matches(*command, chord))
+    }
+
+    pub fn is_default(&self, command: Command) -> bool {
+        self.chord(command) == Some(&command.default_chord())
+    }
+
+    /// Whether anything differs from the defaults.
+    pub fn is_customized(&self) -> bool {
+        Command::ALL
+            .into_iter()
+            .any(|command| !self.is_default(command))
+    }
+
+    /// The commands that would lose `chord` if `command` took it.
+    pub fn conflicts(&self, command: Command, chord: &Chord) -> Vec<Command> {
+        Command::ALL
+            .into_iter()
+            .filter(|other| command.collides(*other) && self.matches(*other, chord))
+            .collect()
+    }
+
+    /// The commands that would keep `chord` beside `command`, in the other
+    /// layer: a call command and an everyday one, where the call's wins while
+    /// there is a call. Worth saying, never worth refusing.
+    pub fn shares(&self, command: Command, chord: &Chord) -> Vec<Command> {
+        Command::ALL
+            .into_iter()
+            .filter(|other| {
+                *other != command
+                    && other.layer() != command.layer()
+                    && command.reaches(*other)
+                    && self.matches(*other, chord)
+            })
+            .collect()
+    }
+}
+
+/// The user's changes to the defaults, as the settings file keeps them: a
+/// command's id and its chord, or `null` for a command left with no
+/// shortcut.
+///
+/// Only what differs from a default is kept, so a default changed in a later
+/// version still reaches every command the user never touched. An id this
+/// version does not know is kept too, so going back to an older build and
+/// forward again costs nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Overrides(BTreeMap<String, Option<String>>);
+
+impl Overrides {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The user's choice for `command`: `None` when there is none it can
+    /// use, `Some(None)` when it was left without a shortcut. A stored chord
+    /// the command may not have — a hand edit, or a rule added since — is
+    /// treated as no choice, and the default applies.
+    fn choice(&self, command: Command) -> Option<Option<Chord>> {
+        match self.0.get(command.id())? {
+            None => Some(None),
+            Some(text) => Chord::parse(text)
+                .filter(|chord| accepts(command, chord))
+                .map(Some),
+        }
+    }
+
+    fn set(&mut self, command: Command, chord: Option<Chord>) {
+        if chord.as_ref() == Some(&command.default_chord()) {
+            self.0.remove(command.id());
+        } else {
+            self.0.insert(
+                command.id().to_owned(),
+                chord.map(|chord| chord.to_accelerator()),
+            );
+        }
+    }
+
+    /// Gives `command` the chord, taking it from whatever held it within
+    /// reach, and returns those — they now have no shortcut, and the user
+    /// has to be told. `None`, with nothing changed, for a chord [`accepts`]
+    /// refuses.
+    pub fn assign(&mut self, command: Command, chord: Chord) -> Option<Vec<Command>> {
+        if !accepts(command, &chord) {
+            return None;
+        }
+        let losers = Keymap::new(self).conflicts(command, &chord);
+        self.set(command, Some(chord));
+        for loser in &losers {
+            self.set(*loser, None);
+        }
+        Some(losers)
+    }
+
+    /// Puts `command` back on its default, taking that from whatever holds
+    /// it now, and returns those.
+    pub fn reset(&mut self, command: Command) -> Vec<Command> {
+        self.assign(command, command.default_chord())
+            .unwrap_or_default()
+    }
+
+    pub fn reset_all(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Where the shortcut editor is: waiting for keys, or holding a chord the
+/// user has not confirmed yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Capture {
+    #[default]
+    Waiting,
+    Holding(Chord),
+}
+
+/// What one key pressed in the shortcut editor does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureStep {
+    /// Nothing, and nothing is said: a modifier still being pressed, a key
+    /// this command may not have, or the chord already held (key repeat).
+    Ignore,
+    /// A new chord is held. Said once; Enter confirms it.
+    Hold(Chord),
+    /// Enter with a chord held.
+    Confirm(Chord),
+    /// Enter before any chord: the default comes back.
+    Reset,
+    /// Escape: nothing changes.
+    Cancel,
+}
+
+impl Capture {
+    /// Decides a key press. `pressed` is `None` for a key that cannot be a
+    /// chord at all (one held with Super), which is ignored like any other
+    /// refused key.
+    pub fn step(&self, command: Command, pressed: Option<&Chord>) -> CaptureStep {
+        let Some(chord) = pressed else {
+            return CaptureStep::Ignore;
+        };
+        if chord.key() == "Escape" {
+            return CaptureStep::Cancel;
+        }
+        if chord.key() == "Return" && !chord.has_modifier() {
+            return match self {
+                Capture::Waiting => CaptureStep::Reset,
+                Capture::Holding(held) => CaptureStep::Confirm(held.clone()),
+            };
+        }
+        if !accepts(command, chord) {
+            return CaptureStep::Ignore;
+        }
+        if matches!(self, Capture::Holding(held) if held == chord) {
+            return CaptureStep::Ignore;
+        }
+        CaptureStep::Hold(chord.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(text: &str) -> Chord {
+        Chord::parse(text).expect("valid chord")
+    }
+
+    #[test]
+    fn every_command_is_in_exactly_one_category() {
+        let listed: usize = Category::ALL
+            .into_iter()
+            .map(|category| category.commands().len())
+            .sum();
+        assert_eq!(listed, Command::ALL.len());
+    }
+
+    /// An id is what the settings file remembers a change by.
+    #[test]
+    fn ids_are_unique_and_read_back() {
+        for command in Command::ALL {
+            assert_eq!(Command::from_id(command.id()), Some(command));
+        }
+        let mut ids: Vec<_> = Command::ALL.iter().map(|c| c.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), Command::ALL.len());
+    }
+
+    #[test]
+    fn every_default_obeys_its_own_rules() {
+        for command in Command::ALL {
+            assert!(
+                accepts(command, &command.default_chord()),
+                "{command:?} default refused"
+            );
+        }
+    }
+
+    /// The defaults resolve to themselves: no default loses its chord to
+    /// another, and the one deliberate overlap — Ctrl+Shift+A, Attach and
+    /// Answer call — survives because the two are in different layers.
+    #[test]
+    fn the_defaults_are_the_keymap_nobody_changed() {
+        let keymap = Keymap::default();
+        for command in Command::ALL {
+            assert!(keymap.is_default(command), "{command:?}");
+        }
+        assert!(!keymap.is_customized());
+        let answer = Command::AnswerCall.default_chord();
+        assert!(keymap.matches(Command::Attach, &answer));
+        assert_eq!(
+            keymap.shares(Command::AnswerCall, &answer),
+            [Command::Attach]
+        );
+        assert!(keymap.conflicts(Command::AnswerCall, &answer).is_empty());
+    }
+
+    #[test]
+    fn a_chord_reads_back_from_its_accelerator() {
+        for command in Command::ALL {
+            let chord = command.default_chord();
+            assert_eq!(Chord::parse(&chord.to_accelerator()), Some(chord));
+        }
+        assert_eq!(
+            chord("<Control><Shift>a").to_accelerator(),
+            "<Control><Shift>a"
+        );
+        assert_eq!(chord("<Shift><Ctrl>A"), chord("<Control><Shift>a"));
+        assert_eq!(Chord::parse("<Super>a"), None);
+        assert_eq!(Chord::parse("<Control>"), None);
+        assert_eq!(Chord::parse("<Control"), None);
+    }
+
+    #[test]
+    fn the_keypad_is_the_key_it_duplicates() {
+        assert_eq!(Chord::new("KP_1", true, false, false), chord("<Control>1"));
+        assert_eq!(
+            Chord::new("KP_Enter", true, false, false),
+            chord("<Control>Return")
+        );
+        assert_eq!(Chord::new("ISO_Left_Tab", false, false, true).key(), "Tab");
+        assert_eq!(
+            Chord::new("A", true, false, true),
+            chord("<Control><Shift>a")
+        );
+    }
+
+    /// The owner's own examples: Control alone, Backspace, Space, Escape.
+    #[test]
+    fn modifiers_and_reserved_keys_are_never_a_shortcut() {
+        for command in Command::ALL {
+            for key in [
+                "Control_L",
+                "Shift_R",
+                "Alt_L",
+                "BackSpace",
+                "space",
+                "Escape",
+                "Tab",
+            ] {
+                for control in [false, true] {
+                    let pressed = Chord::new(key, control, false, false);
+                    assert!(!accepts(command, &pressed), "{command:?} took {key}");
+                }
+            }
+            assert!(!accepts(command, &chord("Return")), "{command:?}");
+            assert!(!accepts(command, &chord("<Shift>F10")), "{command:?}");
+            assert!(!accepts(command, &chord("<Control>Menu")), "{command:?}");
+        }
+    }
+
+    /// Where a text field may have focus, a plain or Shift-only key would be
+    /// typed instead — and could no longer be typed.
+    #[test]
+    fn a_command_heard_while_typing_needs_control_or_alt() {
+        let search = Command::SearchChats;
+        assert!(!accepts(search, &chord("k")));
+        assert!(!accepts(search, &chord("<Shift>k")));
+        assert!(accepts(search, &chord("<Control>k")));
+        assert!(accepts(search, &chord("<Alt>k")));
+        assert!(accepts(search, &chord("F7")));
+        assert!(accepts(search, &chord("<Shift>F7")));
+    }
+
+    #[test]
+    fn a_command_heard_while_typing_leaves_the_text_field_its_keys() {
+        let attach = Command::Attach;
+        for taken in [
+            "<Control>a",
+            "<Control>c",
+            "<Control>v",
+            "<Control>x",
+            "<Control>z",
+            "<Control><Shift>z",
+            "<Control><Shift>u",
+            "<Control>period",
+            "<Control>Left",
+            "<Control>End",
+            "<Control>Return",
+            "<Shift>Return",
+            "<Control>Delete",
+        ] {
+            assert!(!accepts(attach, &chord(taken)), "{taken}");
+        }
+    }
+
+    /// The history is a list: `r` has always been Reply there. Only the keys
+    /// that move its cursor need Control or Alt.
+    #[test]
+    fn the_history_takes_plain_keys_but_not_its_own_arrows() {
+        let reply = Command::Reply;
+        assert!(accepts(reply, &chord("q")));
+        assert!(accepts(reply, &chord("<Shift>q")));
+        assert!(accepts(reply, &chord("Delete")));
+        assert!(accepts(reply, &chord("<Control>c")));
+        assert!(accepts(reply, &chord("<Control>Return")));
+        assert!(accepts(reply, &chord("<Control>Home")));
+        assert!(!accepts(reply, &chord("Down")));
+        assert!(!accepts(reply, &chord("<Shift>Left")));
+        assert!(!accepts(reply, &chord("Page_Up")));
+    }
+
+    #[test]
+    fn a_super_chord_is_refused_where_it_is_read() {
+        let mut overrides = Overrides::default();
+        overrides.0.insert("reply".into(), Some("<Super>r".into()));
+        assert!(Keymap::new(&overrides).is_default(Command::Reply));
+    }
+
+    /// Unigram's rule: a chord that is taken is taken. Here the command it was
+    /// taken from is returned, so it can be said, and left without one.
+    #[test]
+    fn taking_a_chord_leaves_its_holder_without_one() {
+        let mut overrides = Overrides::default();
+        let losers = overrides.assign(Command::Reply, chord("<Control>k"));
+        assert_eq!(losers, Some(vec![Command::SearchChats]));
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.chord(Command::Reply), Some(&chord("<Control>k")));
+        assert_eq!(keymap.chord(Command::SearchChats), None);
+        // Reply's own key is free now, and nothing claims it.
+        assert!(keymap
+            .command_among(&chord("r"), &Category::History.commands())
+            .is_none());
+    }
+
+    /// A call command and an everyday one may share: the call's wins only
+    /// while there is a call.
+    #[test]
+    fn a_call_key_shared_with_an_everyday_one_takes_nothing() {
+        let mut overrides = Overrides::default();
+        let losers = overrides.assign(Command::MuteMicrophone, chord("<Control>k"));
+        assert_eq!(losers, Some(vec![]));
+        let keymap = Keymap::new(&overrides);
+        assert!(keymap.matches(Command::SearchChats, &chord("<Control>k")));
+        assert!(keymap.matches(Command::MuteMicrophone, &chord("<Control>k")));
+    }
+
+    /// Share screen and Search chats are never heard in the same window.
+    #[test]
+    fn commands_in_different_windows_do_not_collide() {
+        let keymap = Keymap::default();
+        assert!(keymap
+            .conflicts(Command::ShareScreen, &chord("<Control>k"))
+            .is_empty());
+        assert!(keymap
+            .shares(Command::ShareScreen, &chord("<Control>k"))
+            .is_empty());
+        assert_eq!(
+            keymap.conflicts(Command::ShareScreen, &chord("<Control>m")),
+            [Command::MuteParticipant]
+        );
+    }
+
+    #[test]
+    fn a_refused_chord_changes_nothing() {
+        let mut overrides = Overrides::default();
+        assert_eq!(overrides.assign(Command::SearchChats, chord("k")), None);
+        assert!(overrides.is_empty());
+    }
+
+    /// Only differences are stored, so a future default still reaches every
+    /// command the user never touched.
+    #[test]
+    fn choosing_the_default_again_stores_nothing() {
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, chord("q"));
+        assert!(!overrides.is_empty());
+        overrides.assign(Command::Reply, chord("r"));
+        assert!(overrides.is_empty());
+    }
+
+    #[test]
+    fn resetting_takes_the_default_back_from_whoever_has_it() {
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Forward, chord("r"));
+        let keymap = Keymap::new(&overrides);
+        assert_eq!(keymap.chord(Command::Reply), None);
+
+        let losers = overrides.reset(Command::Reply);
+        assert_eq!(losers, [Command::Forward]);
+        let keymap = Keymap::new(&overrides);
+        assert!(keymap.is_default(Command::Reply));
+        assert_eq!(keymap.chord(Command::Forward), None);
+    }
+
+    #[test]
+    fn resetting_everything_is_the_defaults() {
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, chord("<Control>k"));
+        overrides.assign(Command::Attach, chord("<Alt>a"));
+        assert!(Keymap::new(&overrides).is_customized());
+        overrides.reset_all();
+        assert_eq!(Keymap::new(&overrides), Keymap::default());
+    }
+
+    /// A hand-edited file that gives two commands one chord cannot make
+    /// either unreachable in a way the editor would not show: the first in
+    /// table order keeps it.
+    #[test]
+    fn a_repeated_chord_in_the_file_is_given_once() {
+        let mut overrides = Overrides::default();
+        overrides.0.insert("reply".into(), Some("q".into()));
+        overrides.0.insert("edit".into(), Some("q".into()));
+        let keymap = Keymap::new(&overrides);
+        assert!(keymap.matches(Command::Reply, &chord("q")));
+        assert_eq!(keymap.chord(Command::Edit), None);
+    }
+
+    /// The user's choice beats a default that arrives later on the same key.
+    #[test]
+    fn a_users_chord_outranks_a_default_on_the_same_key() {
+        let mut overrides = Overrides::default();
+        overrides.0.insert("reply".into(), Some("e".into()));
+        let keymap = Keymap::new(&overrides);
+        assert!(keymap.matches(Command::Reply, &chord("e")));
+        assert_eq!(keymap.chord(Command::Edit), None);
+    }
+
+    #[test]
+    fn overrides_round_trip_through_json_and_keep_unknown_ids() {
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, chord("<Control>k"));
+        overrides
+            .0
+            .insert("from-a-later-version".into(), Some("<Alt>x".into()));
+        let text = serde_json::to_string(&overrides).expect("serialize");
+        assert!(text.contains(r#""search-chats":null"#), "{text}");
+        let back: Overrides = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, overrides);
+    }
+
+    #[test]
+    fn the_editor_waits_through_modifiers_and_refused_keys() {
+        let waiting = Capture::Waiting;
+        let reply = Command::Reply;
+        for key in ["Control_L", "Shift_L", "space", "BackSpace", "Down"] {
+            let pressed = Chord::new(key, false, false, false);
+            assert_eq!(waiting.step(reply, Some(&pressed)), CaptureStep::Ignore);
+        }
+        assert_eq!(waiting.step(reply, None), CaptureStep::Ignore);
+        assert_eq!(
+            waiting.step(Command::SearchChats, Some(&chord("k"))),
+            CaptureStep::Ignore
+        );
+    }
+
+    #[test]
+    fn enter_resets_before_a_chord_and_confirms_after_one() {
+        let enter = chord("Return");
+        assert_eq!(
+            Capture::Waiting.step(Command::Reply, Some(&enter)),
+            CaptureStep::Reset
+        );
+        let held = Capture::Holding(chord("q"));
+        assert_eq!(
+            held.step(Command::Reply, Some(&enter)),
+            CaptureStep::Confirm(chord("q"))
+        );
+        // Control Enter is a chord, not a confirmation.
+        assert_eq!(
+            held.step(Command::Reply, Some(&chord("<Control>Return"))),
+            CaptureStep::Hold(chord("<Control>Return"))
+        );
+    }
+
+    #[test]
+    fn escape_cancels_whatever_is_held() {
+        for state in [Capture::Waiting, Capture::Holding(chord("q"))] {
+            assert_eq!(
+                state.step(Command::Reply, Some(&chord("Escape"))),
+                CaptureStep::Cancel
+            );
+        }
+    }
+
+    /// Said once: a held-down chord repeats its key press, and a repeat is
+    /// not a new chord.
+    #[test]
+    fn a_repeated_chord_is_said_once() {
+        let pressed = chord("<Control><Shift>r");
+        let step = Capture::Waiting.step(Command::RecordVoice, Some(&pressed));
+        assert_eq!(step, CaptureStep::Hold(pressed.clone()));
+        let held = Capture::Holding(pressed.clone());
+        assert_eq!(
+            held.step(Command::RecordVoice, Some(&pressed)),
+            CaptureStep::Ignore
+        );
+        assert_eq!(
+            held.step(Command::RecordVoice, Some(&chord("<Alt>r"))),
+            CaptureStep::Hold(chord("<Alt>r"))
+        );
+    }
+}

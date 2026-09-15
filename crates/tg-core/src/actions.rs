@@ -10,6 +10,7 @@
 //! hardcoded.
 
 use crate::permissions::AttachRights;
+use crate::shortcuts::{Chord, Command, Keymap};
 use crate::types::{ChatListKey, MediaKind, MessageProperties, SendingState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +52,6 @@ pub enum AttachAction {
     File,
     Poll,
 }
-
-/// Opens the Attach menu from anywhere in an open conversation. Declared
-/// here, beside the menu it opens, for the same reason the message
-/// accelerators are: a shortcut that drifts from its menu entry teaches the
-/// user something untrue.
-pub const ATTACH_ACCELERATOR: &str = "<Control><Shift>a";
 
 impl AttachAction {
     /// Stable name used as the `GAction` name and in tests.
@@ -197,22 +192,28 @@ impl MessageAction {
         }
     }
 
-    /// Shortcut shown next to the item, matching the history key map so the
-    /// menu also teaches the keyboard.
-    pub fn accelerator(self) -> Option<&'static str> {
-        match self {
-            MessageAction::Reply => Some("r"),
-            MessageAction::Edit => Some("e"),
-            MessageAction::Delete => Some("Delete"),
-            MessageAction::Copy => Some("<Control>c"),
-            MessageAction::Forward => Some("f"),
-            MessageAction::OpenComments => Some("c"),
-            MessageAction::Select => Some("space"),
-            MessageAction::OpenMedia(_) | MessageAction::OpenPoll => Some("Return"),
-            MessageAction::SaveMedia => Some("<Control>s"),
-            MessageAction::Retry => Some("F5"),
-            _ => None,
-        }
+    /// Shortcut shown next to the item, in GTK's accelerator syntax. It is
+    /// read from the keymap the history listens with, so the menu teaches the
+    /// keys the user actually has — a shortcut that drifts from its menu entry
+    /// teaches something untrue. Space and Enter are the row's own keys and
+    /// cannot be changed.
+    pub fn accelerator(self, keymap: &Keymap) -> Option<String> {
+        let command = match self {
+            MessageAction::Select => return Some("space".to_owned()),
+            MessageAction::OpenMedia(_) | MessageAction::OpenPoll => {
+                return Some("Return".to_owned())
+            }
+            MessageAction::Reply => Command::Reply,
+            MessageAction::Edit => Command::Edit,
+            MessageAction::Delete => Command::Delete,
+            MessageAction::Copy => Command::CopyText,
+            MessageAction::Forward => Command::Forward,
+            MessageAction::OpenComments => Command::OpenComments,
+            MessageAction::SaveMedia => Command::SaveFile,
+            MessageAction::Retry => Command::RetrySend,
+            _ => return None,
+        };
+        keymap.chord(command).map(Chord::to_accelerator)
     }
 
     pub fn is_destructive(self) -> bool {
@@ -557,6 +558,45 @@ mod tests {
                 MenuEntry::Separator => None,
             })
             .collect()
+    }
+
+    /// The menu shows the keys the history listens with — after a change as
+    /// well as before one — and nothing for a command left without a key.
+    #[test]
+    fn menu_accelerators_follow_the_keymap() {
+        use crate::shortcuts::Overrides;
+
+        let defaults = Keymap::default();
+        assert_eq!(
+            MessageAction::Reply.accelerator(&defaults).as_deref(),
+            Some("r")
+        );
+        assert_eq!(
+            MessageAction::Copy.accelerator(&defaults).as_deref(),
+            Some("<Control>c")
+        );
+        assert_eq!(
+            MessageAction::Select.accelerator(&defaults).as_deref(),
+            Some("space")
+        );
+        assert_eq!(MessageAction::Pin.accelerator(&defaults), None);
+
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, Chord::parse("<Control>e").expect("chord"));
+        overrides.assign(Command::Forward, Chord::parse("r").expect("chord"));
+        let changed = Keymap::new(&overrides);
+        assert_eq!(
+            MessageAction::Reply.accelerator(&changed).as_deref(),
+            Some("<Control>e")
+        );
+        assert_eq!(
+            MessageAction::Forward.accelerator(&changed).as_deref(),
+            Some("r")
+        );
+
+        overrides.assign(Command::Edit, Chord::parse("<Control>e").expect("chord"));
+        let taken = Keymap::new(&overrides);
+        assert_eq!(MessageAction::Reply.accelerator(&taken), None);
     }
 
     #[test]

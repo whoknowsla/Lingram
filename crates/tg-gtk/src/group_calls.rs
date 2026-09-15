@@ -23,6 +23,7 @@ use adw::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::group_call::{self, MuteShortcut, ParticipantAction, SelfMuteState, VideoChatEntry};
 use tg_core::settings::DevicePreference;
+use tg_core::shortcuts::Command;
 use tg_core::types::{ChatId, GroupCallId, GroupCallParticipant, MessageSender};
 use tg_core::Session;
 use tg_summary::GroupCallEnd;
@@ -1155,7 +1156,10 @@ impl Coordinator {
                 window.share.set_label(label);
                 window.share.update_property(&[
                     gtk::accessible::Property::Label(label),
-                    gtk::accessible::Property::Description("Shortcut: Control Shift S"),
+                    gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
+                        &self.inner.prefs.keymap(),
+                        Command::ShareScreen,
+                    )),
                 ]);
             }
         }
@@ -1518,12 +1522,13 @@ impl CallWindow {
 
         let participants = gtk::ListBox::new();
         participants.set_selection_mode(gtk::SelectionMode::Single);
+        let keymap = coordinator
+            .upgrade()
+            .map(|coordinator| coordinator.inner.prefs.keymap())
+            .unwrap_or_default();
         participants.update_property(&[
             gtk::accessible::Property::Label("Participants"),
-            gtk::accessible::Property::Description(
-                "Up and Down read participants. Control M mutes the one you are on. \
-                 Menu key opens actions.",
-            ),
+            gtk::accessible::Property::Description(&tg_summary::participants_description(&keymap)),
         ]);
         // Left and Right inside a list otherwise reach the window and look
         // like the row was activated.
@@ -1536,7 +1541,10 @@ impl CallWindow {
         let mute = gtk::Button::builder().label("Unmute").build();
         mute.update_property(&[
             gtk::accessible::Property::Label("Unmute"),
-            gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+            gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
+                &keymap,
+                Command::MuteMicrophone,
+            )),
         ]);
         // Hidden until the call is known to allow it, so a share that cannot
         // happen costs no tab stop. Its label is its accessible name because
@@ -1547,7 +1555,10 @@ impl CallWindow {
             .build();
         share.update_property(&[
             gtk::accessible::Property::Label(tg_summary::screen_share_label(false)),
-            gtk::accessible::Property::Description("Shortcut: Control Shift S"),
+            gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
+                &keymap,
+                Command::ShareScreen,
+            )),
         ]);
         let invite = gtk::Button::builder().label("Copy invite link").build();
         let leave = gtk::Button::builder().label("Leave").build();
@@ -1628,17 +1639,20 @@ impl CallWindow {
                     crate::focus::is_within(window.clone().upcast_ref(), &[list.clone().upcast()])
                 }
             };
-            move |_, key, _, state| {
+            move |controller, key, _, state| {
                 let Some(coordinator) = coordinator.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                if crate::calls::is_mute_shortcut(key, state) {
+                let keymap = coordinator.inner.prefs.keymap();
+                let chord = crate::keymap::chord_of(controller, key, state);
+                let pressed = |command| chord.as_ref().is_some_and(|c| keymap.matches(command, c));
+                if pressed(Command::MuteMicrophone) {
                     coordinator.toggle_mute();
                     return glib::Propagation::Stop;
                 }
                 // The button is hidden where sharing is not allowed, so the
                 // key answers for itself rather than checking again.
-                if is_screen_share_shortcut(key, state) {
+                if pressed(Command::ShareScreen) {
                     coordinator.toggle_screen_share();
                     return glib::Propagation::Stop;
                 }
@@ -1647,7 +1661,7 @@ impl CallWindow {
                 // button, so an ungated Ctrl+M there would mute whoever
                 // happened to be selected last rather than the person under
                 // the cursor.
-                if is_participant_mute_shortcut(key, state) && focus_in_participants() {
+                if pressed(Command::MuteParticipant) && focus_in_participants() {
                     let participant = participants
                         .selected_row()
                         .and_then(|row| participant_of(&row));
@@ -1679,6 +1693,7 @@ impl CallWindow {
             window.add_controller(crate::calls::escape_to_main_window(
                 &owner.inner.parent,
                 &owner.inner.announcer,
+                &owner.inner.prefs,
             ));
             owner.inner.announcer.add_root(&window);
         }
@@ -1737,22 +1752,6 @@ impl CallWindow {
             }
         }
     }
-}
-
-/// Ctrl+M — plain, so it does not collide with Ctrl+Shift+M, which is this
-/// user's own microphone in both call windows.
-fn is_participant_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-        && !state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
-        && matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M)
-}
-
-/// Ctrl+Shift+S starts or stops sharing this client's screen, alongside
-/// Ctrl+Shift+M for its microphone.
-fn is_screen_share_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-        && state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
-        && matches!(key, gtk::gdk::Key::s | gtk::gdk::Key::S)
 }
 
 fn participant_of(row: &gtk::ListBoxRow) -> Option<MessageSender> {

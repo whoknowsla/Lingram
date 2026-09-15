@@ -4,6 +4,9 @@
 //!
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
+mod shortcuts;
+pub use shortcuts::*;
+
 use tg_core::accounts::AccountRecord;
 use tg_core::call::{RemoteMediaChange, RemoteStream, RemoteStreamState};
 use tg_core::chat_admin::{NewChatKind, PermissionFlag, UsernameAvailability, UsernameProblem};
@@ -1618,12 +1621,6 @@ pub fn attachment_sending(kind: &str, file_name: &str) -> String {
     } else {
         format!("Sending {kind}, {file_name}")
     }
-}
-
-/// The Attach button's accessible description: what it opens, and the key
-/// that opens it from anywhere in the conversation.
-pub fn attach_button_description(accelerator_spoken: &str) -> String {
-    format!("Opens the attach menu: photo, file, or a new poll. {accelerator_spoken} opens it from anywhere in this conversation")
 }
 
 // -- Accounts -------------------------------------------------------------

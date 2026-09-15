@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::Overrides;
+
 /// How much the client says out loud. The tiers come from the announcement
 /// policy matrix (`accessibility-observations.md §6`), which prescribes a
 /// user-selectable verbosity with "important" as the default.
@@ -208,6 +210,9 @@ pub struct AppSettings {
     /// The camera new video calls use. Unlike the two above it has no
     /// meaning outside a call, so it stays a call preference.
     pub call_camera: DevicePreference,
+    /// The keyboard shortcuts the user changed, and nothing else — every
+    /// command left alone follows its default (`shortcuts::Overrides`).
+    pub shortcuts: Overrides,
 }
 
 impl Default for AppSettings {
@@ -225,6 +230,7 @@ impl Default for AppSettings {
             audio_input: DevicePreference::default(),
             audio_output: DevicePreference::default(),
             call_camera: DevicePreference::default(),
+            shortcuts: Overrides::default(),
         }
     }
 }
@@ -303,6 +309,14 @@ mod tests {
             },
             audio_output: DevicePreference::default(),
             call_camera: DevicePreference::default(),
+            shortcuts: {
+                let mut shortcuts = Overrides::default();
+                shortcuts.assign(
+                    crate::shortcuts::Command::Reply,
+                    crate::shortcuts::Chord::parse("<Control>k").expect("chord"),
+                );
+                shortcuts
+            },
         };
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);

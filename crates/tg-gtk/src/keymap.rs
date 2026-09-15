@@ -1,0 +1,111 @@
+//! Key events as the shortcut table reads them.
+//!
+//! Every handler of a changeable shortcut turns its key press into a
+//! [`Chord`] here and asks the keymap in force (`Prefs::keymap`) whether that
+//! chord is its command's. Nothing else in the GTK layer names a key a user
+//! can change.
+
+use gtk::gdk;
+use gtk::prelude::*;
+use tg_core::shortcuts::Chord;
+
+/// The chord a key press is — or `None` for one held with Super, Hyper or
+/// Meta, which no shortcut can have.
+///
+/// Read from the event through `gdk_key_event_get_match`, which is what GTK's
+/// own accelerators use: it folds a letter to lower case with Shift carried
+/// as a modifier, and drops a modifier the layout consumed, so the same
+/// physical chord reads the same way when it is captured in Settings and
+/// when it is pressed later.
+pub(crate) fn chord_of(
+    controller: &impl IsA<gtk::EventController>,
+    key: gdk::Key,
+    state: gdk::ModifierType,
+) -> Option<Chord> {
+    let matched = controller
+        .current_event()
+        .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+        .and_then(|event| event.match_());
+    let (key, state) = matched.unwrap_or((key, state));
+    chord_from(key, state)
+}
+
+/// The chord for a key value and modifier state, as a handler without the
+/// event would see them.
+pub(crate) fn chord_from(key: gdk::Key, state: gdk::ModifierType) -> Option<Chord> {
+    let window_manager = gdk::ModifierType::SUPER_MASK
+        | gdk::ModifierType::HYPER_MASK
+        | gdk::ModifierType::META_MASK;
+    if state.intersects(window_manager) {
+        return None;
+    }
+    let name = key.name()?;
+    Some(Chord::new(
+        &name,
+        state.contains(gdk::ModifierType::CONTROL_MASK),
+        state.contains(gdk::ModifierType::ALT_MASK),
+        state.contains(gdk::ModifierType::SHIFT_MASK),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_core::shortcuts::{Command, Keymap};
+
+    fn control_shift() -> gdk::ModifierType {
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
+    }
+
+    /// Shift turns a letter's key value upper case; both spellings are the
+    /// same chord.
+    #[test]
+    fn a_shifted_letter_is_the_same_chord_either_way() {
+        let keymap = Keymap::default();
+        for key in [gdk::Key::a, gdk::Key::A] {
+            let chord = chord_from(key, control_shift()).expect("chord");
+            assert!(keymap.matches(Command::Attach, &chord));
+            assert!(keymap.matches(Command::AnswerCall, &chord));
+        }
+    }
+
+    /// Control M and Control Shift M are different commands in a video chat.
+    #[test]
+    fn shift_is_part_of_the_chord() {
+        let keymap = Keymap::default();
+        let plain = chord_from(gdk::Key::m, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        let shifted = chord_from(gdk::Key::M, control_shift()).expect("chord");
+        assert!(keymap.matches(Command::MuteParticipant, &plain));
+        assert!(!keymap.matches(Command::MuteMicrophone, &plain));
+        assert!(keymap.matches(Command::MuteMicrophone, &shifted));
+    }
+
+    #[test]
+    fn the_keypad_answers_for_the_keys_it_duplicates() {
+        let keymap = Keymap::default();
+        let one = chord_from(gdk::Key::KP_1, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        assert!(keymap.matches(Command::ShowChats, &one));
+        let enter = chord_from(gdk::Key::KP_Enter, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        assert!(keymap.matches(Command::ReadText, &enter));
+    }
+
+    /// The two window-crossing keys stay distinct: one mutes, the other walks
+    /// between the call and the conversation.
+    #[test]
+    fn returning_to_the_call_has_a_key_of_its_own() {
+        let keymap = Keymap::default();
+        let back = chord_from(gdk::Key::C, control_shift()).expect("chord");
+        assert!(keymap.matches(Command::ReturnToCall, &back));
+        assert!(!keymap.matches(Command::MuteMicrophone, &back));
+        let copy = chord_from(gdk::Key::c, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        assert!(!keymap.matches(Command::ReturnToCall, &copy));
+        assert!(keymap.matches(Command::CopyText, &copy));
+    }
+
+    /// The window manager owns Super; a chord held with it is nobody's here.
+    #[test]
+    fn a_chord_held_with_super_is_no_chord() {
+        let state = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK;
+        assert_eq!(chord_from(gdk::Key::k, state), None);
+    }
+}

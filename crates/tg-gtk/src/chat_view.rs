@@ -33,6 +33,7 @@ use tg_core::mentions::{self, MentionCandidate};
 use tg_core::permissions::{AttachRights, DiscussionJoin, SendRestriction, SendRights};
 use tg_core::selection::Selection;
 use tg_core::settings::step_playback_speed;
+use tg_core::shortcuts::{Category, Command, Keymap};
 use tg_core::types::{
     AvailableReaction, ButtonAction, Chat, ChatId, ChatKind, ChatMemberStatus, ChatProfile, Draft,
     FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId, MessageProperties,
@@ -470,10 +471,13 @@ pub fn build(
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
-    const HISTORY_KEYS: &str = "Up and Down move between messages. r replies, e edits, f forwards, c opens a channel post's comments, Space selects — or plays and pauses a voice message, Shift with Left and Right change the playback speed, Delete deletes, Ctrl+C copies, Ctrl+S saves media, Ctrl+R records a voice message, F5 retries a failed send, Ctrl+Enter opens selectable message text, Enter opens media, a poll, comments, or the quoted message, Ctrl+End jumps to the newest. The Menu key or Shift+F10 opens all actions for the focused message.";
+    // Every description that names a changeable key is written from the
+    // keymap, here and again whenever the user changes a shortcut
+    // (`describe_shortcuts`).
+    let keymap = prefs.keymap();
     list.update_property(&[
         gtk::accessible::Property::Label("Message history"),
-        gtk::accessible::Property::Description(HISTORY_KEYS),
+        gtk::accessible::Property::Description(&tg_summary::history_key_description(&keymap)),
     ]);
 
     let scroller = gtk::ScrolledWindow::builder()
@@ -573,11 +577,9 @@ pub fn build(
         .label("Record voice message")
         .valign(gtk::Align::Center)
         .build();
-    const RECORD_KEYS: &str =
-        "Control R starts recording, Control R again sends it, Escape cancels it";
     record_button.update_property(&[
         gtk::accessible::Property::Label("Record voice message"),
-        gtk::accessible::Property::Description(RECORD_KEYS),
+        gtk::accessible::Property::Description(&tg_summary::record_button_description(&keymap)),
     ]);
 
     // First in the box, so the natural forward order begins Attach → Emoji.
@@ -588,9 +590,7 @@ pub fn build(
         .build();
     attach_button.update_property(&[
         gtk::accessible::Property::Label("Attach"),
-        gtk::accessible::Property::Description(&tg_summary::attach_button_description(
-            "Control Shift A",
-        )),
+        gtk::accessible::Property::Description(&tg_summary::attach_button_description(&keymap)),
         gtk::accessible::Property::HasPopup(true),
     ]);
 
@@ -604,9 +604,7 @@ pub fn build(
         .build();
     emoji_button.update_property(&[
         gtk::accessible::Property::Label("Emoji picker"),
-        gtk::accessible::Property::Description(
-            "Opens categorized emoji. Control Shift E opens it from the conversation. In the picker, Control Left and Control Right switch categories",
-        ),
+        gtk::accessible::Property::Description(&tg_summary::emoji_button_description(&keymap)),
         gtk::accessible::Property::HasPopup(true),
     ]);
 
@@ -807,6 +805,7 @@ pub fn build(
                         inner.discussion.borrow().is_some(),
                     ),
                 )]);
+            describe_shortcuts(&inner);
         });
     }
 
@@ -2379,7 +2378,9 @@ fn row_render_state(
             }
             match &msg.sending_state {
                 SendingState::Pending => footer.push_str(" · sending…"),
-                SendingState::Failed { .. } => footer.push_str(" · not sent — press F5 to retry"),
+                SendingState::Failed { .. } => {
+                    footer.push_str(&tg_summary::failed_send_footer(&inner.prefs.keymap()))
+                }
                 SendingState::Sent if msg.is_outgoing && !msg.is_channel_post => {
                     footer.push_str(if facts.is_read_by_recipient {
                         " · seen"
@@ -2706,13 +2707,13 @@ fn populate_row(
             }
             widget_row.set_activatable(true);
             let description = if state.comments.is_some() {
-                "Press C to open this post's comments. Menu or Shift F10 also lists Open comments."
+                tg_summary::comments_hint(&inner.prefs.keymap())
             } else {
-                ""
+                String::new()
             };
             widget_row.update_property(&[
                 gtk::accessible::Property::Label(&state.narration),
-                gtk::accessible::Property::Description(description),
+                gtk::accessible::Property::Description(&description),
             ]);
         }
         _ => unreachable!("row render state must match its history row"),
@@ -4800,16 +4801,15 @@ fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
         move |_| toggle_recording(&inner)
     ));
 
-    // Ctrl+R anywhere in the conversation, in the capture phase, so it works
-    // from the composer, the history and the button alike.
+    // Record (Ctrl+R) anywhere in the conversation, in the capture phase, so
+    // it works from the composer, the history and the button alike.
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
         #[strong]
         inner,
-        move |_, key, _, state| {
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-            if ctrl && matches!(key, gtk::gdk::Key::r | gtk::gdk::Key::R) {
+        move |controller, key, _, state| {
+            if pressed(&inner, Command::RecordVoice, controller, key, state) {
                 toggle_recording(&inner);
                 return glib::Propagation::Stop;
             }
@@ -4819,7 +4819,46 @@ fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
     root.add_controller(keys);
 }
 
-/// Ctrl+R and the button are the same switch: start, then stop *and send*.
+/// Whether a key press is `command`'s shortcut in the keymap in force.
+fn pressed(
+    inner: &Inner,
+    command: Command,
+    controller: &gtk::EventControllerKey,
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+) -> bool {
+    crate::keymap::chord_of(controller, key, state)
+        .is_some_and(|chord| inner.prefs.keymap().matches(command, &chord))
+}
+
+/// Rewrites every description in the conversation that names a changeable
+/// key, so none of them goes on naming a key the user has since moved.
+fn describe_shortcuts(inner: &Inner) {
+    let keymap = inner.prefs.keymap();
+    inner
+        .list
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::history_key_description(&keymap),
+        )]);
+    inner
+        .record_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::record_button_description(&keymap),
+        )]);
+    inner
+        .attach_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::attach_button_description(&keymap),
+        )]);
+    inner
+        .emoji_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::emoji_button_description(&keymap),
+        )]);
+}
+
+/// The Record shortcut and the button are the same switch: start, then stop
+/// *and send*.
 fn toggle_recording(inner: &Rc<Inner>) {
     if inner.recorder.borrow().is_some() {
         finish_recording(inner);
@@ -4848,7 +4887,7 @@ fn start_recording(inner: &Rc<Inner>) {
             set_record_button(inner, true);
             inner.announcer.announce(
                 Class::Urgent,
-                "Recording. Control R sends it, Escape cancels it",
+                &tg_summary::recording_status(&inner.prefs.keymap()),
             );
         }
         Err(reason) => inner.announcer.announce(Class::Urgent, &reason),
@@ -4974,18 +5013,17 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
     ));
     inner.emoji_button.add_controller(keys);
 
-    // Like Ctrl+Shift+A, this is bound to the conversation root: the shortcut
+    // Like Attach, this is bound to the conversation root: the shortcut
     // cannot fire when no conversation page exists.
     let shortcut = gtk::EventControllerKey::new();
     shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcut.connect_key_pressed(clone!(
         #[strong]
         inner,
-        move |_, key, _, state| {
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
-            let is_e = matches!(key, gtk::gdk::Key::e | gtk::gdk::Key::E);
-            if ctrl && shift && is_e && inner.rights.get().text {
+        move |controller, key, _, state| {
+            if pressed(&inner, Command::EmojiPicker, controller, key, state)
+                && inner.rights.get().text
+            {
                 if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
                     picker.present();
                 }
@@ -5030,10 +5068,10 @@ fn open_attach_menu(inner: &Rc<Inner>) {
     attach::present_menu(&anchor, attach_context(inner));
 }
 
-/// The button and its shortcut. `ATTACH_ACCELERATOR` is bound on the
-/// conversation root, which is attached to the window only while a chat is
-/// open — so the key does nothing on the chat list without any state check,
-/// for the same reason the button is not there either.
+/// The button and its shortcut. The shortcut is bound on the conversation
+/// root, which is attached to the window only while a chat is open — so the
+/// key does nothing on the chat list without any state check, for the same
+/// reason the button is not there either.
 fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     inner.attach_button.connect_clicked(clone!(
         #[strong]
@@ -5071,12 +5109,8 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     shortcut.connect_key_pressed(clone!(
         #[strong]
         inner,
-        move |_, key, _, state| {
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
-            // Shift+A arrives as an upper-case keyval.
-            let is_a = matches!(key, gtk::gdk::Key::a | gtk::gdk::Key::A);
-            if ctrl && shift && is_a {
+        move |controller, key, _, state| {
+            if pressed(&inner, Command::Attach, controller, key, state) {
                 open_attach_menu(&inner);
                 return glib::Propagation::Stop;
             }
@@ -5382,7 +5416,6 @@ fn wire_history_keys(inner: &Rc<Inner>) {
         inner,
         move |controller, key, _, state| {
             use gtk::gdk::Key;
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let focused = controller
                 .widget()
                 .and_downcast::<gtk::ListBox>()
@@ -5393,12 +5426,15 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 .and_then(|row| parse_message_key(&row.widget_name()))
                 .and_then(|id| inner.loader.borrow().window.get_message(id).cloned());
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            // The list's own keys first. None of them can be given to a
+            // shortcut (`tg_core::shortcuts::accepts`), so the order here
+            // decides nothing.
             match key {
                 Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
                     // Reactions belong to the row they were opened from;
                     // ordinary arrow reading hides that auxiliary region.
                     clear_reaction_list(&inner);
-                    glib::Propagation::Proceed
+                    return glib::Propagation::Proceed;
                 }
                 Key::space | Key::KP_Space => {
                     let Some(message) = message else {
@@ -5412,117 +5448,131 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                         }
                         _ => toggle_selection(&inner, message.id),
                     }
-                    glib::Propagation::Stop
+                    return glib::Propagation::Stop;
                 }
                 Key::Left | Key::KP_Left | Key::Right | Key::KP_Right if shift => {
                     step_voice_speed(&inner, matches!(key, Key::Right | Key::KP_Right));
-                    glib::Propagation::Stop
+                    return glib::Propagation::Stop;
                 }
-                Key::Return | Key::KP_Enter if ctrl => {
-                    if let Some(message) = message {
-                        present_message_text(&inner, &message);
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::Delete => {
-                    // In selection mode Delete acts on the whole selection,
-                    // which is what the check boxes led the user to expect.
-                    let ids = act_on(&inner, message.as_ref());
-                    if !ids.is_empty() {
-                        delete_flow(&inner, ids);
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::f if !ctrl => {
-                    let ids = act_on(&inner, message.as_ref());
-                    if !ids.is_empty() {
-                        forward_flow(&inner, ids);
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::s if ctrl => {
-                    if let Some(message) = message {
-                        if message.content.media().is_some() {
-                            media::save(
-                                &inner.session,
-                                &inner.announcer,
-                                &view_window(&inner),
-                                &message,
-                            );
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::r if !ctrl => {
-                    if let Some(message) = message {
-                        begin_reply_ui(&inner, &message);
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::e if !ctrl => {
-                    if let Some(message) = message {
-                        if message.is_outgoing {
-                            let inner = inner.clone();
-                            glib::spawn_future_local(async move {
-                                let chat_id = inner.chat_id.get();
-                                let editable = inner
-                                    .session
-                                    .get_message_properties(chat_id, message.id)
-                                    .await
-                                    .is_ok_and(|p| p.can_be_edited);
-                                if editable && inner.chat_id.get() == chat_id {
-                                    begin_edit_ui(&inner, &message);
-                                } else {
-                                    inner
-                                        .announcer
-                                        .announce(Class::Info, "This message cannot be edited");
-                                }
-                            });
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::F5 => {
-                    if let Some(message) = message {
-                        if is_failed(&message) {
-                            resend(&inner, message.id);
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::c if ctrl => {
-                    let ids = act_on(&inner, message.as_ref());
-                    if !ids.is_empty() && copy_messages(&inner, &ids) {
-                        return glib::Propagation::Stop;
-                    }
-                    glib::Propagation::Proceed
-                }
-                Key::c if !ctrl => {
-                    if let Some(message) = message {
-                        if message.is_channel_post && message.reply_info.is_some() {
-                            open_comments(&inner, &message);
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    glib::Propagation::Proceed
-                }
-                // Escape is handled once, at the window (see wire_escape).
-                Key::End if ctrl => {
-                    jump_to_present_bottom(&inner);
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
+                _ => {}
+            }
+            // Then the history's changeable shortcuts, read from the keymap
+            // in force at the moment of the key press.
+            let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
+                return glib::Propagation::Proceed;
+            };
+            let history = Category::History.commands();
+            let Some(command) = inner.prefs.keymap().command_among(&chord, &history) else {
+                return glib::Propagation::Proceed;
+            };
+            if history_command(&inner, command, message) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
         }
     ));
     inner.list.add_controller(keys);
+}
+
+/// Runs one of the history's shortcuts on the focused message — or, where it
+/// acts on the selection, on the selection. Returns whether it did anything;
+/// a key that does nothing here is left for GTK.
+fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>) -> bool {
+    match command {
+        Command::ReadText => {
+            let Some(message) = message else {
+                return false;
+            };
+            present_message_text(inner, &message);
+            true
+        }
+        Command::Delete => {
+            // In selection mode Delete acts on the whole selection, which is
+            // what the check boxes led the user to expect.
+            let ids = act_on(inner, message.as_ref());
+            if ids.is_empty() {
+                return false;
+            }
+            delete_flow(inner, ids);
+            true
+        }
+        Command::Forward => {
+            let ids = act_on(inner, message.as_ref());
+            if ids.is_empty() {
+                return false;
+            }
+            forward_flow(inner, ids);
+            true
+        }
+        Command::SaveFile => {
+            let Some(message) = message.filter(|message| message.content.media().is_some()) else {
+                return false;
+            };
+            media::save(
+                &inner.session,
+                &inner.announcer,
+                &view_window(inner),
+                &message,
+            );
+            true
+        }
+        Command::Reply => {
+            let Some(message) = message else {
+                return false;
+            };
+            begin_reply_ui(inner, &message);
+            true
+        }
+        Command::Edit => {
+            let Some(message) = message.filter(|message| message.is_outgoing) else {
+                return false;
+            };
+            let inner = inner.clone();
+            glib::spawn_future_local(async move {
+                let chat_id = inner.chat_id.get();
+                let editable = inner
+                    .session
+                    .get_message_properties(chat_id, message.id)
+                    .await
+                    .is_ok_and(|p| p.can_be_edited);
+                if editable && inner.chat_id.get() == chat_id {
+                    begin_edit_ui(&inner, &message);
+                } else {
+                    inner
+                        .announcer
+                        .announce(Class::Info, "This message cannot be edited");
+                }
+            });
+            true
+        }
+        Command::RetrySend => {
+            let Some(message) = message.filter(is_failed) else {
+                return false;
+            };
+            resend(inner, message.id);
+            true
+        }
+        Command::CopyText => {
+            let ids = act_on(inner, message.as_ref());
+            !ids.is_empty() && copy_messages(inner, &ids)
+        }
+        Command::OpenComments => {
+            let Some(message) =
+                message.filter(|message| message.is_channel_post && message.reply_info.is_some())
+            else {
+                return false;
+            };
+            open_comments(inner, &message);
+            true
+        }
+        // Escape is handled once, at the window (see wire_escape).
+        Command::JumpToNewest => {
+            jump_to_present_bottom(inner);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn present_message_text(inner: &Rc<Inner>, message: &Message) {
@@ -6255,7 +6305,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                         ),
                     };
                     (
-                        message_lines(&message_menu(&context)),
+                        message_lines(&message_menu(&context), &inner.prefs.keymap()),
                         "Message actions".to_owned(),
                         available_reactions,
                     )
@@ -6305,7 +6355,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
     ));
 }
 
-fn message_lines(entries: &[MenuEntry<MessageAction>]) -> Vec<MenuLine> {
+fn message_lines(entries: &[MenuEntry<MessageAction>], keymap: &Keymap) -> Vec<MenuLine> {
     entries
         .iter()
         .map(|entry| match entry {
@@ -6313,7 +6363,7 @@ fn message_lines(entries: &[MenuEntry<MessageAction>]) -> Vec<MenuLine> {
             MenuEntry::Item(action) => MenuLine::Item(MenuItem {
                 id: action.id().to_owned(),
                 label: action.label(),
-                accelerator: action.accelerator().map(str::to_owned),
+                accelerator: action.accelerator(keymap),
             }),
         })
         .collect()

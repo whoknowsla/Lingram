@@ -26,6 +26,7 @@ mod ffi;
 mod focus;
 mod forward;
 mod group_calls;
+mod keymap;
 mod media;
 mod member_edit;
 mod members;

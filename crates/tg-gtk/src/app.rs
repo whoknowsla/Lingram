@@ -26,6 +26,7 @@ use adw::prelude::*;
 use gtk::gio;
 use tg_core::accounts::{AccountRecord, MAX_ACCOUNTS};
 use tg_core::interaction::{ConversationHost, EscapeAction};
+use tg_core::shortcuts::{Chord, Command};
 use tg_core::types::{AuthState, ChatListKey, ConnectionState, NotificationItem};
 use tg_core::Session;
 
@@ -320,8 +321,11 @@ fn install_call_keys(shell: &Rc<Shell>, window: &impl IsA<gtk::Widget>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let shell = Rc::downgrade(shell);
-    keys.connect_key_pressed(move |_, key, _, state| {
+    keys.connect_key_pressed(move |controller, key, _, state| {
         let Some(shell) = shell.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
             return glib::Propagation::Proceed;
         };
         // Collected first, so nothing a call does runs with the surfaces
@@ -336,7 +340,7 @@ fn install_call_keys(shell: &Rc<Shell>, window: &impl IsA<gtk::Widget>) {
         coordinators.sort_by_key(|(id, _)| *id);
         if coordinators
             .iter()
-            .any(|(_, coordinator)| coordinator.handle_shell_key(key, state))
+            .any(|(_, coordinator)| coordinator.handle_shell_key(&chord))
         {
             glib::Propagation::Stop
         } else {
@@ -1146,13 +1150,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let announcer_for_tabs = announcer.clone();
         let settings_list = settings_view.list();
         let chats_list = chats.list.clone();
-        controller.connect_key_pressed(move |_, key, _, state| {
-            if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        let prefs = prefs.clone();
+        controller.connect_key_pressed(move |controller, key, _, state| {
+            let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
                 return glib::Propagation::Proceed;
-            }
-            let (name, spoken) = match key {
-                gtk::gdk::Key::_1 | gtk::gdk::Key::KP_1 => ("chats", "Chats"),
-                gtk::gdk::Key::_2 | gtk::gdk::Key::KP_2 => ("settings", "Settings"),
+            };
+            let tabs_keys = [Command::ShowChats, Command::ShowSettings];
+            let (name, spoken) = match prefs.keymap().command_among(&chord, &tabs_keys) {
+                Some(Command::ShowChats) => ("chats", "Chats"),
+                Some(Command::ShowSettings) => ("settings", "Settings"),
                 _ => return glib::Propagation::Proceed,
             };
             tabs.set_visible_child_name(name);
@@ -1467,9 +1473,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
     }
 
-    // Ctrl+F follows Unigram: when a conversation is open it searches that
-    // conversation. Ctrl+K always reaches the chat-list/global search box;
-    // with no conversation open Ctrl+F remains its familiar alias.
+    // Search this conversation (Ctrl+F) follows Unigram: when a conversation
+    // is open it searches that conversation. Search chats (Ctrl+K) always
+    // reaches the chat-list/global search box; with no conversation open the
+    // conversation's key remains its familiar alias.
     //
     // Bound on both hosts: in split view the conversation is a window of its
     // own, and a controller on the shell surface never sees a key pressed
@@ -1478,22 +1485,23 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let entry = search.entry.clone();
         let chat_view = Rc::clone(&chat_view);
         let main_window = window.clone();
-        let handle: Rc<dyn Fn(gtk::gdk::Key, gtk::gdk::ModifierType) -> glib::Propagation> =
-            Rc::new(move |key, state| {
-                let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-                if ctrl && key == gtk::gdk::Key::f && chat_view.is_open() {
-                    chat_view.open_message_search();
-                    return glib::Propagation::Stop;
-                }
-                if ctrl && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::k) {
-                    // The search box lives in the shell window, so reaching it
-                    // from the conversation window is a move between windows.
-                    main_window.present();
-                    entry.grab_focus();
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
+        let prefs = prefs.clone();
+        let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
+            let keymap = prefs.keymap();
+            let in_conversation = keymap.matches(Command::SearchConversation, chord);
+            if in_conversation && chat_view.is_open() {
+                chat_view.open_message_search();
+                return glib::Propagation::Stop;
+            }
+            if in_conversation || keymap.matches(Command::SearchChats, chord) {
+                // The search box lives in the shell window, so reaching it
+                // from the conversation window is a move between windows.
+                main_window.present();
+                entry.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
         for widget in [
             outer.clone().upcast::<gtk::Widget>(),
             conversation_window.clone().upcast(),
@@ -1501,7 +1509,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             let controller = gtk::EventControllerKey::new();
             controller.set_propagation_phase(gtk::PropagationPhase::Capture);
             let handle = Rc::clone(&handle);
-            controller.connect_key_pressed(move |_, key, _, state| handle(key, state));
+            controller.connect_key_pressed(move |controller, key, _, state| {
+                match crate::keymap::chord_of(controller, key, state) {
+                    Some(chord) => handle(&chord),
+                    None => glib::Propagation::Proceed,
+                }
+            });
             widget.add_controller(controller);
         }
     }

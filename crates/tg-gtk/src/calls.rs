@@ -14,6 +14,7 @@ use adw::prelude::*;
 use gtk::gio;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::settings::DevicePreference;
+use tg_core::shortcuts::{Chord, Command, Keymap};
 use tg_core::types::{Call, CallDiscardReason, CallId, CallState, UserId};
 use tg_core::Session;
 
@@ -392,28 +393,30 @@ impl Coordinator {
     }
 
     /// The call's keys as the rest of Lingram sees them: answer, decline and
-    /// mute from any window, and Ctrl+Shift+C back into the call window.
-    /// Returns whether the key was taken.
+    /// mute from any window, and Return to the call window. Returns whether
+    /// the key was taken.
     ///
     /// The shell asks this from the main window and from split view's
     /// conversation window, for every account — an incoming call belongs to
     /// whichever account it rang on, not the one on screen.
-    pub fn handle_shell_key(
-        self: &Rc<Self>,
-        key: gtk::gdk::Key,
-        state: gtk::gdk::ModifierType,
-    ) -> bool {
+    pub fn handle_shell_key(self: &Rc<Self>, chord: &Chord) -> bool {
         if self.inner.active.borrow().is_none() {
             return false;
         }
-        if self.answer_key(key, state) {
+        if self.answer_key(chord) {
             return true;
         }
-        if is_mute_shortcut(key, state) {
+        let keymap = self.inner.prefs.keymap();
+        if keymap.matches(Command::MuteMicrophone, chord) {
             self.toggle_mute();
             return true;
         }
-        if is_call_window_shortcut(key, state) {
+        // The way back from the conversation. Alt+Tab reaches the call window
+        // like any other, so this is a convenience rather than the only way
+        // in — but the conversation header shows no call control while a
+        // call runs (`tg_core::call::call_controls`), so there is nothing
+        // there to activate instead.
+        if keymap.matches(Command::ReturnToCall, chord) {
             if let Some(window) = self.inner.window.borrow().as_ref() {
                 window.window.present();
                 return true;
@@ -422,16 +425,18 @@ impl Coordinator {
         false
     }
 
-    /// Ctrl+Shift+A answers and Ctrl+Shift+D declines, but only while the
-    /// call is ringing. Returns whether the key was taken.
+    /// Answer and Decline — Ctrl+Shift+A and Ctrl+Shift+D unless the user
+    /// changed them — but only while the call is ringing. Returns whether the
+    /// key was taken.
     ///
     /// Outside that moment the keys are not the call's: Ctrl+Shift+A is
     /// Attach in an open conversation, and it has to reach it. Inside it the
     /// call wins, because these handlers capture at the window, above
     /// everything that window holds.
-    fn answer_key(self: &Rc<Self>, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-        let answer = is_answer_shortcut(key, state);
-        if !answer && !is_decline_shortcut(key, state) {
+    fn answer_key(self: &Rc<Self>, chord: &Chord) -> bool {
+        let keymap = self.inner.prefs.keymap();
+        let answer = keymap.matches(Command::AnswerCall, chord);
+        if !answer && !keymap.matches(Command::DeclineCall, chord) {
             return false;
         }
         if !self.awaits_answer() {
@@ -1048,7 +1053,10 @@ impl Coordinator {
                 } else {
                     "Mute microphone"
                 }),
-                gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+                gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
+                    &self.inner.prefs.keymap(),
+                    Command::MuteMicrophone,
+                )),
             ]);
         }
         let message = if muted {
@@ -1377,9 +1385,11 @@ impl CallWindow {
             .label("Accept")
             .css_classes(["suggested-action"])
             .build();
+        let keymap = keymap_of(&coordinator);
+        let hint = |command| tg_summary::shortcut_hint(&keymap, command);
         accept.update_property(&[
             gtk::accessible::Property::Label("Accept call"),
-            gtk::accessible::Property::Description("Shortcut: Control Shift A"),
+            gtk::accessible::Property::Description(&hint(Command::AnswerCall)),
         ]);
         let decline = gtk::Button::builder()
             .label("Decline")
@@ -1387,12 +1397,12 @@ impl CallWindow {
             .build();
         decline.update_property(&[
             gtk::accessible::Property::Label("Decline call"),
-            gtk::accessible::Property::Description("Shortcut: Control Shift D"),
+            gtk::accessible::Property::Description(&hint(Command::DeclineCall)),
         ]);
         let mute = gtk::Button::builder().label("Mute").visible(false).build();
         mute.update_property(&[
             gtk::accessible::Property::Label("Mute microphone"),
-            gtk::accessible::Property::Description("Shortcut: Control Shift M"),
+            gtk::accessible::Property::Description(&hint(Command::MuteMicrophone)),
         ]);
         let camera = gtk::Button::builder()
             .label("Turn camera off")
@@ -1508,14 +1518,22 @@ impl CallWindow {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed({
             let coordinator = coordinator.clone();
-            move |_, key, _, state| {
+            move |controller, key, _, state| {
                 let Some(coordinator) = coordinator.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                if coordinator.answer_key(key, state) {
+                let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
+                    return glib::Propagation::Proceed;
+                };
+                if coordinator.answer_key(&chord) {
                     return glib::Propagation::Stop;
                 }
-                if is_mute_shortcut(key, state) {
+                if coordinator
+                    .inner
+                    .prefs
+                    .keymap()
+                    .matches(Command::MuteMicrophone, &chord)
+                {
                     coordinator.toggle_mute();
                     return glib::Propagation::Stop;
                 }
@@ -1527,6 +1545,7 @@ impl CallWindow {
             window.add_controller(escape_to_main_window(
                 &owner.inner.parent,
                 &owner.inner.announcer,
+                &owner.inner.prefs,
             ));
             // Call status is announced while the user is in this window, so
             // it has to be announced *from* this window.
@@ -1580,6 +1599,16 @@ impl CallWindow {
             .set_label(if is_video { "Video call" } else { "Voice call" });
         self.window.set_title(Some(&format!("Call with {title}")));
     }
+}
+
+/// The shortcuts in force, for a window built against a coordinator it holds
+/// weakly. The defaults if the coordinator is already gone, which only a
+/// window being torn down could observe.
+fn keymap_of(coordinator: &Weak<Coordinator>) -> Rc<Keymap> {
+    coordinator
+        .upgrade()
+        .map(|coordinator| coordinator.inner.prefs.keymap())
+        .unwrap_or_default()
 }
 
 /// Wires a button to a coordinator method, holding the coordinator weakly:
@@ -1689,40 +1718,6 @@ fn present_encryption_emoji(
     view.grab_focus();
 }
 
-pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-    matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M) && state.contains(modifiers)
-}
-
-/// Ctrl+Shift+A: answer the call that is ringing. The same key is Attach in
-/// an open conversation; [`Coordinator::answer_key`] decides which it is.
-pub(crate) fn is_answer_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-    matches!(key, gtk::gdk::Key::a | gtk::gdk::Key::A) && state.contains(modifiers)
-}
-
-/// Ctrl+Shift+D: decline the call that is ringing.
-pub(crate) fn is_decline_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-    matches!(key, gtk::gdk::Key::d | gtk::gdk::Key::D) && state.contains(modifiers)
-}
-
-/// Ctrl+Shift+C: the way back to the call window from the conversation.
-///
-/// A call runs in its own window precisely so the rest of the app stays
-/// usable during it, which means the keyboard has to be able to go both ways.
-/// Escape leaves the call window; this comes back to it.
-///
-/// The call window is an ordinary top-level window, so Alt+Tab reaches it
-/// like any other and this shortcut is a convenience rather than the only
-/// way in. It is still worth having: the conversation header deliberately
-/// shows no call control while a call is running
-/// (`tg_core::call::call_controls`), so there is nothing there to activate.
-pub(crate) fn is_call_window_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-    matches!(key, gtk::gdk::Key::c | gtk::gdk::Key::C) && state.contains(modifiers)
-}
-
 /// Escape in a call window: back to Lingram, with the call untouched.
 ///
 /// Deliberately a **bubble**-phase controller, unlike the mute shortcut above
@@ -1734,15 +1729,17 @@ pub(crate) fn is_call_window_shortcut(key: gtk::gdk::Key, state: gtk::gdk::Modif
 pub(crate) fn escape_to_main_window(
     parent: &gtk::Window,
     announcer: &Announcer,
+    prefs: &Prefs,
 ) -> gtk::EventControllerKey {
     let keys = gtk::EventControllerKey::new();
     let parent = parent.clone();
     let announcer = announcer.clone();
+    let prefs = prefs.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         if key != gtk::gdk::Key::Escape {
             return glib::Propagation::Proceed;
         }
-        return_to_main_window(&parent, &announcer);
+        return_to_main_window(&parent, &announcer, &prefs);
         glib::Propagation::Stop
     });
     keys
@@ -1753,12 +1750,11 @@ pub(crate) fn escape_to_main_window(
 /// The call is a window, not a mode — reading and answering messages during
 /// one is ordinary use. Escape here must therefore never be mistaken for
 /// hanging up, so it says what it did and what it did not do.
-pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer) {
+pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer, prefs: &Prefs) {
     parent.present();
     announcer.announce(
         Class::Info,
-        "Lingram. The call is still running in its own window; Alt Tab or Control Shift C \
-         returns to it",
+        &tg_summary::call_still_running(&prefs.keymap()),
     );
 }
 
@@ -1943,40 +1939,6 @@ fn i420_to_rgba(frame: &VideoFrame) -> Option<(u16, u16, Vec<u8>)> {
 mod tests {
     use super::*;
 
-    /// The two window-crossing keys must stay distinct: one mutes, the other
-    /// walks between the call and the conversation.
-    #[test]
-    fn returning_to_the_call_window_has_its_own_shortcut() {
-        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-        assert!(is_call_window_shortcut(gtk::gdk::Key::c, both));
-        assert!(is_call_window_shortcut(gtk::gdk::Key::C, both));
-        assert!(!is_call_window_shortcut(
-            gtk::gdk::Key::c,
-            gtk::gdk::ModifierType::CONTROL_MASK
-        ));
-        assert!(!is_call_window_shortcut(gtk::gdk::Key::m, both));
-        assert!(!is_mute_shortcut(gtk::gdk::Key::c, both));
-    }
-
-    /// Shift turns the letter's keyval upper case, so both spellings count;
-    /// Control alone is not the shortcut, and the two never answer for each
-    /// other.
-    #[test]
-    fn answer_and_decline_need_control_and_shift() {
-        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-        for key in [gtk::gdk::Key::a, gtk::gdk::Key::A] {
-            assert!(is_answer_shortcut(key, both));
-            assert!(!is_decline_shortcut(key, both));
-        }
-        for key in [gtk::gdk::Key::d, gtk::gdk::Key::D] {
-            assert!(is_decline_shortcut(key, both));
-            assert!(!is_answer_shortcut(key, both));
-        }
-        let control = gtk::gdk::ModifierType::CONTROL_MASK;
-        assert!(!is_answer_shortcut(gtk::gdk::Key::a, control));
-        assert!(!is_decline_shortcut(gtk::gdk::Key::d, control));
-    }
-
     #[test]
     fn i420_frame_is_copied_to_opaque_rgba() {
         let frame = VideoFrame {
@@ -2001,17 +1963,6 @@ mod tests {
         };
         let (width, height, _) = i420_to_rgba(&frame).expect("valid frame");
         assert_eq!((width, height), (4, 2));
-    }
-
-    #[test]
-    fn mute_shortcut_requires_control_and_shift() {
-        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
-        assert!(is_mute_shortcut(gtk::gdk::Key::m, both));
-        assert!(is_mute_shortcut(gtk::gdk::Key::M, both));
-        assert!(!is_mute_shortcut(
-            gtk::gdk::Key::m,
-            gtk::gdk::ModifierType::CONTROL_MASK
-        ));
     }
 
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use tg_core::settings::AppSettings;
+use tg_core::shortcuts::Keymap;
 
 type Listener = Rc<dyn Fn(&AppSettings)>;
 
@@ -21,16 +22,21 @@ pub struct Prefs {
 struct Inner {
     dir: PathBuf,
     settings: RefCell<AppSettings>,
+    /// The shortcuts in force, rebuilt only when the user changes one: every
+    /// key handler asks for it on every key press.
+    keymap: RefCell<Rc<Keymap>>,
     listeners: RefCell<Vec<Listener>>,
 }
 
 impl Prefs {
     pub fn load(dir: PathBuf) -> Prefs {
         let settings = AppSettings::load(&dir);
+        let keymap = Rc::new(Keymap::new(&settings.shortcuts));
         Prefs {
             inner: Rc::new(Inner {
                 dir,
                 settings: RefCell::new(settings),
+                keymap: RefCell::new(keymap),
                 listeners: RefCell::new(Vec::new()),
             }),
         }
@@ -38,6 +44,14 @@ impl Prefs {
 
     pub fn get(&self) -> AppSettings {
         self.inner.settings.borrow().clone()
+    }
+
+    /// The keyboard shortcuts in force. Every key handler that answers a
+    /// changeable shortcut asks this at the moment of the key press, so a
+    /// change in Settings applies to the next key without anything having to
+    /// be rebuilt.
+    pub fn keymap(&self) -> Rc<Keymap> {
+        Rc::clone(&self.inner.keymap.borrow())
     }
 
     /// Applies an edit, persists it, and notifies listeners — but only when
@@ -74,6 +88,9 @@ impl Prefs {
             edit(&mut settings);
             if *settings == before {
                 return None;
+            }
+            if settings.shortcuts != before.shortcuts {
+                *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&settings.shortcuts));
             }
             settings.clone()
         };
