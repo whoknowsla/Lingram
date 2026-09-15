@@ -74,6 +74,7 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Up | empty composer | edit your last message |
 | Escape | anywhere in a chat | unwinds one step at a time: cancel reply/edit, then jump back, then leave the history for the composer, then close the conversation |
 | PageUp / PageDown | composer | focus first/last visible message |
+| Ctrl+Shift+A | open conversation, when no call is ringing | open the Attach menu (photo, file, poll) |
 | Ctrl+Shift+E | open conversation | open or close the composer emoji picker |
 | Ctrl+Left / Ctrl+Right | emoji picker | switch to the previous/next emoji category; wrapping at the ends |
 | Menu key / Shift+F10 | focused message | open the actions menu; *React* opens the message-specific emoji picker |
@@ -90,7 +91,10 @@ them; QR links are refreshed in place and remain selectable and copyable.
 | Enter | focused media, poll, or text channel post with comments | open the media viewer/player, poll answers, or discussion |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
-| Ctrl+Shift+M | while a call is active, in either Lingram window | mute or unmute the microphone |
+| Ctrl+Shift+A | while a call is ringing: main, conversation or call window | answer it — this takes priority over Attach until the call is answered or declined |
+| Ctrl+Shift+D | while a call is ringing: main, conversation or call window | decline it |
+| Ctrl+Shift+C | while a call is active | go back to the call window |
+| Ctrl+Shift+M | while a call is active: main, conversation or call window | mute or unmute the microphone |
 | Ctrl+Shift+S | in the video-chat window, once the call is connected | start or stop sharing your screen |
 
 Escape unwinds the selection first, then the reply/edit header, then the

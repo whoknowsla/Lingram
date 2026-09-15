@@ -48,9 +48,9 @@ ADRs); divergences are listed at the bottom.
 | Multi-account: up to 4 accounts, one TDLib client each, registry on disk, radio account list + Add Account in the navigation menu, sign-out removes the account | Implemented + Orca/second-account pass required | `tg-core/src/accounts.rs`, `tg-gtk/src/accounts.rs`, `app.rs`, `auth.rs` |
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
-| Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
+| Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, answer (`Ctrl+Shift+A`) and decline (`Ctrl+Shift+D`) while ringing from the main, conversation or call window, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
 | Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, screen sharing (`Ctrl+Shift+S`), leave and end-for-everyone; no incoming video | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
-| Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation, captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
+| Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation (except while a call rings, when it answers — invariant 95), captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
 | Composer emoji picker: button after Attach, Ctrl+Shift+E activation, eight Unigram categories, one bounded arrow-navigable emoji list, announced Ctrl+Left/Right category switching, caret insertion | Implemented + open-chat Orca/keyboard pass required | `tg-summary`, `tg-gtk/src/{emoji,chat_view}.rs` |
 | Received polls: typed updates, row summaries, Enter/context-menu open, one-stop radio/check-box option list, visible results and keyboard voting | Implemented + live poll/Orca pass required | `tg-core/src/{types,reducer,session,actions}.rs`, `tg-summary`, `tg-gtk/src/{poll,chat_view}.rs` |
 | Bots and composer completion: inline-keyboard menus and message links as one Tab-reached list with real button/link roles, callback presses answered aloud, `/` command completion and TDLib-filtered `@` mentions in one non-focus-stealing popup; username-less choices preserve `textEntityTypeMentionName` through drafts/sends | Implemented + open-chat Orca pass required | `tg-core/src/{commands,mentions,links,types,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
@@ -304,7 +304,8 @@ screen-reader-only regression, so they are stated here explicitly.
     mechanism that keeps the composer out of the idle accessibility tree.
     Verified live: with no chat open the tree contains no Attach, Record voice
     message, or Message history node, and the only button is the navigation
-    menu.
+    menu. While a private call is ringing the same key answers it instead:
+    the call's handler captures at the window, above this one (invariant 95).
 27. **A poll is refused before it is sent, never after.** TDLib would reject a
     malformed poll with an error arriving after the dialog had closed, which a
     screen-reader user has no way to connect back to what they typed. The
@@ -2118,6 +2119,33 @@ file log verbosity 1, stderr not redirected).
     `#[ignore]`d like the other GTK ones — pins all five row shapes. The rule
     is the one invariant 12 states from the other side: a role is a promise
     about the keyboard, and so is a name that tells the user what Enter does.
+
+95. **A ringing call owns Ctrl+Shift+A and Ctrl+Shift+D, and only while it
+    rings.** Unigram answers and rejects from anywhere in the app
+    (`MainPage.xaml.cs`, `ShortcutCommand.CallAccept` / `CallReject`), and
+    its call keys overlap chat keys on purpose — they win only while a call
+    exists. Lingram does the same with the keys the owner asked for:
+    Ctrl+Shift+A is also Attach, so the gate is exact.
+    `tg_core::call::awaits_answer` holds for an incoming call TDLib still
+    reports as `Pending` that has not been answered *here*: Accept and
+    Decline both set `ActiveCall::answered` before their request goes out,
+    because until TDLib's update lands the call still reads as ringing, and a
+    second press would send `acceptCall` twice or accept the call just
+    declined. Outside that window the keys fall through to whatever they
+    meant before.
+
+    The handlers capture at the window, which is what gives the call
+    priority over Attach on the conversation root below it. They are on the
+    call window itself and, through the shell (`app::install_call_keys`), on
+    the main window and split view's conversation window — the latter had no
+    call keys at all before, so Ctrl+Shift+M and Ctrl+Shift+C now work there
+    too. The shell asks *every* account's coordinator in account order,
+    because a call rings on the account it was made to, not the one on
+    screen. The key is announced ("Accepting call", "Call declined")
+    wherever it is pressed: from another window, the call window's status
+    line changing is not something the user can hear. Accepting also moves
+    the call window's focus from the button being hidden to Mute, or focus
+    would be left on a control that no longer exists.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

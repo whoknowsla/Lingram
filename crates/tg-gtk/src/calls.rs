@@ -70,6 +70,10 @@ struct ActiveCall {
     last_signal: u64,
     connected_at: Option<Instant>,
     terminal: bool,
+    /// Accept or Decline has already been chosen for this call here. TDLib's
+    /// answer takes a moment, and until it lands the call still reads as
+    /// ringing (`tg_core::call::awaits_answer`).
+    answered: bool,
     /// What the other side last said about its own streams. `None` until the
     /// peer has reported anything, so the window claims nothing it was not
     /// told.
@@ -107,6 +111,7 @@ impl ActiveCall {
             last_signal: 0,
             connected_at: None,
             terminal: false,
+            answered: false,
             remote_microphone_muted: None,
             remote_camera_on: None,
         }
@@ -145,7 +150,6 @@ impl Coordinator {
         });
         coordinator.subscribe();
         coordinator.follow_audio_devices(audio);
-        coordinator.install_main_window_shortcut();
         coordinator
     }
 
@@ -387,30 +391,80 @@ impl Coordinator {
         *self.inner.events_task.borrow_mut() = Some(task);
     }
 
-    fn install_main_window_shortcut(self: &Rc<Self>) {
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, state| {
-            let Some(coordinator) = weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if coordinator.inner.active.borrow().is_none() {
-                return glib::Propagation::Proceed;
+    /// The call's keys as the rest of Lingram sees them: answer, decline and
+    /// mute from any window, and Ctrl+Shift+C back into the call window.
+    /// Returns whether the key was taken.
+    ///
+    /// The shell asks this from the main window and from split view's
+    /// conversation window, for every account — an incoming call belongs to
+    /// whichever account it rang on, not the one on screen.
+    pub fn handle_shell_key(
+        self: &Rc<Self>,
+        key: gtk::gdk::Key,
+        state: gtk::gdk::ModifierType,
+    ) -> bool {
+        if self.inner.active.borrow().is_none() {
+            return false;
+        }
+        if self.answer_key(key, state) {
+            return true;
+        }
+        if is_mute_shortcut(key, state) {
+            self.toggle_mute();
+            return true;
+        }
+        if is_call_window_shortcut(key, state) {
+            if let Some(window) = self.inner.window.borrow().as_ref() {
+                window.window.present();
+                return true;
             }
-            if is_mute_shortcut(key, state) {
-                coordinator.toggle_mute();
-                return glib::Propagation::Stop;
-            }
-            if is_call_window_shortcut(key, state) {
-                if let Some(window) = coordinator.inner.window.borrow().as_ref() {
-                    window.window.present();
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        self.inner.parent.add_controller(keys);
+        }
+        false
+    }
+
+    /// Ctrl+Shift+A answers and Ctrl+Shift+D declines, but only while the
+    /// call is ringing. Returns whether the key was taken.
+    ///
+    /// Outside that moment the keys are not the call's: Ctrl+Shift+A is
+    /// Attach in an open conversation, and it has to reach it. Inside it the
+    /// call wins, because these handlers capture at the window, above
+    /// everything that window holds.
+    fn answer_key(self: &Rc<Self>, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+        let answer = is_answer_shortcut(key, state);
+        if !answer && !is_decline_shortcut(key, state) {
+            return false;
+        }
+        if !self.awaits_answer() {
+            return false;
+        }
+        // Said, because the key may come from a window the call is not in,
+        // where the status line changing is nothing the user can hear.
+        if answer {
+            self.accept();
+            self.inner.announcer.announce(Class::Info, "Accepting call");
+        } else {
+            self.decline();
+            self.inner.announcer.announce(Class::Info, "Call declined");
+        }
+        true
+    }
+
+    /// Whether the active call is ringing and nobody has answered it here.
+    fn awaits_answer(&self) -> bool {
+        let active = self.inner.active.borrow();
+        let Some(active) = active.as_ref() else {
+            return false;
+        };
+        if active.terminal || active.id == 0 {
+            return false;
+        }
+        self.inner
+            .session
+            .store
+            .call(active.id)
+            .is_some_and(|call| {
+                tg_core::call::awaits_answer(active.is_outgoing, active.answered, &call.state)
+            })
     }
 
     fn apply_call(self: &Rc<Self>, call: Call) {
@@ -868,7 +922,10 @@ impl Coordinator {
     }
 
     fn accept(self: &Rc<Self>) {
-        let Some(call_id) = self.inner.active.borrow().as_ref().map(|active| active.id) else {
+        let Some(call_id) = self.inner.active.borrow_mut().as_mut().map(|active| {
+            active.answered = true;
+            active.id
+        }) else {
             return;
         };
         let protocol = match &self.inner.native {
@@ -880,7 +937,24 @@ impl Coordinator {
         };
         self.inner.sounds.stop();
         self.set_status("Accepting call");
+        // Accept and Decline are about to be hidden, and one of them is where
+        // the call window put focus when it rang. Left there, focus would sit
+        // on nothing; Mute is the first control of the call that follows.
+        // The window's own focus, not `has_focus`: the key may have been
+        // pressed in another window, and the call window's focus is still
+        // what the user lands on when they go back to it.
+        let answer_had_focus = self.inner.window.borrow().as_ref().is_some_and(|window| {
+            gtk::prelude::GtkWindowExt::focus(&window.window).is_some_and(|focus| {
+                focus == *window.accept.upcast_ref::<gtk::Widget>()
+                    || focus == *window.decline.upcast_ref::<gtk::Widget>()
+            })
+        });
         self.show_active_controls();
+        if answer_had_focus {
+            if let Some(window) = self.inner.window.borrow().as_ref() {
+                window.mute.grab_focus();
+            }
+        }
         let session = Arc::clone(&self.inner.session);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -890,6 +964,16 @@ impl Coordinator {
                 }
             }
         });
+    }
+
+    /// Refuses a ringing call. The same request as hanging up, but it settles
+    /// the answer first, so a key pressed again before TDLib replies cannot
+    /// accept the call just refused.
+    fn decline(&self) {
+        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+            active.answered = true;
+        }
+        self.discard(false);
     }
 
     fn discard(&self, disconnected: bool) {
@@ -1293,12 +1377,18 @@ impl CallWindow {
             .label("Accept")
             .css_classes(["suggested-action"])
             .build();
-        accept.update_property(&[gtk::accessible::Property::Label("Accept call")]);
+        accept.update_property(&[
+            gtk::accessible::Property::Label("Accept call"),
+            gtk::accessible::Property::Description("Shortcut: Control Shift A"),
+        ]);
         let decline = gtk::Button::builder()
             .label("Decline")
             .css_classes(["destructive-action"])
             .build();
-        decline.update_property(&[gtk::accessible::Property::Label("Decline call")]);
+        decline.update_property(&[
+            gtk::accessible::Property::Label("Decline call"),
+            gtk::accessible::Property::Description("Shortcut: Control Shift D"),
+        ]);
         let mute = gtk::Button::builder().label("Mute").visible(false).build();
         mute.update_property(&[
             gtk::accessible::Property::Label("Mute microphone"),
@@ -1360,7 +1450,7 @@ impl CallWindow {
         window.set_content(Some(&content));
 
         on_click(&accept, &coordinator, |c| c.accept());
-        on_click(&decline, &coordinator, |c| c.discard(false));
+        on_click(&decline, &coordinator, |c| c.decline());
         on_click(&end, &coordinator, |c| c.discard(false));
         on_click(&mute, &coordinator, |c| c.toggle_mute());
         on_click(&camera, &coordinator, |c| c.toggle_camera());
@@ -1422,6 +1512,9 @@ impl CallWindow {
                 let Some(coordinator) = coordinator.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
+                if coordinator.answer_key(key, state) {
+                    return glib::Propagation::Stop;
+                }
                 if is_mute_shortcut(key, state) {
                     coordinator.toggle_mute();
                     return glib::Propagation::Stop;
@@ -1599,6 +1692,19 @@ fn present_encryption_emoji(
 pub(crate) fn is_mute_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
     let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
     matches!(key, gtk::gdk::Key::m | gtk::gdk::Key::M) && state.contains(modifiers)
+}
+
+/// Ctrl+Shift+A: answer the call that is ringing. The same key is Attach in
+/// an open conversation; [`Coordinator::answer_key`] decides which it is.
+pub(crate) fn is_answer_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+    matches!(key, gtk::gdk::Key::a | gtk::gdk::Key::A) && state.contains(modifiers)
+}
+
+/// Ctrl+Shift+D: decline the call that is ringing.
+pub(crate) fn is_decline_shortcut(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+    let modifiers = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+    matches!(key, gtk::gdk::Key::d | gtk::gdk::Key::D) && state.contains(modifiers)
 }
 
 /// Ctrl+Shift+C: the way back to the call window from the conversation.
@@ -1850,6 +1956,25 @@ mod tests {
         ));
         assert!(!is_call_window_shortcut(gtk::gdk::Key::m, both));
         assert!(!is_mute_shortcut(gtk::gdk::Key::c, both));
+    }
+
+    /// Shift turns the letter's keyval upper case, so both spellings count;
+    /// Control alone is not the shortcut, and the two never answer for each
+    /// other.
+    #[test]
+    fn answer_and_decline_need_control_and_shift() {
+        let both = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK;
+        for key in [gtk::gdk::Key::a, gtk::gdk::Key::A] {
+            assert!(is_answer_shortcut(key, both));
+            assert!(!is_decline_shortcut(key, both));
+        }
+        for key in [gtk::gdk::Key::d, gtk::gdk::Key::D] {
+            assert!(is_decline_shortcut(key, both));
+            assert!(!is_answer_shortcut(key, both));
+        }
+        let control = gtk::gdk::ModifierType::CONTROL_MASK;
+        assert!(!is_answer_shortcut(gtk::gdk::Key::a, control));
+        assert!(!is_decline_shortcut(gtk::gdk::Key::d, control));
     }
 
     #[test]

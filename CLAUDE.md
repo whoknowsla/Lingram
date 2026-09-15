@@ -225,7 +225,11 @@ that fall out, all in `app.rs`:
 **A call is a window, not a mode.** The call window is never modal, so
 messaging during a call is ordinary use. Escape there returns to Lingram
 (bubble phase, so an open combobox or participant menu still owns Escape) and
-says the call continues; Ctrl+Shift+C returns to the call. While either
+says the call continues; Ctrl+Shift+C returns to the call. While an incoming
+call rings, Ctrl+Shift+A answers and Ctrl+Shift+D declines from the main,
+conversation or call window — `tg_core::call::awaits_answer` is the exact
+gate, because Ctrl+Shift+A is Attach the rest of the time and the call's
+window-level capture handler would otherwise take it away. While either
 coordinator holds a call, `tg_core::call::call_controls` removes the header's
 voice and video controls — hidden, not disabled, so they cost no tab stop.
 

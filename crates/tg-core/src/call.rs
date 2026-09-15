@@ -14,7 +14,7 @@
 //! No GTK, no TDLib round trip: everything here is decided from state the
 //! store already holds, so the header can be rebuilt on every call event.
 
-use crate::types::{ChatKind, UserId, UserKind};
+use crate::types::{CallState, ChatKind, UserId, UserKind};
 
 /// The two private-call controls of a conversation header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +68,22 @@ pub fn call_controls(
         Some(UserKind::Regular) => CallControls::both(),
         _ => CallControls::default(),
     }
+}
+
+/// Whether a private call is still waiting for this user's answer — the only
+/// time the answer and decline shortcuts may act on it.
+///
+/// Those keys work from every Lingram window, and Ctrl+Shift+A is also Attach
+/// in an open conversation, so the gate has to be exact: while it holds, the
+/// call takes the keys; otherwise they mean what they always meant.
+///
+/// * An outgoing call is not this user's to answer.
+/// * `answered` — Accept or Decline was already chosen here. TDLib's update
+///   is still in flight, so the call still reads as pending, and a second
+///   press would send `acceptCall` twice, or accept a call just declined.
+/// * Anything past `Pending` has been settled already.
+pub fn awaits_answer(is_outgoing: bool, answered: bool, state: &CallState) -> bool {
+    !is_outgoing && !answered && matches!(state, CallState::Pending { .. })
 }
 
 /// What the other side of a one-to-one call just did to one of its streams.
@@ -153,6 +169,50 @@ mod tests {
     #[test]
     fn an_unknown_user_gets_no_controls() {
         assert!(!call_controls(&private(), ME, None, false).any());
+    }
+
+    fn ringing() -> CallState {
+        CallState::Pending {
+            is_created: true,
+            is_received: true,
+        }
+    }
+
+    #[test]
+    fn a_ringing_incoming_call_awaits_an_answer() {
+        assert!(awaits_answer(false, false, &ringing()));
+    }
+
+    /// Ctrl+Shift+A is Attach whenever it is not answering. An outgoing call
+    /// ringing on the other end must leave it alone.
+    #[test]
+    fn an_outgoing_call_is_not_ours_to_answer() {
+        assert!(!awaits_answer(true, false, &ringing()));
+    }
+
+    /// Between the key and TDLib's update the call still reads as pending;
+    /// a second press must not accept it again, or accept a declined call.
+    #[test]
+    fn a_call_answered_here_takes_no_second_answer() {
+        assert!(!awaits_answer(false, true, &ringing()));
+    }
+
+    #[test]
+    fn a_settled_call_takes_no_answer() {
+        let settled = [
+            CallState::ExchangingKeys,
+            CallState::HangingUp,
+            CallState::Discarded {
+                reason: crate::types::CallDiscardReason::Declined,
+            },
+            CallState::Error {
+                code: 400,
+                message: String::new(),
+            },
+        ];
+        for state in settled {
+            assert!(!awaits_answer(false, false, &state), "{state:?}");
+        }
     }
 
     #[test]

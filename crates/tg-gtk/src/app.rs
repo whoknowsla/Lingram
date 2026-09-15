@@ -14,7 +14,8 @@
 //! actions belong to the surface (`nav.*` action group, Escape, Ctrl+1/2,
 //! Ctrl+F) because a window-level controller from a hidden account would keep
 //! firing. Only what is genuinely global — the account switcher, Add Account,
-//! close and activation — is on the window.
+//! close, activation and the private-call keys, which ask every account — is
+//! on the window.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -121,6 +122,7 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
 
     install_account_actions(&shell);
     install_notification_action(&shell);
+    install_call_keys(&shell, &window);
     notifications::probe_body_format();
     shell.sync_notification_watchers();
 
@@ -305,6 +307,43 @@ fn install_account_actions(shell: &Rc<Shell>) {
         }
     });
     shell.window.add_action(&add);
+}
+
+/// The private-call keys — answer, decline, mute, back to the call — in one
+/// of Lingram's own windows.
+///
+/// Asked of every account's coordinator, not only the one on screen: a call
+/// rings on the account it was made to, and the user answers it from
+/// wherever they are. Captured at the window, so a ringing call's
+/// Ctrl+Shift+A is seen before the conversation's Attach below it.
+fn install_call_keys(shell: &Rc<Shell>, window: &impl IsA<gtk::Widget>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let shell = Rc::downgrade(shell);
+    keys.connect_key_pressed(move |_, key, _, state| {
+        let Some(shell) = shell.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        // Collected first, so nothing a call does runs with the surfaces
+        // borrowed; in account order, so two accounts in calls at once
+        // resolve the same way every time.
+        let mut coordinators: Vec<(u32, Rc<calls::Coordinator>)> = shell
+            .views
+            .borrow()
+            .iter()
+            .map(|(id, view)| (*id, Rc::clone(&view.call_coordinator)))
+            .collect();
+        coordinators.sort_by_key(|(id, _)| *id);
+        if coordinators
+            .iter()
+            .any(|(_, coordinator)| coordinator.handle_shell_key(key, state))
+        {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.as_ref().add_controller(keys);
 }
 
 /// Activation target carried by every desktop notification. It includes the
@@ -820,6 +859,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // Announcements have to be able to come from it too, or everything the
     // conversation says would be emitted in the window the user just left.
     announcer.add_root(&conversation_window);
+    // A call can ring while the user is in here, and a controller on the
+    // shell window never sees a key pressed in another window.
+    install_call_keys(shell, &conversation_window);
     let host = Rc::new(Cell::new(ConversationHost::Inline));
 
     let place_conversation: Rc<dyn Fn(ConversationHost)> = Rc::new({
