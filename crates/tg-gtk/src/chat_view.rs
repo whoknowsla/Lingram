@@ -5426,6 +5426,9 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 .and_then(|row| parse_message_key(&row.widget_name()))
                 .and_then(|id| inner.loader.borrow().window.get_message(id).cloned());
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            let control_or_alt = state.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
+            );
             // The list's own keys first. None of them can be given to a
             // shortcut (`tg_core::shortcuts::accepts`), so the order here
             // decides nothing.
@@ -5433,8 +5436,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
                     // Reactions belong to the row they were opened from;
                     // ordinary arrow reading hides that auxiliary region.
+                    // Not a return: an arrow held with Control or Alt may
+                    // be a shortcut, and a plain one finds none below and is
+                    // left to the list.
                     clear_reaction_list(&inner);
-                    return glib::Propagation::Proceed;
                 }
                 Key::space | Key::KP_Space => {
                     let Some(message) = message else {
@@ -5450,7 +5455,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     }
                     return glib::Propagation::Stop;
                 }
-                Key::Left | Key::KP_Left | Key::Right | Key::KP_Right if shift => {
+                // Shift alone: with Control or Alt the arrow may be a shortcut.
+                Key::Left | Key::KP_Left | Key::Right | Key::KP_Right
+                    if shift && !control_or_alt =>
+                {
                     step_voice_speed(&inner, matches!(key, Key::Right | Key::KP_Right));
                     return glib::Propagation::Stop;
                 }
