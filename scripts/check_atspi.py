@@ -172,6 +172,9 @@ def assert_tree(root) -> None:
         "Attach",
         "Emoji picker",
         "Message",
+        "Shortcut categories",
+        "Reset all shortcuts",
+        "Message history shortcuts",
     ]
     missing = [name for name in required if name not in by_name]
     if missing:
@@ -191,6 +194,10 @@ def assert_tree(root) -> None:
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
+        "General, 4 shortcuts",
+        "Message history, 10 shortcuts",
+        "Reply: R",
+        "Copy text: Control C",
     ]
     duplicates = {name: len(by_name.get(name, [])) for name in row_names}
     if any(count != 1 for count in duplicates.values()):
@@ -213,7 +220,7 @@ def assert_tree(root) -> None:
     if not any("valid card number" in status_text(node) for node in statuses):
         raise AssertionError("card validation problem is not exposed as a live status")
 
-    for name in ("Chat list", "Message history", "Poll answers"):
+    for name in ("Chat list", "Message history", "Poll answers", "Shortcut categories"):
         description = by_name[name][0].get_description() or ""
         if "Tab" not in description:
             raise AssertionError(f"{name} does not expose its one-tab-stop instruction")

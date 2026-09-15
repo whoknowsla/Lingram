@@ -33,7 +33,9 @@ pub enum Class {
     Chatter,
     /// Where the keyboard just moved, when the screen reader cannot work it
     /// out for itself — a list driven from a widget that keeps focus, such as
-    /// the composer's `/` command completion.
+    /// the composer's `/` command completion, or the shortcut editor, where
+    /// the keys land in a window with nothing focused and the chord they made
+    /// is only ever heard.
     ///
     /// Exempt from every gate on purpose. Rate-limiting it would swallow
     /// items during fast arrowing, de-duplicating it would silence a return

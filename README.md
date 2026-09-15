@@ -53,6 +53,11 @@ them; QR links are refreshed in place and remain selectable and copyable.
 
 ## Keyboard map (chat surface)
 
+The keys below are the defaults. Those that start, search, attach, act on a
+message or answer a call can be changed in **Settings > Keyboard shortcuts**
+(see below); the navigation keys — arrows, Tab, Enter, Space, Escape, the
+Menu key — cannot.
+
 | Key | Context | Action |
 |---|---|---|
 | Ctrl+1 / Ctrl+2 | anywhere | switch to the Chats or Settings tab |
@@ -99,6 +104,34 @@ them; QR links are refreshed in place and remain selectable and copyable.
 
 Escape unwinds the selection first, then the reply/edit header, then the
 jump-back stack, then the conversation.
+
+### Changing a shortcut
+
+**Settings > Keyboard shortcuts** lists four categories — General,
+Conversation, Message history and Calls — each with how many shortcuts it
+holds and how many you changed. Enter opens one; each row says the command,
+its key, and its default when yours differs. Enter on a row opens the
+editor, which says it is waiting:
+
+- Press the new combination. It is said once; Enter saves it and returns you
+  to the list.
+- Press Enter before anything else to put that shortcut back to its default.
+- Escape leaves it unchanged.
+- A key that cannot be a shortcut is ignored without a word: a modifier on
+  its own, Space, Backspace, Tab, Escape, Enter on its own, the arrow keys
+  and the Menu key. Outside the message history a shortcut also needs
+  Control or Alt, or a function key, so it can never take a key you type —
+  and the keys a text field uses (Control A, C, V, X, Z, Y, Control Shift U)
+  are refused there too. In the message history, where nothing is typed,
+  plain letters are fine: that is why Reply can be `r`.
+- If another command already has the combination, the editor says so before
+  you confirm, and that command is left without a shortcut. A call's key may
+  share a combination with an everyday one — the call's wins only while there
+  is a call, as Ctrl+Shift+A answers a ringing call and attaches otherwise.
+
+**Reset all shortcuts**, below the categories, asks first and then puts
+every shortcut back to its default. The menus, the button descriptions and
+the history's own key description follow whatever you choose.
 
 Lingram starts on the Chats tab with focus in the chat list. Until a chat is
 chosen, the conversation page is absent: there is no empty history, composer,

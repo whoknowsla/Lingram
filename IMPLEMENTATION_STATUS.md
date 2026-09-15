@@ -45,6 +45,7 @@ ADRs); divergences are listed at the bottom.
 | Tabs (Chats / Settings) as a real AT-SPI tab list, Ctrl+1 / Ctrl+2 | Done | `tg-gtk/src/app.rs` |
 | Chats shell starts list-only; conversation page attaches on open and detaches on close; navigation menu opens Main/Archive/Saved Messages | Done + idle-shell live AT-SPI verification | `tg-gtk/src/app.rs`, `session.saved_messages_chat_id` |
 | Settings as a category list that opens each category as its own page (back button, Escape, Alt+Left), loaded from TDLib or the device list on every open | Done | `tg-gtk/src/settings/mod.rs` |
+| Keyboard shortcuts: Settings > Keyboard shortcuts lists four categories and their shortcuts; a capture editor that ignores refused keys in silence, says a chord once, confirms with Enter, restores the default on Enter alone and cancels on Escape; taken keys named before confirming; Reset all with a confirmation; every changeable handler, description and menu accelerator reads the live keymap | Implemented + Orca/keyboard pass required | `tg-core/src/shortcuts.rs`, `tg-summary/src/shortcuts.rs`, `tg-gtk/src/{keymap,prefs}.rs`, `tg-gtk/src/settings/shortcuts.rs` |
 | Multi-account: up to 4 accounts, one TDLib client each, registry on disk, radio account list + Add Account in the navigation menu, sign-out removes the account | Implemented + Orca/second-account pass required | `tg-core/src/accounts.rs`, `tg-gtk/src/accounts.rs`, `app.rs`, `auth.rs` |
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
@@ -2134,7 +2135,8 @@ file log verbosity 1, stderr not redirected).
     declined. Outside that window the keys fall through to whatever they
     meant before.
 
-    The handlers capture at the window, which is what gives the call
+    Both keys are changeable (invariant 96); the gate is the same whatever
+    they are. The handlers capture at the window, which is what gives the call
     priority over Attach on the conversation root below it. They are on the
     call window itself and, through the shell (`app::install_call_keys`), on
     the main window and split view's conversation window — the latter had no
@@ -2146,6 +2148,70 @@ file log verbosity 1, stderr not redirected).
     line changing is not something the user can hear. Accepting also moves
     the call window's focus from the button being hidden to Mute, or focus
     would be left on a control that no longer exists.
+
+96. **A changeable shortcut is read from the keymap at the moment of the key
+    press, and named only by `tg-summary` from that keymap.** The table is
+    `tg_core::shortcuts` — twenty-three commands in four categories, each with
+    a default, a *place* (the main window, the call window, the video-chat
+    window) and a *layer* (always, or during a call) — and the user's changes
+    are `AppSettings::shortcuts`, only the differences, keyed by a stable
+    command id. `Prefs::keymap` caches the resolved table and rebuilds it only
+    when a shortcut changes; every handler converts its event with
+    `keymap::chord_of`, which goes through `gdk_key_event_get_match` — GTK's
+    own accelerator reading — so a chord captured in Settings and the same
+    chord pressed later compare equal (Shift carried as a modifier, a letter
+    folded to lower case, the keypad folded onto the keys it duplicates).
+    Nothing else in the GTK layer names a key the user can change: the
+    history list's description, the record, attach, emoji and call buttons,
+    the comments hint, the failed-send footer, the message menu's
+    accelerators and the "call still running" announcement are all built from
+    the keymap, and the conversation rewrites its descriptions whenever a
+    preference changes. A description that still said "Control R" after
+    recording moved would be a control that lies. The navigation keys —
+    arrows, Tab, Enter, Space, Escape, Page Up/Down, the Menu key, the
+    players' arrow map — stay fixed: they are what the roles promise.
+
+97. **A key that would break typing or moving cannot be a shortcut, and a
+    key that is taken is taken — and said.** `shortcuts::accepts` refuses a
+    modifier alone, Space, Backspace, Tab, Escape, Insert (the screen
+    reader's modifier), the Menu key, Shift+F10 and a bare Enter everywhere.
+    Anywhere a text field may have focus — every command outside the message
+    history — a shortcut also needs Control or Alt or a function key
+    (Unigram's `TryGetShortcut` rule), and may not be a caret key, Enter,
+    Delete, or a text field's own Control key (select all, copy, paste, cut,
+    undo, redo, Control Shift U for Unicode entry, Control period and
+    semicolon for GTK's emoji chooser). The history is a list where nothing
+    is typed, so plain keys stay allowed there; only its cursor keys need
+    Control or Alt. Super never counts: the window manager owns it.
+
+    Assigning a chord another command holds moves it and leaves that command
+    with none, Unigram's `Update` rule; `Overrides::assign` returns who lost
+    it, the editor names them *before* Enter, and the loss is announced after.
+    "Holds" means the same layer within reach. Everything in the main window
+    is one place — the handlers nest, and a window-level capture sees a key
+    before the history list below it — so Reply on Control K would take
+    Search chats' key rather than silently never fire. Call commands are a
+    layer of their own: they may share a chord with an everyday command and
+    win while there is a call (invariant 95's Ctrl+Shift+A, on purpose), and
+    the editor says so instead of refusing. Resolution gives the user's own
+    choices first claim, so a later version's new default can never take a
+    chord the user already moved.
+
+98. **The shortcut editor is a window, because it is a mode.** While it is
+    open every key is the editor's — Tab and Enter included, so its buttons
+    are for the pointer and never take focus — and a separate window is what
+    tells the screen reader the mode began and ended; nothing behind it can
+    react to a key meant for it. The rules are `shortcuts::Capture`: a
+    refused key is ignored without a word (the prompt states the rule once,
+    because nothing will afterwards); a chord is said exactly once, a key
+    repeat being the same chord; Enter confirms it, or with nothing held
+    restores the default; Escape cancels. The prompt and the chord go out as
+    `Class::Navigation`, which no gate may drop, and the prompt waits for the
+    window to become active, or the window's own arrival is spoken over it.
+    The chord label is deliberately not a `Status`: a live region changing
+    with the chord would say it a second time. Leaving the editor puts focus
+    back on the row it came from, which by then reads the key in force, and
+    leaving a category page lands on the category's row.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

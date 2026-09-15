@@ -211,6 +211,25 @@ fn build(app: &adw::Application) {
     root.append(&sidebar);
     root.append(&conversation);
 
+    // Settings > Keyboard shortcuts from the real builder: the category list
+    // on one view and the message-history page on another, so both kinds of
+    // row are in the tree at once. The preferences come from a directory
+    // that is only ever read, so the fixture sees the defaults and writes
+    // nothing.
+    let shortcuts_env = crate::settings::ShortcutsEnv {
+        prefs: crate::prefs::Prefs::load(std::env::temp_dir().join("lingram-atspi-fixture")),
+        announcer: crate::announcer::Announcer::new(&window),
+        window: window.clone().upcast(),
+    };
+    let shortcut_pages = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    shortcut_pages.set_size_request(320, -1);
+    for open in [None, Some(tg_core::shortcuts::Category::History)] {
+        let view = crate::settings::shortcuts_fixture(&shortcuts_env, open);
+        view.set_vexpand(true);
+        shortcut_pages.append(&view);
+    }
+    root.append(&shortcut_pages);
+
     // Account surfaces remain parented in production and GtkStack maps only
     // the active one. Keep a named focusable control on an inactive fixture
     // surface so the AT-SPI check proves it does not leak into the tree.

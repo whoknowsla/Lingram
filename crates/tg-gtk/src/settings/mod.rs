@@ -29,6 +29,9 @@ mod dialogs;
 mod local;
 mod notifications;
 mod privacy;
+mod shortcuts;
+
+pub(crate) use shortcuts::Env as ShortcutsEnv;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -110,6 +113,10 @@ pub fn build(
         syncing: Cell::new(false),
     });
 
+    // Made first, because Keyboard shortcuts puts pages of its own on it: a
+    // category of categories, each one a page deeper.
+    let view = adw::NavigationView::new();
+
     let categories = [
         account::build(&ctx),
         notifications::build(&ctx),
@@ -120,10 +127,16 @@ pub fn build(
         devices::build(&ctx),
         local::appearance(&ctx),
         local::accessibility(&ctx),
+        shortcuts::build(
+            &shortcuts::Env {
+                prefs: ctx.prefs.clone(),
+                announcer: ctx.announcer.clone(),
+                window: ctx.window.clone(),
+            },
+            &view,
+        ),
         local::about(),
     ];
-
-    let view = adw::NavigationView::new();
 
     // -- The list of categories -------------------------------------------
     let list = gtk::ListBox::builder()
@@ -316,9 +329,12 @@ impl Category {
         column.set_margin_end(12);
         column.append(&self.group);
 
+        // Not a stop of its own: every category page holds focusable rows,
+        // and an unnamed scroll pane before them is a Tab that says nothing.
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&column)
+            .focusable(false)
             .vexpand(true)
             .build();
         adw::NavigationPage::builder()
@@ -513,11 +529,41 @@ pub(crate) fn run(
 
 /// Confirms a destructive action before it happens.
 pub(crate) async fn confirm(ctx: &Rc<Ctx>, heading: &str, body: &str, action: &str) -> bool {
+    confirm_in(&ctx.window, heading, body, action).await
+}
+
+/// The same question over a given window, for a page that has no account.
+pub(crate) async fn confirm_in(
+    window: &gtk::Window,
+    heading: &str,
+    body: &str,
+    action: &str,
+) -> bool {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("go", action);
     dialog.set_response_appearance("go", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
-    dialog.choose_future(Some(&ctx.window)).await == "go"
+    dialog.choose_future(Some(window)).await == "go"
+}
+
+/// The Keyboard shortcuts page as the accessibility fixture shows it: the
+/// real builder on a view of its own, at the category list, or a page deeper
+/// when `open` names a category.
+pub(crate) fn shortcuts_fixture(
+    env: &shortcuts::Env,
+    open: Option<tg_core::shortcuts::Category>,
+) -> adw::NavigationView {
+    let view = adw::NavigationView::builder()
+        .animate_transitions(false)
+        .build();
+    let category = shortcuts::build(env, &view);
+    let page = category.page();
+    view.add(&page);
+    view.replace(&[page]);
+    if let Some(open) = open {
+        view.push_by_tag(&shortcuts::page_tag(open));
+    }
+    view
 }

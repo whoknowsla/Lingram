@@ -226,9 +226,9 @@ that fall out, all in `app.rs`:
 messaging during a call is ordinary use. Escape there returns to Lingram
 (bubble phase, so an open combobox or participant menu still owns Escape) and
 says the call continues; Ctrl+Shift+C returns to the call. While an incoming
-call rings, Ctrl+Shift+A answers and Ctrl+Shift+D declines from the main,
-conversation or call window — `tg_core::call::awaits_answer` is the exact
-gate, because Ctrl+Shift+A is Attach the rest of the time and the call's
+call rings, Answer (Ctrl+Shift+A) and Decline (Ctrl+Shift+D) work from the
+main, conversation or call window — `tg_core::call::awaits_answer` is the
+exact gate, because Ctrl+Shift+A is Attach the rest of the time and the call's
 window-level capture handler would otherwise take it away. While either
 coordinator holds a call, `tg_core::call::call_controls` removes the header's
 voice and video controls — hidden, not disabled, so they cost no tab stop.
@@ -258,6 +258,42 @@ notification, stale items are cleared through TDLib, and activation carries
 account/chat/message ids. The active visible chat is suppressed; background
 accounts are not. Secret and preview-disabled notifications use generic text.
 
+**Keyboard shortcuts are a table, not key constants.** Every changeable
+shortcut is a `tg_core::shortcuts::Command` with a default `Chord`; the user's
+changes are `AppSettings::shortcuts` (only the differences, keyed by the
+command's stable id), resolved into a `Keymap` that `Prefs::keymap` caches.
+A handler turns its key press into a chord with `keymap::chord_of` — through
+`gdk_key_event_get_match`, so capture and match read the same physical chord
+the same way — and asks the keymap *at the moment of the key*, so a change
+needs no rebuilding. Four rules:
+
+- **Nothing names a changeable key but `tg-summary`, from the keymap.** The
+  history's description, the record, attach and emoji buttons, the call
+  buttons, the comments hint, the failed-send footer, the menu accelerators
+  (`MessageAction::accelerator`) and the "call still running" announcement
+  are all built from it, and the conversation rewrites its descriptions on
+  every preference change (`chat_view::describe_shortcuts`).
+- **A key that would break typing or moving is refused**
+  (`shortcuts::accepts`): modifiers alone, Space, Backspace, Tab, Escape,
+  Insert, the Menu key and Shift+F10 everywhere; anywhere a text field may
+  have focus, anything without Control or Alt (a function key excepted),
+  the caret keys, Enter, Delete and a text field's own Control keys. The
+  history is a list, so plain keys are allowed there.
+- **A key that is taken is taken, and said.** Unigram's rule
+  (`ShortcutsService.Update`): assigning moves the chord and leaves its
+  holder with none (`Overrides::assign` returns who lost it). "Taken" means
+  the same *layer* within reach — everything in the main window is one
+  place, because the handlers nest and a window-level capture sees a key
+  first. Call commands are their own layer: they may share a chord with an
+  everyday one, and win while there is a call.
+- **The editor is a window, because it is a mode**
+  (`settings/shortcuts.rs`): every key is its own, including Tab and Enter;
+  its buttons are for the pointer and never take focus. The state machine is
+  `shortcuts::Capture` — a refused key is ignored in silence, a chord is said
+  once (`Class::Navigation`), Enter confirms it or, with nothing held,
+  restores the default, Escape cancels. The prompt waits for the window to
+  become active, or it is spoken over and lost under the window's arrival.
+
 **Settings** split by ownership: `tg-core/src/settings.rs` is *this client's*
 preferences (persisted JSON, `~/.local/share/lingram/settings.json`);
 `tg-core/src/account.rs` is *server* state TDLib owns. Account values are read
@@ -265,12 +301,14 @@ back from TDLib every time a category is opened and written straight through —
 never cached and assumed, because another device can change them.
 `tg-gtk/src/prefs.rs` broadcasts local preference changes so they apply live.
 
-The Settings tab is an `adw::NavigationView`: a list of ten category rows,
+The Settings tab is an `adw::NavigationView`: a list of eleven category rows,
 each pushing its own page. `settings::Category` owns both the row and the
 page; `settings::on_open` registers the reload that runs on every visit. The
 shell gives the Settings tab first refusal on Escape (`Settings::go_back`),
 because otherwise Escape there would reach the chat-surface ladder and close a
-conversation on the other tab.
+conversation on the other tab. Keyboard shortcuts is a category of categories:
+its shortcut lists are pages pushed onto the same view, so Escape pops one
+level at a time and lands back on the row the page was opened from.
 
 The Chats tab's `adw::NavigationSplitView` starts with no content page. The
 conversation `NavigationPage` is attached only when a chat is opened and is

@@ -1,0 +1,456 @@
+//! Settings > Keyboard shortcuts: a list of the shortcut categories, a page
+//! per category listing its shortcuts, and the editor that captures a new
+//! one.
+//!
+//! The editor is a window of its own because it is a mode: while it is open
+//! every key belongs to it, Tab and Enter included, and a separate window is
+//! the one container that says so — the screen reader hears it open and
+//! close, and nothing behind it can react to a key meant for it. Its rules
+//! are `tg_core::shortcuts::Capture`: a modifier on its own or a key the
+//! command may not have is ignored in silence; a chord is said once; Enter
+//! confirms it, or restores the default when nothing is held; Escape leaves
+//! everything as it was. Every sentence is `tg-summary`'s.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use tg_core::shortcuts::{Capture, CaptureStep, Category as ShortcutCategory, Command, Keymap};
+
+use super::{category, Category};
+use crate::announcer::{Announcer, Class};
+use crate::focus;
+use crate::prefs::Prefs;
+use crate::widgets::{append_labelled_row, append_narration_row, dialog_content, page_shell};
+
+/// What these pages need. None of it belongs to an account — shortcuts are
+/// the application's — which is also what lets the accessibility fixture
+/// build the real pages without one.
+#[derive(Clone)]
+pub(crate) struct Env {
+    pub prefs: Prefs,
+    pub announcer: Announcer,
+    /// The window the editor and the Reset all question open over.
+    pub window: gtk::Window,
+}
+
+/// One command's row, kept so a change can be written into it in place: a
+/// list rebuilt under the reading cursor loses the user's place in it.
+struct CommandRow {
+    command: Command,
+    row: gtk::ListBoxRow,
+}
+
+pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
+    let env = &Rc::new(env.clone());
+    let page = category(
+        "Keyboard shortcuts",
+        "Change the keys for search, attaching, message actions and calls",
+    );
+
+    let categories = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    categories.update_property(&[
+        gtk::accessible::Property::Label("Shortcut categories"),
+        gtk::accessible::Property::Description(
+            "Up and Down move between categories, Enter opens one, Tab reaches Reset all \
+             shortcuts",
+        ),
+    ]);
+    focus::ignore_horizontal_arrows(&categories);
+
+    let mut category_rows = Vec::new();
+    let mut command_rows = Vec::new();
+    for shortcut_category in ShortcutCategory::ALL {
+        let row = append_narration_row(&categories, "");
+        row.update_property(&[gtk::accessible::Property::Description(
+            "Enter opens this category",
+        )]);
+        let (sub_page, rows) = category_page(env, shortcut_category);
+        view.add(&sub_page);
+        // Back from a category lands on the row it was opened from.
+        sub_page.connect_hidden({
+            let row = row.clone();
+            move |_| {
+                row.grab_focus();
+            }
+        });
+        category_rows.push((shortcut_category, row));
+        command_rows.extend(rows);
+    }
+    {
+        let view = view.clone();
+        categories.connect_row_activated(move |_, row| {
+            let Some(shortcut_category) = ShortcutCategory::ALL.get(row.index() as usize) else {
+                return;
+            };
+            view.push_by_tag(&page_tag(*shortcut_category));
+        });
+    }
+
+    let reset_all = gtk::Button::builder()
+        .label("Reset all shortcuts")
+        .halign(gtk::Align::Start)
+        .margin_top(12)
+        .build();
+    reset_all.update_property(&[gtk::accessible::Property::Description(
+        "Puts every keyboard shortcut back to its default",
+    )]);
+    reset_all.add_css_class("destructive-action");
+    reset_all.connect_clicked({
+        let env = Rc::clone(env);
+        move |_| reset_everything(&env)
+    });
+
+    // The list is one Tab stop: Tab leaves it for Reset all, whichever row
+    // the reading cursor is on, and Shift+Tab from the button comes back.
+    focus::make_single_tab_stop(
+        &categories,
+        {
+            let reset_all = reset_all.clone();
+            move || Some(reset_all.clone().upcast())
+        },
+        || None,
+    );
+    focus::make_single_tab_stop(&reset_all, || None, {
+        let categories = categories.clone();
+        move || Some(focus::list_focus_widget(&categories))
+    });
+
+    page.add_row(&categories);
+    page.add_row(&reset_all);
+
+    // Written from the keymap now and after every change, wherever it came
+    // from: this editor, Reset all, or another account's Settings page.
+    env.prefs.connect_changed({
+        let keymap_of = env.prefs.clone();
+        move |_| {
+            let keymap = keymap_of.keymap();
+            for (shortcut_category, row) in &category_rows {
+                let label = tg_summary::shortcut_category_row_label(&keymap, *shortcut_category);
+                set_row_text(row, &label, &label);
+            }
+            for command_row in &command_rows {
+                describe_command_row(&keymap, command_row);
+            }
+        }
+    });
+    page
+}
+
+pub(super) fn page_tag(shortcut_category: ShortcutCategory) -> String {
+    format!("shortcuts-{}", shortcut_category.id())
+}
+
+/// One category's page: its shortcuts, one row each. Enter on a row opens the
+/// editor.
+fn category_page(
+    env: &Rc<Env>,
+    shortcut_category: ShortcutCategory,
+) -> (adw::NavigationPage, Vec<Rc<CommandRow>>) {
+    let name = tg_summary::shortcut_category_label(shortcut_category);
+    let title = format!("{name} shortcuts");
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label(&title),
+        gtk::accessible::Property::Description(
+            "Up and Down move between shortcuts, Enter changes the focused one, Escape goes \
+             back",
+        ),
+    ]);
+    focus::ignore_horizontal_arrows(&list);
+
+    let rows: Vec<Rc<CommandRow>> = shortcut_category
+        .commands()
+        .into_iter()
+        .map(|command| {
+            let row = append_labelled_row(&list, "", "", true);
+            row.update_property(&[gtk::accessible::Property::Description(
+                "Enter changes this shortcut",
+            )]);
+            Rc::new(CommandRow { command, row })
+        })
+        .collect();
+    {
+        let env = Rc::clone(env);
+        let rows = rows.clone();
+        // One editor at a time: a held Enter repeats before the first editor
+        // has taken the keyboard, and would open a second one behind it.
+        let editing = Rc::new(Cell::new(false));
+        list.connect_row_activated(move |_, activated| {
+            if editing.get() {
+                return;
+            }
+            if let Some(command_row) = rows.iter().find(|row| &row.row == activated) {
+                editing.set(true);
+                edit(&env, command_row, &editing);
+            }
+        });
+    }
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.set_margin_top(12);
+    column.set_margin_bottom(12);
+    column.set_margin_start(12);
+    column.set_margin_end(12);
+    column.append(&list);
+    // Not a stop of its own: the rows are, and an unnamed scroll pane
+    // between the header and the list is a Tab that says nothing.
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&column)
+        .focusable(false)
+        .vexpand(true)
+        .build();
+    let page = adw::NavigationPage::builder()
+        .child(&page_shell(&scroller, &title))
+        .title(&title)
+        .tag(page_tag(shortcut_category))
+        .build();
+    (page, rows)
+}
+
+fn describe_command_row(keymap: &Keymap, command_row: &CommandRow) {
+    let command = command_row.command;
+    let visible = format!(
+        "{}: {}",
+        tg_summary::shortcut_command_label(command),
+        tg_summary::shortcut_row_value(keymap, command)
+    );
+    let narration = tg_summary::shortcut_row_label(keymap, command);
+    set_row_text(&command_row.row, &visible, &narration);
+}
+
+/// Rewrites a row built by `append_labelled_row`: its accessible name and
+/// the presentation-only label inside it.
+fn set_row_text(row: &gtk::ListBoxRow, visible: &str, narration: &str) {
+    if let Some(label) = row.child().and_downcast::<gtk::Label>() {
+        label.set_label(visible);
+    }
+    row.update_property(&[gtk::accessible::Property::Label(narration)]);
+}
+
+/// Reset all: asks first, because it undoes every change at once, unless
+/// there is nothing to undo — then it only says so.
+fn reset_everything(env: &Rc<Env>) {
+    if !env.prefs.keymap().is_customized() {
+        env.announcer
+            .announce(Class::Info, tg_summary::shortcuts_reset_all_done(false));
+        return;
+    }
+    let env = Rc::clone(env);
+    glib::spawn_future_local(async move {
+        let confirmed = super::confirm_in(
+            &env.window,
+            tg_summary::shortcuts_reset_all_heading(),
+            tg_summary::shortcuts_reset_all_body(),
+            "Reset",
+        )
+        .await;
+        if !confirmed {
+            return;
+        }
+        env.prefs.update(|settings| settings.shortcuts.reset_all());
+        env.announcer
+            .announce(Class::Info, tg_summary::shortcuts_reset_all_done(true));
+    });
+}
+
+/// Opens the editor for one command.
+fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
+    let command = command_row.command;
+    let label = tg_summary::shortcut_command_label(command);
+    let window = gtk::Window::builder()
+        .transient_for(&env.window)
+        .modal(true)
+        .title(format!("New shortcut for {label}"))
+        .default_width(420)
+        .resizable(false)
+        .build();
+
+    let content = dialog_content(12);
+    let heading = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .css_classes(["title-3"])
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    let current = gtk::Label::builder()
+        .label(format!(
+            "Current shortcut: {}",
+            tg_summary::shortcut_row_value(&env.prefs.keymap(), command)
+        ))
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    // Not a Status node on purpose: the chord is announced once, and a live
+    // region changing with it would say it a second time.
+    let held = gtk::Label::builder()
+        .label("Press the new shortcut")
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["title-2"])
+        .build();
+    content.append(&heading);
+    content.append(&current);
+    content.append(&held);
+
+    // For a pointer. None of them takes focus: every key in this window is
+    // the editor's, and a focused button would take Enter and Space from it.
+    let buttons = crate::widgets::button_row();
+    let cancel = pointer_button("Cancel");
+    let restore = pointer_button("Restore default");
+    let save = pointer_button("Save");
+    save.set_sensitive(false);
+    save.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&restore);
+    buttons.append(&save);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+
+    let capture = Rc::new(RefCell::new(Capture::default()));
+    let apply: Rc<dyn Fn(CaptureStep)> = Rc::new({
+        let env = Rc::clone(env);
+        let command_row = Rc::clone(command_row);
+        let window = window.downgrade();
+        let capture = Rc::clone(&capture);
+        let held = held.clone();
+        let save = save.clone();
+        move |step| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            match step {
+                CaptureStep::Ignore => {}
+                CaptureStep::Hold(chord) => {
+                    let keymap = env.prefs.keymap();
+                    held.set_label(&format!(
+                        "New shortcut: {}. Enter saves it.",
+                        tg_summary::chord_visible(&chord)
+                    ));
+                    save.set_sensitive(true);
+                    env.announcer.announce(
+                        Class::Navigation,
+                        &tg_summary::shortcut_held(&keymap, command, &chord),
+                    );
+                    *capture.borrow_mut() = Capture::Holding(chord);
+                }
+                CaptureStep::Confirm(chord) => {
+                    let mut losers = Vec::new();
+                    env.prefs.update(|settings| {
+                        losers = settings
+                            .shortcuts
+                            .assign(command, chord)
+                            .unwrap_or_default();
+                    });
+                    finish(&window, &command_row);
+                    if let Some(taken) = tg_summary::shortcut_taken_from(&losers) {
+                        env.announcer.announce(Class::Info, &taken);
+                    }
+                }
+                CaptureStep::Reset => {
+                    let mut losers = Vec::new();
+                    env.prefs
+                        .update(|settings| losers = settings.shortcuts.reset(command));
+                    finish(&window, &command_row);
+                    env.announcer.announce(
+                        Class::Info,
+                        &tg_summary::shortcut_restored(command, &losers),
+                    );
+                }
+                CaptureStep::Cancel => finish(&window, &command_row),
+            }
+        }
+    });
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let apply = Rc::clone(&apply);
+        let capture = Rc::clone(&capture);
+        move |controller, key, _, state| {
+            let chord = crate::keymap::chord_of(controller, key, state);
+            let step = capture.borrow().step(command, chord.as_ref());
+            apply(step);
+            // Every key is the editor's, refused ones too: Tab must not walk
+            // out of it and Enter must not reach a button.
+            glib::Propagation::Stop
+        }
+    });
+    window.add_controller(keys);
+
+    cancel.connect_clicked({
+        let apply = Rc::clone(&apply);
+        move |_| apply(CaptureStep::Cancel)
+    });
+    restore.connect_clicked({
+        let apply = Rc::clone(&apply);
+        move |_| apply(CaptureStep::Reset)
+    });
+    save.connect_clicked({
+        let apply = Rc::clone(&apply);
+        let capture = Rc::clone(&capture);
+        move |_| {
+            let held = match &*capture.borrow() {
+                Capture::Holding(chord) => Some(chord.clone()),
+                Capture::Waiting => None,
+            };
+            if let Some(chord) = held {
+                apply(CaptureStep::Confirm(chord));
+            }
+        }
+    });
+    window.connect_close_request({
+        let command_row = Rc::clone(command_row);
+        let editing = Rc::clone(editing);
+        move |_| {
+            editing.set(false);
+            command_row.row.grab_focus();
+            glib::Propagation::Proceed
+        }
+    });
+
+    // Announced from this window, which is the one the screen reader is in;
+    // and only once it is active, or the prompt would be spoken over — and
+    // lost under — the window's own arrival.
+    env.announcer.add_root(&window);
+    let prompt = tg_summary::shortcut_capture_prompt(command);
+    let prompted = Rc::new(Cell::new(false));
+    window.connect_is_active_notify({
+        let announcer = env.announcer.clone();
+        let prompted = Rc::clone(&prompted);
+        let prompt = prompt.clone();
+        move |window| {
+            if window.is_active() && !prompted.replace(true) {
+                announcer.announce(Class::Navigation, &prompt);
+            }
+        }
+    });
+    window.present();
+    if window.is_active() && !prompted.replace(true) {
+        env.announcer.announce(Class::Navigation, &prompt);
+    }
+}
+
+/// A button the pointer can use and the keyboard never lands on.
+fn pointer_button(label: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(label)
+        .focusable(false)
+        .focus_on_click(false)
+        .build()
+}
+
+/// Closes the editor and puts focus back on the row it was opened from,
+/// which by now reads the shortcut that is in force.
+fn finish(window: &gtk::Window, command_row: &CommandRow) {
+    window.close();
+    command_row.row.grab_focus();
+}
