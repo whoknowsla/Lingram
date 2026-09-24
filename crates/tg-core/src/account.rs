@@ -222,6 +222,43 @@ impl PrivacyRule {
     }
 }
 
+/// The people a privacy-exception editor offers: every contact, then everyone
+/// the server's list already names who is not one.
+///
+/// A "never allow" list is mostly people who are *not* contacts. An editor
+/// that offered only contacts could not show them, and the whole-vector
+/// `setUserPrivacySettingRules` would then delete them — server-side, on every
+/// device — while announcing that the exceptions were updated.
+pub fn exception_candidates(contacts: &[UserId], current: &[UserId]) -> Vec<UserId> {
+    let mut candidates = Vec::with_capacity(contacts.len() + current.len());
+    for &id in contacts.iter().chain(current) {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    candidates
+}
+
+/// The exception list to write after an edit: what was ticked, plus anyone on
+/// the server's list the editor never offered. Nobody leaves the list except
+/// by being unticked.
+pub fn apply_exception_edit(
+    current: &[UserId],
+    offered: &[UserId],
+    ticked: &[UserId],
+) -> Vec<UserId> {
+    let mut written: Vec<UserId> = Vec::with_capacity(current.len() + ticked.len());
+    for &id in ticked
+        .iter()
+        .chain(current.iter().filter(|id| !offered.contains(id)))
+    {
+        if !written.contains(&id) {
+            written.push(id);
+        }
+    }
+    written
+}
+
 /// A privacy setting in full: the broad answer plus the per-person
 /// exceptions layered over it.
 ///
@@ -844,6 +881,27 @@ impl BlockedSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restricted_non_contact_is_offered_and_survives_an_exception_edit() {
+        let contacts = [1, 2];
+        let current = [2, 9];
+        let offered = exception_candidates(&contacts, &current);
+        assert_eq!(offered, vec![1, 2, 9]);
+        // The user ticks a contact and leaves the non-contact as it was.
+        assert_eq!(
+            apply_exception_edit(&current, &offered, &[1, 9]),
+            vec![1, 9]
+        );
+        // Unticking is the one way off the list.
+        assert_eq!(
+            apply_exception_edit(&current, &offered, &[]),
+            Vec::<UserId>::new()
+        );
+        // Someone the editor never offered is kept whatever was ticked.
+        assert_eq!(apply_exception_edit(&current, &[1, 2], &[1]), vec![1, 9]);
+    }
+
     #[test]
     fn scope_settings_preserve_unknown_fields_on_write() {
         let response = serde_json::json!({

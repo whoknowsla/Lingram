@@ -127,7 +127,12 @@ fn pick(
     }
 }
 
-/// Picks people from the contact list.
+/// Picks people for a privacy exception list: every contact, plus everyone
+/// already on the list who is not one (`account::exception_candidates`).
+/// `on_save` receives the list to write — the ticked people, plus anyone on
+/// `selected` the picker could not offer — so nobody leaves the list except
+/// by being unticked. A failed contact read opens nothing: an editor missing
+/// people would write their removal.
 pub(super) fn pick_users(
     ctx: &Rc<Ctx>,
     title: &'static str,
@@ -136,20 +141,39 @@ pub(super) fn pick_users(
 ) {
     let ctx = Rc::clone(ctx);
     glib::spawn_future_local(async move {
-        let contacts = ctx.session.contacts().await.unwrap_or_default();
-        let entries: Vec<(i64, String)> = contacts
-            .into_iter()
-            .map(|user| {
-                let name = user.full_name();
-                let name = if name.trim().is_empty() {
-                    format!("User {}", user.id)
-                } else {
-                    name
-                };
-                (user.id, name)
-            })
-            .collect();
-        pick(&ctx, title, entries, selected, on_save);
+        let contacts = match ctx.session.contacts().await {
+            Ok(contacts) => contacts,
+            Err(error) => {
+                tracing::warn!(%error, "contacts read failed; exception editor not opened");
+                ctx.announcer.announce(
+                    crate::announcer::Class::Urgent,
+                    "Could not read your contacts, so the exceptions were left as they are",
+                );
+                return;
+            }
+        };
+        let contact_ids: Vec<UserId> = contacts.iter().map(|user| user.id).collect();
+        let offered = tg_core::account::exception_candidates(&contact_ids, &selected);
+        let mut entries: Vec<(i64, String)> = Vec::with_capacity(offered.len());
+        for &id in &offered {
+            let user = match contacts.iter().find(|user| user.id == id) {
+                Some(user) => Some(user.clone()),
+                None => ctx.session.fetch_user(id).await.ok(),
+            };
+            let name = user.map(|user| user.full_name()).unwrap_or_default();
+            let name = if name.trim().is_empty() {
+                format!("User {id}")
+            } else {
+                name
+            };
+            entries.push((id, name));
+        }
+        let previous = selected.clone();
+        pick(&ctx, title, entries, selected, move |ticked| {
+            on_save(tg_core::account::apply_exception_edit(
+                &previous, &offered, &ticked,
+            ));
+        });
     });
 }
 

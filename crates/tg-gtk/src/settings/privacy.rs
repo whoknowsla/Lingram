@@ -9,6 +9,7 @@ use tg_core::account::{BlockedSender, PrivacyRule, PrivacySetting};
 
 use super::dialogs;
 use super::{button_row, category, on_open, run, Ctx, DynamicRows};
+use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -38,11 +39,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 run(&ctx, "Privacy updated", async move {
                     // Read first: the per-person exceptions another device set
                     // must survive a change to the broad answer.
-                    let mut rules = ctx2
-                        .session
-                        .privacy_rules(setting)
-                        .await
-                        .unwrap_or_default();
+                    // A failed read writes nothing: a default written back
+                    // would delete every exception and could loosen the
+                    // answer the server actually holds.
+                    let mut rules = ctx2.session.privacy_rules(setting).await?;
                     rules.base = base;
                     let result = ctx2.session.set_privacy_rules(setting, &rules).await;
                     if result.is_ok() {
@@ -77,7 +77,17 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     let ctx = Rc::clone(&ctx);
                     let combo_row = combo_row.clone();
                     glib::spawn_future_local(async move {
-                        let rules = ctx.session.privacy_rules(setting).await.unwrap_or_default();
+                        let rules = match ctx.session.privacy_rules(setting).await {
+                            Ok(rules) => rules,
+                            Err(error) => {
+                                tracing::warn!(%error, "privacy rules read failed; not editing");
+                                ctx.announcer.announce(
+                                    Class::Urgent,
+                                    "Could not read this setting, so the exceptions were left as they are",
+                                );
+                                return;
+                            }
+                        };
                         let selected = if allow {
                             rules.allowed_users.clone()
                         } else {
