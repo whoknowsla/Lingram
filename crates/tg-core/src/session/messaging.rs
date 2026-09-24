@@ -3,10 +3,10 @@
 use super::*;
 
 impl Session {
-    /// Parses markdown via TDLib `execute` (local, synchronous — the Unigram
-    /// pattern), splits at `message_text_length_max`, and sends one
-    /// `sendMessage` per part; the first part carries the reply header. No
-    /// optimistic UI: TDLib emits the pending message via `updateNewMessage`.
+    /// Sends text this user did not write — a bot's reply-keyboard label, a
+    /// bot command — exactly as it is. Markdown is the *composer's* input
+    /// convention: parsing a bot's label would let the bot put a hidden
+    /// hyperlink into a message sent under this user's name.
     pub async fn send_text(
         &self,
         chat_id: ChatId,
@@ -14,10 +14,15 @@ impl Session {
         reply_to: Option<MessageId>,
         text: &str,
     ) -> TdResult<()> {
-        self.send_formatted_text(chat_id, topic, reply_to, &FormattedText::plain(text))
+        self.send_text_parts(chat_id, topic, reply_to, &FormattedText::plain(text))
             .await
     }
 
+    /// Sends what the user composed: parses markdown via TDLib `execute`
+    /// (local, synchronous — the Unigram pattern), splits at
+    /// `message_text_length_max`, and sends one `sendMessage` per part; the
+    /// first part carries the reply header. No optimistic UI: TDLib emits the
+    /// pending message via `updateNewMessage`.
     pub async fn send_formatted_text(
         &self,
         chat_id: ChatId,
@@ -25,25 +30,20 @@ impl Session {
         reply_to: Option<MessageId>,
         text: &FormattedText,
     ) -> TdResult<()> {
-        let formatted = parse_markdown(text);
+        self.send_text_parts(chat_id, topic, reply_to, &parse_markdown(text))
+            .await
+    }
+
+    async fn send_text_parts(
+        &self,
+        chat_id: ChatId,
+        topic: Option<MessageTopic>,
+        reply_to: Option<MessageId>,
+        formatted: &FormattedText,
+    ) -> TdResult<()> {
         let limit = self.store.message_text_length_max();
-        let parts = crate::composer::split_formatted_text(&formatted, limit);
-        let mut first = true;
-        for part in parts {
-            // Only the first part carries the reply header: the rest are
-            // continuations of the same message, not replies of their own.
-            let request = attachment_request(
-                chat_id,
-                topic,
-                reply_to.filter(|_| first),
-                json!({
-                    "@type": "inputMessageText",
-                    "text": part.to_json(),
-                    "clear_draft": first,
-                }),
-            );
+        for request in text_message_requests(chat_id, topic, reply_to, formatted, limit) {
             self.handle.send_raw(request).await?;
-            first = false;
         }
         Ok(())
     }

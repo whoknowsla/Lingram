@@ -486,6 +486,36 @@ fn attachment_request(
     request
 }
 
+/// One `sendMessage` per `limit`-sized part of `formatted`, sent as it is —
+/// whether markdown was parsed is the caller's decision, not this one's.
+fn text_message_requests(
+    chat_id: ChatId,
+    topic: Option<MessageTopic>,
+    reply_to: Option<MessageId>,
+    formatted: &FormattedText,
+    limit: usize,
+) -> Vec<Value> {
+    crate::composer::split_formatted_text(formatted, limit)
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let first = index == 0;
+            // Only the first part carries the reply header: the rest are
+            // continuations of the same message, not replies of their own.
+            attachment_request(
+                chat_id,
+                topic,
+                reply_to.filter(|_| first),
+                json!({
+                    "@type": "inputMessageText",
+                    "text": part.to_json(),
+                    "clear_draft": first,
+                }),
+            )
+        })
+        .collect()
+}
+
 fn voice_note_request(
     chat_id: ChatId,
     topic: Option<MessageTopic>,
@@ -518,11 +548,18 @@ fn parse_bot_commands(commands: &Value, bot_username: &str) -> Vec<BotCommand> {
             items
                 .iter()
                 .filter_map(|item| {
-                    let command = item["command"].as_str().unwrap_or("").trim().to_owned();
+                    // Both are spoken as the completion moves, so both are
+                    // cleaned of bidi, invisible and control characters.
+                    let command =
+                        crate::text::sanitize_spoken(item["command"].as_str().unwrap_or(""))
+                            .trim()
+                            .to_owned();
                     // A nameless command cannot be completed or announced.
                     (!command.is_empty()).then(|| BotCommand {
                         command,
-                        description: item["description"].as_str().unwrap_or("").to_owned(),
+                        description: crate::text::sanitize_spoken(
+                            item["description"].as_str().unwrap_or(""),
+                        ),
                         bot_username: bot_username.to_owned(),
                     })
                 })
@@ -717,6 +754,35 @@ pub fn describe_auth_error(error: &TdError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_commands_are_cleaned_before_they_are_spoken() {
+        let commands = parse_bot_commands(
+            &json!([{"command": "st\u{202E}art", "description": "go\u{200B} \u{1B}now"}]),
+            "bot",
+        );
+        assert_eq!(commands[0].command, "start");
+        assert_eq!(commands[0].description, "go now");
+    }
+
+    #[test]
+    fn a_bot_label_is_sent_verbatim_with_no_synthesized_entities() {
+        let label = "[a](https://x)";
+        let requests = text_message_requests(1, None, None, &FormattedText::plain(label), 4096);
+        assert_eq!(requests.len(), 1);
+        let text = &requests[0]["input_message_content"]["text"];
+        assert_eq!(text["text"], label);
+        assert_eq!(text["entities"], json!([]));
+    }
+
+    #[test]
+    fn only_the_first_text_part_carries_the_reply_header() {
+        let requests = text_message_requests(1, None, Some(9), &FormattedText::plain("abcdef"), 3);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["reply_to"]["message_id"], 9);
+        assert!(requests[1].get("reply_to").is_none());
+        assert_eq!(requests[1]["input_message_content"]["clear_draft"], false);
+    }
 
     #[test]
     fn voice_note_request_nests_the_local_file_inside_input_voice_note() {
