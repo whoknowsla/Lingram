@@ -7,7 +7,16 @@ use crate::focus;
 /// Presents `text` in a modal text view. The text view receives initial focus
 /// so keyboard and screen-reader users can immediately read, select, and copy
 /// without crossing decorative controls first.
-pub fn present(parent: &gtk::Window, text: &str, on_close: impl Fn() + 'static) {
+///
+/// `copy_refused` is `Some` for content the server marked as not savable: the
+/// text stays readable by caret and screen reader — a sighted reader sees it
+/// too — but copying and cutting are stopped, and the callback says why.
+pub fn present(
+    parent: &gtk::Window,
+    text: &str,
+    copy_refused: Option<Box<dyn Fn()>>,
+    on_close: impl Fn() + 'static,
+) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -42,12 +51,33 @@ pub fn present(parent: &gtk::Window, text: &str, on_close: impl Fn() + 'static) 
     text_view.set_right_margin(8);
     text_view.set_top_margin(8);
     text_view.set_bottom_margin(8);
+    let description = if copy_refused.is_some() {
+        "Read only and protected: it cannot be copied. Use the arrow keys to read, and Escape to close."
+    } else {
+        "Read only. Use the arrow keys to read, Shift with the arrow keys to select, Ctrl+A to select all, Ctrl+C to copy, and Escape to close."
+    };
     text_view.update_property(&[
         gtk::accessible::Property::Label("Message text"),
-        gtk::accessible::Property::Description(
-            "Read only. Use the arrow keys to read, Shift with the arrow keys to select, Ctrl+A to select all, Ctrl+C to copy, and Escape to close.",
-        ),
+        gtk::accessible::Property::Description(description),
     ]);
+    if let Some(refused) = copy_refused {
+        // The keyboard copy is a keybinding signal and the context menu's
+        // is the `clipboard.copy` action; both are closed, as is dragging
+        // the selection out.
+        let refused = std::rc::Rc::new(refused);
+        for signal in ["copy-clipboard", "cut-clipboard"] {
+            let refused = std::rc::Rc::clone(&refused);
+            text_view.connect_local(signal, false, move |values| {
+                if let Ok(view) = values[0].get::<gtk::TextView>() {
+                    view.stop_signal_emission_by_name(signal);
+                }
+                refused();
+                None
+            });
+        }
+        text_view.action_set_enabled("clipboard.copy", false);
+        text_view.action_set_enabled("clipboard.cut", false);
+    }
     let buffer = text_view.buffer();
     buffer.set_text(text);
     buffer.place_cursor(&buffer.start_iter());

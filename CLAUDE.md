@@ -1016,6 +1016,15 @@ announcement is a missing control, not a cosmetic gap.
   in `ffi::guard`.
 - **Payments** check the *parsed* tokenizer host and path, follow no redirect,
   and use the system trust store.
+- **A second audit (run 1, invariants 99-110) found controls bypassed at a
+  sibling.** The rules it left: a release binary's RUNPATH is exactly
+  `$ORIGIN` (dev paths come from `build-support/dev-rpath.rs`); only the
+  composer's text is Markdown-parsed; libmpv and GStreamer never follow a
+  reference out of a received file; notification previews are decided by
+  chat kind; `can_be_saved` is checked at the copy/save sink; a file's risk
+  is its name *or* its resolved content type; pictures are measured
+  (`tg_core::image`) before any in-process decode; `settings::action_row`
+  never parses markup; an awaited answer is bound to the attempt that asked.
 - **CI**: actions are pinned to commit SHAs (Dependabot keeps them current); the
   release job that holds `contents: write` compiles nothing, the one with the
   credentials has no write token, and release builds never restore TDLib from

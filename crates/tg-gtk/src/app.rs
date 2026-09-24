@@ -182,6 +182,17 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     }
     {
         let shell = Rc::downgrade(&shell);
+        accounts.connect_files_kept(move |record| {
+            if let Some(shell) = shell.upgrade() {
+                shell.announcer.announce(
+                    Class::Urgent,
+                    &tg_summary::account_files_kept_announcement(&record),
+                );
+            }
+        });
+    }
+    {
+        let shell = Rc::downgrade(&shell);
         accounts.connect_list_changed(move || {
             if let Some(shell) = shell.upgrade() {
                 shell.refresh_menus();

@@ -40,6 +40,7 @@ pub struct AccountManager {
     session_replaced: RefCell<Vec<SessionListener>>,
     account_removed: RefCell<Vec<SessionListener>>,
     signed_out: RefCell<Vec<SignedOutListener>>,
+    files_kept: RefCell<Vec<SignedOutListener>>,
     shutdown: RefCell<Vec<ShutdownListener>>,
 }
 
@@ -65,6 +66,7 @@ impl AccountManager {
             session_replaced: RefCell::new(Vec::new()),
             account_removed: RefCell::new(Vec::new()),
             signed_out: RefCell::new(Vec::new()),
+            files_kept: RefCell::new(Vec::new()),
             shutdown: RefCell::new(Vec::new()),
         })
     }
@@ -302,6 +304,12 @@ impl AccountManager {
         self.signed_out.borrow_mut().push(Rc::new(f));
     }
 
+    /// Runs when a signed-out account's files could not be removed from this
+    /// device — after the sign-out was announced as having deleted them.
+    pub fn connect_files_kept(&self, f: impl Fn(AccountRecord) + 'static) {
+        self.files_kept.borrow_mut().push(Rc::new(f));
+    }
+
     /// Registers UI/native cleanup which must run before account clients are
     /// closed. Weak captures are expected so the manager does not own shells.
     pub fn connect_shutdown(&self, f: impl Fn() + 'static) {
@@ -331,6 +339,13 @@ impl AccountManager {
 
     fn notify_signed_out(&self, record: AccountRecord) {
         let listeners: Vec<SignedOutListener> = self.signed_out.borrow().clone();
+        for listener in listeners {
+            listener(record.clone());
+        }
+    }
+
+    fn notify_files_kept(&self, record: AccountRecord) {
+        let listeners: Vec<SignedOutListener> = self.files_kept.borrow().clone();
         for listener in listeners {
             listener(record.clone());
         }
@@ -435,8 +450,10 @@ impl AccountManager {
 
     /// A signed-out account is forgotten — unless it is the last one, which
     /// keeps its slot and gets a fresh client so the sign-in screen works
-    /// again without restarting the app.
+    /// again without restarting the app. Either way its files leave this
+    /// device, because the sign-out was announced as having deleted them.
     fn handle_signed_out(self: &Rc<Self>, id: u32) {
+        let record = self.record(id);
         if self.registry.borrow().len() > 1 {
             // The session stays in the map so `remove` can retire its client
             // properly: it is already closed, so `close` only drops the update
@@ -444,22 +461,63 @@ impl AccountManager {
             // of the process.
             let manager = Rc::clone(self);
             glib::spawn_future_local(async move {
-                manager.remove(id).await;
+                if Rc::clone(&manager).remove(id).await.is_none() {
+                    if let Some(record) = record {
+                        manager.notify_files_kept(record);
+                    }
+                }
             });
             return;
         }
-        // TDLib deletes the database on log out and the client is spent;
-        // a new one starts the authorization state machine over.
-        if let Some(spent) = self.sessions.borrow_mut().remove(&id) {
-            glib::spawn_future_local(async move { spent.close().await });
-        }
+        // The last slot is emptied the way `remove` empties a retired one.
+        // A log-out destroys TDLib's *database* and only that — db.sqlite
+        // and td.binlog — while `files_directory` is empty, so every download
+        // lives in the same directory; and the database key would be what the
+        // next sign-in on this slot inherits.
+        let spent = self.sessions.borrow_mut().remove(&id);
         self.registry.borrow_mut().clear_identity(id);
-        let directory = self.registry.borrow().directory_for(id);
-        let session = Session::start(&self.credentials, directory);
-        self.sessions.borrow_mut().insert(id, Arc::clone(&session));
-        self.watch(id, &session);
-        self.notify_list();
-        self.notify_session_replaced(id);
+        let manager = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let closed = match spent {
+                Some(spent) => spent.close().await,
+                None => true,
+            };
+            let directory = manager.registry.borrow().directory_for(id);
+            // Deleting under a client that has not confirmed it closed is the
+            // hazard `remove` refuses; the files are kept and that is said.
+            let retired = if closed {
+                let retired = manager.registry.borrow().retire_directory(id);
+                retired.map_err(|e| e.to_string())
+            } else {
+                Err("TDLib did not confirm it closed".to_owned())
+            };
+            match retired {
+                Ok(()) => tg_core::keystore::forget(&directory).await,
+                Err(error) => {
+                    tracing::warn!(
+                        account = id, %error,
+                        "the signed-out account's files could not be removed"
+                    );
+                    if let Some(record) = record {
+                        manager.notify_files_kept(record);
+                    }
+                }
+            }
+            // `reconcile` drops a record with no directory, so the empty slot
+            // has to exist again before the fresh client opens it.
+            if let Err(error) = tg_core::private_files::create_dir_all(&directory) {
+                tracing::warn!(account = id, %error, "could not recreate the account directory");
+            }
+            // A new client starts the authorization state machine over.
+            let session = Session::start(&manager.credentials, directory);
+            manager
+                .sessions
+                .borrow_mut()
+                .insert(id, Arc::clone(&session));
+            manager.watch(id, &session);
+            manager.notify_list();
+            manager.notify_session_replaced(id);
+        });
     }
 }
 

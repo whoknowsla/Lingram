@@ -119,6 +119,16 @@ pub fn selectable_message_text(message: &Message) -> String {
     content_summary(&message.content)
 }
 
+/// Said when a copy or save is refused because the server marked the content
+/// as not savable — a protected chat, or a message that deletes itself.
+pub fn not_savable_sentence(count: usize) -> &'static str {
+    if count == 1 {
+        "This message is protected and cannot be copied or saved"
+    } else {
+        "These messages are protected and cannot be copied or saved"
+    }
+}
+
 /// Accessible label for one entry in the focus-only reaction list. Reactions
 /// intentionally do not enter `message_row_label`: arrowing through history
 /// stays concise, while Tab exposes these counted entries on demand.
@@ -593,7 +603,7 @@ pub fn chat_invite_preview(invite: &ChatInvite) -> String {
         parts.push(plural(invite.member_count, member_noun(channel)));
     }
     if !invite.description.trim().is_empty() {
-        parts.push(invite.description.trim().to_owned());
+        parts.push(tg_core::text::sanitize_spoken(invite.description.trim()));
     }
     if invite.requires_subscription {
         parts.push("This invite requires a paid subscription".to_owned());
@@ -846,7 +856,9 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
         // being a document and becomes a label, so it is filtered here
         // instead (`tg_core::text`).
         MessageContent::Text(t) => return tg_core::text::sanitize_spoken(&t.text),
-        MessageContent::Service(text) => return text.clone(),
+        // Built from remote titles and names; cleaned here like the text
+        // arm, whatever the parser already did.
+        MessageContent::Service(text) => return tg_core::text::sanitize_spoken(text),
         MessageContent::Unsupported => {
             return "Unsupported attachment, update the app".to_owned();
         }
@@ -1316,7 +1328,7 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         } else {
             parts.push(format!(
                 "{target}: {}",
-                trim_preview(&facts.reply_preview, 60)
+                trim_preview(&tg_core::text::sanitize_spoken(&facts.reply_preview), 60)
             ));
         }
     }
@@ -1324,7 +1336,10 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         if origin.is_empty() {
             parts.push("Forwarded".into());
         } else {
-            parts.push(format!("Forwarded from {origin}"));
+            parts.push(format!(
+                "Forwarded from {}",
+                tg_core::text::sanitize_spoken(origin)
+            ));
         }
     }
 
@@ -1461,16 +1476,19 @@ fn trim_preview(text: &str, max_chars: usize) -> String {
 /// "example.com, example.com" is worse than either half. The role on the row
 /// says "link"; this must not repeat that.
 pub fn message_link_label(link: &MessageLink) -> String {
+    // Cut from the body's exact code units (entity offsets are UTF-16 into
+    // it), so it is cleaned here, where it becomes a label.
+    let label = tg_core::text::sanitize_spoken(&link.label);
     match &link.action {
         LinkAction::Open(url) => {
-            if label_reveals_target(&link.label, url) {
-                link.label.clone()
+            if label_reveals_target(&label, url) {
+                label
             } else {
-                format!("{}, {}", link.label, link_host(url))
+                format!("{label}, {}", link_host(url))
             }
         }
         LinkAction::Mention(username) => format!("{username}, open chat"),
-        LinkAction::MentionUser(_) => format!("{}, open chat", link.label),
+        LinkAction::MentionUser(_) => format!("{label}, open chat"),
         LinkAction::Email(address) => format!("{address}, write mail"),
         LinkAction::Phone(number) => format!("{number}, call"),
         LinkAction::Command(command) => format!("{command}, send command"),
@@ -1481,20 +1499,21 @@ pub fn message_link_label(link: &MessageLink) -> String {
 /// button role, so the name is the button's own text plus — only where the
 /// button does something other than talk to the bot — what it will do.
 pub fn menu_button_label(button: &MenuButton) -> String {
+    let text = tg_core::text::sanitize_spoken(&button.text);
     match &button.action {
         ButtonAction::Url(url) => {
-            if label_reveals_target(&button.text, url) {
-                button.text.clone()
+            if label_reveals_target(&text, url) {
+                text
             } else {
-                format!("{}, opens {}", button.text, link_host(url))
+                format!("{text}, opens {}", link_host(url))
             }
         }
-        ButtonAction::Copy(_) => format!("{}, copies text", button.text),
-        ButtonAction::User(_) => format!("{}, opens a chat", button.text),
-        ButtonAction::Buy => format!("{}, opens secure checkout", button.text),
-        ButtonAction::Unsupported(_) => format!("{}, not supported yet", button.text),
+        ButtonAction::Copy(_) => format!("{text}, copies text"),
+        ButtonAction::User(_) => format!("{text}, opens a chat"),
+        ButtonAction::Buy => format!("{text}, opens secure checkout"),
+        ButtonAction::Unsupported(_) => format!("{text}, not supported yet"),
         // A callback or a text button simply does what it says.
-        ButtonAction::Callback(_) | ButtonAction::SendText(_) => button.text.clone(),
+        ButtonAction::Callback(_) | ButtonAction::SendText(_) => text,
     }
 }
 
@@ -1666,6 +1685,16 @@ pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> S
 pub fn account_signed_out_announcement(record: &AccountRecord) -> String {
     let who = trimmed_or(&record.name, trimmed_or(&record.phone, "This account"));
     format!("{who} was signed out. Its messages on this device have been deleted.")
+}
+
+/// Said after [`account_signed_out_announcement`] when that deletion could
+/// not be carried out, so the sentence the user heard is not left standing.
+pub fn account_files_kept_announcement(record: &AccountRecord) -> String {
+    let who = trimmed_or(&record.name, trimmed_or(&record.phone, "This account"));
+    format!(
+        "The messages and files of {who} could not be removed from this device, \
+         and are still there."
+    )
 }
 
 /// The Settings row describing whether this account's message database is
@@ -2306,6 +2335,31 @@ pub fn chat_edit_saved_announcement(applied: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_labels_lose_bidi_invisible_and_control_characters() {
+        use tg_core::links::{LinkAction, MessageLink};
+        use tg_core::types::{ButtonAction, MenuButton, MessageContent};
+        let hostile = "a\u{202E}b\u{2066}c\u{200B}d\u{1B}e";
+        let labels = [
+            super::menu_button_label(&MenuButton {
+                text: hostile.into(),
+                action: ButtonAction::SendText(hostile.into()),
+            }),
+            super::message_link_label(&MessageLink {
+                label: hostile.into(),
+                action: LinkAction::Open("https://example.com".into()),
+            }),
+            super::content_summary(&MessageContent::Service(hostile.into())),
+        ];
+        for label in labels {
+            assert!(label.starts_with("abcde"), "{label:?}");
+            assert!(
+                !label.contains(['\u{202E}', '\u{2066}', '\u{200B}', '\u{1B}']),
+                "{label:?}"
+            );
+        }
+    }
+
     #[test]
     fn stopping_a_screen_share_says_the_screen_is_private_again() {
         // "Stopped" alone leaves the question the user actually has open.

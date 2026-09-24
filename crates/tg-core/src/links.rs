@@ -154,8 +154,8 @@ impl ChatInvite {
             } else {
                 InviteChatKind::Group
             },
-            title: v["title"].as_str().unwrap_or("").to_owned(),
-            description: v["description"].as_str().unwrap_or("").to_owned(),
+            title: crate::text::sanitize_spoken(v["title"].as_str().unwrap_or("")),
+            description: crate::text::sanitize_spoken(v["description"].as_str().unwrap_or("")),
             member_count: v["member_count"].as_i64().unwrap_or(0),
             creates_join_request: v["creates_join_request"].as_bool().unwrap_or(false),
             requires_subscription: subscription.is_object()
@@ -264,9 +264,14 @@ pub fn link_host(url: &str) -> String {
 
 /// True when a label already tells the user where the link goes, so repeating
 /// the host after it would only be noise.
+///
+/// The label must *be* an address on the same host — read as one, not merely
+/// contain the host somewhere. `https://bank.example/evil.example/login`
+/// contains `evil.example`, and a substring test would voice the bank's name
+/// for a link that opens the attacker's page.
 pub fn label_reveals_target(label: &str, url: &str) -> bool {
     let host = link_host(url);
-    label.contains(&host) || host.is_empty()
+    host.is_empty() || link_host(label.trim()).eq_ignore_ascii_case(&host)
 }
 
 /// True for Telegram application links, matching the public hosts Telegram
@@ -480,6 +485,19 @@ mod tests {
         assert_eq!(link_host("example.com"), "example.com");
         assert!(label_reveals_target("https://t.me/x", "https://t.me/x"));
         assert!(!label_reveals_target("Click here", "https://t.me/x"));
+        assert!(label_reveals_target(
+            "example.com",
+            "https://www.Example.com/a"
+        ));
+        // The host appears in the label, but not as the label's host.
+        assert!(!label_reveals_target(
+            "https://bank.example/evil.example/login",
+            "https://evil.example/login"
+        ));
+        assert!(!label_reveals_target(
+            "evil.example.bank.example",
+            "https://evil.example"
+        ));
     }
 
     #[test]

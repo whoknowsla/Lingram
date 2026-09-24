@@ -353,8 +353,15 @@ impl NotificationItem {
         }
     }
 
-    pub fn permits_preview(&self) -> bool {
-        self.group_kind != NotificationGroupKind::SecretChat
+    /// Whether the notification may carry the message's text. `chat_kind` is
+    /// the kind of the chat the item belongs to, `None` when the store cannot
+    /// resolve it. The chat decides, not the notification group: a message in
+    /// a secret chat arrives in an ordinary `notificationGroupTypeMessages`
+    /// group, and `notificationGroupTypeSecretChat` only ever holds the
+    /// invitation. An unresolved chat is treated as possibly secret.
+    pub fn permits_preview(&self, chat_kind: Option<&ChatKind>) -> bool {
+        chat_kind.is_some_and(|kind| !matches!(kind, ChatKind::Secret { .. }))
+            && self.group_kind != NotificationGroupKind::SecretChat
             && matches!(
                 &self.payload,
                 NotificationPayload::Message {
@@ -2068,10 +2075,7 @@ impl Poll {
                             .collect()
                     })
                     .unwrap_or_default(),
-                explanation: v["type"]["explanation"]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned(),
+                explanation: spoken(&v["type"]["explanation"]["text"]),
             }
         } else {
             PollKind::Regular
@@ -2208,7 +2212,7 @@ impl MessageContent {
                 caption: caption(),
                 file: FileRef::parse(&v["video"]["video"]),
                 duration: v["video"]["duration"].as_i64().unwrap_or(0),
-                file_name: v["video"]["file_name"].as_str().unwrap_or("").to_owned(),
+                file_name: spoken(&v["video"]["file_name"]),
             },
             "messageAnimation" => MessageContent::Animation {
                 caption: caption(),
@@ -2217,13 +2221,13 @@ impl MessageContent {
             },
             "messageAudio" => {
                 let audio = &v["audio"];
-                let title = audio["title"].as_str().unwrap_or("");
-                let file_name = audio["file_name"].as_str().unwrap_or("");
+                let title = spoken(&audio["title"]);
+                let file_name = spoken(&audio["file_name"]);
                 MessageContent::Audio {
                     caption: caption(),
                     file: FileRef::parse(&audio["audio"]),
                     duration: audio["duration"].as_i64().unwrap_or(0),
-                    title: if title.is_empty() { file_name } else { title }.to_owned(),
+                    title: if title.is_empty() { file_name } else { title },
                     performer: spoken(&audio["performer"]),
                 }
             }
@@ -2241,7 +2245,7 @@ impl MessageContent {
             "messageDocument" => MessageContent::Document {
                 caption: caption(),
                 file: FileRef::parse(&v["document"]["document"]),
-                file_name: v["document"]["file_name"].as_str().unwrap_or("").to_owned(),
+                file_name: spoken(&v["document"]["file_name"]),
             },
             "messageSticker" => MessageContent::Sticker {
                 emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
@@ -2341,7 +2345,8 @@ fn largest_photo_file(photo: &Value) -> FileRef {
 /// fields that carry meaning; the sender prefix is added by the narration
 /// layer, so these read as "Ramazan joined the group".
 fn service_text(v: &Value, is_channel_post: bool) -> String {
-    let title = v["title"].as_str().unwrap_or("");
+    let title = spoken(&v["title"]);
+    let title = title.as_str();
     match v["@type"].as_str().unwrap_or("") {
         "messageChatAddMembers" => "added a member".to_owned(),
         "messageChatDeleteMember" => "removed a member".to_owned(),
@@ -2709,7 +2714,7 @@ fn flatten_rows(v: &Value) -> impl Iterator<Item = &Value> {
 }
 
 fn button_text(v: &Value) -> Option<String> {
-    let text = v["text"].as_str().unwrap_or("").trim().to_owned();
+    let text = spoken(&v["text"]).trim().to_owned();
     // A nameless button cannot be announced, so it cannot be offered.
     (!text.is_empty()).then_some(text)
 }
@@ -2798,10 +2803,7 @@ impl Message {
         let reply_to = (v["reply_to"]["@type"] == "messageReplyToMessage").then(|| ReplyTo {
             chat_id: v["reply_to"]["chat_id"].as_i64().unwrap_or(0),
             message_id: v["reply_to"]["message_id"].as_i64().unwrap_or(0),
-            quote_text: v["reply_to"]["quote"]["text"]["text"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned(),
+            quote_text: spoken(&v["reply_to"]["quote"]["text"]["text"]),
         });
         let sending_state = match v["sending_state"]["@type"].as_str() {
             Some("messageSendingStatePending") => SendingState::Pending,
@@ -2867,14 +2869,7 @@ impl Message {
 fn forward_origin_label(origin: &Value) -> Option<String> {
     match origin["@type"].as_str()? {
         "messageOriginUser" => Some(String::new()), // resolved via store (user name)
-        "messageOriginChat" | "messageOriginChannel" => {
-            let sig = origin["author_signature"].as_str().unwrap_or("");
-            if sig.is_empty() {
-                Some(String::new())
-            } else {
-                Some(sig.to_owned())
-            }
-        }
+        "messageOriginChat" | "messageOriginChannel" => Some(spoken(&origin["author_signature"])),
         "messageOriginHiddenUser" => Some(spoken(&origin["sender_name"])),
         _ => None,
     }
@@ -3173,6 +3168,38 @@ mod reply_markup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn previewable_message_notification() -> NotificationItem {
+        NotificationItem::parse(
+            1,
+            5,
+            NotificationGroupKind::Messages,
+            &serde_json::json!({
+                "id": 2,
+                "type": {
+                    "@type": "notificationTypeNewMessage",
+                    "show_preview": true,
+                    "message": {"id": 3, "chat_id": 5, "content": {
+                        "@type": "messageText",
+                        "text": {"@type": "formattedText", "text": "secret", "entities": []},
+                    }},
+                },
+            }),
+        )
+    }
+
+    #[test]
+    fn a_secret_chat_message_is_never_previewed_whatever_its_group() {
+        let item = previewable_message_notification();
+        let secret = ChatKind::Secret {
+            user_id: 7,
+            secret_chat_id: 8,
+        };
+        assert!(!item.permits_preview(Some(&secret)));
+        // A chat the store cannot resolve may be secret.
+        assert!(!item.permits_preview(None));
+        assert!(item.permits_preview(Some(&ChatKind::Private { user_id: 7 })));
+    }
 
     #[test]
     fn parses_int64_string_order() {
@@ -4214,11 +4241,11 @@ impl ChatEventAction {
 /// link is the common case and "revoked the invite link" with no way to tell
 /// which one is worse than a long URL.
 fn invite_link_name(v: &Value) -> String {
-    let name = v["name"].as_str().unwrap_or("");
+    let name = spoken(&v["name"]);
     if !name.trim().is_empty() {
-        return name.to_owned();
+        return name;
     }
-    v["invite_link"].as_str().unwrap_or("").to_owned()
+    spoken(&v["invite_link"])
 }
 
 /// Which kinds of event the log returns. Every field defaults to *false*,

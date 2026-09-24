@@ -413,9 +413,10 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     manage.push(MessageAction::Select);
     groups.push(manage);
 
-    // Copy group.
+    // Copy group. A copy of the text is a saved copy, so it takes the same
+    // server gate Save as does (Unigram's `MessageCopy_Loaded`).
     let mut copy = Vec::new();
-    if context.has_text || context.has_caption {
+    if context.properties.can_be_saved && (context.has_text || context.has_caption) {
         copy.push(MessageAction::Copy);
     }
     if context.properties.can_get_link {
@@ -600,12 +601,27 @@ mod tests {
     }
 
     #[test]
+    fn protected_text_offers_no_copy() {
+        let context = MessageContext {
+            properties: MessageProperties {
+                can_be_replied: true,
+                can_be_saved: false,
+                ..Default::default()
+            },
+            has_text: true,
+            ..Default::default()
+        };
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::Copy));
+    }
+
+    #[test]
     fn incoming_text_message_offers_reply_not_edit() {
         let context = MessageContext {
             properties: MessageProperties {
                 can_be_replied: true,
                 can_be_forwarded: true,
                 can_be_deleted_only_for_self: true,
+                can_be_saved: true,
                 ..Default::default()
             },
             has_text: true,

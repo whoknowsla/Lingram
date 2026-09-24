@@ -2084,8 +2084,12 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                 // in a group must take the message box away now, not at the
                 // next open.
                 apply_send_rights(inner, scope_send_rights(inner, &chat));
-                // Second-device draft: apply only when composer not dirty.
-                if inner.discussion.borrow().is_none() {
+                // Second-device draft: apply only when the composer is not
+                // dirty *and* this conversation is the chat itself. A
+                // discussion thread and a forum topic each have their own
+                // draft; `chat.draft` is neither, and applied to a scoped
+                // composer it would be saved and sent under that scope.
+                if current_topic(inner).is_none() {
                     apply_draft_to_ui(inner, chat.draft.as_ref(), true);
                 }
             }
@@ -5517,12 +5521,7 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
             let Some(message) = message.filter(|message| message.content.media().is_some()) else {
                 return false;
             };
-            media::save(
-                &inner.session,
-                &inner.announcer,
-                &view_window(inner),
-                &message,
-            );
+            save_flow(inner, message);
             true
         }
         Command::Reply => {
@@ -5563,7 +5562,11 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
         }
         Command::CopyText => {
             let ids = act_on(inner, message.as_ref());
-            !ids.is_empty() && copy_messages(inner, &ids)
+            if ids.is_empty() {
+                return false;
+            }
+            copy_flow(inner, ids, || {});
+            true
         }
         Command::OpenComments => {
             let Some(message) =
@@ -5590,22 +5593,49 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
     let chat_id = message.chat_id;
     let message_id = message.id;
     let text = tg_summary::selectable_message_text(message);
+    // Held from the key press, so a second Ctrl+Return while the server is
+    // asked cannot open a second window.
     inner.dialog_open.set(true);
-    let closing = Rc::clone(inner);
-    crate::message_text::present(&view_window(inner), &text, move || {
-        closing.dialog_open.set(false);
-        if closing.chat_id.get() != chat_id {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        // Reading is allowed whatever the flag says — a sighted reader sees a
+        // protected message's text too — but copying out of it is not
+        // (`messageProperties.can_be_saved`). A failed read counts as "not
+        // savable": the dialog still opens, only without its copy.
+        let copyable = inner
+            .session
+            .get_message_properties(chat_id, message_id)
+            .await
+            .is_ok_and(|properties| properties.can_be_saved);
+        if inner.chat_id.get() != chat_id {
+            inner.dialog_open.set(false);
             return;
         }
-        let index = closing.loader.borrow().window.index_of(message_id);
-        match index.and_then(|index| closing.list.row_at_index(index as i32)) {
-            Some(row) => {
-                row.grab_focus();
-            }
-            None => {
-                focus::focus_list(&closing.list);
-            }
-        }
+        let refused = {
+            let announcer = inner.announcer.clone();
+            move || announcer.announce(Class::Info, tg_summary::not_savable_sentence(1))
+        };
+        let closing = Rc::clone(&inner);
+        crate::message_text::present(
+            &view_window(&inner),
+            &text,
+            (!copyable).then(|| Box::new(refused) as Box<dyn Fn()>),
+            move || {
+                closing.dialog_open.set(false);
+                if closing.chat_id.get() != chat_id {
+                    return;
+                }
+                let index = closing.loader.borrow().window.index_of(message_id);
+                match index.and_then(|index| closing.list.row_at_index(index as i32)) {
+                    Some(row) => {
+                        row.grab_focus();
+                    }
+                    None => {
+                        focus::focus_list(&closing.list);
+                    }
+                }
+            },
+        );
     });
 }
 
@@ -6097,6 +6127,61 @@ fn leave_selection(inner: &Rc<Inner>) {
     inner.announcer.announce(Class::Info, "Selection cleared");
 }
 
+/// Copies the messages' text once the server has said every one of them may
+/// be saved. `messageProperties.can_be_saved` is false in a protected-content
+/// chat and for self-destructing content, and a clipboard copy is a copy the
+/// clipboard manager keeps after the message is gone — so the check lives
+/// here, where every copy path passes, and not only in the menu that offers
+/// it. `on_copied` runs only when something was copied.
+fn copy_flow(inner: &Rc<Inner>, ids: Vec<MessageId>, on_copied: impl FnOnce() + 'static) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let chat_id = inner.chat_id.get();
+        let properties = combined_properties(&inner, chat_id, &ids).await;
+        if inner.chat_id.get() != chat_id {
+            return;
+        }
+        if !properties.can_be_saved {
+            inner
+                .announcer
+                .announce(Class::Info, tg_summary::not_savable_sentence(ids.len()));
+            return;
+        }
+        if copy_messages(&inner, &ids) {
+            on_copied();
+        }
+    });
+}
+
+/// Saves a message's file once the server has said it may be saved; the
+/// same gate as [`copy_flow`], for the same reason.
+fn save_flow(inner: &Rc<Inner>, message: Message) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let chat_id = inner.chat_id.get();
+        let savable = inner
+            .session
+            .get_message_properties(chat_id, message.id)
+            .await
+            .is_ok_and(|properties| properties.can_be_saved);
+        if inner.chat_id.get() != chat_id {
+            return;
+        }
+        if !savable {
+            inner
+                .announcer
+                .announce(Class::Info, tg_summary::not_savable_sentence(1));
+            return;
+        }
+        media::save(
+            &inner.session,
+            &inner.announcer,
+            &view_window(&inner),
+            &message,
+        );
+    });
+}
+
 fn copy_messages(inner: &Rc<Inner>, ids: &[MessageId]) -> bool {
     let loader = inner.loader.borrow();
     let text: Vec<String> = ids
@@ -6244,7 +6329,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                         count: ids.len(),
                         can_forward_all: properties.can_be_forwarded,
                         can_delete_all: properties.can_be_deleted(),
-                        can_copy_any: has_text,
+                        can_copy_any: has_text && properties.can_be_saved,
                         // `combined_properties` already intersects the flag
                         // over the whole selection, which is the "every
                         // message qualifies" rule `can_report_selection`
@@ -6410,9 +6495,7 @@ fn run_message_action(
         "forward" => forward_flow(inner, vec![message.id]),
         "delete" => delete_flow(inner, vec![message.id]),
         "select" => toggle_selection(inner, message.id),
-        "copy" => {
-            copy_messages(inner, &[message.id]);
-        }
+        "copy" => copy_flow(inner, vec![message.id], || {}),
         "copy-link" => copy_link(inner, message.id),
         "open-media" => media::open(
             &inner.session,
@@ -6423,12 +6506,7 @@ fn run_message_action(
             inner.default_speed.get(),
         ),
         "open-poll" => open_poll(inner, message),
-        "save-media" => media::save(
-            &inner.session,
-            &inner.announcer,
-            &view_window(inner),
-            message,
-        ),
+        "save-media" => save_flow(inner, message.clone()),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
         "report" => report_flow(inner, vec![message.id]),
@@ -6588,10 +6666,11 @@ fn run_selection_action(inner: &Rc<Inner>, id: &str, ids: &[MessageId]) {
         "copy-all" => {
             // Unigram leaves selection mode once a bulk copy lands; keeping
             // the check boxes up after the work is done only adds a step.
-            if copy_messages(inner, ids) {
-                inner.selection.borrow_mut().clear();
-                rebuild_rows(inner);
-            }
+            let after = Rc::clone(inner);
+            copy_flow(inner, ids.to_vec(), move || {
+                after.selection.borrow_mut().clear();
+                rebuild_rows(&after);
+            });
         }
         "report-all" => report_flow(inner, ids.to_vec()),
         "clear-selection" => leave_selection(inner),

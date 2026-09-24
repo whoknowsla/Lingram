@@ -283,11 +283,11 @@ fn notification_text(session: &Session, item: &NotificationItem) -> (String, Str
         }
         _ => {}
     }
-    if !item.permits_preview() {
+    let chat = session.store.chat(item.chat_id);
+    if !item.permits_preview(chat.as_ref().map(|chat| &chat.kind)) {
         return ("Telegram".to_owned(), "You have a new message".to_owned());
     }
 
-    let chat = session.store.chat(item.chat_id);
     let title = chat
         .as_ref()
         .map(|chat| chat.title.trim())

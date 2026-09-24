@@ -2213,6 +2213,109 @@ file log verbosity 1, stderr not redirected).
     back on the row it came from, which by then reads the key in force, and
     leaving a category page lands on the category's row.
 
+The eleven that follow come from the second security audit
+(`~/security-audit-skill/lingram/run-1/REPORT.md`, findings #1–#18). Each is
+a control that already existed at one point and was bypassed at a sibling.
+
+99. **A shipped binary searches its own directory for libraries and no
+    other.** (#1.) `.cargo/config.toml` applies to every profile, so the
+    `$ORIGIN/../..` entries meant for `target/debug` were linked into the
+    release binary, and whoever could write to the install directory's
+    grandparent — a shared `/tmp` — ran code in Lingram before `main`,
+    through `DT_NEEDED` and the bare-soname `dlopen`s. The config now holds
+    only `$ORIGIN`; `build-support/dev-rpath.rs`, the build script of the
+    three crates that link TDLib, adds the build tree as an *absolute* path
+    in non-release profiles; and the release workflow refuses a binary whose
+    `RUNPATH` is anything but `$ORIGIN`.
+
+100. **Markdown is the composer's convention, not the transport's.** (#2.)
+     `Session::send_text` — a bot's reply-keyboard label, a bot command —
+     sends verbatim; only `send_formatted_text`, the composer's path, parses.
+     A bot label `[a](https://x)` otherwise became a hidden link in a
+     message sent under this user's name, which ordinary narration never
+     voices.
+
+101. **Every file a player opens is a received attachment.** (#3.) libmpv
+     runs with `access-references=no` and `load-unsafe-playlists=no`, FFmpeg
+     is held to local protocols, and a redirect is a failure: a playlist or
+     manifest inside an attachment otherwise made libmpv fetch a
+     sender-chosen address outside TDLib's proxy, disclosing the user's
+     address and the moment they pressed Enter. The GStreamer side — the
+     voice player, the discoverer and GTK's hidden `GtkMediaFile` pipeline —
+     gets the same rule from the registry: `voice::ensure_gstreamer` drops
+     the HLS, DASH, Smooth Streaming and SDP demuxers to rank `NONE`, so
+     `decodebin` never plugs them.
+
+102. **Whether a notification carries text is the chat's decision, not the
+     group's.** (#4.) A message in a secret chat arrives in an ordinary
+     `notificationGroupTypeMessages` group; `notificationGroupTypeSecretChat`
+     only ever holds the invitation. `NotificationItem::permits_preview`
+     takes the chat kind, and an unresolved chat is treated as secret.
+
+103. **An exception editor offers everyone it may write.** (#5, #17.) The
+     privacy picker's universe is contacts ∪ the server's list
+     (`account::exception_candidates`), and Save writes ticked ∪ (list −
+     offered) (`account::apply_exception_edit`), so a whole-vector write
+     cannot delete a non-contact nobody unticked. A failed read — of the
+     rules or of the contacts — writes nothing and is said urgently; a
+     defaulted read written back was a deletion.
+
+104. **`can_be_saved` is enforced where the copy is made, not where it is
+     offered.** (#6, #18.) Copy in the menu, Ctrl+C, Ctrl+S, Save in the
+     menu and a selection's Copy all pass through `copy_flow`/`save_flow`,
+     which re-read `messageProperties` and refuse with a spoken reason. The
+     Ctrl+Return text window is the one deliberate divergence from the
+     audit's advice to withhold it: a sighted reader sees a protected
+     message's text, so this user may read it too — the window opens, but
+     its copy and cut signals and actions are stopped and its description
+     says so. Opening a protected *document* externally is left alone for the
+     same reason: refusing would make it unreadable here.
+
+105. **Remote strings are spoken clean wherever they become a label.** (#7,
+     #10; invariant 82 is the rule.) Service-message titles, forward
+     signatures, reply quotes, button labels, file names, audio titles,
+     quiz explanations, invite names and descriptions and bot commands are
+     cleaned at parse time, and the label builders in `tg-summary` clean
+     again, so a field added later still passes one of the two.
+
+106. **A file's risk is its name *or* the type the desktop resolves.** (#8.)
+     A name with no extension, or one the desktop does not know, is typed
+     by sniffing, and bytes that look like HTML open in the browser.
+     `open_externally` asks `launch::file_risk` and
+     `launch::content_type_risk` over GIO's resolved content type; an
+     unreadable type is asked about. Payment terms and verification pages
+     must be `http`/`https` (`launch::is_web_url`) or are refused.
+
+107. **A label reveals a link's target only by *being* an address on that
+     host.** (#9.) `label_reveals_target` compares the label's own host with
+     the link's; `https://bank.example/evil.example/` contains the
+     attacker's host and was voiced as the bank.
+
+108. **A sign-out empties the slot it announces as emptied.** (#11.) The
+     last account used to keep its directory — every download, since
+     `files_directory` is empty — and its keystore item for the next
+     sign-in. It is now retired and forgotten like any other, the directory
+     recreated empty; a failure is said (`account_files_kept_announcement`)
+     because the deletion was already announced.
+
+109. **Asynchronous answers are bound to the attempt that asked.** (#12,
+     #13, #14.) A chat-wide draft applies only when no thread or topic scope
+     is open. A `joinVideoChat` answer carries `join_generation` and is
+     dropped for an attempt that is over, taking back a join the server
+     admitted for a call the user left. An administrator's mute is sent to
+     the engine whatever the last confirmed state, and "Muted by an
+     administrator" is said only when the engine reports quiet — otherwise
+     the mute is re-sent once and the live microphone is said urgently.
+
+110. **Pictures are measured before they are decoded.** (#15, #16.) The
+     in-process viewers read the header (`tg_core::image`) and refuse
+     anything over 50 megapixels, or anything they cannot measure, handing
+     it to the desktop viewer instead: the decoder allocates for the
+     declared pixel count, and the process it kills holds every account.
+     Separately, `settings::action_row` sets `use_markup(false)`, because
+     its titles are remote names and Pango markup blanked an `&` and made
+     an `<a href>` a link outside `uri_policy`.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
