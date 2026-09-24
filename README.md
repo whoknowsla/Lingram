@@ -43,8 +43,9 @@ credentials from the build environment instead (GitHub Actions secrets).
 
 A release tarball carries `libtdjson.so` beside the binary, and the binary
 looks in its own directory first for it, for `libntgcalls.so` and for
-`libmpv.so.2`. Extract it somewhere only you can write to: anyone who can
-write to that directory can put code into Lingram.
+`libmpv.so.2` — that directory and no other, never a parent of it. Extract it
+somewhere only you can write to: anyone who can write to that directory can
+put code into Lingram.
 
 Phone-number sign-in is the default authentication path. The phone page also
 offers **Sign in with QR code** as a secondary choice. TDLib-driven email-code

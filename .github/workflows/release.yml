@@ -132,6 +132,16 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: cargo build --release -p tg-gtk
 
+      # A shipped search path must not leave the installation directory
+      # (invariant 99): anything beyond `$ORIGIN` is a directory some other
+      # local user may be able to write to.
+      - name: RUNPATH is exactly $ORIGIN
+        run: |
+          set -eu
+          runpath="$(readelf -d target/release/lingram | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')"
+          echo "RUNPATH: $runpath"
+          test "$runpath" = '$ORIGIN'
+
       - name: Assemble artifact
         id: assemble
         run: |

@@ -1,9 +1,10 @@
-# Runtime library resolution for libtdjson.so:
-# - $ORIGIN            → release artifacts bundle the library next to the binary
-# - $ORIGIN/../..(/..) → dev builds resolve third_party/td from target/debug{,/deps}
+# Runtime library resolution: release artifacts bundle libtdjson.so next to
+# the binary, so `$ORIGIN` is the only search path a shipped binary carries.
+# Development builds add the build tree's TDLib from
+# `build-support/dev-rpath.rs`, as an absolute path and never in a release
+# profile — an `$ORIGIN/../..` entry here would be linked into the release
+# binary and search outside its installation directory (invariant 99).
 [target.'cfg(target_os = "linux")']
 rustflags = [
     "-C", "link-arg=-Wl,-rpath,$ORIGIN",
-    "-C", "link-arg=-Wl,-rpath,$ORIGIN/../../third_party/td/tdlib-install/lib",
-    "-C", "link-arg=-Wl,-rpath,$ORIGIN/../../../third_party/td/tdlib-install/lib",
 ]

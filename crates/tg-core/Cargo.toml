@@ -3,6 +3,7 @@ name = "tg-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "../../build-support/dev-rpath.rs"
 
 [dependencies]
 td-client = { path = "../td-client" }
