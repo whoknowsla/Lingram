@@ -362,7 +362,12 @@ pub(crate) fn on_open(category: &Category, load: impl Fn() + 'static) {
 }
 
 pub(crate) fn action_row(title: &str, subtitle: &str) -> adw::ActionRow {
+    // Titles and subtitles here carry remote names — blocked people,
+    // sessions, websites, folders, sticker sets — and `use-markup` defaults to
+    // true, so an ampersand blanked the row and an `<a href>` became a
+    // focusable link that skipped `launch::uri_policy`. Set before the text.
     adw::ActionRow::builder()
+        .use_markup(false)
         .title(title)
         .subtitle(subtitle)
         .build()
