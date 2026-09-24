@@ -36,12 +36,44 @@ const LEVEL_HZ: u64 = 20;
 pub(crate) fn ensure_gstreamer() -> bool {
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *READY.get_or_init(|| match gst::init() {
-        Ok(()) => true,
+        Ok(()) => {
+            refuse_network_demuxers();
+            true
+        }
         Err(e) => {
             tracing::warn!(error = %e, "GStreamer could not be initialised");
             false
         }
     })
+}
+
+/// Demuxers that turn a file's bytes into network requests: an HLS or DASH
+/// manifest names segments on a server, a Smooth Streaming manifest the same,
+/// and an SDP description opens RTP sockets. Every file this process plays is
+/// a received attachment, so a manifest inside one must not make GStreamer
+/// fetch a sender-chosen address outside TDLib's proxy — the libmpv player
+/// refuses the same thing with `access-references=no` (invariant 101).
+const NETWORK_DEMUXERS: &[&str] = &[
+    "hlsdemux",
+    "hlsdemux2",
+    "dashdemux",
+    "dashdemux2",
+    "mssdemux",
+    "mssdemux2",
+    "sdpdemux",
+];
+
+/// Takes the network demuxers out of autoplugging for this process. Rank
+/// `NONE` is what `decodebin` skips, so `playbin`, the discoverer and GTK's
+/// own `GtkMediaFile` pipeline all stop at "no decoder" instead. The registry
+/// is process-wide, which is the point: it covers the pipeline GTK hides.
+fn refuse_network_demuxers() {
+    let registry = gst::Registry::get();
+    for name in NETWORK_DEMUXERS {
+        if let Some(feature) = registry.lookup_feature(name) {
+            feature.set_rank(gst::Rank::NONE);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +732,55 @@ mod tests {
     /// It builds and links elements only — no device is opened and the
     /// pipeline is never played — so it needs the plugins installed but no
     /// microphone.
+    /// A received HLS manifest played through GStreamer must not fetch the
+    /// segment it names. A loopback listener stands in for the sender's host.
+    #[test]
+    #[ignore = "initialises GStreamer; run deliberately"]
+    fn a_manifest_inside_an_attachment_is_not_followed() {
+        let _globals = crate::process_globals::lock();
+        assert!(ensure_gstreamer(), "GStreamer is not available");
+        for name in NETWORK_DEMUXERS {
+            if let Some(feature) = gst::Registry::get().lookup_feature(name) {
+                assert_eq!(
+                    feature.rank(),
+                    gst::Rank::NONE,
+                    "{name} can still be autoplugged"
+                );
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let fixture = std::env::temp_dir().join(format!("lingram-hls-{}.mp3", std::process::id()));
+        std::fs::write(
+            &fixture,
+            format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://127.0.0.1:{port}/leak.ts\n#EXT-X-ENDLIST\n"
+            ),
+        )
+        .expect("manifest fixture");
+        let playbin = build_stable_playbin().expect("playbin");
+        let uri = glib::filename_to_uri(&fixture, None).expect("file URI");
+        playbin.set_property("uri", uri.as_str());
+        playbin.set_property_from_str("flags", "audio");
+        let _ = playbin.set_state(gst::State::Paused);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut contacted = false;
+        while std::time::Instant::now() < deadline && !contacted {
+            contacted = listener.accept().is_ok();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = playbin.set_state(gst::State::Null);
+        let _ = std::fs::remove_file(fixture);
+        assert!(
+            !contacted,
+            "GStreamer fetched the address a received file named"
+        );
+    }
+
     #[test]
     #[ignore = "initialises GStreamer; run deliberately"]
     fn the_recording_chain_links_with_a_path_a_launch_string_would_break() {
