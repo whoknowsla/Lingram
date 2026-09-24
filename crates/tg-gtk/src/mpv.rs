@@ -312,10 +312,29 @@ impl Player {
                 ("osc", "no"),
                 ("load-scripts", "no"),
                 ("ytdl", "no"),
+                // Every file this player opens is a received attachment. A
+                // playlist or HLS manifest inside one must not make libmpv
+                // fetch the address it names: that is a direct request to a
+                // sender-chosen host, outside TDLib's proxy, carrying this
+                // user's real address and the moment they pressed Enter.
+                ("access-references", "no"),
+                ("load-unsafe-playlists", "no"),
                 ("audio-client-name", "Lingram"),
                 ("idle", "yes"),
             ] {
                 set_option(&api, handle, name, value)?;
+            }
+            // Defence in depth under `access-references`: FFmpeg itself may
+            // open local files only. Not fatal — an older libmpv that spells
+            // the option differently still plays, and the reference switch
+            // above is the control.
+            if let Err(error) = set_option(
+                &api,
+                handle,
+                "demuxer-lavf-o",
+                "protocol_whitelist=[file,crypto,data]",
+            ) {
+                tracing::info!(error = %error, "libmpv refused the FFmpeg protocol restriction");
             }
             if video {
                 set_option(&api, handle, "vo", "libmpv")?;
@@ -612,10 +631,16 @@ impl Player {
                         MPV_END_FILE_REASON_ERROR => {
                             self.fail(self.inner.api.error(end.error));
                         }
-                        MPV_END_FILE_REASON_STOP
-                        | MPV_END_FILE_REASON_QUIT
-                        | MPV_END_FILE_REASON_REDIRECT => {
+                        MPV_END_FILE_REASON_STOP | MPV_END_FILE_REASON_QUIT => {
                             self.set_state(PlayerState::Idle);
+                        }
+                        // A received file that redirects is a playlist or a
+                        // manifest pointing somewhere else; it is refused, not
+                        // followed.
+                        MPV_END_FILE_REASON_REDIRECT => {
+                            self.fail(
+                                "this file refers to other media and cannot be played".to_owned(),
+                            );
                         }
                         _ => self.fail("libmpv stopped for an unknown reason".to_owned()),
                     }
@@ -991,6 +1016,51 @@ mod tests {
                 player.stop();
             })
             .expect("thread-default test context");
+    }
+
+    #[test]
+    #[ignore = "requires the optional libmpv runtime"]
+    fn installed_libmpv_does_not_follow_a_playlist_inside_an_attachment() {
+        let _globals = crate::process_globals::lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let fixture = std::env::temp_dir().join(format!(
+            "lingram-libmpv-playlist-{}.mp3",
+            std::process::id()
+        ));
+        std::fs::write(
+            &fixture,
+            format!("#EXTM3U\n#EXTINF:1,x\nhttp://127.0.0.1:{port}/leak.mp3\n"),
+        )
+        .expect("playlist fixture");
+
+        let context = glib::MainContext::new();
+        let _owner = context.acquire().expect("test main context");
+        let contacted = context
+            .with_thread_default(|| {
+                let player = Player::new(false, None).expect("installed libmpv should initialize");
+                player
+                    .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
+                    .expect("loadfile is accepted");
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let mut contacted = false;
+                while std::time::Instant::now() < deadline && !contacted {
+                    while context.iteration(false) {}
+                    contacted = listener.accept().is_ok();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                player.stop();
+                contacted
+            })
+            .expect("thread-default test context");
+        let _ = std::fs::remove_file(fixture);
+        assert!(
+            !contacted,
+            "libmpv fetched the address a received file named"
+        );
     }
 
     #[test]
