@@ -64,6 +64,8 @@ struct Inner {
     /// rejoining the same video chat later would then report everyone whose
     /// mute state differed from last time as having just changed it.
     mute_states: RefCell<(Option<GroupCallId>, HashMap<MessageSender, bool>)>,
+    /// Bumped by every `join`, so each attempt can be told from the last.
+    join_generation: Cell<u64>,
 }
 
 struct ActiveCall {
@@ -99,6 +101,15 @@ struct ActiveCall {
     /// presentation nobody asked for. The identifier alone is not enough:
     /// rejoining the same chat keeps it.
     share_generation: u64,
+    /// Which join attempt this call is, for the same reason as
+    /// `share_generation`: `joinVideoChat` is awaited, and an answer that
+    /// lands after the user left — or left and rejoined the same chat, which
+    /// keeps the id — belongs to an engine that no longer exists.
+    join_generation: u64,
+    /// An administrator's mute has been re-sent to the engine after it
+    /// reported a live microphone; cleared once it reports quiet. Keeps an
+    /// engine that will not mute from being asked forever.
+    force_retried: bool,
     engine: Option<GroupEngine>,
 }
 
@@ -145,6 +156,7 @@ impl Coordinator {
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
                 mute_states: RefCell::new((None, HashMap::new())),
+                join_generation: Cell::new(0),
             }),
         });
         coordinator.subscribe();
@@ -431,6 +443,8 @@ impl Coordinator {
                 return;
             }
         };
+        let join_generation = self.inner.join_generation.get() + 1;
+        self.inner.join_generation.set(join_generation);
         *self.inner.active.borrow_mut() = Some(ActiveCall {
             group_call_id,
             chat_id,
@@ -444,6 +458,8 @@ impl Coordinator {
             sharing: false,
             share_pending: false,
             share_generation: 0,
+            join_generation,
+            force_retried: false,
             engine: Some(engine),
         });
         self.poll_native();
@@ -472,13 +488,15 @@ impl Coordinator {
     /// The engine produced its offer; TDLib carries it to the server and the
     /// answer goes straight back into the engine.
     fn send_join(self: &Rc<Self>, payload: String, audio_source_id: i32) {
-        let details = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| (active.group_call_id, active.chat_id, active.muted));
-        let Some((group_call_id, chat_id, muted)) = details else {
+        let details = self.inner.active.borrow().as_ref().map(|active| {
+            (
+                active.group_call_id,
+                active.chat_id,
+                active.muted,
+                active.join_generation,
+            )
+        });
+        let Some((group_call_id, chat_id, muted, generation)) = details else {
             return;
         };
         let session = Arc::clone(&self.inner.session);
@@ -504,6 +522,28 @@ impl Coordinator {
             let Some(coordinator) = weak.upgrade() else {
                 return;
             };
+            // Only the call and engine that produced this offer may have the
+            // answer, and only its own refusal is its failure.
+            let current = coordinator
+                .inner
+                .active
+                .borrow()
+                .as_ref()
+                .map(|active| (active.group_call_id, active.join_generation));
+            if current != Some((group_call_id, generation)) {
+                tracing::debug!(
+                    group_call_id,
+                    "join answer for an attempt that is over; dropped"
+                );
+                // A join the server admitted for a call the user has left is
+                // taken back — unless they are in that same call again, where
+                // their newer join replaces it on the server.
+                let rejoined = current.is_some_and(|(id, _)| id == group_call_id);
+                if matches!(&result, Ok(response) if !response.is_empty()) && !rejoined {
+                    let _ = session.leave_group_call(group_call_id).await;
+                }
+                return;
+            }
             match result {
                 Ok(response) if !response.is_empty() => {
                     let mut active = coordinator.inner.active.borrow_mut();
@@ -679,18 +719,24 @@ impl Coordinator {
                 // sharpest version of the reason: "muted by an administrator"
                 // said over a microphone that never went quiet is the one
                 // sentence in this window that cannot be checked by ear.
+                //
+                // Asked whatever `active.muted` says: that is the last state
+                // the engine *confirmed*, and `toggle_mute` leaves it alone
+                // while an unmute is in flight — exactly the moment the
+                // microphone is about to open. The request is idempotent, and
+                // `apply_mute_state` says nothing when nothing changed.
                 let engine_asked = {
                     let active = self.inner.active.borrow();
                     match active.as_ref() {
-                        Some(active) if !active.muted => match active.engine.as_ref() {
+                        Some(active) => match active.engine.as_ref() {
                             Some(engine) => {
                                 engine.set_muted(true);
                                 true
                             }
                             None => false,
                         },
-                        // Already muted, or no call: nothing to force.
-                        _ => true,
+                        // No call: nothing to force.
+                        None => true,
                     }
                 };
                 if !engine_asked {
@@ -759,10 +805,39 @@ impl Coordinator {
         let me = self.inner.session.store.group_call_self(group_call_id);
         // An administrator's mute reaches here by the same route as the user's
         // own, but it is not the same news: the user did not do this, and the
-        // button will not undo it.
+        // button will not undo it. And it is only that news once the engine
+        // says the microphone is quiet — an unmute that was already in flight
+        // can land after the force, and "muted" said over a live microphone
+        // is the one sentence here that cannot be checked by ear.
         let forced = me.as_ref().is_some_and(group_call::must_force_mute);
-        if forced {
+        if forced && muted {
+            if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                active.force_retried = false;
+            }
             self.announce("Muted by an administrator", Class::Urgent);
+        } else if forced {
+            let retried = {
+                let mut active = self.inner.active.borrow_mut();
+                match active.as_mut() {
+                    Some(active) if !active.force_retried => {
+                        active.force_retried = true;
+                        if let Some(engine) = &active.engine {
+                            engine.set_muted(true);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            self.announce(
+                if retried {
+                    "An administrator muted you, but your microphone is still on. Muting it now"
+                } else {
+                    "An administrator muted you, but your microphone could not be muted. \
+                     Leave the call to stop transmitting"
+                },
+                Class::Urgent,
+            );
         } else {
             self.announce(
                 tg_summary::self_mute_announcement(if muted {
