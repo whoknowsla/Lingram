@@ -322,7 +322,7 @@ fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
         show_profile_photo_file(state, path, false);
         return;
     }
-    if !state.minithumbnail.is_empty() {
+    if !state.minithumbnail.is_empty() && tg_core::image::within_limits(&state.minithumbnail) {
         let bytes = glib::Bytes::from_owned(state.minithumbnail.clone());
         if let Ok(texture) = gtk::gdk::Texture::from_bytes(&bytes) {
             state.picture.set_paintable(Some(&texture));
@@ -497,6 +497,13 @@ fn cancel_profile_full_download(state: &Rc<ProfilePhotoViewer>) {
 }
 
 fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: bool) {
+    if !picture_within_limits(path) {
+        state.status.set_label(TOO_LARGE_PROFILE_PICTURE);
+        state
+            .announcer
+            .announce(Class::Urgent, TOO_LARGE_PROFILE_PICTURE);
+        return;
+    }
     state.picture.set_filename(Some(path));
     state.full_ready.set(full);
     state
@@ -540,7 +547,7 @@ pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Ann
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_owned());
-    match tg_core::launch::file_risk(&name) {
+    match tg_core::launch::file_risk(&name).or_else(|| resolved_type_risk(path)) {
         None => launch_file(path, announcer),
         Some(risk) => {
             let Some(parent) = parent.cloned() else {
@@ -568,6 +575,22 @@ pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Ann
             });
         }
     }
+}
+
+/// The risk of the content type the desktop will resolve for `path` — the
+/// same query `launch_default_for_uri` makes, which sniffs the bytes when the
+/// name does not settle it. A file whose type cannot be read is treated as a
+/// local web page: asking is the safe answer to "we could not tell".
+fn resolved_type_risk(path: &str) -> Option<tg_core::launch::FileRisk> {
+    let info = gio::File::for_path(path).query_info(
+        gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    );
+    let Some(resolved) = info.ok().and_then(|info| info.content_type()) else {
+        return Some(tg_core::launch::FileRisk::LocalWebPage);
+    };
+    tg_core::launch::content_type_risk(|kind| gio::content_type_is_a(&resolved, kind))
 }
 
 /// The launch itself, once the policy has allowed it.
@@ -723,6 +746,23 @@ fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Wind
     (window, content)
 }
 
+const TOO_LARGE_PROFILE_PICTURE: &str = "This profile picture is too large to show safely";
+
+/// Whether the picture at `path` may be decoded in this process: its header
+/// is read and measured first (`tg_core::image`), because the decoder
+/// allocates for whatever pixel count the header claims and the process it
+/// would kill holds every account.
+fn picture_within_limits(path: &str) -> bool {
+    use std::io::Read;
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(tg_core::image::HEADER_PROBE_BYTES as u64)
+                .read_to_end(&mut header)
+        })
+        .is_ok_and(|_| tg_core::image::within_limits(&header))
+}
+
 fn present_photo(
     parent: &gtk::Window,
     announcer: &Announcer,
@@ -730,6 +770,17 @@ fn present_photo(
     path: &str,
     caption: &str,
 ) {
+    if !picture_within_limits(path) {
+        // Refused rather than risked; the file stays reachable through the
+        // desktop's own viewer, a separate process, behind the same checks
+        // every downloaded file gets.
+        announcer.announce(
+            Class::Urgent,
+            "This picture is too large or unusual to show here. Opening it in your image viewer instead.",
+        );
+        open_externally(Some(parent), path, announcer);
+        return;
+    }
     let (window, content) = shell(parent, announcer, title);
 
     let picture = gtk::Picture::for_filename(path);

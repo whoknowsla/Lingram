@@ -37,10 +37,64 @@ pub enum FileRisk {
 /// shebang handler and a `.exe` runs through Wine where that is installed —
 /// tdesktop only omits them because it applies a per-platform list.
 const EXECUTABLE: &[&str] = &[
-    "action", "apk", "app", "appimage", "bat", "bin", "cmd", "com", "command", "cpl", "csh", "deb",
-    "desktop", "exe", "hta", "jar", "js", "jse", "ksh", "lnk", "msc", "msi", "msp", "out", "pet",
-    "php", "pif", "pkg", "pl", "ps1", "pup", "py", "pyc", "pyw", "rb", "reg", "rpm", "run", "scf",
-    "scpt", "scr", "sct", "sh", "shar", "slp", "url", "vb", "vbe", "vbs", "workflow", "wsf", "wsh",
+    "action",
+    "apk",
+    "app",
+    "appimage",
+    "bat",
+    "bin",
+    "cmd",
+    "com",
+    "command",
+    "cpl",
+    "csh",
+    "deb",
+    "desktop",
+    "exe",
+    "flatpak",
+    "flatpakref",
+    "flatpakrepo",
+    "hta",
+    "jar",
+    "jnlp",
+    "js",
+    "jse",
+    "kdelnk",
+    "ksh",
+    "lnk",
+    "msc",
+    "msi",
+    "msp",
+    "out",
+    "pet",
+    "php",
+    "pif",
+    "pkg",
+    "pl",
+    "ps1",
+    "pup",
+    "py",
+    "pyc",
+    "pyw",
+    "rb",
+    "reg",
+    "rpm",
+    "run",
+    "scf",
+    "scpt",
+    "scr",
+    "sct",
+    "sh",
+    "shar",
+    "slp",
+    "snap",
+    "url",
+    "vb",
+    "vbe",
+    "vbs",
+    "workflow",
+    "wsf",
+    "wsh",
     "zsh",
 ];
 
@@ -55,16 +109,65 @@ const LOCAL_WEB_PAGE: &[&str] = &[
     "mhtml",
     "shtml",
     "svg",
+    "svgz",
     "webarchive",
+    "xht",
     "xhtm",
     "xhtml",
+    "xml",
+    "xsl",
+    "xslt",
 ];
 
-/// Whether opening this file should be confirmed first, and why.
+/// Content types the desktop runs, or hands to something that does. Checked
+/// with "is a", so a subtype (a Python 3 script, a PIE executable) is caught
+/// through its parent.
+const EXECUTABLE_TYPES: &[&str] = &[
+    "application/x-executable",
+    "application/x-sharedlib",
+    "application/x-shellscript",
+    "application/x-desktop",
+    "application/x-ms-dos-executable",
+    "application/x-msdownload",
+    "application/x-msi",
+    "application/x-ms-shortcut",
+    "application/x-mswinurl",
+    "application/x-java-archive",
+    "application/x-java-jnlp-file",
+    "application/vnd.android.package-archive",
+    "application/vnd.debian.binary-package",
+    "application/x-rpm",
+    "application/vnd.appimage",
+    "application/vnd.flatpak",
+    "application/vnd.flatpak.ref",
+    "application/vnd.flatpak.repo",
+    "application/vnd.snap",
+    "application/x-perl",
+    "application/x-php",
+    "application/x-ruby",
+    "application/javascript",
+    "text/javascript",
+    "text/x-python",
+    "text/x-python3",
+];
+
+/// Content types a browser opens as a page from a local origin.
+const LOCAL_WEB_PAGE_TYPES: &[&str] = &[
+    "text/html",
+    "application/xhtml+xml",
+    "application/xml",
+    "text/xml",
+    "image/svg+xml",
+    "application/x-mimearchive",
+    "multipart/related",
+];
+
+/// Whether opening this file should be confirmed first, judged by its name.
 ///
-/// The name is matched, not the content type: the content type the desktop
-/// resolves comes from the extension anyway, and the extension is the part
-/// the sender chose.
+/// The name alone is not the whole answer: a name with no extension, or one
+/// the desktop does not know, is typed by *sniffing the bytes*, and bytes
+/// that look like HTML open in the browser. [`content_type_risk`] is the
+/// other half, and the launcher asks both.
 pub fn file_risk(name: &str) -> Option<FileRisk> {
     let extension = name
         .rsplit_once('.')
@@ -76,6 +179,20 @@ pub fn file_risk(name: &str) -> Option<FileRisk> {
         return Some(FileRisk::Executable);
     }
     if LOCAL_WEB_PAGE.contains(&extension.as_str()) {
+        return Some(FileRisk::LocalWebPage);
+    }
+    None
+}
+
+/// Whether a file of the content type the desktop resolved should be
+/// confirmed first. `is_a` answers "is the resolved type this one, or a
+/// subtype of it" — `gio::content_type_is_a` in the launcher — so this stays
+/// free of GIO and testable.
+pub fn content_type_risk(is_a: impl Fn(&str) -> bool) -> Option<FileRisk> {
+    if EXECUTABLE_TYPES.iter().any(|kind| is_a(kind)) {
+        return Some(FileRisk::Executable);
+    }
+    if LOCAL_WEB_PAGE_TYPES.iter().any(|kind| is_a(kind)) {
         return Some(FileRisk::LocalWebPage);
     }
     None
@@ -126,6 +243,14 @@ pub fn uri_policy(uri: &str) -> UriPolicy {
     }
 }
 
+/// Whether `uri` is an `http` or `https` address — the only thing a payment
+/// provider's terms or verification page may be. Those URLs come from the
+/// bot's invoice and the provider's answer, and are opened at a moment the
+/// user expects a browser; anything else is refused rather than asked about.
+pub fn is_web_url(uri: &str) -> bool {
+    matches!(scheme_of(uri.trim()).as_deref(), Some("http" | "https"))
+}
+
 /// The scheme of `uri`, lowercased, or `None` when it has none.
 ///
 /// Parsed by hand rather than by string search, because the point is to
@@ -152,6 +277,33 @@ fn scheme_of(uri: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_addresses_are_payment_pages() {
+        assert!(is_web_url("https://pay.example/verify"));
+        assert!(is_web_url(" HTTP://pay.example"));
+        assert!(!is_web_url("file:///etc/passwd"));
+        assert!(!is_web_url("smb://host/share"));
+        assert!(!is_web_url("pay.example/verify"));
+    }
+
+    #[test]
+    fn a_sniffed_page_or_script_is_confirmed_whatever_its_name() {
+        // A name with no extension says nothing; the resolved type does.
+        assert_eq!(file_risk("invoice"), None);
+        assert_eq!(
+            content_type_risk(|kind| kind == "text/html"),
+            Some(FileRisk::LocalWebPage)
+        );
+        assert_eq!(
+            content_type_risk(|kind| kind == "application/x-shellscript"),
+            Some(FileRisk::Executable)
+        );
+        assert_eq!(content_type_risk(|kind| kind == "application/pdf"), None);
+        assert_eq!(file_risk("page.xht"), Some(FileRisk::LocalWebPage));
+        assert_eq!(file_risk("feed.xml"), Some(FileRisk::LocalWebPage));
+        assert_eq!(file_risk("app.flatpakref"), Some(FileRisk::Executable));
+    }
 
     #[test]
     fn ordinary_documents_open_without_a_question() {

@@ -226,6 +226,15 @@ async fn accept_terms(ctx: &Rc<Ctx>, invoice: &Invoice) -> bool {
     } else {
         return true;
     };
+    // The terms must be readable before they can be accepted, and the link is
+    // the seller's own string: a non-web address is refused, not opened.
+    if !tg_core::launch::is_web_url(url) {
+        ctx.announcer.announce(
+            Class::Urgent,
+            "The seller's payment terms are not a web address, so this payment cannot continue",
+        );
+        return false;
+    }
 
     let dialog = adw::AlertDialog::new(
         Some("Payment terms"),
@@ -782,6 +791,13 @@ async fn submit(
     }
     if result.verification_url.is_empty() {
         return Err("The payment was not completed".into());
+    }
+    if !tg_core::launch::is_web_url(&result.verification_url) {
+        return Err(
+            "The payment provider asked to open something that is not a web page; \
+                    it was not opened and the payment was not completed"
+                .into(),
+        );
     }
     gio::AppInfo::launch_default_for_uri(&result.verification_url, None::<&gio::AppLaunchContext>)
         .map_err(|error| format!("Could not open payment verification: {error}"))?;

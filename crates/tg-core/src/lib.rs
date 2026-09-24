@@ -17,6 +17,7 @@ pub mod config;
 pub mod events;
 pub mod group_call;
 pub mod history;
+pub mod image;
 pub mod interaction;
 pub mod keystore;
 pub mod launch;
