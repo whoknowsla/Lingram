@@ -1950,7 +1950,7 @@ mod tests {
         let (width, height, rgba) = i420_to_rgba(&frame).expect("valid frame");
         assert_eq!((width, height), (2, 2));
         assert_eq!(rgba.len(), 16);
-        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]
