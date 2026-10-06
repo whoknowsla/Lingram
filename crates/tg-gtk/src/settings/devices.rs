@@ -7,7 +7,7 @@ use glib::clone;
 use tg_core::account::ActiveSession;
 
 use super::dialogs;
-use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
+use super::{action_row, button_row, category, on_open, run, run_and_reload, Ctx, DynamicRows};
 
 /// Telegram's own choices for "log out devices that have been idle this long".
 const TTL_OPTIONS: [(&str, i64); 4] = [
@@ -29,8 +29,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     terminate_all.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong(rename_to = category)]
+        row,
         move |_| {
             let ctx = Rc::clone(&ctx);
+            let category = category.clone();
             glib::spawn_future_local(async move {
                 if super::confirm(
                     &ctx,
@@ -41,9 +44,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 .await
                 {
                     let ctx2 = Rc::clone(&ctx);
-                    run(&ctx, "Other devices logged out", async move {
-                        ctx2.session.terminate_other_sessions().await
-                    });
+                    run_and_reload(
+                        &ctx,
+                        &category,
+                        None,
+                        "Other devices logged out",
+                        async move { ctx2.session.terminate_other_sessions().await },
+                    );
                 }
             });
         }
@@ -84,11 +91,17 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     disconnect_all.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong(rename_to = category)]
+        row,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "All websites disconnected", async move {
-                ctx2.session.disconnect_all_websites().await
-            });
+            run_and_reload(
+                &ctx,
+                &category,
+                None,
+                "All websites disconnected",
+                async move { ctx2.session.disconnect_all_websites().await },
+            );
         }
     ));
 
@@ -102,9 +115,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     direct.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong(rename_to = category)]
+        row,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Connecting directly", async move {
+            run_and_reload(&ctx, &category, None, "Connecting directly", async move {
                 ctx2.session.disable_proxy().await
             });
         }
@@ -138,7 +153,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         n => format!("{n} other devices"),
                     });
                     for session in sessions {
-                        let entry = device_row(&ctx, &session);
+                        let entry = device_row(&ctx, &row, &all_row, &session);
                         device_rows.add(&row, &entry);
                     }
                 }
@@ -160,11 +175,19 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             disconnect.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
+                                #[strong(rename_to = category)]
+                                row,
+                                #[strong]
+                                websites_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
-                                    run(&ctx, "Website disconnected", async move {
-                                        ctx2.session.disconnect_website(id).await
-                                    });
+                                    run_and_reload(
+                                        &ctx,
+                                        &category,
+                                        Some(websites_header.clone().upcast()),
+                                        "Website disconnected",
+                                        async move { ctx2.session.disconnect_website(id).await },
+                                    );
                                 }
                             ));
                             website_rows.add(&row, &entry);
@@ -198,21 +221,37 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             use_button.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
+                                #[strong(rename_to = category)]
+                                row,
+                                #[strong]
+                                proxy_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
-                                    run(&ctx, "Proxy in use", async move {
-                                        ctx2.session.enable_proxy(id).await
-                                    });
+                                    run_and_reload(
+                                        &ctx,
+                                        &category,
+                                        Some(proxy_header.clone().upcast()),
+                                        "Proxy in use",
+                                        async move { ctx2.session.enable_proxy(id).await },
+                                    );
                                 }
                             ));
                             remove.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
+                                #[strong(rename_to = category)]
+                                row,
+                                #[strong]
+                                proxy_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
-                                    run(&ctx, "Proxy removed", async move {
-                                        ctx2.session.remove_proxy(id).await
-                                    });
+                                    run_and_reload(
+                                        &ctx,
+                                        &category,
+                                        Some(proxy_header.clone().upcast()),
+                                        "Proxy removed",
+                                        async move { ctx2.session.remove_proxy(id).await },
+                                    );
                                 }
                             ));
                             proxy_rows.add(&row, &entry);
@@ -227,14 +266,24 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     add_proxy.connect_clicked(clone!(
         #[strong]
         ctx,
-        move |_| dialogs::add_proxy(&ctx, || {})
+        #[strong(rename_to = category)]
+        row,
+        move |_| {
+            let category = category.clone();
+            dialogs::add_proxy(&ctx, move || super::reload_category(&category))
+        }
     ));
 
     on_open(&row, reload);
     row
 }
 
-fn device_row(ctx: &Rc<Ctx>, session: &ActiveSession) -> adw::ActionRow {
+fn device_row(
+    ctx: &Rc<Ctx>,
+    category: &super::Category,
+    landing: &adw::ActionRow,
+    session: &ActiveSession,
+) -> adw::ActionRow {
     let title = if session.application_name.is_empty() {
         "Unknown application".to_owned()
     } else {
@@ -245,14 +294,20 @@ fn device_row(ctx: &Rc<Ctx>, session: &ActiveSession) -> adw::ActionRow {
     }
     let (row, button) = super::destructive_button_row(&title, &session.describe(), "Log out");
     let id = session.id;
+    let category = category.clone();
+    let landing: gtk::Widget = landing.clone().upcast();
     button.connect_clicked(clone!(
         #[strong]
         ctx,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Device logged out", async move {
-                ctx2.session.terminate_session(id).await
-            });
+            run_and_reload(
+                &ctx,
+                &category,
+                Some(landing.clone()),
+                "Device logged out",
+                async move { ctx2.session.terminate_session(id).await },
+            );
         }
     ));
     row

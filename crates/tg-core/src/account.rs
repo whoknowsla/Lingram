@@ -585,6 +585,15 @@ impl NetworkKind {
         }
     }
 
+    /// A stable name for this kind, for keys this client stores.
+    pub fn id(self) -> &'static str {
+        match self {
+            NetworkKind::WiFi => "wifi",
+            NetworkKind::Mobile => "mobile",
+            NetworkKind::Other => "other",
+        }
+    }
+
     pub fn to_json(self) -> Value {
         let name = match self {
             NetworkKind::WiFi => "networkTypeWiFi",

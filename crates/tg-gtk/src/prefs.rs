@@ -42,6 +42,11 @@ impl Prefs {
         }
     }
 
+    /// Where these preferences are stored, for Settings > About to say.
+    pub fn file(&self) -> PathBuf {
+        AppSettings::path(&self.inner.dir)
+    }
+
     pub fn get(&self) -> AppSettings {
         self.inner.settings.borrow().clone()
     }

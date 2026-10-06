@@ -187,7 +187,7 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     row
 }
 
-pub(super) fn about() -> Category {
+pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
     let row = category("About", concat!("Lingram ", env!("CARGO_PKG_VERSION")));
     row.add_row(&action_row(
         "Lingram",
@@ -197,9 +197,12 @@ pub(super) fn about() -> Category {
             " — keyboard-first Telegram for Linux"
         ),
     ));
+    // The file really in use, not where it usually is: the data directory
+    // follows `XDG_DATA_HOME`, and the user reading this is usually about to
+    // go and look at it.
     row.add_row(&action_row(
         "Settings file",
-        "~/.local/share/lingram/settings.json",
+        &ctx.prefs.file().display().to_string(),
     ));
     row
 }

@@ -6,11 +6,14 @@
 //! state that must be read back rather than assumed
 //! (`subsystem-application-state.md`, `design-lessons.md`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::account::NetworkKind;
 use crate::shortcuts::Overrides;
+use crate::types::UserId;
 
 /// How much the client says out loud. The tiers come from the announcement
 /// policy matrix (`accessibility-observations.md §6`), which prescribes a
@@ -213,6 +216,35 @@ pub struct AppSettings {
     /// The keyboard shortcuts the user changed, and nothing else — every
     /// command left alone follows its default (`shortcuts::Overrides`).
     pub shortcuts: Overrides,
+    /// The auto-download switches as this client last wrote them.
+    pub auto_download: AutoDownloadChoices,
+}
+
+/// Auto-download switches as last written, per account and network kind.
+///
+/// TDLib takes these (`setAutoDownloadSettings`) but cannot give them back —
+/// it offers only presets (`getAutoDownloadSettingsPresets`) — so a switch
+/// drawn from the server can only ever show a guess. Unigram keeps what it
+/// wrote (`SettingsService.AutoDownload`) and so does this: the switch shows
+/// the last answer that the server accepted, and a preset only until there
+/// is one. Keyed by the account's Telegram user id, because the setting
+/// belongs to an account while this file is shared by all of them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AutoDownloadChoices(BTreeMap<String, bool>);
+
+impl AutoDownloadChoices {
+    fn key(user_id: UserId, network: NetworkKind) -> String {
+        format!("{user_id}:{}", network.id())
+    }
+
+    pub fn get(&self, user_id: UserId, network: NetworkKind) -> Option<bool> {
+        self.0.get(&Self::key(user_id, network)).copied()
+    }
+
+    pub fn set(&mut self, user_id: UserId, network: NetworkKind, enabled: bool) {
+        self.0.insert(Self::key(user_id, network), enabled);
+    }
 }
 
 impl Default for AppSettings {
@@ -231,6 +263,7 @@ impl Default for AppSettings {
             audio_output: DevicePreference::default(),
             call_camera: DevicePreference::default(),
             shortcuts: Overrides::default(),
+            auto_download: AutoDownloadChoices::default(),
         }
     }
 }
@@ -317,10 +350,28 @@ mod tests {
                 );
                 shortcuts
             },
+            auto_download: {
+                let mut choices = AutoDownloadChoices::default();
+                choices.set(42, NetworkKind::Mobile, false);
+                choices
+            },
         };
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Each account keeps its own answer for each network: the file is
+    /// shared by every account, the setting is not.
+    #[test]
+    fn auto_download_choices_are_per_account_and_per_network() {
+        let mut choices = AutoDownloadChoices::default();
+        assert_eq!(choices.get(1, NetworkKind::WiFi), None);
+        choices.set(1, NetworkKind::WiFi, false);
+        choices.set(2, NetworkKind::WiFi, true);
+        assert_eq!(choices.get(1, NetworkKind::WiFi), Some(false));
+        assert_eq!(choices.get(2, NetworkKind::WiFi), Some(true));
+        assert_eq!(choices.get(1, NetworkKind::Mobile), None);
     }
 
     #[test]

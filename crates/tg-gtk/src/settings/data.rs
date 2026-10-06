@@ -9,6 +9,7 @@ use tg_core::account::{Language, NetworkKind, AUTO_DELETE_OPTIONS};
 
 use super::dialogs;
 use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
+use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -44,9 +45,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     ));
 
     // -- Auto-download -----------------------------------------------------
-    // TDLib exposes presets rather than the values in force, so the switches
-    // write a preset-derived setting per network kind instead of pretending
-    // to show what is currently set.
+    // TDLib takes these but cannot give them back — it offers presets, not the
+    // values in force — so each switch shows the answer this client last
+    // wrote and the server accepted (`AppSettings::auto_download`), and the
+    // medium preset only until there is one. Nothing is drawn as "on" before
+    // either is known.
     let mut auto_switches = Vec::new();
     for network in NetworkKind::ALL {
         let switch = adw::SwitchRow::builder()
@@ -55,7 +58,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 network.label().to_lowercase()
             ))
             .subtitle("Download photos and small files without asking")
-            .active(true)
+            .sensitive(false)
             .build();
         row.add_row(&switch);
         switch.connect_active_notify(clone!(
@@ -66,15 +69,39 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     return;
                 }
                 let enabled = switch.is_active();
+                let user_id = ctx.session.store.my_id();
                 let ctx2 = Rc::clone(&ctx);
-                run(&ctx, "Auto-download updated", async move {
-                    let mut settings = ctx2.session.auto_download_preset().await?;
-                    settings.enabled = enabled;
-                    ctx2.session.set_auto_download(network, &settings).await
+                let switch = switch.clone();
+                glib::spawn_future_local(async move {
+                    let written = async {
+                        let mut settings = ctx2.session.auto_download_preset().await?;
+                        settings.enabled = enabled;
+                        ctx2.session.set_auto_download(network, &settings).await
+                    }
+                    .await;
+                    match written {
+                        Ok(()) => {
+                            ctx2.prefs.record(|settings| {
+                                settings.auto_download.set(user_id, network, enabled)
+                            });
+                            ctx2.announcer
+                                .announce(Class::Info, "Auto-download updated");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "auto-download write failed");
+                            // The switch goes back to what the server still
+                            // holds rather than showing an answer it refused.
+                            ctx2.quietly(|| switch.set_active(!enabled));
+                            ctx2.announcer.announce(
+                                Class::Urgent,
+                                &format!("Auto-download was not changed: {error}"),
+                            );
+                        }
+                    }
                 });
             }
         ));
-        auto_switches.push(switch);
+        auto_switches.push((network, switch));
     }
 
     // -- Default auto-delete timer ----------------------------------------
@@ -157,6 +184,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         let folder_rows = Rc::clone(&folder_rows);
         let stickers_header = stickers_header.clone();
         let sticker_rows = Rc::clone(&sticker_rows);
+        let auto_switches = auto_switches.clone();
         move || {
             let ctx = Rc::clone(&ctx);
             let row = row.clone();
@@ -168,7 +196,22 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             let folder_rows = Rc::clone(&folder_rows);
             let stickers_header = stickers_header.clone();
             let sticker_rows = Rc::clone(&sticker_rows);
+            let auto_switches = auto_switches.clone();
             glib::spawn_future_local(async move {
+                let user_id = ctx.session.store.my_id();
+                let written = ctx.prefs.get().auto_download;
+                let preset = ctx.session.auto_download_preset().await.ok();
+                for (network, switch) in &auto_switches {
+                    let shown = written
+                        .get(user_id, *network)
+                        .or(preset.as_ref().map(|preset| preset.enabled));
+                    // Neither known: left insensitive rather than guessed.
+                    if let Some(enabled) = shown {
+                        ctx.quietly(|| switch.set_active(enabled));
+                        switch.set_sensitive(true);
+                    }
+                }
+
                 if let Ok(stats) = ctx.session.storage_statistics().await {
                     storage_row.set_subtitle(&format!(
                         "{} in {} files, database {}",
@@ -214,9 +257,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             delete.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
+                                #[strong(rename_to = category)]
+                                row,
+                                #[strong]
+                                folders_header,
                                 move |_| {
                                     let ctx = Rc::clone(&ctx);
                                     let title = title.clone();
+                                    let category = category.clone();
+                                    let landing: gtk::Widget = folders_header.clone().upcast();
                                     glib::spawn_future_local(async move {
                                         if super::confirm(
                                             &ctx,
@@ -227,9 +276,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                         .await
                                         {
                                             let ctx2 = Rc::clone(&ctx);
-                                            run(&ctx, "Folder deleted", async move {
-                                                ctx2.session.delete_chat_folder(id).await
-                                            });
+                                            super::run_and_reload(
+                                                &ctx,
+                                                &category,
+                                                Some(landing),
+                                                "Folder deleted",
+                                                async move {
+                                                    ctx2.session.delete_chat_folder(id).await
+                                                },
+                                            );
                                         }
                                     });
                                 }
@@ -257,11 +312,19 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             remove.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
+                                #[strong(rename_to = category)]
+                                row,
+                                #[strong]
+                                stickers_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
-                                    run(&ctx, "Sticker set removed", async move {
-                                        ctx2.session.remove_sticker_set(id).await
-                                    });
+                                    super::run_and_reload(
+                                        &ctx,
+                                        &category,
+                                        Some(stickers_header.clone().upcast()),
+                                        "Sticker set removed",
+                                        async move { ctx2.session.remove_sticker_set(id).await },
+                                    );
                                 }
                             ));
                             sticker_rows.add(&row, &entry);
@@ -276,7 +339,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     new_folder.connect_clicked(clone!(
         #[strong]
         ctx,
-        move |_| dialogs::create_folder(&ctx, || {})
+        #[strong(rename_to = category)]
+        row,
+        move |_| {
+            let category = category.clone();
+            dialogs::create_folder(&ctx, move || super::reload_category(&category))
+        }
     ));
 
     on_open(&row, reload);

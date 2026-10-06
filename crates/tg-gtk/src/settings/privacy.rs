@@ -188,7 +188,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     n => format!("{n} people"),
                 });
                 for sender in senders {
-                    let entry = blocked_row(&ctx_blocked, &sender).await;
+                    let entry = blocked_row(&ctx_blocked, &row, &blocked_header, &sender).await;
                     blocked_rows.add(&row, &entry);
                 }
             });
@@ -198,8 +198,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     password_button.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong]
+        password_row,
         move |_| {
             let ctx = Rc::clone(&ctx);
+            let password_row = password_row.clone();
             glib::spawn_future_local(async move {
                 let has_password = ctx
                     .session
@@ -211,8 +214,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     // Refresh the subtitle from the server, not from what we
                     // think we just did.
                     let ctx3 = Rc::clone(&ctx2);
+                    let password_row = password_row.clone();
                     glib::spawn_future_local(async move {
-                        let _ = ctx3.session.password_state().await;
+                        if let Ok(state) = ctx3.session.password_state().await {
+                            password_row.set_subtitle(&state.describe());
+                        }
                     });
                 });
             });
@@ -223,7 +229,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     row
 }
 
-async fn blocked_row(ctx: &Rc<Ctx>, sender: &BlockedSender) -> adw::ActionRow {
+async fn blocked_row(
+    ctx: &Rc<Ctx>,
+    category: &super::Category,
+    landing: &adw::ActionRow,
+    sender: &BlockedSender,
+) -> adw::ActionRow {
     let name = if sender.user_id != 0 {
         ctx.session
             .store
@@ -239,15 +250,21 @@ async fn blocked_row(ctx: &Rc<Ctx>, sender: &BlockedSender) -> adw::ActionRow {
     };
     let (row, button) = button_row(&name, "Blocked", "Unblock");
     let sender = sender.clone();
+    let category = category.clone();
+    let landing: gtk::Widget = landing.clone().upcast();
     button.connect_clicked(clone!(
         #[strong]
         ctx,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
             let sender = sender.clone();
-            run(&ctx, "Unblocked", async move {
-                ctx2.session.unblock_sender(&sender).await
-            });
+            super::run_and_reload(
+                &ctx,
+                &category,
+                Some(landing.clone()),
+                "Unblocked",
+                async move { ctx2.session.unblock_sender(&sender).await },
+            );
         }
     ));
     row

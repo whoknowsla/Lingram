@@ -135,7 +135,7 @@ pub fn build(
             },
             &view,
         ),
-        local::about(),
+        local::about(&ctx),
     ];
 
     // -- The list of categories -------------------------------------------
@@ -530,6 +530,46 @@ pub(crate) fn run(
             }
         }
     });
+}
+
+/// A write that changes one of a category's own lists — a device logged out,
+/// a person unblocked, a proxy put in use. On success the category is read
+/// back from the server, because a row for something that is gone, or a
+/// "Use" button on the proxy now in use, is a list that lies.
+///
+/// Focus moves first to `landing`, a row the reload keeps: the row the user
+/// acted from is about to be removed, and focus left on a removed row is
+/// focus nowhere.
+pub(crate) fn run_and_reload(
+    ctx: &Rc<Ctx>,
+    category: &Category,
+    landing: Option<gtk::Widget>,
+    success: &'static str,
+    task: impl std::future::Future<Output = tg_core::TdResult<()>> + 'static,
+) {
+    let ctx = Rc::clone(ctx);
+    let category = category.clone();
+    glib::spawn_future_local(async move {
+        match task.await {
+            Ok(()) => {
+                if let Some(landing) = landing {
+                    landing.grab_focus();
+                }
+                ctx.announcer.announce(Class::Info, success);
+                category.loader()();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "settings write failed");
+                ctx.announcer
+                    .announce(Class::Urgent, &format!("That did not work: {e}"));
+            }
+        }
+    });
+}
+
+/// Re-reads a category from the server, for an editor that changed it.
+pub(crate) fn reload_category(category: &Category) {
+    category.loader()();
 }
 
 /// Confirms a destructive action before it happens.
