@@ -25,9 +25,10 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::gio;
 use tg_core::accounts::{AccountRecord, MAX_ACCOUNTS};
+use tg_core::call::{CallMedia, CallShortcut};
 use tg_core::interaction::{ConversationHost, EscapeAction};
 use tg_core::shortcuts::{Chord, Command};
-use tg_core::types::{AuthState, ChatListKey, ConnectionState, NotificationItem};
+use tg_core::types::{AuthState, ChatId, ChatListKey, ConnectionState, NotificationItem};
 use tg_core::Session;
 
 use crate::accounts::AccountManager;
@@ -731,22 +732,28 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
     }
 
+    let chats = Rc::new(chat_list::build(session, &announcer, &gtk_window, prefs));
+
     // One call at a time, of either kind: while either coordinator holds a
-    // call, the conversation header offers no way to start another. The two
-    // are combined here because "in a call" is a fact about the application,
-    // not about one coordinator (`tg_core::call::call_controls`).
+    // call, neither the conversation header nor the chat list's Call submenu
+    // offers a way to start another. The two are combined here because "in
+    // a call" is a fact about the application, not about one coordinator
+    // (`tg_core::call::call_controls`).
     {
         let private = Rc::downgrade(&call_coordinator);
         let group = Rc::downgrade(&group_call_coordinator);
         let apply: Rc<dyn Fn()> = Rc::new({
             let chat_view = Rc::downgrade(&chat_view);
+            let chats = Rc::downgrade(&chats);
             move || {
-                let Some(chat_view) = chat_view.upgrade() else {
-                    return;
-                };
                 let busy = private.upgrade().is_some_and(|c| c.is_busy())
                     || group.upgrade().is_some_and(|c| c.is_busy());
-                chat_view.set_call_in_progress(busy);
+                if let Some(chat_view) = chat_view.upgrade() {
+                    chat_view.set_call_in_progress(busy);
+                }
+                if let Some(chats) = chats.upgrade() {
+                    chats.set_call_in_progress(busy);
+                }
             }
         });
         call_coordinator.connect_busy_changed({
@@ -758,7 +765,40 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             move |_| apply()
         });
     }
-    let chats = Rc::new(chat_list::build(session, &announcer, &gtk_window));
+
+    // Starting a call from outside the conversation header: the chat list's
+    // Call submenu and the two start-call keys. Both resolve the chat at the
+    // moment they act, through `tg_core::call::call_shortcut`, so a menu
+    // opened before a video chat ended cannot join a call that is gone.
+    let start_call: Rc<dyn Fn(CallMedia, Option<ChatId>)> = {
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let prefs = prefs.clone();
+        let call_coordinator = Rc::clone(&call_coordinator);
+        let group_call_coordinator = Rc::clone(&group_call_coordinator);
+        Rc::new(move |media, chat_id| {
+            let offer = chat_id
+                .and_then(|chat_id| session.store.chat(chat_id))
+                .map(|chat| calls::call_offer(&session, &chat));
+            match (tg_core::call::call_shortcut(media, offer.as_ref()), chat_id) {
+                (CallShortcut::Person { user_id, video }, _) => {
+                    call_coordinator.start_outgoing(user_id, video);
+                }
+                (CallShortcut::VideoChat(entry), Some(chat_id)) => {
+                    group_call_coordinator.activate(chat_id, entry);
+                }
+                (CallShortcut::VideoChat(_), None) => {}
+                (CallShortcut::Refuse(refusal), _) => announcer.announce(
+                    Class::Urgent,
+                    &tg_summary::call_refusal(refusal, &prefs.keymap()),
+                ),
+            }
+        })
+    };
+    chats.connect_call({
+        let start_call = Rc::clone(&start_call);
+        move |media, chat_id| start_call(media, Some(chat_id))
+    });
 
     let connection_label = gtk::Label::builder()
         .label("")
@@ -1489,6 +1529,43 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 announcer_for_focus.announce(Class::Info, "Chat list");
             }
         });
+    }
+
+    // The start-call keys act on the chat the user is on: the focused chat
+    // row, or else the conversation on screen. The conversation window's
+    // keys only ever mean its conversation — the main window keeps a focused
+    // row of its own while another window has the keyboard.
+    //
+    // Bound on both hosts, like Ctrl+F below.
+    for (widget, in_conversation_window) in [
+        (outer.clone().upcast::<gtk::Widget>(), false),
+        (conversation_window.clone().upcast(), true),
+    ] {
+        let chats = Rc::clone(&chats);
+        let chat_view = Rc::clone(&chat_view);
+        let prefs = prefs.clone();
+        let start_call = Rc::clone(&start_call);
+        let controller = gtk::EventControllerKey::new();
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        controller.connect_key_pressed(move |controller, key, _, state| {
+            let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
+                return glib::Propagation::Proceed;
+            };
+            let keys = [Command::VoiceCall, Command::VideoCall];
+            let media = match prefs.keymap().command_among(&chord, &keys) {
+                Some(Command::VoiceCall) => CallMedia::Voice,
+                Some(Command::VideoCall) => CallMedia::Video,
+                _ => return glib::Propagation::Proceed,
+            };
+            let row = (!in_conversation_window)
+                .then(|| chats.chat_with_focus())
+                .flatten();
+            let conversation = (chat_view.is_open() && chat_view.root.is_mapped())
+                .then(|| chat_view.current_chat_id());
+            start_call(media, row.or(conversation));
+            glib::Propagation::Stop
+        });
+        widget.add_controller(controller);
     }
 
     // Search this conversation (Ctrl+F) follows Unigram: when a conversation

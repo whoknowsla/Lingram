@@ -7,6 +7,7 @@
 //! "Control R" after the user moved recording to another key is a control
 //! that lies.
 
+use tg_core::call::CallRefusal;
 use tg_core::shortcuts::{Category, Chord, Command, Keymap};
 
 pub fn shortcut_category_label(category: Category) -> &'static str {
@@ -38,6 +39,8 @@ pub fn shortcut_command_label(command: Command) -> &'static str {
         Command::RetrySend => "Try sending again",
         Command::ReadText => "Open selectable text",
         Command::JumpToNewest => "Jump to the newest message",
+        Command::VoiceCall => "Voice call, or a group's video chat",
+        Command::VideoCall => "Video call",
         Command::AnswerCall => "Answer a call",
         Command::DeclineCall => "Decline a call",
         Command::MuteMicrophone => "Mute or unmute the microphone",
@@ -198,7 +201,7 @@ pub fn shortcut_category_row_label(keymap: &Keymap, category: Category) -> Strin
 pub fn shortcut_capture_prompt(command: Command) -> String {
     let label = shortcut_command_label(command);
     let default = chord_spoken(&command.default_chord());
-    let rule = if command.category() == Category::History {
+    let rule = if command.takes_plain_keys() {
         ""
     } else {
         " It needs Control or Alt, or a function key."
@@ -224,7 +227,7 @@ pub fn shortcut_held(keymap: &Keymap, command: Command, chord: &Chord) -> String
     let shared = keymap.shares(command, chord);
     if !shared.is_empty() {
         let others = join_labels(&shared);
-        if command.category() == Category::Calls {
+        if command.heard_only_during_calls() {
             sentence.push_str(&format!(
                 " Outside calls it stays the shortcut for {others}."
             ));
@@ -408,6 +411,70 @@ pub fn call_still_running(keymap: &Keymap) -> String {
     }
 }
 
+/// The conversation header's Voice call button.
+pub fn voice_call_button_description(keymap: &Keymap) -> String {
+    with_shortcut(
+        "Calls this person without video",
+        keymap,
+        Command::VoiceCall,
+    )
+}
+
+/// The conversation header's Video call button.
+pub fn video_call_button_description(keymap: &Keymap) -> String {
+    with_shortcut(
+        "Calls this person with the camera enabled",
+        keymap,
+        Command::VideoCall,
+    )
+}
+
+/// The conversation header's video-chat button, whose label already says
+/// what it does: the Voice call key does the same from anywhere.
+pub fn video_chat_button_description(keymap: &Keymap) -> String {
+    shortcut_hint(keymap, Command::VoiceCall)
+}
+
+fn with_shortcut(sentence: &str, keymap: &Keymap, command: Command) -> String {
+    match spoken(keymap, command) {
+        Some(chord) => format!("{sentence}. Shortcut: {chord}"),
+        None => sentence.to_owned(),
+    }
+}
+
+/// Said when a start-call key finds nothing to call, naming the reason.
+pub fn call_refusal(refusal: CallRefusal, keymap: &Keymap) -> String {
+    match refusal {
+        CallRefusal::NoChat => {
+            "No chat to call. Focus a chat in the list or open a conversation first".to_owned()
+        }
+        CallRefusal::SavedMessages => "Saved Messages cannot be called".to_owned(),
+        CallRefusal::Bot => "Bots cannot be called".to_owned(),
+        CallRefusal::DeletedAccount => "A deleted account cannot be called".to_owned(),
+        CallRefusal::PersonNotLoaded => {
+            "This person's details have not loaded yet. Try again in a moment".to_owned()
+        }
+        CallRefusal::SecretChat => {
+            "Calls go through the ordinary chat with this person, not the secret chat".to_owned()
+        }
+        CallRefusal::NoVideoChat => {
+            "No video chat is running here, and starting one needs the right to manage video \
+             chats"
+                .to_owned()
+        }
+        CallRefusal::VideoChatHasNoCamera => {
+            match spoken(keymap, Command::VoiceCall) {
+                Some(chord) => {
+                    format!("Video chats have no camera in Lingram. {chord} goes to this chat's video chat")
+                }
+                None => "Video chats have no camera in Lingram. The chat's Call menu goes to its \
+                     video chat"
+                    .to_owned(),
+            }
+        }
+    }
+}
+
 /// The video chat's participant list description.
 pub fn participants_description(keymap: &Keymap) -> String {
     let mute = spoken(keymap, Command::MuteParticipant)
@@ -491,6 +558,51 @@ mod tests {
             shared.contains("During a call it is the shortcut for Mute or unmute"),
             "{shared}"
         );
+        // Starting a call is listed with the calls but heard outside them,
+        // so it is the everyday command of the two.
+        let starting = shortcut_held(&keymap, Command::VoiceCall, &chord("<Control><Shift>m"));
+        assert!(
+            starting.contains("During a call it is the shortcut for Mute or unmute"),
+            "{starting}"
+        );
+        let prompt = shortcut_capture_prompt(Command::VideoCall);
+        assert!(prompt.contains("Control or Alt"), "{prompt}");
+        assert!(prompt.contains("Control Shift K"), "{prompt}");
+    }
+
+    #[test]
+    fn the_call_keys_are_named_where_the_calls_are() {
+        let defaults = Keymap::default();
+        assert_eq!(
+            shortcut_row_label(&defaults, Command::VoiceCall),
+            "Voice call, or a group's video chat: Control Shift P"
+        );
+        assert_eq!(
+            voice_call_button_description(&defaults),
+            "Calls this person without video. Shortcut: Control Shift P"
+        );
+        assert_eq!(
+            video_call_button_description(&defaults),
+            "Calls this person with the camera enabled. Shortcut: Control Shift K"
+        );
+        assert_eq!(
+            video_chat_button_description(&defaults),
+            "Shortcut: Control Shift P"
+        );
+        assert_eq!(
+            call_refusal(CallRefusal::VideoChatHasNoCamera, &defaults),
+            "Video chats have no camera in Lingram. Control Shift P goes to this chat's video chat"
+        );
+
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, chord("<Control><Shift>p"));
+        let changed = Keymap::new(&overrides);
+        assert_eq!(
+            voice_call_button_description(&changed),
+            "Calls this person without video"
+        );
+        assert_eq!(video_chat_button_description(&changed), "");
+        assert!(!call_refusal(CallRefusal::VideoChatHasNoCamera, &changed).contains("Control"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! What the conversation header's private-call controls offer.
+//! What the conversation header's private-call controls offer, and what a
+//! chat can be called with from the chat list and the start-call keys.
 //!
 //! The rule itself is Unigram's (`UserDetailsPage`: a call button exists for a
 //! regular user who is not yourself), with one addition this client needs:
@@ -14,6 +15,7 @@
 //! No GTK, no TDLib round trip: everything here is decided from state the
 //! store already holds, so the header can be rebuilt on every call event.
 
+use crate::group_call::VideoChatEntry;
 use crate::types::{CallState, ChatKind, UserId, UserKind};
 
 /// The two private-call controls of a conversation header.
@@ -84,6 +86,145 @@ pub fn call_controls(
 /// * Anything past `Pending` has been settled already.
 pub fn awaits_answer(is_outgoing: bool, answered: bool, state: &CallState) -> bool {
     !is_outgoing && !answered && matches!(state, CallState::Pending { .. })
+}
+
+/// What a chat can be called with from outside its conversation header: the
+/// chat list's Call submenu and the two start-call shortcuts. The same rules
+/// as the header — [`call_controls`] for a person, the group's video-chat
+/// entry ([`crate::group_call::entry`]) for a group or channel — so the menu,
+/// the keys and the header never disagree about a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOffer {
+    /// A one-to-one call with this person.
+    Person { user_id: UserId },
+    /// The chat's video chat, in the state its header control shows.
+    VideoChat(VideoChatEntry),
+    /// Nothing to call, and why.
+    Unavailable(CallRefusal),
+}
+
+/// Why a chat has no call to offer — said when a start-call key is pressed
+/// on it, because a key that does nothing in silence is a broken key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallRefusal {
+    /// The key was pressed with no chat row focused and no conversation open.
+    NoChat,
+    /// The chat with yourself.
+    SavedMessages,
+    Bot,
+    DeletedAccount,
+    /// The other person is not in the store yet. A call TDLib might refuse
+    /// is not placed in the meantime ([`call_controls`]).
+    PersonNotLoaded,
+    /// A secret chat. TDLib places the call on the ordinary private chat with
+    /// the same person, which is where the controls are.
+    SecretChat,
+    /// A group or channel with no video chat running and no right to start
+    /// one.
+    NoVideoChat,
+    /// Video call on a group: this client never sends a camera into a video
+    /// chat (invariant 27), so the key would promise what it cannot do.
+    VideoChatHasNoCamera,
+}
+
+/// Which start-call command was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallMedia {
+    Voice,
+    Video,
+}
+
+/// What a start-call shortcut does on the chat it targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallShortcut {
+    Person { user_id: UserId, video: bool },
+    VideoChat(VideoChatEntry),
+    Refuse(CallRefusal),
+}
+
+/// What a chat offers to call.
+///
+/// * `kind`, `my_id`, `other` — as [`call_controls`] takes them.
+/// * `video_chat` — the group's entry as [`crate::group_call::entry`]
+///   decides it; ignored for a one-to-one chat.
+///
+/// Whether a call is already running is not asked: a group's entry stays
+/// (it is how the user returns to the call), and a person's call is gated
+/// by the caller — the menu hides it, the shortcut lets the call coordinator
+/// say a call is in progress and bring its window up.
+pub fn call_offer(
+    kind: &ChatKind,
+    my_id: UserId,
+    other: Option<UserKind>,
+    video_chat: VideoChatEntry,
+) -> CallOffer {
+    match kind {
+        ChatKind::Private { user_id } if *user_id == my_id => {
+            CallOffer::Unavailable(CallRefusal::SavedMessages)
+        }
+        ChatKind::Private { user_id } => match other {
+            Some(UserKind::Regular) => CallOffer::Person { user_id: *user_id },
+            Some(UserKind::Bot) => CallOffer::Unavailable(CallRefusal::Bot),
+            Some(UserKind::Deleted) => CallOffer::Unavailable(CallRefusal::DeletedAccount),
+            None => CallOffer::Unavailable(CallRefusal::PersonNotLoaded),
+        },
+        ChatKind::Secret { .. } => CallOffer::Unavailable(CallRefusal::SecretChat),
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => match video_chat {
+            VideoChatEntry::None => CallOffer::Unavailable(CallRefusal::NoVideoChat),
+            entry => CallOffer::VideoChat(entry),
+        },
+    }
+}
+
+/// Which entries the chat list's Call submenu holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallChoices {
+    pub voice: bool,
+    pub video: bool,
+    pub video_chat: bool,
+}
+
+impl CallChoices {
+    pub fn any(self) -> bool {
+        self.voice || self.video || self.video_chat
+    }
+}
+
+/// The Call submenu for an offer. A person's call is removed while this
+/// application is in a call, exactly as the header's buttons are; a video
+/// chat's entry stays, because it is also the way back into one.
+pub fn call_choices(offer: &CallOffer, call_in_progress: bool) -> CallChoices {
+    match offer {
+        CallOffer::Person { .. } if !call_in_progress => CallChoices {
+            voice: true,
+            video: true,
+            video_chat: false,
+        },
+        CallOffer::VideoChat(_) => CallChoices {
+            video_chat: true,
+            ..CallChoices::default()
+        },
+        _ => CallChoices::default(),
+    }
+}
+
+/// What a start-call key does. `offer` is `None` when the key was pressed
+/// with no chat to act on.
+pub fn call_shortcut(media: CallMedia, offer: Option<&CallOffer>) -> CallShortcut {
+    match (offer, media) {
+        (None, _) => CallShortcut::Refuse(CallRefusal::NoChat),
+        (Some(CallOffer::Person { user_id }), media) => CallShortcut::Person {
+            user_id: *user_id,
+            video: media == CallMedia::Video,
+        },
+        (Some(CallOffer::VideoChat(entry)), CallMedia::Voice) => {
+            CallShortcut::VideoChat(entry.clone())
+        }
+        (Some(CallOffer::VideoChat(_)), CallMedia::Video) => {
+            CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
+        }
+        (Some(CallOffer::Unavailable(refusal)), _) => CallShortcut::Refuse(*refusal),
+    }
 }
 
 /// What the other side of a one-to-one call just did to one of its streams.
@@ -287,6 +428,151 @@ mod tests {
         for kind in group_kinds {
             assert!(!call_controls(&kind, ME, Some(UserKind::Regular), false).any());
         }
+    }
+
+    fn join() -> VideoChatEntry {
+        VideoChatEntry::Join {
+            group_call_id: 5,
+            participant_count: 3,
+        }
+    }
+
+    #[test]
+    fn a_person_is_offered_both_calls_unless_a_call_is_running() {
+        let offer = call_offer(
+            &private(),
+            ME,
+            Some(UserKind::Regular),
+            VideoChatEntry::None,
+        );
+        assert_eq!(offer, CallOffer::Person { user_id: THEM });
+        assert_eq!(
+            call_choices(&offer, false),
+            CallChoices {
+                voice: true,
+                video: true,
+                video_chat: false
+            }
+        );
+        // The header's rule: no second call is offered during one.
+        assert!(!call_choices(&offer, true).any());
+    }
+
+    /// The menu and the keys offer a person exactly when the header does.
+    #[test]
+    fn a_person_is_offered_wherever_the_header_offers_a_call() {
+        let me = ChatKind::Private { user_id: ME };
+        for kind in [private(), me] {
+            for other in [
+                Some(UserKind::Regular),
+                Some(UserKind::Bot),
+                Some(UserKind::Deleted),
+                None,
+            ] {
+                let offered = matches!(
+                    call_offer(&kind, ME, other, VideoChatEntry::None),
+                    CallOffer::Person { .. }
+                );
+                assert_eq!(
+                    offered,
+                    call_controls(&kind, ME, other, false).any(),
+                    "{kind:?} {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_that_cannot_be_called_says_why() {
+        let me = ChatKind::Private { user_id: ME };
+        let cases = [
+            (me, Some(UserKind::Regular), CallRefusal::SavedMessages),
+            (private(), Some(UserKind::Bot), CallRefusal::Bot),
+            (
+                private(),
+                Some(UserKind::Deleted),
+                CallRefusal::DeletedAccount,
+            ),
+            (private(), None, CallRefusal::PersonNotLoaded),
+            (
+                ChatKind::Secret {
+                    user_id: THEM,
+                    secret_chat_id: 3 as SecretChatId,
+                },
+                Some(UserKind::Regular),
+                CallRefusal::SecretChat,
+            ),
+            (ChatKind::BasicGroup, None, CallRefusal::NoVideoChat),
+        ];
+        for (kind, other, refusal) in cases {
+            let offer = call_offer(&kind, ME, other, VideoChatEntry::None);
+            assert_eq!(offer, CallOffer::Unavailable(refusal), "{kind:?}");
+            assert!(!call_choices(&offer, false).any());
+            for media in [CallMedia::Voice, CallMedia::Video] {
+                assert_eq!(
+                    call_shortcut(media, Some(&offer)),
+                    CallShortcut::Refuse(refusal)
+                );
+            }
+        }
+    }
+
+    /// A video chat's entry is also the way back into it, so it stays while
+    /// a call is running.
+    #[test]
+    fn a_group_offers_its_video_chat_entry_even_during_a_call() {
+        let groups = [
+            ChatKind::BasicGroup,
+            ChatKind::Supergroup { is_channel: false },
+            ChatKind::Supergroup { is_channel: true },
+        ];
+        for kind in groups {
+            let offer = call_offer(&kind, ME, None, join());
+            assert_eq!(offer, CallOffer::VideoChat(join()));
+            for busy in [false, true] {
+                assert_eq!(
+                    call_choices(&offer, busy),
+                    CallChoices {
+                        voice: false,
+                        video: false,
+                        video_chat: true
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_start_what_the_menu_offers() {
+        let person = CallOffer::Person { user_id: THEM };
+        assert_eq!(
+            call_shortcut(CallMedia::Voice, Some(&person)),
+            CallShortcut::Person {
+                user_id: THEM,
+                video: false
+            }
+        );
+        assert_eq!(
+            call_shortcut(CallMedia::Video, Some(&person)),
+            CallShortcut::Person {
+                user_id: THEM,
+                video: true
+            }
+        );
+        let group = CallOffer::VideoChat(join());
+        assert_eq!(
+            call_shortcut(CallMedia::Voice, Some(&group)),
+            CallShortcut::VideoChat(join())
+        );
+        // No camera goes into a video chat, so Video call does not pretend.
+        assert_eq!(
+            call_shortcut(CallMedia::Video, Some(&group)),
+            CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
+        );
+        assert_eq!(
+            call_shortcut(CallMedia::Voice, None),
+            CallShortcut::Refuse(CallRefusal::NoChat)
+        );
     }
 
     /// The bug this type exists for: the request moved before the engine

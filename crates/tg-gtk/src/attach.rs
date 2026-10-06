@@ -22,14 +22,14 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::gio;
-use tg_core::actions::{attach_menu, AttachAction, MenuEntry};
+use tg_core::actions::{attach_menu, AttachAction};
 use tg_core::permissions::AttachRights;
 use tg_core::poll::{PollDraft, MAX_OPTION_CHARS, MAX_QUESTION_CHARS, MIN_OPTIONS};
 use tg_core::types::{ChatId, MessageId};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
-use crate::menu::{self, Anchor, MenuItem, MenuLine};
+use crate::menu::{self, Anchor, MenuItem};
 
 /// A callback that can call itself once the closure exists: the answer-row
 /// builder appends the next row, and the row it appends must be able to do
@@ -65,19 +65,13 @@ pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
     if entries.is_empty() {
         return;
     }
-    let lines: Vec<MenuLine> = entries
-        .into_iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => MenuLine::Separator,
-            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                id: action.id().to_owned(),
-                label: action.label().to_owned(),
-                // The accelerator opens this menu; repeating it on every item
-                // would teach the user that Ctrl+Shift+A picks Photo.
-                accelerator: None,
-            }),
-        })
-        .collect();
+    let lines = menu::lines(&entries, |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label().to_owned(),
+        // The accelerator opens this menu; repeating it on every item would
+        // teach the user that Ctrl+Shift+A picks Photo.
+        accelerator: None,
+    });
 
     let ctx = Rc::new(ctx);
     (ctx.set_modal)(true);

@@ -24,14 +24,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
-use tg_core::actions::MenuEntry;
 use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
 use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus, MessageSender};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
 use crate::member_edit::ChatFacts;
-use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::menu::{Anchor, MenuItem};
 use crate::{focus, member_edit, menu};
 
 /// How many members one request asks for.
@@ -502,17 +501,11 @@ fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             && member.inviter_user_id == controller.session.store.my_id(),
         my_id: controller.session.store.my_id(),
     };
-    let lines: Vec<MenuLine> = moderation::member_menu(&context)
-        .into_iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => MenuLine::Separator,
-            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                id: action.id().to_owned(),
-                label: action.label(controller.is_channel).to_owned(),
-                accelerator: None,
-            }),
-        })
-        .collect();
+    let lines = menu::lines(&moderation::member_menu(&context), |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label(controller.is_channel).to_owned(),
+        accelerator: None,
+    });
     if lines.is_empty() {
         // Nothing this account may do about this person. Saying so is better
         // than a menu key that appears broken.

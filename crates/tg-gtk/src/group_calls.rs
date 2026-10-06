@@ -24,7 +24,7 @@ use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::group_call::{self, MuteShortcut, ParticipantAction, SelfMuteState, VideoChatEntry};
 use tg_core::settings::DevicePreference;
 use tg_core::shortcuts::Command;
-use tg_core::types::{ChatId, GroupCallId, GroupCallParticipant, MessageSender};
+use tg_core::types::{Chat, ChatId, GroupCallId, GroupCallParticipant, MessageSender};
 use tg_core::Session;
 use tg_summary::GroupCallEnd;
 
@@ -34,6 +34,31 @@ use crate::call_native::{
     next_devices, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
 };
 use crate::prefs::Prefs;
+
+/// The chat's video-chat entry (`group_call::entry`) from what the store
+/// holds — the header's control, the chat list's Call submenu and the Voice
+/// call key all read it here.
+///
+/// The chat names its call, but the call itself reaches the store only once
+/// something asks for it; it is asked for here, so the next read can count
+/// its participants. Until then it reads as joinable, which it is.
+pub(crate) fn video_chat_entry(session: &Arc<Session>, chat: &Chat) -> VideoChatEntry {
+    let call = chat
+        .video_chat
+        .and_then(|video_chat| session.store.group_call(video_chat.group_call_id));
+    if let (Some(video_chat), None) = (chat.video_chat, &call) {
+        let session = Arc::clone(session);
+        glib::spawn_future_local(async move {
+            let _ = session.get_group_call(video_chat.group_call_id).await;
+        });
+    }
+    group_call::entry(
+        &chat.kind,
+        session.store.member_status(chat),
+        chat.video_chat,
+        call.as_ref(),
+    )
+}
 
 pub struct Coordinator {
     inner: Rc<Inner>,

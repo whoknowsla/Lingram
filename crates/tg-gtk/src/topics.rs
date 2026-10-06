@@ -28,7 +28,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
-use tg_core::actions::MenuEntry;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::session::ForumTopicOffset;
 use tg_core::topics::{self, TopicAction, TopicContext};
@@ -36,7 +35,7 @@ use tg_core::types::{ChatId, ChatMemberStatus, ForumTopic, ForumTopicId};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
-use crate::menu::{Anchor, MenuItem, MenuLine};
+use crate::menu::{Anchor, MenuItem};
 use crate::widgets::append_narration_row as append_row;
 use crate::{focus, menu};
 
@@ -634,17 +633,11 @@ impl Controller {
             is_unread: topics::is_unread(&topic),
             creator_id: topic.info.creator_id,
         };
-        let lines: Vec<MenuLine> = topics::topic_menu(&context)
-            .into_iter()
-            .map(|entry| match entry {
-                MenuEntry::Separator => MenuLine::Separator,
-                MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                    id: action.id().to_owned(),
-                    label: action.label().to_owned(),
-                    accelerator: None,
-                }),
-            })
-            .collect();
+        let lines = menu::lines(&topics::topic_menu(&context), |action| MenuItem {
+            id: action.id().to_owned(),
+            label: action.label().to_owned(),
+            accelerator: None,
+        });
         if lines.is_empty() {
             return;
         }

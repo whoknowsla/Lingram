@@ -11,19 +11,23 @@ use std::sync::Arc;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::actions::{chat_menu, ChatAction, ChatContext, MenuEntry};
+use tg_core::call::{call_choices, CallMedia, CallOffer};
 use tg_core::events::{ChatListChangeKind, EventFilter, SemanticEvent};
 use tg_core::localtime::now_unix;
+use tg_core::shortcuts::Keymap;
 use tg_core::types::{Chat, ChatId, ChatKind, ChatListKey, UserKind};
 use tg_core::Session;
 use tg_summary::ChatRowFacts;
 
 use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem, MenuLine};
-use crate::{focus, menu};
+use crate::prefs::Prefs;
+use crate::{calls, focus, menu};
 
 const PAGE: usize = 40;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
 type ModalHandler = Rc<dyn Fn(bool)>;
+type CallHandler = Rc<dyn Fn(CallMedia, ChatId)>;
 
 pub struct ChatList {
     pub root: gtk::Widget,
@@ -63,11 +67,44 @@ impl ChatList {
     pub fn connect_modal(&self, handler: impl Fn(bool) + 'static) {
         *self.controller.on_modal.borrow_mut() = Some(Rc::new(handler));
     }
+
+    /// The Call submenu's entries: Voice call and the group's video chat
+    /// come as [`CallMedia::Voice`], Video call as [`CallMedia::Video`] —
+    /// what the two keys mean on the same chat, so the shell resolves both
+    /// the same way (`tg_core::call::call_shortcut`).
+    pub fn connect_call(&self, handler: impl Fn(CallMedia, ChatId) + 'static) {
+        *self.controller.on_call.borrow_mut() = Some(Rc::new(handler));
+    }
+
+    /// While this application is in a call the submenu offers no call with a
+    /// person, as the conversation header offers none
+    /// (`tg_core::call::call_choices`).
+    pub fn set_call_in_progress(&self, in_progress: bool) {
+        self.controller.call_in_progress.set(in_progress);
+    }
+
+    /// The chat whose row has keyboard focus, if focus is on one.
+    pub fn chat_with_focus(&self) -> Option<ChatId> {
+        let focus = self.list.root()?.focus()?;
+        if !focus.is_ancestor(&self.list) {
+            return None;
+        }
+        let row = if let Some(row) = focus.downcast_ref::<gtk::ListBoxRow>() {
+            row.clone()
+        } else {
+            focus
+                .ancestor(gtk::ListBoxRow::static_type())?
+                .downcast()
+                .ok()?
+        };
+        Some(row_chat_id(&row)).filter(|chat_id| *chat_id != 0)
+    }
 }
 
 struct Controller {
     session: Arc<Session>,
     announcer: Announcer,
+    prefs: Prefs,
     window: gtk::Window,
     list: gtk::ListBox,
     current_list: Cell<ChatListKey>,
@@ -82,6 +119,8 @@ struct Controller {
     on_deleted: RefCell<Option<ChatHandler>>,
     on_open: RefCell<Option<ChatHandler>>,
     on_modal: RefCell<Option<ModalHandler>>,
+    on_call: RefCell<Option<CallHandler>>,
+    call_in_progress: Cell<bool>,
 }
 
 impl Controller {
@@ -102,7 +141,12 @@ impl Controller {
     }
 }
 
-pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window) -> ChatList {
+pub fn build(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    prefs: &Prefs,
+) -> ChatList {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
@@ -123,6 +167,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     let controller = Rc::new(Controller {
         session: Arc::clone(session),
         announcer: announcer.clone(),
+        prefs: prefs.clone(),
         window: window.clone(),
         list: list.clone(),
         current_list: Cell::new(ChatListKey::Main),
@@ -133,6 +178,8 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         on_deleted: RefCell::new(None),
         on_open: RefCell::new(None),
         on_modal: RefCell::new(None),
+        on_call: RefCell::new(None),
+        call_in_progress: Cell::new(false),
     });
 
     list.connect_row_activated(clone!(
@@ -230,6 +277,7 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
     };
     let list = controller.current_list.get();
     let position = chat.position_in(list);
+    let offer = calls::call_offer(&controller.session, &chat);
     let peer_kind = chat
         .kind
         .peer_user_id()
@@ -261,8 +309,17 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             chat.can_be_reported,
             chat.is_saved_messages(controller.session.store.my_id()),
         ),
+        calls: call_choices(&offer, controller.call_in_progress.get()),
     };
-    let lines = chat_lines(&chat_menu(&context));
+    let video_chat_label = match &offer {
+        CallOffer::VideoChat(entry) => tg_summary::video_chat_entry_label(entry, now_unix()),
+        _ => None,
+    };
+    let lines = chat_lines(
+        &chat_menu(&context),
+        &controller.prefs.keymap(),
+        video_chat_label,
+    );
     if lines.is_empty() {
         return;
     }
@@ -288,18 +345,22 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
     );
 }
 
-fn chat_lines(entries: &[MenuEntry<ChatAction>]) -> Vec<MenuLine> {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => MenuLine::Separator,
-            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                id: action.id().to_owned(),
-                label: action.label().to_owned(),
-                accelerator: None,
-            }),
-        })
-        .collect()
+/// `video_chat_label` is the group's entry as its header control reads —
+/// "Join video chat, 3 participants" — because one entry means several
+/// things.
+fn chat_lines(
+    entries: &[MenuEntry<ChatAction>],
+    keymap: &Keymap,
+    video_chat_label: Option<String>,
+) -> Vec<MenuLine> {
+    menu::lines(entries, |action| MenuItem {
+        id: action.id().to_owned(),
+        label: match (action, &video_chat_label) {
+            (ChatAction::VideoChat, Some(label)) => label.clone(),
+            _ => action.label().to_owned(),
+        },
+        accelerator: action.accelerator(keymap),
+    })
 }
 
 fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
@@ -381,6 +442,16 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                     ),
                 }
             });
+        }
+        "voice-call" | "video-chat" | "video-call" => {
+            let media = if id == "video-call" {
+                CallMedia::Video
+            } else {
+                CallMedia::Voice
+            };
+            if let Some(handler) = controller.on_call.borrow().clone() {
+                handler(media, chat.id);
+            }
         }
         "start-secret-chat" => start_secret_chat_flow(controller, chat),
         "block" | "unblock" => block_chat_flow(controller, chat, id == "block"),

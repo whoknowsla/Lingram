@@ -9,6 +9,7 @@
 //! `messageProperties` are derived from `messageProperties` here too, never
 //! hardcoded.
 
+use crate::call::CallChoices;
 use crate::permissions::AttachRights;
 use crate::shortcuts::{Chord, Command, Keymap};
 use crate::types::{ChatListKey, MediaKind, MessageProperties, SendingState};
@@ -119,6 +120,15 @@ pub enum ChatAction {
     Unmute,
     MarkRead,
     MarkUnread,
+    /// Calls the person, without video. In the Call submenu
+    /// (`call::call_choices`).
+    VoiceCall,
+    /// Calls the person with the camera on.
+    VideoCall,
+    /// The group's video chat, in whatever state its header control shows:
+    /// start, join, return, or a scheduled one. Its label is the entry's
+    /// (`tg_summary::video_chat_entry_label`), not [`ChatAction::label`].
+    VideoChat,
     /// Opens a new end-to-end encrypted chat with the same person. Offered
     /// only on a private chat row (`secret::can_start_secret_chat`).
     StartSecretChat,
@@ -138,10 +148,31 @@ pub enum ChatAction {
 }
 
 /// One line of a rendered menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEntry<T> {
     Item(T),
     Separator,
+    /// An entry that opens a second level of the menu, holding `items`.
+    /// Right, Enter or Space opens it; Left or Escape comes back.
+    Submenu {
+        label: &'static str,
+        items: Vec<T>,
+    },
+}
+
+impl<T: Copy> MenuEntry<T> {
+    /// Every action the entries hold, submenus included, in menu order.
+    pub fn actions(entries: &[MenuEntry<T>]) -> Vec<T> {
+        let mut actions = Vec::new();
+        for entry in entries {
+            match entry {
+                MenuEntry::Item(action) => actions.push(*action),
+                MenuEntry::Separator => {}
+                MenuEntry::Submenu { items, .. } => actions.extend(items.iter().copied()),
+            }
+        }
+        actions
+    }
 }
 
 impl MessageAction {
@@ -232,6 +263,9 @@ impl ChatAction {
             ChatAction::Unmute => "unmute",
             ChatAction::MarkRead => "mark-read",
             ChatAction::MarkUnread => "mark-unread",
+            ChatAction::VoiceCall => "voice-call",
+            ChatAction::VideoCall => "video-call",
+            ChatAction::VideoChat => "video-chat",
             ChatAction::StartSecretChat => "start-secret-chat",
             ChatAction::Block { .. } => "block",
             ChatAction::Unblock { .. } => "unblock",
@@ -250,6 +284,9 @@ impl ChatAction {
             ChatAction::Unmute => "Unmute notifications",
             ChatAction::MarkRead => "Mark as read",
             ChatAction::MarkUnread => "Mark as unread",
+            ChatAction::VoiceCall => "Voice call",
+            ChatAction::VideoCall => "Video call",
+            ChatAction::VideoChat => "Video chat",
             ChatAction::StartSecretChat => "Start secret chat",
             ChatAction::Block { bot: false } => "Block user",
             ChatAction::Block { bot: true } => "Block bot",
@@ -261,6 +298,18 @@ impl ChatAction {
             ChatAction::Report => "Report\u{2026}",
             ChatAction::Delete => "Delete chat",
         }
+    }
+
+    /// The key that does the same from anywhere, as a menu accelerator.
+    /// The group's video-chat entry is Voice call's: on a group that key
+    /// goes to the video chat (`call::call_shortcut`).
+    pub fn accelerator(self, keymap: &Keymap) -> Option<String> {
+        let command = match self {
+            ChatAction::VoiceCall | ChatAction::VideoChat => Command::VoiceCall,
+            ChatAction::VideoCall => Command::VideoCall,
+            _ => return None,
+        };
+        keymap.chord(command).map(Chord::to_accelerator)
     }
 
     pub fn is_destructive(self) -> bool {
@@ -342,6 +391,8 @@ pub struct ChatContext {
     pub peer_is_bot: bool,
     /// `report::can_report_chat` for this row.
     pub can_report: bool,
+    /// `call::call_choices` for this row: what its Call submenu holds.
+    pub calls: CallChoices,
 }
 
 /// What the selection as a whole allows.
@@ -474,6 +525,18 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
             ChatAction::MarkUnread
         },
     ];
+    // A submenu of its own, so the top level stays one entry long however
+    // many ways the chat can be called.
+    let mut calls = Vec::new();
+    if context.calls.voice {
+        calls.push(ChatAction::VoiceCall);
+    }
+    if context.calls.video {
+        calls.push(ChatAction::VideoCall);
+    }
+    if context.calls.video_chat {
+        calls.push(ChatAction::VideoChat);
+    }
     // Its own group: starting a secret chat opens a *different* conversation,
     // so it must not sit next to the items that act on this one.
     let secret = context
@@ -494,14 +557,19 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
     // this is the one item that sends the conversation to Telegram.
     let report = context.can_report.then_some(ChatAction::Report);
     let delete = context.can_delete.then_some(ChatAction::Delete);
-    flatten(vec![
-        move_and_pin,
-        state,
-        secret.into_iter().collect(),
-        block.into_iter().collect(),
-        report.into_iter().collect(),
-        delete.into_iter().collect(),
-    ])
+    let mut entries = flatten(vec![move_and_pin, state]);
+    if !calls.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Submenu {
+            label: "Call",
+            items: calls,
+        });
+    }
+    for action in [secret, block, report, delete].into_iter().flatten() {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item(action));
+    }
+    entries
 }
 
 /// Menu shown while messages are selected. Every entry is counted ("Forward
@@ -552,13 +620,7 @@ mod tests {
     use super::*;
 
     fn items<T: Copy>(entries: &[MenuEntry<T>]) -> Vec<T> {
-        entries
-            .iter()
-            .filter_map(|e| match e {
-                MenuEntry::Item(a) => Some(*a),
-                MenuEntry::Separator => None,
-            })
-            .collect()
+        MenuEntry::actions(entries)
     }
 
     /// The menu shows the keys the history listens with — after a change as
@@ -823,6 +885,7 @@ mod tests {
             is_blocked: false,
             peer_is_bot: false,
             can_report: true,
+            calls: CallChoices::default(),
         };
         let entries = items(&chat_menu(&chat));
         let position = |wanted: ChatAction| entries.iter().position(|item| *item == wanted);
@@ -845,6 +908,7 @@ mod tests {
             is_blocked: false,
             peer_is_bot: false,
             can_report: false,
+            calls: CallChoices::default(),
         });
         assert_eq!(
             items(&menu),
@@ -860,6 +924,80 @@ mod tests {
     }
 
     #[test]
+    fn the_call_entries_teach_their_keys() {
+        let keymap = Keymap::default();
+        assert_eq!(
+            ChatAction::VoiceCall.accelerator(&keymap).as_deref(),
+            Some("<Control><Shift>p")
+        );
+        assert_eq!(
+            ChatAction::VideoChat.accelerator(&keymap).as_deref(),
+            Some("<Control><Shift>p")
+        );
+        assert_eq!(
+            ChatAction::VideoCall.accelerator(&keymap).as_deref(),
+            Some("<Control><Shift>k")
+        );
+        assert_eq!(ChatAction::Archive.accelerator(&keymap), None);
+    }
+
+    /// The ways to call a chat are one entry at the top level, a submenu,
+    /// after what acts on this chat and before what starts another one.
+    #[test]
+    fn calls_are_one_submenu_entry() {
+        let mut context = ChatContext {
+            list: ChatListKey::Main,
+            is_pinned: false,
+            is_muted: false,
+            is_unread: false,
+            can_delete: true,
+            can_start_secret_chat: true,
+            can_block: true,
+            is_blocked: false,
+            peer_is_bot: false,
+            can_report: false,
+            calls: CallChoices {
+                voice: true,
+                video: true,
+                video_chat: false,
+            },
+        };
+        let menu = chat_menu(&context);
+        let submenus: Vec<_> = menu
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Submenu { label, items } => Some((*label, items.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            submenus,
+            [("Call", vec![ChatAction::VoiceCall, ChatAction::VideoCall])]
+        );
+        let at =
+            |wanted: &dyn Fn(&MenuEntry<ChatAction>) -> bool| menu.iter().position(wanted).unwrap();
+        let call = at(&|entry| matches!(entry, MenuEntry::Submenu { .. }));
+        assert!(call > at(&|entry| *entry == MenuEntry::Item(ChatAction::MarkUnread)));
+        assert!(call < at(&|entry| *entry == MenuEntry::Item(ChatAction::StartSecretChat)));
+        // Separated on both sides, never doubled.
+        assert_eq!(menu[call - 1], MenuEntry::Separator);
+        assert_eq!(menu[call + 1], MenuEntry::Separator);
+        assert!(!menu
+            .windows(2)
+            .any(|pair| pair[0] == MenuEntry::Separator && pair[1] == MenuEntry::Separator));
+
+        context.calls = CallChoices {
+            video_chat: true,
+            ..CallChoices::default()
+        };
+        assert!(MenuEntry::actions(&chat_menu(&context)).contains(&ChatAction::VideoChat));
+        context.calls = CallChoices::default();
+        assert!(!chat_menu(&context)
+            .iter()
+            .any(|entry| matches!(entry, MenuEntry::Submenu { .. })));
+    }
+
+    #[test]
     fn a_person_gets_one_block_entry_that_flips_with_the_block_list() {
         let mut context = ChatContext {
             list: ChatListKey::Main,
@@ -872,6 +1010,7 @@ mod tests {
             is_blocked: false,
             peer_is_bot: false,
             can_report: false,
+            calls: CallChoices::default(),
         };
         assert!(items(&chat_menu(&context)).contains(&ChatAction::Block { bot: false }));
         context.is_blocked = true;

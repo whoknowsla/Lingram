@@ -931,14 +931,11 @@ mod tests {
         let banned = ChatMemberStatus::Banned {
             banned_until_date: 0,
         };
-        let entries: Vec<MemberAction> =
-            member_menu(&context(GROUP, ChatMemberStatus::OWNER, banned))
-                .into_iter()
-                .filter_map(|entry| match entry {
-                    MenuEntry::Item(action) => Some(action),
-                    MenuEntry::Separator => None,
-                })
-                .collect();
+        let entries: Vec<MemberAction> = MenuEntry::actions(&member_menu(&context(
+            GROUP,
+            ChatMemberStatus::OWNER,
+            banned,
+        )));
         assert!(entries.contains(&MemberAction::Reinstate));
         assert!(!entries.contains(&MemberAction::Remove));
     }
@@ -951,13 +948,7 @@ mod tests {
             permissions: ChatPermissions::NONE,
         };
         let entries = member_menu(&context(GROUP, ChatMemberStatus::OWNER, restricted));
-        let items: Vec<MemberAction> = entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                MenuEntry::Item(action) => Some(action),
-                MenuEntry::Separator => None,
-            })
-            .collect();
+        let items: Vec<MemberAction> = MenuEntry::actions(&entries);
         assert!(items.contains(&MemberAction::Restrict { editing: true }));
         assert!(items.contains(&MemberAction::Promote { editing: false }));
         assert_eq!(MemberAction::Remove.label(true), "Remove from channel");

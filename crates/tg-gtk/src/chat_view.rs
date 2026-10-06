@@ -433,19 +433,14 @@ pub fn build(
         .css_classes(["flat"])
         .visible(false)
         .build();
-    voice_call_button.update_property(&[
-        gtk::accessible::Property::Label("Start voice call"),
-        gtk::accessible::Property::Description("Calls this person without video"),
-    ]);
+    // Its description names the changeable key (`describe_shortcuts`).
+    voice_call_button.update_property(&[gtk::accessible::Property::Label("Start voice call")]);
     let video_call_button = gtk::Button::builder()
         .label("Video call")
         .css_classes(["flat"])
         .visible(false)
         .build();
-    video_call_button.update_property(&[
-        gtk::accessible::Property::Label("Start video call"),
-        gtk::accessible::Property::Description("Calls this person with the camera enabled"),
-    ]);
+    video_call_button.update_property(&[gtk::accessible::Property::Label("Start video call")]);
     // A group's call control. Its label carries the whole state, because the
     // same button starts, joins or returns to a call depending on what TDLib
     // says is running (`tg_core::group_call::entry`).
@@ -1461,23 +1456,7 @@ fn apply_call_controls(inner: &Rc<Inner>, chat: &Chat) {
 /// video chat costs no tab stop; and the label *is* the accessible name,
 /// because the same button means four different things.
 fn apply_video_chat_entry(inner: &Rc<Inner>, chat: &tg_core::types::Chat) {
-    let call = chat
-        .video_chat
-        .and_then(|video_chat| inner.session.store.group_call(video_chat.group_call_id));
-    // The chat names its call; the call itself only reaches the store once
-    // something asks for it, and the label promises a participant count.
-    if let (Some(video_chat), None) = (chat.video_chat, &call) {
-        let session = Arc::clone(&inner.session);
-        glib::spawn_future_local(async move {
-            let _ = session.get_group_call(video_chat.group_call_id).await;
-        });
-    }
-    let entry = tg_core::group_call::entry(
-        &chat.kind,
-        inner.session.store.member_status(chat),
-        chat.video_chat,
-        call.as_ref(),
-    );
+    let entry = crate::group_calls::video_chat_entry(&inner.session, chat);
     match tg_summary::video_chat_entry_label(&entry, now_unix()) {
         Some(label) => {
             inner.video_chat_button.set_label(&label);
@@ -4909,6 +4888,21 @@ fn describe_shortcuts(inner: &Inner) {
         .update_property(&[gtk::accessible::Property::Description(
             &tg_summary::emoji_button_description(&keymap),
         )]);
+    inner
+        .voice_call_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::voice_call_button_description(&keymap),
+        )]);
+    inner
+        .video_call_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::video_call_button_description(&keymap),
+        )]);
+    inner
+        .video_chat_button
+        .update_property(&[gtk::accessible::Property::Description(
+            &tg_summary::video_chat_button_description(&keymap),
+        )]);
 }
 
 /// The Record shortcut and the button are the same switch: start, then stop
@@ -6520,31 +6514,19 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
 }
 
 fn message_lines(entries: &[MenuEntry<MessageAction>], keymap: &Keymap) -> Vec<MenuLine> {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => MenuLine::Separator,
-            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                id: action.id().to_owned(),
-                label: action.label(),
-                accelerator: action.accelerator(keymap),
-            }),
-        })
-        .collect()
+    menu::lines(entries, |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label(),
+        accelerator: action.accelerator(keymap),
+    })
 }
 
 fn selection_lines(entries: &[MenuEntry<SelectionAction>], count: usize) -> Vec<MenuLine> {
-    entries
-        .iter()
-        .map(|entry| match entry {
-            MenuEntry::Separator => MenuLine::Separator,
-            MenuEntry::Item(action) => MenuLine::Item(MenuItem {
-                id: action.id().to_owned(),
-                label: action.label(count),
-                accelerator: None,
-            }),
-        })
-        .collect()
+    menu::lines(entries, |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label(count),
+        accelerator: None,
+    })
 }
 
 fn run_message_action(

@@ -10,11 +10,18 @@
 //! `menu`/`menu item` roles, arrow-navigates, and closes on Escape without the
 //! window's Escape ladder ever seeing the key (the popover is its own native
 //! surface).
+//!
+//! A submenu slides in over its parent, GTK's default: Right, Enter or Space
+//! on its entry opens it with focus on its title row, which names it and
+//! reads as expanded. GTK's other mode, separate nested popovers, closes the
+//! whole menu when a submenu closes (`cascade-popdown`, observed on GTK
+//! 4.22), so Left would throw the user out of the menu entirely.
 
 use std::rc::Rc;
 
 use gtk::gio;
 use gtk::prelude::*;
+use tg_core::actions::MenuEntry;
 
 /// One activatable entry. `id` is both the `GAction` name and the token
 /// handed back to the caller.
@@ -27,6 +34,30 @@ pub struct MenuItem {
 pub enum MenuLine {
     Item(MenuItem),
     Separator,
+    /// An entry that opens a second level holding `lines`.
+    Submenu {
+        label: String,
+        lines: Vec<MenuLine>,
+    },
+}
+
+/// The decision layer's entries as menu lines, submenus included; `item`
+/// makes each action's line.
+pub fn lines<T: Copy>(entries: &[MenuEntry<T>], item: impl Fn(T) -> MenuItem) -> Vec<MenuLine> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Separator => MenuLine::Separator,
+            MenuEntry::Item(action) => MenuLine::Item(item(*action)),
+            MenuEntry::Submenu { label, items } => MenuLine::Submenu {
+                label: (*label).to_owned(),
+                lines: items
+                    .iter()
+                    .map(|action| MenuLine::Item(item(*action)))
+                    .collect(),
+            },
+        })
+        .collect()
 }
 
 /// Where the menu should point.
@@ -53,40 +84,9 @@ pub fn present(
         return;
     }
     let parent: gtk::Widget = parent.as_ref().clone();
-    let on_activate = Rc::new(on_activate);
+    let on_activate: Rc<dyn Fn(&str)> = Rc::new(on_activate);
     let group = gio::SimpleActionGroup::new();
-    let model = gio::Menu::new();
-    let mut section = gio::Menu::new();
-
-    for line in lines {
-        match line {
-            MenuLine::Separator => {
-                if section.n_items() > 0 {
-                    model.append_section(None, &section);
-                    section = gio::Menu::new();
-                }
-            }
-            MenuLine::Item(item) => {
-                let action = gio::SimpleAction::new(&item.id, None);
-                let id = item.id.clone();
-                let handler = Rc::clone(&on_activate);
-                action.connect_activate(move |_, _| handler(&id));
-                group.add_action(&action);
-
-                let entry =
-                    gio::MenuItem::new(Some(&item.label), Some(&format!("menu.{}", item.id)));
-                if let Some(accel) = &item.accelerator {
-                    // PopoverMenu renders this next to the label, so the menu
-                    // also teaches the shortcut.
-                    entry.set_attribute_value("accel", Some(&accel.to_variant()));
-                }
-                section.append_item(&entry);
-            }
-        }
-    }
-    if section.n_items() > 0 {
-        model.append_section(None, &section);
-    }
+    let model = build_model(lines, &group, &on_activate);
 
     let popover = gtk::PopoverMenu::from_model(Some(&model));
     popover.set_has_arrow(false);
@@ -95,6 +95,7 @@ pub fn present(
     popover.update_property(&[gtk::accessible::Property::Label(accessible_label)]);
     popover.set_parent(&parent);
     keep_focus_in_menu(&popover);
+    wire_submenu_return(&popover);
 
     match anchor {
         Anchor::Widget(widget) => {
@@ -120,6 +121,112 @@ pub fn present(
         glib::idle_add_local_once(move || popover.unparent());
     });
     popover.popup();
+}
+
+/// One level of the menu. Every action, a submenu's included, goes into the
+/// one `group`, so ids are unique across the whole menu.
+fn build_model(
+    lines: Vec<MenuLine>,
+    group: &gio::SimpleActionGroup,
+    on_activate: &Rc<dyn Fn(&str)>,
+) -> gio::Menu {
+    let model = gio::Menu::new();
+    let mut section = gio::Menu::new();
+
+    for line in lines {
+        match line {
+            MenuLine::Separator => {
+                if section.n_items() > 0 {
+                    model.append_section(None, &section);
+                    section = gio::Menu::new();
+                }
+            }
+            MenuLine::Item(item) => {
+                let action = gio::SimpleAction::new(&item.id, None);
+                let id = item.id.clone();
+                let handler = Rc::clone(on_activate);
+                action.connect_activate(move |_, _| handler(&id));
+                group.add_action(&action);
+
+                let entry =
+                    gio::MenuItem::new(Some(&item.label), Some(&format!("menu.{}", item.id)));
+                if let Some(accel) = &item.accelerator {
+                    // PopoverMenu renders this next to the label, so the menu
+                    // also teaches the shortcut.
+                    entry.set_attribute_value("accel", Some(&accel.to_variant()));
+                }
+                section.append_item(&entry);
+            }
+            MenuLine::Submenu { label, lines } => {
+                let submenu = build_model(lines, group, on_activate);
+                section.append_submenu(Some(&label), &submenu);
+            }
+        }
+    }
+    if section.n_items() > 0 {
+        model.append_section(None, &section);
+    }
+    model
+}
+
+/// Left and Escape on a submenu go back to the menu it was opened from.
+///
+/// GTK goes back only from the submenu's title row — Left there, or Enter —
+/// and Escape anywhere closes the whole menu. Every other menu the user has
+/// worked closes one level per Escape, and Left from any of a submenu's
+/// items returns to its parent. Captured, so the popover's own Escape (close
+/// everything) never sees a key that has gone back a level.
+fn wire_submenu_return(popover: &gtk::PopoverMenu) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let menu = popover.downgrade();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        let modifiers = gtk::gdk::ModifierType::CONTROL_MASK
+            | gtk::gdk::ModifierType::ALT_MASK
+            | gtk::gdk::ModifierType::SHIFT_MASK;
+        let back = matches!(
+            key,
+            gtk::gdk::Key::Left | gtk::gdk::Key::KP_Left | gtk::gdk::Key::Escape
+        ) && !state.intersects(modifiers);
+        match menu.upgrade() {
+            Some(menu) if back && return_from_submenu(&menu) => gtk::glib::Propagation::Stop,
+            _ => gtk::glib::Propagation::Proceed,
+        }
+    });
+    popover.add_controller(keys);
+}
+
+/// Goes back one level when a submenu is on screen, and says whether one
+/// was.
+///
+/// This activates the submenu's title row, GTK's own way back: it slides the
+/// parent in, clears the expanded state on both rows and puts focus on the
+/// entry the submenu was opened from. That row is the first child of the
+/// stack page that holds focus (`gtkmodelbutton.c`, `switch_menu`).
+fn return_from_submenu(popover: &gtk::PopoverMenu) -> bool {
+    if popover.visible_submenu().is_none_or(|name| name == "main") {
+        return false;
+    }
+    let Some(mut page) = popover.root().and_then(|root| root.focus()) else {
+        return false;
+    };
+    if !page.is_ancestor(popover) {
+        return false;
+    }
+    loop {
+        let Some(parent) = page.parent() else {
+            return false;
+        };
+        if parent.is::<gtk::Stack>() {
+            break;
+        }
+        page = parent;
+    }
+    let Some(title) = page.first_child() else {
+        return false;
+    };
+    title.emit_by_name::<()>("clicked", &[]);
+    true
 }
 
 /// Takes the popover's own scroller out of the focus chain.
@@ -277,6 +384,101 @@ mod tests {
         let (scrollers, items) = focusable(&popover);
         assert_eq!(scrollers, 0, "the popover's scroller must not take focus");
         assert_eq!(items, 1, "the one menu item must still take focus");
+        popover.popdown();
+    }
+
+    fn item(id: &str, label: &str) -> MenuLine {
+        MenuLine::Item(MenuItem {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            accelerator: None,
+        })
+    }
+
+    /// The text a focused menu row shows, its own label first.
+    fn row_text(widget: &gtk::Widget) -> String {
+        fn walk(widget: &gtk::Widget, texts: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                texts.push(label.label().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                walk(&current, texts);
+                child = current.next_sibling();
+            }
+        }
+        let mut texts = Vec::new();
+        walk(widget, &mut texts);
+        texts.join("|")
+    }
+
+    /// GTK leaves a sliding submenu only from its title row, and its Escape
+    /// closes the whole menu. Going back from any of the submenu's items has
+    /// to land on the entry it was opened from, with the menu still open.
+    /// The arrows are GTK's own `move-focus` bindings, emitted directly.
+    #[test]
+    #[ignore = "requires a display"]
+    fn leaving_a_submenu_goes_back_one_level() {
+        let _globals = crate::process_globals::lock();
+        gtk::init().expect("GTK display");
+        let window = gtk::Window::new();
+        let list = gtk::ListBox::new();
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&gtk::Label::new(Some("Grace"))));
+        list.append(&row);
+        window.set_child(Some(&list));
+        window.present();
+
+        present(
+            &list,
+            Anchor::Widget(row.upcast_ref()),
+            vec![
+                item("archive", "Archive"),
+                MenuLine::Separator,
+                MenuLine::Submenu {
+                    label: "Call".to_owned(),
+                    lines: vec![
+                        item("voice-call", "Voice call"),
+                        item("video-call", "Video call"),
+                    ],
+                },
+            ],
+            "Actions for Grace",
+            |_| {},
+            || {},
+        );
+        let popover = popover_of(list.upcast_ref());
+        let context = glib::MainContext::default();
+        let settle = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done() && std::time::Instant::now() < deadline {
+                context.iteration(false);
+            }
+        };
+        settle(&|| popover.is_mapped() && GtkWindowExt::focus(&window).is_some());
+        let focused = || {
+            GtkWindowExt::focus(&window)
+                .map(|widget| row_text(&widget))
+                .unwrap_or_default()
+        };
+        // Focus moves inside the emission; only pending work is left to run.
+        let step = |direction: gtk::DirectionType| {
+            popover.emit_by_name::<()>("move-focus", &[&direction]);
+            while context.iteration(false) {}
+        };
+
+        assert!(!return_from_submenu(&popover), "nothing to leave yet");
+        step(gtk::DirectionType::Down);
+        assert!(focused().starts_with("Call"), "{}", focused());
+        step(gtk::DirectionType::Right);
+        assert_eq!(popover.visible_submenu().as_deref(), Some("Call"));
+        step(gtk::DirectionType::Down);
+        assert_eq!(focused(), "Voice call");
+
+        assert!(return_from_submenu(&popover));
+        assert_eq!(popover.visible_submenu().as_deref(), Some("main"));
+        assert!(focused().starts_with("Call"), "{}", focused());
+        assert!(popover.is_visible(), "going back must not close the menu");
         popover.popdown();
     }
 }

@@ -84,7 +84,9 @@ Menu key — cannot.
 | Ctrl+Shift+E | open conversation | open or close the composer emoji picker |
 | Ctrl+Left / Ctrl+Right | emoji picker | switch to the previous/next emoji category; wrapping at the ends |
 | Menu key / Shift+F10 | focused message | open the actions menu; *React* opens the message-specific emoji picker |
-| Menu key / Shift+F10 | focused chat | archive/unarchive, pin/unpin, mute/unmute, mark read/unread, or delete the chat |
+| Menu key / Shift+F10 | focused chat | archive/unarchive, pin/unpin, mute/unmute, mark read/unread, call, or delete the chat; *Call* opens a submenu with *Voice call* and *Video call* for a person, or the group's video chat (start, join or return) |
+| Right / Enter | a submenu entry such as *Call* | open the submenu; focus lands on its title, Down reaches its items |
+| Left / Escape | inside a submenu | go back to the menu it was opened from; Escape there closes the menu |
 | r / e | focused message | reply / edit |
 | c | focused channel post with comments | open its discussion; Escape returns to the post |
 | f | focused message or selection | forward to another chat |
@@ -97,6 +99,8 @@ Menu key — cannot.
 | Enter | focused media, poll, or text channel post with comments | open the media viewer/player, poll answers, or discussion |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
+| Ctrl+Shift+P | focused chat, or the open conversation | voice call the person; on a group or channel, start, join or return to its video chat |
+| Ctrl+Shift+K | focused chat, or the open conversation | video call the person (a group's video chat has no camera here, and the key says so) |
 | Ctrl+Shift+A | while a call is ringing: main, conversation or call window | answer it — this takes priority over Attach until the call is answered or declined |
 | Ctrl+Shift+D | while a call is ringing: main, conversation or call window | decline it |
 | Ctrl+Shift+C | while a call is active | go back to the call window |
@@ -129,6 +133,8 @@ editor, which says it is waiting:
   you confirm, and that command is left without a shortcut. A call's key may
   share a combination with an everyday one — the call's wins only while there
   is a call, as Ctrl+Shift+A answers a ringing call and attaches otherwise.
+  Voice call and Video call are listed under Calls but count as everyday
+  keys: they start a call, so they work whenever there is none.
 
 **Reset all shortcuts**, below the categories, asks first and then puts
 every shortcut back to its default. The menus, the button descriptions and

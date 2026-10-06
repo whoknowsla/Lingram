@@ -318,13 +318,7 @@ mod tests {
     }
 
     fn items(context: &TopicContext) -> Vec<TopicAction> {
-        topic_menu(context)
-            .into_iter()
-            .filter_map(|entry| match entry {
-                MenuEntry::Item(action) => Some(action),
-                MenuEntry::Separator => None,
-            })
-            .collect()
+        MenuEntry::actions(&topic_menu(context))
     }
 
     fn topic(id: ForumTopicId, order: i64, is_pinned: bool) -> ForumTopic {

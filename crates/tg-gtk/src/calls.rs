@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::gio;
-use tg_core::call::CameraState;
+use tg_core::call::{CallOffer, CameraState};
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::settings::DevicePreference;
 use tg_core::shortcuts::{Chord, Command, Keymap};
-use tg_core::types::{Call, CallDiscardReason, CallId, CallState, UserId};
+use tg_core::types::{Call, CallDiscardReason, CallId, CallState, Chat, UserId};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -1641,6 +1641,22 @@ pub(crate) fn on_click<C: 'static>(
             action(&owner);
         }
     });
+}
+
+/// What a chat can be called with (`tg_core::call::call_offer`), from what
+/// the store holds.
+pub(crate) fn call_offer(session: &Arc<Session>, chat: &Chat) -> CallOffer {
+    let other = chat
+        .kind
+        .peer_user_id()
+        .and_then(|user_id| session.store.user(user_id))
+        .map(|user| user.kind);
+    tg_core::call::call_offer(
+        &chat.kind,
+        session.store.my_id(),
+        other,
+        crate::group_calls::video_chat_entry(session, chat),
+    )
 }
 
 /// The other person's name as the store knows it, or `None` when there is

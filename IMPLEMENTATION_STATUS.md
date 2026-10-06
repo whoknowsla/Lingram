@@ -32,7 +32,7 @@ ADRs); divergences are listed at the bottom.
 | Message actions menu (Menu key / Shift+F10 / right click), properties-gated | Done | `tg-core/src/actions.rs`, `tg-gtk/src/menu.rs` |
 | Message reactions: TDLib-driven picker, add/remove, `updateMessageInteractionInfo`, focus-only counted reaction list | Done | `tg-core/src/{types,session,reducer}.rs`, `tg-gtk/src/chat_view.rs` |
 | Channel post comments/discussions: live Leave a comment/count action, linked-group `getMessageThread` resolution, scoped history/search/read/draft/send operations, non-member posting and join/request handling, Escape back to the source post | Implemented + live discussion/Orca pass required | `tg-core/src/{types,session,reducer,events,permissions}.rs`, `tg-summary`, `tg-gtk/src/{chat_view,chat_search,attach}.rs` |
-| Chat-list actions (Menu key / Shift+F10 / right click): archive, pin, mute, mark read, delete; Main/Archive navigation | Done | `tg-core/src/actions.rs`, `tg-gtk/src/chat_list.rs` |
+| Chat-list actions (Menu key / Shift+F10 / right click): archive, pin, mute, mark read, a Call submenu (voice and video call for a person, the video-chat entry for a group or channel), delete; Main/Archive navigation | Done; Call submenu implemented + Orca/keyboard pass required | `tg-core/src/{actions,call}.rs`, `tg-gtk/src/{chat_list,menu,app}.rs` |
 | Forwarding (chat picker with search, "without quoting" option) | Done | `tg-gtk/src/forward.rs`, `session.forward_messages` |
 | Multi-select (Space toggles, rows become check boxes, bulk forward/delete/copy) | Done | `tg-core/src/selection.rs`, `tg-gtk/src/chat_view.rs` |
 | Pin/unpin, copy message link | Done | `tg-gtk/src/chat_view.rs` |
@@ -49,7 +49,7 @@ ADRs); divergences are listed at the bottom.
 | Multi-account: up to 4 accounts, one TDLib client each, registry on disk, radio account list + Add Account in the navigation menu, sign-out removes the account | Implemented + Orca/second-account pass required | `tg-core/src/accounts.rs`, `tg-gtk/src/accounts.rs`, `app.rs`, `auth.rs` |
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
-| Private voice/video calls: separate incoming/outgoing window, foreground presentation, accept/decline/end, answer (`Ctrl+Shift+A`) and decline (`Ctrl+Shift+D`) while ringing from the main, conversation or call window, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
+| Private voice/video calls: separate incoming/outgoing window, foreground presentation, start from the header, the chat list's Call submenu or `Ctrl+Shift+P` / `Ctrl+Shift+K` on a focused row or open conversation, accept/decline/end, answer (`Ctrl+Shift+A`) and decline (`Ctrl+Shift+D`) while ringing from the main, conversation or call window, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
 | Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, screen sharing (`Ctrl+Shift+S`), leave and end-for-everyone; no incoming video | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
 | Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation (except while a call rings, when it answers — invariant 95), captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
 | Composer emoji picker: button after Attach, Ctrl+Shift+E activation, eight Unigram categories, one bounded arrow-navigable emoji list, announced Ctrl+Left/Right category switching, caret insertion | Implemented + open-chat Orca/keyboard pass required | `tg-summary`, `tg-gtk/src/{emoji,chat_view}.rs` |
@@ -2163,9 +2163,10 @@ file log verbosity 1, stderr not redirected).
 
 96. **A changeable shortcut is read from the keymap at the moment of the key
     press, and named only by `tg-summary` from that keymap.** The table is
-    `tg_core::shortcuts` — twenty-three commands in four categories, each with
+    `tg_core::shortcuts` — twenty-five commands in four categories, each with
     a default, a *place* (the main window, the call window, the video-chat
-    window) and a *layer* (always, or during a call) — and the user's changes
+    window) and a *layer* (always, or during a call), all declared in one
+    table entry (invariant 120) — and the user's changes
     are `AppSettings::shortcuts`, only the differences, keyed by a stable
     command id. `Prefs::keymap` caches the resolved table and rebuilds it only
     when a shortcut changes; every handler converts its event with
@@ -2408,6 +2409,51 @@ a control that already existed at one point and was bypassed at a sibling.
      Unigram's `AlertsService.ShowAddUserAlert`) and names people by cause:
      a full group, a spam limit or a removed member is not their privacy
      setting.
+
+120. **A shortcut is declared once, and the declaration is the whole of
+     it.** Every command is one entry of the `commands!` table in
+     `tg_core::shortcuts`: its stable id, its Settings category, its default
+     accelerator, the windows it is heard in, its layer and its key policy —
+     every field required. The enum, `Command::ALL` and every per-command
+     answer are generated from that entry, so a command cannot be missing
+     from the table order or from the Settings page (built from
+     `Category::commands`), and the compiler then asks for its name in
+     `tg_summary::shortcut_command_label`. Layer and key policy are declared,
+     not derived from the category: Voice call and Video call are listed
+     under Calls but heard whenever there is no call, so they are the
+     everyday command of a shared chord, not the call's. The editor's
+     wording reads those two declarations (`heard_only_during_calls`,
+     `takes_plain_keys`), never the category.
+
+121. **A chat is called the same way from its row, its key and its
+     header.** `call::call_offer` gives a chat's call from the same rules as
+     the header — `call_controls` for a person, `group_call::entry` for a
+     group or channel — and the chat list's Call submenu
+     (`call::call_choices`) and the two start-call keys
+     (`call::call_shortcut`) both read it. The keys act on the focused chat
+     row, else the conversation on screen; the conversation window's keys
+     only on its conversation, because the main window keeps a focused row
+     while another window has the keyboard. The submenu and the keys
+     resolve the chat when they act, not when the menu opened. A person's
+     call leaves the submenu during a call, as it leaves the header; a
+     group's entry stays, because it is the way back into the video chat.
+     The shortcut during a call reaches the call coordinator, which says a
+     call is in progress and brings its window up. Video call on a group is
+     refused aloud: no camera goes into a video chat (invariant 27). Every
+     refusal names its cause (Saved Messages, a bot, a deleted account, a
+     person not loaded yet, a secret chat, no video chat and no right to
+     start one). Defaults are Skype's: Control Shift P for voice, Control
+     Shift K for video — keys far apart, because a slip between the two
+     turns on a camera the user may not be able to see.
+
+     The submenu slides in over the menu, GTK's default. Nested popover
+     submenus (`GTK_POPOVER_MENU_NESTED`) close the whole menu when the
+     submenu closes (`cascade-popdown`; observed on GTK 4.22), so Left would
+     throw the user out. GTK's sliding submenu goes back only from its title
+     row, and its Escape closes everything; `menu::return_from_submenu`
+     makes Left and Escape on any of a submenu's items go back one level by
+     activating that title row — GTK's own way back, which clears both rows'
+     expanded state and puts focus on the entry the submenu was opened from.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

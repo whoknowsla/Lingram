@@ -223,6 +223,27 @@ commands! {
         layer: Always,
         keys: ListKey,
     }
+    /// Calls the focused chat row's person, or the open conversation's, or
+    /// opens a group's video chat. Skype's key for an audio call.
+    VoiceCall {
+        id: "voice-call",
+        category: Calls,
+        default: "<Control><Shift>p",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    /// The same with the camera on, for a one-to-one chat. Skype's key for a
+    /// video call — and far from Voice call's on the keyboard, because a slip
+    /// between the two turns on a camera the user may not be able to see.
+    VideoCall {
+        id: "video-call",
+        category: Calls,
+        default: "<Control><Shift>k",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
     AnswerCall {
         id: "answer-call",
         category: Calls,
@@ -292,7 +313,8 @@ pub enum Category {
     Conversation,
     /// Heard while a message in the history has focus.
     History,
-    /// Heard during a call.
+    /// Placing, answering and controlling calls. Most are heard only during
+    /// a call; starting one is heard whenever there is none.
     Calls,
 }
 
@@ -918,6 +940,47 @@ mod tests {
             [Command::Attach]
         );
         assert!(keymap.conflicts(Command::AnswerCall, &answer).is_empty());
+    }
+
+    /// Starting a call is listed with the calls but heard whenever there is
+    /// none: it may not share a key with an everyday command, and it may
+    /// share one with a call's own.
+    #[test]
+    fn starting_a_call_is_an_everyday_key_listed_with_the_calls() {
+        assert_eq!(
+            Category::Calls.commands()[..2],
+            [Command::VoiceCall, Command::VideoCall]
+        );
+        for command in [Command::VoiceCall, Command::VideoCall] {
+            assert!(!command.heard_only_during_calls(), "{command:?}");
+            assert!(!command.takes_plain_keys(), "{command:?}");
+        }
+        assert!(Command::AnswerCall.heard_only_during_calls());
+        assert!(Command::Reply.takes_plain_keys());
+        assert_eq!(
+            Command::VoiceCall.default_chord(),
+            chord("<Control><Shift>p")
+        );
+        assert_eq!(
+            Command::VideoCall.default_chord(),
+            chord("<Control><Shift>k")
+        );
+
+        let mut overrides = Overrides::default();
+        assert_eq!(
+            overrides.assign(Command::VoiceCall, chord("<Control>k")),
+            Some(vec![Command::SearchChats])
+        );
+        let mut overrides = Overrides::default();
+        let mute = chord("<Control><Shift>m");
+        assert_eq!(
+            overrides.assign(Command::VideoCall, mute.clone()),
+            Some(vec![])
+        );
+        assert_eq!(
+            Keymap::new(&overrides).shares(Command::VideoCall, &mute),
+            [Command::MuteMicrophone]
+        );
     }
 
     #[test]
