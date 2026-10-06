@@ -81,6 +81,21 @@ pub fn sanitize_spoken(input: &str) -> String {
         .collect()
 }
 
+/// Filters an emoji's alternative text before it is spoken — a custom-emoji
+/// sticker's `emoji`, which its uploader wrote.
+///
+/// [`sanitize_spoken`] with one exception: the zero-width joiner stays,
+/// because it is what makes a family, a profession or a flag one emoji
+/// rather than a run of separate ones. It joins glyphs; it does not reorder
+/// or hide text, which is what the filter exists to stop.
+pub fn sanitize_emoji(input: &str) -> String {
+    const JOINER: char = '\u{200D}';
+    input
+        .chars()
+        .filter(|&c| c == JOINER || (!is_invisible_formatting(c) && !is_stray_control(c)))
+        .collect()
+}
+
 /// Characters TDLib's own `clean_filename` refuses, plus the path separator
 /// this client cares about most.
 const FORBIDDEN_IN_NAME: &[char] = &['/', '\\', ':', '<', '>', '"', '|', '?', '*', '&'];
@@ -145,6 +160,16 @@ pub fn sanitize_file_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_emoji_label_keeps_its_joiners_and_loses_its_overrides() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(sanitize_emoji(family), family);
+        assert_eq!(
+            sanitize_emoji("\u{202E}\u{1F600}\u{200B}\u{0007}"),
+            "\u{1F600}"
+        );
+    }
 
     #[test]
     fn a_name_with_no_surprises_is_returned_unchanged() {

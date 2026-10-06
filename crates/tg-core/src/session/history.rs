@@ -175,7 +175,9 @@ impl Session {
             for sticker in stickers {
                 let id = parse_int64(&sticker["full_type"]["custom_emoji_id"]);
                 if id != 0 {
-                    labels.insert(id, sticker["emoji"].as_str().unwrap_or("").to_owned());
+                    // The uploader's text, spoken as the reaction's name.
+                    let emoji = sticker["emoji"].as_str().unwrap_or("");
+                    labels.insert(id, crate::text::sanitize_emoji(emoji));
                 }
             }
         }
