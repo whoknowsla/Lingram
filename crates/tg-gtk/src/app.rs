@@ -25,7 +25,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::gio;
 use tg_core::accounts::{AccountRecord, MAX_ACCOUNTS};
-use tg_core::call::{CallMedia, CallShortcut};
+use tg_core::call::{call_shortcut, CallMedia, CallShortcut, RunningCall};
 use tg_core::interaction::{ConversationHost, EscapeAction};
 use tg_core::shortcuts::{Chord, Command};
 use tg_core::types::{AuthState, ChatId, ChatListKey, ConnectionState, NotificationItem};
@@ -711,12 +711,6 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         prefs,
         &shell.audio,
     ));
-    {
-        let call_coordinator = Rc::clone(&call_coordinator);
-        chat_view.connect_call(move |user_id, video| {
-            call_coordinator.start_outgoing(user_id, video);
-        });
-    }
     let group_call_coordinator = group_calls::Coordinator::new(
         &shell.app,
         &gtk_window,
@@ -725,12 +719,71 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         prefs,
         &shell.audio,
     );
-    {
+
+    // Every way of starting a call — the conversation header, the chat
+    // list's Call submenu and the two start-call keys — comes through here,
+    // the one place that sees both coordinators: one call at a time, of
+    // either kind, and a second one brings the running call's window up
+    // (`tg_core::call::call_shortcut`). The chat is resolved when it acts,
+    // so a menu opened before a video chat ended cannot join a call that is
+    // gone.
+    let start_call: Rc<dyn Fn(CallMedia, Option<ChatId>)> = {
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let prefs = prefs.clone();
+        let call_coordinator = Rc::clone(&call_coordinator);
         let group_call_coordinator = Rc::clone(&group_call_coordinator);
-        chat_view.connect_video_chat(move |chat_id, entry| {
-            group_call_coordinator.activate(chat_id, entry);
-        });
-    }
+        Rc::new(move |media, chat_id| {
+            let offer = chat_id
+                .and_then(|chat_id| session.store.chat(chat_id))
+                .map(|chat| calls::call_offer(&session, &chat));
+            let running = if call_coordinator.is_busy() {
+                Some(RunningCall::Private)
+            } else {
+                group_call_coordinator
+                    .active_call_id()
+                    .map(|group_call_id| RunningCall::VideoChat { group_call_id })
+            };
+            match (call_shortcut(media, offer.as_ref(), running), chat_id) {
+                (CallShortcut::Person { user_id, video }, _) => {
+                    call_coordinator.start_outgoing(user_id, video);
+                }
+                (CallShortcut::VideoChat(entry), Some(chat_id)) => {
+                    group_call_coordinator.activate(chat_id, entry);
+                }
+                (CallShortcut::VideoChat(_), None) => {}
+                (CallShortcut::Refuse(refusal), _) => announcer.announce(
+                    Class::Urgent,
+                    &tg_summary::call_refusal(refusal, &prefs.keymap()),
+                ),
+                (CallShortcut::Busy(running), _) => {
+                    announcer.announce(Class::Urgent, tg_summary::call_already_running());
+                    match running {
+                        RunningCall::Private => call_coordinator.present_window(),
+                        RunningCall::VideoChat { .. } => group_call_coordinator.present_window(),
+                    }
+                }
+            }
+        })
+    };
+    chat_view.connect_call({
+        let start_call = Rc::clone(&start_call);
+        let chat_view = Rc::downgrade(&chat_view);
+        move |_, video| {
+            if let Some(chat_view) = chat_view.upgrade() {
+                let media = if video {
+                    CallMedia::Video
+                } else {
+                    CallMedia::Voice
+                };
+                start_call(media, Some(chat_view.current_chat_id()));
+            }
+        }
+    });
+    chat_view.connect_video_chat({
+        let start_call = Rc::clone(&start_call);
+        move |chat_id, _| start_call(CallMedia::Voice, Some(chat_id))
+    });
 
     let chats = Rc::new(chat_list::build(session, &announcer, &gtk_window, prefs));
 
@@ -765,36 +818,6 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             move |_| apply()
         });
     }
-
-    // Starting a call from outside the conversation header: the chat list's
-    // Call submenu and the two start-call keys. Both resolve the chat at the
-    // moment they act, through `tg_core::call::call_shortcut`, so a menu
-    // opened before a video chat ended cannot join a call that is gone.
-    let start_call: Rc<dyn Fn(CallMedia, Option<ChatId>)> = {
-        let session = Arc::clone(session);
-        let announcer = announcer.clone();
-        let prefs = prefs.clone();
-        let call_coordinator = Rc::clone(&call_coordinator);
-        let group_call_coordinator = Rc::clone(&group_call_coordinator);
-        Rc::new(move |media, chat_id| {
-            let offer = chat_id
-                .and_then(|chat_id| session.store.chat(chat_id))
-                .map(|chat| calls::call_offer(&session, &chat));
-            match (tg_core::call::call_shortcut(media, offer.as_ref()), chat_id) {
-                (CallShortcut::Person { user_id, video }, _) => {
-                    call_coordinator.start_outgoing(user_id, video);
-                }
-                (CallShortcut::VideoChat(entry), Some(chat_id)) => {
-                    group_call_coordinator.activate(chat_id, entry);
-                }
-                (CallShortcut::VideoChat(_), None) => {}
-                (CallShortcut::Refuse(refusal), _) => announcer.announce(
-                    Class::Urgent,
-                    &tg_summary::call_refusal(refusal, &prefs.keymap()),
-                ),
-            }
-        })
-    };
     chats.connect_call({
         let start_call = Rc::clone(&start_call);
         move |media, chat_id| start_call(media, Some(chat_id))
@@ -1532,14 +1555,22 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     }
 
     // The start-call keys act on the chat the user is on: the focused chat
-    // row, or else the conversation on screen. The conversation window's
-    // keys only ever mean its conversation — the main window keeps a focused
-    // row of its own while another window has the keyboard.
+    // row, or else the conversation on screen.
     //
-    // Bound on both hosts, like Ctrl+F below.
-    for (widget, in_conversation_window) in [
+    // Bound on the account surface and on the conversation itself — below
+    // the window in both hosts, never on a window. The call keys capture at
+    // the window (`install_call_keys`), so a call's own command on a shared
+    // chord, Mute or Answer, is taken before this handler is reached. On one
+    // widget the order controllers were added in would decide instead: GTK
+    // runs the newest first and stops at the first that handles a key
+    // (`gtk_widget_run_controllers`). Inline, the surface's handler is an
+    // ancestor of the conversation's and stops the key first. In split view
+    // only the conversation's sees it, and it means only that conversation:
+    // the main window keeps a focused row of its own while another window
+    // has the keyboard.
+    for (widget, in_conversation) in [
         (outer.clone().upcast::<gtk::Widget>(), false),
-        (conversation_window.clone().upcast(), true),
+        (chat_view.root.clone(), true),
     ] {
         let chats = Rc::clone(&chats);
         let chat_view = Rc::clone(&chat_view);
@@ -1557,7 +1588,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 Some(Command::VideoCall) => CallMedia::Video,
                 _ => return glib::Propagation::Proceed,
             };
-            let row = (!in_conversation_window)
+            let row = (!in_conversation)
                 .then(|| chats.chat_with_focus())
                 .flatten();
             let conversation = (chat_view.is_open() && chat_view.root.is_mapped())

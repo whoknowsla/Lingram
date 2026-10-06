@@ -294,14 +294,19 @@ impl Coordinator {
         self.inner.native.as_ref().ok().cloned()
     }
 
+    /// Brings the call's window up, when there is one.
+    pub fn present_window(&self) {
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.window.present();
+        }
+    }
+
     pub fn start_outgoing(self: &Rc<Self>, user_id: UserId, is_video: bool) {
         if self.inner.active.borrow().is_some() {
             self.inner
                 .announcer
-                .announce(Class::Urgent, "A call is already in progress");
-            if let Some(window) = self.inner.window.borrow().as_ref() {
-                window.window.present();
-            }
+                .announce(Class::Urgent, tg_summary::call_already_running());
+            self.present_window();
             return;
         }
         let protocol = match &self.inner.native {

@@ -340,7 +340,8 @@ impl Coordinator {
     /// The call this coordinator is holding, if it is holding one. Every
     /// request below needs it and none of them may keep the borrow while
     /// awaiting, so the read is short and returns a copy.
-    fn active_call_id(&self) -> Option<GroupCallId> {
+    /// The video chat this coordinator is in.
+    pub(crate) fn active_call_id(&self) -> Option<GroupCallId> {
         self.inner
             .active
             .borrow()
@@ -1100,7 +1101,7 @@ impl Coordinator {
     // Window
     // ------------------------------------------------------------------
 
-    fn present_window(self: &Rc<Self>) {
+    pub(crate) fn present_window(self: &Rc<Self>) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
             window.window.present();
         }

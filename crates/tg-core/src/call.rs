@@ -16,7 +16,7 @@
 //! store already holds, so the header can be rebuilt on every call event.
 
 use crate::group_call::VideoChatEntry;
-use crate::types::{CallState, ChatKind, UserId, UserKind};
+use crate::types::{CallState, ChatKind, GroupCallId, UserId, UserKind};
 
 /// The two private-call controls of a conversation header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,9 +137,23 @@ pub enum CallMedia {
 /// What a start-call shortcut does on the chat it targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallShortcut {
-    Person { user_id: UserId, video: bool },
+    Person {
+        user_id: UserId,
+        video: bool,
+    },
     VideoChat(VideoChatEntry),
     Refuse(CallRefusal),
+    /// A call is already running and this would start or join another:
+    /// say so and bring the running call's window up.
+    Busy(RunningCall),
+}
+
+/// The call this application is in, from either coordinator. One call runs
+/// at a time, of either kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningCall {
+    Private,
+    VideoChat { group_call_id: GroupCallId },
 }
 
 /// What a chat offers to call.
@@ -208,11 +222,27 @@ pub fn call_choices(offer: &CallOffer, call_in_progress: bool) -> CallChoices {
     }
 }
 
-/// What a start-call key does. `offer` is `None` when the key was pressed
-/// with no chat to act on.
-pub fn call_shortcut(media: CallMedia, offer: Option<&CallOffer>) -> CallShortcut {
-    match (offer, media) {
-        (None, _) => CallShortcut::Refuse(CallRefusal::NoChat),
+/// What starting a call does — from a start-call key, the chat list's Call
+/// submenu or the conversation header. `offer` is `None` when there is no
+/// chat to act on; `running` is the call this application is already in.
+///
+/// One call at a time, of either kind: neither coordinator knows about the
+/// other, so this is the one place both are asked. A second call is refused
+/// with the running one's window brought up. Going back into the video chat
+/// already joined is not a second call, and neither is a scheduled video
+/// chat's entry, which starts it for its members or toggles a reminder
+/// without joining.
+pub fn call_shortcut(
+    media: CallMedia,
+    offer: Option<&CallOffer>,
+    running: Option<RunningCall>,
+) -> CallShortcut {
+    let wanted = match (offer, media) {
+        (None, _) => return CallShortcut::Refuse(CallRefusal::NoChat),
+        (Some(CallOffer::Unavailable(refusal)), _) => return CallShortcut::Refuse(*refusal),
+        (Some(CallOffer::VideoChat(_)), CallMedia::Video) => {
+            return CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
+        }
         (Some(CallOffer::Person { user_id }), media) => CallShortcut::Person {
             user_id: *user_id,
             video: media == CallMedia::Video,
@@ -220,10 +250,25 @@ pub fn call_shortcut(media: CallMedia, offer: Option<&CallOffer>) -> CallShortcu
         (Some(CallOffer::VideoChat(entry)), CallMedia::Voice) => {
             CallShortcut::VideoChat(entry.clone())
         }
-        (Some(CallOffer::VideoChat(_)), CallMedia::Video) => {
-            CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
+    };
+    let Some(running) = running else {
+        return wanted;
+    };
+    let starts_another = match &wanted {
+        CallShortcut::VideoChat(VideoChatEntry::Return { .. })
+        | CallShortcut::VideoChat(VideoChatEntry::Scheduled { .. }) => false,
+        CallShortcut::VideoChat(VideoChatEntry::Join { group_call_id, .. }) => {
+            running
+                != (RunningCall::VideoChat {
+                    group_call_id: *group_call_id,
+                })
         }
-        (Some(CallOffer::Unavailable(refusal)), _) => CallShortcut::Refuse(*refusal),
+        _ => true,
+    };
+    if starts_another {
+        CallShortcut::Busy(running)
+    } else {
+        wanted
     }
 }
 
@@ -510,7 +555,7 @@ mod tests {
             assert!(!call_choices(&offer, false).any());
             for media in [CallMedia::Voice, CallMedia::Video] {
                 assert_eq!(
-                    call_shortcut(media, Some(&offer)),
+                    call_shortcut(media, Some(&offer), None),
                     CallShortcut::Refuse(refusal)
                 );
             }
@@ -546,14 +591,14 @@ mod tests {
     fn the_keys_start_what_the_menu_offers() {
         let person = CallOffer::Person { user_id: THEM };
         assert_eq!(
-            call_shortcut(CallMedia::Voice, Some(&person)),
+            call_shortcut(CallMedia::Voice, Some(&person), None),
             CallShortcut::Person {
                 user_id: THEM,
                 video: false
             }
         );
         assert_eq!(
-            call_shortcut(CallMedia::Video, Some(&person)),
+            call_shortcut(CallMedia::Video, Some(&person), None),
             CallShortcut::Person {
                 user_id: THEM,
                 video: true
@@ -561,17 +606,103 @@ mod tests {
         );
         let group = CallOffer::VideoChat(join());
         assert_eq!(
-            call_shortcut(CallMedia::Voice, Some(&group)),
+            call_shortcut(CallMedia::Voice, Some(&group), None),
             CallShortcut::VideoChat(join())
         );
         // No camera goes into a video chat, so Video call does not pretend.
         assert_eq!(
-            call_shortcut(CallMedia::Video, Some(&group)),
+            call_shortcut(CallMedia::Video, Some(&group), None),
             CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
         );
         assert_eq!(
-            call_shortcut(CallMedia::Voice, None),
+            call_shortcut(CallMedia::Voice, None, None),
             CallShortcut::Refuse(CallRefusal::NoChat)
+        );
+    }
+
+    /// One call at a time, of either kind: a person's call during a video
+    /// chat is refused like one during another private call, and so is a
+    /// video chat started or joined during either.
+    #[test]
+    fn a_second_call_brings_up_the_running_one() {
+        let person = CallOffer::Person { user_id: THEM };
+        let in_group = RunningCall::VideoChat { group_call_id: 5 };
+        for running in [RunningCall::Private, in_group] {
+            for media in [CallMedia::Voice, CallMedia::Video] {
+                assert_eq!(
+                    call_shortcut(media, Some(&person), Some(running)),
+                    CallShortcut::Busy(running)
+                );
+            }
+            let start = CallOffer::VideoChat(VideoChatEntry::Start { is_channel: false });
+            assert_eq!(
+                call_shortcut(CallMedia::Voice, Some(&start), Some(running)),
+                CallShortcut::Busy(running)
+            );
+        }
+        let other_group = CallOffer::VideoChat(VideoChatEntry::Join {
+            group_call_id: 9,
+            participant_count: 2,
+        });
+        assert_eq!(
+            call_shortcut(CallMedia::Voice, Some(&other_group), Some(in_group)),
+            CallShortcut::Busy(in_group)
+        );
+        assert_eq!(
+            call_shortcut(
+                CallMedia::Voice,
+                Some(&CallOffer::VideoChat(join())),
+                Some(RunningCall::Private)
+            ),
+            CallShortcut::Busy(RunningCall::Private)
+        );
+    }
+
+    /// Going back into the call already joined is not a second call, nor is
+    /// a scheduled video chat's start or reminder.
+    #[test]
+    fn the_running_call_and_a_scheduled_one_stay_reachable() {
+        let in_group = RunningCall::VideoChat { group_call_id: 5 };
+        let back = VideoChatEntry::Return { group_call_id: 5 };
+        assert_eq!(
+            call_shortcut(
+                CallMedia::Voice,
+                Some(&CallOffer::VideoChat(back.clone())),
+                Some(in_group)
+            ),
+            CallShortcut::VideoChat(back)
+        );
+        // Joined elsewhere, rejoining here: the same call, so not refused.
+        assert_eq!(
+            call_shortcut(
+                CallMedia::Voice,
+                Some(&CallOffer::VideoChat(join())),
+                Some(in_group)
+            ),
+            CallShortcut::VideoChat(join())
+        );
+        let scheduled = VideoChatEntry::Scheduled {
+            group_call_id: 9,
+            start_date: 100,
+            can_start: true,
+            notification_enabled: false,
+        };
+        assert_eq!(
+            call_shortcut(
+                CallMedia::Voice,
+                Some(&CallOffer::VideoChat(scheduled.clone())),
+                Some(RunningCall::Private)
+            ),
+            CallShortcut::VideoChat(scheduled)
+        );
+        // A refusal is still its own cause, call or no call.
+        assert_eq!(
+            call_shortcut(
+                CallMedia::Voice,
+                Some(&CallOffer::Unavailable(CallRefusal::Bot)),
+                Some(RunningCall::Private)
+            ),
+            CallShortcut::Refuse(CallRefusal::Bot)
         );
     }
 

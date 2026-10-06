@@ -442,6 +442,12 @@ fn with_shortcut(sentence: &str, keymap: &Keymap, command: Command) -> String {
     }
 }
 
+/// Said when a call would start while another is running; the running
+/// call's window comes up with it.
+pub fn call_already_running() -> &'static str {
+    "A call is already in progress"
+}
+
 /// Said when a start-call key finds nothing to call, naming the reason.
 pub fn call_refusal(refusal: CallRefusal, keymap: &Keymap) -> String {
     match refusal {
@@ -585,10 +591,7 @@ mod tests {
             video_call_button_description(&defaults),
             "Calls this person with the camera enabled. Shortcut: Alt Shift V"
         );
-        assert_eq!(
-            video_chat_button_description(&defaults),
-            "Shortcut: Alt V"
-        );
+        assert_eq!(video_chat_button_description(&defaults), "Shortcut: Alt V");
         assert_eq!(
             call_refusal(CallRefusal::VideoChatHasNoCamera, &defaults),
             "Video chats have no camera in Lingram. Alt V goes to this chat's video chat"

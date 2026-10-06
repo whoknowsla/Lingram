@@ -2437,13 +2437,31 @@ a control that already existed at one point and was bypassed at a sibling.
      resolve the chat when they act, not when the menu opened. A person's
      call leaves the submenu during a call, as it leaves the header; a
      group's entry stays, because it is the way back into the video chat.
-     The shortcut during a call reaches the call coordinator, which says a
-     call is in progress and brings its window up. Video call on a group is
-     refused aloud: no camera goes into a video chat (invariant 27). Every
+     Video call on a group is refused aloud: no camera goes into a video
+     chat (invariant 27). Every
      refusal names its cause (Saved Messages, a bot, a deleted account, a
      person not loaded yet, a secret chat, no video chat and no right to
      start one). Defaults are Alt V for voice and Alt Shift V for video, the
      owner's choice: V for voice, Shift adds the camera.
+
+     One call at a time, of either kind, is decided in one place: the
+     header's buttons, the submenu and the keys all go through the shell's
+     `start_call`, the only code that sees both coordinators, and
+     `call::call_shortcut` refuses a second call — a person during a video
+     chat, a video chat started or joined during either kind — by saying a
+     call is in progress and bringing the running call's window up. Going
+     back into the joined video chat and a scheduled one's start or
+     reminder are not second calls. Before this the header's video-chat
+     button could join a video chat during a private call, because each
+     coordinator checked only its own.
+
+     The keys are bound below the window in both hosts — on the account
+     surface and on the conversation widget — never on a window, where
+     `install_call_keys` captures. A call's own command on a shared chord
+     (Mute, Answer) is then taken first. On the same widget GTK would run
+     the newest controller first and stop at the first that handles the key
+     (`gtk_widget_run_controllers`), so in split view a start-call key
+     sharing Mute's chord took it from an active call.
 
      The submenu slides in over the menu, GTK's default. Nested popover
      submenus (`GTK_POPOVER_MENU_NESTED`) close the whole menu when the
