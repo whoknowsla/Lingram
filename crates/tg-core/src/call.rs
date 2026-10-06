@@ -118,6 +118,64 @@ pub struct RemoteMediaChange {
     pub state: RemoteStreamState,
 }
 
+/// This side's camera in a one-to-one call: what the engine was last asked
+/// for, and what it last said it is doing.
+///
+/// The two differ while a toggle is in flight. The capture description the
+/// engine is handed is built from the request, but the button and the
+/// announcement follow the engine's read-back (invariant 65) — and a change
+/// can only be noticed by comparing that answer with what was *confirmed*
+/// before it. Comparing it with the request, which has already moved, finds
+/// nothing to say, and the user is never told the camera came on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraState {
+    requested: bool,
+    confirmed: bool,
+}
+
+impl CameraState {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            requested: enabled,
+            confirmed: enabled,
+        }
+    }
+
+    /// What the engine is to be asked for.
+    pub fn requested(self) -> bool {
+        self.requested
+    }
+
+    /// Flips the request and returns it. Nothing is confirmed yet.
+    pub fn toggle(&mut self) -> bool {
+        self.requested = !self.requested;
+        self.requested
+    }
+
+    /// Takes the request as the state. Only for a call with no engine yet:
+    /// nothing is transmitting, so there is nothing to wait for.
+    pub fn settle(&mut self) {
+        self.confirmed = self.requested;
+    }
+
+    /// The engine's answer. Returns whether what the user was last told is
+    /// no longer true — an answer that only repeats it (every device push
+    /// carries the camera) stays quiet.
+    pub fn applied(&mut self, enabled: bool) -> bool {
+        let changed = self.confirmed != enabled;
+        self.confirmed = enabled;
+        self.requested = enabled;
+        changed
+    }
+
+    /// A request the engine refused. The next description goes back to the
+    /// last confirmed state rather than repeating the refused one, and the
+    /// next toggle starts from what is really happening.
+    pub fn refused(&mut self) {
+        self.requested = self.confirmed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +287,49 @@ mod tests {
         for kind in group_kinds {
             assert!(!call_controls(&kind, ME, Some(UserKind::Regular), false).any());
         }
+    }
+
+    /// The bug this type exists for: the request moved before the engine
+    /// answered, so an answer compared with the request was never a change and
+    /// "Camera on" was never said.
+    #[test]
+    fn a_confirmed_camera_toggle_is_a_change_even_though_the_request_moved_first() {
+        let mut camera = CameraState::new(false);
+        assert!(camera.toggle());
+        assert!(camera.requested());
+        assert!(camera.applied(true));
+    }
+
+    #[test]
+    fn an_answer_that_repeats_the_confirmed_state_stays_quiet() {
+        // A device push on hotplug carries the camera too.
+        let mut camera = CameraState::new(true);
+        assert!(!camera.applied(true));
+    }
+
+    #[test]
+    fn an_engine_that_kept_the_camera_off_puts_the_request_back() {
+        let mut camera = CameraState::new(false);
+        camera.toggle();
+        assert!(!camera.applied(false));
+        assert!(!camera.requested());
+        // The next toggle asks to turn it on again, not off.
+        assert!(camera.toggle());
+    }
+
+    #[test]
+    fn a_refused_request_is_not_repeated_by_the_next_description() {
+        let mut camera = CameraState::new(true);
+        camera.toggle();
+        camera.refused();
+        assert!(camera.requested());
+    }
+
+    #[test]
+    fn without_an_engine_the_request_is_the_state() {
+        let mut camera = CameraState::new(true);
+        camera.toggle();
+        camera.settle();
+        assert!(!camera.applied(false));
     }
 }

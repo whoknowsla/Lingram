@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::gio;
+use tg_core::call::CameraState;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::settings::DevicePreference;
 use tg_core::shortcuts::{Chord, Command, Keymap};
@@ -58,7 +59,9 @@ struct ActiveCall {
     is_outgoing: bool,
     is_video: bool,
     muted: bool,
-    camera_enabled: bool,
+    /// This side's camera: the request the engine is handed, and the state
+    /// it last confirmed, which is what the button says.
+    camera_state: CameraState,
     microphone: DevicePreference,
     speaker: DevicePreference,
     camera: DevicePreference,
@@ -102,7 +105,7 @@ impl ActiveCall {
             is_outgoing: true,
             is_video,
             muted: false,
-            camera_enabled: is_video,
+            camera_state: CameraState::new(is_video),
             microphone: settings.audio_input,
             speaker: settings.audio_output,
             camera: settings.call_camera,
@@ -260,7 +263,7 @@ impl Coordinator {
             speaker.clone(),
             camera,
             active.is_video,
-            active.camera_enabled,
+            active.camera_state.requested(),
         );
         active.applied_microphone = microphone;
         active.applied_speaker = speaker;
@@ -757,11 +760,8 @@ impl Coordinator {
                                     active.muted = muted;
                                     changed
                                 });
-                                let camera_changed = camera_enabled.is_some_and(|enabled| {
-                                    let changed = active.camera_enabled != enabled;
-                                    active.camera_enabled = enabled;
-                                    changed
-                                });
+                                let camera_changed = camera_enabled
+                                    .is_some_and(|enabled| active.camera_state.applied(enabled));
                                 (mute_changed, camera_changed)
                             }
                             None => (false, false),
@@ -777,6 +777,14 @@ impl Coordinator {
                 // not carry out, and only the connection state ends one.
                 NativeEvent::ControlFailed { control, message } => {
                     tracing::warn!(?control, %message, "call control failed");
+                    // The device description carries the camera. A refused one
+                    // must not be repeated by the next hotplug push, nor be
+                    // what the next toggle flips.
+                    if control == Control::Devices {
+                        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                            active.camera_state.refused();
+                        }
+                    }
                     self.inner.announcer.announce(
                         Class::Urgent,
                         tg_summary::call_control_failed(summary_control(control)),
@@ -1079,16 +1087,18 @@ impl Coordinator {
         let Some(active) = active_ref.as_mut() else {
             return;
         };
-        let requested = !active.camera_enabled;
-        // The description the engine is handed is built from this field, so it
-        // has to carry the request; `MediaApplied` puts back whatever the
-        // engine really did.
-        active.camera_enabled = requested;
+        // The description the engine is handed is built from the request;
+        // `MediaApplied` confirms whatever the engine really did, and only
+        // that moves the button.
+        let requested = active.camera_state.toggle();
         let has_engine = active.engine.is_some();
+        if !has_engine {
+            // Before the engine exists there is nothing transmitting, so the
+            // state is simply recorded and carried in when media starts.
+            active.camera_state.settle();
+        }
         self.push_devices(active);
         drop(active_ref);
-        // Before the engine exists there is nothing transmitting, so the state
-        // is simply recorded and carried in when media starts.
         if !has_engine {
             self.show_camera_state(requested);
         }
@@ -1097,11 +1107,17 @@ impl Coordinator {
     /// Puts the engine's answer on the camera button and says it.
     fn show_camera_state(&self, enabled: bool) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
-            window.camera.set_label(if enabled {
+            let label = if enabled {
                 "Turn camera off"
             } else {
                 "Turn camera on"
-            });
+            };
+            // The accessible name was set explicitly when the button was
+            // built, so it overrides the visible label and has to move too.
+            window.camera.set_label(label);
+            window
+                .camera
+                .update_property(&[gtk::accessible::Property::Label(label)]);
             window.local_video.set_visible(enabled);
         }
         self.inner.announcer.announce(

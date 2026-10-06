@@ -65,6 +65,10 @@ pub struct AudioDevice {
     /// What Settings shows.
     pub name: String,
     direction: Direction,
+    /// Whether the sound server routes to this device when nobody chose one
+    /// (the PulseAudio provider's `is-default`, the answer `pactl
+    /// get-default-sink` gives).
+    is_default: bool,
     /// Kept rather than rebuilt from the id: the device knows which element
     /// to instantiate and how to configure it, and asking it is the only way
     /// that stays correct when a machine has no sound server at all.
@@ -270,6 +274,16 @@ impl Audio {
                 .filter_map(describe)
                 .collect::<Vec<_>>(),
         );
+        let defaults = SystemDefaults {
+            input: default_id(&devices, Direction::Input),
+            output: default_id(&devices, Direction::Output),
+        };
+        let defaults_changed = {
+            let mut held = system_defaults().lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *held != defaults;
+            *held = defaults;
+            changed
+        };
         let changed = {
             let mut held = self.inner.devices.borrow_mut();
             let changed = held.len() != devices.len()
@@ -278,7 +292,9 @@ impl Audio {
                     .zip(&devices)
                     .any(|(before, after)| before.id != after.id);
             *held = devices;
-            changed
+            // A new default changes what "System default" means to a call
+            // that follows it, even when no device came or went.
+            changed || defaults_changed
         };
         if changed {
             self.notify();
@@ -328,6 +344,47 @@ impl Audio {
             audio.reload_devices();
         });
     }
+}
+
+/// The devices the sound server routes to when nobody chose one, as of the
+/// last device-list reload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SystemDefaults {
+    input: Option<String>,
+    output: Option<String>,
+}
+
+/// Process-wide, because the call engine resolves "System default" outside
+/// any one account's `Audio`, and the sound server has one default for all.
+fn system_defaults() -> &'static std::sync::Mutex<SystemDefaults> {
+    static DEFAULTS: std::sync::OnceLock<std::sync::Mutex<SystemDefaults>> =
+        std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(Default::default)
+}
+
+/// The platform id of the device the system routes `direction` to, from the
+/// live device monitor.
+///
+/// This used to be a `pactl get-default-*` subprocess, run and waited for on
+/// the main loop at every call start and every hotplug during a call — a
+/// sound server slow to answer froze the whole window, call controls
+/// included. The monitor already knows: PulseAudio's GStreamer provider marks
+/// the default device `is-default`, and the list is re-read whenever a device
+/// changes. `None` where there is no sound server to ask (plain ALSA), which
+/// is what `pactl` answered there too.
+pub fn system_default_id(direction: Direction) -> Option<String> {
+    let defaults = system_defaults().lock().unwrap_or_else(|e| e.into_inner());
+    match direction {
+        Direction::Input => defaults.input.clone(),
+        Direction::Output => defaults.output.clone(),
+    }
+}
+
+fn default_id(devices: &[AudioDevice], direction: Direction) -> Option<String> {
+    devices
+        .iter()
+        .find(|device| device.direction == direction && device.is_default)
+        .map(|device| device.id.clone())
 }
 
 impl AudioDevice {
@@ -381,6 +438,10 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
         return None;
     }
     let name = device.display_name().to_string();
+    let is_default = device
+        .properties()
+        .and_then(|properties| properties.get::<bool>("is-default").ok())
+        .unwrap_or(false);
     Some(AudioDevice {
         id,
         name: if name.is_empty() {
@@ -389,6 +450,7 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
             name
         },
         direction,
+        is_default,
         device,
     })
 }

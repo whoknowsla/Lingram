@@ -279,22 +279,16 @@ fn conventional_default(kind: DeviceKind) -> MediaDevice {
     }
 }
 
+/// The sound server's default for an audio kind, from the live device
+/// monitor (`audio::system_default_id`) — never a subprocess waited for on
+/// the main loop, which is where every resolution here runs.
 fn system_default_device_id(kind: DeviceKind) -> Option<String> {
-    let command = match kind {
-        DeviceKind::Microphone => "get-default-source",
-        DeviceKind::Speaker => "get-default-sink",
+    let direction = match kind {
+        DeviceKind::Microphone => crate::audio::Direction::Input,
+        DeviceKind::Speaker => crate::audio::Direction::Output,
         DeviceKind::Camera => return None,
     };
-    let output = std::process::Command::new("pactl")
-        .arg(command)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let id = String::from_utf8(output.stdout).ok()?;
-    let id = id.trim();
-    (!id.is_empty()).then(|| id.to_owned())
+    crate::audio::system_default_id(direction)
 }
 
 fn device_id(metadata: &str) -> Option<String> {
