@@ -49,7 +49,7 @@ ADRs); divergences are listed at the bottom.
 | Multi-account: up to 4 accounts, one TDLib client each, registry on disk, radio account list + Add Account in the navigation menu, sign-out removes the account | Implemented + Orca/second-account pass required | `tg-core/src/accounts.rs`, `tg-gtk/src/accounts.rs`, `app.rs`, `auth.rs` |
 | Voice messages: inline play/pause with Space, Shift+Left/Right steps the rate through 0.25×–2×, spoken, default rate in Settings | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `tg-core/src/settings.rs` |
 | Voice recording: Ctrl+R starts, Ctrl+R sends, Escape cancels; also a *Record voice message* button one Tab from the composer | Done | `tg-gtk/src/voice.rs`, `chat_view.rs`, `session.send_voice_note` |
-| Private voice/video calls: separate incoming/outgoing window, foreground presentation, start from the header, the chat list's Call submenu or `Ctrl+Shift+P` / `Ctrl+Shift+K` on a focused row or open conversation, accept/decline/end, answer (`Ctrl+Shift+A`) and decline (`Ctrl+Shift+D`) while ringing from the main, conversation or call window, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
+| Private voice/video calls: separate incoming/outgoing window, foreground presentation, start from the header, the chat list's Call submenu or `Alt+V` / `Alt+Shift+V` on a focused row or open conversation, accept/decline/end, answer (`Ctrl+Shift+A`) and decline (`Ctrl+Shift+D`) while ringing from the main, conversation or call window, live mute (`Ctrl+Shift+M`), camera toggle, device selectors/defaults, TDLib signaling, NTgCalls media, Unigram call sounds; no screen sharing | Implemented + two-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,settings}.rs`, `tg-gtk/src/{calls,call_native,sounds}.rs`, `settings/calls.rs` |
 | Group calls (video chats): header control that starts, joins, returns to or schedules a chat's call; accessible call window with a participant list, mute (`Ctrl+Shift+M`), raise hand, admin mute/allow, invite-link copy, screen sharing (`Ctrl+Shift+S`), leave and end-for-everyone; no incoming video | Implemented + multi-party/Orca pass required | `tg-core/src/{types,store,reducer,events,session,group_call}.rs`, `tg-summary`, `tg-gtk/src/{group_calls,call_native,chat_view,app}.rs` |
 | Attach: photo, file, or a new poll — button immediately before Emoji in the composer order, Ctrl+Shift+A from anywhere in the conversation (except while a call rings, when it answers — invariant 95), captions with a live length check, compressed/unchanged toggle, gated per chat permission | Implemented + open-chat Orca pass required | `tg-core/src/{permissions,poll,actions,session}.rs`, `tg-gtk/src/attach.rs` |
 | Composer emoji picker: button after Attach, Ctrl+Shift+E activation, eight Unigram categories, one bounded arrow-navigable emoji list, announced Ctrl+Left/Right category switching, caret insertion | Implemented + open-chat Orca/keyboard pass required | `tg-summary`, `tg-gtk/src/{emoji,chat_view}.rs` |
@@ -2442,9 +2442,8 @@ a control that already existed at one point and was bypassed at a sibling.
      refused aloud: no camera goes into a video chat (invariant 27). Every
      refusal names its cause (Saved Messages, a bot, a deleted account, a
      person not loaded yet, a secret chat, no video chat and no right to
-     start one). Defaults are Skype's: Control Shift P for voice, Control
-     Shift K for video — keys far apart, because a slip between the two
-     turns on a camera the user may not be able to see.
+     start one). Defaults are Alt V for voice and Alt Shift V for video, the
+     owner's choice: V for voice, Shift adds the camera.
 
      The submenu slides in over the menu, GTK's default. Nested popover
      submenus (`GTK_POPOVER_MENU_NESTED`) close the whole menu when the

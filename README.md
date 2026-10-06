@@ -99,8 +99,8 @@ Menu key — cannot.
 | Enter | focused media, poll, or text channel post with comments | open the media viewer/player, poll answers, or discussion |
 | Enter | focused reply message | jump to the quoted original |
 | Ctrl+End | history | jump to newest message |
-| Ctrl+Shift+P | focused chat, or the open conversation | voice call the person; on a group or channel, start, join or return to its video chat |
-| Ctrl+Shift+K | focused chat, or the open conversation | video call the person (a group's video chat has no camera here, and the key says so) |
+| Alt+V | focused chat, or the open conversation | voice call the person; on a group or channel, start, join or return to its video chat |
+| Alt+Shift+V | focused chat, or the open conversation | video call the person (a group's video chat has no camera here, and the key says so) |
 | Ctrl+Shift+A | while a call is ringing: main, conversation or call window | answer it — this takes priority over Attach until the call is answered or declined |
 | Ctrl+Shift+D | while a call is ringing: main, conversation or call window | decline it |
 | Ctrl+Shift+C | while a call is active | go back to the call window |

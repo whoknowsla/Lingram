@@ -224,22 +224,21 @@ commands! {
         keys: ListKey,
     }
     /// Calls the focused chat row's person, or the open conversation's, or
-    /// opens a group's video chat. Skype's key for an audio call.
+    /// opens a group's video chat. V for voice.
     VoiceCall {
         id: "voice-call",
         category: Calls,
-        default: "<Control><Shift>p",
+        default: "<Alt>v",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
     }
-    /// The same with the camera on, for a one-to-one chat. Skype's key for a
-    /// video call — and far from Voice call's on the keyboard, because a slip
-    /// between the two turns on a camera the user may not be able to see.
+    /// The same with the camera on, for a one-to-one chat: Voice call's key
+    /// with Shift added, the owner's choice.
     VideoCall {
         id: "video-call",
         category: Calls,
-        default: "<Control><Shift>k",
+        default: "<Alt><Shift>v",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
@@ -957,14 +956,8 @@ mod tests {
         }
         assert!(Command::AnswerCall.heard_only_during_calls());
         assert!(Command::Reply.takes_plain_keys());
-        assert_eq!(
-            Command::VoiceCall.default_chord(),
-            chord("<Control><Shift>p")
-        );
-        assert_eq!(
-            Command::VideoCall.default_chord(),
-            chord("<Control><Shift>k")
-        );
+        assert_eq!(Command::VoiceCall.default_chord(), chord("<Alt>v"));
+        assert_eq!(Command::VideoCall.default_chord(), chord("<Alt><Shift>v"));
 
         let mut overrides = Overrides::default();
         assert_eq!(

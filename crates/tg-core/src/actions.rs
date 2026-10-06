@@ -928,15 +928,15 @@ mod tests {
         let keymap = Keymap::default();
         assert_eq!(
             ChatAction::VoiceCall.accelerator(&keymap).as_deref(),
-            Some("<Control><Shift>p")
+            Some("<Alt>v")
         );
         assert_eq!(
             ChatAction::VideoChat.accelerator(&keymap).as_deref(),
-            Some("<Control><Shift>p")
+            Some("<Alt>v")
         );
         assert_eq!(
             ChatAction::VideoCall.accelerator(&keymap).as_deref(),
-            Some("<Control><Shift>k")
+            Some("<Alt><Shift>v")
         );
         assert_eq!(ChatAction::Archive.accelerator(&keymap), None);
     }

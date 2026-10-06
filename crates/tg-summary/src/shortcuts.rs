@@ -567,7 +567,7 @@ mod tests {
         );
         let prompt = shortcut_capture_prompt(Command::VideoCall);
         assert!(prompt.contains("Control or Alt"), "{prompt}");
-        assert!(prompt.contains("Control Shift K"), "{prompt}");
+        assert!(prompt.contains("Alt Shift V"), "{prompt}");
     }
 
     #[test]
@@ -575,34 +575,34 @@ mod tests {
         let defaults = Keymap::default();
         assert_eq!(
             shortcut_row_label(&defaults, Command::VoiceCall),
-            "Voice call, or a group's video chat: Control Shift P"
+            "Voice call, or a group's video chat: Alt V"
         );
         assert_eq!(
             voice_call_button_description(&defaults),
-            "Calls this person without video. Shortcut: Control Shift P"
+            "Calls this person without video. Shortcut: Alt V"
         );
         assert_eq!(
             video_call_button_description(&defaults),
-            "Calls this person with the camera enabled. Shortcut: Control Shift K"
+            "Calls this person with the camera enabled. Shortcut: Alt Shift V"
         );
         assert_eq!(
             video_chat_button_description(&defaults),
-            "Shortcut: Control Shift P"
+            "Shortcut: Alt V"
         );
         assert_eq!(
             call_refusal(CallRefusal::VideoChatHasNoCamera, &defaults),
-            "Video chats have no camera in Lingram. Control Shift P goes to this chat's video chat"
+            "Video chats have no camera in Lingram. Alt V goes to this chat's video chat"
         );
 
         let mut overrides = Overrides::default();
-        overrides.assign(Command::Reply, chord("<Control><Shift>p"));
+        overrides.assign(Command::Reply, chord("<Alt>v"));
         let changed = Keymap::new(&overrides);
         assert_eq!(
             voice_call_button_description(&changed),
             "Calls this person without video"
         );
         assert_eq!(video_chat_button_description(&changed), "");
-        assert!(!call_refusal(CallRefusal::VideoChatHasNoCamera, &changed).contains("Control"));
+        assert!(!call_refusal(CallRefusal::VideoChatHasNoCamera, &changed).contains("Alt"));
     }
 
     #[test]
