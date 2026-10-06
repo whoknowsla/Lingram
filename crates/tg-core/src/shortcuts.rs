@@ -23,32 +23,264 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// One thing a shortcut can do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Command {
-    ShowChats,
-    ShowSettings,
-    SearchChats,
-    SearchConversation,
-    Attach,
-    EmojiPicker,
-    RecordVoice,
-    Reply,
-    Edit,
-    Forward,
-    OpenComments,
-    Delete,
-    CopyText,
-    SaveFile,
-    RetrySend,
-    ReadText,
-    JumpToNewest,
-    AnswerCall,
-    DeclineCall,
-    MuteMicrophone,
-    ReturnToCall,
-    ShareScreen,
-    MuteParticipant,
+/// Declares every command in one table.
+///
+/// **A shortcut is added here and nowhere else.** One entry is the whole
+/// declaration, and every field is required, so a command cannot exist
+/// without saying where it belongs:
+///
+/// * `id` — the stable name the settings file keys a change by. Never rename
+///   one: a renamed id is a user's shortcut quietly reset.
+/// * `category` — the group Settings > Keyboard shortcuts lists it under. The
+///   page is built from [`Category::commands`], so the entry alone puts the
+///   command on it, editable, with its default and a Reset.
+/// * `default` — its key, in GTK's accelerator syntax (`"<Control><Shift>p"`).
+/// * `heard_in` — the windows its handler listens in ([`Place`]).
+/// * `layer` — `Always`, or `DuringCall` for a key that only means something
+///   while there is a call and wins over an everyday one then ([`Layer`]).
+/// * `keys` — `Modified` wherever a text field may have focus, `ListKey` only
+///   for a key heard while the message list has focus ([`Policy`]).
+///
+/// The compiler then asks for the rest: the command's name in
+/// `tg_summary::shortcut_command_label` (an exhaustive match), and the
+/// handler that reads it from the keymap in force — `Prefs::keymap` with
+/// `keymap::chord_of` — wherever the command acts.
+macro_rules! commands {
+    ($(
+        $(#[doc = $doc:literal])*
+        $command:ident {
+            id: $id:literal,
+            category: $category:ident,
+            default: $default:literal,
+            heard_in: [$($place:ident),+ $(,)?],
+            layer: $layer:ident,
+            keys: $keys:ident $(,)?
+        }
+    )+) => {
+        /// One thing a shortcut can do.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Command {
+            $($(#[doc = $doc])* $command,)+
+        }
+
+        const COMMAND_COUNT: usize = [$(Command::$command),+].len();
+
+        impl Command {
+            /// Every command, in table order: the order a category's page
+            /// lists them in, and the order defaults claim their keys.
+            pub const ALL: [Command; COMMAND_COUNT] = [$(Command::$command),+];
+
+            fn spec(self) -> Spec {
+                match self {
+                    $(Command::$command => Spec {
+                        id: $id,
+                        category: Category::$category,
+                        default: $default,
+                        places: &[$(Place::$place),+],
+                        layer: Layer::$layer,
+                        policy: Policy::$keys,
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+commands! {
+    ShowChats {
+        id: "show-chats",
+        category: General,
+        default: "<Control>1",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    ShowSettings {
+        id: "show-settings",
+        category: General,
+        default: "<Control>2",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    SearchChats {
+        id: "search-chats",
+        category: General,
+        default: "<Control>k",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    SearchConversation {
+        id: "search-conversation",
+        category: General,
+        default: "<Control>f",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    Attach {
+        id: "attach",
+        category: Conversation,
+        default: "<Control><Shift>a",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    EmojiPicker {
+        id: "emoji-picker",
+        category: Conversation,
+        default: "<Control><Shift>e",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    RecordVoice {
+        id: "record-voice",
+        category: Conversation,
+        default: "<Control>r",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    Reply {
+        id: "reply",
+        category: History,
+        default: "r",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    Edit {
+        id: "edit",
+        category: History,
+        default: "e",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    Forward {
+        id: "forward",
+        category: History,
+        default: "f",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    OpenComments {
+        id: "open-comments",
+        category: History,
+        default: "c",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    Delete {
+        id: "delete",
+        category: History,
+        default: "Delete",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    CopyText {
+        id: "copy-text",
+        category: History,
+        default: "<Control>c",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    SaveFile {
+        id: "save-file",
+        category: History,
+        default: "<Control>s",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    RetrySend {
+        id: "retry-send",
+        category: History,
+        default: "F5",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    ReadText {
+        id: "read-text",
+        category: History,
+        default: "<Control>Return",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    JumpToNewest {
+        id: "jump-to-newest",
+        category: History,
+        default: "<Control>End",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    AnswerCall {
+        id: "answer-call",
+        category: Calls,
+        default: "<Control><Shift>a",
+        heard_in: [Main, CallWindow],
+        layer: DuringCall,
+        keys: Modified,
+    }
+    DeclineCall {
+        id: "decline-call",
+        category: Calls,
+        default: "<Control><Shift>d",
+        heard_in: [Main, CallWindow],
+        layer: DuringCall,
+        keys: Modified,
+    }
+    MuteMicrophone {
+        id: "mute-microphone",
+        category: Calls,
+        default: "<Control><Shift>m",
+        heard_in: [Main, CallWindow, VideoChat],
+        layer: DuringCall,
+        keys: Modified,
+    }
+    ReturnToCall {
+        id: "return-to-call",
+        category: Calls,
+        default: "<Control><Shift>c",
+        heard_in: [Main],
+        layer: DuringCall,
+        keys: Modified,
+    }
+    ShareScreen {
+        id: "share-screen",
+        category: Calls,
+        default: "<Control><Shift>s",
+        heard_in: [VideoChat],
+        layer: DuringCall,
+        keys: Modified,
+    }
+    MuteParticipant {
+        id: "mute-participant",
+        category: Calls,
+        default: "<Control>m",
+        heard_in: [VideoChat],
+        layer: DuringCall,
+        keys: Modified,
+    }
+}
+
+/// One command's entry in the table.
+struct Spec {
+    id: &'static str,
+    category: Category,
+    default: &'static str,
+    places: &'static [Place],
+    layer: Layer,
+    policy: Policy,
 }
 
 /// The groups the Settings page lists, in the order it lists them.
@@ -92,9 +324,10 @@ impl Category {
 }
 
 /// Which window a command's key is listened for in. Everything in the main
-/// window — the conversation, its history, and split view's conversation
-/// window — is one place: their handlers are nested, and a window-level
-/// capture handler sees a key before the history list below it does.
+/// window — the chat list, the conversation, its history, and split view's
+/// conversation window — is one place: their handlers are nested, and a
+/// window-level capture handler sees a key before the history list below it
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Main,
@@ -124,60 +357,9 @@ enum Policy {
 }
 
 impl Command {
-    pub const ALL: [Command; 23] = [
-        Command::ShowChats,
-        Command::ShowSettings,
-        Command::SearchChats,
-        Command::SearchConversation,
-        Command::Attach,
-        Command::EmojiPicker,
-        Command::RecordVoice,
-        Command::Reply,
-        Command::Edit,
-        Command::Forward,
-        Command::OpenComments,
-        Command::Delete,
-        Command::CopyText,
-        Command::SaveFile,
-        Command::RetrySend,
-        Command::ReadText,
-        Command::JumpToNewest,
-        Command::AnswerCall,
-        Command::DeclineCall,
-        Command::MuteMicrophone,
-        Command::ReturnToCall,
-        Command::ShareScreen,
-        Command::MuteParticipant,
-    ];
-
-    /// Stable name the settings file keys a change by. Never rename one: a
-    /// renamed id is a user's shortcut quietly reset.
+    /// Stable name the settings file keys a change by.
     pub fn id(self) -> &'static str {
-        match self {
-            Command::ShowChats => "show-chats",
-            Command::ShowSettings => "show-settings",
-            Command::SearchChats => "search-chats",
-            Command::SearchConversation => "search-conversation",
-            Command::Attach => "attach",
-            Command::EmojiPicker => "emoji-picker",
-            Command::RecordVoice => "record-voice",
-            Command::Reply => "reply",
-            Command::Edit => "edit",
-            Command::Forward => "forward",
-            Command::OpenComments => "open-comments",
-            Command::Delete => "delete",
-            Command::CopyText => "copy-text",
-            Command::SaveFile => "save-file",
-            Command::RetrySend => "retry-send",
-            Command::ReadText => "read-text",
-            Command::JumpToNewest => "jump-to-newest",
-            Command::AnswerCall => "answer-call",
-            Command::DeclineCall => "decline-call",
-            Command::MuteMicrophone => "mute-microphone",
-            Command::ReturnToCall => "return-to-call",
-            Command::ShareScreen => "share-screen",
-            Command::MuteParticipant => "mute-participant",
-        }
+        self.spec().id
     }
 
     pub fn from_id(id: &str) -> Option<Command> {
@@ -185,81 +367,36 @@ impl Command {
     }
 
     pub fn category(self) -> Category {
-        match self {
-            Command::ShowChats
-            | Command::ShowSettings
-            | Command::SearchChats
-            | Command::SearchConversation => Category::General,
-            Command::Attach | Command::EmojiPicker | Command::RecordVoice => Category::Conversation,
-            Command::Reply
-            | Command::Edit
-            | Command::Forward
-            | Command::OpenComments
-            | Command::Delete
-            | Command::CopyText
-            | Command::SaveFile
-            | Command::RetrySend
-            | Command::ReadText
-            | Command::JumpToNewest => Category::History,
-            Command::AnswerCall
-            | Command::DeclineCall
-            | Command::MuteMicrophone
-            | Command::ReturnToCall
-            | Command::ShareScreen
-            | Command::MuteParticipant => Category::Calls,
-        }
+        self.spec().category
     }
 
     /// The key this client has always used, before anyone changed it.
     pub fn default_chord(self) -> Chord {
-        match self {
-            Command::ShowChats => Chord::control("1"),
-            Command::ShowSettings => Chord::control("2"),
-            Command::SearchChats => Chord::control("k"),
-            Command::SearchConversation => Chord::control("f"),
-            Command::Attach => Chord::control_shift("a"),
-            Command::EmojiPicker => Chord::control_shift("e"),
-            Command::RecordVoice => Chord::control("r"),
-            Command::Reply => Chord::plain("r"),
-            Command::Edit => Chord::plain("e"),
-            Command::Forward => Chord::plain("f"),
-            Command::OpenComments => Chord::plain("c"),
-            Command::Delete => Chord::plain("Delete"),
-            Command::CopyText => Chord::control("c"),
-            Command::SaveFile => Chord::control("s"),
-            Command::RetrySend => Chord::plain("F5"),
-            Command::ReadText => Chord::control("Return"),
-            Command::JumpToNewest => Chord::control("End"),
-            Command::AnswerCall => Chord::control_shift("a"),
-            Command::DeclineCall => Chord::control_shift("d"),
-            Command::MuteMicrophone => Chord::control_shift("m"),
-            Command::ReturnToCall => Chord::control_shift("c"),
-            Command::ShareScreen => Chord::control_shift("s"),
-            Command::MuteParticipant => Chord::control("m"),
-        }
+        Chord::parse(self.spec().default).expect("a command's default is an accelerator")
+    }
+
+    /// Whether the key means something only while there is a call — and
+    /// then wins over an everyday command on the same key.
+    pub fn heard_only_during_calls(self) -> bool {
+        self.layer() == Layer::DuringCall
+    }
+
+    /// Whether a plain key may be this command's: true only where nothing is
+    /// typed, the message history.
+    pub fn takes_plain_keys(self) -> bool {
+        self.policy() == Policy::ListKey
     }
 
     fn places(self) -> &'static [Place] {
-        match self {
-            Command::AnswerCall | Command::DeclineCall => &[Place::Main, Place::CallWindow],
-            Command::MuteMicrophone => &[Place::Main, Place::CallWindow, Place::VideoChat],
-            Command::ShareScreen | Command::MuteParticipant => &[Place::VideoChat],
-            _ => &[Place::Main],
-        }
+        self.spec().places
     }
 
     fn layer(self) -> Layer {
-        match self.category() {
-            Category::Calls => Layer::DuringCall,
-            _ => Layer::Always,
-        }
+        self.spec().layer
     }
 
     fn policy(self) -> Policy {
-        match self.category() {
-            Category::History => Policy::ListKey,
-            _ => Policy::Modified,
-        }
+        self.spec().policy
     }
 
     /// Whether both commands can be heard in the same window.
@@ -300,18 +437,6 @@ impl Chord {
             alt,
             shift,
         }
-    }
-
-    fn plain(key: &str) -> Chord {
-        Chord::new(key, false, false, false)
-    }
-
-    fn control(key: &str) -> Chord {
-        Chord::new(key, true, false, false)
-    }
-
-    fn control_shift(key: &str) -> Chord {
-        Chord::new(key, true, false, true)
     }
 
     /// The GDK name of the key, without modifiers.
