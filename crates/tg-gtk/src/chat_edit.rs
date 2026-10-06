@@ -66,7 +66,6 @@ struct Editor {
 }
 
 /// Opens the edit window for `chat_id`.
-/// Opens the edit window for `chat_id`.
 ///
 /// `on_chat_replaced` fires when an edit upgraded a basic group: TDLib
 /// deactivates the old chat and answers with a new id, so every surface still
@@ -922,7 +921,8 @@ impl Editor {
                     );
                     if !reloaded {
                         message.push_str(
-                            ". The chat's current settings could not be re-read either, so                              close this window and open it again before retrying",
+                            ". The chat's current settings could not be re-read either, so \
+                             close this window and open it again before retrying",
                         );
                     }
                     editor.report(&message);

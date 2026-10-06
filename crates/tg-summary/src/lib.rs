@@ -104,6 +104,14 @@ pub fn content_details(content: &MessageContent) -> String {
     compose_summary(content, true)
 }
 
+/// Said when editing starts: the text being edited, read once so the user
+/// knows which message they are changing. Sanitized like every other message
+/// body this crate speaks — bidi overrides and invisible characters from the
+/// sender's text never reach the screen reader.
+pub fn editing_announcement(text: &str) -> String {
+    format!("Editing message: {}", tg_core::text::sanitize_spoken(text))
+}
+
 /// Plain text placed in the read-only message-text viewer. Text messages and
 /// media captions keep their exact user-authored text; content without either
 /// falls back to its concise human-readable summary so the viewer is never an
@@ -681,6 +689,36 @@ pub fn self_destruct_timer_label(seconds: i64) -> String {
     }
 }
 
+/// How often a Telegram Stars subscription renews, as said in the checkout
+/// review: "Subscription renews every month." The server sends seconds —
+/// 2592000 for the usual monthly plan — which read out raw is a number
+/// nobody can turn into a date. A month here is Telegram's own thirty days.
+pub fn star_subscription_renewal(seconds: i32) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    const MONTH: i64 = 30 * DAY;
+    let seconds = i64::from(seconds.max(1));
+    let (count, unit) = [
+        (MONTH, "month"),
+        (WEEK, "week"),
+        (DAY, "day"),
+        (HOUR, "hour"),
+        (MINUTE, "minute"),
+    ]
+    .into_iter()
+    .find(|(size, _)| seconds % size == 0)
+    .map(|(size, unit)| (seconds / size, unit))
+    .unwrap_or((seconds, "second"));
+    let period = if count == 1 {
+        unit.to_owned()
+    } else {
+        plural(count, unit)
+    };
+    format!("Subscription renews every {period}.")
+}
+
 /// The sentence that says what the encryption key is for, from Unigram's
 /// `EncryptionKeyDescription`. The image half of Unigram's popup is dropped:
 /// an identicon cannot be compared without sight, and the hex fingerprint it
@@ -1072,6 +1110,20 @@ pub fn player_keys(has_speed_control: bool) -> &'static str {
     }
 }
 
+/// The play button's description: the short form of [`player_keys`], read
+/// on landing in the player. Speed is Control *and* Shift with the arrows —
+/// Shift alone seeks a minute (`tg_core::playback::playback_command`) — so
+/// this must not say otherwise, or the key the user is told changes the speed
+/// jumps them a minute through the recording instead.
+pub fn player_button_description(has_speed_control: bool) -> &'static str {
+    if has_speed_control {
+        "Space plays or pauses, Left and Right seek, Control and Shift with Left and Right \
+         change the speed, Escape closes the player"
+    } else {
+        "Space plays or pauses, Left and Right seek five seconds, Escape closes the player"
+    }
+}
+
 /// Why a chat has no message box. One sentence, because it is both the
 /// visible text and what the screen reader says on entering the chat.
 pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
@@ -1291,6 +1343,34 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
 
     parts.retain(|p| !p.is_empty());
     parts.join(", ")
+}
+
+/// A chat row's visible second line, by the narration's own rule: a draft
+/// wins over the last message, and a secret chat never shows content — on
+/// screen as in speech. A secret chat's text sitting in the chat list would
+/// be read over a shoulder from across the room; the row shows where the key
+/// exchange has got to instead, as Unigram's `ChatCell` does.
+pub fn chat_row_preview(chat: &Chat, facts: &ChatRowFacts) -> String {
+    if matches!(chat.kind, ChatKind::Secret { .. }) {
+        return facts
+            .secret_chat
+            .as_ref()
+            .map(|secret| {
+                secret_chat_state_label(
+                    secret.state,
+                    secret.is_outbound,
+                    &chat_display_title(chat, facts),
+                )
+            })
+            .unwrap_or_default();
+    }
+    if let Some(draft) = &chat.draft {
+        return format!("Draft: {}", draft.text.text);
+    }
+    chat.last_message
+        .as_ref()
+        .map(|last| content_summary(&last.content))
+        .unwrap_or_default()
 }
 
 /// Facts a message row needs beyond the `Message`, resolved by the caller.
@@ -1720,7 +1800,9 @@ pub fn storage_protection_status(protection: &tg_core::types::StorageProtection)
 /// because it changes what losing the device costs and nothing else says so.
 pub fn storage_unprotected_announcement(reason: &str) -> String {
     format!(
-        "Your messages are stored on this device without encryption, because {reason}.          Anyone who can read the files can use this account.          Settings, Privacy and security says the same."
+        "Your messages are stored on this device without encryption, because {reason}. \
+         Anyone who can read the files can use this account. \
+         Settings, Privacy and security says the same."
     )
 }
 
@@ -1745,11 +1827,13 @@ pub fn open_risky_file_question(file_name: &str, risk: tg_core::launch::FileRisk
 pub fn open_risky_file_detail(risk: tg_core::launch::FileRisk) -> String {
     match risk {
         tg_core::launch::FileRisk::Executable => {
-            "This kind of file is run by the system rather than read. Only open it if you              know who sent it and what it does."
+            "This kind of file is run by the system rather than read. Only open it if you \
+             know who sent it and what it does."
                 .to_owned()
         }
         tg_core::launch::FileRisk::LocalWebPage => {
-            "A web page opened from this device can read files on it and can tell the sender              that you opened it."
+            "A web page opened from this device can read files on it and can tell the sender \
+             that you opened it."
                 .to_owned()
         }
     }
@@ -1759,7 +1843,8 @@ pub fn open_risky_file_detail(risk: tg_core::launch::FileRisk) -> String {
 /// refuses rather than warns, and says the way to get at the file anyway.
 pub fn open_risky_file_refusal(file_name: &str) -> String {
     format!(
-        "{file_name} was not opened: this kind of file is run by the system.          Use Save to put it somewhere you choose first."
+        "{file_name} was not opened: this kind of file is run by the system. \
+         Use Save to put it somewhere you choose first."
     )
 }
 
@@ -1774,7 +1859,8 @@ pub fn open_uri_question(uri: &str) -> String {
 pub fn open_uri_detail(uri: &str) -> String {
     let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or(uri);
     format!(
-        "This is not a web address. It opens with whatever application handles          {scheme} links on this system."
+        "This is not a web address. It opens with whatever application handles \
+         {scheme} links on this system."
     )
 }
 
@@ -2168,6 +2254,52 @@ pub fn failed_to_add_members_message(names: &[String]) -> String {
         "{} could not be added because of their privacy settings",
         names.join(", ")
     )
+}
+
+/// What adding people to an existing chat came to: how many were added,
+/// and, for everyone who was not, the reason — grouped, so one cause is said
+/// once with every name it applies to.
+pub fn add_members_result(
+    added: usize,
+    refused: &[(String, tg_core::moderation::AddMemberRefusal)],
+    is_channel: bool,
+) -> String {
+    use tg_core::moderation::AddMemberRefusal as Refusal;
+    let noun = if is_channel { "subscriber" } else { "member" };
+    let place = if is_channel { "channel" } else { "group" };
+    let mut sentences = vec![match added {
+        0 => "Nobody was added".to_owned(),
+        1 => format!("1 {noun} added"),
+        n => format!("{n} {noun}s added"),
+    }];
+    let mut causes: Vec<(String, Vec<&str>)> = Vec::new();
+    for (name, refusal) in refused {
+        let cause = match refusal {
+            Refusal::Privacy => "could not be added because of their privacy settings".to_owned(),
+            Refusal::NotMutualContact => {
+                format!("left this {place}, and only a mutual contact can add them back")
+            }
+            Refusal::YouBlockedThem => "could not be added because you blocked them".to_owned(),
+            Refusal::Removed => {
+                format!("were removed from this {place}; take them off the removed list first")
+            }
+            Refusal::ChatFull => format!("could not be added because this {place} is full"),
+            Refusal::Limited => {
+                "could not be added: Telegram is limiting invitations from this account for now"
+                    .to_owned()
+            }
+            Refusal::NotAllowed => format!("cannot be added to this {place}"),
+            Refusal::Other(detail) => format!("could not be added: {detail}"),
+        };
+        match causes.iter_mut().find(|(known, _)| *known == cause) {
+            Some((_, names)) => names.push(name),
+            None => causes.push((cause, vec![name])),
+        }
+    }
+    for (cause, names) in causes {
+        sentences.push(format!("{} {cause}", names.join(", ")));
+    }
+    sentences.join(". ")
 }
 
 /// The edit window's title.
@@ -2675,6 +2807,88 @@ mod tests {
         }
     }
 
+    /// The button once told the user Shift changed the speed; Shift seeks a
+    /// minute. Checked against the key table itself, not against a copy.
+    #[test]
+    fn the_player_button_names_the_speed_keys_the_window_really_binds() {
+        use tg_core::playback::{playback_command, PlaybackCommand, PlaybackKey};
+        let with_speed = player_button_description(true);
+        assert!(with_speed.contains("Control and Shift with Left and Right change the speed"));
+        assert!(!with_speed.contains("  "));
+        assert_eq!(
+            playback_command(PlaybackKey::Right, true, true, true),
+            Some(PlaybackCommand::Speed(true))
+        );
+        assert!(matches!(
+            playback_command(PlaybackKey::Right, false, true, true),
+            Some(PlaybackCommand::Seek(_))
+        ));
+        assert!(!player_button_description(false).contains("speed"));
+        for description in [with_speed, player_button_description(false)] {
+            assert!(description.contains("Space") && description.contains("Escape"));
+        }
+    }
+
+    /// A full group or a spam limit is not the person's privacy setting;
+    /// only a privacy refusal says so, and each cause is said once.
+    #[test]
+    fn add_member_failures_name_their_own_cause() {
+        use tg_core::moderation::AddMemberRefusal;
+        let text = add_members_result(
+            1,
+            &[
+                ("Ann".to_owned(), AddMemberRefusal::Privacy),
+                ("Bo".to_owned(), AddMemberRefusal::Privacy),
+                ("Cy".to_owned(), AddMemberRefusal::ChatFull),
+            ],
+            false,
+        );
+        assert_eq!(
+            text,
+            "1 member added. Ann, Bo could not be added because of their privacy settings. \
+             Cy could not be added because this group is full"
+        );
+        assert_eq!(add_members_result(0, &[], true), "Nobody was added");
+    }
+
+    #[test]
+    fn a_star_subscription_period_is_said_in_calendar_words() {
+        assert_eq!(
+            star_subscription_renewal(2_592_000),
+            "Subscription renews every month."
+        );
+        assert_eq!(
+            star_subscription_renewal(2 * 2_592_000),
+            "Subscription renews every 2 months."
+        );
+        assert_eq!(
+            star_subscription_renewal(300),
+            "Subscription renews every 5 minutes."
+        );
+        assert_eq!(
+            star_subscription_renewal(90),
+            "Subscription renews every 90 seconds."
+        );
+    }
+
+    /// These sentences once carried runs of ten and more spaces — a line
+    /// continuation that lost its backslash — which a screen reader speaks as
+    /// pauses and a braille display shows as blank cells.
+    #[test]
+    fn spoken_security_sentences_have_no_runs_of_spaces() {
+        use tg_core::launch::FileRisk;
+        let sentences = [
+            storage_unprotected_announcement("the password store is locked"),
+            open_risky_file_detail(FileRisk::Executable),
+            open_risky_file_detail(FileRisk::LocalWebPage),
+            open_risky_file_refusal("setup.desktop"),
+            open_uri_detail("ssh://example.com"),
+        ];
+        for sentence in sentences {
+            assert!(!sentence.contains("  "), "{sentence:?}");
+        }
+    }
+
     #[test]
     fn channel_comment_labels_distinguish_empty_and_counted_threads() {
         assert_eq!(comments_label(0), "Leave a comment");
@@ -2916,6 +3130,32 @@ mod tests {
         let label = chat_row_label(&c, &ChatRowFacts::default(), NOW);
         assert!(label.starts_with("Secret chat"));
         assert!(!label.contains("hello there"));
+    }
+
+    #[test]
+    fn the_edit_announcement_drops_bidi_overrides() {
+        assert_eq!(
+            editing_announcement("pay \u{202E}gnp.exe"),
+            format!(
+                "Editing message: {}",
+                tg_core::text::sanitize_spoken("pay \u{202E}gnp.exe")
+            )
+        );
+        assert!(!editing_announcement("pay \u{202E}gnp.exe").contains('\u{202E}'));
+    }
+
+    /// The visible line once showed a secret chat's last message while the
+    /// narration correctly withheld it.
+    #[test]
+    fn secret_chat_shows_no_content_either() {
+        let mut c = chat("Bob");
+        c.kind = ChatKind::Secret {
+            user_id: 5,
+            secret_chat_id: 1,
+        };
+        assert!(chat_row_label(&chat("Bob"), &ChatRowFacts::default(), NOW).contains("hello there"));
+        assert!(!chat_row_preview(&c, &ChatRowFacts::default()).contains("hello there"));
+        assert!(chat_row_preview(&chat("Bob"), &ChatRowFacts::default()).contains("hello there"));
     }
 
     #[test]

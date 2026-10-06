@@ -313,6 +313,15 @@ struct ForumTopicScope {
     /// Whether this account opened the topic. A closed topic accepts messages
     /// only from a topic manager or its creator.
     is_mine: bool,
+    /// The topic's own read marker. The chat's belongs to the whole forum, so
+    /// opening a topic at it put the unread divider and the first focus in
+    /// the wrong place.
+    last_read_inbox_message_id: MessageId,
+    /// The topic's newest message, which is what says whether its history has
+    /// reached the present. The chat's newest may be in any topic; compared
+    /// with it, a topic is never caught up and live messages wait on retries.
+    /// Moved forward by every new message in the topic.
+    last_message_id: Cell<Option<MessageId>>,
 }
 
 #[derive(Debug, Default)]
@@ -879,6 +888,8 @@ impl ChatView {
                 is_closed: topic.info.is_closed,
                 is_mine: topic.info.creator_id == Some(tg_core::types::MessageSender::User(my_id))
                     && my_id != 0,
+                last_read_inbox_message_id: topic.last_read_inbox_message_id,
+                last_message_id: Cell::new(topic.last_message.as_ref().map(|message| message.id)),
             }),
         );
     }
@@ -1610,11 +1621,21 @@ fn open_chat_at_message(inner: &Rc<Inner>, chat_id: ChatId, message_id: MessageI
 
 fn open_chat_with_message(inner: &Rc<Inner>, chat_id: ChatId, message_id: Option<MessageId>) {
     let previous = inner.chat_id.get();
-    if previous == chat_id && inner.discussion.borrow().is_none() {
+    // The same chat is already on screen only when it is shown whole. A
+    // discussion or a forum topic is a scope inside it, and jumping there to
+    // a message from elsewhere in the chat would search the wrong history.
+    let whole_chat_open = previous == chat_id
+        && inner.discussion.borrow().is_none()
+        && inner.forum_topic.borrow().is_none();
+    if whole_chat_open {
         match message_id {
             Some(message_id) => jump_to_message(inner, message_id, None),
-            None => {
+            // Never into a message box the chat does not have.
+            None if inner.rights.get().text => {
                 inner.composer_view.grab_focus();
+            }
+            None => {
+                focus::focus_list(&inner.list);
             }
         }
         return;
@@ -1923,7 +1944,8 @@ fn media_env(inner: &Rc<Inner>) -> media::MediaEnv {
 }
 
 /// The newest message of whatever this conversation is scoped to: the
-/// discussion behind a channel post when there is one, otherwise the chat.
+/// discussion behind a channel post, or the forum topic, when there is one;
+/// otherwise the chat.
 ///
 /// It is the only thing that can say whether the history has caught up with
 /// the present, so it is read fresh at every use rather than remembered —
@@ -1935,6 +1957,9 @@ fn scope_last_message_id(inner: &Rc<Inner>) -> Option<MessageId> {
             .as_ref()
             .map(|info| info.last_message_id)
             .filter(|id| *id != 0);
+    }
+    if let Some(scope) = inner.forum_topic.borrow().as_ref() {
+        return scope.last_message_id.get();
     }
     inner
         .session
@@ -1956,6 +1981,14 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
                 info.last_read_inbox_message_id,
                 (info.last_message_id != 0).then_some(info.last_message_id),
             )
+        })
+        .or_else(|| {
+            inner.forum_topic.borrow().as_ref().map(|scope| {
+                (
+                    scope.last_read_inbox_message_id,
+                    scope.last_message_id.get(),
+                )
+            })
         })
         .unwrap_or_else(|| {
             (
@@ -2157,6 +2190,13 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
     };
     if !message_belongs_to_scope(inner, &message) {
         return;
+    }
+    // The topic's newest message moves whether or not the history shows it
+    // yet: it is what the loader measures "caught up" against.
+    if let Some(scope) = inner.forum_topic.borrow().as_ref() {
+        if scope.last_message_id.get().is_none_or(|newest| id > newest) {
+            scope.last_message_id.set(Some(id));
+        }
     }
     let is_own = message.is_outgoing;
     let newest_loaded = inner.loader.borrow().window.newest_loaded;
@@ -4541,10 +4581,20 @@ fn begin_edit_ui(inner: &Rc<Inner>, message: &Message) {
     inner.composer_view.grab_focus();
     inner
         .announcer
-        .announce(Class::Info, &format!("Editing message: {text}"));
+        .announce(Class::Info, &tg_summary::editing_announcement(text));
 }
 
 fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
+    // No message box, no reply: focus must never be sent to a hidden widget,
+    // and a reply header over nothing would be a promise of a send that
+    // cannot happen.
+    if !inner.rights.get().text {
+        inner.announcer.announce(
+            Class::Info,
+            "You cannot send messages here, so you cannot reply",
+        );
+        return;
+    }
     let sender = inner.session.store.sender_name(message);
     let preview = tg_summary::content_summary(&message.content);
     inner
@@ -5528,7 +5578,28 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
             let Some(message) = message else {
                 return false;
             };
-            begin_reply_ui(inner, &message);
+            // The menu offers Reply only where `messageProperties` allows it
+            // (`actions::message_menu`); the key asks the same question, or
+            // it would start a reply the server then refuses to send.
+            let inner = inner.clone();
+            glib::spawn_future_local(async move {
+                let chat_id = inner.chat_id.get();
+                let repliable = inner
+                    .session
+                    .get_message_properties(chat_id, message.id)
+                    .await
+                    .is_ok_and(|p| p.can_be_replied);
+                if inner.chat_id.get() != chat_id {
+                    return;
+                }
+                if repliable {
+                    begin_reply_ui(&inner, &message);
+                } else {
+                    inner
+                        .announcer
+                        .announce(Class::Info, "This message cannot be replied to");
+                }
+            });
             true
         }
         Command::Edit => {

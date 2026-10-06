@@ -717,9 +717,79 @@ impl MemberFilter {
     }
 }
 
+/// Why one person could not be added to a chat.
+///
+/// Unigram turns the server's refusal into a sentence per cause
+/// (`AlertsService.ShowAddUserAlert`). Reporting every refusal as a privacy
+/// setting — what this client once did — blames the person for a full group,
+/// a spam limit or a dropped connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddMemberRefusal {
+    /// `USER_PRIVACY_RESTRICTED`: they do not let people add them.
+    Privacy,
+    /// `USER_NOT_MUTUAL_CONTACT`: they left, and only a mutual contact can
+    /// bring them back.
+    NotMutualContact,
+    /// `YOU_BLOCKED_USER`.
+    YouBlockedThem,
+    /// `USER_KICKED`, `CHAT_ADMIN_BAN_REQUIRED`: they were removed from this
+    /// chat and are still on its removed list.
+    Removed,
+    /// `USERS_TOO_MUCH`, `BOTS_TOO_MUCH`: the chat is full.
+    ChatFull,
+    /// `PEER_FLOOD`: Telegram is limiting this account's invitations.
+    Limited,
+    /// `USER_BLOCKED`, `USER_BOT`, `USER_ID_INVALID`: Telegram will not take
+    /// this person here.
+    NotAllowed,
+    /// Anything else, with TDLib's own wording.
+    Other(String),
+}
+
+/// Classifies an `addChatMember` failure.
+pub fn add_member_refusal(error: &crate::TdError) -> AddMemberRefusal {
+    let crate::TdError::Api { message, .. } = error else {
+        return AddMemberRefusal::Other(error.to_string());
+    };
+    match message.as_str() {
+        "USER_PRIVACY_RESTRICTED" => AddMemberRefusal::Privacy,
+        "USER_NOT_MUTUAL_CONTACT" => AddMemberRefusal::NotMutualContact,
+        "YOU_BLOCKED_USER" => AddMemberRefusal::YouBlockedThem,
+        "USER_KICKED" | "CHAT_ADMIN_BAN_REQUIRED" => AddMemberRefusal::Removed,
+        "USERS_TOO_MUCH" | "BOTS_TOO_MUCH" => AddMemberRefusal::ChatFull,
+        "PEER_FLOOD" => AddMemberRefusal::Limited,
+        "USER_BLOCKED" | "USER_BOT" | "USER_ID_INVALID" => AddMemberRefusal::NotAllowed,
+        other => AddMemberRefusal::Other(other.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_privacy_refusal_is_reported_as_one() {
+        let api = |message: &str| crate::TdError::Api {
+            code: 400,
+            message: message.to_owned(),
+        };
+        assert_eq!(
+            add_member_refusal(&api("USER_PRIVACY_RESTRICTED")),
+            AddMemberRefusal::Privacy
+        );
+        assert_eq!(
+            add_member_refusal(&api("USERS_TOO_MUCH")),
+            AddMemberRefusal::ChatFull
+        );
+        assert_eq!(
+            add_member_refusal(&api("PEER_FLOOD")),
+            AddMemberRefusal::Limited
+        );
+        assert_eq!(
+            add_member_refusal(&crate::TdError::ClientClosed),
+            AddMemberRefusal::Other(crate::TdError::ClientClosed.to_string())
+        );
+    }
 
     const GROUP: ChatKind = ChatKind::Supergroup { is_channel: false };
     const CHANNEL: ChatKind = ChatKind::Supergroup { is_channel: true };

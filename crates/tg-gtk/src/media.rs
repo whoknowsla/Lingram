@@ -1908,11 +1908,10 @@ fn player_play_button(noun: &str) -> gtk::Button {
         .build();
     let button = gtk::Button::builder().child(&visual).build();
     update_play_button(&button, PlayerState::Playing, noun);
-    button.update_property(&[gtk::accessible::Property::Description(if noun == " video" {
-        "Space plays or pauses, Left and Right seek five seconds, Escape closes the player"
-    } else {
-        "Space plays or pauses, Left and Right seek, Shift with Left and Right change the speed, Escape closes the player"
-    })]);
+    // Only the audio window has a speed control.
+    button.update_property(&[gtk::accessible::Property::Description(
+        tg_summary::player_button_description(noun != " video"),
+    )]);
     button
 }
 

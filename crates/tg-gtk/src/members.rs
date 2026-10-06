@@ -26,7 +26,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use tg_core::actions::MenuEntry;
 use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
-use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus};
+use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus, MessageSender};
 use tg_core::Session;
 
 use crate::announcer::{Announcer, Class};
@@ -65,7 +65,24 @@ struct Controller {
     /// A load asked for while another was in flight; the one in the air
     /// starts it when it lands, because it cannot be cancelled.
     pending: Cell<bool>,
+    /// Where the keyboard goes once the page in flight is drawn. Both reasons
+    /// to load take away the row the user is standing on — "Load more" removes
+    /// itself, a reload after an editor removes every row — and focus left on
+    /// a removed row is focus nowhere.
+    resume: RefCell<Option<Resume>>,
     on_open_chat: Rc<dyn Fn(ChatId)>,
+}
+
+/// Where focus continues after a load.
+enum Resume {
+    /// The first row the page added: reading goes on where "Load more" was.
+    At(usize),
+    /// The person who was acted on, wherever the reload put them; failing
+    /// that, the row that took their place.
+    Member {
+        member_id: MessageSender,
+        index: usize,
+    },
 }
 
 impl Controller {
@@ -197,6 +214,7 @@ pub fn build(
         loaded: Cell::new(0),
         loading: Cell::new(false),
         pending: Cell::new(false),
+        resume: RefCell::new(None),
         on_open_chat,
     });
 
@@ -265,7 +283,10 @@ pub fn build(
                         .announcer
                         .announce(Class::Info, "Username copied");
                 }
-                Activation::More => load(&controller),
+                Activation::More => {
+                    *controller.resume.borrow_mut() = Some(Resume::At(index));
+                    load(&controller);
+                }
                 Activation::None => {}
             }
         }
@@ -367,6 +388,7 @@ fn load(controller: &Rc<Controller>) {
             *controller.more_row.borrow_mut() = Some(row);
             controller.rows.borrow_mut().push(Row::More);
         }
+        resume_focus(&controller);
         controller.status.set_label(&list_summary(
             &controller,
             shown,
@@ -374,6 +396,29 @@ fn load(controller: &Rc<Controller>) {
             capped && page.has_more,
         ));
     });
+}
+
+/// Puts focus where the load that just landed was asked to leave it.
+fn resume_focus(controller: &Rc<Controller>) {
+    let Some(resume) = controller.resume.borrow_mut().take() else {
+        return;
+    };
+    let index = match resume {
+        Resume::At(index) => index,
+        Resume::Member { member_id, index } => controller
+            .rows
+            .borrow()
+            .iter()
+            .position(|row| matches!(row, Row::Member(member) if member.member_id == member_id))
+            .unwrap_or(index),
+    };
+    let count = controller.rows.borrow().len();
+    if count == 0 {
+        return;
+    }
+    if let Some(row) = controller.list.row_at_index(index.min(count - 1) as i32) {
+        row.grab_focus();
+    }
 }
 
 fn list_summary(controller: &Rc<Controller>, shown: usize, total: i64, truncated: bool) -> String {
@@ -511,7 +556,22 @@ fn run_member_action(
     // nothing else would redraw it.
     let after: Rc<dyn Fn()> = Rc::new({
         let controller = Rc::clone(controller);
-        move || reload(&controller)
+        let resume_at = controller
+            .rows
+            .borrow()
+            .iter()
+            .position(
+                |row| matches!(row, Row::Member(entry) if entry.member_id == member.member_id),
+            )
+            .unwrap_or(0);
+        let member_id = member.member_id;
+        move || {
+            *controller.resume.borrow_mut() = Some(Resume::Member {
+                member_id,
+                index: resume_at,
+            });
+            reload(&controller);
+        }
     });
     match id {
         _ if id == MemberAction::OpenChat.id() => open_member_chat(controller, member),
@@ -593,7 +653,7 @@ fn add_members(controller: &Rc<Controller>) {
             let controller = Rc::clone(&controller);
             glib::spawn_future_local(async move {
                 let mut added = 0usize;
-                let mut refused: Vec<String> = Vec::new();
+                let mut refused = Vec::new();
                 for user_id in &user_ids {
                     let name = controller
                         .session
@@ -608,27 +668,14 @@ fn add_members(controller: &Rc<Controller>) {
                         .await
                     {
                         Ok(()) => added += 1,
-                        Err(_) => refused.push(name),
+                        // Named, not counted, and with the server's reason:
+                        // who was refused and why is the only part the user
+                        // can do anything about.
+                        Err(error) => refused.push((name, moderation::add_member_refusal(&error))),
                     }
                 }
-                let noun = if controller.is_channel {
-                    "subscriber"
-                } else {
-                    "member"
-                };
-                let mut message = match added {
-                    0 => "Nobody was added".to_owned(),
-                    1 => format!("1 {noun} added"),
-                    n => format!("{n} {noun}s added"),
-                };
-                if !refused.is_empty() {
-                    // Named, not counted: whose privacy settings refused is
-                    // the only part the user can do anything about.
-                    message.push_str(&format!(
-                        ". {} could not be added because of their privacy settings",
-                        refused.join(", ")
-                    ));
-                }
+                let message =
+                    tg_summary::add_members_result(added, &refused, controller.is_channel);
                 controller.announcer.announce(
                     if refused.is_empty() {
                         Class::Info

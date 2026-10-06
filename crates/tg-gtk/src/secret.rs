@@ -100,7 +100,10 @@ pub fn present_encryption_key(
     let announcer_copy = announcer.clone();
     copy.connect_clicked(move |button| {
         button.clipboard().set_text(&copied);
-        announcer_copy.announce(Class::Chatter, "Encryption key copied");
+        // `Info`, not `Chatter`: a clipboard write is otherwise imperceptible,
+        // and `Chatter` is silent at the default verbosity (the rule every
+        // other copy confirmation here follows).
+        announcer_copy.announce(Class::Info, "Encryption key copied");
     });
     crate::widgets::close_on_click(&close, &window);
     wire_escape(&window);

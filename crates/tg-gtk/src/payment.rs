@@ -86,7 +86,7 @@ async fn stars_checkout(
 ) -> Result<(), String> {
     let period_text = period
         .filter(|seconds| *seconds > 0)
-        .map(|seconds| format!(" Subscription renews every {seconds} seconds."))
+        .map(|seconds| format!(" {}", tg_summary::star_subscription_renewal(seconds)))
         .unwrap_or_default();
     let body = format!(
         "{}\n\nCost: {star_count} Telegram Stars.{period_text}",

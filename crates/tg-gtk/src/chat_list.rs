@@ -876,16 +876,10 @@ impl Controller {
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
 
-        // Visual preview: draft wins over last message (matches narration).
-        // Capped, not merely ellipsized — a long channel post would otherwise
-        // live in the widget in full.
-        let preview_text = if let Some(draft) = &chat.draft {
-            one_line(&format!("Draft: {}", draft.text.text))
-        } else if let Some(last) = &chat.last_message {
-            one_line(&tg_summary::content_summary(&last.content))
-        } else {
-            String::new()
-        };
+        // Visual preview, by the narration's rule: draft over last message,
+        // and never a secret chat's content. Capped, not merely ellipsized —
+        // a long channel post would otherwise live in the widget in full.
+        let preview_text = one_line(&tg_summary::chat_row_preview(chat, &facts));
         let preview = gtk::Label::builder()
             .label(&preview_text)
             .halign(gtk::Align::Start)
