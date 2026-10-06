@@ -270,6 +270,25 @@ impl Registry {
         Ok(())
     }
 
+    /// Moves an account's database out of the way **without deleting it**,
+    /// so the slot can start over with an empty one, and returns where it
+    /// went.
+    ///
+    /// For a database this client cannot open — encrypted, with its key gone
+    /// from the password store. Signing in again recovers everything Telegram
+    /// keeps, but secret chats and downloaded files live only in that folder,
+    /// and the key may yet turn up; deleting it would make the loss final.
+    /// The new name is outside the numeric namespace, so nothing adopts it,
+    /// and does not start with `removed-`, so [`Registry::sweep_retired`]
+    /// never deletes it: `3.set-aside`, then `3.set-aside-2` and so on.
+    pub fn set_aside_directory(&self, id: u32) -> std::io::Result<PathBuf> {
+        let path = self.directory_for(id);
+        let name = set_aside_name(id, |name| self.data_dir.join(name).exists());
+        let kept = self.data_dir.join(name);
+        std::fs::rename(&path, &kept)?;
+        Ok(kept)
+    }
+
     /// Removes anything a previous [`Registry::retire_directory`] could not
     /// finish deleting. Cheap, and it runs at load so an orphan does not
     /// outlive the session that made it.
@@ -362,6 +381,18 @@ fn session_directories(data_dir: &Path) -> Vec<u32> {
 
 /// Brings the persisted list in line with what is on disk.
 ///
+/// The first free name for a set-aside database of account `id`.
+fn set_aside_name(id: u32, taken: impl Fn(&str) -> bool) -> String {
+    let first = format!("{id}.set-aside");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{id}.set-aside-{n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range has a free name")
+}
+
 /// Records without a directory are dropped (the database is gone; the record
 /// is a label for nothing). Directories without a record are adopted as
 /// unauthorized accounts rather than deleted — see the module note. An
@@ -539,6 +570,41 @@ mod tests {
             assert!(fourth >= 3, "next id went backwards to {fourth}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A database set aside is kept — never swept, never adopted — and a
+    /// second one does not overwrite the first.
+    #[test]
+    fn a_set_aside_database_is_kept_and_never_adopted() {
+        let dir = temp_dir("set-aside");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let registry = Registry::load(&dir);
+        let path = registry.directory_for(3);
+        for round in 1..=2 {
+            std::fs::create_dir_all(&path).expect("account dir");
+            std::fs::write(path.join("td.binlog"), [round]).expect("payload");
+            let kept = registry.set_aside_directory(3).expect("set aside");
+            assert!(!path.exists());
+            assert_eq!(
+                std::fs::read(kept.join("td.binlog")).expect("kept"),
+                [round]
+            );
+        }
+        assert!(dir.join("3.set-aside").exists());
+        assert!(dir.join("3.set-aside-2").exists());
+        registry.sweep_retired();
+        assert!(dir.join("3.set-aside").exists(), "the sweep deleted it");
+        assert!(session_directories(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_aside_names_count_up_from_the_first_free_one() {
+        assert_eq!(set_aside_name(3, |_| false), "3.set-aside");
+        assert_eq!(
+            set_aside_name(3, |name| name == "3.set-aside" || name == "3.set-aside-2"),
+            "3.set-aside-3"
+        );
     }
 
     /// A directory left in the numeric namespace is adopted on the next

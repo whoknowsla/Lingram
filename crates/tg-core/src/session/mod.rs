@@ -115,6 +115,8 @@ pub struct Session {
     auth_rx: watch::Receiver<AuthState>,
     connection_rx: watch::Receiver<ConnectionState>,
     protection_rx: watch::Receiver<StorageProtection>,
+    database_rx: watch::Receiver<DatabaseState>,
+    database_retry: Arc<tokio::sync::Notify>,
     handle: TdHandle,
     messages: Arc<Mutex<MessageCache>>,
     /// Per-file gates keep simultaneous consumers from issuing the same
@@ -168,6 +170,8 @@ impl Session {
         let (auth_tx, auth_rx) = watch::channel(AuthState::WaitTdlibParameters);
         let (connection_tx, connection_rx) = watch::channel(ConnectionState::Connecting);
         let (protection_tx, protection_rx) = watch::channel(StorageProtection::Unknown);
+        let (database_tx, database_rx) = watch::channel(DatabaseState::Opening);
+        let database_retry = Arc::new(tokio::sync::Notify::new());
         let messages = Arc::new(Mutex::new(MessageCache::default()));
         let logged_out = Arc::new(AtomicBool::new(false));
 
@@ -185,6 +189,8 @@ impl Session {
                 database_directory: session_dir.to_string_lossy().into_owned(),
                 use_test_dc: std::env::var_os("LINGRAM_TEST_DC").is_some(),
                 protection_tx,
+                database_tx,
+                retry: Arc::clone(&database_retry),
                 auth_rx: auth_rx.clone(),
             },
             messages: Arc::clone(&messages),
@@ -198,6 +204,8 @@ impl Session {
             auth_rx,
             connection_rx,
             protection_rx,
+            database_rx,
+            database_retry,
             handle,
             messages,
             download_locks: files::DownloadLocks::default(),
@@ -230,6 +238,20 @@ impl Session {
     /// may have to be unlocked first.
     pub fn storage_protection(&self) -> watch::Receiver<StorageProtection> {
         self.protection_rx.clone()
+    }
+
+    /// Whether this account's message database opened, and why not when it
+    /// did not.
+    pub fn database_state(&self) -> watch::Receiver<DatabaseState> {
+        self.database_rx.clone()
+    }
+
+    /// Opens the database again after a refusal — once the password store
+    /// has been unlocked, say. Does nothing unless the open was refused.
+    pub fn retry_database_open(&self) {
+        if matches!(*self.database_rx.borrow(), DatabaseState::Refused(_)) {
+            self.database_retry.notify_one();
+        }
     }
 
     pub fn subscribe(

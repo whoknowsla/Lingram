@@ -12,7 +12,7 @@ use std::sync::Arc;
 use glib::clone;
 use gtk::prelude::*;
 use qrcode::{Color, QrCode};
-use tg_core::types::AuthState;
+use tg_core::types::{AuthState, DatabaseState};
 use tg_core::{describe_auth_error, Session, TdError};
 use zeroize::Zeroizing;
 
@@ -92,7 +92,14 @@ fn report_error(error: &TdError, error_label: &gtk::Label, announcer: &Announcer
     announcer.announce(Class::Urgent, &text);
 }
 
-pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cancel>) -> AuthView {
+/// `set_aside` starts this account over with an empty database, keeping the
+/// old one: the way out when the message database cannot be opened.
+pub fn build(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    cancel: Option<Cancel>,
+    set_aside: Rc<dyn Fn()>,
+) -> AuthView {
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let stack = gtk::Stack::builder()
@@ -290,7 +297,45 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
     wait_box.append(&spinner);
     wait_box.append(&wait_label);
 
+    // -- A database that will not open -----------------------------------
+    // TDLib waits at `authorizationStateWaitTdlibParameters` until the
+    // database opens, so this page stands in for "Connecting to Telegram…"
+    // whenever it cannot. The reason rides on Try again as its description:
+    // focus lands there, so the reason is what is read.
+    let database_label = gtk::Label::builder()
+        .wrap(true)
+        .max_width_chars(60)
+        .justify(gtk::Justification::Center)
+        .build();
+    let retry_button = gtk::Button::builder()
+        .label("Try again")
+        .css_classes(["suggested-action"])
+        .halign(gtk::Align::Center)
+        .build();
+    let set_aside_button = gtk::Button::builder()
+        .label("Set aside and sign in again")
+        .halign(gtk::Align::Center)
+        .build();
+    set_aside_button.update_property(&[gtk::accessible::Property::Description(
+        tg_summary::database_set_aside_description(),
+    )]);
+    let database_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .halign(gtk::Align::Center)
+        .spacing(12)
+        .build();
+    database_box.append(&database_label);
+    database_box.append(&retry_button);
+    database_box.append(&set_aside_button);
+    retry_button.connect_clicked({
+        let session = Arc::clone(&session);
+        move |_| session.retry_database_open()
+    });
+    set_aside_button.connect_clicked(move |_| set_aside());
+
     stack.add_named(&wait_box, Some("wait"));
+    stack.add_named(&database_box, Some("database"));
     stack.add_named(&phone_page.root, Some("phone"));
     stack.add_named(&qr_page.root, Some("qr"));
     stack.add_named(&code_page.root, Some("code"));
@@ -854,6 +899,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
     let focus_page: Rc<dyn Fn()> = Rc::new({
         let stack = stack.clone();
         let targets: Vec<(&'static str, gtk::Widget)> = vec![
+            ("database", retry_button.clone().upcast()),
             ("phone", phone_entry.clone().upcast()),
             ("qr", qr_copy_button.clone().upcast()),
             ("code", code_entry.clone().upcast()),
@@ -888,6 +934,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
     let password_heading = password_page.heading.clone();
     let recovery_heading = recovery_code_page.heading.clone();
     let wait_label_watch = wait_label.clone();
+    let database_for_watch = session.database_state();
     let focus_watch = Rc::clone(&focus_page);
     glib::spawn_future_local(async move {
         loop {
@@ -987,6 +1034,10 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                     wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
                     stack_for_watch.set_visible_child_name("wait");
                 }
+                // A refused database keeps its own page: TDLib stays here
+                // until it opens.
+                AuthState::WaitTdlibParameters
+                    if matches!(*database_for_watch.borrow(), DatabaseState::Refused(_)) => {}
                 AuthState::WaitTdlibParameters
                 | AuthState::LoggingOut
                 | AuthState::Closing
@@ -1004,6 +1055,42 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             }
         }
     });
+
+    // -- Database state ----------------------------------------------------
+    // A refusal is said once, by whichever is not already saying it: moving
+    // focus onto Try again reads its description, and when focus is already
+    // there — Try again was pressed and the database was refused again —
+    // nothing would, so it is announced. A background account does neither.
+    // While a retry runs the page stays put, so focus is never left on a
+    // button that has been hidden.
+    {
+        let mut database = session.database_state();
+        let stack = stack.clone();
+        let announcer = announcer.clone();
+        let focus_page = Rc::clone(&focus_page);
+        glib::spawn_future_local(async move {
+            loop {
+                let state = database.borrow_and_update().clone();
+                if let DatabaseState::Refused(refusal) = state {
+                    let sentence = tg_summary::database_refusal(&refusal);
+                    database_label.set_label(&sentence);
+                    retry_button
+                        .update_property(&[gtk::accessible::Property::Description(&sentence)]);
+                    stack.set_visible_child_name("database");
+                    if stack.is_mapped() {
+                        if retry_button.has_focus() || set_aside_button.has_focus() {
+                            announcer.announce(Class::Urgent, &sentence);
+                        } else {
+                            focus_page();
+                        }
+                    }
+                }
+                if database.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     // -- Way out -----------------------------------------------------------
     // Only an account being *added* has one: the first account has nowhere to

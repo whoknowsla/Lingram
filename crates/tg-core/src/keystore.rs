@@ -51,6 +51,77 @@ pub enum Protection {
     Unencrypted(String),
 }
 
+/// Whether this account's message database could be opened.
+///
+/// Until it is, TDLib sits at `authorizationStateWaitTdlibParameters` and
+/// nothing about the account can connect, so a refusal is the one thing the
+/// sign-in screen has to say — "Connecting to Telegram…" forever is a client
+/// that hides why it cannot work.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DatabaseState {
+    #[default]
+    Opening,
+    Open,
+    Refused(DatabaseRefusal),
+}
+
+/// Why the database could not be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseRefusal {
+    /// It is encrypted, and the password store holds no key for it.
+    KeyMissing,
+    /// It is encrypted, and the key the password store holds does not open
+    /// it.
+    KeyWrong,
+    /// It is encrypted, and the password store could not give its key.
+    KeyUnreadable(StoreProblem),
+    /// TDLib could not open it for some other reason.
+    Failed(String),
+}
+
+/// Why the password store could not give a key. Said in plain words; the
+/// technical detail goes to the log, because a D-Bus error read aloud tells
+/// the user nothing they can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreProblem {
+    /// No Secret Service is running.
+    Missing,
+    /// It is locked, and was not unlocked.
+    Locked,
+    /// It answered, but not with the key.
+    Unreadable,
+}
+
+/// What the password store held for a database TDLib then refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Stored,
+    Missing,
+    Unreadable(StoreProblem),
+}
+
+/// TDLib's answer to a key that does not decrypt the binlog
+/// (`TdDb.cpp`, `Binlog::Error::WrongPassword`). The empty key on an
+/// encrypted database gets the same answer.
+pub fn is_wrong_key(error: &td_client::TdError) -> bool {
+    matches!(
+        error,
+        td_client::TdError::Api { code: 401, message } if message == "Wrong database encryption key"
+    )
+}
+
+/// Classifies a refused open from what the store held and what TDLib said.
+pub fn refusal(source: KeySource, error: &td_client::TdError) -> DatabaseRefusal {
+    if !is_wrong_key(error) {
+        return DatabaseRefusal::Failed(error.to_string());
+    }
+    match source {
+        KeySource::Stored => DatabaseRefusal::KeyWrong,
+        KeySource::Missing => DatabaseRefusal::KeyMissing,
+        KeySource::Unreadable(problem) => DatabaseRefusal::KeyUnreadable(problem),
+    }
+}
+
 /// A database encryption key. Zeroized on drop and never logged; there is no
 /// `Debug`, deliberately, because `Zeroizing`'s own `Debug` delegates to the
 /// value it wraps.
@@ -84,8 +155,9 @@ pub enum Lookup {
     /// and migrate: an existing database was created unencrypted, and a new
     /// one has nothing to lose.
     Absent,
-    /// There is no usable secret store. The database stays as it is.
-    Unavailable(String),
+    /// There is no usable secret store. The database stays as it is. The
+    /// sentence is the reason [`Protection::Unencrypted`] gives.
+    Unavailable(StoreProblem, String),
 }
 
 /// The attributes one account's key is filed under.
@@ -135,14 +207,19 @@ where
     }
 }
 
-async fn keyring() -> Result<oo7::Keyring, String> {
-    let keyring = oo7::Keyring::new()
-        .await
-        .map_err(|e| format!("no password store is available on this system ({e})"))?;
-    keyring
-        .unlock()
-        .await
-        .map_err(|e| format!("the password store is locked ({e})"))?;
+async fn keyring() -> Result<oo7::Keyring, (StoreProblem, String)> {
+    let keyring = oo7::Keyring::new().await.map_err(|e| {
+        (
+            StoreProblem::Missing,
+            format!("no password store is available on this system ({e})"),
+        )
+    })?;
+    keyring.unlock().await.map_err(|e| {
+        (
+            StoreProblem::Locked,
+            format!("the password store is locked ({e})"),
+        )
+    })?;
     Ok(keyring)
 }
 
@@ -150,30 +227,68 @@ async fn keyring() -> Result<oo7::Keyring, String> {
 pub fn lookup(database_directory: &Path) -> impl Future<Output = Lookup> + 'static {
     let directory = database_directory.to_path_buf();
     let task = on_runtime(async move { read(&directory).await });
-    async move { task.await.unwrap_or_else(Lookup::Unavailable) }
+    async move {
+        task.await
+            .unwrap_or_else(|reason| Lookup::Unavailable(StoreProblem::Unreadable, reason))
+    }
 }
 
 async fn read(database_directory: &Path) -> Lookup {
     let keyring = match keyring().await {
         Ok(keyring) => keyring,
-        Err(reason) => return Lookup::Unavailable(reason),
+        Err((problem, reason)) => return Lookup::Unavailable(problem, reason),
     };
     let items = match keyring.search_items(&attributes(database_directory)).await {
         Ok(items) => items,
         Err(e) => {
-            return Lookup::Unavailable(format!("the password store could not be read ({e})"))
+            return Lookup::Unavailable(
+                StoreProblem::Unreadable,
+                format!("the password store could not be read ({e})"),
+            )
         }
     };
+    let mut secrets = Vec::with_capacity(items.len());
     for item in items {
         // A locked collection answers here rather than at `unlock`.
-        let Ok(secret) = item.secret().await else {
-            continue;
-        };
-        if let Some(key) = DatabaseKey::from_bytes(secret.as_bytes()) {
-            return Lookup::Found(key);
+        secrets.push(
+            item.secret()
+                .await
+                .map(|secret| Zeroizing::new(secret.as_bytes().to_vec()))
+                .map_err(|e| e.to_string()),
+        );
+    }
+    settle(secrets)
+}
+
+/// What the items filed under one database amount to.
+///
+/// A key that is there but cannot be read is not an absent key. Treating it
+/// as one sent the database to be opened with the empty key, and a database
+/// already encrypted was then refused as if its key had never existed — and
+/// had the database still been unencrypted, a fresh key would have been
+/// filed over the one that could not be read.
+fn settle(secrets: Vec<Result<Zeroizing<Vec<u8>>, String>>) -> Lookup {
+    let mut unreadable = None;
+    for secret in secrets {
+        match secret {
+            Ok(bytes) => {
+                if let Some(key) = DatabaseKey::from_bytes(&bytes) {
+                    return Lookup::Found(key);
+                }
+            }
+            Err(error) => unreadable = Some(error),
         }
     }
-    Lookup::Absent
+    match unreadable {
+        Some(error) => Lookup::Unavailable(
+            StoreProblem::Locked,
+            format!(
+                "the key is in the password store but could not be read; the store may be locked \
+             ({error})"
+            ),
+        ),
+        None => Lookup::Absent,
+    }
 }
 
 /// Files a key against one database directory, replacing any previous one.
@@ -195,7 +310,7 @@ pub fn remember(
 }
 
 async fn write(database_directory: &Path, key: &DatabaseKey) -> Result<(), String> {
-    let keyring = keyring().await?;
+    let keyring = keyring().await.map_err(|(_, reason)| reason)?;
     keyring
         .create_item(
             &format!(
@@ -313,6 +428,63 @@ mod tests {
         assert_ne!(one["database"], two["database"]);
         assert_eq!(one["application"], "lingram");
         assert_eq!(one["purpose"], "tdlib-database");
+    }
+
+    /// The bug that hid a locked key: an item that could not be read was
+    /// skipped, and nothing at all read as "no key".
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_an_absent_key() {
+        let locked = || Err::<Zeroizing<Vec<u8>>, String>("locked".to_owned());
+        assert!(matches!(
+            settle(vec![locked()]),
+            Lookup::Unavailable(StoreProblem::Locked, _)
+        ));
+        assert!(matches!(settle(Vec::new()), Lookup::Absent));
+        assert!(matches!(
+            settle(vec![Ok(Zeroizing::new(Vec::new()))]),
+            Lookup::Absent
+        ));
+        // Any readable key wins over one that could not be read.
+        assert!(matches!(
+            settle(vec![locked(), Ok(Zeroizing::new(vec![7; 32]))]),
+            Lookup::Found(_)
+        ));
+    }
+
+    #[test]
+    fn a_refused_open_says_what_the_store_held() {
+        let wrong = td_client::TdError::Api {
+            code: 401,
+            message: "Wrong database encryption key".to_owned(),
+        };
+        assert_eq!(
+            refusal(KeySource::Missing, &wrong),
+            DatabaseRefusal::KeyMissing
+        );
+        assert_eq!(
+            refusal(KeySource::Stored, &wrong),
+            DatabaseRefusal::KeyWrong
+        );
+        assert_eq!(
+            refusal(KeySource::Unreadable(StoreProblem::Locked), &wrong),
+            DatabaseRefusal::KeyUnreadable(StoreProblem::Locked)
+        );
+        // Anything but the wrong-key answer is its own failure, whatever the
+        // store held.
+        let broken = td_client::TdError::Api {
+            code: 400,
+            message: "Can't open database".to_owned(),
+        };
+        for source in [KeySource::Missing, KeySource::Stored] {
+            assert_eq!(
+                refusal(source, &broken),
+                DatabaseRefusal::Failed("TDLib error 400: Can't open database".to_owned())
+            );
+        }
+        assert!(!is_wrong_key(&td_client::TdError::Api {
+            code: 401,
+            message: "Unauthorized".to_owned(),
+        }));
     }
 
     #[test]

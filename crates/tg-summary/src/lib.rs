@@ -1806,6 +1806,51 @@ pub fn storage_unprotected_announcement(reason: &str) -> String {
     )
 }
 
+/// Why this account's message database cannot be opened — the sign-in
+/// screen's message in place of "Connecting to Telegram…", spoken once and
+/// carried by its Try again button. Each refusal names its own cause.
+pub fn database_refusal(refusal: &tg_core::types::DatabaseRefusal) -> String {
+    use tg_core::keystore::StoreProblem;
+    use tg_core::types::DatabaseRefusal;
+    let cause = match refusal {
+        DatabaseRefusal::KeyMissing => {
+            "it is encrypted, and its key is no longer in your password store"
+        }
+        DatabaseRefusal::KeyWrong => "the key in your password store does not unlock it",
+        DatabaseRefusal::KeyUnreadable(StoreProblem::Missing) => {
+            "its key is kept in a password store, and none is running on this system. Start one, \
+             such as GNOME Keyring or KWallet, then try again"
+        }
+        DatabaseRefusal::KeyUnreadable(StoreProblem::Locked) => {
+            "its key is in your password store, which is locked. Unlock it, then try again"
+        }
+        DatabaseRefusal::KeyUnreadable(StoreProblem::Unreadable) => {
+            "its key could not be read from your password store. Try again"
+        }
+        DatabaseRefusal::Failed(error) => {
+            return format!("This account's message database cannot be opened: {error}")
+        }
+    };
+    format!("This account's message database cannot be opened: {cause}")
+}
+
+/// What setting the database aside does, said before it is done.
+pub fn database_set_aside_description() -> &'static str {
+    "Keeps the old database folder under a new name and starts this account over. After you \
+     sign in, your chats come back from Telegram; secret chats and downloaded files stay in the \
+     old folder"
+}
+
+/// Said once the database has been set aside.
+pub fn database_set_aside_done(kept: &str) -> String {
+    format!("The old database is kept in {kept}. Sign in to start this account again")
+}
+
+/// Said when it could not be, and nothing moved.
+pub fn database_set_aside_failed(reason: &str) -> String {
+    format!("The database could not be set aside: {reason}. Nothing was changed")
+}
+
 // -- Handing a file or a link to the desktop --------------------------------
 
 /// The question asked before a file the desktop would *run* is opened.
@@ -2462,6 +2507,49 @@ pub fn chat_edit_saved_announcement(applied: usize) -> String {
     match applied {
         0 => "Nothing was changed".to_owned(),
         n => format!("{} saved", plural(n, "change")),
+    }
+}
+
+#[cfg(test)]
+mod database_refusal_tests {
+    use super::*;
+    use tg_core::keystore::StoreProblem;
+    use tg_core::types::DatabaseRefusal;
+
+    #[test]
+    fn each_refusal_names_its_own_cause() {
+        let missing = database_refusal(&DatabaseRefusal::KeyMissing);
+        assert!(
+            missing.contains("no longer in your password store"),
+            "{missing}"
+        );
+        let wrong = database_refusal(&DatabaseRefusal::KeyWrong);
+        assert!(wrong.contains("does not unlock it"), "{wrong}");
+        // A store that is locked or not running is a cause the user can fix,
+        // so it says how — and never reads out the D-Bus error behind it.
+        let locked = database_refusal(&DatabaseRefusal::KeyUnreadable(StoreProblem::Locked));
+        assert!(
+            locked.ends_with("which is locked. Unlock it, then try again"),
+            "{locked}"
+        );
+        let no_store = database_refusal(&DatabaseRefusal::KeyUnreadable(StoreProblem::Missing));
+        assert!(no_store.contains("none is running"), "{no_store}");
+        assert!(!no_store.contains("Unlock"), "{no_store}");
+        let failed = database_refusal(&DatabaseRefusal::Failed("TDLib error 400: disk".to_owned()));
+        assert!(failed.ends_with("TDLib error 400: disk"), "{failed}");
+        for sentence in [missing, wrong, failed] {
+            assert!(sentence.starts_with("This account's message database cannot be opened: "));
+        }
+    }
+
+    #[test]
+    fn setting_aside_says_where_it_went() {
+        assert_eq!(
+            database_set_aside_done("/home/u/.local/share/lingram/3.set-aside"),
+            "The old database is kept in /home/u/.local/share/lingram/3.set-aside. Sign in to \
+             start this account again"
+        );
+        assert!(database_set_aside_description().contains("secret chats"));
     }
 }
 

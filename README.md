@@ -52,6 +52,16 @@ offers **Sign in with QR code** as a secondary choice. TDLib-driven email-code
 steps and two-step-password recovery are supported when Telegram requires
 them; QR links are refreshed in place and remain selectable and copyable.
 
+Each account's message database is encrypted with a key kept in your password
+store (GNOME Keyring, KWallet). If Lingram cannot open it — the store is not
+running or is locked, or the key is gone — the sign-in screen says which, in
+place of "Connecting to Telegram…". **Try again** opens it again, after you
+unlock the store for example. **Set aside and sign in again** renames the old
+database folder (to `3.set-aside`, say, next to the others in
+`~/.local/share/lingram`) rather than deleting it, and starts the account
+over: your chats come back from Telegram after you sign in, while secret chats
+and downloaded files stay in the old folder in case its key turns up.
+
 ## Keyboard map (chat surface)
 
 The keys below are the defaults. Those that start, search, attach, act on a

@@ -2472,6 +2472,34 @@ a control that already existed at one point and was bypassed at a sibling.
      activating that title row — GTK's own way back, which clears both rows'
      expanded state and puts focus on the entry the submenu was opened from.
 
+122. **A database that will not open says why, and offers a way out that
+     loses nothing.** An encrypted database whose key the password store no
+     longer holds — the owner's, after a login keyring was replaced — was
+     opened with the empty key, refused by TDLib ("401 Wrong database
+     encryption key", `TdDb.cpp`), reported as "not encrypted at rest", and
+     the client then sat at `authorizationStateWaitTdlibParameters` behind
+     "Connecting to Telegram…" for good. Now `bootstrap_client` publishes a
+     `DatabaseState`: a refusal is classified (`keystore::refusal`) as no key
+     on record, a key that does not unlock it, a password store that is not
+     running, locked or unreadable — each said in plain words, the D-Bus
+     detail kept for the log — or TDLib's own error. The sign-in screen shows
+     it in place of the wait: focus goes to **Try again**, whose description
+     is the reason (announced instead when focus is already there, so it is
+     said once), and which sends the parameters again; TDLib keeps a refused
+     client waiting for them (`Td::init`), pinned against the real TDLib in
+     the reducer test. **Set aside and sign in again** closes the client,
+     waits for TDLib to confirm, renames the folder to `<id>.set-aside`
+     (`-2`, `-3` …; outside the numeric namespace so nothing adopts it, and
+     not `removed-*` so the sweep never deletes it), and starts the slot over;
+     the kept path is announced. Signing in recovers what Telegram keeps;
+     secret chats and downloads stay in the folder until its key turns up.
+
+     A key that is in the store but cannot be read is no longer an absent
+     key: `keystore::settle` returns `Unavailable` (locked) where it used to
+     return `Absent`, which opened an encrypted database with the empty key —
+     and would have filed a fresh key over the unreadable one had the
+     database still been unencrypted.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

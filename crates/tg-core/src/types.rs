@@ -121,6 +121,7 @@ pub(crate) fn parse_int64(v: &Value) -> i64 {
 /// Whether this account's TDLib database is encrypted at rest, and if not,
 /// why. Published per session; see [`crate::keystore`].
 pub use crate::keystore::Protection as StorageProtection;
+pub use crate::keystore::{DatabaseRefusal, DatabaseState};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum AuthState {

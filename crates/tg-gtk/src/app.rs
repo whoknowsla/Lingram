@@ -1218,7 +1218,26 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }),
         }
     });
-    let auth_view = auth::build(session, &announcer, cancel);
+    // The way out of a database that will not open. The surface is rebuilt
+    // around the fresh client (`connect_session_replaced`), so the outcome
+    // is said by the shell, which outlives it.
+    let set_aside: Rc<dyn Fn()> = Rc::new({
+        let shell = Rc::downgrade(shell);
+        move || {
+            let Some(shell) = shell.upgrade() else {
+                return;
+            };
+            glib::spawn_future_local(async move {
+                let outcome = Rc::clone(&shell.accounts).set_aside_database(id).await;
+                let sentence = match outcome {
+                    Ok(kept) => tg_summary::database_set_aside_done(&kept.to_string_lossy()),
+                    Err(reason) => tg_summary::database_set_aside_failed(&reason),
+                };
+                shell.announcer.announce(Class::Urgent, &sentence);
+            });
+        }
+    });
+    let auth_view = auth::build(session, &announcer, cancel, set_aside);
     let outer = gtk::Stack::new();
     outer.add_named(&auth_view.root, Some("auth"));
     outer.add_named(&tabbed, Some("main"));

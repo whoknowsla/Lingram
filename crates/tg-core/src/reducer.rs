@@ -104,6 +104,10 @@ pub(crate) struct BootstrapConfig {
     pub use_test_dc: bool,
     /// Published once the database's encryption state is settled.
     pub protection_tx: watch::Sender<StorageProtection>,
+    /// Whether the database opened, and why not when it did not.
+    pub database_tx: watch::Sender<DatabaseState>,
+    /// Rung by the user's "Try again" after a refused open.
+    pub retry: Arc<tokio::sync::Notify>,
     /// This client's authorization state. `setDatabaseEncryptionKey` is not
     /// one of TDLib's pre-authentication requests, so the migration in
     /// [`bootstrap_client`] cannot even be attempted until this reaches
@@ -774,10 +778,10 @@ impl Reducer {
 ///
 /// Three outcomes, and the migration is the interesting one:
 ///
-/// * **A key is on record.** It opens the database. Should TDLib refuse it —
-///   which happens when a previous run stored the key but did not finish
-///   re-encrypting — the empty key is tried and the same key is written
-///   again, so both halves of an interrupted migration converge.
+/// * **A key is on record.** It opens the database. Should TDLib refuse it as
+///   the wrong key — which happens when a previous run stored the key but did
+///   not finish re-encrypting — the empty key is tried and the same key is
+///   written again, so both halves of an interrupted migration converge.
 /// * **No key on record.** The database opens with an empty key, which is how
 ///   every existing installation's already is, and
 ///   `setDatabaseEncryptionKey` then re-encrypts it in place — so this is
@@ -785,6 +789,13 @@ impl Reducer {
 /// * **No secret store.** Nothing changes and [`StorageProtection`] carries
 ///   the reason, because a client that quietly kept the key next to the data
 ///   it protects would be claiming a protection it does not have.
+///
+/// When none of that opens the database — it is encrypted and its key is
+/// missing, wrong or unreadable — [`DatabaseState::Refused`] says why and
+/// this waits for the user to try again (after unlocking the password
+/// store, say) rather than leaving TDLib waiting in silence. TDLib keeps the
+/// client at `authorizationStateWaitTdlibParameters` after a refused open
+/// (`Td::init`), so the parameters can simply be sent again.
 ///
 /// Both migrating outcomes then wait for `authorizationStateReady` before
 /// touching the key, because TDLib refuses `setDatabaseEncryptionKey` from an
@@ -795,60 +806,20 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     send_initial_options(&handle);
 
     let directory = std::path::PathBuf::from(&bootstrap.database_directory);
-    let lookup = crate::keystore::lookup(&directory).await;
-
-    let (opened_with_key, pending) = match lookup {
-        crate::keystore::Lookup::Found(key) => {
-            match send_parameters(&handle, &bootstrap, &key.to_tdlib_bytes()).await {
-                Ok(()) => (true, None),
-                Err(e) => {
-                    // The database predates the key that is on record: a
-                    // previous migration stored the key and then did not
-                    // finish. Open it as it actually is and redo the second
-                    // half with the very same key.
-                    tracing::warn!(error = %e, "the stored database key was refused; retrying unencrypted");
-                    match send_parameters(&handle, &bootstrap, "").await {
-                        Ok(()) => (false, Some(key)),
-                        Err(e) => {
-                            report_unencrypted(
-                                &bootstrap,
-                                format!("the database could not be opened ({e})"),
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        crate::keystore::Lookup::Absent => {
-            if let Err(e) = send_parameters(&handle, &bootstrap, "").await {
-                report_unencrypted(
-                    &bootstrap,
-                    format!("the database could not be opened ({e})"),
-                );
-                return;
-            }
-            match crate::keystore::DatabaseKey::generate() {
-                Ok(key) => (false, Some(key)),
-                Err(reason) => {
-                    report_unencrypted(&bootstrap, reason);
+    let pending = loop {
+        let _ = bootstrap.database_tx.send(DatabaseState::Opening);
+        match open_database(&handle, &bootstrap, &directory).await {
+            Ok(pending) => break pending,
+            Err(refusal) => {
+                tracing::warn!(?refusal, "the message database could not be opened");
+                let _ = bootstrap.database_tx.send(DatabaseState::Refused(refusal));
+                if !retry_requested(&bootstrap).await {
                     return;
                 }
             }
         }
-        crate::keystore::Lookup::Unavailable(reason) => {
-            if let Err(e) = send_parameters(&handle, &bootstrap, "").await {
-                tracing::warn!(error = %e, "setTdlibParameters failed");
-            }
-            report_unencrypted(&bootstrap, reason);
-            return;
-        }
     };
-
-    if opened_with_key {
-        let _ = bootstrap.protection_tx.send(StorageProtection::Encrypted);
-        return;
-    }
+    let _ = bootstrap.database_tx.send(DatabaseState::Open);
     let Some(key) = pending else {
         return;
     };
@@ -891,6 +862,79 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
             &bootstrap,
             format!("the database could not be encrypted ({e})"),
         ),
+    }
+}
+
+/// One attempt at opening the database. `Ok` carries the key the database
+/// is still to be encrypted with, when it opened unencrypted and a key is
+/// ready for it.
+async fn open_database(
+    handle: &TdHandle,
+    bootstrap: &BootstrapConfig,
+    directory: &std::path::Path,
+) -> Result<Option<crate::keystore::DatabaseKey>, DatabaseRefusal> {
+    use crate::keystore::{refusal, KeySource, Lookup};
+
+    match crate::keystore::lookup(directory).await {
+        Lookup::Found(key) => match send_parameters(handle, bootstrap, &key.to_tdlib_bytes()).await
+        {
+            Ok(()) => {
+                let _ = bootstrap.protection_tx.send(StorageProtection::Encrypted);
+                Ok(None)
+            }
+            Err(e) if crate::keystore::is_wrong_key(&e) => {
+                // The database predates the key that is on record: a
+                // previous migration stored the key and then did not
+                // finish. Open it as it actually is and redo the second
+                // half with the very same key.
+                tracing::warn!(error = %e, "the stored database key was refused; retrying unencrypted");
+                send_parameters(handle, bootstrap, "")
+                    .await
+                    .map_err(|e| refusal(KeySource::Stored, &e))?;
+                Ok(Some(key))
+            }
+            Err(e) => Err(refusal(KeySource::Stored, &e)),
+        },
+        Lookup::Absent => {
+            send_parameters(handle, bootstrap, "")
+                .await
+                .map_err(|e| refusal(KeySource::Missing, &e))?;
+            match crate::keystore::DatabaseKey::generate() {
+                Ok(key) => Ok(Some(key)),
+                Err(reason) => {
+                    report_unencrypted(bootstrap, reason);
+                    Ok(None)
+                }
+            }
+        }
+        Lookup::Unavailable(problem, reason) => {
+            if let Err(e) = send_parameters(handle, bootstrap, "").await {
+                tracing::warn!(%reason, "the password store could not give the database key");
+                return Err(refusal(KeySource::Unreadable(problem), &e));
+            }
+            report_unencrypted(bootstrap, reason);
+            Ok(None)
+        }
+    }
+}
+
+/// Waits for the user to ask for another attempt at opening the database.
+/// `false` once the client has closed instead — the account was set aside,
+/// or the application is quitting.
+async fn retry_requested(bootstrap: &BootstrapConfig) -> bool {
+    let mut auth = bootstrap.auth_rx.clone();
+    loop {
+        if *auth.borrow_and_update() == AuthState::Closed {
+            return false;
+        }
+        tokio::select! {
+            _ = bootstrap.retry.notified() => return true,
+            changed = auth.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -1095,6 +1139,8 @@ mod tests {
                 database_directory: teardown.directory.to_string_lossy().into_owned(),
                 use_test_dc: true,
                 protection_tx,
+                database_tx: watch::channel(DatabaseState::Opening).0,
+                retry: Arc::default(),
                 auth_rx,
             };
 
@@ -1144,19 +1190,60 @@ mod tests {
                 "expected 401 Unauthorized, got: {refused}"
             );
 
-            handle
-                .send_raw(json!({"@type": "close"}))
+            close(&handle, &mut updates).await;
+
+            // A database created with a key, then opened without it: the
+            // refusal the sign-in screen has to explain, and the retry that
+            // `bootstrap_client` offers instead of leaving TDLib waiting. Both
+            // are TDLib's behaviour — the exact answer (`TdDb.cpp`) and that a
+            // refused client still takes the parameters again (`Td::init`) —
+            // so they are pinned against the real thing.
+            let encrypted = BootstrapConfig {
+                database_directory: teardown
+                    .directory
+                    .join("encrypted")
+                    .to_string_lossy()
+                    .into_owned(),
+                ..bootstrap.clone()
+            };
+            let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+            let (handle, mut updates) = TdRuntime::global().create_client();
+            tokio::time::timeout(PATIENCE, send_parameters(&handle, &encrypted, key))
                 .await
-                .expect("close");
-            tokio::time::timeout(PATIENCE, async {
-                while let Some(update) = updates.recv().await {
-                    if update["authorization_state"]["@type"] == "authorizationStateClosed" {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("TDLib never reported the client closed");
+                .expect("setTdlibParameters was never answered")
+                .expect("TDLib refused to create an encrypted database");
+            close(&handle, &mut updates).await;
+
+            let (handle, mut updates) = TdRuntime::global().create_client();
+            let refused = tokio::time::timeout(PATIENCE, send_parameters(&handle, &encrypted, ""))
+                .await
+                .expect("setTdlibParameters was never answered")
+                .expect_err("an encrypted database must not open without its key");
+            assert!(
+                crate::keystore::is_wrong_key(&refused),
+                "expected the wrong-key answer, got: {refused}"
+            );
+            tokio::time::timeout(PATIENCE, send_parameters(&handle, &encrypted, key))
+                .await
+                .expect("the second setTdlibParameters was never answered")
+                .expect("a refused client must take the parameters again");
+            close(&handle, &mut updates).await;
         });
+    }
+
+    async fn close(handle: &TdHandle, updates: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        handle
+            .send_raw(json!({"@type": "close"}))
+            .await
+            .expect("close");
+        tokio::time::timeout(PATIENCE, async {
+            while let Some(update) = updates.recv().await {
+                if update["authorization_state"]["@type"] == "authorizationStateClosed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("TDLib never reported the client closed");
     }
 }

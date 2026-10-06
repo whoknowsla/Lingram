@@ -269,6 +269,58 @@ impl AccountManager {
         outcome
     }
 
+    /// Starts an account over with an empty database, keeping the old one
+    /// under a new name (`Registry::set_aside_directory`), and returns where
+    /// it went — for a database this client cannot open.
+    ///
+    /// `remove`'s order, for `remove`'s reason: the client is closed and the
+    /// close confirmed before its folder is touched, because moving files a
+    /// live TDLib still holds is how a database is damaged. Whatever happens
+    /// the slot gets a client again — over the empty folder once the old one
+    /// has moved, over the old one when it could not be — so the sign-in
+    /// screen never sits on a closed session.
+    pub async fn set_aside_database(self: Rc<Self>, id: u32) -> Result<PathBuf, String> {
+        if self.registry.borrow().get(id).is_none() {
+            return Err("the account no longer exists".to_owned());
+        }
+        self.closing.borrow_mut().insert(id);
+        let session = self.sessions.borrow_mut().remove(&id);
+        let closed = match session {
+            Some(session) => session.close().await,
+            None => true,
+        };
+        let outcome = if closed {
+            let kept = self.registry.borrow().set_aside_directory(id);
+            kept.map_err(|e| e.to_string())
+        } else {
+            Err("TDLib did not confirm it closed".to_owned())
+        };
+        self.closing.borrow_mut().remove(&id);
+        if outcome.is_ok() {
+            // The name and number belonged to the database just set aside.
+            self.registry.borrow_mut().clear_identity(id);
+        }
+        self.start_fresh_client(id);
+        outcome
+    }
+
+    /// Gives a slot a new client over its directory, creating the directory
+    /// when it is not there, and tells the shell its surface is stale.
+    fn start_fresh_client(self: &Rc<Self>, id: u32) {
+        let directory = self.registry.borrow().directory_for(id);
+        // `reconcile` drops a record with no directory, so the empty slot has
+        // to exist again before the fresh client opens it.
+        if let Err(error) = tg_core::private_files::create_dir_all(&directory) {
+            tracing::warn!(account = id, %error, "could not recreate the account directory");
+        }
+        // A new client starts the authorization state machine over.
+        let session = Session::start(&self.credentials, directory);
+        self.sessions.borrow_mut().insert(id, Arc::clone(&session));
+        self.watch(id, &session);
+        self.notify_list();
+        self.notify_session_replaced(id);
+    }
+
     // -- Notifications -----------------------------------------------------
 
     /// Runs when the set of accounts, their names, or the active one change —
@@ -503,20 +555,7 @@ impl AccountManager {
                     }
                 }
             }
-            // `reconcile` drops a record with no directory, so the empty slot
-            // has to exist again before the fresh client opens it.
-            if let Err(error) = tg_core::private_files::create_dir_all(&directory) {
-                tracing::warn!(account = id, %error, "could not recreate the account directory");
-            }
-            // A new client starts the authorization state machine over.
-            let session = Session::start(&manager.credentials, directory);
-            manager
-                .sessions
-                .borrow_mut()
-                .insert(id, Arc::clone(&session));
-            manager.watch(id, &session);
-            manager.notify_list();
-            manager.notify_session_replaced(id);
+            manager.start_fresh_client(id);
         });
     }
 }
