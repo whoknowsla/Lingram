@@ -1164,7 +1164,17 @@ file log verbosity 1, stderr not redirected).
     be a member of a chat. A failed `getContacts` degrades to the conversation
     list and says so rather than emptying the picker.
 
-48. **The navigation menu is a plain button with its own popover, not a
+48. **Superseded: the navigation menu is a `GtkMenuButton` again** (commit
+    4ae112c). The swap below was reverted because the plain button lost the
+    account radio group's own presentation, the owner found the
+    `GtkMenuButton` read better, and the stray "collapsed" it was meant to
+    remove turned out to come from `GtkDropDown`, not from this control: a
+    `GtkMenuButton` is expandable only while its popover is open, and then
+    it reports *expanded*. The AT-SPI fixture carries the real navigation
+    menu, opens and dismisses it once, and `check_atspi.py` refuses any
+    expandable node that is not a combo box. Other menus still go through
+    `menu.rs`'s plain button and popover. The original reasoning, kept for
+    the record: **The navigation menu is a plain button with its own popover, not a
     `GtkMenuButton`.** A `GtkMenuButton` publishes *two* nested accessible
     nodes: an outer `button` that carries the expandable/expanded state and,
     inside it, the `toggle button` that actually takes focus. Verified against
@@ -1699,8 +1709,10 @@ file log verbosity 1, stderr not redirected).
       and messages and the reducer is its only writer (ADR-2/3), so the two
       forum updates become one id-only `TopicUpdated` and the list re-reads
       that row and patches it in place. A topic the list has never seen means
-      one was created, and it reloads rather than guessing where TDLib would
-      order it.
+      one was created — or one beyond the loaded page, or outside the current
+      search, moved — and it reloads rather than guessing where TDLib would
+      order it. The reload keeps the reader on the topic they were on
+      (invariant 114).
     - **The General topic is not an ordinary topic**, and a topic's creator is
       not an ordinary member. General is never deleted and never renamed, it is
       the only one that can be *hidden*, and hiding it is a request that takes
@@ -2268,8 +2280,9 @@ a control that already existed at one point and was bypassed at a sibling.
      audit's advice to withhold it: a sighted reader sees a protected
      message's text, so this user may read it too — the window opens, but
      its copy and cut signals and actions are stopped and its description
-     says so. Opening a protected *document* externally is left alone for the
-     same reason: refusing would make it unreadable here.
+     says so. Nothing in it stays selected either (invariant 112). Opening a
+     protected *document* externally is left alone for the same reason:
+     refusing would make it unreadable here.
 
 105. **Remote strings are spoken clean wherever they become a label.** (#7,
      #10; invariant 82 is the rule.) Service-message titles, forward
@@ -2315,6 +2328,86 @@ a control that already existed at one point and was bypassed at a sibling.
      Separately, `settings::action_row` sets `use_markup(false)`, because
      its titles are remote names and Pango markup blanked an `&` and made
      an `<a href>` a link outside `uri_policy`.
+
+111. **A camera toggle is confirmed against the confirmed state, not the
+     request.** The capture description handed to the engine is built from
+     the request, so the request has to move first; the button and "Camera
+     on/off" wait for `MediaApplied` (invariant 65). Comparing that answer
+     with the request — which had already moved — found no change, so with a
+     media engine running the camera was never announced and its button never
+     relabelled. `tg_core::call::CameraState` keeps both halves: `applied`
+     reports a change against the last confirmed state, `refused` (on a
+     failed `Devices` control) puts the request back so a hotplug push does
+     not repeat it, and the camera button's accessible name now moves with
+     its visible label.
+
+112. **Protected text cannot be selected.** On X11 a selection *is* a copy:
+     GtkTextBuffer publishes every selection to the PRIMARY clipboard, where
+     a middle click pastes it into any application, and a selection can be
+     dragged out. Closing the copy signals and actions left both open in the
+     message-text window. For a message with `can_be_saved` false the window
+     now collapses any selection the moment it forms — before the buffer's
+     own `mark-set` handler updates the selection clipboards — and says once
+     why. Telegram's clients disable selection for protected content too; the
+     caret still moves, so reading is untouched.
+
+113. **Auto-download shows what was written, not a preset.** *Divergence
+     from "server settings are read back":* TDLib takes
+     `setAutoDownloadSettings` but has no request that returns it, only
+     presets. The switches used to be drawn "on" whatever was true. They now
+     show the answer this client last wrote and the server accepted
+     (`AppSettings::auto_download`, per account and network), the medium
+     preset until there is one, and stay insensitive when neither is known.
+     Unigram keeps the same local record (`SettingsService.AutoDownload`). A
+     refused write puts the switch back.
+
+114. **A paged list keeps the reader's place across its own loads.** "Load
+     more" removes the row it was activated from, and a reload removes every
+     row, so focus left on either is focus nowhere. Members, Media, Recent
+     actions and the topic list record where focus goes before the request —
+     the first new row, the person or topic acted on, the topic just saved —
+     and put it there when the page lands. A load nobody on the list asked
+     for moves nothing: the topic list no longer pulls focus out of its
+     search box after each result, nor resets to the top when a topic beyond
+     the loaded page is updated. Message search keeps its "Load more" row
+     until the page is in hand, so a failed request can be retried. The same
+     reason sends focus, after a Settings write that changes a list (a device
+     logged out, a person unblocked, a proxy put in use), to that section's
+     header before the category is read back.
+
+115. **The system's default audio device comes from the device monitor.**
+     Resolving "System default" for a call ran `pactl get-default-*` and
+     waited for it on the main loop, at every call start and every hotplug
+     during a call; a slow sound server froze the window and the call
+     controls with it. PulseAudio's GStreamer provider marks its default
+     devices `is-default` (verified against `pactl` on PipeWire's pulse
+     layer), `audio.rs` records them at every device-list reload, and a new
+     default notifies the coordinators like any other device change.
+
+116. **A forum topic is read against its own markers.** Its read marker and
+     newest message are the topic's (`forumTopic.last_read_inbox_message_id`,
+     `last_message`), not the forum's: the chat's belong to the whole forum,
+     so the unread divider and first focus landed wrongly, and the chat's
+     newest message — in any topic — kept a topic from ever counting as
+     caught up. The topic's newest moves with every new message in it. Opening
+     the same chat while a topic or discussion scope is on screen opens the
+     whole chat rather than jumping inside that scope.
+
+117. **Shortcuts ask what the menu asks.** Reply on its key re-reads
+     `messageProperties.can_be_replied`, like Edit, Delete, Forward, Copy and
+     Save already did, and a reply never starts in a chat with no message
+     box — focus would go to a hidden widget (invariant 25).
+
+118. **A background account's sign-in screen moves no focus.** Its state
+     watcher focuses the page's input only while the surface is mapped
+     (the rule invariant 23's other watchers follow); switching to an account
+     that is not signed in focuses that input instead.
+
+119. **A refusal says its own cause.** Adding people to a chat classifies
+     each `addChatMember` failure (`moderation::add_member_refusal`, after
+     Unigram's `AlertsService.ShowAddUserAlert`) and names people by cause:
+     a full group, a spam limit or a removed member is not their privacy
+     setting.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

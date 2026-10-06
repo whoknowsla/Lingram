@@ -230,6 +230,9 @@ pub fn present(
         },
     );
     focus::ignore_horizontal_arrows(&list);
+    // Escape closes, as in every other dialog here. A plain `gtk::Window`
+    // binds nothing to it, so without this the only way out was Tab to Close.
+    focus::wire_escape(&window);
     window.present();
     focus::focus_list(&list);
 }

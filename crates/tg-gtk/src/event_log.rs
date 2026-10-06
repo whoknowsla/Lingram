@@ -160,6 +160,10 @@ struct Controller {
     /// cannot be cancelled, so it starts this one when it lands.
     pending: Cell<bool>,
     generation: Cell<u64>,
+    /// The row to focus once the page in flight is drawn. "Load older
+    /// actions" removes the row it was activated from, and focus left on a
+    /// removed row is focus nowhere.
+    resume: Cell<Option<usize>>,
 }
 
 /// Opens the log.
@@ -261,6 +265,7 @@ pub fn present(
         loading: Cell::new(false),
         pending: Cell::new(false),
         generation: Cell::new(0),
+        resume: Cell::new(None),
     });
 
     focus::make_single_tab_stop(
@@ -286,6 +291,7 @@ pub fn present(
                 .get(index)
                 .is_some_and(|row| row.is_more);
             if is_more {
+                controller.resume.set(Some(index));
                 load(&controller);
             }
         }
@@ -316,6 +322,7 @@ pub fn present(
 }
 
 fn reload(controller: &Rc<Controller>) {
+    controller.resume.set(None);
     controller.from_event_id.set(0);
     controller.shown.set(0);
     controller.exhausted.set(false);
@@ -413,6 +420,14 @@ fn load(controller: &Rc<Controller>) {
             });
         }
         controller.status.set_label(&summary(&controller, capped));
+        if let Some(index) = controller.resume.take() {
+            let count = controller.rows.borrow().len();
+            if count > 0 {
+                if let Some(row) = controller.list.row_at_index(index.min(count - 1) as i32) {
+                    row.grab_focus();
+                }
+            }
+        }
     });
 }
 

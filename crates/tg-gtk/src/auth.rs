@@ -29,6 +29,11 @@ pub struct Cancel {
 
 pub struct AuthView {
     pub root: gtk::Widget,
+    /// Puts focus on the visible page's input. The state watcher does that
+    /// itself only while this surface is on screen; a background account
+    /// must not move focus (it would land in a hidden surface), so the shell
+    /// calls this when the account is switched to.
+    pub focus: Rc<dyn Fn()>,
 }
 
 struct Page {
@@ -472,8 +477,9 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             let announcer = announcer.clone();
             let error_label = error_label.clone();
             glib::spawn_future_local(async move {
+                let result = session.submit_email_address(&text).await;
                 entry.set_sensitive(true);
-                if let Err(error) = session.submit_email_address(&text).await {
+                if let Err(error) = result {
                     report_error(&error, &error_label, &announcer);
                     entry.grab_focus();
                 } else {
@@ -513,8 +519,9 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
             let announcer = announcer.clone();
             let error_label = error_label.clone();
             glib::spawn_future_local(async move {
+                let result = session.submit_email_code(&text).await;
                 entry.set_sensitive(true);
-                if let Err(error) = session.submit_email_code(&text).await {
+                if let Err(error) = result {
                     report_error(&error, &error_label, &announcer);
                     entry.grab_focus();
                 } else {
@@ -841,6 +848,36 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
         }
     ));
 
+    // Each page's one input, by stack child name. Focus goes there only while
+    // the surface is on screen: a background account's sign-in screen must
+    // not take focus from the account the user is reading.
+    let focus_page: Rc<dyn Fn()> = Rc::new({
+        let stack = stack.clone();
+        let targets: Vec<(&'static str, gtk::Widget)> = vec![
+            ("phone", phone_entry.clone().upcast()),
+            ("qr", qr_copy_button.clone().upcast()),
+            ("code", code_entry.clone().upcast()),
+            ("email", email_entry.clone().upcast()),
+            ("email-code", email_code_entry.clone().upcast()),
+            ("password", password_entry.clone().upcast()),
+            ("recovery-code", recovery_code_entry.clone().upcast()),
+            ("reset-password", new_password_entry.clone().upcast()),
+            ("register", first_entry.clone().upcast()),
+        ];
+        move || {
+            if !stack.is_mapped() {
+                return;
+            }
+            let visible = stack.visible_child_name();
+            if let Some((_, widget)) = targets
+                .iter()
+                .find(|(name, _)| visible.as_deref() == Some(*name))
+            {
+                widget.grab_focus();
+            }
+        }
+    });
+
     // -- State routing -----------------------------------------------------
     // The stack renders whatever TDLib says; focus lands on the page's
     // single input so Orca reads its label immediately.
@@ -851,6 +888,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
     let password_heading = password_page.heading.clone();
     let recovery_heading = recovery_code_page.heading.clone();
     let wait_label_watch = wait_label.clone();
+    let focus_watch = Rc::clone(&focus_page);
     glib::spawn_future_local(async move {
         loop {
             let state = auth_rx.borrow_and_update().clone();
@@ -858,7 +896,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                 AuthState::WaitPhoneNumber => {
                     qr_choice_button.set_sensitive(true);
                     stack_for_watch.set_visible_child_name("phone");
-                    phone_entry.grab_focus();
+                    focus_watch();
                 }
                 AuthState::WaitCode(info) => {
                     let via = info.via;
@@ -870,7 +908,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                     code_heading.set_label(&text);
                     code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
                     stack_for_watch.set_visible_child_name("code");
-                    code_entry.grab_focus();
+                    focus_watch();
                 }
                 AuthState::WaitPassword {
                     hint,
@@ -891,18 +929,18 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                         };
                         recovery_heading.set_label(&text);
                         stack_for_watch.set_visible_child_name("recovery-code");
-                        recovery_code_entry.grab_focus();
+                        focus_watch();
                     } else if recovery_step.get() == 2 {
                         stack_for_watch.set_visible_child_name("reset-password");
-                        new_password_entry.grab_focus();
+                        focus_watch();
                     } else {
                         stack_for_watch.set_visible_child_name("password");
-                        password_entry.grab_focus();
+                        focus_watch();
                     }
                 }
                 AuthState::WaitRegistration => {
                     stack_for_watch.set_visible_child_name("register");
-                    first_entry.grab_focus();
+                    focus_watch();
                 }
                 AuthState::WaitOtherDeviceConfirmation { link } => {
                     qr_link.set_text(link);
@@ -922,12 +960,12 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                     let first_show = stack_for_watch.visible_child_name().as_deref() != Some("qr");
                     stack_for_watch.set_visible_child_name("qr");
                     if first_show {
-                        qr_copy_button.grab_focus();
+                        focus_watch();
                     }
                 }
                 AuthState::WaitEmailAddress { .. } => {
                     stack_for_watch.set_visible_child_name("email");
-                    email_entry.grab_focus();
+                    focus_watch();
                 }
                 AuthState::WaitEmailCode {
                     pattern, length, ..
@@ -943,7 +981,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
                     email_code_heading.set_label(&text);
                     email_code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
                     stack_for_watch.set_visible_child_name("email-code");
-                    email_code_entry.grab_focus();
+                    focus_watch();
                 }
                 AuthState::Unknown(name) => {
                     wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
@@ -974,6 +1012,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
     let Some(cancel) = cancel else {
         return AuthView {
             root: stack.upcast(),
+            focus: focus_page,
         };
     };
 
@@ -1016,5 +1055,6 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, cancel: Option<Cance
 
     AuthView {
         root: root.upcast(),
+        focus: focus_page,
     }
 }

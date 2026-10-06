@@ -887,6 +887,9 @@ fn media_page(
     // for a filter the user has already left unable to overwrite the one on
     // screen — the same rule `chat_edit`'s username check follows.
     let generation = Rc::new(Cell::new(0u64));
+    // The row to focus once the page in flight is drawn: "Load more" removes
+    // the row the user activated it from, and focus left there is lost.
+    let resume: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
 
     // Weak for the same reason as the members list: the chooser and the list
     // both own handlers that own this closure.
@@ -904,11 +907,14 @@ fn media_page(
         let shown = Rc::clone(&shown);
         let loading = Rc::clone(&loading);
         let generation = Rc::clone(&generation);
+        let resume = Rc::clone(&resume);
         move |restart: bool| {
             let (Some(list), Some(chooser)) = (list_weak.upgrade(), chooser_weak.upgrade()) else {
                 return;
             };
             if restart {
+                // A new filter keeps focus on the chooser that changed it.
+                resume.set(None);
                 generation.set(generation.get() + 1);
                 clear_list(&list);
                 rows.borrow_mut().clear();
@@ -930,6 +936,7 @@ fn media_page(
             let shown = Rc::clone(&shown);
             let loading = Rc::clone(&loading);
             let generation = Rc::clone(&generation);
+            let resume = Rc::clone(&resume);
             glib::spawn_future_local(async move {
                 let cursor = next.borrow().clone();
                 let result = session
@@ -969,6 +976,14 @@ fn media_page(
                             ));
                             rows.borrow_mut().push(PagedRow::More);
                         }
+                        if let Some(index) = resume.take() {
+                            let count = rows.borrow().len();
+                            if count > 0 {
+                                if let Some(row) = list.row_at_index(index.min(count - 1) as i32) {
+                                    row.grab_focus();
+                                }
+                            }
+                        }
                         let summary =
                             tg_summary::media_result_summary(filter, shown.get(), page.total_count);
                         status.set_label(&if capped && more {
@@ -997,6 +1012,7 @@ fn media_page(
     {
         let rows = Rc::clone(&rows);
         let load = Rc::clone(&load);
+        let resume = Rc::clone(&resume);
         // Weak: the window owns this page, which owns the list, which owns
         // this handler.
         let window = window.downgrade();
@@ -1019,7 +1035,10 @@ fn media_page(
                     }
                     on_open_message(message_id);
                 }
-                Some(Activation::More) => load(false),
+                Some(Activation::More) => {
+                    resume.set(Some(index));
+                    load(false);
+                }
                 _ => {}
             }
         });

@@ -253,7 +253,9 @@ fn load_more(inner: &Rc<Inner>) {
         inner.loading.set(false);
         return;
     };
-    remove_more_row(inner);
+    // The "Load more" row stays until the page is in hand: removed now, a
+    // failed request would leave nothing to retry with, and the row the user
+    // is standing on would vanish from under them while they wait.
     inner.status.set_label("Loading more results…");
     request_page(
         inner,
@@ -286,7 +288,9 @@ fn request_page(
             inner.loading.set(false);
             match result {
                 Ok(page) => {
-                    if !append {
+                    if append {
+                        remove_more_row(&inner);
+                    } else {
                         clear_rows(&inner);
                     }
                     let shown_before = inner

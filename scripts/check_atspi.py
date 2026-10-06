@@ -88,6 +88,28 @@ def find_fixture(timeout: float = 15.0):
     )
 
 
+def settle(root, timeout: float = 10.0) -> None:
+    """Waits for the fixture's start-up menu round trip to finish.
+
+    The fixture opens and dismisses the navigation menu once, 400 ms and
+    600 ms after it starts (`atspi_fixture.rs`), so the menu's states exist
+    to be checked. A walk that lands while the popover is open counts its
+    items as well and fails the node bound — the check passed or failed on
+    timing alone. Settled means: past the dismissal, nothing expanded, and
+    two walks a moment apart agree.
+    """
+    time.sleep(1.0)
+    deadline = time.monotonic() + timeout
+    previous = -1
+    while time.monotonic() < deadline:
+        nodes = list(walk(root))
+        expanded = any(state(node, Atspi.StateType.EXPANDED) for node in nodes)
+        if not expanded and len(nodes) == previous:
+            return
+        previous = len(nodes)
+        time.sleep(0.25)
+
+
 def state(node, value) -> bool:
     return node.get_state_set().contains(value)
 
@@ -297,7 +319,9 @@ def main() -> int:
     )
     try:
         Atspi.init()
-        assert_tree(find_fixture())
+        fixture_root = find_fixture()
+        settle(fixture_root)
+        assert_tree(fixture_root)
         return 0
     finally:
         fixture.terminate()

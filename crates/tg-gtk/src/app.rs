@@ -47,6 +47,9 @@ struct SessionUi {
     /// The navigation menu model, refilled whenever the account list changes.
     navigation_menu: gio::Menu,
     open_chat: Rc<dyn Fn(tg_core::types::ChatId)>,
+    /// Focuses the sign-in page's input, for a switch to an account that is
+    /// not signed in: its own watcher moves focus only while it is on screen.
+    focus_auth: Rc<dyn Fn()>,
     /// Split view's conversation window. Owned here because it is a second
     /// toplevel: a surface that is discarded or an application that is
     /// stopping has to take it with it, or it outlives its own widgets.
@@ -454,6 +457,10 @@ impl Shell {
                     &tg_summary::account_switch_announcement(&record, self.accounts.position(id)),
                 );
             }
+        } else if previous.is_some() {
+            // A surface showing the sign-in screen moved no focus while it was
+            // in the background, so it is placed here, on the page's input.
+            (view.focus_auth)();
         }
     }
 
@@ -1799,6 +1806,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         chats_list: chats.list.clone(),
         navigation_menu,
         open_chat: open_conversation,
+        focus_auth: Rc::clone(&auth_view.focus),
         conversation_window,
     }
 }

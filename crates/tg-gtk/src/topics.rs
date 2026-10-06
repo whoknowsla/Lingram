@@ -85,6 +85,22 @@ struct Controller {
     on_open: RefCell<Option<TopicHandler>>,
     on_close: RefCell<Option<CloseHandler>>,
     dialog_open: Cell<bool>,
+    /// Where the keyboard goes once the page in flight is drawn. `None`
+    /// leaves focus alone — a search typed into the entry must not be pulled
+    /// into the list after every keystroke's results.
+    resume: RefCell<Option<Resume>>,
+}
+
+/// Where focus continues after a load.
+enum Resume {
+    /// The top of the list: the forum was just opened.
+    First,
+    /// The first row the page added, where "Load more" was.
+    At(usize),
+    /// The topic the reader was on, wherever the reload put it; failing that,
+    /// the row that took its place. A reload — a new topic, or one updated
+    /// beyond the loaded page — must not throw the reader back to the top.
+    Topic { id: ForumTopicId, index: usize },
 }
 
 impl Topics {
@@ -193,6 +209,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         on_open: RefCell::new(None),
         on_close: RefCell::new(None),
         dialog_open: Cell::new(false),
+        resume: RefCell::new(None),
     });
 
     focus::ignore_horizontal_arrows(&list);
@@ -269,6 +286,7 @@ impl Controller {
         Self::subscribe(controller, chat_id);
         Self::update_new_button(controller);
         Self::reload(controller);
+        *controller.resume.borrow_mut() = Some(Resume::First);
     }
 
     fn close(controller: &Rc<Controller>) {
@@ -382,6 +400,20 @@ impl Controller {
     }
 
     fn reload(controller: &Rc<Controller>) {
+        // The rows are about to go. If the reader is on one, keep their place
+        // by topic, not by position; if they are elsewhere — typing a search,
+        // or in a topic's conversation — this reload is not theirs to follow.
+        if controller.resume.borrow().is_none() {
+            let focused = Self::focus_in_list(controller)
+                .then(|| Self::focused(controller))
+                .flatten();
+            if let Some((row, topic)) = focused {
+                *controller.resume.borrow_mut() = Some(Resume::Topic {
+                    id: topic.info.id,
+                    index: row.index().max(0) as usize,
+                });
+            }
+        }
         controller.offset.set(ForumTopicOffset::default());
         controller.exhausted.set(false);
         controller.total.set(0);
@@ -451,10 +483,6 @@ impl Controller {
                 .filter(|topic| topics::is_listed(topic, manages))
                 .collect();
             topics::sort(&mut topics);
-            // Where the first of this page lands, so focus can continue there
-            // rather than being thrown back to the top of the list.
-            let first_new = controller.rows.borrow().len() as i32;
-            let had_rows = first_new > 0;
             for topic in &topics {
                 append_row(&controller.list, &tg_summary::topic_row_label(topic));
                 controller.rows.borrow_mut().push(Some(topic.clone()));
@@ -480,22 +508,48 @@ impl Controller {
                 controller.rows.borrow_mut().push(None);
             }
             Self::set_summary(&controller);
-            // Continue where the reading was: the "Load more" row the user
-            // activated has just been removed, and an unconditional
-            // `focus_list` would send them back to the first topic after
-            // every page.
-            match had_rows
-                .then(|| controller.list.row_at_index(first_new))
-                .flatten()
-            {
-                Some(row) => {
-                    row.grab_focus();
-                }
-                None => {
-                    focus::focus_list(&controller.list);
-                }
-            }
+            Self::resume_focus(&controller);
         });
+    }
+
+    /// Whether the keyboard is on this list right now.
+    fn focus_in_list(controller: &Rc<Controller>) -> bool {
+        controller
+            .list
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| focus::is_within(&window, &[controller.list.clone().upcast()]))
+    }
+
+    /// Puts focus where the load that just landed was asked to leave it, and
+    /// nowhere otherwise. "Load more" removed the row it was activated from;
+    /// a reload removed every row.
+    fn resume_focus(controller: &Rc<Controller>) {
+        let Some(resume) = controller.resume.borrow_mut().take() else {
+            return;
+        };
+        let index = match resume {
+            Resume::First => 0,
+            Resume::At(index) => index,
+            Resume::Topic { id, index } => controller
+                .rows
+                .borrow()
+                .iter()
+                .position(|row| row.as_ref().is_some_and(|topic| topic.info.id == id))
+                .unwrap_or(index),
+        };
+        let count = controller.rows.borrow().len();
+        match controller
+            .list
+            .row_at_index(index.min(count.saturating_sub(1)) as i32)
+        {
+            Some(row) => {
+                row.grab_focus();
+            }
+            None => {
+                focus::focus_list(&controller.list);
+            }
+        }
     }
 
     fn set_summary(controller: &Rc<Controller>) {
@@ -540,7 +594,10 @@ impl Controller {
                     handler(controller.chat_id.get(), topic);
                 }
             }
-            None => Self::load(controller),
+            None => {
+                *controller.resume.borrow_mut() = Some(Resume::At(index));
+                Self::load(controller);
+            }
         }
     }
 
@@ -902,6 +959,24 @@ impl Controller {
                                     format!("Topic renamed to {text}")
                                 },
                             );
+                            // Focus follows the topic just saved: the dialog
+                            // was opened from the list, and the reload is
+                            // about to replace the row it came from.
+                            let id = created
+                                .as_ref()
+                                .map(|info| info.id)
+                                .or(existing.as_ref().map(|topic| topic.info.id));
+                            if let Some(id) = id {
+                                let index = controller
+                                    .rows
+                                    .borrow()
+                                    .iter()
+                                    .position(|row| {
+                                        row.as_ref().is_some_and(|topic| topic.info.id == id)
+                                    })
+                                    .unwrap_or(0);
+                                *controller.resume.borrow_mut() = Some(Resume::Topic { id, index });
+                            }
                             window.close();
                             Self::reload(&controller);
                         }
