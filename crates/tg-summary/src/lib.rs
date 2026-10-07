@@ -1497,6 +1497,123 @@ pub fn relative_time(unix: i64, now_unix: i64) -> String {
     }
 }
 
+/// The time printed beside a chat in the chat list, the way a messaging app
+/// prints it: the clock today, "Yesterday", the weekday within the week, then
+/// the date — without the year while it is this year's.
+///
+/// Visual only. The row's narration keeps `relative_time`, which is the same
+/// fact said in full; this is the short form that fits beside a title.
+pub fn chat_row_time(unix: i64, now_unix: i64) -> String {
+    if unix <= 0 {
+        return String::new();
+    }
+    let day = tg_core::history::local_day(unix);
+    let today = tg_core::history::local_day(now_unix);
+    match today - day {
+        0 => format_clock(unix),
+        1 => "Yesterday".to_owned(),
+        // Day 0 of the ordinal is 1 January 1970, a Thursday.
+        2..=6 => WEEKDAYS[(day + 3).rem_euclid(7) as usize].to_owned(),
+        _ => {
+            let Some(local) = tg_core::localtime::local_time(unix) else {
+                return String::new();
+            };
+            let this_year = tg_core::localtime::local_time(now_unix).map(|now| now.year);
+            let month = MONTHS
+                .get(local.month as usize - 1)
+                .map_or("", |name| &name[..3]);
+            if this_year == Some(local.year) {
+                format!("{} {month}", local.day)
+            } else {
+                format!("{} {month} {}", local.day, local.year)
+            }
+        }
+    }
+}
+
+/// The time inside a message bubble: only the clock, because the date
+/// separator above the message already says which day it is. An edited
+/// message says so in front of it.
+///
+/// Visual only; the narration says the time and the edit in full.
+pub fn bubble_time(date: i64, edited: bool) -> String {
+    if date <= 0 {
+        return String::new();
+    }
+    if edited {
+        format!("edited {}", format_clock(date))
+    } else {
+        format_clock(date)
+    }
+}
+
+/// The delivery mark after an outgoing message's time: one tick once the
+/// server has it, two once the other side has read it. Visual only — the
+/// narration says "seen" or "not seen".
+pub fn delivery_mark(seen: bool) -> &'static str {
+    if seen {
+        "✓✓"
+    } else {
+        "✓"
+    }
+}
+
+/// What precedes a chat row's preview, painted apart from the text so the
+/// eye finds whose message it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewPrefix {
+    /// An unsent draft, which takes the preview's place.
+    Draft,
+    /// The last message is this account's own.
+    You,
+    /// The last message is someone else's, in a group.
+    Sender(String),
+}
+
+impl PreviewPrefix {
+    pub fn label(&self) -> String {
+        match self {
+            PreviewPrefix::Draft => "Draft:".to_owned(),
+            PreviewPrefix::You => "You:".to_owned(),
+            PreviewPrefix::Sender(name) => format!("{name}:"),
+        }
+    }
+}
+
+/// The visual preview of a chat row, split into who and what.
+///
+/// Follows the narration's rule — a draft wins over the last message, and a
+/// secret chat never shows content — and the same facts decide the prefix
+/// that the narration words as "From you:" or "From {name}:".
+pub fn chat_row_preview_parts(
+    chat: &Chat,
+    facts: &ChatRowFacts,
+) -> (Option<PreviewPrefix>, String) {
+    if matches!(chat.kind, ChatKind::Secret { .. }) {
+        return (None, chat_row_preview(chat, facts));
+    }
+    if let Some(draft) = &chat.draft {
+        return (Some(PreviewPrefix::Draft), draft.text.text.clone());
+    }
+    let Some(last) = &chat.last_message else {
+        return (None, String::new());
+    };
+    let prefix = if last.is_service {
+        None
+    } else if facts.last_is_own && !facts.is_saved_messages {
+        Some(PreviewPrefix::You)
+    } else if !facts.last_sender_name.is_empty() {
+        Some(PreviewPrefix::Sender(tg_core::text::sanitize_spoken(
+            &facts.last_sender_name,
+        )))
+    } else {
+        None
+    };
+    (prefix, content_summary(&last.content))
+}
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 fn format_clock(unix: i64) -> String {
     let (h, m) = local_hm(unix);
     format!("{h:02}:{m:02}")
@@ -2787,6 +2904,77 @@ mod tests {
     }
 
     const NOW: i64 = 1_700_000_000;
+
+    /// The chat list's short time walks the same steps a phone does, and is
+    /// never longer than the date the narration would say.
+    #[test]
+    fn chat_row_time_shortens_with_distance() {
+        let today = tg_core::history::local_day(NOW);
+        let at = |days_ago: i64| tg_core::localtime::midday_of(today - days_ago);
+        assert_eq!(chat_row_time(0, NOW), "");
+        let clock = chat_row_time(at(0), NOW);
+        assert_eq!(clock.len(), 5, "{clock}");
+        assert_eq!(&clock[2..3], ":");
+        assert_eq!(chat_row_time(at(1), NOW), "Yesterday");
+        let weekday = chat_row_time(at(3), NOW);
+        assert!(WEEKDAYS.contains(&weekday.as_str()), "{weekday}");
+        // Day 19675 is 14 November 2023, a Tuesday.
+        let tuesday = tg_core::localtime::midday_of(19_675);
+        let two_days_on = tg_core::localtime::midday_of(19_677);
+        assert_eq!(chat_row_time(tuesday, two_days_on), "Tue");
+        let older = chat_row_time(at(40), NOW);
+        assert!(!older.contains("2023"), "same year omits it: {older}");
+        let last_year = chat_row_time(at(400), NOW);
+        assert!(last_year.ends_with("2022"), "{last_year}");
+    }
+
+    #[test]
+    fn bubble_time_is_the_clock_and_says_edited() {
+        assert_eq!(bubble_time(0, false), "");
+        let plain = bubble_time(NOW, false);
+        assert_eq!(plain.len(), 5);
+        assert_eq!(bubble_time(NOW, true), format!("edited {plain}"));
+        assert_eq!(delivery_mark(false), "✓");
+        assert_eq!(delivery_mark(true), "✓✓");
+    }
+
+    /// The visual prefix is decided by the same facts as the narration's
+    /// "From you:" / "From {name}:", and a draft still wins.
+    #[test]
+    fn preview_parts_follow_the_narrations_rule() {
+        let mut row = chat("Team");
+        let mut facts = ChatRowFacts::default();
+        assert_eq!(
+            chat_row_preview_parts(&row, &facts),
+            (None, "hello there".to_owned())
+        );
+        facts.last_is_own = true;
+        assert_eq!(
+            chat_row_preview_parts(&row, &facts).0,
+            Some(PreviewPrefix::You)
+        );
+        facts.last_is_own = false;
+        facts.last_sender_name = "Ada".into();
+        let (prefix, _) = chat_row_preview_parts(&row, &facts);
+        assert_eq!(
+            prefix.as_ref().map(PreviewPrefix::label),
+            Some("Ada:".to_owned())
+        );
+        row.draft = Some(Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("unsent"),
+        });
+        assert_eq!(
+            chat_row_preview_parts(&row, &facts),
+            (Some(PreviewPrefix::Draft), "unsent".to_owned())
+        );
+        // Saved Messages is all the user's own; "You:" would say nothing.
+        row.draft = None;
+        facts.last_sender_name.clear();
+        facts.last_is_own = true;
+        facts.is_saved_messages = true;
+        assert_eq!(chat_row_preview_parts(&row, &facts).0, None);
+    }
 
     /// Every counted phrase now comes from one helper, so the singular of
     /// each is pinned here: "3 mentions" read as "3 mention" is the kind of

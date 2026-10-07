@@ -7,6 +7,7 @@
 pub mod account;
 pub mod accounts;
 pub mod actions;
+pub mod appearance;
 pub mod block;
 pub mod call;
 pub mod chat_admin;
