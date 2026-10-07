@@ -2500,6 +2500,24 @@ a control that already existed at one point and was bypassed at a sibling.
      and would have filed a fresh key over the unreadable one had the
      database still been unencrypted.
 
+123. **A wrong phone number is corrected, not abandoned.** TDLib takes
+     `setAuthenticationPhoneNumber` at the phone step and, with no query
+     pending, at every step after one — code, email address, email code,
+     two-step password, registration (`td_api.tl`;
+     `AuthState::can_change_phone_number`). Each of those pages has **Change
+     phone number**, described with the number in use (TDLib's
+     `authenticationCodeInfo.phone_number` on the code page, what was typed
+     elsewhere), after Unigram's "Edit number" (`AuthorizationCodeViewModel`).
+     It only shows the phone page again, with the number still in the field
+     and focus on it; TDLib stays at the step it was on, so **Back without
+     changing the number** returns there. While the number is being
+     corrected the state watcher leaves the phone page up; sending a number
+     clears that *before* the request, because TDLib's next step can arrive
+     before its answer and must be shown, and a refused number puts it back.
+     Escape is unchanged: it still cancels adding an account. Verified on the
+     test data centre through AT-SPI — code page, back, back again, and a
+     different number reaching a fresh code page.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on

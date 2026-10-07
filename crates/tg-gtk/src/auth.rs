@@ -276,6 +276,32 @@ pub fn build(
     reg_box.append(&last_entry);
     let (reg_page, reg_button) = page("Create your account", &reg_box, "Register");
 
+    // -- A wrong number -----------------------------------------------------
+    // Every step after the phone number can go back to it: TDLib takes a new
+    // number from any of them (`AuthState::can_change_phone_number`). Going
+    // back only shows the phone page again — TDLib stays at the step it was
+    // on until the new number is sent — so it can be undone.
+    let editing_number = Rc::new(Cell::new(false));
+    let change_number_buttons: Vec<gtk::Button> = [
+        &code_page.root,
+        &email_page.root,
+        &email_code_page.root,
+        &password_page.root,
+        &reg_page.root,
+    ]
+    .into_iter()
+    .map(|page_root| {
+        let button = gtk::Button::with_label("Change phone number");
+        page_root.append(&button);
+        button
+    })
+    .collect();
+    let keep_number_button = gtk::Button::builder()
+        .label("Back without changing the number")
+        .visible(false)
+        .build();
+    phone_page.root.append(&keep_number_button);
+
     // -- Progress / terminal states ---------------------------------------
     let wait_label = gtk::Label::builder()
         .label("Connecting to Telegram…")
@@ -398,6 +424,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = phone_error_label)]
         phone_page.error,
+        #[strong]
+        editing_number,
         move || {
             let text = phone_entry.text().trim().to_owned();
             if text.is_empty() {
@@ -407,6 +435,10 @@ pub fn build(
             let entry = phone_entry.clone();
             let error_label = phone_error_label.clone();
             let announcer = announcer.clone();
+            // Cleared before the request, because TDLib's next step can
+            // arrive before its answer, and has to be shown when it does.
+            let was_editing = editing_number.replace(false);
+            let editing_number = Rc::clone(&editing_number);
             entry.set_sensitive(false);
             glib::spawn_future_local(async move {
                 let result = session.submit_phone(&text).await;
@@ -414,6 +446,8 @@ pub fn build(
                 match result {
                     Ok(()) => error_label.set_label(""),
                     Err(e) => {
+                        // Still on the phone page, still correcting.
+                        editing_number.set(was_editing);
                         report_error(&e, &error_label, &announcer);
                         entry.grab_focus();
                     }
@@ -936,123 +970,176 @@ pub fn build(
     let wait_label_watch = wait_label.clone();
     let database_for_watch = session.database_state();
     let focus_watch = Rc::clone(&focus_page);
-    glib::spawn_future_local(async move {
-        loop {
-            let state = auth_rx.borrow_and_update().clone();
-            match &state {
-                AuthState::WaitPhoneNumber => {
-                    qr_choice_button.set_sensitive(true);
-                    stack_for_watch.set_visible_child_name("phone");
-                    focus_watch();
+    let change_buttons_for_route = change_number_buttons.clone();
+    let keep_button_for_route = keep_number_button.clone();
+    let phone_entry_for_route = phone_entry.clone();
+    let route: Rc<dyn Fn(&AuthState)> = Rc::new(move |state| {
+        keep_button_for_route.set_visible(false);
+        if state.can_change_phone_number() {
+            // The number this sign-in is for, so a typo is heard before the
+            // code is waited for: TDLib's copy where it gives one, otherwise
+            // what was typed.
+            let number = match state {
+                AuthState::WaitCode(info) if !info.phone_number.is_empty() => {
+                    info.phone_number.clone()
                 }
-                AuthState::WaitCode(info) => {
-                    let via = info.via;
-                    let text = if info.length > 0 {
-                        format!("Enter the {}-digit code sent via {via}", info.length)
+                _ => phone_entry_for_route.text().trim().to_owned(),
+            };
+            let description = tg_summary::change_phone_number_description(&number);
+            for button in &change_buttons_for_route {
+                button.update_property(&[gtk::accessible::Property::Description(&description)]);
+            }
+        }
+        match state {
+            AuthState::WaitPhoneNumber => {
+                qr_choice_button.set_sensitive(true);
+                stack_for_watch.set_visible_child_name("phone");
+                focus_watch();
+            }
+            AuthState::WaitCode(info) => {
+                let via = info.via;
+                let text = if info.length > 0 {
+                    format!("Enter the {}-digit code sent via {via}", info.length)
+                } else {
+                    format!("Enter the code sent via {via}")
+                };
+                code_heading.set_label(&text);
+                code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
+                stack_for_watch.set_visible_child_name("code");
+                focus_watch();
+            }
+            AuthState::WaitPassword {
+                hint,
+                has_recovery_email_address,
+                recovery_pattern,
+            } => {
+                if hint.is_empty() {
+                    password_heading.set_label("Enter your two-step verification password");
+                } else {
+                    password_heading.set_label(&format!("Enter your password (hint: {hint})"));
+                }
+                forgot_password_button.set_visible(*has_recovery_email_address);
+                if recovery_step.get() == 1 {
+                    let text = if recovery_pattern.is_empty() {
+                        "Enter the recovery code".to_owned()
                     } else {
-                        format!("Enter the code sent via {via}")
+                        format!("Enter the recovery code sent to {recovery_pattern}")
                     };
-                    code_heading.set_label(&text);
-                    code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
-                    stack_for_watch.set_visible_child_name("code");
+                    recovery_heading.set_label(&text);
+                    stack_for_watch.set_visible_child_name("recovery-code");
                     focus_watch();
-                }
-                AuthState::WaitPassword {
-                    hint,
-                    has_recovery_email_address,
-                    recovery_pattern,
-                } => {
-                    if hint.is_empty() {
-                        password_heading.set_label("Enter your two-step verification password");
-                    } else {
-                        password_heading.set_label(&format!("Enter your password (hint: {hint})"));
-                    }
-                    forgot_password_button.set_visible(*has_recovery_email_address);
-                    if recovery_step.get() == 1 {
-                        let text = if recovery_pattern.is_empty() {
-                            "Enter the recovery code".to_owned()
-                        } else {
-                            format!("Enter the recovery code sent to {recovery_pattern}")
-                        };
-                        recovery_heading.set_label(&text);
-                        stack_for_watch.set_visible_child_name("recovery-code");
-                        focus_watch();
-                    } else if recovery_step.get() == 2 {
-                        stack_for_watch.set_visible_child_name("reset-password");
-                        focus_watch();
-                    } else {
-                        stack_for_watch.set_visible_child_name("password");
-                        focus_watch();
-                    }
-                }
-                AuthState::WaitRegistration => {
-                    stack_for_watch.set_visible_child_name("register");
+                } else if recovery_step.get() == 2 {
+                    stack_for_watch.set_visible_child_name("reset-password");
                     focus_watch();
-                }
-                AuthState::WaitOtherDeviceConfirmation { link } => {
-                    qr_link.set_text(link);
-                    match QrCode::new(link.as_bytes()) {
-                        Ok(code) => {
-                            *qr_code.borrow_mut() = Some(code);
-                            qr_page.error.set_label("");
-                            qr_area.queue_draw();
-                        }
-                        Err(_) => {
-                            *qr_code.borrow_mut() = None;
-                            qr_page.error.set_label(
-                                "The QR code could not be drawn. Copy the sign-in link instead.",
-                            );
-                        }
-                    }
-                    let first_show = stack_for_watch.visible_child_name().as_deref() != Some("qr");
-                    stack_for_watch.set_visible_child_name("qr");
-                    if first_show {
-                        focus_watch();
-                    }
-                }
-                AuthState::WaitEmailAddress { .. } => {
-                    stack_for_watch.set_visible_child_name("email");
+                } else {
+                    stack_for_watch.set_visible_child_name("password");
                     focus_watch();
-                }
-                AuthState::WaitEmailCode {
-                    pattern, length, ..
-                } => {
-                    let text = match (*length > 0, pattern.is_empty()) {
-                        (true, false) => {
-                            format!("Enter the {length}-digit code sent to {pattern}")
-                        }
-                        (true, true) => format!("Enter the {length}-digit email code"),
-                        (false, false) => format!("Enter the code sent to {pattern}"),
-                        (false, true) => "Enter the email code".to_owned(),
-                    };
-                    email_code_heading.set_label(&text);
-                    email_code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
-                    stack_for_watch.set_visible_child_name("email-code");
-                    focus_watch();
-                }
-                AuthState::Unknown(name) => {
-                    wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
-                    stack_for_watch.set_visible_child_name("wait");
-                }
-                // A refused database keeps its own page: TDLib stays here
-                // until it opens.
-                AuthState::WaitTdlibParameters
-                    if matches!(*database_for_watch.borrow(), DatabaseState::Refused(_)) => {}
-                AuthState::WaitTdlibParameters
-                | AuthState::LoggingOut
-                | AuthState::Closing
-                | AuthState::Closed => {
-                    wait_label_watch.set_label("Connecting to Telegram…");
-                    stack_for_watch.set_visible_child_name("wait");
-                }
-                AuthState::Ready => {
-                    recovery_step.set(0);
-                    *recovery_code.borrow_mut() = Zeroizing::new(String::new());
                 }
             }
-            if auth_rx.changed().await.is_err() {
-                break;
+            AuthState::WaitRegistration => {
+                stack_for_watch.set_visible_child_name("register");
+                focus_watch();
             }
+            AuthState::WaitOtherDeviceConfirmation { link } => {
+                qr_link.set_text(link);
+                match QrCode::new(link.as_bytes()) {
+                    Ok(code) => {
+                        *qr_code.borrow_mut() = Some(code);
+                        qr_page.error.set_label("");
+                        qr_area.queue_draw();
+                    }
+                    Err(_) => {
+                        *qr_code.borrow_mut() = None;
+                        qr_page.error.set_label(
+                            "The QR code could not be drawn. Copy the sign-in link instead.",
+                        );
+                    }
+                }
+                let first_show = stack_for_watch.visible_child_name().as_deref() != Some("qr");
+                stack_for_watch.set_visible_child_name("qr");
+                if first_show {
+                    focus_watch();
+                }
+            }
+            AuthState::WaitEmailAddress { .. } => {
+                stack_for_watch.set_visible_child_name("email");
+                focus_watch();
+            }
+            AuthState::WaitEmailCode {
+                pattern, length, ..
+            } => {
+                let text = match (*length > 0, pattern.is_empty()) {
+                    (true, false) => {
+                        format!("Enter the {length}-digit code sent to {pattern}")
+                    }
+                    (true, true) => format!("Enter the {length}-digit email code"),
+                    (false, false) => format!("Enter the code sent to {pattern}"),
+                    (false, true) => "Enter the email code".to_owned(),
+                };
+                email_code_heading.set_label(&text);
+                email_code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
+                stack_for_watch.set_visible_child_name("email-code");
+                focus_watch();
+            }
+            AuthState::Unknown(name) => {
+                wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
+                stack_for_watch.set_visible_child_name("wait");
+            }
+            // A refused database keeps its own page: TDLib stays here
+            // until it opens.
+            AuthState::WaitTdlibParameters
+                if matches!(*database_for_watch.borrow(), DatabaseState::Refused(_)) => {}
+            AuthState::WaitTdlibParameters
+            | AuthState::LoggingOut
+            | AuthState::Closing
+            | AuthState::Closed => {
+                wait_label_watch.set_label("Connecting to Telegram…");
+                stack_for_watch.set_visible_child_name("wait");
+            }
+            AuthState::Ready => {
+                recovery_step.set(0);
+                *recovery_code.borrow_mut() = Zeroizing::new(String::new());
+            }
+        }
+    });
+    {
+        let route = Rc::clone(&route);
+        let editing_number = Rc::clone(&editing_number);
+        glib::spawn_future_local(async move {
+            loop {
+                let state = auth_rx.borrow_and_update().clone();
+                // While the number is being corrected, the step it left
+                // stays behind the phone page until a new number is sent.
+                if !(editing_number.get() && state.can_change_phone_number()) {
+                    editing_number.set(false);
+                    route(&state);
+                }
+                if auth_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    for button in &change_number_buttons {
+        let stack = stack.clone();
+        let editing_number = Rc::clone(&editing_number);
+        let keep_number_button = keep_number_button.clone();
+        let phone_error = phone_page.error.clone();
+        let focus_page = Rc::clone(&focus_page);
+        button.connect_clicked(move |_| {
+            editing_number.set(true);
+            phone_error.set_label("");
+            keep_number_button.set_visible(true);
+            stack.set_visible_child_name("phone");
+            focus_page();
+        });
+    }
+    keep_number_button.connect_clicked({
+        let session = Arc::clone(&session);
+        let editing_number = Rc::clone(&editing_number);
+        move |_| {
+            editing_number.set(false);
+            route(&session.auth_state().borrow().clone());
         }
     });
 

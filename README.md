@@ -51,6 +51,11 @@ Phone-number sign-in is the default authentication path. The phone page also
 offers **Sign in with QR code** as a secondary choice. TDLib-driven email-code
 steps and two-step-password recovery are supported when Telegram requires
 them; QR links are refreshed in place and remain selectable and copyable.
+Every step after the phone number — the code, email, two-step password and
+registration — has **Change phone number**, whose description names the
+number in use, so a typo can be heard and fixed: it returns to the phone page
+with the number still there to correct, and **Back without changing the
+number** returns to the step you left.
 
 Each account's message database is encrypted with a key kept in your password
 store (GNOME Keyring, KWallet). If Lingram cannot open it — the store is not

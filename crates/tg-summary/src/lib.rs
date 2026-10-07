@@ -1806,6 +1806,17 @@ pub fn storage_unprotected_announcement(reason: &str) -> String {
     )
 }
 
+/// The sign-in steps' Change phone number button: which number this sign-in
+/// is for, so a typo is heard before a code is waited for in vain.
+pub fn change_phone_number_description(number: &str) -> String {
+    let number = number.trim();
+    if number.is_empty() {
+        "Goes back to the phone number, to sign in with a different one".to_owned()
+    } else {
+        format!("Signing in with {number}. Goes back to the phone number to change it")
+    }
+}
+
 /// Why this account's message database cannot be opened — the sign-in
 /// screen's message in place of "Connecting to Telegram…", spoken once and
 /// carried by its Try again button. Each refusal names its own cause.
@@ -2540,6 +2551,18 @@ mod database_refusal_tests {
         for sentence in [missing, wrong, failed] {
             assert!(sentence.starts_with("This account's message database cannot be opened: "));
         }
+    }
+
+    #[test]
+    fn changing_the_number_names_the_one_in_use() {
+        assert_eq!(
+            change_phone_number_description(" +15550001234 "),
+            "Signing in with +15550001234. Goes back to the phone number to change it"
+        );
+        assert_eq!(
+            change_phone_number_description(""),
+            "Goes back to the phone number, to sign in with a different one"
+        );
     }
 
     #[test]

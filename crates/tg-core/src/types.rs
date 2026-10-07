@@ -162,9 +162,30 @@ pub struct CodeInfo {
     pub length: i64,
     /// Human description of the delivery channel ("Telegram", "SMS"…).
     pub via: &'static str,
+    /// The number the code was sent to, as TDLib has it — what the user
+    /// checks for a typo before going back to change it.
+    pub phone_number: String,
 }
 
 impl AuthState {
+    /// Whether the sign-in can go back from here to a different phone
+    /// number. TDLib takes `setAuthenticationPhoneNumber` at the phone-number
+    /// step and, with no query pending, at every step that follows one —
+    /// the code, the email address and its code, the two-step password and
+    /// registration — so a wrong number is corrected rather than abandoned.
+    /// (TDLib's `authorizationStateWaitPremiumPurchase` is not modelled.)
+    pub fn can_change_phone_number(&self) -> bool {
+        matches!(
+            self,
+            AuthState::WaitPhoneNumber
+                | AuthState::WaitCode(_)
+                | AuthState::WaitEmailAddress { .. }
+                | AuthState::WaitEmailCode { .. }
+                | AuthState::WaitPassword { .. }
+                | AuthState::WaitRegistration
+        )
+    }
+
     pub fn parse(state: &Value) -> AuthState {
         match state["@type"].as_str().unwrap_or("") {
             "authorizationStateWaitTdlibParameters" => AuthState::WaitTdlibParameters,
@@ -187,6 +208,10 @@ impl AuthState {
                 AuthState::WaitCode(CodeInfo {
                     length: ty["length"].as_i64().unwrap_or(0),
                     via,
+                    phone_number: state["code_info"]["phone_number"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
                 })
             }
             "authorizationStateWaitOtherDeviceConfirmation" => {
@@ -3221,6 +3246,7 @@ mod tests {
         let v = serde_json::json!({
             "@type": "authorizationStateWaitCode",
             "code_info": {
+                "phone_number": "+15550001234",
                 "type": {"@type": "authenticationCodeTypeTelegramMessage", "length": 5}
             }
         });
@@ -3228,9 +3254,45 @@ mod tests {
             AuthState::parse(&v),
             AuthState::WaitCode(CodeInfo {
                 length: 5,
-                via: "Telegram"
+                via: "Telegram",
+                phone_number: "+15550001234".to_owned(),
             })
         );
+    }
+
+    /// TDLib's list for `setAuthenticationPhoneNumber`: the phone step and
+    /// every step after one. Not the QR wait, which never had a number, and
+    /// nothing once signed in or closing.
+    #[test]
+    fn a_new_number_is_taken_wherever_tdlib_takes_one() {
+        let password = AuthState::WaitPassword {
+            hint: String::new(),
+            has_recovery_email_address: false,
+            recovery_pattern: String::new(),
+        };
+        let code = AuthState::WaitCode(CodeInfo {
+            length: 5,
+            via: "SMS",
+            phone_number: String::new(),
+        });
+        for state in [
+            AuthState::WaitPhoneNumber,
+            code,
+            password,
+            AuthState::WaitRegistration,
+        ] {
+            assert!(state.can_change_phone_number(), "{state:?}");
+        }
+        for state in [
+            AuthState::WaitTdlibParameters,
+            AuthState::WaitOtherDeviceConfirmation {
+                link: String::new(),
+            },
+            AuthState::Ready,
+            AuthState::Closing,
+        ] {
+            assert!(!state.can_change_phone_number(), "{state:?}");
+        }
     }
 
     #[test]
