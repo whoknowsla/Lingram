@@ -15,6 +15,13 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let row = category(
         "Appearance",
         "Theme, message text size, and where conversations open",
+    )
+    .with_icon(
+        &[
+            "applications-graphics-symbolic",
+            "preferences-desktop-appearance-symbolic",
+        ],
+        2,
     );
     let settings = ctx.prefs.get();
 
@@ -92,7 +99,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let row = category(
         "Accessibility and behaviour",
         "How much is spoken, which key sends, voice message speed, read receipts",
-    );
+    )
+    .with_icon(&["preferences-desktop-accessibility-symbolic"], 5);
     let settings = ctx.prefs.get();
 
     let verbosity_labels: Vec<&str> = Verbosity::ALL.iter().map(|v| v.label()).collect();
@@ -188,7 +196,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
 }
 
 pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
-    let row = category("About", concat!("Lingram ", env!("CARGO_PKG_VERSION")));
+    let row = category("About", concat!("Lingram ", env!("CARGO_PKG_VERSION")))
+        .with_icon(&["help-about-symbolic"], 4);
     row.add_row(&action_row(
         "Lingram",
         concat!(

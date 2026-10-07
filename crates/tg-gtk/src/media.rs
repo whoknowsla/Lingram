@@ -1895,18 +1895,41 @@ fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {
         PlayerState::Idle => "Finished",
     };
     let accessible = format!("{action}{noun}");
-    if let Some(label) = button.child().and_downcast::<gtk::Label>() {
-        label.set_label(action);
+    let icon = match state {
+        PlayerState::Playing => "media-playback-pause-symbolic",
+        PlayerState::Paused | PlayerState::Idle => "media-playback-start-symbolic",
+    };
+    // The visual is a picture and the word beside it; both are paint, and
+    // the button's name is set below either way.
+    let mut child = button.child().and_then(|visual| visual.first_child());
+    while let Some(widget) = child {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            label.set_label(action);
+        } else if let Some(image) = widget.downcast_ref::<gtk::Image>() {
+            image.set_icon_name(crate::style::icon_name(&[icon]));
+        }
+        child = widget.next_sibling();
     }
     button.update_property(&[gtk::accessible::Property::Label(&accessible)]);
 }
 
 fn player_play_button(noun: &str) -> gtk::Button {
-    let visual = gtk::Label::builder()
-        .label("Pause")
+    // Decoration all the way down: the button's name is set explicitly.
+    let visual = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::Center)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
-    let button = gtk::Button::builder().child(&visual).build();
+    if let Some(image) = crate::style::decorative_icon(&["media-playback-pause-symbolic"], 16) {
+        visual.append(&image);
+    }
+    visual.append(&crate::style::visual_label("Pause", &[]));
+    let button = gtk::Button::builder()
+        .child(&visual)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .build();
     update_play_button(&button, PlayerState::Playing, noun);
     // Only the audio window has a speed control.
     button.update_property(&[gtk::accessible::Property::Description(

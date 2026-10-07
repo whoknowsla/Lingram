@@ -2518,6 +2518,72 @@ a control that already existed at one point and was bypassed at a sibling.
      test data centre through AT-SPI — code page, back, back again, and a
      different number reaching a fresh code page.
 
+124. **The look is paint over an unchanged tree.** Lingram now looks like a
+     messaging app to a sighted reader — Telegram-coloured avatars with
+     initials, messages as bubbles on a tinted wall (one's own on the right in
+     the accent colour, ticks for delivered and read), date, unread and
+     service pills, icon buttons for attach, emoji, record, search and calls,
+     a sign-in card under a drawn mark, icon tiles on the Settings categories
+     — and none of it changes what a screen reader finds or where Tab goes.
+     The rules that keep it so:
+     - **Decoration is Presentation, and a decorative container is too.**
+       `crates/tg-gtk/src/style.rs` builds every avatar, icon, tile and mark
+       with the Presentation role. Where a row's whole child is decoration —
+       the chat row, the message bubble, the selection wrapper, the Settings
+       category row, the play button's picture-and-word, the sign-in brand —
+       the *container* is Presentation as well. GTK then drops the subtree,
+       which is what those rows want: the row's narration is its only node,
+       not a nest of unnamed panels (six per chat row, before). This is the
+       one sanctioned exception to "never Presentation on a container", and
+       it holds only for containers with nothing focusable or named inside.
+       `scripts/check_atspi.py` asserts it: seven decorated rows, built by
+       the real builders (`chat_list::row_content`,
+       `chat_view::accessibility_fixture_history`,
+       `settings::categories_fixture`), must have no child nodes at all.
+     - **Pictures never replace names.** A button that shows an icon instead
+       of words has its name set explicitly first (`style::set_button_icon`),
+       and keeps its words when the icon theme lacks the icon. Every name is
+       the same string as before. Tooltips are paint only: `style::Tooltip`
+       answers `query-tooltip` itself and ignores keyboard-mode queries,
+       because `gtk_widget_set_tooltip_text` feeds the accessible
+       description — observed on GTK 4.22 through AT-SPI, a tooltip becomes
+       the description of a control that has none (an explicit one still
+       wins), which is speech the control did not have.
+     - **Colours follow the desktop.** The stylesheet uses libadwaita's named
+       colours, so light, dark, high contrast and the accent all follow the
+       system; the few that must differ by mode (bubble fills, sender-name
+       colours, the wall) come from a palette reloaded on the style manager's
+       `dark` and `high-contrast` signals. High contrast adds a real edge to
+       every bubble, field and card and removes all dimming. Sender names are
+       tested to reach 4.5:1 against their bubble in both modes. Focus rings
+       are never removed: a focused message gets a ring round its bubble in
+       addition to the row's own, and the accent-filled selected chat row
+       draws its ring in the accent's foreground so it does not vanish.
+     - **Colour is Telegram's.** `tg_core::appearance` gives a peer TDLib's
+       default accent colour, `id % 7` counted from the user, basic-group or
+       channel id (td `AccentColorId`), so an avatar here is the colour it is
+       on the person's phone. Photos are not shown: a chat list of pictures
+       would mean downloading and decoding every visible chat's picture, and
+       the header's prefetch is the only download that policy allows today.
+     - **The text size works again.** The Appearance "Message text size"
+       rule was `listbox row { … }`, but GTK 4 names a list box's node
+       `list`, so it matched nothing and the preference never changed
+       anything. It now names what the preference promises, by style class:
+       the message history, the chat lists and the reaction/bot list under
+       the history. Everything in the stylesheet that touches text is
+       relative, so it scales bubbles, badges and times with it.
+     - **A day ordinal names its own date everywhere.** `midday_of` was UTC
+       noon, which from UTC+12 eastwards is already the next local day, so
+       date separators — narration included — said a day late there. It is
+       now local noon (UTC noon less the local offset).
+     - **Visual-only facts stay facts the narration already says.** The chat
+       row's short time, muted icon, online dot, unread, mention and reaction
+       badges and the preview's "You:" / "Draft:" / sender prefix are all
+       already in its narration (`tg_summary::chat_row_preview_parts` decides
+       the prefix from the same facts as "From you:"); the bubble's clock,
+       "edited" and ticks are in the message's. Nothing is shown that is not
+       said.
+
 ## What TgCalls (the Rust crate) would and would not have given this client
 
 `~/git/tgcalls` was evaluated as a replacement calling backend and rejected on
@@ -2635,9 +2701,10 @@ history parsing ever shows up somewhere that matters.
 - Settings Unigram has and this deliberately does not:
   - **Passcode / passkeys** — Unigram's are Windows Hello-backed. A local app
     lock needs a vetted KDF dependency and a lock-screen surface; not started.
-  - **Themes and backgrounds** — this client renders text rows, not bubbles on
-    a wallpaper, so `setBackground` would change nothing visible. Light/dark
-    and text size are under Appearance.
+  - **Themes and backgrounds** — messages are bubbles on a tinted wall drawn
+    from the desktop's accent (invariant 124), not on a server wallpaper, so
+    `setBackground` and Telegram's chat themes are not offered. Light/dark and
+    text size are under Appearance.
   - **Power saving** — Unigram's setting throttles animations and autoplay;
     neither exists here.
   - Chat folders can be created and deleted but not edited, and the chat list

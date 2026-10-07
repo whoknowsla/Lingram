@@ -5,6 +5,17 @@ A keyboard-first, screen-reader-first Telegram client for Linux
 from an in-depth analysis of [Unigram](https://github.com/UnigramDev/Unigram)
 — its TDLib usage patterns, not its Windows implementation.
 
+## How it looks
+
+For a sighted reader Lingram looks like a messaging app: colour avatars with
+initials, messages as bubbles on a tinted background (your own on the right,
+with ticks once delivered and read), date and service pills, icon buttons
+for attaching, emoji, recording, searching and calling, and a sign-in card.
+It follows the desktop's light or dark style, its accent colour and its
+high-contrast setting. All of it is paint: every name, role, focus stop and
+key is exactly what it is without it, and the accessibility check in CI
+proves the new pictures never reach the screen reader.
+
 ## Building
 
 Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, GStreamer ≥ 1.20,

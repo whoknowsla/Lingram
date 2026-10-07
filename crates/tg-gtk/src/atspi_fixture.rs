@@ -8,7 +8,10 @@ use adw::prelude::*;
 
 use gtk::gio;
 
-use crate::{focus, media, payment};
+use tg_core::localtime::now_unix;
+use tg_core::types::{Chat, ChatKind, FormattedText, Message, MessageContent, SendingState};
+
+use crate::{focus, media, payment, style};
 
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
@@ -19,6 +22,7 @@ pub fn run() -> glib::ExitCode {
 }
 
 fn build(app: &adw::Application) {
+    style::install();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Lingram Accessibility Fixture")
@@ -53,11 +57,7 @@ fn build(app: &adw::Application) {
         ],
         true,
     );
-    let navigation = gtk::MenuButton::builder()
-        .label("Navigation menu")
-        .menu_model(&navigation_menu)
-        .build();
-    navigation.update_property(&[gtk::accessible::Property::Label("Navigation menu")]);
+    let navigation = crate::app::navigation_button(&navigation_menu);
     // Opened and shut once, on purpose. `GtkMenuButton` builds its popover
     // lazily, so the button carries no expandable state until the menu has
     // been used — which means a fixture that never opens it cannot catch the
@@ -72,10 +72,14 @@ fn build(app: &adw::Application) {
             });
         });
     }
-    let search = gtk::Entry::builder().placeholder_text("Search").build();
+    let search = gtk::Entry::builder()
+        .placeholder_text("Search")
+        .css_classes(["sidebar-search"])
+        .build();
     search.update_property(&[gtk::accessible::Property::Label("Search chats")]);
     let chats = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["navigation-sidebar", "chat-list"])
         .build();
     chats.update_property(&[
         gtk::accessible::Property::Label("Chat list"),
@@ -83,10 +87,42 @@ fn build(app: &adw::Application) {
             "Use Up and Down to move between chats. Tab leaves the list",
         ),
     ]);
-    chats.append(&named_row(
+    // The visual half comes from the real chat-list row builder, so the
+    // avatar, badges and icons it adds are checked to stay out of the tree.
+    let now = now_unix();
+    let alice = fixture_chat(
+        5,
+        ChatKind::Private { user_id: 5 },
+        "Alice",
+        "Hello from the accessibility fixture",
+        2,
+    );
+    let alice_facts = tg_summary::ChatRowFacts {
+        is_online: true,
+        ..Default::default()
+    };
+    chats.append(&chat_row(
         "Alice, Online, Hello from the accessibility fixture, 2 unread",
+        &crate::chat_list::row_content(&alice, &alice_facts, now),
     ));
-    chats.append(&named_row("Study Group, 12 members, 3 online"));
+    let mut group = fixture_chat(
+        -1_000_000_000_042,
+        ChatKind::Supergroup { is_channel: false },
+        "Study Group",
+        "See you at six",
+        0,
+    );
+    group.supergroup_id = 42;
+    group.is_muted = true;
+    group.is_marked_as_unread = true;
+    let group_facts = tg_summary::ChatRowFacts {
+        last_sender_name: "Grace".to_owned(),
+        ..Default::default()
+    };
+    chats.append(&chat_row(
+        "Study Group, 12 members, 3 online",
+        &crate::chat_list::row_content(&group, &group_facts, now),
+    ));
     sidebar.append(&navigation);
     sidebar.append(&search);
     sidebar.append(&chats);
@@ -94,10 +130,24 @@ fn build(app: &adw::Application) {
 
     let conversation = gtk::Box::new(gtk::Orientation::Vertical, 8);
     conversation.set_hexpand(true);
+    conversation.add_css_class("conversation");
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let profile = named_button("Profile photo", "Alice profile photo");
+    header.add_css_class("conversation-header");
+    let profile = gtk::Button::builder()
+        .child(&style::avatar(
+            "Alice",
+            40,
+            tg_core::appearance::peer_color(5),
+        ))
+        .css_classes(["flat", "avatar-button"])
+        .build();
+    profile.update_property(&[gtk::accessible::Property::Label("Alice profile photo")]);
     let title = named_button("Alice", "Alice, Online");
-    let message_search = gtk::Button::with_label("Search messages");
+    title.set_hexpand(true);
+    title.add_css_class("flat");
+    title.add_css_class("title-button");
+    let message_search = gtk::Button::builder().css_classes(["flat"]).build();
+    style::icon_button(&message_search, &["system-search-symbolic"], "Search");
     message_search.update_property(&[
         gtk::accessible::Property::Label("Search messages"),
         gtk::accessible::Property::Description("Keyboard shortcut Ctrl+F"),
@@ -109,6 +159,7 @@ fn build(app: &adw::Application) {
 
     let history = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["history"])
         .build();
     history.update_property(&[
         gtk::accessible::Property::Label("Message history"),
@@ -116,21 +167,17 @@ fn build(app: &adw::Application) {
             "Use Up and Down to read messages. Tab leaves the history",
         ),
     ]);
-    history.append(&separator_row("Today"));
-    history.append(&named_row("Alice, 10:15, This is a short message"));
-    history.append(&separator_row("Unread messages"));
-    history.append(&named_row(
-        "You, 10:16, A long message can be opened in the read-only message text dialog",
-    ));
-    history.append(&named_row_with_description(
-        "News Channel, 10:17, Release notes, Leave a comment",
+    crate::chat_view::accessibility_fixture_history(
+        &history,
         "Press C to open this post's comments. Menu or Shift F10 also lists Open comments.",
-    ));
+    );
     let history_scroller = gtk::ScrolledWindow::builder()
         .child(&history)
         .focusable(false)
         .vexpand(true)
+        .min_content_height(260)
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .css_classes(["history-view"])
         .build();
     conversation.append(&history_scroller);
 
@@ -141,6 +188,7 @@ fn build(app: &adw::Application) {
         .build();
     let poll = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     poll.update_property(&[
         gtk::accessible::Property::Label("Poll answers"),
@@ -180,16 +228,15 @@ fn build(app: &adw::Application) {
     conversation.append(&media::accessibility_fixture());
 
     let composer_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let attach = gtk::Button::with_label("Attach");
+    composer_bar.add_css_class("composer");
+    let attach = gtk::Button::builder().css_classes(["flat"]).build();
+    style::icon_button(&attach, &["mail-attachment-symbolic"], "Attach");
     attach.update_property(&[
         gtk::accessible::Property::Label("Attach"),
         gtk::accessible::Property::HasPopup(true),
     ]);
-    let emoji_visual = gtk::Label::builder()
-        .label("Emoji")
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    let emoji = gtk::Button::builder().child(&emoji_visual).build();
+    let emoji = gtk::Button::builder().css_classes(["flat"]).build();
+    style::icon_button(&emoji, &["face-smile-symbolic"], "Emoji");
     emoji.update_property(&[
         gtk::accessible::Property::Label("Emoji picker"),
         gtk::accessible::Property::Description(
@@ -203,10 +250,25 @@ fn build(app: &adw::Application) {
         gtk::accessible::Property::Description("Type a message"),
         gtk::accessible::Property::MultiLine(true),
     ]);
-    composer.set_hexpand(true);
+    let composer_field = gtk::Frame::builder()
+        .child(&composer)
+        .hexpand(true)
+        .css_classes(["composer-field"])
+        .build();
+    let record = gtk::Button::builder()
+        .css_classes(["suggested-action"])
+        .valign(gtk::Align::Center)
+        .build();
+    style::icon_button(
+        &record,
+        &["audio-input-microphone-symbolic"],
+        "Record voice message",
+    );
+    record.update_property(&[gtk::accessible::Property::Label("Record voice message")]);
     composer_bar.append(&attach);
     composer_bar.append(&emoji);
-    composer_bar.append(&composer);
+    composer_bar.append(&composer_field);
+    composer_bar.append(&record);
     conversation.append(&composer_bar);
     root.append(&sidebar);
     root.append(&conversation);
@@ -223,6 +285,7 @@ fn build(app: &adw::Application) {
     };
     let shortcut_pages = gtk::Box::new(gtk::Orientation::Vertical, 8);
     shortcut_pages.set_size_request(320, -1);
+    shortcut_pages.append(&crate::settings::categories_fixture());
     for open in [None, Some(tg_core::shortcuts::Category::History)] {
         let view = crate::settings::shortcuts_fixture(&shortcuts_env, open);
         view.set_vexpand(true);
@@ -281,24 +344,63 @@ fn build(app: &adw::Application) {
     search.grab_focus();
 }
 
-fn named_row(name: &str) -> gtk::ListBoxRow {
-    named_row_with_description(name, "")
+/// A chat-list row as the real list builds it: the narration as its one
+/// accessible name, and the real row's picture as its child.
+fn chat_row(name: &str, content: &gtk::Box) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.update_property(&[gtk::accessible::Property::Label(name)]);
+    row.set_child(Some(content));
+    row
 }
 
-fn named_row_with_description(name: &str, description: &str) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.update_property(&[
-        gtk::accessible::Property::Label(name),
-        gtk::accessible::Property::Description(description),
-    ]);
-    let visual = gtk::Label::builder()
-        .label(name)
-        .wrap(true)
-        .xalign(0.0)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    row.set_child(Some(&visual));
-    row
+fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64) -> Chat {
+    Chat {
+        id,
+        kind,
+        supergroup_id: 0,
+        basic_group_id: 0,
+        title: title.to_owned(),
+        photo: None,
+        permissions: Default::default(),
+        positions: Vec::new(),
+        last_message: Some(Message {
+            id: 1,
+            chat_id: id,
+            sender_user_id: Some(7),
+            sender_chat_id: None,
+            date: now_unix() - 600,
+            edit_date: 0,
+            is_outgoing: false,
+            is_channel_post: false,
+            is_pinned: false,
+            topic: None,
+            reply_info: None,
+            reply_to: None,
+            sending_state: SendingState::Sent,
+            content: MessageContent::Text(FormattedText::plain(last)),
+            is_service: false,
+            content_type: "messageText".into(),
+            forward_origin: None,
+            reactions: Vec::new(),
+            reply_markup: Default::default(),
+        }),
+        draft: None,
+        unread_count: unread,
+        unread_mention_count: 0,
+        unread_reaction_count: 0,
+        last_read_inbox_message_id: 0,
+        last_read_outbox_message_id: 0,
+        is_marked_as_unread: false,
+        is_muted: false,
+        online_member_count: 0,
+        message_auto_delete_time: 0,
+        can_be_deleted_only_for_self: false,
+        can_be_deleted_for_all_users: false,
+        video_chat: None,
+        block_list: None,
+        can_be_reported: false,
+        view_as_topics: false,
+    }
 }
 
 fn named_button(visible: &str, name: &str) -> gtk::Button {
@@ -310,21 +412,6 @@ fn named_button(visible: &str, name: &str) -> gtk::Button {
         .build();
     button.set_child(Some(&visual));
     button
-}
-
-fn separator_row(name: &str) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::builder()
-        .activatable(false)
-        .selectable(false)
-        .accessible_role(gtk::AccessibleRole::Separator)
-        .build();
-    row.update_property(&[gtk::accessible::Property::Label(name)]);
-    let visual = gtk::Label::builder()
-        .label(name)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    row.set_child(Some(&visual));
-    row
 }
 
 fn poll_row(name: &str, checked: bool) -> gtk::ListBoxRow {

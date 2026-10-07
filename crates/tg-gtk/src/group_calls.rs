@@ -1623,6 +1623,7 @@ impl CallWindow {
 
         let participants = gtk::ListBox::new();
         participants.set_selection_mode(gtk::SelectionMode::Single);
+        participants.add_css_class("card-list");
         let keymap = coordinator
             .upgrade()
             .map(|coordinator| coordinator.inner.prefs.keymap())
@@ -1669,8 +1670,9 @@ impl CallWindow {
             .visible(false)
             .build();
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
+        actions.add_css_class("call-actions");
         actions.append(&mute);
         actions.append(&share);
         actions.append(&invite);
@@ -1697,6 +1699,7 @@ impl CallWindow {
         }
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.add_css_class("call");
         content.set_margin_top(18);
         content.set_margin_bottom(18);
         content.set_margin_start(18);

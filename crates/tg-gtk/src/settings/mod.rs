@@ -167,7 +167,7 @@ pub fn build(
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&list_column)
+        .child(&clamped(&list_column))
         .vexpand(true)
         .build();
     let root_page = adw::NavigationPage::builder()
@@ -253,6 +253,8 @@ pub(crate) struct Category {
     tag: String,
     title: String,
     subtitle: String,
+    /// The tile beside the title: icon candidates and a peer colour.
+    icon: Option<(&'static [&'static str], usize)>,
     group: adw::PreferencesGroup,
     /// Loads the category's server state; run each time the page opens.
     load: Rc<RefCell<Option<Loader>>>,
@@ -261,17 +263,34 @@ pub(crate) struct Category {
 /// A category's "read this back from the server" closure.
 type Loader = Rc<dyn Fn()>;
 
+/// A settings column at a readable width on a wide window. `adw::Clamp` is a
+/// plain container; it adds no stop and no name.
+fn clamped(child: &impl IsA<gtk::Widget>) -> adw::Clamp {
+    adw::Clamp::builder()
+        .maximum_size(720)
+        .tightening_threshold(560)
+        .child(child)
+        .build()
+}
+
 pub(crate) fn category(title: &str, subtitle: &str) -> Category {
     Category {
         tag: title.to_ascii_lowercase().replace(' ', "-"),
         title: title.to_owned(),
         subtitle: subtitle.to_owned(),
+        icon: None,
         group: adw::PreferencesGroup::new(),
         load: Rc::new(RefCell::new(None)),
     }
 }
 
 impl Category {
+    /// Gives the category's row a coloured icon tile. Paint only.
+    pub fn with_icon(mut self, icons: &'static [&'static str], color: usize) -> Self {
+        self.icon = Some((icons, color));
+        self
+    }
+
     pub fn add_row(&self, row: &impl IsA<gtk::Widget>) {
         self.group.add(row);
     }
@@ -291,27 +310,46 @@ impl Category {
         let title = gtk::Label::builder()
             .label(&self.title)
             .xalign(0.0)
+            .css_classes(["category-title"])
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
         let subtitle = gtk::Label::builder()
             .label(&self.subtitle)
             .xalign(0.0)
             .wrap(true)
-            .css_classes(["dim-label", "caption"])
+            .css_classes(["category-subtitle"])
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
 
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_margin_top(10);
-        text.set_margin_bottom(10);
-        text.set_margin_start(12);
-        text.set_margin_end(12);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
         text.append(&title);
         text.append(&subtitle);
 
+        // Decoration all the way down, so Presentation on the container
+        // too: the row's sentence is the only node under it.
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .css_classes(["category-row"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        if let Some(tile) = self
+            .icon
+            .and_then(|(icons, color)| crate::style::icon_tile(icons, color))
+        {
+            content.append(&tile);
+        }
+        content.append(&text);
+        if let Some(chevron) = crate::style::decorative_icon(&["go-next-symbolic"], 16) {
+            chevron.add_css_class("dim-label");
+            content.append(&chevron);
+        }
+
         let row = gtk::ListBoxRow::builder()
             .activatable(true)
-            .child(&text)
+            .child(&content)
             .build();
         row.update_property(&[
             gtk::accessible::Property::Label(&format!("{}. {}", self.title, self.subtitle)),
@@ -333,7 +371,7 @@ impl Category {
         // and an unnamed scroll pane before them is a Tab that says nothing.
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&column)
+            .child(&clamped(&column))
             .focusable(false)
             .vexpand(true)
             .build();
@@ -611,4 +649,33 @@ pub(crate) fn shortcuts_fixture(
         view.push_by_tag(&shortcuts::page_tag(open));
     }
     view
+}
+
+/// Two rows of the Settings category list as the accessibility fixture shows
+/// them, built by the real row builder: each must be one node whose name is
+/// its sentence, with the icon tile and labels nowhere in the tree.
+pub(crate) fn categories_fixture() -> gtk::ListBox {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.update_property(&[gtk::accessible::Property::Label("Settings categories")]);
+    for row in [
+        category("Account", "Your name, username, bio and phone number")
+            .with_icon(&["avatar-default-symbolic"], 5),
+        category(
+            "Appearance",
+            "Theme, message text size, and where conversations open",
+        )
+        .with_icon(
+            &[
+                "applications-graphics-symbolic",
+                "preferences-desktop-appearance-symbolic",
+            ],
+            2,
+        ),
+    ] {
+        list.append(&row.entry_row());
+    }
+    list
 }

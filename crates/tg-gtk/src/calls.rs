@@ -924,6 +924,7 @@ impl Coordinator {
             let window = CallWindow::new(
                 &self.inner.application,
                 &title,
+                tg_core::appearance::peer_color(user_id),
                 is_video,
                 &inventory,
                 &settings.audio_input,
@@ -1303,6 +1304,8 @@ fn selected_device(
 
 struct CallWindow {
     window: adw::ApplicationWindow,
+    /// The person's avatar, over their name on a voice call. Decoration.
+    avatar: adw::Avatar,
     person: gtk::Label,
     call_type: gtk::Label,
     status: gtk::Label,
@@ -1328,6 +1331,7 @@ impl CallWindow {
     fn new(
         application: &adw::Application,
         title: &str,
+        color: usize,
         is_video: bool,
         inventory: &DeviceInventory,
         microphone: &DevicePreference,
@@ -1404,7 +1408,7 @@ impl CallWindow {
 
         let accept = gtk::Button::builder()
             .label("Accept")
-            .css_classes(["suggested-action"])
+            .css_classes(["suggested-action", "call-accept"])
             .build();
         let keymap = keymap_of(&coordinator);
         let hint = |command| tg_summary::shortcut_hint(&keymap, command);
@@ -1435,8 +1439,9 @@ impl CallWindow {
             .css_classes(["destructive-action"])
             .visible(false)
             .build();
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::Center);
+        actions.add_css_class("call-actions");
         actions.append(&accept);
         actions.append(&decline);
         actions.append(&mute);
@@ -1465,11 +1470,20 @@ impl CallWindow {
             devices.append(&choice.row);
         }
 
+        // The person's avatar over their name on a voice call; a video call
+        // has the picture itself. Decoration: the heading names them.
+        let avatar = crate::style::avatar(title, 96, color);
+        avatar.set_halign(gtk::Align::Center);
+        avatar.set_margin_top(12);
+        avatar.set_visible(!is_video);
+
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.add_css_class("call");
         content.set_margin_top(18);
         content.set_margin_bottom(18);
         content.set_margin_start(18);
         content.set_margin_end(18);
+        content.append(&avatar);
         content.append(&person);
         content.append(&call_type);
         content.append(&status);
@@ -1575,6 +1589,7 @@ impl CallWindow {
 
         Self {
             window,
+            avatar,
             person,
             call_type,
             status,
@@ -1615,6 +1630,12 @@ impl CallWindow {
 
     fn set_identity(&self, user_id: UserId, is_video: bool, session: &Session) {
         let title = user_name(session, user_id).unwrap_or_else(|| "Telegram user".into());
+        crate::style::set_avatar(
+            &self.avatar,
+            &title,
+            tg_core::appearance::peer_color(user_id),
+        );
+        self.avatar.set_visible(!is_video);
         self.person.set_label(&title);
         self.call_type
             .set_label(if is_video { "Video call" } else { "Voice call" });

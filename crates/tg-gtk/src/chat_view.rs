@@ -46,7 +46,7 @@ use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem, MenuLine};
 use crate::sounds::{Effect, Sounds};
 use crate::voice::{Player, PlayerState, Recorder};
-use crate::{attach, emoji, focus, forward, media, menu, payment, poll};
+use crate::{attach, emoji, focus, forward, media, menu, payment, poll, style};
 
 /// Edge threshold for triggering older/newer loads (Unigram's base 800 px).
 const LOAD_THRESHOLD_PX: f64 = 800.0;
@@ -79,6 +79,8 @@ struct Inner {
     window: gtk::Window,
 
     profile_button: gtk::Button,
+    /// The header's picture: the open chat's initials on its colour.
+    profile_avatar: adw::Avatar,
     voice_call_button: gtk::Button,
     video_call_button: gtk::Button,
     video_chat_button: gtk::Button,
@@ -132,6 +134,8 @@ struct Inner {
     emoji_button: gtk::Button,
     emoji_picker: RefCell<Option<Rc<emoji::Picker>>>,
     record_button: gtk::Button,
+    /// The record button's mouse tooltip, which follows its name.
+    record_tooltip: style::Tooltip,
     /// Shown in place of the composer, explaining why it is gone.
     restricted_label: gtk::Label,
     /// Replaces the composer when a linked discussion requires membership
@@ -263,16 +267,59 @@ enum RowRenderState {
     Message(MessageRenderState),
 }
 
+/// Everything a message row shows, so a row is rebuilt only when something on
+/// it changed. Only `narration` and `checked` reach assistive technology; the
+/// rest is the bubble's paint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MessageRenderState {
     sender_name: String,
+    /// The peer colour of the sender's name (`tg_core::appearance`).
+    sender_color: usize,
     reply_line: Option<String>,
     body: String,
-    footer: String,
+    /// A small picture of the content's kind, before a media summary.
+    content_icon: Option<&'static [&'static str]>,
+    time: String,
+    delivery: Delivery,
     comments: Option<String>,
-    footer_align_end: bool,
+    outgoing: bool,
+    /// A service event ("joined the group"): a centred pill, not a bubble.
+    service: bool,
+    /// Not the first of a run from one sender, so the bubble sits close to
+    /// the one above it.
+    continued: bool,
     checked: Option<bool>,
     narration: String,
+}
+
+/// What a message's footer says after its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Delivery {
+    /// Incoming, or a channel post: nothing to say.
+    None,
+    Sending,
+    /// On the server, not yet read by the other side: one tick.
+    Sent,
+    /// Read by the other side: two ticks.
+    Seen,
+    /// Failed, with the words that say how to retry.
+    Failed(String),
+}
+
+/// The kind of picture a media summary gets in its bubble.
+fn content_icon(content: &MessageContent) -> Option<&'static [&'static str]> {
+    Some(match content {
+        MessageContent::Photo { .. } => &["image-x-generic-symbolic"],
+        MessageContent::Video { .. }
+        | MessageContent::Animation { .. }
+        | MessageContent::VideoNote { .. } => &["video-x-generic-symbolic"],
+        MessageContent::Audio { .. } => &["audio-x-generic-symbolic"],
+        MessageContent::VoiceNote { .. } => &["audio-input-microphone-symbolic"],
+        MessageContent::Document { .. } => &["x-office-document-symbolic"],
+        MessageContent::Sticker { .. } => &["face-smile-symbolic"],
+        MessageContent::Poll(_) => &["view-list-bullet-symbolic"],
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -375,13 +422,13 @@ pub fn build(
     // name → call actions (when available) → Search → message history.
     // Therefore Shift+Tab from history reaches Search first, then the optional
     // call actions, name and picture.
-    let profile_visual = gtk::Label::builder()
-        .label("Profile picture")
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
+    // The picture is the chat's avatar; the button's name and description
+    // say what it does, exactly as they did when it showed words.
+    let profile_avatar = style::avatar("", 40, 0);
     let profile_button = gtk::Button::builder()
-        .child(&profile_visual)
-        .css_classes(["flat"])
+        .child(&profile_avatar)
+        .css_classes(["flat", "avatar-button"])
+        .valign(gtk::Align::Center)
         .build();
     profile_button.update_property(&[
         gtk::accessible::Property::Label("Profile picture"),
@@ -391,6 +438,7 @@ pub fn build(
     ]);
     let title_visual = gtk::Label::builder()
         .label("No conversation open")
+        .xalign(0.0)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(["title-4"])
@@ -398,9 +446,10 @@ pub fn build(
         .build();
     let title_status_visual = gtk::Label::builder()
         .label("")
+        .xalign(0.0)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
-        .css_classes(["dim-label"])
+        .css_classes(["chat-subtitle"])
         .accessible_role(gtk::AccessibleRole::Presentation)
         .visible(false)
         .build();
@@ -411,35 +460,38 @@ pub fn build(
         .child(&title_content)
         .hexpand(true)
         .halign(gtk::Align::Fill)
-        .css_classes(["flat"])
+        .css_classes(["flat", "title-button"])
         .build();
     title_button.update_property(&[gtk::accessible::Property::Description(
         "Opens chat information",
     )]);
-    let search_visual = gtk::Label::builder()
-        .label("Search")
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
     let search_button = gtk::Button::builder()
-        .child(&search_visual)
         .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .build();
+    style::icon_button(
+        &search_button,
+        &["system-search-symbolic", "edit-find-symbolic"],
+        "Search",
+    );
     search_button.update_property(&[
         gtk::accessible::Property::Label("Search messages"),
         gtk::accessible::Property::Description("Searches only within the current conversation"),
     ]);
     let voice_call_button = gtk::Button::builder()
-        .label("Voice call")
         .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .visible(false)
         .build();
+    style::icon_button(&voice_call_button, &["call-start-symbolic"], "Voice call");
     // Its description names the changeable key (`describe_shortcuts`).
     voice_call_button.update_property(&[gtk::accessible::Property::Label("Start voice call")]);
     let video_call_button = gtk::Button::builder()
-        .label("Video call")
         .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .visible(false)
         .build();
+    style::icon_button(&video_call_button, &["camera-video-symbolic"], "Video call");
     video_call_button.update_property(&[gtk::accessible::Property::Label("Start video call")]);
     // A group's call control. Its label carries the whole state, because the
     // same button starts, joins or returns to a call depending on what TDLib
@@ -447,14 +499,12 @@ pub fn build(
     let video_chat_button = gtk::Button::builder()
         .label("Video chat")
         .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .visible(false)
         .build();
 
     let conversation_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    conversation_header.set_margin_top(6);
-    conversation_header.set_margin_bottom(6);
-    conversation_header.set_margin_start(6);
-    conversation_header.set_margin_end(6);
+    conversation_header.add_css_class("conversation-header");
     conversation_header.append(&profile_button);
     conversation_header.append(&title_button);
     conversation_header.append(&voice_call_button);
@@ -467,13 +517,12 @@ pub fn build(
         .xalign(0.0)
         .wrap(true)
         .visible(false)
-        .margin_start(8)
-        .margin_end(8)
-        .css_classes(["dim-label"])
+        .css_classes(["discussion-source"])
         .build();
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["history"])
         .build();
     // Every description that names a changeable key is written from the
     // keymap, here and again whenever the user changes a shortcut
@@ -488,6 +537,7 @@ pub fn build(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&list)
         .vexpand(true)
+        .css_classes(["history-view"])
         .build();
 
     let empty_discussion_label = gtk::Label::builder()
@@ -495,14 +545,13 @@ pub fn build(
         .xalign(0.0)
         .wrap(true)
         .visible(false)
-        .margin_start(8)
-        .margin_end(8)
-        .css_classes(["dim-label"])
+        .css_classes(["dim-label", "empty-note"])
         .build();
     empty_discussion_label.set_accessible_role(gtk::AccessibleRole::Status);
 
     let reaction_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["inline-list"])
         .build();
     reaction_list.update_property(&[
         gtk::accessible::Property::Label("Reactions to focused message"),
@@ -524,6 +573,7 @@ pub fn build(
 
     let bot_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["inline-list"])
         .build();
     bot_list.update_property(&[
         gtk::accessible::Property::Label(tg_summary::bot_items_region_label()),
@@ -543,9 +593,10 @@ pub fn build(
 
     let header_label = gtk::Label::builder()
         .label("")
-        .halign(gtk::Align::Start)
+        .halign(gtk::Align::Fill)
+        .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::End)
-        .css_classes(["dim-label"])
+        .css_classes(["composer-context"])
         .build();
     header_label.set_accessible_role(gtk::AccessibleRole::Status);
     let header_revealer = gtk::Revealer::builder()
@@ -572,15 +623,17 @@ pub fn build(
     let composer_frame = gtk::Frame::builder()
         .child(&composer_view)
         .hexpand(true)
+        .css_classes(["composer-field"])
         .build();
 
     // Tab from the message text reaches this button, because it is the next
     // focusable widget after the composer — no interception needed, only the
     // right order in the box.
     let record_button = gtk::Button::builder()
-        .label("Record voice message")
         .valign(gtk::Align::Center)
+        .css_classes(["suggested-action"])
         .build();
+    let record_tooltip = style::icon_button(&record_button, RECORD_ICONS, "Record voice message");
     record_button.update_property(&[
         gtk::accessible::Property::Label("Record voice message"),
         gtk::accessible::Property::Description(&tg_summary::record_button_description(&keymap)),
@@ -589,23 +642,21 @@ pub fn build(
     // First in the box, so the natural forward order begins Attach → Emoji.
     // Reverse hops are explicit because Attach may be absent.
     let attach_button = gtk::Button::builder()
-        .label("Attach")
         .valign(gtk::Align::Center)
+        .css_classes(["flat"])
         .build();
+    style::icon_button(&attach_button, &["mail-attachment-symbolic"], "Attach");
     attach_button.update_property(&[
         gtk::accessible::Property::Label("Attach"),
         gtk::accessible::Property::Description(&tg_summary::attach_button_description(&keymap)),
         gtk::accessible::Property::HasPopup(true),
     ]);
 
-    let emoji_visual = gtk::Label::builder()
-        .label("Emoji")
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
     let emoji_button = gtk::Button::builder()
-        .child(&emoji_visual)
         .valign(gtk::Align::Center)
+        .css_classes(["flat"])
         .build();
+    style::icon_button(&emoji_button, &["face-smile-symbolic"], "Emoji");
     emoji_button.update_property(&[
         gtk::accessible::Property::Label("Emoji picker"),
         gtk::accessible::Property::Description(&tg_summary::emoji_button_description(&keymap)),
@@ -635,6 +686,7 @@ pub fn build(
     command_popup.update_property(&[gtk::accessible::Property::Label("Composer suggestions")]);
 
     let composer_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    composer_box.add_css_class("composer");
     composer_box.append(&attach_button);
     composer_box.append(&emoji_button);
     composer_box.append(&composer_frame);
@@ -648,28 +700,27 @@ pub fn build(
         .xalign(0.0)
         .wrap(true)
         .visible(false)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(8)
-        .margin_end(8)
-        .css_classes(["dim-label"])
+        .css_classes(["composer-note"])
         .build();
     restricted_label.set_accessible_role(gtk::AccessibleRole::Status);
     let discussion_join_button = gtk::Button::builder()
         .label("Join discussion")
-        .halign(gtk::Align::Start)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action", "composer-alternative"])
         .visible(false)
         .build();
     let unblock_button = gtk::Button::builder()
         .label("Unblock user")
-        .halign(gtk::Align::Start)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "composer-alternative"])
         .visible(false)
         .build();
 
     // NOTE: containers must keep their default role — the Presentation role
     // removes their entire subtree from the accessibility tree, not just the
     // node itself. It is used below only on decorative leaf labels.
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.add_css_class("conversation");
     root.append(&conversation_header);
     root.append(&discussion_source_label);
     root.append(&scroller);
@@ -688,6 +739,7 @@ pub fn build(
         sounds: Sounds::new(prefs, audio),
         window: window.clone(),
         profile_button: profile_button.clone(),
+        profile_avatar: profile_avatar.clone(),
         voice_call_button: voice_call_button.clone(),
         video_call_button: video_call_button.clone(),
         video_chat_button: video_chat_button.clone(),
@@ -723,6 +775,7 @@ pub fn build(
         emoji_button: emoji_button.clone(),
         emoji_picker: RefCell::new(None),
         record_button: record_button.clone(),
+        record_tooltip,
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
         unblock_button: unblock_button.clone(),
@@ -1163,6 +1216,7 @@ fn close_view(inner: &Rc<Inner>) {
     inner.title_visual.set_label("No conversation open");
     inner.title_status_visual.set_label("");
     inner.title_status_visual.set_visible(false);
+    style::set_avatar(&inner.profile_avatar, "", 0);
     inner
         .title_button
         .update_property(&[gtk::accessible::Property::Label("No conversation open")]);
@@ -1298,6 +1352,11 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
         inner.title_visual.set_label(&title);
         inner.title_status_visual.set_label(&status);
         inner.title_status_visual.set_visible(true);
+        style::set_avatar(
+            &inner.profile_avatar,
+            &group_title,
+            tg_core::appearance::chat_color(chat),
+        );
         inner.title_button.update_property(&[
             gtk::accessible::Property::Label(&format!("{title}, {status}")),
             gtk::accessible::Property::Description(&description),
@@ -1312,6 +1371,20 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
         return;
     }
     let title = display_title(inner, chat);
+    let my_id = inner.session.store.my_id();
+    if chat
+        .kind
+        .peer_user_id()
+        .is_some_and(|user_id| user_id != 0 && user_id == my_id)
+    {
+        style::set_saved_avatar(&inner.profile_avatar);
+    } else {
+        style::set_avatar(
+            &inner.profile_avatar,
+            &title,
+            tg_core::appearance::chat_color(chat),
+        );
+    }
     if let Some(photo) = &chat.photo {
         // Unigram starts only the current header's small avatar at priority 1.
         // It does not bulk-download profile pictures or their full-size files.
@@ -2395,24 +2468,28 @@ fn row_render_state(
                 }
             });
             let body = tg_summary::content_summary(&msg.content);
-            let mut footer = tg_summary::relative_time(msg.date, now);
-            if msg.edit_date > 0 {
-                footer.push_str(" · edited");
-            }
-            match &msg.sending_state {
-                SendingState::Pending => footer.push_str(" · sending…"),
+            let time = tg_summary::bubble_time(msg.date, msg.edit_date > 0);
+            let delivery = match &msg.sending_state {
+                SendingState::Pending => Delivery::Sending,
                 SendingState::Failed { .. } => {
-                    footer.push_str(&tg_summary::failed_send_footer(&inner.prefs.keymap()))
+                    Delivery::Failed(tg_summary::failed_send_footer(&inner.prefs.keymap()))
                 }
                 SendingState::Sent if msg.is_outgoing && !msg.is_channel_post => {
-                    footer.push_str(if facts.is_read_by_recipient {
-                        " · seen"
+                    if facts.is_read_by_recipient {
+                        Delivery::Seen
                     } else {
-                        " · not seen"
-                    });
+                        Delivery::Sent
+                    }
                 }
-                SendingState::Sent => {}
-            }
+                SendingState::Sent => Delivery::None,
+            };
+            let sender_color = msg
+                .sender_user_id
+                .map(tg_core::appearance::peer_color)
+                .or(msg
+                    .sender_chat_id
+                    .map(tg_core::appearance::peer_color_of_chat_id))
+                .unwrap_or(0);
             let checked = {
                 let selection = inner.selection.borrow();
                 selection.is_active().then(|| selection.contains(msg.id))
@@ -2424,11 +2501,16 @@ fn row_render_state(
             let narration = tg_summary::message_row_label(msg, &facts, now);
             RowRenderState::Message(MessageRenderState {
                 sender_name: facts.sender_name,
+                sender_color,
                 reply_line,
                 body,
-                footer,
+                content_icon: content_icon(&msg.content),
+                time,
+                delivery,
                 comments,
-                footer_align_end: msg.is_outgoing,
+                outgoing: msg.is_outgoing,
+                service: msg.is_service || matches!(msg.content, MessageContent::Service(_)),
+                continued: !entry.is_first,
                 checked,
                 narration,
             })
@@ -2604,142 +2686,310 @@ fn populate_row(
     state: &RowRenderState,
 ) {
     match (row, state) {
-        (Row::DateSeparator(_), RowRenderState::Date(text)) => {
-            let label = gtk::Label::builder()
-                .label(text)
-                .css_classes(["dim-label", "caption-heading"])
-                .margin_top(8)
-                .margin_bottom(4)
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            widget_row.set_child(Some(&label));
-            widget_row.set_activatable(false);
-            widget_row.update_property(&[gtk::accessible::Property::Label(text)]);
-        }
-        (Row::UnreadDivider, RowRenderState::Unread) => {
-            let label = gtk::Label::builder()
-                .label("Unread messages")
-                .css_classes(["dim-label"])
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            widget_row.set_child(Some(&label));
-            widget_row.set_activatable(false);
-            widget_row.update_property(&[gtk::accessible::Property::Label("Unread messages")]);
-        }
-        (Row::Message(_), RowRenderState::Message(state)) => {
-            // The row is ONE accessible item (its label is the narration);
-            // every label inside is presentation-only so Orca never reads the
-            // visual text a second time.
-            let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            vbox.set_margin_top(4);
-            vbox.set_margin_bottom(4);
-            vbox.set_margin_start(8);
-            vbox.set_margin_end(8);
-
-            if !state.sender_name.is_empty() {
-                let sender = gtk::Label::builder()
-                    .label(&state.sender_name)
-                    .halign(gtk::Align::Start)
-                    .css_classes(["caption-heading"])
-                    .accessible_role(gtk::AccessibleRole::Presentation)
-                    .build();
-                vbox.append(&sender);
-            }
-            if let Some(reply_line) = &state.reply_line {
-                let reply = gtk::Label::builder()
-                    .label(reply_line)
-                    .halign(gtk::Align::Start)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .css_classes(["dim-label", "caption"])
-                    .accessible_role(gtk::AccessibleRole::Presentation)
-                    .build();
-                vbox.append(&reply);
-            }
-            let body = gtk::Label::builder()
-                .label(&state.body)
-                .halign(gtk::Align::Start)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .xalign(0.0)
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            vbox.append(&body);
-
-            let footer_label = gtk::Label::builder()
-                .label(&state.footer)
-                .halign(if state.footer_align_end {
-                    gtk::Align::End
-                } else {
-                    gtk::Align::Start
-                })
-                .css_classes(["dim-label", "caption"])
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            vbox.append(&footer_label);
-
-            if let Some(comments) = &state.comments {
-                // Mouse users get the familiar comments target, while the
-                // row remains the sole accessible/focusable node. Keyboard
-                // users press C or choose Open comments from its actions.
-                let comments_label = gtk::Label::builder()
-                    .label(comments)
-                    .halign(gtk::Align::Start)
-                    .css_classes(["link", "caption-heading"])
-                    .accessible_role(gtk::AccessibleRole::Presentation)
-                    .build();
-                if let Row::Message(entry) = row {
-                    let message = entry.message.clone();
-                    let click = gtk::GestureClick::new();
-                    click.set_propagation_phase(gtk::PropagationPhase::Capture);
-                    click.connect_pressed(clone!(
-                        #[strong]
-                        inner,
-                        move |gesture, _, _, _| {
-                            gesture.set_state(gtk::EventSequenceState::Claimed);
-                            open_comments(&inner, &message);
-                        }
-                    ));
-                    comments_label.add_controller(click);
-                }
-                vbox.append(&comments_label);
-            }
-
-            if let Some(checked) = state.checked {
-                // Visual affordance only — the row itself carries the check
-                // box semantics, so the button must stay out of the focus
-                // chain and out of the accessibility tree.
-                let check = gtk::CheckButton::builder()
-                    .active(checked)
-                    .can_focus(false)
-                    .can_target(false)
-                    .valign(gtk::Align::Start)
-                    .accessible_role(gtk::AccessibleRole::Presentation)
-                    .build();
-                let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                hbox.append(&check);
-                vbox.set_hexpand(true);
-                hbox.append(&vbox);
-                widget_row.set_child(Some(&hbox));
-                widget_row.update_state(&[gtk::accessible::State::Checked(if checked {
-                    gtk::AccessibleTristate::True
-                } else {
-                    gtk::AccessibleTristate::False
-                })]);
-            } else {
-                widget_row.set_child(Some(&vbox));
-            }
-            widget_row.set_activatable(true);
+        (Row::DateSeparator(_), RowRenderState::Date(text)) => render_date_row(widget_row, text),
+        (Row::UnreadDivider, RowRenderState::Unread) => render_unread_row(widget_row),
+        (Row::Message(entry), RowRenderState::Message(state)) => {
             let description = if state.comments.is_some() {
                 tg_summary::comments_hint(&inner.prefs.keymap())
             } else {
                 String::new()
             };
-            widget_row.update_property(&[
-                gtk::accessible::Property::Label(&state.narration),
-                gtk::accessible::Property::Description(&description),
-            ]);
+            if let Some(comments_label) = render_message_row(widget_row, state, &description) {
+                // Mouse users get the familiar comments target, while the
+                // row remains the sole accessible/focusable node. Keyboard
+                // users press C or choose Open comments from its actions.
+                let message = entry.message.clone();
+                let click = gtk::GestureClick::new();
+                click.set_propagation_phase(gtk::PropagationPhase::Capture);
+                click.connect_pressed(clone!(
+                    #[strong]
+                    inner,
+                    move |gesture, _, _, _| {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        open_comments(&inner, &message);
+                    }
+                ));
+                comments_label.add_controller(click);
+            }
         }
         _ => unreachable!("row render state must match its history row"),
+    }
+}
+
+fn render_date_row(widget_row: &gtk::ListBoxRow, text: &str) {
+    let label = gtk::Label::builder()
+        .label(text)
+        .css_classes(["date-pill"])
+        .halign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    widget_row.set_child(Some(&label));
+    widget_row.set_activatable(false);
+    widget_row.update_property(&[gtk::accessible::Property::Label(text)]);
+}
+
+fn render_unread_row(widget_row: &gtk::ListBoxRow) {
+    let label = gtk::Label::builder()
+        .label("Unread messages")
+        .css_classes(["unread-divider"])
+        .hexpand(true)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    widget_row.set_child(Some(&label));
+    widget_row.set_activatable(false);
+    widget_row.update_property(&[gtk::accessible::Property::Label("Unread messages")]);
+}
+
+/// Fills a history row with one message: its narration as the row's name and
+/// `description` as its description, and a bubble for the eye. Returns the
+/// comments link, when the message has one, for the caller to make clickable.
+fn render_message_row(
+    widget_row: &gtk::ListBoxRow,
+    state: &MessageRenderState,
+    description: &str,
+) -> Option<gtk::Label> {
+    // The row is ONE accessible item (its label is the narration);
+    // every label inside is presentation-only so Orca never reads the
+    // visual text a second time. What follows is the bubble: where it
+    // sits, its colour and its corners are paint, decided by CSS.
+    // The bubble is decoration all the way down — the row carries the
+    // narration and the check state — so the container is Presentation too
+    // and no unnamed panels hang under the row.
+    let vbox = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .css_classes(["bubble"])
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    vbox.add_css_class(if state.service {
+        "service"
+    } else if state.outgoing {
+        "outgoing"
+    } else {
+        "incoming"
+    });
+    if state.continued {
+        vbox.add_css_class("continued");
+    }
+    if state.service {
+        vbox.set_halign(gtk::Align::Center);
+    } else if state.outgoing {
+        vbox.set_halign(gtk::Align::End);
+        vbox.set_margin_start(48);
+    } else {
+        vbox.set_halign(gtk::Align::Start);
+        vbox.set_margin_end(48);
+    }
+
+    if !state.sender_name.is_empty() {
+        let sender = gtk::Label::builder()
+            .label(&state.sender_name)
+            .halign(gtk::Align::Start)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["sender", style::peer_class(state.sender_color)])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        vbox.append(&sender);
+    }
+    if let Some(reply_line) = &state.reply_line {
+        let reply = gtk::Label::builder()
+            .label(reply_line)
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["reply-quote"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        vbox.append(&reply);
+    }
+    let body = gtk::Label::builder()
+        .label(&state.body)
+        .halign(if state.service {
+            gtk::Align::Center
+        } else {
+            gtk::Align::Start
+        })
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .max_width_chars(64)
+        .xalign(if state.service { 0.5 } else { 0.0 })
+        .justify(if state.service {
+            gtk::Justification::Center
+        } else {
+            gtk::Justification::Left
+        })
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    match state
+        .content_icon
+        .and_then(|icons| style::decorative_icon(icons, 16))
+    {
+        Some(icon) => {
+            icon.add_css_class("content-icon");
+            icon.set_valign(gtk::Align::Start);
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            line.append(&icon);
+            line.append(&body);
+            vbox.append(&line);
+        }
+        None => vbox.append(&body),
+    }
+
+    if !state.service {
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        footer.set_halign(gtk::Align::End);
+        footer.append(&style::visual_label(&state.time, &["meta"]));
+        match &state.delivery {
+            Delivery::None => {}
+            Delivery::Sending => {
+                footer.append(&style::visual_label("sending…", &["delivery"]));
+            }
+            Delivery::Sent => {
+                footer.append(&style::visual_label(
+                    tg_summary::delivery_mark(false),
+                    &["delivery"],
+                ));
+            }
+            Delivery::Seen => {
+                footer.append(&style::visual_label(
+                    tg_summary::delivery_mark(true),
+                    &["delivery", "seen"],
+                ));
+            }
+            Delivery::Failed(text) => {
+                let failed = style::visual_label(text, &["send-failed"]);
+                failed.set_wrap(true);
+                failed.set_xalign(1.0);
+                footer.append(&failed);
+            }
+        }
+        vbox.append(&footer);
+    }
+
+    let comments_label = state.comments.as_ref().map(|comments| {
+        let label = gtk::Label::builder()
+            .label(comments)
+            .halign(gtk::Align::Fill)
+            .xalign(0.0)
+            .css_classes(["link", "comments-link"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        vbox.append(&label);
+        label
+    });
+
+    if let Some(checked) = state.checked {
+        // Visual affordance only — the row itself carries the check
+        // box semantics, so the button must stay out of the focus
+        // chain and out of the accessibility tree.
+        let check = gtk::CheckButton::builder()
+            .active(checked)
+            .can_focus(false)
+            .can_target(false)
+            .valign(gtk::Align::Start)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let hbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        hbox.append(&check);
+        vbox.set_hexpand(true);
+        hbox.append(&vbox);
+        widget_row.set_child(Some(&hbox));
+        widget_row.add_css_class("selecting");
+        if checked {
+            widget_row.add_css_class("checked");
+        } else {
+            widget_row.remove_css_class("checked");
+        }
+        widget_row.update_state(&[gtk::accessible::State::Checked(if checked {
+            gtk::AccessibleTristate::True
+        } else {
+            gtk::AccessibleTristate::False
+        })]);
+    } else {
+        widget_row.set_child(Some(&vbox));
+        widget_row.remove_css_class("selecting");
+        widget_row.remove_css_class("checked");
+    }
+    widget_row.set_activatable(true);
+    widget_row.update_property(&[
+        gtk::accessible::Property::Label(&state.narration),
+        gtk::accessible::Property::Description(description),
+    ]);
+    comments_label
+}
+
+/// Message rows for the accessibility fixture, built by the same code as the
+/// real history: an incoming message from a named sender, an outgoing one
+/// the other side has read, and a channel post with comments.
+pub(crate) fn accessibility_fixture_history(list: &gtk::ListBox, comments_hint: &str) {
+    let base = MessageRenderState {
+        sender_name: String::new(),
+        sender_color: 0,
+        reply_line: None,
+        body: String::new(),
+        content_icon: None,
+        time: "10:15".to_owned(),
+        delivery: Delivery::None,
+        comments: None,
+        outgoing: false,
+        service: false,
+        continued: false,
+        checked: None,
+        narration: String::new(),
+    };
+    let messages = [
+        MessageRenderState {
+            sender_name: "Alice".to_owned(),
+            sender_color: 5,
+            body: "This is a short message".to_owned(),
+            narration: "Alice, 10:15, This is a short message".to_owned(),
+            ..base.clone()
+        },
+        MessageRenderState {
+            reply_line: Some("↳ Alice: This is a short message".to_owned()),
+            body: "A long message can be opened in the read-only message text dialog".to_owned(),
+            time: "10:16".to_owned(),
+            delivery: Delivery::Seen,
+            outgoing: true,
+            narration: "You, 10:16, A long message can be opened in the read-only message text \
+                        dialog"
+                .to_owned(),
+            ..base.clone()
+        },
+        MessageRenderState {
+            body: "Release notes".to_owned(),
+            content_icon: content_icon(&MessageContent::Document {
+                caption: String::new(),
+                file: Default::default(),
+                file_name: String::new(),
+            }),
+            time: "10:17".to_owned(),
+            comments: Some("Leave a comment".to_owned()),
+            narration: "News Channel, 10:17, Release notes, Leave a comment".to_owned(),
+            ..base
+        },
+    ];
+    let date = gtk::ListBoxRow::new();
+    render_date_row(&date, "Today");
+    list.append(&date);
+    for (index, state) in messages.iter().enumerate() {
+        if index == 1 {
+            let unread = gtk::ListBoxRow::new();
+            render_unread_row(&unread);
+            list.append(&unread);
+        }
+        let row = gtk::ListBoxRow::new();
+        let description = if state.comments.is_some() {
+            comments_hint
+        } else {
+            ""
+        };
+        render_message_row(&row, state, description);
+        list.append(&row);
     }
 }
 
@@ -5011,13 +5261,24 @@ fn cancel_recording(inner: &Rc<Inner>) {
 /// The button says what pressing it does next, not what state it is in — a
 /// screen reader reads the label, and "Recording…" would leave the user
 /// guessing whether pressing it stops or restarts.
+/// The record button's picture: a microphone, and while recording, send —
+/// which is what pressing it then does.
+const RECORD_ICONS: &[&str] = &["audio-input-microphone-symbolic"];
+const RECORDING_ICONS: &[&str] = &["document-send-symbolic", "mail-send-symbolic"];
+
 fn set_record_button(inner: &Rc<Inner>, recording: bool) {
     let label = if recording {
         "Stop and send voice message"
     } else {
         "Record voice message"
     };
-    inner.record_button.set_label(label);
+    let icons = if recording {
+        RECORDING_ICONS
+    } else {
+        RECORD_ICONS
+    };
+    style::set_button_icon(&inner.record_button, icons, label);
+    inner.record_tooltip.set(label);
     inner
         .record_button
         .update_property(&[gtk::accessible::Property::Label(label)]);
@@ -6610,6 +6871,7 @@ fn present_reaction_picker(
         .build();
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label("Available reactions"),

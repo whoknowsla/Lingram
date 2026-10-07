@@ -19,7 +19,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     let category = category(
         "Audio",
         "The microphone and speaker used everywhere: calls, voice messages, media playback and sounds",
-    );
+    )
+        .with_icon(&["audio-speakers-symbolic", "audio-volume-high-symbolic"], 6);
     let microphone = device_row(
         ctx,
         &category,

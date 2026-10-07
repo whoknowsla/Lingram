@@ -21,7 +21,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "Devices and connections",
         "Logged-in devices, connected websites, proxies",
-    );
+    )
+    .with_icon(&["computer-symbolic", "phone-symbolic"], 1);
 
     let (all_row, terminate_all) =
         super::destructive_button_row("Other devices", "Reading…", "Log out everywhere else");

@@ -225,6 +225,7 @@ pub fn present(
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label("Recent actions"),
@@ -646,6 +647,7 @@ fn present_filters(controller: &Rc<Controller>) {
     let draft = Rc::new(Cell::new(current));
     let kinds = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["card-list"])
         .build();
     kinds.update_property(&[
         gtk::accessible::Property::Label("Kinds of action"),
@@ -687,6 +689,7 @@ fn present_filters(controller: &Rc<Controller>) {
     // only an administrator can appear in this log at all.
     let people = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["card-list"])
         .build();
     people.update_property(&[
         gtk::accessible::Property::Label("Administrators"),

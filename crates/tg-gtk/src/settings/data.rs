@@ -15,7 +15,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "Data and storage",
         "Cache, network use, auto-download, folders, stickers, language",
-    );
+    )
+    .with_icon(&["drive-harddisk-symbolic", "folder-symbolic"], 4);
 
     // -- Storage and network ----------------------------------------------
     let (storage_row, clear) = button_row("Storage used", "Reading…", "Clear cache");

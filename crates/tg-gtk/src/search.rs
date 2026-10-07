@@ -52,10 +52,7 @@ struct Inner {
 pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
     let entry = gtk::SearchEntry::builder()
         .placeholder_text("Search chats or @username")
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
+        .css_classes(["sidebar-search"])
         .build();
     const SEARCH_KEYS: &str =
         "Type a name or @username. Down moves to the results, Escape clears the search.";
@@ -66,7 +63,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
-        .css_classes(["navigation-sidebar"])
+        .css_classes(["navigation-sidebar", "chat-list"])
         .build();
     list.update_property(&[gtk::accessible::Property::Label("Search results")]);
 
@@ -228,8 +225,8 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                     .label(section.title())
                     .halign(gtk::Align::Start)
                     .css_classes(["dim-label", "caption-heading"])
-                    .margin_top(8)
-                    .margin_start(8)
+                    .margin_top(10)
+                    .margin_start(10)
                     .margin_bottom(2)
                     .accessible_role(gtk::AccessibleRole::Presentation)
                     .build();
@@ -244,17 +241,10 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
             }
             SearchRow::Chat(chat) => {
                 let facts = crate::chat_list::peer_facts(&inner.session, chat);
-                let title = gtk::Label::builder()
-                    .label(tg_summary::chat_display_title(chat, &facts))
-                    .halign(gtk::Align::Start)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .margin_top(6)
-                    .margin_bottom(6)
-                    .margin_start(8)
-                    .margin_end(8)
-                    .accessible_role(gtk::AccessibleRole::Presentation)
-                    .build();
-                let widget_row = gtk::ListBoxRow::builder().child(&title).build();
+                // The same picture as the chat list's row, and the same
+                // single accessible name.
+                let content = crate::chat_list::row_content(chat, &facts, now);
+                let widget_row = gtk::ListBoxRow::builder().child(&content).build();
                 // One node per row, like every other list in the app.
                 widget_row.update_property(&[gtk::accessible::Property::Label(
                     &tg_summary::chat_row_label(chat, &facts, now),

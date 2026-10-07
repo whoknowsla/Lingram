@@ -393,8 +393,8 @@ pub fn comments_hint(keymap: &Keymap) -> String {
 /// The footer of a message that failed to send.
 pub fn failed_send_footer(keymap: &Keymap) -> String {
     match spoken(keymap, Command::RetrySend) {
-        Some(chord) => format!(" · not sent — press {chord} to retry"),
-        None => " · not sent — the message menu retries it".to_owned(),
+        Some(chord) => format!("not sent — press {chord} to retry"),
+        None => "not sent — the message menu retries it".to_owned(),
     }
 }
 

@@ -1,0 +1,538 @@
+/* Lingram's visual design.
+ *
+ * Everything here is paint. No rule may hide a widget, change what takes
+ * focus, or replace a focus ring with nothing: the accessible tree and the
+ * keyboard path are decided in code and are the same with or without this
+ * file. Colours come from libadwaita's named colours, so light, dark, high
+ * contrast and the system accent all follow the desktop; the handful that
+ * have to differ by mode are defined in style.rs's palette (the lg_* names).
+ *
+ * Sizes are relative (em, %) wherever text is involved, so the Appearance
+ * text-size preference, which scales list rows, still scales all of it.
+ */
+
+/* ---------------------------------------------------------------- Shell */
+
+.top-bar {
+  background-color: @headerbar_bg_color;
+  color: @headerbar_fg_color;
+  box-shadow: inset 0 -1px @lg_hairline;
+  padding: 4px 8px;
+}
+
+.sidebar-header {
+  padding: 6px 8px 2px 8px;
+}
+
+.sidebar-header .app-title {
+  font-weight: 800;
+  font-size: 1.15em;
+}
+
+.connection-status {
+  padding: 2px 12px;
+}
+
+.sidebar-search {
+  margin: 4px 10px 8px 10px;
+  border-radius: 9999px;
+  min-height: 34px;
+}
+
+/* ------------------------------------------------------------ Chat list */
+
+list.chat-list {
+  background: none;
+}
+
+list.chat-list > row {
+  border-radius: 12px;
+  margin: 1px 6px;
+  padding: 0;
+}
+
+list.chat-list > row:hover {
+  background-color: alpha(currentColor, 0.06);
+}
+
+list.chat-list > row:selected {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+
+/* The selected row is accent-filled, so its focus ring is drawn in the
+ * accent's own foreground — an accent-coloured ring would vanish on it. */
+list.chat-list > row:selected:focus-visible {
+  outline: 2px solid alpha(@accent_fg_color, 0.85);
+  outline-offset: -4px;
+}
+
+.chat-row {
+  padding: 7px 8px;
+}
+
+.chat-title {
+  font-weight: bold;
+}
+
+.chat-time,
+.chat-preview {
+  opacity: 0.72;
+}
+
+.chat-time {
+  font-size: 0.82em;
+  font-feature-settings: "tnum";
+}
+
+.chat-state-icon {
+  opacity: 0.6;
+}
+
+.preview-prefix {
+  color: @accent_color;
+}
+
+.preview-prefix.draft {
+  color: @error_color;
+}
+
+row:selected .preview-prefix,
+row:selected .preview-prefix.draft {
+  color: inherit;
+}
+
+row:selected .chat-time,
+row:selected .chat-preview,
+row:selected .chat-state-icon {
+  opacity: 0.88;
+}
+
+.badge {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+  font-weight: bold;
+  font-size: 0.8em;
+}
+
+.badge.muted {
+  background-color: @lg_muted_badge;
+  color: @view_bg_color;
+}
+
+.badge.dot {
+  min-width: 12px;
+  min-height: 12px;
+  padding: 0;
+}
+
+.badge.reaction {
+  background-color: @lg_reaction_badge;
+  color: white;
+}
+
+row:selected .badge,
+row:selected .badge.muted,
+row:selected .badge.reaction {
+  background-color: @accent_fg_color;
+  color: @accent_bg_color;
+}
+
+.online-dot {
+  min-width: 12px;
+  min-height: 12px;
+  border-radius: 9999px;
+  background-color: @lg_online;
+  box-shadow: 0 0 0 2px @lg_online_ring;
+  margin: 1px;
+}
+
+row:selected .online-dot {
+  box-shadow: 0 0 0 2px @accent_bg_color;
+}
+
+/* ---------------------------------------------------------------- Avatars */
+
+/* Telegram's seven peer colours, as top-to-bottom gradients, replacing
+ * libadwaita's own text-hash colours so a person here is the colour they are
+ * on every other client. AdwAvatar paints an inner `avatar` node; the class
+ * is on the outer widget. */
+.lg-avatar.peer-0 > avatar { background-image: linear-gradient(#ff885e, #ff516a); color: white; }
+.lg-avatar.peer-1 > avatar { background-image: linear-gradient(#ffcd6a, #ffa85c); color: white; }
+.lg-avatar.peer-2 > avatar { background-image: linear-gradient(#e0a2f3, #a66ef0); color: white; }
+.lg-avatar.peer-3 > avatar { background-image: linear-gradient(#a0de7e, #54cb68); color: white; }
+.lg-avatar.peer-4 > avatar { background-image: linear-gradient(#53edd6, #28c9b7); color: white; }
+.lg-avatar.peer-5 > avatar { background-image: linear-gradient(#72d5fd, #2a9ef1); color: white; }
+.lg-avatar.peer-6 > avatar { background-image: linear-gradient(#ffa8a8, #ff719a); color: white; }
+
+.lg-avatar.saved > avatar {
+  background-image: linear-gradient(#72d5fd, #2a9ef1);
+  color: white;
+}
+
+/* --------------------------------------------------------- Conversation */
+
+.conversation {
+  background-color: @view_bg_color;
+}
+
+.conversation-header {
+  background-color: @headerbar_bg_color;
+  color: @headerbar_fg_color;
+  box-shadow: inset 0 -1px @lg_hairline;
+  padding: 6px 8px;
+}
+
+.conversation-header .title-button {
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.conversation-header .chat-subtitle {
+  font-size: 0.85em;
+  opacity: 0.72;
+}
+
+button.avatar-button {
+  padding: 0;
+  border-radius: 9999px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.discussion-source {
+  padding: 6px 12px;
+  background-color: @lg_context_bg;
+  border-left: 3px solid @accent_color;
+}
+
+/* The history sits on a quiet tinted wall, as a messaging app's does. */
+.history-view {
+  background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
+}
+
+list.history {
+  background: none;
+  padding: 6px 0 10px 0;
+}
+
+list.history > row {
+  background: none;
+  padding: 2px 14px;
+}
+
+list.history > row:hover {
+  background-color: alpha(currentColor, 0.035);
+}
+
+list.history > row.selecting.checked,
+list.history > row.selecting:hover {
+  background-color: alpha(@accent_bg_color, 0.14);
+}
+
+/* A focused message gets a ring around its bubble as well as the row's own
+ * focus ring, so the eye lands on the message rather than the row edge. */
+list.history > row:focus-visible .bubble {
+  box-shadow: 0 0 0 2px @accent_color;
+}
+
+.bubble {
+  padding: 6px 11px 5px 11px;
+  border-radius: 16px;
+  background-color: @lg_bubble_in_bg;
+  color: @lg_bubble_in_fg;
+  border: 1px solid @lg_bubble_border;
+  box-shadow: 0 1px 1.5px @lg_bubble_shadow;
+}
+
+.bubble.incoming {
+  border-bottom-left-radius: 6px;
+}
+
+.bubble.outgoing {
+  background-color: @lg_bubble_out_bg;
+  color: @lg_bubble_out_fg;
+  border-bottom-right-radius: 6px;
+}
+
+.bubble.continued.incoming {
+  border-top-left-radius: 6px;
+}
+
+.bubble.continued.outgoing {
+  border-top-right-radius: 6px;
+}
+
+.bubble .sender {
+  font-weight: bold;
+  font-size: 0.92em;
+}
+
+.bubble .reply-quote {
+  padding: 2px 8px;
+  border-left: 3px solid @accent_color;
+  border-radius: 4px;
+  background-color: @lg_context_bg;
+  font-size: 0.9em;
+}
+
+.bubble .forward-origin {
+  font-size: 0.9em;
+  color: @accent_color;
+}
+
+.bubble .content-icon {
+  opacity: 0.75;
+}
+
+.bubble .meta {
+  font-size: 0.75em;
+  opacity: 0.72;
+  font-feature-settings: "tnum";
+}
+
+.bubble .delivery {
+  font-size: 0.75em;
+  opacity: 0.72;
+}
+
+.bubble .delivery.seen {
+  color: @lg_tick_seen;
+  opacity: 1;
+}
+
+.bubble .send-failed {
+  font-size: 0.8em;
+  color: @error_color;
+  font-weight: bold;
+}
+
+.bubble .comments-link {
+  color: @accent_color;
+  font-weight: bold;
+  font-size: 0.85em;
+  padding-top: 4px;
+  border-top: 1px solid @lg_hairline;
+}
+
+/* Dates, the unread line and service messages are pills over the wall. */
+.date-pill,
+.bubble.service {
+  padding: 3px 12px;
+  border-radius: 9999px;
+  background-color: @lg_pill_bg;
+  color: @lg_pill_fg;
+  border: 1px solid @lg_bubble_border;
+  font-size: 0.85em;
+  font-weight: bold;
+  box-shadow: none;
+}
+
+.date-pill {
+  margin: 8px 0 4px 0;
+}
+
+.unread-divider {
+  margin: 6px 0;
+  padding: 4px 0;
+  background-color: @lg_context_bg;
+  color: @accent_color;
+  border-radius: 8px;
+  font-size: 0.85em;
+  font-weight: bold;
+}
+
+.empty-note {
+  padding: 4px 12px;
+}
+
+/* Reactions, bot buttons and links under the history: one card. */
+list.inline-list {
+  margin: 4px 10px 0 10px;
+  border-radius: 12px;
+  background-color: @card_bg_color;
+  box-shadow: 0 0 0 1px @lg_hairline;
+}
+
+list.inline-list > row {
+  border-radius: 10px;
+  margin: 2px;
+}
+
+/* ------------------------------------------------------------- Composer */
+
+.composer-context {
+  margin: 4px 12px 0 12px;
+  padding: 4px 10px;
+  border-left: 3px solid @accent_color;
+  border-radius: 4px;
+  background-color: @lg_context_bg;
+}
+
+.composer {
+  padding: 6px 8px 8px 8px;
+  background-color: @headerbar_bg_color;
+  box-shadow: inset 0 1px @lg_hairline;
+}
+
+.composer button.circular {
+  min-width: 38px;
+  min-height: 38px;
+}
+
+frame.composer-field {
+  border-radius: 20px;
+  border: 1px solid @lg_field_border;
+  background-color: @view_bg_color;
+  padding: 1px 6px;
+}
+
+frame.composer-field:focus-within {
+  border-color: @accent_color;
+  box-shadow: 0 0 0 1px @accent_color;
+}
+
+frame.composer-field textview,
+frame.composer-field textview > text {
+  background: none;
+}
+
+.composer-note {
+  margin: 6px 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background-color: @lg_context_bg;
+}
+
+.composer-alternative {
+  margin: 4px 12px 10px 12px;
+}
+
+/* -------------------------------------------------------------- Sign-in */
+
+.auth {
+  background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
+}
+
+.brand-title {
+  font-weight: 800;
+  font-size: 1.8em;
+}
+
+.brand-subtitle {
+  opacity: 0.72;
+}
+
+.auth-card {
+  background-color: @card_bg_color;
+  color: @card_fg_color;
+  border-radius: 18px;
+  padding: 24px 28px;
+  border: 1px solid @lg_bubble_border;
+  box-shadow: 0 1px 3px @lg_bubble_shadow, 0 8px 24px @lg_card_glow;
+  min-width: 340px;
+}
+
+.auth-card entry {
+  min-height: 40px;
+}
+
+.auth-card > button.suggested-action {
+  border-radius: 9999px;
+  padding: 8px 26px;
+  font-weight: bold;
+}
+
+/* The secondary choices on a sign-in page read as links, not as a column
+ * of equal buttons; they stay buttons, with the same names and keys. */
+.auth-card > button:not(.suggested-action),
+.auth-secondary {
+  background: none;
+  color: @accent_color;
+}
+
+.auth-card > button:not(.suggested-action):hover,
+.auth-secondary:hover {
+  background-color: alpha(@accent_color, 0.1);
+}
+
+/* ------------------------------------------------------------- Settings */
+
+.icon-tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 9px;
+  color: white;
+}
+
+.icon-tile.peer-0 { background-color: #ff5c5c; }
+.icon-tile.peer-1 { background-color: #f5a623; }
+.icon-tile.peer-2 { background-color: #a66ef0; }
+.icon-tile.peer-3 { background-color: #3fbf5f; }
+.icon-tile.peer-4 { background-color: #1fb5c4; }
+.icon-tile.peer-5 { background-color: #2f8ff0; }
+.icon-tile.peer-6 { background-color: #f0619a; }
+
+.category-row {
+  padding: 8px 12px;
+}
+
+.category-title {
+  font-weight: bold;
+}
+
+.category-subtitle {
+  opacity: 0.72;
+  font-size: 0.85em;
+}
+
+/* --------------------------------------------------------------- Dialogs */
+
+.dialog-heading {
+  font-weight: 800;
+}
+
+list.card-list {
+  border-radius: 12px;
+  background-color: @card_bg_color;
+  box-shadow: 0 0 0 1px @lg_hairline;
+}
+
+list.card-list > row {
+  border-radius: 10px;
+  margin: 2px;
+}
+
+/* ------------------------------------------------------------------ Calls */
+
+.call {
+  background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
+}
+
+.call-actions > button {
+  border-radius: 9999px;
+  padding: 10px 20px;
+  font-weight: bold;
+}
+
+.call-actions > button.call-accept {
+  background-color: @success_bg_color;
+  color: @success_fg_color;
+}
+
+/* ----------------------------------------------------------------- Media */
+
+.media-controls {
+  padding: 8px 12px;
+  border-radius: 14px;
+  background-color: @card_bg_color;
+  box-shadow: 0 0 0 1px @lg_hairline;
+}
+
+.media-controls > button {
+  border-radius: 9999px;
+}

@@ -22,7 +22,7 @@ use tg_summary::ChatRowFacts;
 use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem, MenuLine};
 use crate::prefs::Prefs;
-use crate::{calls, focus, menu};
+use crate::{calls, focus, menu, style};
 
 const PAGE: usize = 40;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
@@ -149,7 +149,7 @@ pub fn build(
 ) -> ChatList {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
-        .css_classes(["navigation-sidebar"])
+        .css_classes(["navigation-sidebar", "chat-list"])
         .build();
     const CHAT_LIST_KEYS: &str =
         "Up and Down move between chats, Enter opens the focused chat, the Menu key or Shift F10 opens chat actions, Tab leaves the list";
@@ -935,52 +935,7 @@ impl Controller {
     fn populate_row(&self, row: &gtk::ListBoxRow, chat: &Chat) {
         let facts = self.facts_for(chat);
         let now = now_unix();
-
-        // Children are presentation-only: the row itself is the single
-        // accessible item, otherwise Orca reads the (untrimmed) child labels
-        // a second time after the row narration.
-        let title = gtk::Label::builder()
-            .label(tg_summary::chat_display_title(chat, &facts))
-            .halign(gtk::Align::Start)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["heading"])
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
-
-        // Visual preview, by the narration's rule: draft over last message,
-        // and never a secret chat's content. Capped, not merely ellipsized —
-        // a long channel post would otherwise live in the widget in full.
-        let preview_text = one_line(&tg_summary::chat_row_preview(chat, &facts));
-        let preview = gtk::Label::builder()
-            .label(&preview_text)
-            .halign(gtk::Align::Start)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["dim-label"])
-            .accessible_role(gtk::AccessibleRole::Presentation)
-            .build();
-
-        let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text_box.set_hexpand(true);
-        text_box.append(&title);
-        text_box.append(&preview);
-
-        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        hbox.set_margin_top(6);
-        hbox.set_margin_bottom(6);
-        hbox.set_margin_start(8);
-        hbox.set_margin_end(8);
-        hbox.append(&text_box);
-        if chat.unread_count > 0 {
-            let badge = gtk::Label::builder()
-                .label(chat.unread_count.to_string())
-                .valign(gtk::Align::Center)
-                .css_classes(["badge"])
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build();
-            hbox.append(&badge);
-        }
-
-        row.set_child(Some(&hbox));
+        row.set_child(Some(&row_content(chat, &facts, now)));
         // The row is ONE accessible item; its name is the full narration.
         let label = tg_summary::chat_row_label(chat, &facts, now);
         row.update_property(&[gtk::accessible::Property::Label(&label)]);
@@ -1029,6 +984,126 @@ pub(crate) fn peer_facts(session: &Session, chat: &Chat) -> ChatRowFacts {
         .secret_chat_id()
         .and_then(|id| session.store.secret_chat(id));
     facts
+}
+
+/// What a chat row shows: the avatar, then the title and time over the
+/// preview and its badges.
+///
+/// Every widget in it is decoration. The row carries the whole narration as
+/// its name — and the narration says each thing shown here: who, online,
+/// muted, the counts, the preview, the time — so every label and picture is
+/// Presentation, otherwise Orca reads the (untrimmed) child labels a second
+/// time after the row narration. Nothing in it can take focus.
+pub(crate) fn row_content(chat: &Chat, facts: &ChatRowFacts, now: i64) -> gtk::Box {
+    let title_text = tg_summary::chat_display_title(chat, facts);
+
+    let avatar = style::avatar(&title_text, 46, tg_core::appearance::chat_color(chat));
+    if facts.is_saved_messages {
+        style::set_saved_avatar(&avatar);
+    }
+    let picture = gtk::Overlay::builder()
+        .child(&avatar)
+        .valign(gtk::Align::Center)
+        .build();
+    if facts.is_online {
+        let dot = gtk::Box::builder()
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .css_classes(["online-dot"])
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        picture.add_overlay(&dot);
+    }
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    if matches!(chat.kind, ChatKind::Secret { .. }) {
+        if let Some(lock) =
+            style::decorative_icon(&["changes-prevent-symbolic", "channel-secure-symbolic"], 14)
+        {
+            lock.add_css_class("chat-state-icon");
+            top.append(&lock);
+        }
+    }
+    let title = style::visual_label(&title_text, &["chat-title"]);
+    title.set_halign(gtk::Align::Start);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    top.append(&title);
+    if chat.is_muted {
+        if let Some(muted) = style::decorative_icon(&["audio-volume-muted-symbolic"], 14) {
+            muted.add_css_class("chat-state-icon");
+            top.append(&muted);
+        }
+    }
+    let spacer = gtk::Box::builder().hexpand(true).build();
+    top.append(&spacer);
+    let time_text = chat
+        .last_message
+        .as_ref()
+        .map(|last| tg_summary::chat_row_time(last.date, now))
+        .unwrap_or_default();
+    if !time_text.is_empty() {
+        top.append(&style::visual_label(&time_text, &["chat-time"]));
+    }
+
+    // Visual preview, by the narration's rule: draft over last message,
+    // and never a secret chat's content. Capped, not merely ellipsized —
+    // a long channel post would otherwise live in the widget in full.
+    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let (prefix, preview_text) = tg_summary::chat_row_preview_parts(chat, facts);
+    if let Some(prefix) = prefix {
+        let mut classes = vec!["preview-prefix"];
+        if prefix == tg_summary::PreviewPrefix::Draft {
+            classes.push("draft");
+        }
+        bottom.append(&style::visual_label(&prefix.label(), &classes));
+    }
+    let preview = style::visual_label(&one_line(&preview_text), &["chat-preview"]);
+    preview.set_halign(gtk::Align::Start);
+    preview.set_hexpand(true);
+    preview.set_xalign(0.0);
+    preview.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    bottom.append(&preview);
+    let badge = |text: &str, classes: &[&str]| {
+        let mut all = vec!["badge"];
+        all.extend_from_slice(classes);
+        let label = style::visual_label(text, &all);
+        label.set_valign(gtk::Align::Center);
+        label.set_justify(gtk::Justification::Center);
+        label
+    };
+    if chat.unread_mention_count > 0 {
+        bottom.append(&badge("@", &[]));
+    }
+    if chat.unread_reaction_count > 0 {
+        bottom.append(&badge("♥", &["reaction"]));
+    }
+    let muted: &[&str] = if chat.is_muted { &["muted"] } else { &[] };
+    if chat.unread_count > 0 {
+        bottom.append(&badge(&chat.unread_count.to_string(), muted));
+    } else if chat.is_marked_as_unread {
+        let mut classes = vec!["dot"];
+        classes.extend_from_slice(muted);
+        bottom.append(&badge("", &classes));
+    }
+
+    let text_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    text_box.set_hexpand(true);
+    text_box.set_valign(gtk::Align::Center);
+    text_box.append(&top);
+    text_box.append(&bottom);
+
+    // Presentation on the container too, which drops its whole subtree:
+    // every widget in it is decoration, so the row's narration is the only
+    // node a screen reader finds — not a nest of unnamed panels under it.
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .css_classes(["chat-row"])
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    content.append(&picture);
+    content.append(&text_box);
+    content
 }
 
 /// Collapses a message preview to a single short line for display.

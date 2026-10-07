@@ -16,7 +16,8 @@ use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
 use super::{action_row, category, choice_row, Category, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
-    let category = category("Calls", "The camera new video calls use");
+    let category =
+        category("Calls", "The camera new video calls use").with_icon(&["call-start-symbolic"], 3);
     let Some(native) = native else {
         category.add_row(&action_row(
             "Call media unavailable",

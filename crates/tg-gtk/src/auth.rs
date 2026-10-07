@@ -46,12 +46,9 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
     let root = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
-        .margin_top(48)
-        .margin_bottom(48)
-        .margin_start(48)
-        .margin_end(48)
         .valign(gtk::Align::Center)
         .halign(gtk::Align::Center)
+        .css_classes(["auth-card"])
         .build();
     let heading = gtk::Label::builder()
         .label(title)
@@ -102,8 +99,13 @@ pub fn build(
 ) -> AuthView {
     let session = Arc::clone(session);
     let announcer = announcer.clone();
+    // Not homogeneous: each page is a card of its own size, and the column
+    // around it stays centred under the mark.
     let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .interpolate_size(true)
         .build();
 
     // -- Phone ------------------------------------------------------------
@@ -313,6 +315,7 @@ pub fn build(
         .valign(gtk::Align::Center)
         .halign(gtk::Align::Center)
         .spacing(12)
+        .css_classes(["auth-card"])
         .build();
     // The spinner conveys nothing a screen reader can use; the status label
     // beside it carries the message.
@@ -350,6 +353,7 @@ pub fn build(
         .valign(gtk::Align::Center)
         .halign(gtk::Align::Center)
         .spacing(12)
+        .css_classes(["auth-card"])
         .build();
     database_box.append(&database_label);
     database_box.append(&retry_button);
@@ -1183,21 +1187,49 @@ pub fn build(
     // Only an account being *added* has one: the first account has nowhere to
     // go back to, and offering a Cancel that does nothing is worse than no
     // Cancel at all.
+    // Lingram's mark and name above the card. Paint only: the container is
+    // Presentation, so the whole brand is absent from the tree — the window
+    // title already names the app, and each page's heading says what it is.
+    let brand = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .halign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    brand.append(&crate::style::brand_mark(88));
+    brand.append(&crate::style::visual_label("Lingram", &["brand-title"]));
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .valign(gtk::Align::Center)
+        .halign(gtk::Align::Center)
+        .vexpand(true)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    column.append(&brand);
+    column.append(&stack);
+
+    let root = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .css_classes(["auth"])
+        .build();
+    root.append(&column);
+
     let Some(cancel) = cancel else {
         return AuthView {
-            root: stack.upcast(),
+            root: root.upcast(),
             focus: focus_page,
         };
     };
 
-    let root = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .build();
-    stack.set_vexpand(true);
     let button = gtk::Button::builder()
         .label(&cancel.label)
         .halign(gtk::Align::Center)
         .margin_bottom(24)
+        .css_classes(["pill"])
         .build();
     button.update_property(&[
         gtk::accessible::Property::Label(&cancel.label),
@@ -1207,7 +1239,6 @@ pub fn build(
         let run = Rc::clone(&cancel.run);
         move |_| run()
     });
-    root.append(&stack);
     root.append(&button);
 
     // Escape is bound on this subtree rather than on the window: it must only

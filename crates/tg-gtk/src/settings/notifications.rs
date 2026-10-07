@@ -11,6 +11,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "Notifications and sounds",
         "Per chat type, plus the send and receive cues",
+    )
+    .with_icon(
+        &[
+            "preferences-system-notifications-symbolic",
+            "audio-volume-high-symbolic",
+        ],
+        0,
     );
 
     let mut scopes = Vec::new();

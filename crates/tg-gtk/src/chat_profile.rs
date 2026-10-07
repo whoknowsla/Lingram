@@ -109,14 +109,40 @@ pub fn present(
         .css_classes(["title-3"])
         .accessible_role(gtk::AccessibleRole::Heading)
         .build();
-    root.append(&heading);
     let status = gtk::Label::builder()
         .label("Loading chat information…")
         .xalign(0.0)
         .wrap(true)
         .build();
     status.set_accessible_role(gtk::AccessibleRole::Status);
-    root.append(&status);
+    // The chat's avatar beside its name. Paint: the heading names the chat.
+    let names = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    names.set_valign(gtk::Align::Center);
+    names.set_hexpand(true);
+    names.append(&heading);
+    names.append(&status);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    header.set_margin_bottom(4);
+    let chat = session.store.chat(chat_id);
+    let avatar = crate::style::avatar(
+        title,
+        64,
+        chat.as_ref().map_or_else(
+            || tg_core::appearance::peer_color_of_chat_id(chat_id),
+            tg_core::appearance::chat_color,
+        ),
+    );
+    let my_id = session.store.my_id();
+    if chat
+        .as_ref()
+        .and_then(|chat| chat.kind.peer_user_id())
+        .is_some_and(|user_id| user_id != 0 && user_id == my_id)
+    {
+        crate::style::set_saved_avatar(&avatar);
+    }
+    header.append(&avatar);
+    header.append(&names);
+    root.append(&header);
 
     // `adw::ViewStack` + `ViewSwitcher` is what gives assistive technology a
     // real `tab list` / `tab`, the same pairing the main window's Chats and
@@ -305,6 +331,7 @@ fn find_list(widget: &gtk::Widget) -> Option<gtk::ListBox> {
 fn paged_list(label: &str, description: &str) -> (gtk::ListBox, gtk::ScrolledWindow) {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label(label),

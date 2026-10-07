@@ -49,6 +49,7 @@ fn pick(
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["card-list"])
         .build();
     list.update_property(&[gtk::accessible::Property::Label(title)]);
     let scroller = gtk::ScrolledWindow::builder()

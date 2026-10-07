@@ -15,7 +15,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "Privacy and security",
         "Who can see you, exceptions, two-step verification, blocked people",
-    );
+    )
+    .with_icon(&["channel-secure-symbolic", "security-high-symbolic"], 3);
 
     let labels: Vec<&str> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
     let mut combos = Vec::new();

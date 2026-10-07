@@ -46,7 +46,8 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
     let page = category(
         "Keyboard shortcuts",
         "Change the keys for search, attaching, message actions and calls",
-    );
+    )
+    .with_icon(&["input-keyboard-symbolic"], 1);
 
     let categories = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)

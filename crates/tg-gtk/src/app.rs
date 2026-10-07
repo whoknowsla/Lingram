@@ -825,7 +825,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
 
     let connection_label = gtk::Label::builder()
         .label("")
-        .css_classes(["dim-label", "caption"])
+        .xalign(0.0)
+        .css_classes(["dim-label", "caption", "connection-status"])
         .build();
     // A status region's accessible name must stay its live text — giving it a
     // fixed label would make Orca read "Connection status" instead of the
@@ -855,23 +856,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &shell.accounts.records(),
         shell.accounts.can_add(),
     );
-    let navigation_button = gtk::MenuButton::builder()
-        .label("Navigation menu")
-        .menu_model(&navigation_menu)
-        .halign(gtk::Align::Start)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
-        .build();
-    menu::keep_focus_in_button_menu(&navigation_button);
-    navigation_button.update_property(&[
-        gtk::accessible::Property::Label("Navigation menu"),
-        gtk::accessible::Property::Description(
-            "Opens navigation options such as Saved Messages, creating a group or channel, \
-             switching account, and adding an account",
-        ),
-    ]);
+    let navigation_button = navigation_button(&navigation_menu);
 
     // The places actions are this surface's own: a hidden account's copy must
     // not answer for the one on screen, so they hang off the surface root
@@ -898,8 +883,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     });
     navigation_actions.add_action(&archived_chats);
 
+    // The header row: the menu, then the app's name as paint — the window
+    // title already says it, so it is not said again.
+    let sidebar_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    sidebar_header.add_css_class("sidebar-header");
+    sidebar_header.append(&navigation_button);
+    sidebar_header.append(&crate::style::visual_label("Lingram", &["app-title"]));
+
     let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar_box.append(&navigation_button);
+    sidebar_box.append(&sidebar_header);
     sidebar_box.append(&connection_label);
     sidebar_box.append(&search.entry);
     sidebar_box.append(&sidebar_stack);
@@ -1178,10 +1170,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         .stack(&tabs)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
+    switcher.set_halign(gtk::Align::Center);
+    switcher.set_hexpand(true);
     let switcher_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    switcher_bar.set_halign(gtk::Align::Center);
-    switcher_bar.set_margin_top(4);
-    switcher_bar.set_margin_bottom(4);
+    switcher_bar.add_css_class("top-bar");
     switcher_bar.append(&switcher);
 
     let tabbed = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1938,10 +1930,45 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     }
 }
 
+/// The sidebar's navigation menu button.
+///
+/// It shows a menu icon when the theme has one, and its words otherwise; its
+/// name and description are set explicitly either way, so the picture changes
+/// nothing a screen reader hears. The accessibility fixture builds the same
+/// button through here.
+pub(crate) fn navigation_button(menu_model: &gio::Menu) -> gtk::MenuButton {
+    let button = gtk::MenuButton::builder()
+        .menu_model(menu_model)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    match crate::style::icon_name(&["open-menu-symbolic"]) {
+        Some(icon) => button.set_icon_name(icon),
+        None => button.set_label("Navigation menu"),
+    }
+    crate::style::Tooltip::attach(&button, "Menu");
+    menu::keep_focus_in_button_menu(&button);
+    button.update_property(&[
+        gtk::accessible::Property::Label("Navigation menu"),
+        gtk::accessible::Property::Description(
+            "Opens navigation options such as Saved Messages, creating a group or channel, \
+             switching account, and adding an account",
+        ),
+    ]);
+    button
+}
+
 /// Applies the theme and text-size preferences, and keeps applying them as
 /// they change. The font scale is a CSS provider rather than a widget
 /// property so it reaches every message row, including ones built later.
+///
+/// The rule names the message history and the chat lists — what the
+/// preference, "Message text size", promises — by their style classes. It
+/// once read `listbox row`, but GTK 4 names a list box's node `list`, so it
+/// matched nothing and the text size never changed.
 fn apply_appearance(prefs: &Prefs) {
+    crate::style::install();
     let provider = gtk::CssProvider::new();
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -1957,7 +1984,8 @@ fn apply_appearance(prefs: &Prefs) {
             tg_core::settings::ColorScheme::Dark => adw::ColorScheme::ForceDark,
         });
         provider.load_from_string(&format!(
-            "listbox row {{ font-size: {}%; }}",
+            "list.history > row, list.chat-list > row, list.inline-list > row \
+             {{ font-size: {}%; }}",
             (settings.font_scale * 100.0).round() as i64
         ));
     });

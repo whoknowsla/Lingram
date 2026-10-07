@@ -364,6 +364,7 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     let name = if subtitle.is_empty() {
         "Reasons".to_owned()

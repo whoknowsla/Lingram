@@ -97,6 +97,7 @@ pub fn present(
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["card-list"])
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label("Message search results"),

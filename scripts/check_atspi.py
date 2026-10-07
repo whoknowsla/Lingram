@@ -220,10 +220,33 @@ def assert_tree(root) -> None:
         "Message history, 10 shortcuts",
         "Reply: R",
         "Copy text: Control C",
+        "Account. Your name, username, bio and phone number",
+        "Appearance. Theme, message text size, and where conversations open",
     ]
     duplicates = {name: len(by_name.get(name, [])) for name in row_names}
     if any(count != 1 for count in duplicates.values()):
         raise AssertionError(f"row narrations are not single nodes: {duplicates}")
+
+    # The look added to rows — avatars, icon tiles, badges, bubbles — is
+    # decoration inside a row that already carries its whole narration. None
+    # of it may surface as a node under the row: not a label repeating the
+    # text, not an image, not an empty panel for Orca's flat review to land on.
+    decorated_rows = [
+        "Alice, Online, Hello from the accessibility fixture, 2 unread",
+        "Study Group, 12 members, 3 online",
+        "Alice, 10:15, This is a short message",
+        "You, 10:16, A long message can be opened in the read-only message text dialog",
+        "News Channel, 10:17, Release notes, Leave a comment",
+        "Account. Your name, username, bio and phone number",
+        "Appearance. Theme, message text size, and where conversations open",
+    ]
+    leaky = {}
+    for name in decorated_rows:
+        leaked = [child.get_role_name() for child in children(by_name[name][0])]
+        if leaked:
+            leaky[name] = leaked
+    if leaky:
+        raise AssertionError(f"decorative row content leaked into the tree: {leaky}")
 
     radios = [node for node in nodes if node.get_role_name() == "radio button"]
     if len(radios) != 2:

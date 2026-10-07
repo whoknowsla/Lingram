@@ -44,6 +44,7 @@ mod search;
 mod secret;
 mod settings;
 mod sounds;
+mod style;
 mod timers;
 mod topics;
 mod voice;

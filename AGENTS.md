@@ -75,10 +75,17 @@ tree. Mouse support is useful, but never the only way to perform an action.
   state, and relationship. A role is a promise to support that role's standard
   keyboard behavior.
 - Keep each chat, search-result, or message row as one accessible node. Its
-  label is the complete narration. Mark only decorative leaf widgets inside it
-  as `AccessibleRole::Presentation` so Orca does not repeat visual labels.
+  label is the complete narration. Mark decorative widgets inside it as
+  `AccessibleRole::Presentation` so Orca does not repeat visual labels. A
+  container whose every descendant is decoration (a row's avatar-and-labels
+  child, a bubble) is Presentation too, so no unnamed panels hang under the
+  row (`IMPLEMENTATION_STATUS.md` invariant 124).
 - Never put `Presentation` on a container with meaningful descendants; GTK
   removes the whole subtree from the accessibility tree.
+- The look is paint: build avatars, icons and tiles through
+  `crates/tg-gtk/src/style.rs`, give an icon button its name explicitly before
+  its picture, and use `style::Tooltip` rather than `set_tooltip_text`, which
+  turns the tooltip into the accessible description of a control without one.
 - Keep rows named even when Telegram data is empty. Use the established title
   fallbacks and the narration helpers in `tg-summary`.
 - Keep lists to one Tab stop. Tab and Shift+Tab move between regions; arrow keys
