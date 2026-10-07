@@ -50,8 +50,14 @@ pub fn local_day(unix: i64) -> i64 {
 
 /// The local noon of a day ordinal, the safe instant to name a calendar date
 /// from: midnight can fall inside a daylight-saving jump.
+///
+/// UTC noon of the ordinal, moved back by the local offset there. Without
+/// that, from UTC+12 eastwards UTC noon is already the next local day, and
+/// every date named from an ordinal came out a day late.
 pub fn midday_of(day: i64) -> i64 {
-    day * 86400 + 12 * 3600
+    let utc_noon = day * 86400 + 12 * 3600;
+    let offset = local_time(utc_noon).map_or(0, |local| local.utc_offset_secs);
+    utc_noon - offset
 }
 
 /// Now, as unix seconds. Seven surfaces render a relative time and none of
