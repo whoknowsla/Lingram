@@ -13,6 +13,7 @@ use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
+        "privacy-and-security",
         "Privacy and security",
         "Who can see you, exceptions, two-step verification, blocked people",
     )

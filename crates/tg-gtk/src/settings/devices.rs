@@ -19,6 +19,7 @@ const TTL_OPTIONS: [(&str, i64); 4] = [
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
+        "devices-and-connections",
         "Devices and connections",
         "Logged-in devices, connected websites, proxies",
     )

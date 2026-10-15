@@ -286,6 +286,7 @@ fn build(app: &adw::Application) {
     let shortcut_pages = gtk::Box::new(gtk::Orientation::Vertical, 8);
     shortcut_pages.set_size_request(320, -1);
     shortcut_pages.append(&crate::settings::categories_fixture());
+    shortcut_pages.append(&crate::settings::language_fixture());
     for open in [None, Some(tg_core::shortcuts::Category::History)] {
         let view = crate::settings::shortcuts_fixture(&shortcuts_env, open);
         view.set_vexpand(true);

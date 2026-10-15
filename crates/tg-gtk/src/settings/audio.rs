@@ -17,6 +17,7 @@ use super::{category, choice_row, on_open, set_choices, Category, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     let category = category(
+        "audio",
         "Audio",
         "The microphone and speaker used everywhere: calls, voice messages, media playback and sounds",
     )

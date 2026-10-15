@@ -62,13 +62,32 @@ impl Prefs {
     /// Applies an edit, persists it, and notifies listeners — but only when
     /// something actually changed, so a listener cannot loop through a write.
     pub fn update(&self, edit: impl FnOnce(&mut AppSettings)) {
-        let Some(updated) = self.apply(edit) else {
-            return;
-        };
+        let (updated, saved) = self.apply(edit);
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "could not save settings");
+        }
+        if let Some(updated) = updated {
+            self.notify(&updated);
+        }
+    }
+
+    /// [`Prefs::update`] for a preference whose whole effect is what is
+    /// written down: one that only applies at the next start, where a failed
+    /// save means the choice is simply gone. Answers whether it reached the
+    /// disk, so the caller can say so.
+    pub fn update_and_save(&self, edit: impl FnOnce(&mut AppSettings)) -> std::io::Result<()> {
+        let (updated, saved) = self.apply(edit);
+        if let Some(updated) = updated {
+            self.notify(&updated);
+        }
+        saved
+    }
+
+    fn notify(&self, updated: &AppSettings) {
         // Clone the list before calling out: a listener may add another.
         let listeners = self.inner.listeners.borrow().clone();
         for listener in listeners {
-            listener(&updated);
+            listener(updated);
         }
     }
 
@@ -82,27 +101,31 @@ impl Prefs {
     /// them reads the volume. Broadcasting would restyle the window on every
     /// five per cent while the user is listening to something.
     pub fn record(&self, edit: impl FnOnce(&mut AppSettings)) {
-        self.apply(edit);
+        if let (_, Err(e)) = self.apply(edit) {
+            tracing::warn!(error = %e, "could not save settings");
+        }
     }
 
-    /// Edits and saves, returning the new settings when something changed.
-    fn apply(&self, edit: impl FnOnce(&mut AppSettings)) -> Option<AppSettings> {
+    /// Edits and saves, returning the new settings when something changed,
+    /// and whether they were saved.
+    fn apply(
+        &self,
+        edit: impl FnOnce(&mut AppSettings),
+    ) -> (Option<AppSettings>, std::io::Result<()>) {
         let updated = {
             let mut settings = self.inner.settings.borrow_mut();
             let before = settings.clone();
             edit(&mut settings);
             if *settings == before {
-                return None;
+                return (None, Ok(()));
             }
             if settings.shortcuts != before.shortcuts {
                 *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&settings.shortcuts));
             }
             settings.clone()
         };
-        if let Err(e) = updated.save(&self.inner.dir) {
-            tracing::warn!(error = %e, "could not save settings");
-        }
-        Some(updated)
+        let saved = updated.save(&self.inner.dir);
+        (Some(updated), saved)
     }
 
     /// Registers a listener and runs it once with the current values, so

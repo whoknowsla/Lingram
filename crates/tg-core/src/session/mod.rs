@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::account::{
-    ActiveSession, AutoDownload, BlockedSender, ChatFolder, Language, NetworkKind, NetworkStats,
+    ActiveSession, AutoDownload, BlockedSender, ChatFolder, NetworkKind, NetworkStats,
     NotificationScope, PasswordState, PrivacyRules, PrivacySetting, ProxyEntry, ProxyKind,
     ScopeSettings, StickerSet, StorageStats, WebSession,
 };

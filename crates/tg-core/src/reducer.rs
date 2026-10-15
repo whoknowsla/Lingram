@@ -804,6 +804,7 @@ impl Reducer {
 /// is not yet in a position to have reached.
 async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     send_initial_options(&handle);
+    send_language_options(&handle, &bootstrap);
 
     let directory = std::path::PathBuf::from(&bootstrap.database_directory);
     let pending = loop {
@@ -966,6 +967,45 @@ fn send_initial_options(handle: &TdHandle) {
         ),
     ] {
         handle.send_detached(json!({"@type": "setOption", "name": name, "value": value}));
+    }
+}
+
+/// Tells Telegram which language the user reads: the one Lingram's own
+/// interface is in (`tg_i18n::current`).
+///
+/// TDLib puts `lang_pack` and `lang_code` into `initConnection` only once
+/// `localization_target` is set (`MtprotoHeader.cpp`); without them the
+/// server has nothing but `system_language_code`. With them, bots are told
+/// the user's language, and country names, emoji keyword search and
+/// Telegram's own service texts follow it.
+///
+/// The target is Unigram's — the client this one is modelled on, and one
+/// TDLib documents. Setting it makes TDLib fetch that target's string table
+/// for the language once; Lingram never reads those strings (its own are
+/// `tg-i18n`'s), so the table is kept in one database file shared by every
+/// account rather than fetched again at every start. TDLib reads all three
+/// options when it is initialized, so they go before `setTdlibParameters`,
+/// and like every request before it they are sent, never awaited.
+fn send_language_options(handle: &TdHandle, bootstrap: &BootstrapConfig) {
+    let database = std::path::Path::new(&bootstrap.database_directory)
+        .parent()
+        .map(|base| {
+            base.join("language-packs.sqlite")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let options = [
+        ("language_pack_database_path", database),
+        ("localization_target", Some("unigram".to_owned())),
+        ("language_pack_id", Some(tg_i18n::current().to_owned())),
+    ];
+    for (name, value) in options {
+        let Some(value) = value else { continue };
+        handle.send_detached(json!({
+            "@type": "setOption",
+            "name": name,
+            "value": {"@type": "optionValueString", "value": value},
+        }));
     }
 }
 

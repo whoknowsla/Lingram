@@ -40,6 +40,7 @@ mod prefs;
 #[cfg(test)]
 mod process_globals;
 mod report;
+mod restart;
 mod search;
 mod secret;
 mod settings;
@@ -54,6 +55,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use tg_core::config::{data_dir, ApiCredentials};
+use tg_core::settings::AppSettings;
 
 const APP_ID: &str = "dev.lingram.Lingram";
 
@@ -67,7 +69,13 @@ fn main() -> glib::ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
+    // `LANGUAGE` as the process found it, for a restart to start from.
+    let inherited_language = std::env::var_os("LANGUAGE");
+
     if std::env::var_os("LINGRAM_ATSPI_FIXTURE").is_some() {
+        // Deterministic: English unless a check asks for another language.
+        let language = std::env::var("LINGRAM_LANGUAGE").unwrap_or_else(|_| "en".to_owned());
+        choose_language(Some(&language));
         return atspi_fixture::run();
     }
 
@@ -92,6 +100,8 @@ fn main() -> glib::ExitCode {
         eprintln!("lingram: cannot create {}: {e}", base.display());
         return glib::ExitCode::FAILURE;
     }
+    choose_language(AppSettings::load(&base).language.as_deref());
+
     // TDLib file log configured before any client exists (Unigram order);
     // verbosity 1 = errors only, no payloads or credentials.
     tg_core::td_init_logging(base.join("tdlib.log").to_string_lossy().as_ref(), 1);
@@ -130,5 +140,30 @@ fn main() -> glib::ExitCode {
         tg_core::shutdown();
     });
     // GTK consumes no CLI arguments here.
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if restart::requested() {
+        let error = restart::exec(&app, inherited_language);
+        eprintln!("lingram: could not start again: {error}");
+        return glib::ExitCode::FAILURE;
+    }
+    code
+}
+
+/// Puts the interface language in force for the life of the process: the
+/// user's choice from Settings if they made one, the system's locale if not,
+/// English if the system's language does not ship (`tg_i18n::resolve`).
+///
+/// Runs before GTK starts and before any thread exists. GTK and libadwaita
+/// translate their own few words — the Back button, a text field's context
+/// menu — through gettext, which follows `LANGUAGE`; an explicit choice is
+/// written there so those words agree with the rest of the window. Without
+/// one the system's locale already drives both.
+fn choose_language(chosen: Option<&str>) {
+    let system = glib::language_names_with_category("LC_MESSAGES");
+    let language = tg_i18n::resolve(chosen, system.iter().map(|name| name.as_str()));
+    tg_i18n::set_language(language);
+    if chosen.is_some() {
+        std::env::set_var("LANGUAGE", language);
+    }
+    tracing::info!(language, "interface language");
 }

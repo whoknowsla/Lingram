@@ -44,6 +44,7 @@ struct CommandRow {
 pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
     let env = &Rc::new(env.clone());
     let page = category(
+        "keyboard-shortcuts",
         "Keyboard shortcuts",
         "Change the keys for search, attaching, message actions and calls",
     )

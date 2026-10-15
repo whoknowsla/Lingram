@@ -1,0 +1,161 @@
+//! Language: which of the shipped catalogs the interface uses.
+//!
+//! The choice is this client's, not the account's, so it is kept in the
+//! settings file rather than read from TDLib — and it is the language every
+//! account then tells Telegram it reads (`tg_core::reducer`). It applies at
+//! the next start (`tg_i18n`): the page says so, and offers the restart.
+
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use tg_i18n::t;
+
+use super::{button_row, category, choice_row, Category, ChoiceRow, Ctx};
+use crate::announcer::Class;
+use crate::restart::{self, Refusal};
+
+pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
+    let row = category(
+        "language",
+        &t!("settings-language-title"),
+        &t!("settings-language-subtitle"),
+    )
+    .with_icon(
+        &[
+            "preferences-desktop-locale-symbolic",
+            "globe-symbolic",
+            "web-browser-symbolic",
+        ],
+        3,
+    );
+
+    let languages = Rc::new(tg_i18n::languages());
+    let running = tg_i18n::current();
+    let name_of = {
+        let languages = Rc::clone(&languages);
+        move |code: &str| {
+            languages
+                .iter()
+                .find(|language| language.code == code)
+                .map_or_else(|| code.to_owned(), |language| language.name.clone())
+        }
+    };
+    // What the settings file holds, or the language in force when nothing
+    // was ever chosen: the system's locale picked it, and that is what the
+    // reader is hearing now.
+    let chosen = ctx
+        .prefs
+        .get()
+        .language
+        .as_deref()
+        .and_then(tg_i18n::supported)
+        .unwrap_or(running);
+
+    let description = t!("settings-language-description");
+    let (choice, drop_down) = language_choice(&languages, chosen);
+    row.add_row(choice.widget());
+
+    let (restart_row, restart_button) = button_row(
+        &t!("settings-language-restart-title"),
+        &t!("settings-language-restart-subtitle"),
+        &t!("settings-language-restart-button"),
+    );
+    row.add_row(&restart_row);
+
+    // The caption, the combo box's description and the restart row all say
+    // the same thing: whether a language is waiting for a restart. The row
+    // is shown only then, so it is never a stop that would do nothing.
+    let show = {
+        let choice = choice.clone();
+        let drop_down = drop_down.clone();
+        let restart_row = restart_row.clone();
+        let name_of = name_of.clone();
+        move |chosen: &str| {
+            let pending = chosen != running;
+            let caption = if pending {
+                t!(
+                    "settings-language-pending-caption",
+                    current = name_of(running),
+                    chosen = name_of(chosen)
+                )
+            } else {
+                description.clone()
+            };
+            choice.set_subtitle(&caption);
+            drop_down.update_property(&[gtk::accessible::Property::Description(&caption)]);
+            restart_row.set_visible(pending);
+        }
+    };
+    show(chosen);
+
+    {
+        let ctx = Rc::clone(ctx);
+        let languages = Rc::clone(&languages);
+        drop_down.connect_selected_notify(move |drop_down| {
+            let Some(language) = languages.get(drop_down.selected() as usize) else {
+                return;
+            };
+            let code = language.code;
+            match ctx
+                .prefs
+                .update_and_save(|settings| settings.language = Some(code.to_owned()))
+            {
+                Ok(()) => {
+                    show(code);
+                    let said = if code == running {
+                        t!("settings-language-unchanged", language = name_of(code))
+                    } else {
+                        t!("settings-language-pending", language = name_of(code))
+                    };
+                    ctx.announcer.announce(Class::Info, &said);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not save the language");
+                    ctx.announcer.announce(
+                        Class::Urgent,
+                        &t!("settings-language-not-saved", error = e.to_string()),
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let ctx = Rc::clone(ctx);
+        restart_button.connect_clicked(move |_| {
+            let refusal = match restart::request(&ctx.window) {
+                Ok(()) => return,
+                Err(Refusal::Unavailable) => t!("settings-language-restart-unavailable"),
+                Err(Refusal::CallInProgress) => t!("settings-language-restart-during-call"),
+            };
+            ctx.announcer.announce(Class::Urgent, &refusal);
+        });
+    }
+
+    row
+}
+
+/// The combo box itself: every shipped language under its own name, with
+/// `chosen` selected, named "Language" by a persistent label.
+fn language_choice(languages: &[tg_i18n::Language], chosen: &str) -> (ChoiceRow, gtk::DropDown) {
+    let names: Vec<&str> = languages
+        .iter()
+        .map(|language| language.name.as_str())
+        .collect();
+    choice_row(
+        &t!("settings-language-label"),
+        &t!("settings-language-description"),
+        &names,
+        languages
+            .iter()
+            .position(|language| language.code == chosen)
+            .unwrap_or(0) as u32,
+    )
+}
+
+/// The language row as the accessibility fixture shows it, built by the real
+/// builder with the running language selected.
+pub(crate) fn fixture() -> gtk::Box {
+    let (choice, _) = language_choice(&tg_i18n::languages(), tg_i18n::current());
+    choice.widget().clone()
+}

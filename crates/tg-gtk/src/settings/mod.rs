@@ -26,6 +26,7 @@ mod calls;
 mod data;
 mod devices;
 mod dialogs;
+mod language;
 mod local;
 mod notifications;
 mod privacy;
@@ -126,6 +127,7 @@ pub fn build(
         calls::build(&ctx, call_media),
         devices::build(&ctx),
         local::appearance(&ctx),
+        language::build(&ctx),
         local::accessibility(&ctx),
         shortcuts::build(
             &shortcuts::Env {
@@ -273,9 +275,11 @@ fn clamped(child: &impl IsA<gtk::Widget>) -> adw::Clamp {
         .build()
 }
 
-pub(crate) fn category(title: &str, subtitle: &str) -> Category {
+/// `tag` names the page for navigation and never changes; `title` is what the
+/// row and the page say, in the interface language.
+pub(crate) fn category(tag: &str, title: &str, subtitle: &str) -> Category {
     Category {
-        tag: title.to_ascii_lowercase().replace(' ', "-"),
+        tag: tag.to_owned(),
         title: title.to_owned(),
         subtitle: subtitle.to_owned(),
         icon: None,
@@ -651,6 +655,11 @@ pub(crate) fn shortcuts_fixture(
     view
 }
 
+/// The Language choice as the accessibility fixture shows it.
+pub(crate) fn language_fixture() -> gtk::Box {
+    language::fixture()
+}
+
 /// Two rows of the Settings category list as the accessibility fixture shows
 /// them, built by the real row builder: each must be one node whose name is
 /// its sentence, with the icon tile and labels nowhere in the tree.
@@ -661,9 +670,14 @@ pub(crate) fn categories_fixture() -> gtk::ListBox {
         .build();
     list.update_property(&[gtk::accessible::Property::Label("Settings categories")]);
     for row in [
-        category("Account", "Your name, username, bio and phone number")
-            .with_icon(&["avatar-default-symbolic"], 5),
         category(
+            "account",
+            "Account",
+            "Your name, username, bio and phone number",
+        )
+        .with_icon(&["avatar-default-symbolic"], 5),
+        category(
+            "appearance",
             "Appearance",
             "Theme, message text size, and where conversations open",
         )

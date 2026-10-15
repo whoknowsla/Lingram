@@ -13,6 +13,7 @@ use crate::announcer::Class;
 
 pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let row = category(
+        "appearance",
         "Appearance",
         "Theme, message text size, and where conversations open",
     )
@@ -97,6 +98,7 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
 
 pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let row = category(
+        "accessibility-and-behaviour",
         "Accessibility and behaviour",
         "How much is spoken, which key sends, voice message speed, read receipts",
     )
@@ -196,8 +198,12 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
 }
 
 pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
-    let row = category("About", concat!("Lingram ", env!("CARGO_PKG_VERSION")))
-        .with_icon(&["help-about-symbolic"], 4);
+    let row = category(
+        "about",
+        "About",
+        concat!("Lingram ", env!("CARGO_PKG_VERSION")),
+    )
+    .with_icon(&["help-about-symbolic"], 4);
     row.add_row(&action_row(
         "Lingram",
         concat!(

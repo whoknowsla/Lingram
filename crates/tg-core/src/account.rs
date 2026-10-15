@@ -682,34 +682,6 @@ impl StickerSet {
     }
 }
 
-/// A language pack offered by the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Language {
-    pub id: String,
-    pub name: String,
-    pub native_name: String,
-    pub is_installed: bool,
-}
-
-impl Language {
-    pub fn parse(v: &Value) -> Language {
-        Language {
-            id: v["id"].as_str().unwrap_or("").to_owned(),
-            name: v["name"].as_str().unwrap_or("").to_owned(),
-            native_name: v["native_name"].as_str().unwrap_or("").to_owned(),
-            is_installed: v["is_installed"].as_bool().unwrap_or(false),
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        if self.native_name.is_empty() || self.native_name == self.name {
-            self.name.clone()
-        } else {
-            format!("{} ({})", self.name, self.native_name)
-        }
-    }
-}
-
 /// A website signed in with this Telegram account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebSession {

@@ -319,6 +319,16 @@ def assert_tree(root) -> None:
         if not by_name.get(name):
             raise AssertionError(f"{name} chooser is missing its accessible name")
 
+    # Settings > Language: a real combo box named by its persistent label,
+    # not by the language it happens to show, saying when a change applies.
+    language = [
+        node for node in by_name.get("Language", []) if node.get_role_name() == "combo box"
+    ]
+    if len(language) != 1:
+        raise AssertionError("the language chooser is not one combo box named Language")
+    if "restarts" not in (language[0].get_description() or ""):
+        raise AssertionError("the language chooser does not say a change applies on restart")
+
     print(f"AT-SPI checks passed: {len(nodes)} nodes, all required names and states present")
 
 

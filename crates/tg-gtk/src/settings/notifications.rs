@@ -9,6 +9,7 @@ use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
+        "notifications-and-sounds",
         "Notifications and sounds",
         "Per chat type, plus the send and receive cues",
     )

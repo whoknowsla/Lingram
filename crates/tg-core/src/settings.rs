@@ -218,6 +218,11 @@ pub struct AppSettings {
     pub shortcuts: Overrides,
     /// The auto-download switches as this client last wrote them.
     pub auto_download: AutoDownloadChoices,
+    /// The interface language the user chose in Settings, as a catalog code
+    /// (`"en"`, `"tr"`). `None` until they choose one: the system's locale
+    /// decides until then, and an explicit choice overrides it from then on
+    /// (`tg_i18n::resolve`).
+    pub language: Option<String>,
 }
 
 /// Auto-download switches as last written, per account and network kind.
@@ -264,6 +269,7 @@ impl Default for AppSettings {
             call_camera: DevicePreference::default(),
             shortcuts: Overrides::default(),
             auto_download: AutoDownloadChoices::default(),
+            language: None,
         }
     }
 }
@@ -355,10 +361,21 @@ mod tests {
                 choices.set(42, NetworkKind::Mobile, false);
                 choices
             },
+            language: Some("tr".into()),
         };
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file written before the language setting existed reads as "never
+    /// chosen", so the system's locale keeps deciding.
+    #[test]
+    fn an_older_file_has_no_language_choice() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"sound_cues": false}"#).expect("older file reads");
+        assert_eq!(settings.language, None);
+        assert!(!settings.sound_cues);
     }
 
     /// Each account keeps its own answer for each network: the file is

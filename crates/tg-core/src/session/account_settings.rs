@@ -298,7 +298,7 @@ impl Session {
             .map(drop)
     }
 
-    // -- Stickers, languages, auto-delete, web sessions -------------------
+    // -- Stickers, auto-delete, web sessions -------------------
 
     pub async fn installed_sticker_sets(&self) -> TdResult<Vec<StickerSet>> {
         let v = self
@@ -318,27 +318,6 @@ impl Session {
                 "set_id": set_id.to_string(),
                 "is_installed": false,
                 "is_archived": false,
-            }))
-            .await
-            .map(drop)
-    }
-
-    pub async fn languages(&self) -> TdResult<Vec<Language>> {
-        let v = self
-            .handle
-            .send_raw(json!({"@type": "getLocalizationTargetInfo", "only_local": false}))
-            .await?;
-        Ok(parse_list(&v["language_packs"], Language::parse))
-    }
-
-    /// Language affects the strings TDLib itself produces and what the server
-    /// sends; this client's own wording is English either way.
-    pub async fn set_language(&self, language_id: &str) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "setOption",
-                "name": "language_pack_id",
-                "value": {"@type": "optionValueString", "value": language_id},
             }))
             .await
             .map(drop)

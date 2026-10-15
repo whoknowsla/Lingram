@@ -1,11 +1,12 @@
-//! Data and storage: cache, network use, auto-download, folders, stickers,
-//! language and the default auto-delete timer.
+//! Data and storage: cache, network use, auto-download, folders, stickers
+//! and the default auto-delete timer. The language is its own category
+//! (`language.rs`): it is this client's, not the account's.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
 use glib::clone;
-use tg_core::account::{Language, NetworkKind, AUTO_DELETE_OPTIONS};
+use tg_core::account::{NetworkKind, AUTO_DELETE_OPTIONS};
 
 use super::dialogs;
 use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
@@ -13,8 +14,9 @@ use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
+        "data-and-storage",
         "Data and storage",
-        "Cache, network use, auto-download, folders, stickers, language",
+        "Cache, network use, auto-download, folders, stickers",
     )
     .with_icon(&["drive-harddisk-symbolic", "folder-symbolic"], 4);
 
@@ -135,35 +137,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    // -- Language ----------------------------------------------------------
-    let (language_row, language) = super::choice_row(
-        "Language",
-        "Applies to what Telegram sends; this app's own wording is English",
-        &[],
-        0,
-    );
-    row.add_row(language_row.widget());
-    let languages: Rc<std::cell::RefCell<Vec<Language>>> =
-        Rc::new(std::cell::RefCell::new(Vec::new()));
-    language.connect_selected_notify(clone!(
-        #[strong]
-        ctx,
-        #[strong]
-        languages,
-        move |combo| {
-            if ctx.syncing.get() {
-                return;
-            }
-            let Some(chosen) = languages.borrow().get(combo.selected() as usize).cloned() else {
-                return;
-            };
-            let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Language updated", async move {
-                ctx2.session.set_language(&chosen.id).await
-            });
-        }
-    ));
-
     // -- Folders -----------------------------------------------------------
     let (folders_header, new_folder) = button_row("Chat folders", "Reading…", "New folder…");
     row.add_row(&folders_header);
@@ -179,8 +152,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         let row = row.clone();
         let (storage_row, network_row) = (storage_row.clone(), network_row.clone());
         let auto_delete = auto_delete.clone();
-        let language = language.clone();
-        let languages = Rc::clone(&languages);
         let folders_header = folders_header.clone();
         let folder_rows = Rc::clone(&folder_rows);
         let stickers_header = stickers_header.clone();
@@ -191,8 +162,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             let row = row.clone();
             let (storage_row, network_row) = (storage_row.clone(), network_row.clone());
             let auto_delete = auto_delete.clone();
-            let language = language.clone();
-            let languages = Rc::clone(&languages);
             let folders_header = folders_header.clone();
             let folder_rows = Rc::clone(&folder_rows);
             let stickers_header = stickers_header.clone();
@@ -235,14 +204,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         .unwrap_or(0) as u32;
                     ctx.quietly(|| auto_delete.set_selected(index));
                 }
-                if let Ok(list) = ctx.session.languages().await {
-                    let names: Vec<String> = list.iter().map(Language::describe).collect();
-                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    let selected = list.iter().position(|l| l.is_installed).unwrap_or(0) as u32;
-                    *languages.borrow_mut() = list;
-                    ctx.quietly(|| super::set_choices(&language, &refs, selected));
-                }
-
                 folder_rows.clear(&row);
                 match ctx.session.chat_folders().await {
                     Ok(folders) if !folders.is_empty() => {

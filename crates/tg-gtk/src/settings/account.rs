@@ -9,8 +9,12 @@ use glib::clone;
 use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
-    let row = category("Account", "Your name, username, bio and phone number")
-        .with_icon(&["avatar-default-symbolic"], 5);
+    let row = category(
+        "account",
+        "Account",
+        "Your name, username, bio and phone number",
+    )
+    .with_icon(&["avatar-default-symbolic"], 5);
 
     let first = adw::EntryRow::builder()
         .title("First name")
