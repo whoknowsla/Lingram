@@ -346,7 +346,7 @@ pub fn build(
         .halign(gtk::Align::Center)
         .build();
     set_aside_button.update_property(&[gtk::accessible::Property::Description(
-        tg_summary::database_set_aside_description(),
+        &tg_summary::database_set_aside_description(),
     )]);
     let database_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1001,7 +1001,7 @@ pub fn build(
                 focus_watch();
             }
             AuthState::WaitCode(info) => {
-                let via = info.via;
+                let via = &info.via;
                 let text = if info.length > 0 {
                     format!("Enter the {}-digit code sent via {via}", info.length)
                 } else {

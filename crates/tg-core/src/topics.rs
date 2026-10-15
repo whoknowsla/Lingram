@@ -21,6 +21,7 @@
 
 use crate::actions::MenuEntry;
 use crate::types::{ChatKind, ChatMemberStatus, ForumTopic, MessageSender, UserId};
+use tg_i18n::t;
 
 /// TDLib's cap on a topic name.
 pub const MAX_TOPIC_NAME: usize = 128;
@@ -115,23 +116,23 @@ impl TopicAction {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            TopicAction::Open => "Open topic",
-            TopicAction::Edit => "Edit topic\u{2026}",
-            TopicAction::Pin => "Pin to top",
-            TopicAction::Unpin => "Unpin from top",
+            TopicAction::Open => t!("core-topic-open"),
+            TopicAction::Edit => t!("core-topic-edit"),
+            TopicAction::Pin => t!("core-chat-pin"),
+            TopicAction::Unpin => t!("core-chat-unpin"),
             // "Close" is Telegram's word and it is worth keeping: a closed
             // topic still exists and can still be read, which "archive" or
             // "lock" would not convey.
-            TopicAction::Close => "Close topic",
-            TopicAction::Reopen => "Reopen topic",
-            TopicAction::Hide => "Hide from the list",
-            TopicAction::Unhide => "Show in the list",
-            TopicAction::Mute => "Mute notifications",
-            TopicAction::Unmute => "Unmute notifications",
-            TopicAction::MarkRead => "Mark as read",
-            TopicAction::Delete => "Delete topic",
+            TopicAction::Close => t!("core-topic-close"),
+            TopicAction::Reopen => t!("core-topic-reopen"),
+            TopicAction::Hide => t!("core-topic-hide"),
+            TopicAction::Unhide => t!("core-topic-unhide"),
+            TopicAction::Mute => t!("core-chat-mute"),
+            TopicAction::Unmute => t!("core-chat-unmute"),
+            TopicAction::MarkRead => t!("core-chat-mark-read"),
+            TopicAction::Delete => t!("core-topic-delete"),
         }
     }
 

@@ -233,6 +233,21 @@ pub fn decimal(value: f64, max_fraction: usize) -> String {
     }
 }
 
+/// A decimal number with exactly `digits` digits after the active language's
+/// separator: `fixed(1.0, 1)` is "1.0" in English, "1,0" in Turkish.
+pub fn fixed(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    match text.split_once('.') {
+        Some((whole, fraction)) => {
+            format!(
+                "{whole}{}{fraction}",
+                message("number-decimal-separator", None)
+            )
+        }
+        None => text,
+    }
+}
+
 /// The sentence `id` in the active language, falling back to English. Use
 /// [`t!`] rather than calling this directly.
 pub fn message(id: &str, args: Option<&FluentArgs>) -> String {
@@ -376,6 +391,14 @@ mod tests {
             assert_eq!(decimal(0.25, 2), "0,25");
             assert_eq!(decimal(3.0, 1), "3");
         });
+    }
+
+    #[test]
+    fn fixed_keeps_its_digits_in_every_language() {
+        assert_eq!(fixed(1.0, 1), "1.0");
+        assert_eq!(fixed(2.25, 2), "2.25");
+        assert_eq!(fixed(7.0, 0), "7");
+        with_language("tr", || assert_eq!(fixed(1.0, 1), "1,0"));
     }
 
     #[test]

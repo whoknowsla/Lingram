@@ -136,7 +136,7 @@ fn build(
 ) {
     let sections = chat_admin::edit_sections(&state);
     let is_channel = state.is_channel();
-    let title_text = tg_summary::chat_edit_title(is_channel);
+    let title_text = &*tg_summary::chat_edit_title(is_channel);
     window.set_title(Some(title_text));
 
     let view = adw::NavigationView::new();
@@ -178,7 +178,7 @@ fn build(
             let editor = Rc::clone(&editor);
             move |entry| editor.draft.borrow_mut().title = entry.text().to_string()
         });
-        column.append(&field(tg_summary::chat_name_label(is_channel), &name, ""));
+        column.append(&field(&tg_summary::chat_name_label(is_channel), &name, ""));
 
         let about = gtk::Entry::builder().text(&state.description).build();
         about.connect_changed({
@@ -225,8 +225,8 @@ fn build(
 
     if sections.history {
         let labels = [
-            tg_summary::history_visibility_label(true),
-            tg_summary::history_visibility_label(false),
+            &*tg_summary::history_visibility_label(true),
+            &*tg_summary::history_visibility_label(false),
         ];
         let choice = gtk::DropDown::builder()
             .model(&gtk::StringList::new(&labels))
@@ -247,7 +247,7 @@ fn build(
             move |drop_down| {
                 let visible = drop_down.selected() == 0;
                 editor.draft.borrow_mut().is_all_history_available = visible;
-                caption.set_label(tg_summary::history_visibility_description(visible));
+                caption.set_label(&tg_summary::history_visibility_description(visible));
             }
         });
         let row = field(
@@ -403,7 +403,7 @@ fn build(
     column.append(&buttons);
 
     if sections.delete {
-        let delete = gtk::Button::with_label(tg_summary::delete_chat_label(is_channel));
+        let delete = gtk::Button::with_label(&tg_summary::delete_chat_label(is_channel));
         delete.add_css_class("destructive-action");
         delete.set_halign(gtk::Align::Start);
         delete.connect_clicked({
@@ -513,10 +513,10 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
     public.set_active(state.is_public());
     private.set_active(!state.is_public());
     public.update_property(&[gtk::accessible::Property::Description(
-        tg_summary::chat_type_description(is_channel, true),
+        &tg_summary::chat_type_description(is_channel, true),
     )]);
     private.update_property(&[gtk::accessible::Property::Description(
-        tg_summary::chat_type_description(is_channel, false),
+        &tg_summary::chat_type_description(is_channel, false),
     )]);
     column.append(&public);
     column.append(&private);
@@ -588,7 +588,7 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
         let remaining = remaining.clone();
         move |is_public: bool| {
             link.set_sensitive(is_public);
-            explanation.set_label(tg_summary::chat_type_description(is_channel, is_public));
+            explanation.set_label(&tg_summary::chat_type_description(is_channel, is_public));
             set_chat_type_label(&opener, is_channel, is_public);
             if is_public {
                 remaining.set_visible(false);
@@ -771,7 +771,7 @@ impl Editor {
         *self.checked.borrow_mut() = None;
 
         if let Some(problem) = chat_admin::username_problem(&username) {
-            status.set_label(tg_summary::username_problem_message(problem));
+            status.set_label(&tg_summary::username_problem_message(problem));
             return;
         }
         status.set_label("Checking the link\u{2026}");
@@ -996,11 +996,11 @@ impl Editor {
             (state.is_channel(), state.title.clone())
         };
         let dialog = adw::AlertDialog::new(
-            Some(tg_summary::delete_chat_label(is_channel)),
+            Some(&tg_summary::delete_chat_label(is_channel)),
             Some(&tg_summary::delete_chat_confirmation(is_channel, &title)),
         );
         dialog.add_response("cancel", "Cancel");
-        dialog.add_response("delete", tg_summary::delete_chat_label(is_channel));
+        dialog.add_response("delete", &tg_summary::delete_chat_label(is_channel));
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         // Enter must never delete a chat merely because the dialog appeared.
         dialog.set_default_response(Some("cancel"));
@@ -1087,7 +1087,7 @@ fn set_chat_type_label(button: &gtk::Button, is_channel: bool, is_public: bool) 
     button.set_label(&label);
     button.update_property(&[
         gtk::accessible::Property::Label(&label),
-        gtk::accessible::Property::Description(tg_summary::chat_type_description(
+        gtk::accessible::Property::Description(&tg_summary::chat_type_description(
             is_channel, is_public,
         )),
     ]);

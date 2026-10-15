@@ -111,13 +111,15 @@ pub fn present(
         let prompt = flow.accept(result);
         match prompt {
             ReportPrompt::Sent => {
-                announcer.announce(Class::Info, tg_summary::report_sent());
+                announcer.announce(Class::Info, &tg_summary::report_sent());
                 on_close();
             }
             ReportPrompt::ChooseMessages => {
                 match &on_messages_required {
                     Some(resume) => resume(flow),
-                    None => announcer.announce(Class::Urgent, tg_summary::report_choose_messages()),
+                    None => {
+                        announcer.announce(Class::Urgent, &tg_summary::report_choose_messages())
+                    }
                 }
                 on_close();
             }
@@ -326,8 +328,8 @@ fn render(dialog: &Rc<Dialog>, prompt: &ReportPrompt) {
                     // honest outcome; closing on nothing would read as a
                     // crash.
                     let message = tg_summary::report_choose_messages();
-                    dialog.ui.status.set_label(message);
-                    dialog.announcer.announce(Class::Urgent, message);
+                    dialog.ui.status.set_label(&message);
+                    dialog.announcer.announce(Class::Urgent, &message);
                     dialog.ui.cancel.grab_focus();
                 }
             }
@@ -335,7 +337,7 @@ fn render(dialog: &Rc<Dialog>, prompt: &ReportPrompt) {
         ReportPrompt::Sent => {
             dialog
                 .announcer
-                .announce(Class::Info, tg_summary::report_sent());
+                .announce(Class::Info, &tg_summary::report_sent());
             dialog.ui.window.close();
         }
     }
@@ -439,7 +441,7 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
     dialog.ui.send.set_visible(true);
     set_send_enabled(dialog, is_optional);
 
-    let name = tg_summary::report_comment_label(is_optional);
+    let name = &tg_summary::report_comment_label(is_optional);
     let label = gtk::Label::builder().label(name).xalign(0.0).build();
     dialog.ui.body.append(&label);
 
@@ -451,7 +453,7 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
     // from the relation to a real label rather than from a `Label` property.
     view.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
     view.update_property(&[gtk::accessible::Property::Description(
-        tg_summary::report_comment_info(&dialog.kind),
+        &tg_summary::report_comment_info(&dialog.kind),
     )]);
     let scroller = gtk::ScrolledWindow::builder()
         .child(&view)

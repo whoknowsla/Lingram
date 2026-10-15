@@ -255,7 +255,7 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                     .activatable(false)
                     .selectable(false)
                     .build();
-                widget_row.update_property(&[gtk::accessible::Property::Label(section.title())]);
+                widget_row.update_property(&[gtk::accessible::Property::Label(&section.title())]);
                 picker.list.append(&widget_row);
                 picker.rows.borrow_mut().push(None);
             }

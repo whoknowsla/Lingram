@@ -1,0 +1,188 @@
+# Klavye kısayolları: onları değiştiren Ayarlar sayfası, yeni kısayolu
+# yakalayan düzenleyici, tuş adları ve hangi tuşun ne yaptığını söyleyen
+# bütün açıklamalar.
+#
+# $chord, sesli okunduğu biçimiyle bir tuş birleşimidir: "Ctrl Shift A".
+# $command bir kısayolun komut adıdır; $commands bu adların listesidir.
+# Komut adları emir kipinde olduğundan ("Yanıtla") cümlede ek almadan,
+# iki noktadan sonra durur.
+
+## Ayarlar sayfasındaki gruplar.
+
+shortcuts-category-general = Genel
+shortcuts-category-conversation = Sohbet
+shortcuts-category-history = Mesaj geçmişi
+shortcuts-category-calls = Aramalar
+
+## Komut adları.
+
+shortcuts-command-show-chats = Sohbetler sekmesini göster
+shortcuts-command-show-settings = Ayarlar sekmesini göster
+shortcuts-command-search-chats = Sohbetlerde ara
+shortcuts-command-search-conversation = Bu sohbette ara
+shortcuts-command-attach = Ekle
+shortcuts-command-emoji-picker = Emoji seçici
+shortcuts-command-record-voice = Sesli mesaj kaydet
+shortcuts-command-reply = Yanıtla
+shortcuts-command-edit = Düzenle
+shortcuts-command-forward = İlet
+shortcuts-command-open-comments = Yorumları aç
+shortcuts-command-delete = Sil
+shortcuts-command-copy-text = Metni kopyala
+shortcuts-command-save-file = Dosyayı kaydet
+shortcuts-command-retry-send = Yeniden göndermeyi dene
+shortcuts-command-read-text = Seçilebilir metni aç
+shortcuts-command-jump-to-newest = En yeni mesaja git
+shortcuts-command-voice-call = Sesli arama ya da grubun görüntülü sohbeti
+shortcuts-command-video-call = Görüntülü arama
+shortcuts-command-answer-call = Aramayı cevapla
+shortcuts-command-decline-call = Aramayı reddet
+shortcuts-command-mute-microphone = Mikrofonu kapat veya aç
+shortcuts-command-return-to-call = Arama penceresine dön
+shortcuts-command-share-screen = Görüntülü sohbette ekranı paylaş
+shortcuts-command-mute-participant = Görüntülü sohbette katılımcının sesini kapat
+
+## Değiştirici tuşlar.
+
+shortcuts-modifier-control-spoken = Ctrl
+shortcuts-modifier-control = Ctrl
+shortcuts-modifier-alt = Alt
+shortcuts-modifier-shift = Shift
+
+## Tuş adları.
+
+shortcuts-key-enter = Enter
+shortcuts-key-page-up = Page Up
+shortcuts-key-page-down = Page Down
+shortcuts-key-home = Home
+shortcuts-key-end = End
+shortcuts-key-delete = Delete
+shortcuts-key-left = Sol ok
+shortcuts-key-right = Sağ ok
+shortcuts-key-up = Yukarı ok
+shortcuts-key-down = Aşağı ok
+shortcuts-key-print = Print Screen
+shortcuts-key-comma = Virgül
+shortcuts-key-period = Nokta
+shortcuts-key-slash = Eğik çizgi
+shortcuts-key-backslash = Ters eğik çizgi
+shortcuts-key-minus = Eksi
+shortcuts-key-equal = Eşittir
+shortcuts-key-plus = Artı
+shortcuts-key-semicolon = Noktalı virgül
+shortcuts-key-colon = İki nokta
+shortcuts-key-apostrophe = Kesme işareti
+shortcuts-key-quote = Tırnak işareti
+shortcuts-key-grave = Ters tırnak
+shortcuts-key-tilde = Tilde
+shortcuts-key-left-bracket = Sol köşeli parantez
+shortcuts-key-right-bracket = Sağ köşeli parantez
+shortcuts-key-left-brace = Sol süslü parantez
+shortcuts-key-right-brace = Sağ süslü parantez
+shortcuts-key-left-parenthesis = Sol parantez
+shortcuts-key-right-parenthesis = Sağ parantez
+shortcuts-key-less = Küçüktür işareti
+shortcuts-key-greater = Büyüktür işareti
+shortcuts-key-question = Soru işareti
+shortcuts-key-exclamation = Ünlem işareti
+shortcuts-key-at = Et işareti
+shortcuts-key-number-sign = Diyez
+shortcuts-key-dollar = Dolar işareti
+shortcuts-key-percent = Yüzde işareti
+shortcuts-key-caret = Şapka işareti
+shortcuts-key-ampersand = Ve işareti
+shortcuts-key-asterisk = Yıldız işareti
+shortcuts-key-underscore = Alt çizgi
+shortcuts-key-bar = Dikey çizgi
+shortcuts-key-i = İ
+
+## Ayarlar > Klavye kısayolları.
+
+shortcuts-row = { $command }: { $chord }
+shortcuts-row-changed = { $command }: { $chord }. Varsayılan: { $default }
+shortcuts-row-none = { $command }: kısayol yok. Varsayılan: { $default }
+shortcuts-no-shortcut = Kısayol yok
+shortcuts-category-row = { $category }, { $count } kısayol
+shortcuts-category-row-changed = { $category }, { $count } kısayol, { $changed } tanesi değiştirildi
+shortcuts-list = { $items } ve { $last }
+
+## Yeni kısayolu yakalayan düzenleyici.
+
+shortcuts-capture-prompt = Yeni kısayol bekleniyor: { $command }. Enter şimdi varsayılanı geri yükler: { $default }. Esc iptal eder.
+shortcuts-capture-prompt-modified = Yeni kısayol bekleniyor: { $command }. Kısayolda Ctrl ya da Alt veya bir işlev tuşu olmalı. Enter şimdi varsayılanı geri yükler: { $default }. Esc iptal eder.
+shortcuts-held = { $chord }.
+shortcuts-held-takes = { $count ->
+        [one] Şu anda bu kısayolu şu komut kullanıyor: { $commands }. Onaylarsanız o komut kısayolsuz kalacak.
+       *[other] Şu anda bu kısayolu şu komutlar kullanıyor: { $commands }. Onaylarsanız bu komutlar kısayolsuz kalacak.
+    }
+shortcuts-held-shared-outside-calls = { $count ->
+        [one] Arama yokken bu kısayolu yine şu komut kullanır: { $commands }.
+       *[other] Arama yokken bu kısayolu yine şu komutlar kullanır: { $commands }.
+    }
+shortcuts-held-shared-during-calls = { $count ->
+        [one] Arama sırasında ise bu kısayolu şu komut kullanır: { $commands }.
+       *[other] Arama sırasında ise bu kısayolu şu komutlar kullanır: { $commands }.
+    }
+shortcuts-held-confirm = Enter onaylar, Esc iptal eder.
+shortcuts-taken-from = { $count ->
+        [one] Artık kısayolu yok: { $commands }
+       *[other] Artık kısayolları yok: { $commands }
+    }
+shortcuts-restored = { $command } kısayolu varsayılana döndü: { $chord }
+shortcuts-restored-taking = { $command } kısayolu varsayılana döndü: { $chord }. { $taken }
+shortcuts-reset-all-heading = Tüm kısayollar sıfırlansın mı?
+shortcuts-reset-all-body = Tüm klavye kısayolları varsayılanlarına döner.
+shortcuts-reset-all-done = Tüm kısayollar varsayılanlarına döndü
+shortcuts-reset-all-nothing = Tüm kısayollar zaten varsayılan durumunda
+
+## Tuşları adlandıran açıklamalar.
+
+shortcuts-hint = Kısayol: { $chord }
+shortcuts-history-move = Yukarı ve Aşağı oklar mesajlar arasında gezinir
+shortcuts-history-reply = { $chord } yanıtlar
+shortcuts-history-edit = { $chord } düzenler
+shortcuts-history-forward = { $chord } iletir
+shortcuts-history-open-comments = { $chord } kanal gönderisinin yorumlarını açar
+shortcuts-history-space = Boşluk seçer — sesli mesajda ise oynatır ve duraklatır, Shift ile Sol ve Sağ oklar oynatma hızını değiştirir
+shortcuts-history-delete = { $chord } siler
+shortcuts-history-copy-text = { $chord } kopyalar
+shortcuts-history-save-file = { $chord } medyayı kaydeder
+shortcuts-history-record-voice = { $chord } sesli mesaj kaydeder
+shortcuts-history-retry-send = { $chord } gönderilemeyen mesajı yeniden gönderir
+shortcuts-history-read-text = { $chord } mesaj metnini seçilebilir biçimde açar
+shortcuts-history-enter = Enter medyayı, anketi, yorumları ya da alıntılanan mesajı açar
+shortcuts-history-jump-to-newest = { $chord } en yeni mesaja gider
+shortcuts-history-description = { $keys }. Menü tuşu veya Shift F10, odaktaki mesajın tüm işlemlerini açar.
+shortcuts-attach-description = Ekleme menüsünü açar: fotoğraf, dosya veya yeni anket.
+shortcuts-attach-description-key = Ekleme menüsünü açar: fotoğraf, dosya veya yeni anket. { $chord } ile bu sohbetin her yerinden açılır.
+shortcuts-record-description = Kaydı başlatır; yeniden basınca kayıt gönderilir. Esc iptal eder
+shortcuts-record-description-key = { $chord } kaydı başlatır, yeniden { $chord } kaydı gönderir, Esc iptal eder
+shortcuts-recording-status = Kaydediliyor. Kayıt düğmesi gönderir, Esc iptal eder
+shortcuts-recording-status-key = Kaydediliyor. { $chord } gönderir, Esc iptal eder
+shortcuts-emoji-description = Kategorilere ayrılmış emojileri açar. Seçicide Ctrl Sol ok ve Ctrl Sağ ok kategoriler arasında geçiş yapar
+shortcuts-emoji-description-key = Kategorilere ayrılmış emojileri açar. { $chord } ile sohbetten açılır. Seçicide Ctrl Sol ok ve Ctrl Sağ ok kategoriler arasında geçiş yapar
+shortcuts-comments-hint = Menü tuşu veya Shift F10, Yorumları aç komutunu listeler.
+shortcuts-comments-hint-key = Bu gönderinin yorumlarını açmak için { $chord } kısayoluna basın. Menü tuşu veya Shift F10 da Yorumları aç komutunu listeler.
+shortcuts-failed-send = gönderilmedi — mesaj menüsünden yeniden gönderebilirsiniz
+shortcuts-failed-send-key = gönderilmedi — yeniden denemek için { $chord } kısayoluna basın
+shortcuts-call-still-running = Lingram. Arama kendi penceresinde sürüyor; Alt Tab ile aramaya dönebilirsiniz
+shortcuts-call-still-running-key = Lingram. Arama kendi penceresinde sürüyor; Alt Tab veya { $chord } ile aramaya dönebilirsiniz
+shortcuts-voice-call-description = Bu kişiyi görüntü olmadan arar
+shortcuts-voice-call-description-key = Bu kişiyi görüntü olmadan arar. Kısayol: { $chord }
+shortcuts-video-call-description = Bu kişiyi kameranız açık olarak arar
+shortcuts-video-call-description-key = Bu kişiyi kameranız açık olarak arar. Kısayol: { $chord }
+shortcuts-participants-description = Yukarı ve Aşağı oklar katılımcıları okur. Menü tuşu işlemleri açar.
+shortcuts-participants-description-key = Yukarı ve Aşağı oklar katılımcıları okur. { $chord } üzerinde bulunduğunuz katılımcının sesini kapatır. Menü tuşu işlemleri açar.
+
+## Arama başlatan tuş arama başlatamadığında.
+
+shortcuts-call-already-running = Zaten süren bir arama var
+shortcuts-call-refusal-no-chat = Aranacak sohbet yok. Önce listede bir sohbetin üzerine gelin ya da bir sohbet açın
+shortcuts-call-refusal-saved-messages = Kayıtlı Mesajlar aranamaz
+shortcuts-call-refusal-bot = Botlar aranamaz
+shortcuts-call-refusal-deleted-account = Silinmiş bir hesap aranamaz
+shortcuts-call-refusal-person-not-loaded = Bu kişinin bilgileri henüz yüklenmedi. Birazdan yeniden deneyin
+shortcuts-call-refusal-secret-chat = Aramalar gizli sohbetten değil, bu kişiyle olan normal sohbetten yapılır
+shortcuts-call-refusal-no-video-chat = Burada süren bir görüntülü sohbet yok ve başlatmak için görüntülü sohbetleri yönetme izni gerekir
+shortcuts-call-refusal-no-camera = Lingram'da görüntülü sohbetlerde kamera yok. Sohbetin Arama menüsü görüntülü sohbetine götürür
+shortcuts-call-refusal-no-camera-key = Lingram'da görüntülü sohbetlerde kamera yok. { $chord } bu sohbetin görüntülü sohbetine gider

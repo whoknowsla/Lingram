@@ -235,7 +235,7 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                     .activatable(false)
                     .selectable(false)
                     .build();
-                widget_row.update_property(&[gtk::accessible::Property::Label(section.title())]);
+                widget_row.update_property(&[gtk::accessible::Property::Label(&section.title())]);
                 inner.list.append(&widget_row);
                 inner.rows.borrow_mut().push(None);
             }

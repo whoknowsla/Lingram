@@ -12,6 +12,7 @@
 //! Telegram allows adding them, so they stay.
 
 use crate::types::{User, UserId, UserKind};
+use tg_i18n::t;
 
 /// One person offered as a prospective member.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +41,12 @@ impl PersonCandidate {
             label.push_str(self.username.trim_start_matches('@'));
         }
         if self.kind == UserKind::Bot {
-            label.push_str(", bot");
+            label.push_str(", ");
+            label.push_str(&t!("core-person-bot"));
         }
         if !self.is_contact {
-            label.push_str(", not in contacts");
+            label.push_str(", ");
+            label.push_str(&t!("core-person-not-contact"));
         }
         label
     }
@@ -84,7 +87,7 @@ pub fn member_candidates(
         seen.push(user.id);
         let name = user.full_name();
         let name = if name.trim().is_empty() {
-            format!("User {}", user.id)
+            t!("core-user-fallback-name", id = user.id.to_string())
         } else {
             name
         };

@@ -12,6 +12,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::types::{parse_int64, UserId};
+use tg_i18n::t;
 
 /// The three notification scopes TDLib exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,11 +29,11 @@ impl NotificationScope {
         NotificationScope::Channel,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            NotificationScope::Private => "Private chats",
-            NotificationScope::Group => "Groups",
-            NotificationScope::Channel => "Channels",
+            NotificationScope::Private => t!("core-notify-scope-private"),
+            NotificationScope::Group => t!("core-notify-scope-groups"),
+            NotificationScope::Channel => t!("core-notify-scope-channels"),
         }
     }
 
@@ -139,16 +140,16 @@ impl PrivacySetting {
         PrivacySetting::VoiceMessages,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            PrivacySetting::LastSeen => "Last seen and online",
-            PrivacySetting::ProfilePhoto => "Profile photo",
-            PrivacySetting::PhoneNumber => "Phone number",
-            PrivacySetting::Forwards => "Forwarded messages link back to me",
-            PrivacySetting::Calls => "Calls",
-            PrivacySetting::ChatInvites => "Group and channel invites",
-            PrivacySetting::FoundByPhoneNumber => "Finding me by phone number",
-            PrivacySetting::VoiceMessages => "Voice messages",
+            PrivacySetting::LastSeen => t!("core-privacy-last-seen"),
+            PrivacySetting::ProfilePhoto => t!("core-privacy-profile-photo"),
+            PrivacySetting::PhoneNumber => t!("core-privacy-phone-number"),
+            PrivacySetting::Forwards => t!("core-privacy-forwards"),
+            PrivacySetting::Calls => t!("core-privacy-calls"),
+            PrivacySetting::ChatInvites => t!("core-privacy-chat-invites"),
+            PrivacySetting::FoundByPhoneNumber => t!("core-privacy-found-by-phone"),
+            PrivacySetting::VoiceMessages => t!("core-privacy-voice-messages"),
         }
     }
 
@@ -186,11 +187,11 @@ impl PrivacyRule {
         PrivacyRule::Nobody,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            PrivacyRule::Everybody => "Everybody",
-            PrivacyRule::Contacts => "My contacts",
-            PrivacyRule::Nobody => "Nobody",
+            PrivacyRule::Everybody => t!("core-privacy-rule-everybody"),
+            PrivacyRule::Contacts => t!("core-privacy-rule-contacts"),
+            PrivacyRule::Nobody => t!("core-privacy-rule-nobody"),
         }
     }
 
@@ -383,12 +384,18 @@ impl PrivacyRules {
 
     /// One line for the row's subtitle: "My contacts, 2 always allowed".
     pub fn describe(&self) -> String {
-        let mut parts = vec![self.base.label().to_owned()];
+        let mut parts = vec![self.base.label()];
         if !self.allowed_users.is_empty() {
-            parts.push(format!("{} always allowed", self.allowed_users.len()));
+            parts.push(t!(
+                "core-privacy-always-allowed",
+                count = self.allowed_users.len()
+            ));
         }
         if !self.restricted_users.is_empty() {
-            parts.push(format!("{} never allowed", self.restricted_users.len()));
+            parts.push(t!(
+                "core-privacy-never-allowed",
+                count = self.restricted_users.len()
+            ));
         }
         parts.join(", ")
     }
@@ -418,18 +425,15 @@ impl PasswordState {
 
     pub fn describe(&self) -> String {
         if !self.has_password {
-            return "Off — anyone with your login code can sign in".to_owned();
+            return t!("core-password-off");
         }
-        let mut text = "On".to_owned();
-        if !self.hint.is_empty() {
-            text.push_str(&format!(", hint “{}”", self.hint));
+        let hint = self.hint.as_str();
+        match (hint.is_empty(), self.has_recovery_email) {
+            (false, true) => t!("core-password-on-hint-email", hint = hint),
+            (false, false) => t!("core-password-on-hint-no-email", hint = hint),
+            (true, true) => t!("core-password-on-email"),
+            (true, false) => t!("core-password-on-no-email"),
         }
-        text.push_str(if self.has_recovery_email {
-            ", recovery email set"
-        } else {
-            ", no recovery email"
-        });
-        text
     }
 }
 
@@ -531,13 +535,26 @@ impl ProxyEntry {
     }
 
     pub fn describe(&self) -> String {
-        format!(
-            "{}:{}, {}{}",
-            self.server,
-            self.port,
-            self.kind.label(),
-            if self.is_enabled { ", in use" } else { "" }
-        )
+        let server = self.server.as_str();
+        // The port is an address, not a quantity: passed as text so no
+        // language groups its digits.
+        let port = self.port.to_string();
+        let kind = self.kind.label();
+        if self.is_enabled {
+            t!(
+                "core-proxy-summary-in-use",
+                server = server,
+                port = port,
+                kind = kind
+            )
+        } else {
+            t!(
+                "core-proxy-summary",
+                server = server,
+                port = port,
+                kind = kind
+            )
+        }
     }
 }
 
@@ -577,11 +594,11 @@ pub enum NetworkKind {
 impl NetworkKind {
     pub const ALL: [NetworkKind; 3] = [NetworkKind::WiFi, NetworkKind::Mobile, NetworkKind::Other];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            NetworkKind::WiFi => "Wi-Fi",
-            NetworkKind::Mobile => "Mobile data",
-            NetworkKind::Other => "Other connections",
+            NetworkKind::WiFi => t!("core-network-wifi"),
+            NetworkKind::Mobile => t!("core-network-mobile"),
+            NetworkKind::Other => t!("core-network-other"),
         }
     }
 
@@ -717,12 +734,17 @@ impl WebSession {
 }
 
 /// The auto-delete choices Telegram offers for new chats, in seconds.
-pub const AUTO_DELETE_OPTIONS: [(&str, i64); 4] = [
-    ("Off", 0),
-    ("After 1 day", 86_400),
-    ("After 1 week", 604_800),
-    ("After 1 month", 2_678_400),
-];
+pub const AUTO_DELETE_OPTIONS: [i64; 4] = [0, 86_400, 604_800, 2_678_400];
+
+/// The names of [`AUTO_DELETE_OPTIONS`], in the same order.
+pub fn auto_delete_labels() -> [String; 4] {
+    [
+        t!("common-off"),
+        t!("core-auto-delete-day"),
+        t!("core-auto-delete-week"),
+        t!("core-auto-delete-month"),
+    ]
+}
 
 /// One logged-in device (TDLib `session`). Named `ActiveSession` so it cannot
 /// be confused with this crate's account `Session`.
@@ -760,7 +782,7 @@ impl ActiveSession {
     pub fn describe(&self) -> String {
         let mut parts = Vec::with_capacity(5);
         if self.is_current {
-            parts.push("This device".to_owned());
+            parts.push(t!("core-session-this-device"));
         }
         let app = if self.application_version.is_empty() {
             self.application_name.clone()
@@ -1112,6 +1134,50 @@ mod tests {
         assert_eq!(
             (stats.sent, stats.received, stats.since_date),
             (15, 21, 100)
+        );
+    }
+
+    /// Each subtitle is one whole sentence per case in the catalog, so
+    /// Turkish keeps its own word order and never pluralises after a number.
+    #[test]
+    fn settings_subtitles_read_in_turkish() {
+        let rules = PrivacyRules {
+            base: PrivacyRule::Contacts,
+            allowed_users: vec![7],
+            restricted_users: vec![9, 11],
+            carried: Vec::new(),
+        };
+        let password = PasswordState {
+            has_password: true,
+            hint: "kedi".to_owned(),
+            has_recovery_email: true,
+            recovery_email_pattern: String::new(),
+        };
+        let proxy = ProxyEntry {
+            id: 1,
+            server: "10.0.0.1".to_owned(),
+            port: 1080,
+            kind: ProxyKind::Mtproto {
+                secret: String::new(),
+            },
+            is_enabled: true,
+        };
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                rules.describe(),
+                "Kişilerim, her zaman izin verilen 1 kişi, hiç izin verilmeyen 2 kişi"
+            );
+            assert_eq!(
+                password.describe(),
+                "Açık, ipucu “kedi”, kurtarma e-postası ayarlı"
+            );
+            assert_eq!(proxy.describe(), "10.0.0.1:1080, MTProto, kullanımda");
+            assert_eq!(auto_delete_labels()[0], "Kapalı");
+        });
+        assert_eq!(password.describe(), "On, hint “kedi”, recovery email set");
+        assert_eq!(
+            auto_delete_labels(),
+            ["Off", "After 1 day", "After 1 week", "After 1 month"]
         );
     }
 }

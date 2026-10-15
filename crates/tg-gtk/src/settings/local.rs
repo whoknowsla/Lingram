@@ -26,7 +26,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     );
     let settings = ctx.prefs.get();
 
-    let scheme_labels: Vec<&str> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
+    let scheme_labels: Vec<String> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
+    let scheme_labels: Vec<&str> = scheme_labels.iter().map(String::as_str).collect();
     let (scheme_row, scheme) = super::choice_row(
         "Theme",
         "Light, dark, or whatever the desktop uses",
@@ -105,7 +106,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     .with_icon(&["preferences-desktop-accessibility-symbolic"], 5);
     let settings = ctx.prefs.get();
 
-    let verbosity_labels: Vec<&str> = Verbosity::ALL.iter().map(|v| v.label()).collect();
+    let verbosity_labels: Vec<String> = Verbosity::ALL.iter().map(|v| v.label()).collect();
+    let verbosity_labels: Vec<&str> = verbosity_labels.iter().map(String::as_str).collect();
     let (verbosity_row, verbosity) = super::choice_row(
         "Spoken announcements",
         "How much the app says on its own",

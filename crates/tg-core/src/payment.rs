@@ -7,10 +7,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::types::parse_int64;
+use tg_i18n::t;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductInfo {
@@ -474,37 +474,52 @@ pub enum CardProblem {
 }
 
 impl CardProblem {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
-            CardProblem::Number => "Enter a valid card number",
-            CardProblem::Expiry => "Enter a valid future expiry date as month slash year",
-            CardProblem::SecurityCode => "Enter the 3 or 4 digit security code",
-            CardProblem::CardholderName => "Enter the cardholder name",
-            CardProblem::Country => "Enter a two-letter billing country code",
-            CardProblem::PostalCode => "Enter the billing postal code",
+            CardProblem::Number => t!("core-payment-card-number"),
+            CardProblem::Expiry => t!("core-payment-card-expiry"),
+            CardProblem::SecurityCode => t!("core-payment-card-security-code"),
+            CardProblem::CardholderName => t!("core-payment-card-holder"),
+            CardProblem::Country => t!("core-payment-card-country"),
+            CardProblem::PostalCode => t!("core-payment-card-postal-code"),
         }
     }
 }
 
-#[derive(Debug, Error)]
+/// Why a checkout step failed. Its `Display` is the sentence the checkout
+/// window shows and speaks.
+#[derive(Debug)]
 pub enum PaymentError {
-    #[error("Telegram returned an invalid payment form")]
     InvalidForm,
-    #[error("{0}")]
     Card(CardProblem),
-    #[error("The payment provider address is not secure")]
     InsecureProvider,
-    #[error("Could not reach the payment provider")]
     Network,
-    #[error("The payment provider rejected the card: {0}")]
+    /// The provider's own explanation, as it gave it.
     Provider(String),
-    #[error("The payment provider returned an invalid response")]
     InvalidProviderResponse,
 }
 
+impl std::fmt::Display for PaymentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            PaymentError::InvalidForm => t!("core-payment-error-invalid-form"),
+            PaymentError::Card(problem) => problem.message(),
+            PaymentError::InsecureProvider => t!("core-payment-error-insecure"),
+            PaymentError::Network => t!("core-payment-error-network"),
+            PaymentError::Provider(reason) => {
+                t!("core-payment-error-rejected", reason = reason.as_str())
+            }
+            PaymentError::InvalidProviderResponse => t!("core-payment-error-invalid-response"),
+        };
+        formatter.write_str(&text)
+    }
+}
+
+impl std::error::Error for PaymentError {}
+
 impl std::fmt::Display for CardProblem {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.message())
+        formatter.write_str(&self.message())
     }
 }
 
@@ -522,10 +537,10 @@ pub async fn tokenize_card(
     let validated = card
         .validate(&provider, current_year_month())
         .map_err(PaymentError::Card)?;
-    let title = format!(
-        "{} ending in {}",
-        card_brand(&validated.number),
-        &validated.number[validated.number.len().saturating_sub(4)..]
+    let title = t!(
+        "core-payment-card-title",
+        brand = card_brand(&validated.number),
+        digits = &validated.number[validated.number.len().saturating_sub(4)..]
     );
     let data = match provider {
         PaymentProvider::Stripe {
@@ -697,8 +712,7 @@ fn provider_message(body: &Value) -> String {
         .as_str()
         .or_else(|| body["message"].as_str())
         .filter(|message| !message.trim().is_empty())
-        .unwrap_or("the provider did not give a reason")
-        .to_owned()
+        .map_or_else(|| t!("core-payment-no-reason"), str::to_owned)
 }
 
 fn parse_expiry(value: &str) -> Option<(u32, u32)> {
@@ -728,19 +742,21 @@ fn passes_luhn(number: &str) -> bool {
     sum != 0 && sum.is_multiple_of(10)
 }
 
-fn card_brand(number: &str) -> &'static str {
+/// The card network's name, which stays as the network writes it, or the
+/// word for a card when the number names no network this client knows.
+fn card_brand(number: &str) -> String {
     if number.starts_with('4') {
-        "Visa"
+        "Visa".to_owned()
     } else if number.starts_with("34") || number.starts_with("37") {
-        "American Express"
+        "American Express".to_owned()
     } else if number
         .get(..2)
         .and_then(|prefix| prefix.parse::<u32>().ok())
         .is_some_and(|prefix| (51..=55).contains(&prefix))
     {
-        "Mastercard"
+        "Mastercard".to_owned()
     } else {
-        "Card"
+        t!("core-payment-card-generic")
     }
 }
 
@@ -796,18 +812,26 @@ fn i64_list(v: &Value) -> Vec<i64> {
 /// never be mistaken for another currency.
 pub fn format_amount(amount: i64, currency: &str) -> String {
     let decimals = currency_decimals(currency);
+    // The ISO code is a protocol value, never wording, so upper-casing it is
+    // no case change to translated text.
+    let currency = currency.to_ascii_uppercase();
     if decimals == 0 {
-        return format!("{amount} {}", currency.to_ascii_uppercase());
+        return t!(
+            "core-payment-amount-whole",
+            whole = amount.to_string(),
+            currency = currency
+        );
     }
     let scale = 10_i64.pow(decimals);
     let sign = if amount < 0 { "-" } else { "" };
     let absolute = amount.saturating_abs();
-    format!(
-        "{sign}{}.{:0width$} {}",
-        absolute / scale,
-        absolute % scale,
-        currency.to_ascii_uppercase(),
-        width = decimals as usize
+    // Digits are passed as text: they are exact, and the catalog decides
+    // only the separator between them.
+    t!(
+        "core-payment-amount",
+        whole = format!("{sign}{}", absolute / scale),
+        fraction = format!("{:0width$}", absolute % scale, width = decimals as usize),
+        currency = currency
     )
 }
 
@@ -955,5 +979,26 @@ mod tests {
         assert_eq!(format_amount(149900, "try"), "1499.00 TRY");
         assert_eq!(format_amount(500, "JPY"), "500 JPY");
         assert_eq!(format_amount(-1234, "KWD"), "-1.234 KWD");
+    }
+
+    /// Amounts keep their exact digits; only the separator is the
+    /// language's.
+    #[test]
+    fn amounts_and_card_errors_read_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(format_amount(1250, "usd"), "12,50 USD");
+            assert_eq!(format_amount(-5, "EUR"), "-0,05 EUR");
+            assert_eq!(format_amount(1500, "JPY"), "1500 JPY");
+            assert_eq!(
+                PaymentError::Provider("declined".to_owned()).to_string(),
+                "Ödeme sağlayıcısı kartı reddetti: declined"
+            );
+            assert_eq!(card_brand("6011000000000004"), "Kart");
+        });
+        assert_eq!(format_amount(-5, "EUR"), "-0.05 EUR");
+        assert_eq!(
+            PaymentError::Card(CardProblem::Number).to_string(),
+            "Enter a valid card number"
+        );
     }
 }

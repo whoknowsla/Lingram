@@ -19,10 +19,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     )
     .with_icon(&["channel-secure-symbolic", "security-high-symbolic"], 3);
 
-    let labels: Vec<&str> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
+    let labels: Vec<String> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     let mut combos = Vec::new();
     for setting in PrivacySetting::ALL {
-        let (combo_row, combo) = super::choice_row(setting.label(), "Who can see this", &labels, 0);
+        let (combo_row, combo) =
+            super::choice_row(&setting.label(), "Who can see this", &labels, 0);
         row.add_row(combo_row.widget());
         combo.connect_selected_notify(clone!(
             #[strong]

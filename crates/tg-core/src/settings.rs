@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::NetworkKind;
 use crate::shortcuts::Overrides;
 use crate::types::UserId;
+use tg_i18n::t;
 
 /// How much the client says out loud. The tiers come from the announcement
 /// policy matrix (`accessibility-observations.md §6`), which prescribes a
@@ -33,11 +34,11 @@ pub enum Verbosity {
 impl Verbosity {
     pub const ALL: [Verbosity; 3] = [Verbosity::Quiet, Verbosity::Important, Verbosity::Verbose];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Verbosity::Quiet => "Quiet — only errors and what I ask for",
-            Verbosity::Important => "Important — new messages, errors, drafts",
-            Verbosity::Verbose => "Verbose — also confirmations like “Copied”",
+            Verbosity::Quiet => t!("core-verbosity-quiet"),
+            Verbosity::Important => t!("core-verbosity-important"),
+            Verbosity::Verbose => t!("core-verbosity-verbose"),
         }
     }
 }
@@ -123,11 +124,11 @@ fn id_from_legacy_metadata(metadata: &str) -> String {
 impl ColorScheme {
     pub const ALL: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            ColorScheme::System => "Follow the system",
-            ColorScheme::Light => "Light",
-            ColorScheme::Dark => "Dark",
+            ColorScheme::System => t!("core-color-scheme-system"),
+            ColorScheme::Light => t!("core-color-scheme-light"),
+            ColorScheme::Dark => t!("core-color-scheme-dark"),
         }
     }
 }

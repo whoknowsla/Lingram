@@ -29,6 +29,7 @@
 //! whole walk at its last step.
 
 use crate::types::{MessageId, MessageProperties};
+use tg_i18n::t;
 
 /// TDLib's documented limit for `reportChat.text`, in characters.
 pub const MAX_REPORT_TEXT: usize = 1024;
@@ -185,7 +186,7 @@ impl ReportFlow {
                 message_ids,
                 text: String::new(),
             },
-            pending_heading: "Report".to_owned(),
+            pending_heading: t!("core-report-heading"),
             current: None,
             history: Vec::new(),
         }

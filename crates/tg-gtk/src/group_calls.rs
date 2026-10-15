@@ -678,7 +678,7 @@ impl Coordinator {
                         self.end_screen_sharing();
                     }
                     self.announce(
-                        tg_summary::call_control_failed(crate::calls::summary_control(control)),
+                        &tg_summary::call_control_failed(crate::calls::summary_control(control)),
                         Class::Urgent,
                     );
                 }
@@ -696,7 +696,7 @@ impl Coordinator {
                         active.share_pending = false;
                     }
                     self.refresh_controls();
-                    self.announce(tg_summary::screen_share_announcement(true), Class::Urgent);
+                    self.announce(&tg_summary::screen_share_announcement(true), Class::Urgent);
                 }
                 NativeEvent::Error(error) => {
                     self.fail(&format!("Video chat media failed: {error}"));
@@ -866,7 +866,7 @@ impl Coordinator {
             );
         } else {
             self.announce(
-                tg_summary::self_mute_announcement(if muted {
+                &tg_summary::self_mute_announcement(if muted {
                     SelfMuteState::Muted
                 } else {
                     SelfMuteState::Unmuted
@@ -1070,10 +1070,10 @@ impl Coordinator {
         // A call that ends while the screen is out takes the share with it.
         // The user has no other way to learn their screen is private again.
         if was_sharing {
-            self.announce(tg_summary::screen_share_announcement(false), Class::Urgent);
+            self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
         }
         self.announce(
-            tg_summary::group_call_ended_announcement(reason),
+            &tg_summary::group_call_ended_announcement(reason),
             Class::Urgent,
         );
         if let Some(window) = self.inner.window.borrow_mut().take() {
@@ -1238,10 +1238,10 @@ impl Coordinator {
         let me = self.inner.session.store.group_call_self(group_call_id);
         let state = group_call::self_mute_state(me.as_ref(), muted);
         let label = tg_summary::self_mute_label(state);
-        window.mute.set_label(label);
+        window.mute.set_label(&label);
         window
             .mute
-            .update_property(&[gtk::accessible::Property::Label(label)]);
+            .update_property(&[gtk::accessible::Property::Label(&label)]);
 
         let call = self.inner.session.store.group_call(group_call_id);
         let can_manage = call.as_ref().is_some_and(|call| call.can_be_managed);
@@ -1254,9 +1254,9 @@ impl Coordinator {
                 let label =
                     tg_summary::screen_share_label(entry == group_call::ScreenShareEntry::Stop);
                 window.share.set_visible(true);
-                window.share.set_label(label);
+                window.share.set_label(&label);
                 window.share.update_property(&[
-                    gtk::accessible::Property::Label(label),
+                    gtk::accessible::Property::Label(&label),
                     gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
                         &self.inner.prefs.keymap(),
                         Command::ShareScreen,
@@ -1313,7 +1313,7 @@ impl Coordinator {
         };
         match action {
             Some(false) => {
-                self.announce(tg_summary::screen_share_announcement(false), Class::Urgent);
+                self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
                 self.refresh_controls();
                 self.end_screen_sharing();
             }
@@ -1652,11 +1652,11 @@ impl CallWindow {
         // happen costs no tab stop. Its label is its accessible name because
         // the one button says two different things.
         let share = gtk::Button::builder()
-            .label(tg_summary::screen_share_label(false))
+            .label(tg_summary::screen_share_label(false).as_str())
             .visible(false)
             .build();
         share.update_property(&[
-            gtk::accessible::Property::Label(tg_summary::screen_share_label(false)),
+            gtk::accessible::Property::Label(&tg_summary::screen_share_label(false)),
             gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
                 &keymap,
                 Command::ShareScreen,

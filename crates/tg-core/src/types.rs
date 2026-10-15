@@ -6,6 +6,7 @@
 //! (`order`, `media_album_id`) and are parsed here.
 
 use serde_json::{json, Value};
+use tg_i18n::t;
 
 pub type ChatId = i64;
 pub type MessageId = i64;
@@ -161,7 +162,7 @@ pub struct CodeInfo {
     /// Code length (0 = unknown).
     pub length: i64,
     /// Human description of the delivery channel ("Telegram", "SMS"…).
-    pub via: &'static str,
+    pub via: String,
     /// The number the code was sent to, as TDLib has it — what the user
     /// checks for a typo before going back to change it.
     pub phone_number: String,
@@ -192,18 +193,19 @@ impl AuthState {
             "authorizationStateWaitPhoneNumber" => AuthState::WaitPhoneNumber,
             "authorizationStateWaitCode" => {
                 let ty = &state["code_info"]["type"];
+                // Product names stay as they are; the rest are wording.
                 let via = match ty["@type"].as_str().unwrap_or("") {
-                    "authenticationCodeTypeTelegramMessage" => "Telegram",
+                    "authenticationCodeTypeTelegramMessage" => "Telegram".to_owned(),
                     "authenticationCodeTypeSms"
                     | "authenticationCodeTypeSmsWord"
-                    | "authenticationCodeTypeSmsPhrase" => "SMS",
-                    "authenticationCodeTypeCall" => "phone call",
-                    "authenticationCodeTypeFlashCall" => "flash call",
-                    "authenticationCodeTypeMissedCall" => "missed call",
-                    "authenticationCodeTypeFragment" => "Fragment",
+                    | "authenticationCodeTypeSmsPhrase" => "SMS".to_owned(),
+                    "authenticationCodeTypeCall" => t!("core-code-via-call"),
+                    "authenticationCodeTypeFlashCall" => t!("core-code-via-flash-call"),
+                    "authenticationCodeTypeMissedCall" => t!("core-code-via-missed-call"),
+                    "authenticationCodeTypeFragment" => "Fragment".to_owned(),
                     "authenticationCodeTypeFirebaseAndroid"
-                    | "authenticationCodeTypeFirebaseIos" => "app",
-                    _ => "message",
+                    | "authenticationCodeTypeFirebaseIos" => t!("core-code-via-app"),
+                    _ => t!("core-code-via-message"),
                 };
                 AuthState::WaitCode(CodeInfo {
                     length: ty["length"].as_i64().unwrap_or(0),
@@ -404,24 +406,25 @@ fn push_content_summary(v: &Value) -> String {
         return text.to_owned();
     }
     match v["@type"].as_str().unwrap_or("") {
-        "pushMessageContentPhoto" => "Photo",
-        "pushMessageContentVideo" => "Video",
-        "pushMessageContentAnimation" => "GIF",
-        "pushMessageContentAudio" => "Music",
-        "pushMessageContentVoiceNote" => "Voice message",
-        "pushMessageContentVideoNote" => "Round message",
-        "pushMessageContentDocument" => "Document",
-        "pushMessageContentSticker" => "Sticker",
-        "pushMessageContentPoll" => "Poll",
-        "pushMessageContentContact" => "Contact",
-        "pushMessageContentLocation" | "pushMessageContentLiveLocation" => "Location",
-        "pushMessageContentGame" => "Game",
-        "pushMessageContentInvoice" => "Invoice",
-        "pushMessageContentScreenshotTaken" => "Screenshot taken",
-        "pushMessageContentHidden" => "New message",
-        _ => "New message",
+        "pushMessageContentPhoto" => t!("core-kind-photo"),
+        "pushMessageContentVideo" => t!("core-kind-video"),
+        "pushMessageContentAnimation" => t!("core-kind-gif"),
+        "pushMessageContentAudio" => t!("core-kind-music"),
+        "pushMessageContentVoiceNote" => t!("core-kind-voice"),
+        "pushMessageContentVideoNote" => t!("core-kind-round"),
+        "pushMessageContentDocument" => t!("core-kind-document"),
+        "pushMessageContentSticker" => t!("core-kind-sticker"),
+        "pushMessageContentPoll" => t!("core-kind-poll"),
+        "pushMessageContentContact" => t!("core-kind-contact"),
+        "pushMessageContentLocation" | "pushMessageContentLiveLocation" => {
+            t!("core-kind-location")
+        }
+        "pushMessageContentGame" => t!("core-kind-game"),
+        "pushMessageContentInvoice" => t!("core-kind-invoice"),
+        "pushMessageContentScreenshotTaken" => t!("core-push-screenshot"),
+        "pushMessageContentHidden" => t!("core-push-new-message"),
+        _ => t!("core-push-new-message"),
     }
-    .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,7 +1896,7 @@ impl ReactionType {
     pub fn fallback_label(&self) -> String {
         match self {
             ReactionType::Emoji(emoji) => emoji.clone(),
-            ReactionType::CustomEmoji(_) => "Custom emoji".to_owned(),
+            ReactionType::CustomEmoji(_) => t!("core-reaction-custom-emoji"),
             ReactionType::Paid => "⭐".to_owned(),
         }
     }
@@ -2040,15 +2043,15 @@ pub enum MediaKind {
 impl MediaKind {
     /// Verb used in menus and announcements ("Open photo", "Play voice
     /// message").
-    pub fn open_label(self) -> &'static str {
+    pub fn open_label(self) -> String {
         match self {
-            MediaKind::Photo => "Open photo",
-            MediaKind::Video => "Play video",
-            MediaKind::Animation => "Play GIF",
-            MediaKind::Audio => "Play music",
-            MediaKind::Voice => "Play voice message",
-            MediaKind::VideoNote => "Play round message",
-            MediaKind::Document => "Open document",
+            MediaKind::Photo => t!("core-media-open-photo"),
+            MediaKind::Video => t!("core-media-play-video"),
+            MediaKind::Animation => t!("core-media-play-gif"),
+            MediaKind::Audio => t!("core-media-play-music"),
+            MediaKind::Voice => t!("core-media-play-voice"),
+            MediaKind::VideoNote => t!("core-media-play-round"),
+            MediaKind::Document => t!("core-media-open-document"),
         }
     }
 }
@@ -2107,15 +2110,14 @@ impl Poll {
             PollKind::Regular
         };
         let vote_restriction = match v["vote_restriction_reason"]["@type"].as_str().unwrap_or("") {
-            "pollVoteRestrictionReasonClosed" => "This poll is closed",
-            "pollVoteRestrictionReasonYetUnsent" => "Send the poll before voting",
-            "pollVoteRestrictionReasonScheduled" => "Voting opens after the poll is sent",
-            "pollVoteRestrictionReasonCountryRestricted" => "Voting is unavailable in your country",
-            "pollVoteRestrictionReasonMembershipRequired" => "Join the group before voting",
-            "pollVoteRestrictionReasonOther" => "Voting is unavailable",
-            _ => "",
-        }
-        .to_owned();
+            "pollVoteRestrictionReasonClosed" => t!("core-poll-closed"),
+            "pollVoteRestrictionReasonYetUnsent" => t!("core-poll-not-sent"),
+            "pollVoteRestrictionReasonScheduled" => t!("core-poll-scheduled"),
+            "pollVoteRestrictionReasonCountryRestricted" => t!("core-poll-country"),
+            "pollVoteRestrictionReasonMembershipRequired" => t!("core-poll-membership"),
+            "pollVoteRestrictionReasonOther" => t!("core-poll-unavailable"),
+            _ => String::new(),
+        };
         Self {
             id: parse_int64(&v["id"]),
             question: spoken(&v["question"]["text"]),
@@ -2282,7 +2284,7 @@ impl MessageContent {
                 MessageContent::Service(service_text(v, is_channel_post))
             }
             other => MessageContent::Other {
-                kind: content_kind_label(other).to_owned(),
+                kind: content_kind_label(other),
                 caption: caption(),
             },
         }
@@ -2374,24 +2376,22 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
     let title = spoken(&v["title"]);
     let title = title.as_str();
     match v["@type"].as_str().unwrap_or("") {
-        "messageChatAddMembers" => "added a member".to_owned(),
-        "messageChatDeleteMember" => "removed a member".to_owned(),
-        "messageChatJoinByLink" => "joined the group via invite link".to_owned(),
-        "messageChatJoinByRequest" => "joined the group".to_owned(),
+        "messageChatAddMembers" => t!("core-service-added-member"),
+        "messageChatDeleteMember" => t!("core-service-removed-member"),
+        "messageChatJoinByLink" => t!("core-service-joined-by-link"),
+        "messageChatJoinByRequest" => t!("core-service-joined-by-request"),
         "messageChatChangeTitle" => {
             if title.is_empty() {
-                "changed the name".to_owned()
+                t!("core-service-changed-name")
             } else {
-                format!("changed the name to {title}")
+                t!("core-service-changed-name-to", title = title)
             }
         }
-        "messageChatChangePhoto" => "changed the photo".to_owned(),
-        "messageChatDeletePhoto" => "removed the photo".to_owned(),
-        "messageChatSetTheme" => "changed the theme".to_owned(),
-        "messageChatSetMessageAutoDeleteTime" => "changed the auto-delete timer".to_owned(),
-        "messageChatUpgradeTo" | "messageChatUpgradeFrom" => {
-            "upgraded the group to a supergroup".to_owned()
-        }
+        "messageChatChangePhoto" => t!("core-service-changed-photo"),
+        "messageChatDeletePhoto" => t!("core-service-removed-photo"),
+        "messageChatSetTheme" => t!("core-service-changed-theme"),
+        "messageChatSetMessageAutoDeleteTime" => t!("core-service-changed-auto-delete"),
+        "messageChatUpgradeTo" | "messageChatUpgradeFrom" => t!("core-service-upgraded"),
         // Unigram splits these two the same way (`MessageService.cs`
         // `UpdateBasicGroupChatCreate` / `UpdateSupergroupChatCreate`): a
         // basic group is always a group, but `messageSupergroupChatCreate`
@@ -2399,31 +2399,31 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
         // only `is_channel_post` tells them apart. Saying "group" for a
         // channel is what the chat list used to do.
         "messageBasicGroupChatCreate" | "messageSupergroupChatCreate" => {
-            let noun = if is_channel_post { "channel" } else { "group" };
-            if title.is_empty() {
-                format!("created the {noun}")
-            } else {
-                format!("created the {noun} {title}")
+            match (is_channel_post, title.is_empty()) {
+                (true, true) => t!("core-service-created-channel"),
+                (true, false) => t!("core-service-created-channel-named", title = title),
+                (false, true) => t!("core-service-created-group"),
+                (false, false) => t!("core-service-created-group-named", title = title),
             }
         }
-        "messagePinMessage" => "pinned a message".to_owned(),
-        "messageContactRegistered" => "joined Telegram".to_owned(),
-        "messageVideoChatStarted" => "started a video chat".to_owned(),
-        "messageVideoChatEnded" => "ended the video chat".to_owned(),
-        "messageVideoChatScheduled" => "scheduled a video chat".to_owned(),
+        "messagePinMessage" => t!("core-service-pinned"),
+        "messageContactRegistered" => t!("core-service-joined-telegram"),
+        "messageVideoChatStarted" => t!("core-service-video-chat-started"),
+        "messageVideoChatEnded" => t!("core-service-video-chat-ended"),
+        "messageVideoChatScheduled" => t!("core-service-video-chat-scheduled"),
         "messageForumTopicCreated" => {
             if title.is_empty() {
-                "created a topic".to_owned()
+                t!("core-service-created-topic")
             } else {
-                format!("created the topic {title}")
+                t!("core-service-created-topic-named", title = title)
             }
         }
-        "messageForumTopicEdited" => "edited the topic".to_owned(),
-        "messageForumTopicIsClosedToggled" => "changed the topic status".to_owned(),
-        "messageForumTopicIsHiddenToggled" => "changed the topic visibility".to_owned(),
-        "messageScreenshotTaken" => "took a screenshot".to_owned(),
-        "messageExpiredPhoto" => "Photo expired".to_owned(),
-        "messageExpiredVideo" => "Video expired".to_owned(),
+        "messageForumTopicEdited" => t!("core-service-edited-topic"),
+        "messageForumTopicIsClosedToggled" => t!("core-service-topic-status"),
+        "messageForumTopicIsHiddenToggled" => t!("core-service-topic-visibility"),
+        "messageScreenshotTaken" => t!("core-service-screenshot"),
+        "messageExpiredPhoto" => t!("core-service-photo-expired"),
+        "messageExpiredVideo" => t!("core-service-video-expired"),
         // TDLib pre-renders this one for the client.
         "messageCustomServiceAction" => spoken(&v["text"]),
         other => other.to_owned(),
@@ -2433,28 +2433,28 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
 /// Human labels for non-text content, mirroring Unigram's
 /// `Automation.GetSummary` families (subset; the rest fall back to the
 /// constructor name).
-fn content_kind_label(type_name: &str) -> &str {
+fn content_kind_label(type_name: &str) -> String {
     match type_name {
-        "messagePhoto" => "Photo",
-        "messageVideo" => "Video",
-        "messageVoiceNote" => "Voice message",
-        "messageVideoNote" => "Round message",
-        "messageAudio" => "Music",
-        "messageDocument" => "Document",
-        "messageSticker" => "Sticker",
-        "messageAnimation" => "GIF",
-        "messagePoll" => "Poll",
-        "messageContact" => "Contact",
-        "messageLocation" => "Location",
-        "messageVenue" => "Venue",
-        "messageGame" => "Game",
-        "messageInvoice" => "Invoice",
-        "messageDice" => "Dice",
-        "messageAnimatedEmoji" => "Emoji",
-        "messageStory" => "Story",
-        "messageCall" => "Call",
-        "messagePaidMedia" => "Paid media",
-        "messageGiveaway" => "Giveaway",
+        "messagePhoto" => t!("core-kind-photo"),
+        "messageVideo" => t!("core-kind-video"),
+        "messageVoiceNote" => t!("core-kind-voice"),
+        "messageVideoNote" => t!("core-kind-round"),
+        "messageAudio" => t!("core-kind-music"),
+        "messageDocument" => t!("core-kind-document"),
+        "messageSticker" => t!("core-kind-sticker"),
+        "messageAnimation" => t!("core-kind-gif"),
+        "messagePoll" => t!("core-kind-poll"),
+        "messageContact" => t!("core-kind-contact"),
+        "messageLocation" => t!("core-kind-location"),
+        "messageVenue" => t!("core-kind-venue"),
+        "messageGame" => t!("core-kind-game"),
+        "messageInvoice" => t!("core-kind-invoice"),
+        "messageDice" => t!("core-kind-dice"),
+        "messageAnimatedEmoji" => t!("core-kind-emoji"),
+        "messageStory" => t!("core-kind-story"),
+        "messageCall" => t!("core-kind-call"),
+        "messagePaidMedia" => t!("core-kind-paid-media"),
+        "messageGiveaway" => t!("core-kind-giveaway"),
         _ => {
             if type_name.starts_with("messageChat")
                 || type_name.starts_with("messagePin")
@@ -2466,9 +2466,9 @@ fn content_kind_label(type_name: &str) -> &str {
                 || type_name.starts_with("messageGift")
                 || type_name.starts_with("messagePremiumGift")
             {
-                "Service message"
+                t!("core-kind-service")
             } else {
-                "Attachment"
+                t!("core-kind-attachment")
             }
         }
     }
@@ -3254,7 +3254,7 @@ mod tests {
             AuthState::parse(&v),
             AuthState::WaitCode(CodeInfo {
                 length: 5,
-                via: "Telegram",
+                via: "Telegram".to_owned(),
                 phone_number: "+15550001234".to_owned(),
             })
         );
@@ -3272,7 +3272,7 @@ mod tests {
         };
         let code = AuthState::WaitCode(CodeInfo {
             length: 5,
-            via: "SMS",
+            via: "SMS".to_owned(),
             phone_number: String::new(),
         });
         for state in [
@@ -4059,7 +4059,7 @@ pub enum ChatEventAction {
     },
     VideoChatParticipantVolumeLevelChanged {
         participant_id: Option<MessageSender>,
-        /// Per mille, as TDLib reports it.
+        /// Hundredths of a per cent (1–20000), as TDLib reports it.
         volume_level: i64,
     },
     IsForumToggled(bool),
@@ -4584,5 +4584,61 @@ mod forum_parsing_tests {
         }));
         assert!(group.is_forum);
         assert!(group.has_forum_tabs);
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+
+    /// A service message is the predicate after its sender's name, so the
+    /// chat's title sits where Turkish puts it rather than after the verb,
+    /// and no case ending is ever attached to it.
+    #[test]
+    fn service_messages_read_in_turkish() {
+        let channel =
+            serde_json::json!({"@type": "messageSupergroupChatCreate", "title": "Haberler"});
+        let renamed = serde_json::json!({"@type": "messageChatChangeTitle", "title": "Ekip"});
+        let unknown = serde_json::json!({"@type": "messageVenue"});
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                MessageContent::parse_in(&channel, true),
+                MessageContent::Service("Haberler kanalını oluşturdu".into())
+            );
+            assert_eq!(
+                MessageContent::parse_in(&renamed, false),
+                MessageContent::Service("adı Ekip olarak değiştirdi".into())
+            );
+            assert!(matches!(
+                MessageContent::parse(&unknown),
+                MessageContent::Other { kind, .. } if kind == "Mekân"
+            ));
+            assert_eq!(MediaKind::Voice.open_label(), "Sesli mesajı oynat");
+        });
+        assert_eq!(
+            MessageContent::parse_in(&renamed, false),
+            MessageContent::Service("changed the name to Ekip".into())
+        );
+    }
+
+    /// The delivery channel completes "Enter the code sent via …"; product
+    /// names stay as they are in every language.
+    #[test]
+    fn a_code_channel_is_named_in_the_readers_language() {
+        let state = |kind: &str| {
+            serde_json::json!({
+                "@type": "authorizationStateWaitCode",
+                "code_info": {"phone_number": "+90", "type": {"@type": kind, "length": 5}}
+            })
+        };
+        let via = |kind: &str| match AuthState::parse(&state(kind)) {
+            AuthState::WaitCode(info) => info.via,
+            other => panic!("not a code state: {other:?}"),
+        };
+        tg_i18n::with_language("tr", || {
+            assert_eq!(via("authenticationCodeTypeCall"), "telefon araması");
+            assert_eq!(via("authenticationCodeTypeSms"), "SMS");
+        });
+        assert_eq!(via("authenticationCodeTypeCall"), "phone call");
     }
 }

@@ -33,7 +33,7 @@ pub fn present(
     on_created: impl Fn(ChatId) + 'static,
 ) {
     let is_channel = kind.is_channel();
-    let title_text = tg_summary::new_chat_title(kind);
+    let title_text = &*tg_summary::new_chat_title(kind);
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -70,7 +70,7 @@ pub fn present(
 
     let name = gtk::Entry::new();
     root.append(&labelled(
-        tg_summary::chat_name_label(is_channel),
+        &tg_summary::chat_name_label(is_channel),
         &name,
         "",
     ));

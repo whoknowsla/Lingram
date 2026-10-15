@@ -33,6 +33,7 @@ use std::future::Future;
 use std::path::Path;
 
 use base64::Engine as _;
+use tg_i18n::t;
 use zeroize::Zeroizing;
 
 /// Bytes of key material. TDLib accepts any length; 32 is what its own
@@ -133,7 +134,7 @@ impl DatabaseKey {
     pub fn generate() -> Result<DatabaseKey, String> {
         let mut bytes = Zeroizing::new(vec![0u8; KEY_BYTES]);
         getrandom::fill(&mut bytes)
-            .map_err(|e| format!("no source of randomness on this system: {e}"))?;
+            .map_err(|e| t!("core-keystore-no-randomness", error = e.to_string()))?;
         Ok(DatabaseKey(bytes))
     }
 
@@ -203,7 +204,7 @@ where
     let task = crate::runtime().spawn(work);
     async move {
         task.await
-            .map_err(|e| format!("the password store could not be reached ({e})"))
+            .map_err(|e| t!("core-keystore-unreachable", error = e.to_string()))
     }
 }
 
@@ -211,13 +212,13 @@ async fn keyring() -> Result<oo7::Keyring, (StoreProblem, String)> {
     let keyring = oo7::Keyring::new().await.map_err(|e| {
         (
             StoreProblem::Missing,
-            format!("no password store is available on this system ({e})"),
+            t!("core-keystore-missing", error = e.to_string()),
         )
     })?;
     keyring.unlock().await.map_err(|e| {
         (
             StoreProblem::Locked,
-            format!("the password store is locked ({e})"),
+            t!("core-keystore-locked", error = e.to_string()),
         )
     })?;
     Ok(keyring)
@@ -243,7 +244,7 @@ async fn read(database_directory: &Path) -> Lookup {
         Err(e) => {
             return Lookup::Unavailable(
                 StoreProblem::Unreadable,
-                format!("the password store could not be read ({e})"),
+                t!("core-keystore-unreadable", error = e.to_string()),
             )
         }
     };
@@ -282,10 +283,7 @@ fn settle(secrets: Vec<Result<Zeroizing<Vec<u8>>, String>>) -> Lookup {
     match unreadable {
         Some(error) => Lookup::Unavailable(
             StoreProblem::Locked,
-            format!(
-                "the key is in the password store but could not be read; the store may be locked \
-             ({error})"
-            ),
+            t!("core-keystore-key-unreadable", error = error),
         ),
         None => Lookup::Absent,
     }
@@ -313,19 +311,21 @@ async fn write(database_directory: &Path, key: &DatabaseKey) -> Result<(), Strin
     let keyring = keyring().await.map_err(|(_, reason)| reason)?;
     keyring
         .create_item(
-            &format!(
-                "Lingram message database ({})",
-                database_directory
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "account".to_owned())
-            ),
+            // Only the name a password manager lists; the key is found by
+            // its attributes, so a label in another language finds it too.
+            &match database_directory.file_name() {
+                Some(name) => t!(
+                    "core-keystore-item-label",
+                    account = name.to_string_lossy().into_owned()
+                ),
+                None => t!("core-keystore-item-label-unnamed"),
+            },
             &attributes(database_directory),
             oo7::Secret::from(key.0.to_vec()),
             true,
         )
         .await
-        .map_err(|e| format!("the key could not be saved to the password store ({e})"))
+        .map_err(|e| t!("core-keystore-not-saved", error = e.to_string()))
 }
 
 /// Drops the key for a database that has been retired. Best-effort: a key

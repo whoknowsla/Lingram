@@ -30,6 +30,7 @@ use tg_core::types::{
     Chat, ChatKind, ChatProfile, Draft, GroupCallParticipant, Message, MessageContent, SecretChat,
     SecretChatState, SendingState, UserKind, UserPresence,
 };
+use tg_i18n::t;
 
 /// Facts a chat row needs beyond the `Chat` object itself, resolved from the
 /// store by the caller (keeps this crate pure).
@@ -69,7 +70,7 @@ pub fn chat_display_title(chat: &Chat, facts: &ChatRowFacts) -> String {
 /// not blank, and otherwise what the kind of chat makes of having none.
 fn display_title(is_saved_messages: bool, kind: ChatKind, names: &[&str]) -> String {
     if is_saved_messages {
-        return "Saved Messages".to_owned();
+        return t!("content-saved-messages");
     }
     for candidate in names.iter().map(|name| name.trim()) {
         if !candidate.is_empty() {
@@ -77,8 +78,8 @@ fn display_title(is_saved_messages: bool, kind: ChatKind, names: &[&str]) -> Str
         }
     }
     match kind {
-        ChatKind::Private { .. } | ChatKind::Secret { .. } => "Deleted account".to_owned(),
-        _ => "Unnamed chat".to_owned(),
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => t!("content-deleted-account"),
+        _ => t!("content-unnamed-chat"),
     }
 }
 
@@ -109,7 +110,10 @@ pub fn content_details(content: &MessageContent) -> String {
 /// body this crate speaks — bidi overrides and invisible characters from the
 /// sender's text never reach the screen reader.
 pub fn editing_announcement(text: &str) -> String {
-    format!("Editing message: {}", tg_core::text::sanitize_spoken(text))
+    t!(
+        "content-editing",
+        text = tg_core::text::sanitize_spoken(text)
+    )
 }
 
 /// Plain text placed in the read-only message-text viewer. Text messages and
@@ -129,61 +133,44 @@ pub fn selectable_message_text(message: &Message) -> String {
 
 /// Said when a copy or save is refused because the server marked the content
 /// as not savable — a protected chat, or a message that deletes itself.
-pub fn not_savable_sentence(count: usize) -> &'static str {
-    if count == 1 {
-        "This message is protected and cannot be copied or saved"
+pub fn not_savable_sentence(count: usize) -> String {
+    t!("content-not-savable", count = count)
+}
+
+/// What a group's people are called, counted. A channel has subscribers,
+/// everything else has members, and the two are never mixed in one sentence.
+fn member_count_label(count: i64, is_channel: bool) -> String {
+    if is_channel {
+        t!("content-subscriber-count", count = count)
     } else {
-        "These messages are protected and cannot be copied or saved"
+        t!("content-member-count", count = count)
     }
 }
 
 /// Accessible label for one entry in the focus-only reaction list. Reactions
 /// intentionally do not enter `message_row_label`: arrowing through history
 /// stays concise, while Tab exposes these counted entries on demand.
-/// A name with the blanks taken out: the trimmed text, or the fallback when
-/// there is nothing left of it. Remote names are routinely empty here — a
-/// deleted account, a topic TDLib leaves to the client, an account whose
-/// `getMe` has not answered — and a blank label is unusable by ear.
-fn trimmed_or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        fallback
-    } else {
-        trimmed
-    }
-}
-
-/// What a group's people are called. A channel has subscribers, everything
-/// else has members, and the two are never mixed in one sentence.
-fn member_noun(is_channel: bool) -> &'static str {
-    if is_channel {
-        "subscriber"
-    } else {
-        "member"
-    }
-}
-
-/// "1 reaction" / "3 reactions". Every counted noun this crate speaks takes
-/// a plain "s" plural, and one place to say so keeps a mismatched one from
-/// being read out.
-fn plural<N>(count: N, unit: &str) -> String
-where
-    N: std::fmt::Display + PartialEq + From<u8>,
-{
-    if count == N::from(1) {
-        format!("1 {unit}")
-    } else {
-        format!("{count} {unit}s")
-    }
-}
-
 pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String {
-    let count = plural(total_count.max(0), "reaction");
+    let count = total_count.max(0);
     if is_chosen {
-        format!("{emoji}: {count}, you reacted")
+        t!("content-reaction-chosen", emoji = emoji, count = count)
     } else {
-        format!("{emoji}: {count}")
+        t!("content-reaction", emoji = emoji, count = count)
     }
+}
+
+/// Which of the standard groups an [`EmojiCategory`] is; its name comes from
+/// the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmojiGroup {
+    People,
+    Nature,
+    Food,
+    Activity,
+    Travel,
+    Objects,
+    Symbols,
+    Flags,
 }
 
 /// One standard emoji category shared by every front end. The grouping and
@@ -192,8 +179,25 @@ pub fn reaction_label(emoji: &str, total_count: i64, is_chosen: bool) -> String 
 /// quietly offering different pickers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmojiCategory {
-    pub name: &'static str,
+    group: EmojiGroup,
     pub emoji: &'static [&'static str],
+}
+
+impl EmojiCategory {
+    /// The category's name, as the picker lists it and the announcement
+    /// says it.
+    pub fn name(&self) -> String {
+        match self.group {
+            EmojiGroup::People => t!("content-emoji-people"),
+            EmojiGroup::Nature => t!("content-emoji-nature"),
+            EmojiGroup::Food => t!("content-emoji-food"),
+            EmojiGroup::Activity => t!("content-emoji-activity"),
+            EmojiGroup::Travel => t!("content-emoji-travel"),
+            EmojiGroup::Objects => t!("content-emoji-objects"),
+            EmojiGroup::Symbols => t!("content-emoji-symbols"),
+            EmojiGroup::Flags => t!("content-emoji-flags"),
+        }
+    }
 }
 
 /// Standard Unicode emoji categories shown by the message composer picker.
@@ -201,7 +205,7 @@ pub struct EmojiCategory {
 /// formatted-text entity rather than an ordinary Unicode string.
 pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
     EmojiCategory {
-        name: "Emoji & People",
+        group: EmojiGroup::People,
         emoji: &[
             "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌",
             "😍", "🥰", "😘", "😋", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🥳", "😏", "😒", "😞",
@@ -210,7 +214,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Animals and nature",
+        group: EmojiGroup::Nature,
         emoji: &[
             "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸",
             "🐵", "🙈", "🙉", "🙊", "🐔", "🐧", "🐦", "🐤", "🦄", "🐝", "🦋", "🐌", "🐞", "🐢",
@@ -219,7 +223,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Food and drink",
+        group: EmojiGroup::Food,
         emoji: &[
             "🍏", "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🫐", "🍈", "🍒", "🍑", "🥭",
             "🍍", "🥥", "🥝", "🍅", "🥑", "🥦", "🥕", "🌽", "🌶️", "🍄", "🍞", "🥐", "🥨", "🧀",
@@ -228,7 +232,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Activity",
+        group: EmojiGroup::Activity,
         emoji: &[
             "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉", "🥏", "🎱", "🏓", "🏸", "🏒", "🏑",
             "🥍", "🏏", "⛳", "🏹", "🎣", "🥊", "🥋", "⛸️", "🎿", "🏂", "🏋️", "🤼", "🤸", "⛹️",
@@ -237,7 +241,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Travel and places",
+        group: EmojiGroup::Travel,
         emoji: &[
             "🚗", "🚕", "🚌", "🚎", "🏎️", "🚓", "🚑", "🚒", "🚚", "🚜", "🛵", "🚲", "🚂", "🚆",
             "🚇", "🚊", "✈️", "🚀", "🚁", "⛵", "🚢", "⚓", "⛽", "🚦", "🗺️", "🗿", "🗽", "🗼",
@@ -246,7 +250,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Objects",
+        group: EmojiGroup::Objects,
         emoji: &[
             "⌚", "📱", "💻", "⌨️", "🖥️", "🖨️", "🕹️", "💾", "📷", "🎥", "☎️", "📺", "📻", "🎙️",
             "⏰", "⌛", "🔋", "🔌", "💡", "🔦", "💰", "💳", "💎", "🔧", "🔨", "⚙️", "🧲", "🔫",
@@ -255,7 +259,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Symbols",
+        group: EmojiGroup::Symbols,
         emoji: &[
             "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔", "❣️", "💕", "💯", "💢",
             "💥", "💫", "💦", "💨", "🕊️", "✅", "❌", "⭕", "❗", "❓", "⚠️", "♻️", "🔱", "🔰",
@@ -264,7 +268,7 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         ],
     },
     EmojiCategory {
-        name: "Flags",
+        group: EmojiGroup::Flags,
         emoji: &[
             "🏳️",
             "🏴",
@@ -330,14 +334,18 @@ pub fn step_emoji_category(current: usize, delta: isize) -> usize {
 /// The category comes first so rapid navigation remains easy to scan by ear.
 pub fn emoji_category_announcement(index: usize) -> String {
     let category = &EMOJI_CATEGORIES[index % EMOJI_CATEGORIES.len()];
-    format!("{}, {} emoji", category.name, category.emoji.len())
+    t!(
+        "content-emoji-category",
+        name = category.name(),
+        count = category.emoji.len()
+    )
 }
 
 /// Channel-post discussion entry, following Unigram's zero/non-zero wording.
 pub fn comments_label(reply_count: i64) -> String {
     match reply_count.max(0) {
-        0 => "Leave a comment".to_owned(),
-        count => plural(count, "comment"),
+        0 => t!("content-leave-comment"),
+        count => t!("content-comment-count", count = count),
     }
 }
 
@@ -345,8 +353,8 @@ pub fn comments_label(reply_count: i64) -> String {
 /// thread still names the place rather than instructing the user.
 pub fn comments_title(reply_count: i64) -> String {
     match reply_count.max(0) {
-        0 => "Comments".to_owned(),
-        count => plural(count, "comment"),
+        0 => t!("content-comments"),
+        count => t!("content-comment-count", count = count),
     }
 }
 
@@ -356,7 +364,7 @@ pub fn comments_title(reply_count: i64) -> String {
 pub fn message_search_result_label(msg: &Message, sender_name: &str, now_unix: i64) -> String {
     let mut parts = Vec::with_capacity(3);
     if msg.is_outgoing {
-        parts.push("You".to_owned());
+        parts.push(t!("content-you"));
     } else if !sender_name.trim().is_empty() {
         parts.push(sender_name.trim().to_owned());
     }
@@ -382,17 +390,17 @@ pub struct ProfileRow {
 }
 
 impl ProfileRow {
-    fn plain(name: &str, value: impl Into<String>) -> ProfileRow {
+    fn plain(name: String, value: impl Into<String>) -> ProfileRow {
         ProfileRow {
-            name: name.to_owned(),
+            name,
             value: value.into(),
             copy: None,
         }
     }
 
-    fn copyable(name: &str, value: impl Into<String>, copy: impl Into<String>) -> ProfileRow {
+    fn copyable(name: String, value: impl Into<String>, copy: impl Into<String>) -> ProfileRow {
         ProfileRow {
-            name: name.to_owned(),
+            name,
             value: value.into(),
             copy: Some(copy.into()),
         }
@@ -403,7 +411,12 @@ impl ProfileRow {
     /// not announced is a keyboard promise nobody uses.
     pub fn narration(&self) -> String {
         match &self.copy {
-            Some(_) => format!("{}, {}, press Enter to copy", self.name, self.value),
+            Some(_) => t!(
+                "content-profile-row-copyable",
+                name = self.name.as_str(),
+                value = self.value.as_str()
+            ),
+            // Two self-contained items, the row's name and its value.
             None => format!("{}, {}", self.name, self.value),
         }
     }
@@ -411,7 +424,7 @@ impl ProfileRow {
 
 /// What was copied, for the announcement that follows an activated row.
 pub fn profile_row_copied(row: &ProfileRow) -> String {
-    format!("{} copied", row.name)
+    t!("content-profile-row-copied", name = row.name.as_str())
 }
 
 /// Label/value rows for the conversation information surface. Empty fields
@@ -420,22 +433,28 @@ pub fn profile_row_copied(row: &ProfileRow) -> String {
 pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow> {
     let mut rows = Vec::with_capacity(8);
     let type_name = if profile.is_saved_messages {
-        "Saved Messages"
+        t!("content-saved-messages")
     } else {
         match (profile.kind, profile.user_kind) {
-            (_, Some(UserKind::Bot)) => "Bot",
-            (_, Some(UserKind::Deleted)) => "Deleted account",
-            (ChatKind::Secret { .. }, _) => "Secret chat",
-            (ChatKind::Private { .. }, _) => "Person",
-            (ChatKind::BasicGroup, _) | (ChatKind::Supergroup { is_channel: false }, _) => "Group",
-            (ChatKind::Supergroup { is_channel: true }, _) => "Channel",
+            (_, Some(UserKind::Bot)) => t!("content-type-bot"),
+            (_, Some(UserKind::Deleted)) => t!("content-deleted-account"),
+            (ChatKind::Secret { .. }, _) => t!("content-type-secret-chat"),
+            (ChatKind::Private { .. }, _) => t!("content-type-person"),
+            (ChatKind::BasicGroup, _) | (ChatKind::Supergroup { is_channel: false }, _) => {
+                t!("content-type-group")
+            }
+            (ChatKind::Supergroup { is_channel: true }, _) => t!("content-type-channel"),
         }
     };
-    rows.push(ProfileRow::plain("Type", type_name));
+    rows.push(ProfileRow::plain(t!("content-profile-type"), type_name));
 
     if !profile.username.trim().is_empty() {
         let username = format!("@{}", profile.username.trim().trim_start_matches('@'));
-        rows.push(ProfileRow::copyable("Username", username.clone(), username));
+        rows.push(ProfileRow::copyable(
+            t!("content-profile-username"),
+            username.clone(),
+            username,
+        ));
     }
     if !profile.phone_number.trim().is_empty() {
         let number = profile.phone_number.trim();
@@ -444,7 +463,11 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         } else {
             format!("+{number}")
         };
-        rows.push(ProfileRow::copyable("Phone", number.clone(), number));
+        rows.push(ProfileRow::copyable(
+            t!("content-profile-phone"),
+            number.clone(),
+            number,
+        ));
     }
     if let Some(presence) = profile.presence {
         // The header's "just now" and "N minutes ago" steps are deliberately
@@ -452,48 +475,61 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         // unknown presence gets no row at all rather than a guess.
         let value = match presence {
             UserPresence::Unknown => None,
-            UserPresence::Offline(timestamp) if timestamp > 0 => {
-                Some(format!("Last seen {}", relative_time(timestamp, now_unix)))
-            }
+            UserPresence::Offline(timestamp) if timestamp > 0 => Some(t!(
+                "content-last-seen-at",
+                time = relative_time(timestamp, now_unix)
+            )),
             other => Some(user_presence_label(other, now_unix)),
         };
         if let Some(value) = value {
-            rows.push(ProfileRow::plain("Status", value));
+            rows.push(ProfileRow::plain(t!("content-profile-status"), value));
         }
     }
     if let Some(count) = profile.member_count.filter(|count| *count >= 0) {
         let channel = profile.kind.is_channel();
         rows.push(ProfileRow::plain(
-            if channel { "Subscribers" } else { "Members" },
-            plural(count, member_noun(channel)),
+            if channel {
+                t!("content-profile-subscribers")
+            } else {
+                t!("content-profile-members")
+            },
+            member_count_label(count, channel),
         ));
     }
     if profile.is_premium {
-        rows.push(ProfileRow::plain("Account", "Telegram Premium"));
+        // A product name, the same in every language.
+        rows.push(ProfileRow::plain(
+            t!("content-profile-account"),
+            "Telegram Premium",
+        ));
     }
     if !profile.about.trim().is_empty() {
         let about = profile.about.trim().to_owned();
-        rows.push(ProfileRow::copyable("About", about.clone(), about));
+        rows.push(ProfileRow::copyable(
+            t!("content-profile-about"),
+            about.clone(),
+            about,
+        ));
     }
     if !profile.invite_link.trim().is_empty() {
         rows.push(ProfileRow::copyable(
-            "Invite link",
+            t!("content-profile-invite-link"),
             profile.invite_link.clone(),
             profile.invite_link.clone(),
         ));
     }
     if let Some(secret) = &profile.secret_chat {
         rows.push(ProfileRow::plain(
-            "Encryption",
+            t!("content-profile-encryption"),
             secret_chat_state_label(secret.state, secret.is_outbound, &profile.title),
         ));
         rows.push(ProfileRow::plain(
-            "Self-destruct timer",
+            t!("content-profile-self-destruct"),
             self_destruct_timer_label(profile.message_auto_delete_time),
         ));
     } else if profile.message_auto_delete_time > 0 {
         rows.push(ProfileRow::plain(
-            "Auto-delete",
+            t!("content-profile-auto-delete"),
             self_destruct_timer_label(profile.message_auto_delete_time),
         ));
     }
@@ -504,17 +540,17 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
 ///
 /// A tab's label is its accessible name, so these have to stand alone: "Media"
 /// read on its own has to say what pressing it gets you.
-pub fn profile_tab_label(tab: ProfileTab, is_channel: bool) -> &'static str {
+pub fn profile_tab_label(tab: ProfileTab, is_channel: bool) -> String {
     match tab {
-        ProfileTab::Information => "Information",
+        ProfileTab::Information => t!("content-tab-information"),
         ProfileTab::Members => {
             if is_channel {
-                "Subscribers"
+                t!("content-profile-subscribers")
             } else {
-                "Members"
+                t!("content-profile-members")
             }
         }
-        ProfileTab::Media => "Media",
+        ProfileTab::Media => t!("content-tab-media"),
     }
 }
 
@@ -523,16 +559,32 @@ pub fn profile_tab_label(tab: ProfileTab, is_channel: bool) -> &'static str {
 /// Unigram's tab names (`Strings.Media`, `Files`, `Links`, `MusicFiles`,
 /// `Voice`, `GIFs`), with photos and videos split out because here they are
 /// entries in a chooser rather than tabs of their own.
-pub fn media_filter_label(filter: MediaFilter) -> &'static str {
+pub fn media_filter_label(filter: MediaFilter) -> String {
     match filter {
-        MediaFilter::PhotoAndVideo => "Photos and videos",
-        MediaFilter::Photo => "Photos",
-        MediaFilter::Video => "Videos",
-        MediaFilter::Animation => "GIFs",
-        MediaFilter::Audio => "Music",
-        MediaFilter::VoiceAndVideoNote => "Voice and video messages",
-        MediaFilter::Document => "Files",
-        MediaFilter::Url => "Links",
+        MediaFilter::PhotoAndVideo => t!("content-media-photos-and-videos"),
+        MediaFilter::Photo => t!("content-media-photos"),
+        MediaFilter::Video => t!("content-media-videos"),
+        MediaFilter::Animation => t!("content-media-gifs"),
+        MediaFilter::Audio => t!("content-media-music"),
+        MediaFilter::VoiceAndVideoNote => t!("content-media-voice-and-video"),
+        MediaFilter::Document => t!("content-media-files"),
+        MediaFilter::Url => t!("content-media-links"),
+    }
+}
+
+/// The same kind as it stands inside a sentence, after a number: its own
+/// message rather than the label lowercased, which no language but English
+/// could rely on.
+fn media_kind_in_sentence(filter: MediaFilter) -> String {
+    match filter {
+        MediaFilter::PhotoAndVideo => t!("content-media-kind-photos-and-videos"),
+        MediaFilter::Photo => t!("content-media-kind-photos"),
+        MediaFilter::Video => t!("content-media-kind-videos"),
+        MediaFilter::Animation => t!("content-media-kind-gifs"),
+        MediaFilter::Audio => t!("content-media-kind-music"),
+        MediaFilter::VoiceAndVideoNote => t!("content-media-kind-voice-and-video"),
+        MediaFilter::Document => t!("content-media-kind-files"),
+        MediaFilter::Url => t!("content-media-kind-links"),
     }
 }
 
@@ -542,16 +594,21 @@ pub fn media_filter_label(filter: MediaFilter) -> &'static str {
 /// focus; it has to name the kind as well as the number, because the kind is
 /// what the user just changed.
 pub fn media_result_summary(filter: MediaFilter, shown: usize, total: i64) -> String {
-    let kind = media_filter_label(filter).to_lowercase();
+    let kind = media_kind_in_sentence(filter);
     if shown == 0 {
-        return format!("No {kind} in this chat");
+        return t!("content-media-none", kind = kind);
     }
     if total > shown as i64 {
-        format!("{shown} of {total} {kind}")
+        t!(
+            "content-media-partial",
+            shown = shown,
+            total = total,
+            kind = kind
+        )
     } else if shown == 1 {
-        format!("1 of the {kind}")
+        t!("content-media-single", kind = kind)
     } else {
-        format!("{shown} {kind}")
+        t!("content-media-all", shown = shown, kind = kind)
     }
 }
 
@@ -566,34 +623,44 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
         label.push_str(", @");
         label.push_str(member.username.trim_start_matches('@'));
     }
+    // Each addition is a self-contained word joined to the name like the
+    // items of a list.
     if member.is_bot {
-        label.push_str(", bot");
+        label.push_str(", ");
+        label.push_str(&t!("content-member-bot"));
     }
     let standing = match member.status {
-        ChatMemberStatus::Creator { .. } => Some("creator"),
-        ChatMemberStatus::Administrator { .. } => Some("administrator"),
-        ChatMemberStatus::Restricted { .. } => Some("restricted"),
-        ChatMemberStatus::Banned { .. } => Some("banned"),
-        ChatMemberStatus::Left => Some("left"),
+        ChatMemberStatus::Creator { .. } => Some(t!("content-member-creator")),
+        ChatMemberStatus::Administrator { .. } => Some(t!("content-member-administrator")),
+        ChatMemberStatus::Restricted { .. } => Some(t!("content-member-restricted")),
+        ChatMemberStatus::Banned { .. } => Some(t!("content-member-banned")),
+        ChatMemberStatus::Left => Some(t!("content-member-left")),
         ChatMemberStatus::Member => None,
     };
     if let Some(standing) = standing {
         label.push_str(", ");
-        label.push_str(standing);
+        label.push_str(&standing);
     }
     label
 }
 
 /// What the Members list says about itself once a page has loaded.
 pub fn chat_member_summary(shown: usize, total: i64, is_channel: bool) -> String {
-    let noun = member_noun(is_channel);
     if shown == 0 {
-        return format!("No {noun}s listed");
+        return if is_channel {
+            t!("content-subscribers-none")
+        } else {
+            t!("content-members-none")
+        };
     }
     if total > shown as i64 {
-        format!("{shown} of {}", plural(total, noun))
+        if is_channel {
+            t!("content-subscribers-partial", shown = shown, total = total)
+        } else {
+            t!("content-members-partial", shown = shown, total = total)
+        }
     } else {
-        plural(shown as i64, noun)
+        member_count_label(shown as i64, is_channel)
     }
 }
 
@@ -603,20 +670,20 @@ pub fn chat_member_summary(shown: usize, total: i64, is_channel: bool) -> String
 pub fn chat_invite_preview(invite: &ChatInvite) -> String {
     let channel = invite.kind == InviteChatKind::Channel;
     let mut parts = vec![if channel {
-        "Channel".to_owned()
+        t!("content-type-channel")
     } else {
-        "Group".to_owned()
+        t!("content-type-group")
     }];
     if invite.member_count > 0 {
-        parts.push(plural(invite.member_count, member_noun(channel)));
+        parts.push(member_count_label(invite.member_count, channel));
     }
     if !invite.description.trim().is_empty() {
         parts.push(tg_core::text::sanitize_spoken(invite.description.trim()));
     }
     if invite.requires_subscription {
-        parts.push("This invite requires a paid subscription".to_owned());
+        parts.push(t!("content-invite-paid"));
     } else if invite.creates_join_request {
-        parts.push("An administrator must approve your request".to_owned());
+        parts.push(t!("content-invite-approval"));
     }
     parts.join(". ")
 }
@@ -655,23 +722,23 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
     match state {
         SecretChatState::Pending => {
             if title.is_empty() {
-                "Waiting for the other person to come online".to_owned()
+                t!("content-secret-waiting")
             } else {
-                format!("Waiting for {title} to come online")
+                t!("content-secret-waiting-for", name = title)
             }
         }
         SecretChatState::Ready => {
             if is_outbound {
                 if title.is_empty() {
-                    "They joined your secret chat".to_owned()
+                    t!("content-secret-they-joined")
                 } else {
-                    format!("{title} joined your secret chat")
+                    t!("content-secret-joined-yours", name = title)
                 }
             } else {
-                "You joined the secret chat".to_owned()
+                t!("content-secret-you-joined")
             }
         }
-        SecretChatState::Closed => "Secret chat cancelled".to_owned(),
+        SecretChatState::Closed => t!("content-secret-cancelled"),
     }
 }
 
@@ -680,12 +747,12 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
 /// abbreviates ("5s"), which a screen reader says as "five ess".
 pub fn self_destruct_timer_label(seconds: i64) -> String {
     match seconds {
-        s if s <= 0 => "Off".to_owned(),
-        s if s < 60 => plural(s, "second"),
-        s if s < 60 * 60 => plural(s / 60, "minute"),
-        s if s < 60 * 60 * 24 => plural(s / (60 * 60), "hour"),
-        s if s < 60 * 60 * 24 * 7 => plural(s / (60 * 60 * 24), "day"),
-        s => plural(s / (60 * 60 * 24 * 7), "week"),
+        s if s <= 0 => t!("common-off"),
+        s if s < 60 => t!("content-seconds", count = s),
+        s if s < 60 * 60 => t!("content-minutes", count = s / 60),
+        s if s < 60 * 60 * 24 => t!("content-hours", count = s / (60 * 60)),
+        s if s < 60 * 60 * 24 * 7 => t!("content-days", count = s / (60 * 60 * 24)),
+        s => t!("content-weeks", count = s / (60 * 60 * 24 * 7)),
     }
 }
 
@@ -700,23 +767,19 @@ pub fn star_subscription_renewal(seconds: i32) -> String {
     const WEEK: i64 = 7 * DAY;
     const MONTH: i64 = 30 * DAY;
     let seconds = i64::from(seconds.max(1));
-    let (count, unit) = [
-        (MONTH, "month"),
-        (WEEK, "week"),
-        (DAY, "day"),
-        (HOUR, "hour"),
-        (MINUTE, "minute"),
-    ]
-    .into_iter()
-    .find(|(size, _)| seconds % size == 0)
-    .map(|(size, unit)| (seconds / size, unit))
-    .unwrap_or((seconds, "second"));
-    let period = if count == 1 {
-        unit.to_owned()
+    if seconds % MONTH == 0 {
+        t!("content-renews-months", count = seconds / MONTH)
+    } else if seconds % WEEK == 0 {
+        t!("content-renews-weeks", count = seconds / WEEK)
+    } else if seconds % DAY == 0 {
+        t!("content-renews-days", count = seconds / DAY)
+    } else if seconds % HOUR == 0 {
+        t!("content-renews-hours", count = seconds / HOUR)
+    } else if seconds % MINUTE == 0 {
+        t!("content-renews-minutes", count = seconds / MINUTE)
     } else {
-        plural(count, unit)
-    };
-    format!("Subscription renews every {period}.")
+        t!("content-renews-seconds", count = seconds)
+    }
 }
 
 /// The sentence that says what the encryption key is for, from Unigram's
@@ -726,15 +789,9 @@ pub fn star_subscription_renewal(seconds: i32) -> String {
 pub fn encryption_key_description(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
-        return "This key was derived from the encryption key for this secret chat. \
-                If it reads the same on the other person's device, \
-                end-to-end encryption is guaranteed."
-            .to_owned();
+        return t!("content-encryption-key-description");
     }
-    format!(
-        "This key was derived from the encryption key for this secret chat with {name}. \
-         If it reads the same on {name}'s device, end-to-end encryption is guaranteed."
-    )
+    t!("content-encryption-key-description-with", name = name)
 }
 
 /// The key fingerprint as text to compare aloud or on screen: uppercase hex,
@@ -766,22 +823,25 @@ pub fn encryption_key_text(key_hash: &[u8]) -> String {
 /// The privacy-preserving presence phrase used beside a conversation title.
 pub fn user_presence_label(presence: UserPresence, now_unix: i64) -> String {
     match presence {
-        UserPresence::Online => "Online".to_owned(),
+        UserPresence::Online => t!("content-online"),
         UserPresence::Offline(timestamp) if timestamp > 0 => {
             let elapsed = now_unix.saturating_sub(timestamp);
             if elapsed < 60 {
-                "Last seen just now".to_owned()
+                t!("content-last-seen-just-now")
             } else if elapsed < 60 * 60 {
-                format!("Last seen {} ago", plural(elapsed / 60, "minute"))
+                t!("content-last-seen-minutes", count = elapsed / 60)
             } else {
-                format!("Last seen {}", relative_time(timestamp, now_unix))
+                t!(
+                    "content-last-seen-at",
+                    time = relative_time(timestamp, now_unix)
+                )
             }
         }
-        UserPresence::Offline(_) => "Offline".to_owned(),
-        UserPresence::Recently => "Last seen recently".to_owned(),
-        UserPresence::LastWeek => "Last seen within a week".to_owned(),
-        UserPresence::LastMonth => "Last seen within a month".to_owned(),
-        UserPresence::Unknown => "Last seen a long time ago".to_owned(),
+        UserPresence::Offline(_) => t!("content-offline"),
+        UserPresence::Recently => t!("content-last-seen-recently"),
+        UserPresence::LastWeek => t!("content-last-seen-week"),
+        UserPresence::LastMonth => t!("content-last-seen-month"),
+        UserPresence::Unknown => t!("content-last-seen-long-ago"),
     }
 }
 
@@ -822,8 +882,8 @@ pub fn conversation_header_status(
     }
     match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => match user_kind {
-            Some(UserKind::Bot) => "Bot".to_owned(),
-            Some(UserKind::Deleted) => "Deleted account".to_owned(),
+            Some(UserKind::Bot) => t!("content-type-bot"),
+            Some(UserKind::Deleted) => t!("content-deleted-account"),
             _ => presence
                 .map(|presence| user_presence_label(presence, now_unix))
                 .unwrap_or_default(),
@@ -831,12 +891,12 @@ pub fn conversation_header_status(
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
             let mut parts = Vec::with_capacity(2);
             if member_count > 0 {
-                parts.push(plural(member_count, member_noun(kind.is_channel())));
+                parts.push(member_count_label(member_count, kind.is_channel()));
             }
             // Unigram suppresses 0 and 1: seeing yourself as the sole online
             // member adds no useful information.
             if online_member_count > 1 {
-                parts.push(format!("{online_member_count} online"));
+                parts.push(t!("content-online-count", count = online_member_count));
             }
             parts.join(", ")
         }
@@ -850,39 +910,75 @@ fn chat_actions_label(kind: ChatKind, actions: &[HeaderAction]) -> String {
     }
     if actions.len() == 1 {
         let action = &actions[0];
-        return format!("{} is {}", action.sender, action_phrase(&action.kind));
+        return action_by(action.sender.as_str(), &action.kind);
     }
     let first = actions[0].sender.as_str();
     let second = actions[1].sender.as_str();
     if actions.len() == 2 {
-        format!("{first}, {second} are typing")
+        t!("content-action-two-typing", first = first, second = second)
     } else {
-        format!(
-            "{first}, {second} and {} more are typing",
-            actions.len() - 2
+        t!(
+            "content-action-many-typing",
+            first = first,
+            second = second,
+            count = actions.len() - 2
         )
     }
 }
 
+/// What the other person of a one-to-one chat is doing, with no name.
 fn action_phrase(action: &ChatActionKind) -> String {
     match action {
-        ChatActionKind::Typing => "typing".to_owned(),
-        ChatActionKind::RecordingVideo => "recording a video".to_owned(),
-        ChatActionKind::UploadingVideo => "sending a video".to_owned(),
-        ChatActionKind::RecordingVoiceNote => "recording a voice message".to_owned(),
-        ChatActionKind::UploadingVoiceNote => "sending a voice message".to_owned(),
-        ChatActionKind::UploadingPhoto => "sending a photo".to_owned(),
-        ChatActionKind::UploadingDocument => "sending a file".to_owned(),
-        ChatActionKind::ChoosingSticker => "choosing a sticker".to_owned(),
-        ChatActionKind::ChoosingLocation => "choosing a location".to_owned(),
-        ChatActionKind::ChoosingContact => "choosing a contact".to_owned(),
-        ChatActionKind::PlayingGame => "playing a game".to_owned(),
-        ChatActionKind::RecordingVideoNote => "recording a video message".to_owned(),
-        ChatActionKind::UploadingVideoNote => "sending a video message".to_owned(),
+        ChatActionKind::Typing => t!("content-action-typing"),
+        ChatActionKind::RecordingVideo => t!("content-action-recording-video"),
+        ChatActionKind::UploadingVideo => t!("content-action-sending-video"),
+        ChatActionKind::RecordingVoiceNote => t!("content-action-recording-voice"),
+        ChatActionKind::UploadingVoiceNote => t!("content-action-sending-voice"),
+        ChatActionKind::UploadingPhoto => t!("content-action-sending-photo"),
+        ChatActionKind::UploadingDocument => t!("content-action-sending-file"),
+        ChatActionKind::ChoosingSticker => t!("content-action-choosing-sticker"),
+        ChatActionKind::ChoosingLocation => t!("content-action-choosing-location"),
+        ChatActionKind::ChoosingContact => t!("content-action-choosing-contact"),
+        ChatActionKind::PlayingGame => t!("content-action-playing-game"),
+        ChatActionKind::RecordingVideoNote => t!("content-action-recording-video-message"),
+        ChatActionKind::UploadingVideoNote => t!("content-action-sending-video-message"),
         ChatActionKind::WatchingAnimations(emoji) if !emoji.is_empty() => {
-            format!("watching {emoji} animations")
+            t!("content-action-watching-emoji", emoji = emoji.as_str())
         }
-        ChatActionKind::WatchingAnimations(_) => "watching an animation".to_owned(),
+        ChatActionKind::WatchingAnimations(_) => t!("content-action-watching"),
+    }
+}
+
+/// The same in a group, as a whole sentence naming who is doing it.
+fn action_by(name: &str, action: &ChatActionKind) -> String {
+    match action {
+        ChatActionKind::Typing => t!("content-action-typing-by", name = name),
+        ChatActionKind::RecordingVideo => t!("content-action-recording-video-by", name = name),
+        ChatActionKind::UploadingVideo => t!("content-action-sending-video-by", name = name),
+        ChatActionKind::RecordingVoiceNote => {
+            t!("content-action-recording-voice-by", name = name)
+        }
+        ChatActionKind::UploadingVoiceNote => t!("content-action-sending-voice-by", name = name),
+        ChatActionKind::UploadingPhoto => t!("content-action-sending-photo-by", name = name),
+        ChatActionKind::UploadingDocument => t!("content-action-sending-file-by", name = name),
+        ChatActionKind::ChoosingSticker => t!("content-action-choosing-sticker-by", name = name),
+        ChatActionKind::ChoosingLocation => {
+            t!("content-action-choosing-location-by", name = name)
+        }
+        ChatActionKind::ChoosingContact => t!("content-action-choosing-contact-by", name = name),
+        ChatActionKind::PlayingGame => t!("content-action-playing-game-by", name = name),
+        ChatActionKind::RecordingVideoNote => {
+            t!("content-action-recording-video-message-by", name = name)
+        }
+        ChatActionKind::UploadingVideoNote => {
+            t!("content-action-sending-video-message-by", name = name)
+        }
+        ChatActionKind::WatchingAnimations(emoji) if !emoji.is_empty() => t!(
+            "content-action-watching-emoji-by",
+            name = name,
+            emoji = emoji.as_str()
+        ),
+        ChatActionKind::WatchingAnimations(_) => t!("content-action-watching-by", name = name),
     }
 }
 
@@ -898,10 +994,10 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
         // arm, whatever the parser already did.
         MessageContent::Service(text) => return tg_core::text::sanitize_spoken(text),
         MessageContent::Unsupported => {
-            return "Unsupported attachment, update the app".to_owned();
+            return t!("content-unsupported");
         }
         MessageContent::Photo { caption, file } => {
-            parts.push("Photo".into());
+            parts.push(t!("content-photo"));
             push_caption(&mut parts, caption);
             push_size(&mut parts, details, file);
         }
@@ -911,7 +1007,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             duration,
             file_name,
         } => {
-            parts.push("Video".into());
+            parts.push(t!("content-video"));
             push_caption(&mut parts, caption);
             if details {
                 if !file_name.is_empty() && caption.is_empty() {
@@ -926,7 +1022,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             file,
             duration,
         } => {
-            parts.push("GIF".into());
+            parts.push(t!("content-gif"));
             push_caption(&mut parts, caption);
             if details {
                 push_duration(&mut parts, *duration);
@@ -940,7 +1036,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             title,
             performer,
         } => {
-            parts.push("Music".into());
+            parts.push(t!("content-music"));
             if !title.is_empty() {
                 parts.push(title.clone());
             }
@@ -959,11 +1055,11 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             duration,
             is_listened,
         } => {
-            parts.push("Voice message".into());
+            parts.push(t!("content-voice-message"));
             push_caption(&mut parts, caption);
             if details {
                 if !is_listened {
-                    parts.push("Not played".into());
+                    parts.push(t!("content-not-played"));
                 }
                 push_duration(&mut parts, *duration);
                 push_size(&mut parts, details, file);
@@ -974,10 +1070,10 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             duration,
             is_listened,
         } => {
-            parts.push("Round message".into());
+            parts.push(t!("content-round-message"));
             if details {
                 if !is_listened {
-                    parts.push("Not played".into());
+                    parts.push(t!("content-not-played"));
                 }
                 push_duration(&mut parts, *duration);
                 push_size(&mut parts, details, file);
@@ -989,7 +1085,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
             file_name,
         } => {
             parts.push(if file_name.is_empty() {
-                "Document".to_owned()
+                t!("content-document")
             } else {
                 file_name.clone()
             });
@@ -998,26 +1094,28 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
         }
         MessageContent::Sticker { emoji } => {
             parts.push(if emoji.is_empty() {
-                "Sticker".to_owned()
+                t!("content-sticker")
             } else {
-                format!("{emoji} Sticker")
+                t!("content-sticker-emoji", emoji = emoji.as_str())
             });
         }
         MessageContent::Poll(poll) => {
             let kind = match &poll.kind {
-                tg_core::types::PollKind::Quiz { .. } => "Quiz",
-                tg_core::types::PollKind::Regular if poll.is_anonymous => "Anonymous poll",
-                tg_core::types::PollKind::Regular => "Poll",
+                tg_core::types::PollKind::Quiz { .. } => t!("content-quiz"),
+                tg_core::types::PollKind::Regular if poll.is_anonymous => {
+                    t!("content-anonymous-poll")
+                }
+                tg_core::types::PollKind::Regular => t!("content-poll"),
             };
-            parts.push(kind.to_owned());
+            parts.push(kind);
             if !poll.question.is_empty() {
                 parts.push(poll.question.clone());
             }
             if poll.is_closed {
-                parts.push("Final results".to_owned());
+                parts.push(t!("content-poll-final"));
             }
             if details && poll.total_voter_count > 0 {
-                parts.push(plural(poll.total_voter_count, "vote"));
+                parts.push(t!("content-poll-votes", count = poll.total_voter_count));
             }
         }
         MessageContent::Other { kind, caption } => {
@@ -1069,7 +1167,13 @@ pub fn format_duration(seconds: i64) -> String {
 
 /// The rate as it appears in a menu or on a control: "1×", "1.25×".
 pub fn playback_speed_label(rate: f64) -> String {
-    format!("{rate}×")
+    t!("content-speed", rate = speed_number(rate))
+}
+
+/// A rate as a number in the active language: "1.25", "1,25". Four digits
+/// is more than any offered speed has, so none is rounded.
+fn speed_number(rate: f64) -> String {
+    tg_i18n::decimal(rate, 4)
 }
 
 /// The rate as it is *said*. "×" is read out by screen readers as anything
@@ -1077,9 +1181,9 @@ pub fn playback_speed_label(rate: f64) -> String {
 /// the word and names normal speed rather than reciting "1".
 pub fn playback_speed_announcement(rate: f64) -> String {
     if (rate - 1.0).abs() < f64::EPSILON {
-        "Speed: normal".to_owned()
+        t!("content-speed-normal")
     } else {
-        format!("Speed: {rate} times")
+        t!("content-speed-times", rate = speed_number(rate))
     }
 }
 
@@ -1090,23 +1194,20 @@ pub fn playback_speed_announcement(rate: f64) -> String {
 pub fn volume_announcement(volume: f64) -> String {
     let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as i64;
     match percent {
-        0 => "Volume: muted".to_owned(),
-        100 => "Volume: full".to_owned(),
-        percent => format!("Volume: {percent} percent"),
+        0 => t!("content-volume-muted"),
+        100 => t!("content-volume-full"),
+        percent => t!("content-volume-percent", percent = percent),
     }
 }
 
 /// The media window's non-standard key map, read from the position slider's
 /// description. `Description` rather than help text because gtk4-rs 0.11
 /// does not bind `HELP_TEXT` and Orca reads this one.
-pub fn player_keys(has_speed_control: bool) -> &'static str {
+pub fn player_keys(has_speed_control: bool) -> String {
     if has_speed_control {
-        "Left and Right seek five seconds, with Shift one minute, with Control five minutes. \
-         Up and Down change the volume. Control and Shift with Left and Right change the speed. \
-         Space plays or pauses. Escape closes the player"
+        t!("content-player-keys-speed")
     } else {
-        "Left and Right seek five seconds, with Shift one minute, with Control five minutes. \
-         Up and Down change the volume. Space plays or pauses. Escape closes the player"
+        t!("content-player-keys")
     }
 }
 
@@ -1115,31 +1216,26 @@ pub fn player_keys(has_speed_control: bool) -> &'static str {
 /// Shift alone seeks a minute (`tg_core::playback::playback_command`) — so
 /// this must not say otherwise, or the key the user is told changes the speed
 /// jumps them a minute through the recording instead.
-pub fn player_button_description(has_speed_control: bool) -> &'static str {
+pub fn player_button_description(has_speed_control: bool) -> String {
     if has_speed_control {
-        "Space plays or pauses, Left and Right seek, Control and Shift with Left and Right \
-         change the speed, Escape closes the player"
+        t!("content-player-button-speed")
     } else {
-        "Space plays or pauses, Left and Right seek five seconds, Escape closes the player"
+        t!("content-player-button")
     }
 }
 
 /// Why a chat has no message box. One sentence, because it is both the
 /// visible text and what the screen reader says on entering the chat.
-pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
+pub fn send_restriction_reason(restriction: SendRestriction) -> String {
     match restriction {
-        SendRestriction::ChannelReadOnly => "Only admins can post in this channel",
-        SendRestriction::GroupMuted => "Sending messages is turned off in this group",
-        SendRestriction::Restricted => "You are not allowed to send messages here",
-        SendRestriction::NotMember => "Join this chat to send messages",
-        SendRestriction::SecretChatPending => {
-            "Waiting for the other person's device to accept this secret chat"
-        }
-        SendRestriction::SecretChatClosed => "This secret chat was cancelled",
-        SendRestriction::Blocked { bot: false } => {
-            "You blocked this person. Unblock them to send messages"
-        }
-        SendRestriction::Blocked { bot: true } => "You blocked this bot. Unblock it to write here",
+        SendRestriction::ChannelReadOnly => t!("content-restricted-channel"),
+        SendRestriction::GroupMuted => t!("content-restricted-group-muted"),
+        SendRestriction::Restricted => t!("content-restricted"),
+        SendRestriction::NotMember => t!("content-restricted-not-member"),
+        SendRestriction::SecretChatPending => t!("content-restricted-secret-pending"),
+        SendRestriction::SecretChatClosed => t!("content-restricted-secret-closed"),
+        SendRestriction::Blocked { bot: false } => t!("content-restricted-blocked-person"),
+        SendRestriction::Blocked { bot: true } => t!("content-restricted-blocked-bot"),
     }
 }
 
@@ -1149,9 +1245,9 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> &'static str {
 /// silently changes what a person can do to you.
 pub fn block_confirmation_heading(title: &str, blocking: bool) -> String {
     if blocking {
-        format!("Block {title}?")
+        t!("content-block-heading", name = title)
     } else {
-        format!("Unblock {title}?")
+        t!("content-unblock-heading", name = title)
     }
 }
 
@@ -1160,16 +1256,10 @@ pub fn block_confirmation_heading(title: &str, blocking: bool) -> String {
 /// is the part being decided, so it is kept.
 pub fn block_confirmation_body(title: &str, blocking: bool, bot: bool) -> String {
     match (blocking, bot) {
-        (true, false) => {
-            format!("{title} will not be able to message or call you, and will not see when you are online.")
-        }
-        (true, true) => {
-            format!("{title} will stop sending you messages. You can unblock it again at any time.")
-        }
-        (false, false) => {
-            format!("{title} will be able to message and call you again.")
-        }
-        (false, true) => format!("{title} will be able to message you again."),
+        (true, false) => t!("content-block-body-person", name = title),
+        (true, true) => t!("content-block-body-bot", name = title),
+        (false, false) => t!("content-unblock-body-person", name = title),
+        (false, true) => t!("content-unblock-body-bot", name = title),
     }
 }
 
@@ -1177,9 +1267,9 @@ pub fn block_confirmation_body(title: &str, blocking: bool, bot: bool) -> String
 /// conversation the user acted on may no longer be where the focus is.
 pub fn block_announcement(title: &str, blocking: bool) -> String {
     if blocking {
-        format!("{title} blocked")
+        t!("content-blocked", name = title)
     } else {
-        format!("{title} unblocked")
+        t!("content-unblocked", name = title)
     }
 }
 
@@ -1189,9 +1279,8 @@ pub fn block_announcement(title: &str, blocking: bool) -> String {
 /// nobody reads out.
 pub fn report_window_title(message_count: usize) -> String {
     match message_count {
-        0 => "Report chat".to_owned(),
-        1 => "Report message".to_owned(),
-        n => format!("Report {n} messages"),
+        0 => t!("content-report-chat-title"),
+        count => t!("content-report-messages-title", count = count),
     }
 }
 
@@ -1199,9 +1288,12 @@ pub fn report_window_title(message_count: usize) -> String {
 /// knows what leaves the app if they finish the walk.
 pub fn report_subject(title: &str, message_count: usize) -> String {
     match message_count {
-        0 => format!("Reporting {title} to Telegram's moderators."),
-        1 => format!("Reporting one message in {title} to Telegram's moderators."),
-        n => format!("Reporting {n} messages in {title} to Telegram's moderators."),
+        0 => t!("content-report-chat-subject", name = title),
+        count => t!(
+            "content-report-messages-subject",
+            name = title,
+            count = count
+        ),
     }
 }
 
@@ -1210,54 +1302,225 @@ pub fn report_subject(title: &str, message_count: usize) -> String {
 /// difference between a field that must be filled and one that may be
 /// skipped — so it belongs in the name a screen reader reads, not only in a
 /// disabled button.
-pub fn report_comment_label(is_optional: bool) -> &'static str {
+pub fn report_comment_label(is_optional: bool) -> String {
     if is_optional {
-        "Comment (optional)"
+        t!("content-report-comment-optional")
     } else {
-        "Comment"
+        t!("content-report-comment")
     }
 }
 
 /// The sentence under the comment box, which Unigram varies by chat kind
 /// (`Report2CommentInfoUser` / `Group` / `Channel`).
-pub fn report_comment_info(kind: &ChatKind) -> &'static str {
+pub fn report_comment_info(kind: &ChatKind) -> String {
     match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => {
-            "Please help the moderators by saying what is wrong with the person you are reporting."
+            t!("content-report-comment-info-person")
         }
         ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => {
-            "Please help the moderators by saying what is wrong with the group you are reporting."
+            t!("content-report-comment-info-group")
         }
-        ChatKind::Supergroup { is_channel: true } => {
-            "Please help the moderators by saying what is wrong with the channel you are reporting."
-        }
+        ChatKind::Supergroup { is_channel: true } => t!("content-report-comment-info-channel"),
     }
 }
 
 /// Said when the report has reached the moderators. Unigram's `Reported2`
 /// says the same two things: it was received, and a person will look at it.
-pub fn report_sent() -> &'static str {
-    "Report sent. Telegram moderators will review it."
+pub fn report_sent() -> String {
+    t!("content-report-sent")
 }
 
 /// Said when the server answers `reportChatResultMessagesRequired`: the
 /// dialog closes and the conversation enters selection mode, which is a
 /// change of surface the user cannot see happen.
-pub fn report_choose_messages() -> &'static str {
-    "Choose the messages to report with the space bar, then report the \
-     selection from the message menu."
+pub fn report_choose_messages() -> String {
+    t!("content-report-choose-messages")
 }
 
-/// Human byte size with one decimal above the kilobyte.
+/// Human byte size with one decimal above the kilobyte: "1.5 MB", "512
+/// bytes" — "1,5 MB", "512 bayt" in Turkish.
 pub fn format_size(bytes: i64) -> String {
-    const UNITS: [(&str, f64); 3] = [("GB", 1_073_741_824.0), ("MB", 1_048_576.0), ("KB", 1024.0)];
+    const GB: f64 = 1_073_741_824.0;
+    const MB: f64 = 1_048_576.0;
+    const KB: f64 = 1024.0;
     let value = bytes.max(0) as f64;
-    for (unit, scale) in UNITS {
-        if value >= scale {
-            return format!("{:.1} {unit}", value / scale);
+    if value >= GB {
+        t!("content-size-gb", size = tg_i18n::fixed(value / GB, 1))
+    } else if value >= MB {
+        t!("content-size-mb", size = tg_i18n::fixed(value / MB, 1))
+    } else if value >= KB {
+        t!("content-size-kb", size = tg_i18n::fixed(value / KB, 1))
+    } else {
+        t!("content-size-bytes", count = bytes.max(0))
+    }
+}
+
+/// The sentences above read in Turkish: counted nouns without a plural,
+/// whole sentences where English joins a name to a phrase, and numbers with
+/// the Turkish decimal comma.
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use tg_i18n::with_language;
+
+    fn action(sender: &str, kind: ChatActionKind) -> HeaderAction {
+        HeaderAction {
+            sender: sender.to_owned(),
+            kind,
         }
     }
-    format!("{} bytes", bytes.max(0))
+
+    #[test]
+    fn sizes_use_the_languages_decimal_mark_and_unit() {
+        assert_eq!(format_size(1_048_576), "1.0 MB");
+        assert_eq!(format_size(512), "512 bytes");
+        with_language("tr", || {
+            assert_eq!(format_size(1_048_576), "1,0 MB");
+            assert_eq!(format_size(1_610_612_736), "1,5 GB");
+            assert_eq!(format_size(512), "512 bayt");
+        });
+    }
+
+    #[test]
+    fn a_voice_message_is_narrated_in_turkish_in_the_same_order() {
+        let content = MessageContent::VoiceNote {
+            caption: String::new(),
+            file: tg_core::types::FileRef {
+                expected_size: 12_800,
+                ..Default::default()
+            },
+            duration: 7,
+            is_listened: false,
+        };
+        with_language("tr", || {
+            assert_eq!(content_summary(&content), "Sesli mesaj");
+            assert_eq!(
+                content_details(&content),
+                "Sesli mesaj, Oynatılmadı, 0:07, 12,5 KB"
+            );
+        });
+    }
+
+    #[test]
+    fn group_actions_are_whole_turkish_sentences() {
+        let one = [action("Ayşe", ChatActionKind::RecordingVoiceNote)];
+        let three = [
+            action("Ayşe", ChatActionKind::Typing),
+            action("Can", ChatActionKind::Typing),
+            action("Ece", ChatActionKind::Typing),
+        ];
+        let group = |actions: &[HeaderAction]| {
+            conversation_header_status(ChatKind::BasicGroup, None, None, 12, 3, actions, None, 0)
+        };
+        with_language("tr", || {
+            assert_eq!(group(&one), "Ayşe sesli mesaj kaydediyor");
+            assert_eq!(group(&three[..2]), "Ayşe ve Can yazıyor");
+            assert_eq!(group(&three), "Ayşe, Can ve 1 kişi daha yazıyor");
+            assert_eq!(group(&[]), "12 üye, 3 çevrimiçi");
+            // A one-to-one chat names nobody: the title already does.
+            assert_eq!(
+                conversation_header_status(
+                    ChatKind::Private { user_id: 7 },
+                    None,
+                    None,
+                    0,
+                    0,
+                    &one,
+                    None,
+                    0
+                ),
+                "sesli mesaj kaydediyor"
+            );
+        });
+        assert_eq!(group(&one), "Ayşe is recording a voice message");
+        assert_eq!(group(&three), "Ayşe, Can and 1 more are typing");
+    }
+
+    #[test]
+    fn counted_turkish_nouns_take_no_plural() {
+        with_language("tr", || {
+            assert_eq!(
+                media_result_summary(MediaFilter::Photo, 20, 135),
+                "135 fotoğraf içinden 20 tanesi"
+            );
+            assert_eq!(
+                media_result_summary(MediaFilter::Url, 0, 0),
+                "Bu sohbette bağlantı yok"
+            );
+            assert_eq!(
+                chat_member_summary(5, 20, true),
+                "20 abone içinden 5 tanesi"
+            );
+            assert_eq!(reaction_label("👍", 3, true), "👍: 3 tepki, sizinki dahil");
+            assert_eq!(self_destruct_timer_label(2 * 60 * 60), "2 saat");
+            assert_eq!(self_destruct_timer_label(0), "Kapalı");
+            assert_eq!(
+                not_savable_sentence(2),
+                "Bu mesajlar korumalı, kopyalanamaz veya kaydedilemez"
+            );
+        });
+        // English keeps the lowercase kind it always said.
+        assert_eq!(
+            media_result_summary(MediaFilter::Animation, 0, 0),
+            "No gifs in this chat"
+        );
+        assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
+    }
+
+    #[test]
+    fn subscription_periods_choose_their_turkish_form() {
+        with_language("tr", || {
+            assert_eq!(
+                star_subscription_renewal(2_592_000),
+                "Abonelik her ay yenilenir."
+            );
+            assert_eq!(
+                star_subscription_renewal(3 * 2_592_000),
+                "Abonelik 3 ayda bir yenilenir."
+            );
+            assert_eq!(
+                star_subscription_renewal(45),
+                "Abonelik 45 saniyede bir yenilenir."
+            );
+        });
+        assert_eq!(
+            star_subscription_renewal(2_592_000),
+            "Subscription renews every month."
+        );
+        assert_eq!(
+            star_subscription_renewal(2 * 604_800),
+            "Subscription renews every 2 weeks."
+        );
+    }
+
+    #[test]
+    fn reports_name_their_subject_in_turkish() {
+        with_language("tr", || {
+            assert_eq!(report_window_title(0), "Sohbeti şikâyet et");
+            assert_eq!(report_window_title(1), "Mesajı şikâyet et");
+            assert_eq!(report_window_title(3), "3 mesajı şikâyet et");
+            assert_eq!(
+                report_subject("Kitap Kulübü", 1),
+                "Kitap Kulübü sohbetindeki bir mesaj Telegram moderatörlerine şikâyet ediliyor."
+            );
+        });
+        assert_eq!(report_window_title(3), "Report 3 messages");
+    }
+
+    #[test]
+    fn speeds_and_categories_read_in_turkish() {
+        assert_eq!(playback_speed_label(0.25), "0.25×");
+        with_language("tr", || {
+            assert_eq!(playback_speed_label(1.25), "1,25×");
+            assert_eq!(playback_speed_label(2.0), "2×");
+            assert_eq!(playback_speed_announcement(1.5), "Hız: 1,5 kat");
+            assert_eq!(volume_announcement(0.5), "Ses: yüzde 50");
+            assert_eq!(
+                emoji_category_announcement(0),
+                "İfadeler ve insanlar, 48 emoji"
+            );
+        });
+    }
 }
 
 /// Chat-list row narration, spoken order per
@@ -1268,7 +1531,7 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
 
     // Identity block.
     if matches!(chat.kind, ChatKind::Secret { .. }) {
-        parts.push("Secret chat".into());
+        parts.push(t!("chats-row-secret"));
     }
     let title = chat_display_title(chat, facts);
     if facts.is_saved_messages {
@@ -1277,38 +1540,38 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
         match &chat.kind {
             ChatKind::Private { .. } | ChatKind::Secret { .. } => {
                 if facts.is_bot {
-                    parts.push(format!("Bot, {title}"));
+                    parts.push(t!("chats-row-bot", title = title));
                 } else {
                     parts.push(title);
                 }
             }
-            ChatKind::BasicGroup => parts.push(format!("Group, {title}")),
+            ChatKind::BasicGroup => parts.push(t!("chats-row-group", title = title)),
             ChatKind::Supergroup { is_channel: true } => {
-                parts.push(format!("Channel, {title}"));
+                parts.push(t!("chats-row-channel", title = title));
             }
             ChatKind::Supergroup { is_channel: false } => {
-                parts.push(format!("Group, {title}"));
+                parts.push(t!("chats-row-group", title = title));
             }
         }
     }
     if facts.is_online {
-        parts.push("Online".into());
+        parts.push(t!("chats-row-online"));
     }
 
     // Badges.
     if chat.unread_count > 0 {
-        parts.push(plural(chat.unread_count, "new message"));
+        parts.push(t!("chats-row-unread", count = chat.unread_count));
     } else if chat.is_marked_as_unread {
-        parts.push("Marked unread".into());
+        parts.push(t!("chats-row-marked-unread"));
     }
     if chat.unread_mention_count > 0 {
-        parts.push(plural(chat.unread_mention_count, "mention"));
+        parts.push(t!("chats-row-mentions", count = chat.unread_mention_count));
     }
     if chat.unread_reaction_count > 0 {
-        parts.push("New reactions".into());
+        parts.push(t!("chats-row-new-reactions"));
     }
     if chat.is_muted {
-        parts.push("Notifications muted".into());
+        parts.push(t!("chats-row-muted"));
     }
 
     // Preview: draft wins over last message (Linux fix for Unigram's
@@ -1324,15 +1587,22 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
             ));
         }
     } else if let Some(draft) = &chat.draft {
-        parts.push(format!("Draft: {}", trim_preview(&draft.text.text, 80)));
+        parts.push(t!(
+            "chats-row-draft",
+            text = trim_preview(&draft.text.text, 80)
+        ));
     } else if let Some(last) = &chat.last_message {
         let summary = trim_preview(&content_summary(&last.content), 80);
         if facts.last_is_own {
-            parts.push(format!("From you: {summary}"));
+            parts.push(t!("chats-row-from-you", text = summary));
         } else if facts.last_sender_name.is_empty() {
             parts.push(summary);
         } else {
-            parts.push(format!("From {}: {summary}", facts.last_sender_name));
+            parts.push(t!(
+                "chats-row-from",
+                name = facts.last_sender_name.as_str(),
+                text = summary
+            ));
         }
     }
 
@@ -1365,7 +1635,7 @@ pub fn chat_row_preview(chat: &Chat, facts: &ChatRowFacts) -> String {
             .unwrap_or_default();
     }
     if let Some(draft) = &chat.draft {
-        return format!("Draft: {}", draft.text.text);
+        return t!("chats-row-draft", text = draft.text.text.as_str());
     }
     chat.last_message
         .as_ref()
@@ -1398,27 +1668,30 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         parts.push(facts.sender_name.clone());
     }
     if msg.reply_to.is_some() {
-        let target = if facts.reply_sender.is_empty() {
-            "Replying to message".to_owned()
+        let preview = if facts.reply_preview.is_empty() {
+            String::new()
         } else {
-            format!("Replying to {}", facts.reply_sender)
+            trim_preview(&tg_core::text::sanitize_spoken(&facts.reply_preview), 60)
         };
-        if facts.reply_preview.is_empty() {
-            parts.push(target);
-        } else {
-            parts.push(format!(
-                "{target}: {}",
-                trim_preview(&tg_core::text::sanitize_spoken(&facts.reply_preview), 60)
-            ));
-        }
+        let sender = facts.reply_sender.as_str();
+        parts.push(match (sender.is_empty(), preview.is_empty()) {
+            (true, true) => t!("chats-message-reply"),
+            (true, false) => t!("chats-message-reply-preview", preview = preview),
+            (false, true) => t!("chats-message-reply-to", name = sender),
+            (false, false) => t!(
+                "chats-message-reply-to-preview",
+                name = sender,
+                preview = preview
+            ),
+        });
     }
     if let Some(origin) = &msg.forward_origin {
         if origin.is_empty() {
-            parts.push("Forwarded".into());
+            parts.push(t!("chats-message-forwarded"));
         } else {
-            parts.push(format!(
-                "Forwarded from {}",
-                tg_core::text::sanitize_spoken(origin)
+            parts.push(t!(
+                "chats-message-forwarded-from",
+                name = tg_core::text::sanitize_spoken(origin)
             ));
         }
     }
@@ -1432,33 +1705,47 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
     }
 
     if msg.is_pinned {
-        parts.push("Pinned".into());
+        parts.push(t!("chats-message-pinned"));
     }
     if msg.edit_date > 0 {
-        parts.push("Edited".into());
+        parts.push(t!("chats-message-edited"));
     }
 
     match &msg.sending_state {
-        SendingState::Pending => parts.push("Sending…".into()),
+        SendingState::Pending => parts.push(t!("chats-message-sending")),
         SendingState::Failed { error, .. } => {
             if error.is_empty() {
-                parts.push("Not sent, retry available".into());
+                parts.push(t!("chats-message-failed"));
             } else {
-                parts.push(format!("Not sent: {error}, retry available"));
+                parts.push(t!("chats-message-failed-error", error = error.as_str()));
             }
         }
         SendingState::Sent => {
-            let verb = if msg.is_outgoing { "sent" } else { "received" };
-            parts.push(format!("{verb} {}", relative_time(msg.date, now_unix)));
+            let when = When::of(msg.date, now_unix);
+            parts.push(if msg.is_outgoing {
+                t!(
+                    "chats-message-sent",
+                    when = when.key(),
+                    time = when.time(),
+                    date = when.date()
+                )
+            } else {
+                t!(
+                    "chats-message-received",
+                    when = when.key(),
+                    time = when.time(),
+                    date = when.date()
+                )
+            });
             // Delivery state comes last, after the text and the time.
             // Unigram instead announces "Unread" up front, before the
             // message itself (`MessageBubble.xaml.cs:402`), which puts
             // bookkeeping ahead of content on every unacknowledged message.
             if msg.is_outgoing && !msg.is_channel_post {
                 parts.push(if facts.is_read_by_recipient {
-                    "Seen".into()
+                    t!("chats-message-seen")
                 } else {
-                    "Not seen".into()
+                    t!("chats-message-not-seen")
                 });
             }
         }
@@ -1470,15 +1757,15 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
 
 /// Draft-restored announcement (`accessibility-observations.md §6`).
 pub fn draft_restored_announcement(draft: &Draft) -> String {
-    format!("Draft: {}", trim_preview(&draft.text.text, 40))
+    t!("chats-row-draft", text = trim_preview(&draft.text.text, 40))
 }
 
 /// Human date separator text ("Today", "Yesterday", "12 March 2026").
 pub fn date_separator_label(day: i64, now_unix: i64) -> String {
     let today = tg_core::history::local_day(now_unix);
     match today - day {
-        0 => "Today".to_owned(),
-        1 => "Yesterday".to_owned(),
+        0 => t!("chats-day-today"),
+        1 => t!("chats-day-yesterday"),
         _ => format_day(day),
     }
 }
@@ -1488,12 +1775,64 @@ pub fn relative_time(unix: i64, now_unix: i64) -> String {
     if unix <= 0 {
         return String::new();
     }
-    let day = tg_core::history::local_day(unix);
-    let today = tg_core::history::local_day(now_unix);
-    match today - day {
-        0 => format!("at {}", format_clock(unix)),
-        1 => format!("yesterday at {}", format_clock(unix)),
-        _ => format_day(day),
+    match When::of(unix, now_unix) {
+        When::Today(time) => t!("chats-time-today", time = time),
+        When::Yesterday(time) => t!("chats-time-yesterday", time = time),
+        When::Date(date) => date,
+    }
+}
+
+/// Which of `relative_time`'s three cases a moment falls in, with what that
+/// case says: the clock today and yesterday, the full date before that.
+///
+/// A sentence that carries the time inside it (a message row's "sent at …", a
+/// scheduled video chat) takes the case as a Fluent selector, so each language
+/// words all three as whole phrases. An unknown moment (`unix <= 0`) is the
+/// date case with an empty date, which is what those sentences always said
+/// for it.
+enum When {
+    Today(String),
+    Yesterday(String),
+    Date(String),
+}
+
+impl When {
+    fn of(unix: i64, now_unix: i64) -> When {
+        if unix <= 0 {
+            return When::Date(String::new());
+        }
+        let day = tg_core::history::local_day(unix);
+        let today = tg_core::history::local_day(now_unix);
+        match today - day {
+            0 => When::Today(format_clock(unix)),
+            1 => When::Yesterday(format_clock(unix)),
+            _ => When::Date(format_day(day)),
+        }
+    }
+
+    /// The selector value: `today`, `yesterday` or `date`.
+    fn key(&self) -> &'static str {
+        match self {
+            When::Today(_) => "today",
+            When::Yesterday(_) => "yesterday",
+            When::Date(_) => "date",
+        }
+    }
+
+    /// The clock, for today and yesterday; empty otherwise.
+    fn time(&self) -> String {
+        match self {
+            When::Today(time) | When::Yesterday(time) => time.clone(),
+            When::Date(_) => String::new(),
+        }
+    }
+
+    /// The full date, before yesterday; empty otherwise.
+    fn date(&self) -> String {
+        match self {
+            When::Date(date) => date.clone(),
+            When::Today(_) | When::Yesterday(_) => String::new(),
+        }
     }
 }
 
@@ -1511,21 +1850,24 @@ pub fn chat_row_time(unix: i64, now_unix: i64) -> String {
     let today = tg_core::history::local_day(now_unix);
     match today - day {
         0 => format_clock(unix),
-        1 => "Yesterday".to_owned(),
+        1 => t!("chats-day-yesterday"),
         // Day 0 of the ordinal is 1 January 1970, a Thursday.
-        2..=6 => WEEKDAYS[(day + 3).rem_euclid(7) as usize].to_owned(),
+        2..=6 => short_weekday_name((day + 3).rem_euclid(7)),
         _ => {
             let Some(local) = tg_core::localtime::local_time(unix) else {
                 return String::new();
             };
             let this_year = tg_core::localtime::local_time(now_unix).map(|now| now.year);
-            let month = MONTHS
-                .get(local.month as usize - 1)
-                .map_or("", |name| &name[..3]);
+            let month = short_month_name(local.month);
             if this_year == Some(local.year) {
-                format!("{} {month}", local.day)
+                t!("chats-row-time-day-month", day = local.day, month = month)
             } else {
-                format!("{} {month} {}", local.day, local.year)
+                t!(
+                    "chats-row-time-full-date",
+                    day = local.day,
+                    month = month,
+                    year = local.year
+                )
             }
         }
     }
@@ -1541,7 +1883,7 @@ pub fn bubble_time(date: i64, edited: bool) -> String {
         return String::new();
     }
     if edited {
-        format!("edited {}", format_clock(date))
+        t!("chats-bubble-time-edited", time = format_clock(date))
     } else {
         format_clock(date)
     }
@@ -1573,9 +1915,9 @@ pub enum PreviewPrefix {
 impl PreviewPrefix {
     pub fn label(&self) -> String {
         match self {
-            PreviewPrefix::Draft => "Draft:".to_owned(),
-            PreviewPrefix::You => "You:".to_owned(),
-            PreviewPrefix::Sender(name) => format!("{name}:"),
+            PreviewPrefix::Draft => t!("chats-preview-prefix-draft"),
+            PreviewPrefix::You => t!("chats-preview-prefix-you"),
+            PreviewPrefix::Sender(name) => t!("chats-preview-prefix-sender", name = name.as_str()),
         }
     }
 }
@@ -1612,7 +1954,18 @@ pub fn chat_row_preview_parts(
     (prefix, content_summary(&last.content))
 }
 
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// The chat list's short weekday, 0 being Monday.
+fn short_weekday_name(weekday: i64) -> String {
+    match weekday {
+        0 => t!("chats-weekday-short-monday"),
+        1 => t!("chats-weekday-short-tuesday"),
+        2 => t!("chats-weekday-short-wednesday"),
+        3 => t!("chats-weekday-short-thursday"),
+        4 => t!("chats-weekday-short-friday"),
+        5 => t!("chats-weekday-short-saturday"),
+        _ => t!("chats-weekday-short-sunday"),
+    }
+}
 
 fn format_clock(unix: i64) -> String {
     let (h, m) = local_hm(unix);
@@ -1623,20 +1976,44 @@ fn local_hm(unix: i64) -> (i64, i64) {
     tg_core::localtime::local_time(unix).map_or((0, 0), |local| (local.hour, local.minute))
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
+/// A month's full name, 1 being January; empty outside 1–12.
+fn month_name(month: u32) -> String {
+    match month {
+        1 => t!("chats-month-january"),
+        2 => t!("chats-month-february"),
+        3 => t!("chats-month-march"),
+        4 => t!("chats-month-april"),
+        5 => t!("chats-month-may"),
+        6 => t!("chats-month-june"),
+        7 => t!("chats-month-july"),
+        8 => t!("chats-month-august"),
+        9 => t!("chats-month-september"),
+        10 => t!("chats-month-october"),
+        11 => t!("chats-month-november"),
+        12 => t!("chats-month-december"),
+        _ => String::new(),
+    }
+}
+
+/// A month's short name for the chat list, 1 being January; empty outside
+/// 1–12. Its own message per month rather than a slice of the full name.
+fn short_month_name(month: u32) -> String {
+    match month {
+        1 => t!("chats-month-short-january"),
+        2 => t!("chats-month-short-february"),
+        3 => t!("chats-month-short-march"),
+        4 => t!("chats-month-short-april"),
+        5 => t!("chats-month-short-may"),
+        6 => t!("chats-month-short-june"),
+        7 => t!("chats-month-short-july"),
+        8 => t!("chats-month-short-august"),
+        9 => t!("chats-month-short-september"),
+        10 => t!("chats-month-short-october"),
+        11 => t!("chats-month-short-november"),
+        12 => t!("chats-month-short-december"),
+        _ => String::new(),
+    }
+}
 
 fn format_day(day: i64) -> String {
     // Name the calendar date from the local day ordinal. Noon rather than
@@ -1644,8 +2021,12 @@ fn format_day(day: i64) -> String {
     let Some(local) = tg_core::localtime::local_time(tg_core::localtime::midday_of(day)) else {
         return String::new();
     };
-    let month = MONTHS.get(local.month as usize - 1).copied().unwrap_or("");
-    format!("{} {} {}", local.day, month, local.year)
+    t!(
+        "chats-date",
+        day = local.day,
+        month = month_name(local.month),
+        year = local.year
+    )
 }
 
 fn trim_preview(text: &str, max_chars: usize) -> String {
@@ -1684,11 +2065,11 @@ pub fn message_link_label(link: &MessageLink) -> String {
                 format!("{label}, {}", link_host(url))
             }
         }
-        LinkAction::Mention(username) => format!("{username}, open chat"),
-        LinkAction::MentionUser(_) => format!("{label}, open chat"),
-        LinkAction::Email(address) => format!("{address}, write mail"),
-        LinkAction::Phone(number) => format!("{number}, call"),
-        LinkAction::Command(command) => format!("{command}, send command"),
+        LinkAction::Mention(username) => t!("chats-link-open-chat", name = username.as_str()),
+        LinkAction::MentionUser(_) => t!("chats-link-open-chat", name = label),
+        LinkAction::Email(address) => t!("chats-link-email", address = address.as_str()),
+        LinkAction::Phone(number) => t!("chats-link-phone", number = number.as_str()),
+        LinkAction::Command(command) => t!("chats-link-command", command = command.as_str()),
     }
 }
 
@@ -1702,13 +2083,17 @@ pub fn menu_button_label(button: &MenuButton) -> String {
             if label_reveals_target(&text, url) {
                 text
             } else {
-                format!("{text}, opens {}", link_host(url))
+                t!(
+                    "chats-button-opens-host",
+                    text = text,
+                    host = link_host(url)
+                )
             }
         }
-        ButtonAction::Copy(_) => format!("{text}, copies text"),
-        ButtonAction::User(_) => format!("{text}, opens a chat"),
-        ButtonAction::Buy => format!("{text}, opens secure checkout"),
-        ButtonAction::Unsupported(_) => format!("{text}, not supported yet"),
+        ButtonAction::Copy(_) => t!("chats-button-copies", text = text),
+        ButtonAction::User(_) => t!("chats-button-opens-chat", text = text),
+        ButtonAction::Buy => t!("chats-button-checkout", text = text),
+        ButtonAction::Unsupported(_) => t!("chats-button-unsupported", text = text),
         // A callback or a text button simply does what it says.
         ButtonAction::Callback(_) | ButtonAction::SendText(_) => text,
     }
@@ -1717,12 +2102,12 @@ pub fn menu_button_label(button: &MenuButton) -> String {
 /// Names the region that holds a message's buttons and links, and says how
 /// it is worked — it is one Tab stop, and its rows are reached with the
 /// arrows rather than by tabbing on.
-pub fn bot_items_region_label() -> &'static str {
-    "Buttons and links in focused message"
+pub fn bot_items_region_label() -> String {
+    t!("chats-bot-items-region")
 }
 
-pub fn bot_items_region_description() -> &'static str {
-    "Up and Down move between them, Enter activates. Shift Tab returns to the message."
+pub fn bot_items_region_description() -> String {
+    t!("chats-bot-items-region-description")
 }
 
 /// One row of the `/` command popup: the command as it would be typed, then
@@ -1749,11 +2134,7 @@ pub fn mention_candidate_label(candidate: &MentionCandidate) -> String {
 }
 
 pub fn mention_popup_announcement(matches: usize) -> String {
-    match matches {
-        0 => "No matching people".to_owned(),
-        1 => "1 person, Tab completes the mention".to_owned(),
-        n => format!("{n} people, Up and Down to choose, Tab completes the mention"),
-    }
+    t!("chats-mention-popup", count = matches)
 }
 
 pub fn mention_selection_announcement(
@@ -1770,11 +2151,7 @@ pub fn mention_selection_announcement(
 /// Spoken when the `/` popup opens or narrows, because the list appears below
 /// the message box where a screen reader has no reason to look.
 pub fn command_popup_announcement(matches: usize) -> String {
-    match matches {
-        0 => "No matching commands".to_owned(),
-        1 => "1 command, Tab completes it".to_owned(),
-        n => format!("{n} commands, Up and Down to choose, Tab completes"),
-    }
+    t!("chats-command-popup", count = matches)
 }
 
 /// Spoken when a bot replaces its menu under the user — the case a
@@ -1784,7 +2161,7 @@ pub fn command_popup_announcement(matches: usize) -> String {
 /// own to report: the rows changed, not the focus. One utterance carries that
 /// the menu changed, how big it is now, and what is under the cursor.
 pub fn menu_updated_announcement(count: usize, focused: &str) -> String {
-    format!("Menu updated, {}. {focused}", plural(count, "button"))
+    t!("chats-menu-updated", count = count, focused = focused)
 }
 
 /// Spoken every time the `/` list's selection moves.
@@ -1807,7 +2184,7 @@ pub fn command_selection_announcement(command: &BotCommand, total: Option<usize>
 pub fn callback_answer_announcement(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
-        "Sent to the bot".to_owned()
+        t!("chats-callback-sent")
     } else {
         text.to_owned()
     }
@@ -1817,25 +2194,27 @@ pub fn callback_answer_announcement(text: &str) -> String {
 
 /// Why the poll cannot be created yet. Spoken by the dialog's status line and
 /// shown beside the Create button, so the same sentence covers both.
-pub fn poll_problem_message(problem: PollProblem) -> &'static str {
+pub fn poll_problem_message(problem: PollProblem) -> String {
     match problem {
-        PollProblem::NoQuestion => "Enter a question before creating the poll",
-        PollProblem::QuestionTooLong => "The question is too long",
-        PollProblem::TooFewOptions => "Enter at least two answers",
-        PollProblem::TooManyOptions => "That is more answers than Telegram allows",
-        PollProblem::OptionTooLong => "One of the answers is too long",
-        PollProblem::DuplicateOption => "Two answers are the same; make them different",
+        PollProblem::NoQuestion => t!("chats-poll-no-question"),
+        PollProblem::QuestionTooLong => t!("chats-poll-question-too-long"),
+        PollProblem::TooFewOptions => t!("chats-poll-too-few-options"),
+        PollProblem::TooManyOptions => t!("chats-poll-too-many-options"),
+        PollProblem::OptionTooLong => t!("chats-poll-option-too-long"),
+        PollProblem::DuplicateOption => t!("chats-poll-duplicate-option"),
     }
 }
 
 /// Spoken once an attachment has been handed to TDLib. It says *sending*,
 /// not *sent*: the upload has only started, and the message row's own
-/// delivery state reports the rest.
-pub fn attachment_sending(kind: &str, file_name: &str) -> String {
-    if file_name.is_empty() {
-        format!("Sending {kind}")
-    } else {
-        format!("Sending {kind}, {file_name}")
+/// delivery state reports the rest. `as_photo` is whether it goes as a
+/// compressed photo rather than a file.
+pub fn attachment_sending(as_photo: bool, file_name: &str) -> String {
+    match (as_photo, file_name.is_empty()) {
+        (true, true) => t!("chats-sending-photo"),
+        (true, false) => t!("chats-sending-photo-named", name = file_name),
+        (false, true) => t!("chats-sending-file"),
+        (false, false) => t!("chats-sending-file-named", name = file_name),
     }
 }
 
@@ -1850,16 +2229,20 @@ pub fn attachment_sending(kind: &str, file_name: &str) -> String {
 pub fn account_menu_label(record: &AccountRecord, position: usize) -> String {
     let ordinal = position + 1;
     if !record.is_authorized() {
-        return format!("Account {ordinal}, not signed in");
+        return t!("chats-account-not-signed-in", number = ordinal);
     }
     let name = record.name.trim();
     if name.is_empty() {
         // Authorized but `getMe` has not answered yet, or the account has no
         // name at all: the phone number is the only thing that identifies it.
         if record.phone.is_empty() {
-            format!("Account {ordinal}")
+            t!("chats-account-numbered", number = ordinal)
         } else {
-            format!("Account {ordinal}, {}", record.phone)
+            t!(
+                "chats-account-numbered-phone",
+                number = ordinal,
+                phone = record.phone.as_str()
+            )
         }
     } else {
         name.to_owned()
@@ -1870,7 +2253,18 @@ pub fn account_menu_label(record: &AccountRecord, position: usize) -> String {
 /// rather than "switched", because the destination is the thing the user
 /// cannot otherwise perceive.
 pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> String {
-    format!("{}, chat list", account_menu_label(record, position))
+    t!(
+        "chats-account-switched",
+        account = account_menu_label(record, position)
+    )
+}
+
+/// The name or, failing that, the phone number an announcement about an
+/// account calls it by; `None` when it has neither.
+fn account_called(record: &AccountRecord) -> Option<&str> {
+    [record.name.trim(), record.phone.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
 }
 
 /// Spoken when an account is signed out — including from another device,
@@ -1880,18 +2274,19 @@ pub fn account_switch_announcement(record: &AccountRecord, position: usize) -> S
 /// user has is *which*, and says the database is gone because that is not
 /// recoverable and nothing else will mention it.
 pub fn account_signed_out_announcement(record: &AccountRecord) -> String {
-    let who = trimmed_or(&record.name, trimmed_or(&record.phone, "This account"));
-    format!("{who} was signed out. Its messages on this device have been deleted.")
+    match account_called(record) {
+        Some(account) => t!("chats-account-signed-out", account = account),
+        None => t!("chats-account-signed-out-unnamed"),
+    }
 }
 
 /// Said after [`account_signed_out_announcement`] when that deletion could
 /// not be carried out, so the sentence the user heard is not left standing.
 pub fn account_files_kept_announcement(record: &AccountRecord) -> String {
-    let who = trimmed_or(&record.name, trimmed_or(&record.phone, "This account"));
-    format!(
-        "The messages and files of {who} could not be removed from this device, \
-         and are still there."
-    )
+    match account_called(record) {
+        Some(account) => t!("chats-account-files-kept", account = account),
+        None => t!("chats-account-files-kept-unnamed"),
+    }
 }
 
 /// The Settings row describing whether this account's message database is
@@ -1903,12 +2298,10 @@ pub fn account_files_kept_announcement(record: &AccountRecord) -> String {
 /// is already established.
 pub fn storage_protection_status(protection: &tg_core::types::StorageProtection) -> String {
     match protection {
-        tg_core::types::StorageProtection::Unknown => "Checking…".to_owned(),
-        tg_core::types::StorageProtection::Encrypted => {
-            "Encrypted with a key kept in your password store".to_owned()
-        }
+        tg_core::types::StorageProtection::Unknown => t!("chats-storage-checking"),
+        tg_core::types::StorageProtection::Encrypted => t!("chats-storage-encrypted"),
         tg_core::types::StorageProtection::Unencrypted(reason) => {
-            format!("Not encrypted: {reason}")
+            t!("chats-storage-unencrypted", reason = reason.as_str())
         }
     }
 }
@@ -1916,11 +2309,7 @@ pub fn storage_protection_status(protection: &tg_core::types::StorageProtection)
 /// Spoken once when the message database could not be encrypted. Urgent,
 /// because it changes what losing the device costs and nothing else says so.
 pub fn storage_unprotected_announcement(reason: &str) -> String {
-    format!(
-        "Your messages are stored on this device without encryption, because {reason}. \
-         Anyone who can read the files can use this account. \
-         Settings, Privacy and security says the same."
-    )
+    t!("chats-storage-unprotected", reason = reason)
 }
 
 /// The sign-in steps' Change phone number button: which number this sign-in
@@ -1928,9 +2317,9 @@ pub fn storage_unprotected_announcement(reason: &str) -> String {
 pub fn change_phone_number_description(number: &str) -> String {
     let number = number.trim();
     if number.is_empty() {
-        "Goes back to the phone number, to sign in with a different one".to_owned()
+        t!("chats-change-phone-description")
     } else {
-        format!("Signing in with {number}. Goes back to the phone number to change it")
+        t!("chats-change-phone-description-number", number = number)
     }
 }
 
@@ -1940,43 +2329,31 @@ pub fn change_phone_number_description(number: &str) -> String {
 pub fn database_refusal(refusal: &tg_core::types::DatabaseRefusal) -> String {
     use tg_core::keystore::StoreProblem;
     use tg_core::types::DatabaseRefusal;
-    let cause = match refusal {
-        DatabaseRefusal::KeyMissing => {
-            "it is encrypted, and its key is no longer in your password store"
-        }
-        DatabaseRefusal::KeyWrong => "the key in your password store does not unlock it",
-        DatabaseRefusal::KeyUnreadable(StoreProblem::Missing) => {
-            "its key is kept in a password store, and none is running on this system. Start one, \
-             such as GNOME Keyring or KWallet, then try again"
-        }
-        DatabaseRefusal::KeyUnreadable(StoreProblem::Locked) => {
-            "its key is in your password store, which is locked. Unlock it, then try again"
-        }
+    match refusal {
+        DatabaseRefusal::KeyMissing => t!("chats-database-key-missing"),
+        DatabaseRefusal::KeyWrong => t!("chats-database-key-wrong"),
+        DatabaseRefusal::KeyUnreadable(StoreProblem::Missing) => t!("chats-database-no-store"),
+        DatabaseRefusal::KeyUnreadable(StoreProblem::Locked) => t!("chats-database-store-locked"),
         DatabaseRefusal::KeyUnreadable(StoreProblem::Unreadable) => {
-            "its key could not be read from your password store. Try again"
+            t!("chats-database-key-unreadable")
         }
-        DatabaseRefusal::Failed(error) => {
-            return format!("This account's message database cannot be opened: {error}")
-        }
-    };
-    format!("This account's message database cannot be opened: {cause}")
+        DatabaseRefusal::Failed(error) => t!("chats-database-failed", error = error.as_str()),
+    }
 }
 
 /// What setting the database aside does, said before it is done.
-pub fn database_set_aside_description() -> &'static str {
-    "Keeps the old database folder under a new name and starts this account over. After you \
-     sign in, your chats come back from Telegram; secret chats and downloaded files stay in the \
-     old folder"
+pub fn database_set_aside_description() -> String {
+    t!("chats-database-set-aside-description")
 }
 
 /// Said once the database has been set aside.
 pub fn database_set_aside_done(kept: &str) -> String {
-    format!("The old database is kept in {kept}. Sign in to start this account again")
+    t!("chats-database-set-aside-done", path = kept)
 }
 
 /// Said when it could not be, and nothing moved.
 pub fn database_set_aside_failed(reason: &str) -> String {
-    format!("The database could not be set aside: {reason}. Nothing was changed")
+    t!("chats-database-set-aside-failed", reason = reason)
 }
 
 // -- Handing a file or a link to the desktop --------------------------------
@@ -1990,66 +2367,52 @@ pub fn database_set_aside_failed(reason: &str) -> String {
 pub fn open_risky_file_question(file_name: &str, risk: tg_core::launch::FileRisk) -> String {
     match risk {
         tg_core::launch::FileRisk::Executable => {
-            format!("Open {file_name}?")
+            t!("chats-risky-file-question", name = file_name)
         }
-        tg_core::launch::FileRisk::LocalWebPage => format!("Open {file_name} in your browser?"),
+        tg_core::launch::FileRisk::LocalWebPage => {
+            t!("chats-risky-page-question", name = file_name)
+        }
     }
 }
 
 /// The body of that question: what will happen, in one sentence.
 pub fn open_risky_file_detail(risk: tg_core::launch::FileRisk) -> String {
     match risk {
-        tg_core::launch::FileRisk::Executable => {
-            "This kind of file is run by the system rather than read. Only open it if you \
-             know who sent it and what it does."
-                .to_owned()
-        }
-        tg_core::launch::FileRisk::LocalWebPage => {
-            "A web page opened from this device can read files on it and can tell the sender \
-             that you opened it."
-                .to_owned()
-        }
+        tg_core::launch::FileRisk::Executable => t!("chats-risky-file-detail"),
+        tg_core::launch::FileRisk::LocalWebPage => t!("chats-risky-page-detail"),
     }
 }
 
 /// Said when a risky file is opened somewhere no question can be asked. It
 /// refuses rather than warns, and says the way to get at the file anyway.
 pub fn open_risky_file_refusal(file_name: &str) -> String {
-    format!(
-        "{file_name} was not opened: this kind of file is run by the system. \
-         Use Save to put it somewhere you choose first."
-    )
+    t!("chats-risky-file-refusal", name = file_name)
 }
 
 /// The question asked before a URI with a scheme this client does not vouch
 /// for reaches the desktop. The whole URI is spoken, because the label the
 /// user activated may say nothing about where it goes.
 pub fn open_uri_question(uri: &str) -> String {
-    format!("Open {uri}?")
+    t!("chats-uri-question", uri = uri)
 }
 
 /// The body of that question.
 pub fn open_uri_detail(uri: &str) -> String {
     let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or(uri);
-    format!(
-        "This is not a web address. It opens with whatever application handles \
-         {scheme} links on this system."
-    )
+    t!("chats-uri-detail", scheme = scheme)
 }
 
 /// Shown and spoken when the account cap stops another sign-in.
 pub fn accounts_full_message(max_accounts: usize) -> String {
-    format!(
-        "This is the limit of {max_accounts} accounts. Log out of one from its Settings tab before adding another."
-    )
+    t!("chats-accounts-full", count = max_accounts)
 }
 
 /// The Cancel control on the sign-in screen of an account being added: it
 /// names the account it would return to, so the way out is unambiguous.
 pub fn cancel_new_account_label(returning_to: &AccountRecord, position: usize) -> String {
-    format!(
-        "Cancel and return to {}",
-        account_menu_label(returning_to, position)
+    t!(
+        "chats-cancel-new-account",
+        account = account_menu_label(returning_to, position)
     )
 }
 
@@ -2071,13 +2434,13 @@ pub enum GroupCallEnd {
 pub fn video_chat_entry_label(entry: &VideoChatEntry, now_unix: i64) -> Option<String> {
     Some(match entry {
         VideoChatEntry::None => return None,
-        VideoChatEntry::Start { is_channel: true } => "Start live stream".to_owned(),
-        VideoChatEntry::Start { is_channel: false } => "Start video chat".to_owned(),
+        VideoChatEntry::Start { is_channel: true } => t!("chats-video-chat-start-stream"),
+        VideoChatEntry::Start { is_channel: false } => t!("chats-video-chat-start"),
         VideoChatEntry::Join {
             participant_count, ..
         } => match participant_count {
-            0 => "Join video chat".to_owned(),
-            count => format!("Join video chat, {}", participant_phrase(*count)),
+            0 => t!("chats-video-chat-join"),
+            count => t!("chats-video-chat-join-count", count = *count),
         },
         VideoChatEntry::Scheduled {
             start_date,
@@ -2085,22 +2448,38 @@ pub fn video_chat_entry_label(entry: &VideoChatEntry, now_unix: i64) -> Option<S
             notification_enabled,
             ..
         } => {
-            let when = relative_time(*start_date, now_unix);
+            let when = When::of(*start_date, now_unix);
+            let (key, time, date) = (when.key(), when.time(), when.date());
             if *can_start {
-                format!("Video chat scheduled for {when}, start it now")
+                t!(
+                    "chats-video-chat-scheduled-start",
+                    when = key,
+                    time = time,
+                    date = date
+                )
             } else if *notification_enabled {
-                format!("Video chat scheduled for {when}, you will be notified")
+                t!(
+                    "chats-video-chat-scheduled-notified",
+                    when = key,
+                    time = time,
+                    date = date
+                )
             } else {
-                format!("Video chat scheduled for {when}, get notified")
+                t!(
+                    "chats-video-chat-scheduled-notify",
+                    when = key,
+                    time = time,
+                    date = date
+                )
             }
         }
-        VideoChatEntry::Return { .. } => "Return to video chat".to_owned(),
+        VideoChatEntry::Return { .. } => t!("chats-video-chat-return"),
     })
 }
 
 /// "3 participants", with the singular TDLib's count needs.
 pub fn participant_phrase(count: i64) -> String {
-    plural(count, "participant")
+    t!("chats-participants", count = count)
 }
 
 /// The call window's status line: what the connection is doing, then who is
@@ -2114,7 +2493,7 @@ pub fn group_call_status(
 ) -> String {
     let mut parts = Vec::new();
     if connecting {
-        parts.push("Connecting".to_owned());
+        parts.push(t!("chats-call-connecting"));
     }
     if !title.is_empty() {
         parts.push(title.to_owned());
@@ -2122,8 +2501,8 @@ pub fn group_call_status(
     parts.push(participant_phrase(participant_count));
     match speaking {
         [] => {}
-        [one] => parts.push(format!("{one} is speaking")),
-        many => parts.push(format!("{} are speaking", many.join(", "))),
+        [one] => parts.push(t!("chats-call-speaking-one", name = one.as_str())),
+        many => parts.push(t!("chats-call-speaking-many", names = many.join(", "))),
     }
     parts.join(", ")
 }
@@ -2135,21 +2514,21 @@ pub fn group_call_status(
 /// because it is the one the user cannot undo.
 pub fn group_call_participant_label(name: &str, participant: &GroupCallParticipant) -> String {
     let mut parts = vec![if participant.is_current_user {
-        format!("{name}, you")
+        t!("chats-participant-you", name = name)
     } else {
         name.to_owned()
     }];
     if participant.is_speaking {
-        parts.push("speaking".to_owned());
+        parts.push(t!("chats-participant-speaking"));
     } else if participant.is_muted_for_all_users && !participant.can_unmute_self {
-        parts.push("muted by admin".to_owned());
+        parts.push(t!("chats-participant-muted-by-admin"));
     } else if participant.is_muted_for_all_users {
-        parts.push("muted".to_owned());
+        parts.push(t!("chats-participant-muted"));
     } else {
-        parts.push("listening".to_owned());
+        parts.push(t!("chats-participant-listening"));
     }
     if participant.is_hand_raised {
-        parts.push("hand raised".to_owned());
+        parts.push(t!("chats-participant-hand-raised"));
     }
     if !participant.bio.is_empty() {
         parts.push(participant.bio.clone());
@@ -2160,23 +2539,23 @@ pub fn group_call_participant_label(name: &str, participant: &GroupCallParticipa
 /// The mute button's label. It names what pressing it does, except where it
 /// cannot do anything — a user an administrator has silenced is told so, and
 /// the button raises a hand instead.
-pub fn self_mute_label(state: SelfMuteState) -> &'static str {
+pub fn self_mute_label(state: SelfMuteState) -> String {
     match state {
-        SelfMuteState::Unmuted => "Mute",
-        SelfMuteState::Muted => "Unmute",
-        SelfMuteState::MutedByAdmin { hand_raised: false } => "Muted by admin, ask to speak",
-        SelfMuteState::MutedByAdmin { hand_raised: true } => "Muted by admin, hand raised",
+        SelfMuteState::Unmuted => t!("chats-self-mute"),
+        SelfMuteState::Muted => t!("chats-self-unmute"),
+        SelfMuteState::MutedByAdmin { hand_raised: false } => t!("chats-self-muted-ask"),
+        SelfMuteState::MutedByAdmin { hand_raised: true } => t!("chats-self-muted-hand-raised"),
     }
 }
 
 /// Spoken when the microphone state changes. This is `Class::Info`: the user
 /// has no other way to tell whether they are live.
-pub fn self_mute_announcement(state: SelfMuteState) -> &'static str {
+pub fn self_mute_announcement(state: SelfMuteState) -> String {
     match state {
-        SelfMuteState::Unmuted => "Microphone on",
-        SelfMuteState::Muted => "Microphone off",
-        SelfMuteState::MutedByAdmin { hand_raised: false } => "Muted by an administrator",
-        SelfMuteState::MutedByAdmin { hand_raised: true } => "Hand raised",
+        SelfMuteState::Unmuted => t!("chats-microphone-on"),
+        SelfMuteState::Muted => t!("chats-microphone-off"),
+        SelfMuteState::MutedByAdmin { hand_raised: false } => t!("chats-muted-by-administrator"),
+        SelfMuteState::MutedByAdmin { hand_raised: true } => t!("chats-hand-raised"),
     }
 }
 
@@ -2188,33 +2567,26 @@ pub fn self_mute_announcement(state: SelfMuteState) -> &'static str {
 /// live while the button and the announcement both claim it is off. It is
 /// `Class::Urgent` for that reason — everything else on this path is state the
 /// user can hear for themselves.
-pub fn call_control_failed(control: CallControl) -> &'static str {
+pub fn call_control_failed(control: CallControl) -> String {
     match control {
-        CallControl::Mute => "The microphone could not be changed. The call is still connected",
-        CallControl::Devices => {
-            "The call could not switch audio device. The call is still connected"
-        }
-        CallControl::Signaling => "A call connection message was not delivered",
-        CallControl::StartScreenShare => {
-            "The screen could not be shared. The call is still connected"
-        }
+        CallControl::Mute => t!("chats-call-control-mute-failed"),
+        CallControl::Devices => t!("chats-call-control-devices-failed"),
+        CallControl::Signaling => t!("chats-call-control-signaling-failed"),
+        CallControl::StartScreenShare => t!("chats-call-control-share-failed"),
         // The one control failure here that is not merely something that did
         // not happen: the screen may still be going out, and the user cannot
         // see that it is. Leaving the call is the certain way out, so say so.
-        CallControl::StopScreenShare => {
-            "Screen sharing may not have stopped. Your screen could still be shared; \
-             leave the call to be certain"
-        }
+        CallControl::StopScreenShare => t!("chats-call-control-stop-share-failed"),
     }
 }
 
 /// The screen-sharing button's label, which is also its accessible name: the
 /// one control here says two different things, so the label has to carry which.
-pub fn screen_share_label(sharing: bool) -> &'static str {
+pub fn screen_share_label(sharing: bool) -> String {
     if sharing {
-        "Stop sharing screen"
+        t!("chats-screen-share-stop")
     } else {
-        "Share screen"
+        t!("chats-screen-share-start")
     }
 }
 
@@ -2225,11 +2597,11 @@ pub fn screen_share_label(sharing: bool) -> &'static str {
 /// and the user cannot see that it is happening. The stop is just as urgent as
 /// the start, because "it stopped" is what confirms the screen is private
 /// again.
-pub fn screen_share_announcement(sharing: bool) -> &'static str {
+pub fn screen_share_announcement(sharing: bool) -> String {
     if sharing {
-        "Sharing your screen with the call"
+        t!("chats-screen-share-started")
     } else {
-        "Screen sharing stopped. Your screen is no longer shared"
+        t!("chats-screen-share-stopped")
     }
 }
 
@@ -2247,10 +2619,10 @@ pub enum CallControl {
 /// The menu entry for a participant action.
 pub fn participant_action_label(action: ParticipantAction, name: &str) -> String {
     match action {
-        ParticipantAction::MuteForAll => format!("Mute {name} for everyone"),
-        ParticipantAction::AllowToUnmute => format!("Allow {name} to speak"),
-        ParticipantAction::LowerHand => format!("Lower {name}'s hand"),
-        ParticipantAction::RaiseHand => "Raise hand to speak".to_owned(),
+        ParticipantAction::MuteForAll => t!("chats-participant-action-mute", name = name),
+        ParticipantAction::AllowToUnmute => t!("chats-participant-action-allow", name = name),
+        ParticipantAction::LowerHand => t!("chats-participant-action-lower-hand", name = name),
+        ParticipantAction::RaiseHand => t!("chats-participant-action-raise-hand"),
     }
 }
 
@@ -2258,9 +2630,9 @@ pub fn participant_action_label(action: ParticipantAction, name: &str) -> String
 pub fn participant_mute_refused(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
-        return "You cannot change this participant's microphone".to_owned();
+        return t!("chats-participant-mute-refused-unnamed");
     }
-    format!("You cannot change {name}'s microphone")
+    t!("chats-participant-mute-refused", name = name)
 }
 
 /// What Ctrl+M or the participant menu just did, named after the person so a
@@ -2268,35 +2640,31 @@ pub fn participant_mute_refused(name: &str) -> String {
 pub fn participant_mute_result(name: &str, muted: bool) -> String {
     let name = name.trim();
     match (name.is_empty(), muted) {
-        (true, true) => "Muted for everyone".to_owned(),
-        (true, false) => "Allowed to speak".to_owned(),
-        (false, true) => format!("Muted {name} for everyone"),
-        (false, false) => format!("Allowed {name} to speak"),
+        (true, true) => t!("chats-participant-muted-for-all-unnamed"),
+        (true, false) => t!("chats-participant-allowed-unnamed"),
+        (false, true) => t!("chats-participant-muted-for-all", name = name),
+        (false, false) => t!("chats-participant-allowed", name = name),
     }
 }
 
 /// One participant's microphone changed while a video chat is running.
 pub fn participant_mute_change(name: &str, muted: bool) -> String {
     let name = name.trim();
-    let who = if name.is_empty() {
-        "A participant"
-    } else {
-        name
-    };
-    if muted {
-        format!("{who} muted")
-    } else {
-        format!("{who} unmuted")
+    match (name.is_empty(), muted) {
+        (true, true) => t!("chats-participant-now-muted-unnamed"),
+        (true, false) => t!("chats-participant-now-unmuted-unnamed"),
+        (false, true) => t!("chats-participant-now-muted", name = name),
+        (false, false) => t!("chats-participant-now-unmuted", name = name),
     }
 }
 
 /// Spoken when the call ends, so the reason is never left to be inferred from
 /// a window closing.
-pub fn group_call_ended_announcement(reason: GroupCallEnd) -> &'static str {
+pub fn group_call_ended_announcement(reason: GroupCallEnd) -> String {
     match reason {
-        GroupCallEnd::Left => "You left the video chat",
-        GroupCallEnd::EndedForEveryone => "The video chat ended",
-        GroupCallEnd::Disconnected => "Disconnected from the video chat",
+        GroupCallEnd::Left => t!("chats-video-chat-left"),
+        GroupCallEnd::EndedForEveryone => t!("chats-video-chat-ended"),
+        GroupCallEnd::Disconnected => t!("chats-video-chat-disconnected"),
     }
 }
 
@@ -2323,14 +2691,9 @@ pub fn call_encryption_emoji_text(emojis: &[String]) -> String {
 pub fn call_encryption_description(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
-        return "This call is end-to-end encrypted. If these emoji are the same \
-                on the other person's screen, the call is secure."
-            .to_owned();
+        return t!("chats-call-encryption-description-unnamed");
     }
-    format!(
-        "This call is end-to-end encrypted. If these emoji are the same on \
-         {name}'s screen, the call is secure."
-    )
+    t!("chats-call-encryption-description", name = name)
 }
 
 /// Spoken once the key is known, so the check is offered rather than hidden
@@ -2340,7 +2703,7 @@ pub fn call_encryption_announcement(emojis: &[String]) -> String {
     if text.is_empty() {
         return String::new();
     }
-    format!("Encryption key: {text}")
+    t!("chats-call-encryption-key", emoji = text)
 }
 
 /// What the other person just did to one of their streams.
@@ -2350,25 +2713,33 @@ pub fn call_encryption_announcement(emojis: &[String]) -> String {
 /// that is not there.
 pub fn remote_media_announcement(name: &str, change: RemoteMediaChange) -> Option<String> {
     let name = name.trim();
-    let who = if name.is_empty() {
-        "The other person"
-    } else {
-        name
-    };
+    let named = !name.is_empty();
     match (change.stream, change.state) {
-        (RemoteStream::Microphone, RemoteStreamState::Active) => {
-            Some(format!("{who} unmuted their microphone"))
-        }
-        (RemoteStream::Microphone, _) => Some(format!("{who} muted their microphone")),
-        (RemoteStream::Camera, RemoteStreamState::Active) => {
-            Some(format!("{who} turned their camera on"))
-        }
-        (RemoteStream::Camera, RemoteStreamState::Paused) => {
-            Some(format!("{who} paused their camera"))
-        }
-        (RemoteStream::Camera, RemoteStreamState::Inactive) => {
-            Some(format!("{who} turned their camera off"))
-        }
+        (RemoteStream::Microphone, RemoteStreamState::Active) => Some(if named {
+            t!("chats-remote-microphone-on", name = name)
+        } else {
+            t!("chats-remote-microphone-on-unnamed")
+        }),
+        (RemoteStream::Microphone, _) => Some(if named {
+            t!("chats-remote-microphone-off", name = name)
+        } else {
+            t!("chats-remote-microphone-off-unnamed")
+        }),
+        (RemoteStream::Camera, RemoteStreamState::Active) => Some(if named {
+            t!("chats-remote-camera-on", name = name)
+        } else {
+            t!("chats-remote-camera-on-unnamed")
+        }),
+        (RemoteStream::Camera, RemoteStreamState::Paused) => Some(if named {
+            t!("chats-remote-camera-paused", name = name)
+        } else {
+            t!("chats-remote-camera-paused-unnamed")
+        }),
+        (RemoteStream::Camera, RemoteStreamState::Inactive) => Some(if named {
+            t!("chats-remote-camera-off", name = name)
+        } else {
+            t!("chats-remote-camera-off-unnamed")
+        }),
         (RemoteStream::Screen, _) => None,
     }
 }
@@ -2378,13 +2749,13 @@ pub fn remote_media_announcement(name: &str, change: RemoteMediaChange) -> Optio
 /// cannot back up.
 pub fn remote_media_status(microphone_muted: bool, camera_on: Option<bool>) -> String {
     let mut parts = vec![if microphone_muted {
-        "Their microphone is off".to_owned()
+        t!("chats-remote-status-microphone-off")
     } else {
-        "Their microphone is on".to_owned()
+        t!("chats-remote-status-microphone-on")
     }];
     match camera_on {
-        Some(true) => parts.push("camera on".to_owned()),
-        Some(false) => parts.push("camera off".to_owned()),
+        Some(true) => parts.push(t!("chats-remote-status-camera-on")),
+        Some(false) => parts.push(t!("chats-remote-status-camera-off")),
         None => {}
     }
     parts.join(", ")
@@ -2393,27 +2764,27 @@ pub fn remote_media_status(microphone_muted: bool, camera_on: Option<bool>) -> S
 // -- Creating and editing groups and channels ---------------------------
 
 /// The window title of the create flow.
-pub fn new_chat_title(kind: NewChatKind) -> &'static str {
+pub fn new_chat_title(kind: NewChatKind) -> String {
     match kind {
-        NewChatKind::Group => "New Group",
-        NewChatKind::Channel => "New Channel",
+        NewChatKind::Group => t!("chats-new-group"),
+        NewChatKind::Channel => t!("chats-new-channel"),
     }
 }
 
 /// What the name field is called. Telegram names it after the thing being
 /// created, and so does the accessible name.
-pub fn chat_name_label(is_channel: bool) -> &'static str {
+pub fn chat_name_label(is_channel: bool) -> String {
     if is_channel {
-        "Channel name"
+        t!("chats-channel-name")
     } else {
-        "Group name"
+        t!("chats-group-name")
     }
 }
 
 pub fn chat_created_announcement(kind: NewChatKind, title: &str) -> String {
     match kind {
-        NewChatKind::Group => format!("Group {title} created"),
-        NewChatKind::Channel => format!("Channel {title} created"),
+        NewChatKind::Group => t!("chats-group-created", title = title),
+        NewChatKind::Channel => t!("chats-channel-created", title = title),
     }
 }
 
@@ -2423,10 +2794,7 @@ pub fn failed_to_add_members_message(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
     }
-    format!(
-        "{} could not be added because of their privacy settings",
-        names.join(", ")
-    )
+    t!("chats-add-refused-privacy", names = names.join(", "))
 }
 
 /// What adding people to an existing chat came to: how many were added,
@@ -2438,135 +2806,136 @@ pub fn add_members_result(
     is_channel: bool,
 ) -> String {
     use tg_core::moderation::AddMemberRefusal as Refusal;
-    let noun = if is_channel { "subscriber" } else { "member" };
-    let place = if is_channel { "channel" } else { "group" };
-    let mut sentences = vec![match added {
-        0 => "Nobody was added".to_owned(),
-        1 => format!("1 {noun} added"),
-        n => format!("{n} {noun}s added"),
+    let mut sentences = vec![if is_channel {
+        t!("chats-subscribers-added", count = added)
+    } else {
+        t!("chats-members-added", count = added)
     }];
-    let mut causes: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut causes: Vec<(&Refusal, Vec<&str>)> = Vec::new();
     for (name, refusal) in refused {
-        let cause = match refusal {
-            Refusal::Privacy => "could not be added because of their privacy settings".to_owned(),
-            Refusal::NotMutualContact => {
-                format!("left this {place}, and only a mutual contact can add them back")
-            }
-            Refusal::YouBlockedThem => "could not be added because you blocked them".to_owned(),
-            Refusal::Removed => {
-                format!("were removed from this {place}; take them off the removed list first")
-            }
-            Refusal::ChatFull => format!("could not be added because this {place} is full"),
-            Refusal::Limited => {
-                "could not be added: Telegram is limiting invitations from this account for now"
-                    .to_owned()
-            }
-            Refusal::NotAllowed => format!("cannot be added to this {place}"),
-            Refusal::Other(detail) => format!("could not be added: {detail}"),
-        };
-        match causes.iter_mut().find(|(known, _)| *known == cause) {
+        match causes.iter_mut().find(|(known, _)| *known == refusal) {
             Some((_, names)) => names.push(name),
-            None => causes.push((cause, vec![name])),
+            None => causes.push((refusal, vec![name])),
         }
     }
-    for (cause, names) in causes {
-        sentences.push(format!("{} {cause}", names.join(", ")));
+    for (refusal, names) in causes {
+        let names = names.join(", ");
+        sentences.push(match (refusal, is_channel) {
+            (Refusal::Privacy, _) => t!("chats-add-refused-privacy", names = names),
+            (Refusal::NotMutualContact, false) => {
+                t!("chats-add-refused-left-group", names = names)
+            }
+            (Refusal::NotMutualContact, true) => {
+                t!("chats-add-refused-left-channel", names = names)
+            }
+            (Refusal::YouBlockedThem, _) => t!("chats-add-refused-blocked", names = names),
+            (Refusal::Removed, false) => t!("chats-add-refused-removed-group", names = names),
+            (Refusal::Removed, true) => t!("chats-add-refused-removed-channel", names = names),
+            (Refusal::ChatFull, false) => t!("chats-add-refused-full-group", names = names),
+            (Refusal::ChatFull, true) => t!("chats-add-refused-full-channel", names = names),
+            (Refusal::Limited, _) => t!("chats-add-refused-limited", names = names),
+            (Refusal::NotAllowed, false) => {
+                t!("chats-add-refused-not-allowed-group", names = names)
+            }
+            (Refusal::NotAllowed, true) => {
+                t!("chats-add-refused-not-allowed-channel", names = names)
+            }
+            (Refusal::Other(detail), _) => {
+                t!(
+                    "chats-add-refused-other",
+                    names = names,
+                    detail = detail.as_str()
+                )
+            }
+        });
     }
     sentences.join(". ")
 }
 
 /// The edit window's title.
-pub fn chat_edit_title(is_channel: bool) -> &'static str {
+pub fn chat_edit_title(is_channel: bool) -> String {
     if is_channel {
-        "Edit channel"
+        t!("chats-edit-channel")
     } else {
-        "Edit group"
+        t!("chats-edit-group")
     }
 }
 
 /// The row that opens the public/private page, and the badge Unigram puts on
 /// it — which is the whole answer, so it belongs in the name.
 pub fn chat_type_row_label(is_channel: bool, is_public: bool) -> String {
-    let subject = if is_channel {
-        "Channel type"
-    } else {
-        "Group type"
-    };
-    let value = if is_public { "Public" } else { "Private" };
-    format!("{subject}: {value}")
+    match (is_channel, is_public) {
+        (true, true) => t!("chats-type-row-channel-public"),
+        (true, false) => t!("chats-type-row-channel-private"),
+        (false, true) => t!("chats-type-row-group-public"),
+        (false, false) => t!("chats-type-row-group-private"),
+    }
 }
 
 /// What choosing public or private means, from Unigram's `ChannelPublicInfo`,
 /// `ChannelPrivateInfo`, `MegaPublicInfo` and `MegaPrivateInfo`.
-pub fn chat_type_description(is_channel: bool, is_public: bool) -> &'static str {
+pub fn chat_type_description(is_channel: bool, is_public: bool) -> String {
     match (is_channel, is_public) {
-        (true, true) => "Public channels can be found in search, and anyone can join them.",
-        (true, false) => "Private channels can only be joined through an invite link.",
-        (false, true) => {
-            "Public groups can be found in search, their history is available to everyone, \
-             and anyone can join."
-        }
-        (false, false) => {
-            "Private groups can only be joined by invitation or through an invite link."
-        }
+        (true, true) => t!("chats-type-channel-public-description"),
+        (true, false) => t!("chats-type-channel-private-description"),
+        (false, true) => t!("chats-type-group-public-description"),
+        (false, false) => t!("chats-type-group-private-description"),
     }
 }
 
-pub fn history_visibility_label(visible: bool) -> &'static str {
+pub fn history_visibility_label(visible: bool) -> String {
     if visible {
-        "Visible"
+        t!("chats-history-visible")
     } else {
-        "Hidden"
+        t!("chats-history-hidden")
     }
 }
 
 /// Unigram's `ChatHistoryVisibleInfo` / `ChatHistoryHiddenInfo`.
-pub fn history_visibility_description(visible: bool) -> &'static str {
+pub fn history_visibility_description(visible: bool) -> String {
     if visible {
-        "New members will see messages that were sent before they joined."
+        t!("chats-history-visible-description")
     } else {
-        "New members will not see earlier messages."
+        t!("chats-history-hidden-description")
     }
 }
 
 /// The row that opens the permissions page, carrying Unigram's "3/14" badge
 /// as words.
 pub fn permissions_row_label(granted: usize, total: usize) -> String {
-    format!("Permissions: {granted} of {total} allowed")
+    t!("chats-permissions-row", granted = granted, total = total)
 }
 
 /// One permission switch. These are Telegram's own names
 /// (`UserRestrictionsSend` and its neighbours), kept verbatim so a user who
 /// knows another Telegram client recognises them.
-pub fn permission_label(flag: PermissionFlag) -> &'static str {
+pub fn permission_label(flag: PermissionFlag) -> String {
     match flag {
-        PermissionFlag::SendBasicMessages => "Send Messages",
-        PermissionFlag::SendPhotos => "Send Photos",
-        PermissionFlag::SendVideos => "Send Videos",
-        PermissionFlag::SendOtherMessages => "Send Stickers and GIFs",
-        PermissionFlag::SendAudios => "Send Music",
-        PermissionFlag::SendDocuments => "Send Files",
-        PermissionFlag::SendVoiceNotes => "Send Voice Messages",
-        PermissionFlag::SendVideoNotes => "Send Video Messages",
-        PermissionFlag::SendPolls => "Send Polls",
-        PermissionFlag::AddLinkPreviews => "Embed Links",
-        PermissionFlag::ReactToMessages => "Send Reactions",
-        PermissionFlag::InviteUsers => "Add Users",
-        PermissionFlag::PinMessages => "Pin Messages",
-        PermissionFlag::ChangeInfo => "Change Chat Info",
+        PermissionFlag::SendBasicMessages => t!("chats-permission-send-messages"),
+        PermissionFlag::SendPhotos => t!("chats-permission-send-photos"),
+        PermissionFlag::SendVideos => t!("chats-permission-send-videos"),
+        PermissionFlag::SendOtherMessages => t!("chats-permission-send-stickers"),
+        PermissionFlag::SendAudios => t!("chats-permission-send-music"),
+        PermissionFlag::SendDocuments => t!("chats-permission-send-files"),
+        PermissionFlag::SendVoiceNotes => t!("chats-permission-send-voice"),
+        PermissionFlag::SendVideoNotes => t!("chats-permission-send-video-messages"),
+        PermissionFlag::SendPolls => t!("chats-permission-send-polls"),
+        PermissionFlag::AddLinkPreviews => t!("chats-permission-embed-links"),
+        PermissionFlag::ReactToMessages => t!("chats-permission-send-reactions"),
+        PermissionFlag::InviteUsers => t!("chats-permission-add-users"),
+        PermissionFlag::PinMessages => t!("chats-permission-pin-messages"),
+        PermissionFlag::ChangeInfo => t!("chats-permission-change-info"),
     }
 }
 
 /// Why the link the user typed cannot be used, checked before TDLib is asked.
-pub fn username_problem_message(problem: UsernameProblem) -> &'static str {
+pub fn username_problem_message(problem: UsernameProblem) -> String {
     match problem {
-        UsernameProblem::Empty => "Enter a link.",
-        UsernameProblem::TooShort => "Links must have at least 5 characters.",
-        UsernameProblem::TooLong => "A link cannot be longer than 32 characters.",
-        UsernameProblem::StartsWithDigit => "A link cannot start with a number.",
-        UsernameProblem::InvalidCharacter => {
-            "A link may only contain letters, numbers and underscores."
-        }
+        UsernameProblem::Empty => t!("chats-username-empty"),
+        UsernameProblem::TooShort => t!("chats-username-too-short"),
+        UsernameProblem::TooLong => t!("chats-username-too-long"),
+        UsernameProblem::StartsWithDigit => t!("chats-username-starts-with-digit"),
+        UsernameProblem::InvalidCharacter => t!("chats-username-invalid-character"),
     }
 }
 
@@ -2574,19 +2943,13 @@ pub fn username_problem_message(problem: UsernameProblem) -> &'static str {
 /// the user hears which one was accepted.
 pub fn username_availability_message(result: UsernameAvailability, username: &str) -> String {
     match result {
-        UsernameAvailability::Available => format!("{username} is available."),
-        UsernameAvailability::Occupied => "This link is already taken.".to_owned(),
-        UsernameAvailability::Invalid => "This link is invalid.".to_owned(),
-        UsernameAvailability::PublicChatsTooMany => {
-            "You already have as many public groups and channels as this account allows.".to_owned()
-        }
-        UsernameAvailability::Purchasable => {
-            "This link is not free; it can only be bought, which Lingram does not do.".to_owned()
-        }
+        UsernameAvailability::Available => t!("chats-username-available", username = username),
+        UsernameAvailability::Occupied => t!("chats-username-occupied"),
+        UsernameAvailability::Invalid => t!("chats-username-invalid"),
+        UsernameAvailability::PublicChatsTooMany => t!("chats-username-too-many-public"),
+        UsernameAvailability::Purchasable => t!("chats-username-purchasable"),
         UsernameAvailability::PublicGroupsUnavailable => {
-            "This account cannot be a member of public groups, so it cannot give this chat a \
-             public link. The link itself is fine."
-                .to_owned()
+            t!("chats-username-public-groups-unavailable")
         }
     }
 }
@@ -2598,18 +2961,14 @@ pub fn other_active_usernames_warning(names: &[&str]) -> String {
     if names.is_empty() {
         return String::new();
     }
-    format!(
-        "This chat also stays reachable at {}, which Lingram cannot remove, so it will \
-         not become private.",
-        names.join(", ")
-    )
+    t!("chats-other-usernames-warning", names = names.join(", "))
 }
 
-pub fn delete_chat_label(is_channel: bool) -> &'static str {
+pub fn delete_chat_label(is_channel: bool) -> String {
     if is_channel {
-        "Delete Channel"
+        t!("chats-delete-channel")
     } else {
-        "Delete Group"
+        t!("chats-delete-group")
     }
 }
 
@@ -2617,27 +2976,163 @@ pub fn delete_chat_label(is_channel: bool) -> &'static str {
 /// what goes and who it goes for, because neither can be undone.
 pub fn delete_chat_confirmation(is_channel: bool, title: &str) -> String {
     if is_channel {
-        format!(
-            "Delete the channel {title}? Every subscriber is removed and all messages are \
-             deleted. This cannot be undone."
-        )
+        t!("chats-delete-channel-confirmation", title = title)
     } else {
-        format!(
-            "Delete the group {title}? Every member is removed and all messages are deleted. \
-             This cannot be undone."
-        )
+        t!("chats-delete-group-confirmation", title = title)
     }
 }
 
 /// Said after the edit surface finishes, naming how much of it landed. An
 /// edit is several requests, and "saved" alone would hide a partial write.
 pub fn chat_edit_saved_announcement(applied: usize) -> String {
-    match applied {
-        0 => "Nothing was changed".to_owned(),
-        n => format!("{} saved", plural(n, "change")),
-    }
+    t!("chats-edit-saved", count = applied)
 }
 
+#[cfg(test)]
+mod chats_turkish_tests {
+    use super::*;
+
+    fn tr<R>(f: impl FnOnce() -> R) -> R {
+        tg_i18n::with_language("tr", f)
+    }
+
+    #[test]
+    fn counted_phrases_take_no_plural_after_the_number() {
+        tr(|| {
+            assert_eq!(participant_phrase(1), "1 katılımcı");
+            assert_eq!(participant_phrase(9), "9 katılımcı");
+            assert_eq!(chat_edit_saved_announcement(0), "Hiçbir şey değiştirilmedi");
+            assert_eq!(chat_edit_saved_announcement(3), "3 değişiklik kaydedildi");
+            assert_eq!(mention_popup_announcement(0), "Eşleşen kişi yok");
+            assert_eq!(
+                command_popup_announcement(4),
+                "4 komut, Yukarı ok ve Aşağı ok ile seçin, Tab ile tamamlayın"
+            );
+            assert_eq!(
+                menu_updated_announcement(2, "Evet"),
+                "Menü güncellendi, 2 düğme. Evet"
+            );
+        });
+    }
+
+    #[test]
+    fn english_counts_keep_their_singular() {
+        assert_eq!(chat_edit_saved_announcement(0), "Nothing was changed");
+        assert_eq!(chat_edit_saved_announcement(1), "1 change saved");
+        assert_eq!(chat_edit_saved_announcement(2), "2 changes saved");
+        assert_eq!(
+            mention_popup_announcement(1),
+            "1 person, Tab completes the mention"
+        );
+        assert_eq!(command_popup_announcement(0), "No matching commands");
+    }
+
+    #[test]
+    fn add_members_result_groups_causes_in_turkish() {
+        use tg_core::moderation::AddMemberRefusal;
+        let text = tr(|| {
+            add_members_result(
+                2,
+                &[
+                    ("Ayşe".to_owned(), AddMemberRefusal::Privacy),
+                    ("Can".to_owned(), AddMemberRefusal::Privacy),
+                    ("Deniz".to_owned(), AddMemberRefusal::ChatFull),
+                ],
+                false,
+            )
+        });
+        assert_eq!(
+            text,
+            "2 üye eklendi. Ayşe, Can gizlilik ayarları nedeniyle eklenemedi. \
+             Deniz bu grup dolu olduğu için eklenemedi"
+        );
+        let nobody = tr(|| add_members_result(0, &[], true));
+        assert_eq!(nobody, "Kimse eklenmedi");
+    }
+
+    #[test]
+    fn turkish_dates_name_the_month_in_full_and_short() {
+        tr(|| {
+            assert_eq!(month_name(10), "Ekim");
+            assert_eq!(short_month_name(2), "Şub");
+            assert_eq!(short_month_name(8), "Ağu");
+            assert_eq!(short_weekday_name(0), "Pzt");
+        });
+        assert_eq!(short_month_name(9), "Sep");
+        assert_eq!(month_name(9), "September");
+        assert_eq!(short_weekday_name(6), "Sun");
+    }
+
+    #[test]
+    fn turkish_message_row_keeps_the_narration_order() {
+        let now = 1_776_000_000;
+        let msg = Message {
+            id: 7,
+            chat_id: 1,
+            sender_user_id: Some(5),
+            sender_chat_id: None,
+            date: now,
+            edit_date: now,
+            is_outgoing: true,
+            is_channel_post: false,
+            is_pinned: true,
+            topic: None,
+            reply_info: None,
+            reply_to: Some(tg_core::types::ReplyTo {
+                chat_id: 1,
+                message_id: 6,
+                quote_text: String::new(),
+            }),
+            sending_state: SendingState::Sent,
+            content: MessageContent::Text(tg_core::types::FormattedText::plain("Merhaba")),
+            is_service: false,
+            content_type: "messageText".into(),
+            forward_origin: None,
+            reactions: Vec::new(),
+            reply_markup: Default::default(),
+        };
+        let facts = MessageRowFacts {
+            sender_name: String::new(),
+            reply_sender: "Ali".to_owned(),
+            reply_preview: "Yarın?".to_owned(),
+            is_read_by_recipient: false,
+        };
+        let label = tr(|| message_row_label(&msg, &facts, now));
+        let clock = format_clock(now);
+        assert!(label.starts_with("Yanıtlanan Ali: Yarın?, "), "{label}");
+        assert!(
+            label.ends_with(&format!(
+                "Sabitlendi, Düzenlendi, gönderildi, saat {clock}, Görülmedi"
+            )),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn turkish_account_sentences_never_suffix_the_name() {
+        let record = AccountRecord {
+            id: 0,
+            user_id: 7,
+            name: "Ayşe".to_owned(),
+            phone: String::new(),
+        };
+        tr(|| {
+            assert_eq!(
+                account_signed_out_announcement(&record),
+                "Hesaptan çıkış yapıldı: Ayşe. Bu hesabın bu cihazdaki mesajları silindi."
+            );
+            assert_eq!(
+                participant_mute_refused("Can"),
+                "Can adlı katılımcının mikrofonunu değiştiremezsiniz"
+            );
+            assert_eq!(
+                delete_chat_confirmation(true, "Haberler"),
+                "Haberler kanalı silinsin mi? Tüm aboneler çıkarılır ve tüm mesajlar silinir. \
+                 Bu işlem geri alınamaz."
+            );
+        });
+    }
+}
 #[cfg(test)]
 mod database_refusal_tests {
     use super::*;
@@ -2759,7 +3254,7 @@ mod tests {
             call_control_failed(CallControl::StartScreenShare),
             call_control_failed(CallControl::StopScreenShare),
         ];
-        for sentence in all {
+        for sentence in &all {
             assert!(!sentence.is_empty());
         }
         for (index, sentence) in all.iter().enumerate() {
@@ -2776,8 +3271,8 @@ mod tests {
     #[test]
     fn emoji_categories_match_unigrams_eight_named_groups() {
         assert_eq!(EMOJI_CATEGORIES.len(), 8);
-        assert_eq!(EMOJI_CATEGORIES[0].name, "Emoji & People");
-        assert_eq!(EMOJI_CATEGORIES[7].name, "Flags");
+        assert_eq!(EMOJI_CATEGORIES[0].name(), "Emoji & People");
+        assert_eq!(EMOJI_CATEGORIES[7].name(), "Flags");
         assert!(EMOJI_CATEGORIES
             .iter()
             .all(|category| !category.emoji.is_empty()));
@@ -2917,7 +3412,10 @@ mod tests {
         assert_eq!(&clock[2..3], ":");
         assert_eq!(chat_row_time(at(1), NOW), "Yesterday");
         let weekday = chat_row_time(at(3), NOW);
-        assert!(WEEKDAYS.contains(&weekday.as_str()), "{weekday}");
+        assert!(
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(&weekday.as_str()),
+            "{weekday}"
+        );
         // Day 19675 is 14 November 2023, a Tuesday.
         let tuesday = tg_core::localtime::midday_of(19_675);
         let two_days_on = tg_core::localtime::midday_of(19_677);
@@ -4221,70 +4719,69 @@ mod tests {
 /// different sentence from adding them directly.
 pub fn admin_right_label(right: AdminRight, is_channel: bool, invites_are_public: bool) -> String {
     match right {
-        AdminRight::ChangeInfo if is_channel => "Change channel info".to_owned(),
-        AdminRight::ChangeInfo => "Change group info".to_owned(),
-        AdminRight::PostMessages => "Post messages".to_owned(),
-        AdminRight::EditMessages => "Edit messages of others".to_owned(),
-        AdminRight::DeleteMessages => "Delete messages of others".to_owned(),
-        AdminRight::ManageDirectMessages => "Manage direct messages".to_owned(),
+        AdminRight::ChangeInfo if is_channel => t!("admin-right-change-channel-info"),
+        AdminRight::ChangeInfo => t!("admin-right-change-group-info"),
+        AdminRight::PostMessages => t!("admin-right-post-messages"),
+        AdminRight::EditMessages => t!("admin-right-edit-messages"),
+        AdminRight::DeleteMessages => t!("admin-right-delete-messages"),
+        AdminRight::ManageDirectMessages => t!("admin-right-manage-direct-messages"),
         // Unigram switches this label on the chat's own permissions: where
         // everybody may already invite, an administrator's right is only the
         // one to invite by link.
-        AdminRight::InviteUsers if invites_are_public => "Add users via link".to_owned(),
-        AdminRight::InviteUsers => "Add users".to_owned(),
-        AdminRight::PinMessages => "Pin messages".to_owned(),
-        AdminRight::ManageTags => "Manage tags".to_owned(),
-        AdminRight::ManageTopics => "Manage topics".to_owned(),
-        AdminRight::RestrictMembers => "Ban users".to_owned(),
-        AdminRight::PromoteMembers => "Add new administrators".to_owned(),
-        AdminRight::ManageVideoChats => "Manage video chats".to_owned(),
-        AdminRight::PostStories => "Post stories".to_owned(),
-        AdminRight::EditStories => "Edit stories of others".to_owned(),
-        AdminRight::DeleteStories => "Delete stories of others".to_owned(),
-        AdminRight::IsAnonymous => "Remain anonymous".to_owned(),
+        AdminRight::InviteUsers if invites_are_public => t!("admin-right-add-users-via-link"),
+        AdminRight::InviteUsers => t!("admin-right-add-users"),
+        AdminRight::PinMessages => t!("admin-right-pin-messages"),
+        AdminRight::ManageTags => t!("admin-right-manage-tags"),
+        AdminRight::ManageTopics => t!("admin-right-manage-topics"),
+        AdminRight::RestrictMembers => t!("admin-right-ban-users"),
+        AdminRight::PromoteMembers => t!("admin-right-add-administrators"),
+        AdminRight::ManageVideoChats => t!("admin-right-manage-video-chats"),
+        AdminRight::PostStories => t!("admin-right-post-stories"),
+        AdminRight::EditStories => t!("admin-right-edit-stories"),
+        AdminRight::DeleteStories => t!("admin-right-delete-stories"),
+        AdminRight::IsAnonymous => t!("admin-right-remain-anonymous"),
     }
 }
 
 /// The sentence under the rights list, saying what this account may and may
 /// not change here.
-pub fn admin_rights_footer(can_edit: bool) -> &'static str {
+pub fn admin_rights_footer(can_edit: bool) -> String {
     if can_edit {
-        "An administrator can only be given rights this account holds itself."
+        t!("admin-rights-footer-editable")
     } else {
-        "This administrator was appointed by someone else, so their rights \
-         cannot be changed from here."
+        t!("admin-rights-footer-locked")
     }
 }
 
 /// How long a restriction or a removal lasts.
-pub fn restriction_duration_label(duration: RestrictionDuration) -> &'static str {
+pub fn restriction_duration_label(duration: RestrictionDuration) -> String {
     match duration {
-        RestrictionDuration::Unchanged => "Leave unchanged",
-        RestrictionDuration::Hour => "1 hour",
-        RestrictionDuration::Day => "1 day",
-        RestrictionDuration::Week => "1 week",
-        RestrictionDuration::Month => "1 month",
-        RestrictionDuration::Forever => "Forever",
+        RestrictionDuration::Unchanged => t!("admin-duration-unchanged"),
+        RestrictionDuration::Hour => t!("admin-duration-hour"),
+        RestrictionDuration::Day => t!("admin-duration-day"),
+        RestrictionDuration::Week => t!("admin-duration-week"),
+        RestrictionDuration::Month => t!("admin-duration-month"),
+        RestrictionDuration::Forever => t!("admin-duration-forever"),
     }
 }
 
 /// The name of one member list.
-pub fn member_filter_label(filter: MemberFilter, is_channel: bool) -> &'static str {
+pub fn member_filter_label(filter: MemberFilter, is_channel: bool) -> String {
     match filter {
-        MemberFilter::Recent if is_channel => "Subscribers",
-        MemberFilter::Recent => "Members",
-        MemberFilter::Administrators => "Administrators",
-        MemberFilter::Restricted => "Restricted",
-        MemberFilter::Banned => "Removed",
+        MemberFilter::Recent if is_channel => t!("admin-filter-subscribers"),
+        MemberFilter::Recent => t!("admin-filter-members"),
+        MemberFilter::Administrators => t!("admin-filter-administrators"),
+        MemberFilter::Restricted => t!("admin-filter-restricted"),
+        MemberFilter::Banned => t!("admin-filter-removed"),
     }
 }
 
 /// The heading of the question asked before removing somebody.
 pub fn member_removal_heading(name: &str, is_channel: bool) -> String {
     if is_channel {
-        format!("Remove {name} from the channel?")
+        t!("admin-remove-from-channel-heading", name = name)
     } else {
-        format!("Remove {name} from the group?")
+        t!("admin-remove-from-group-heading", name = name)
     }
 }
 
@@ -4292,36 +4789,34 @@ pub fn member_removal_heading(name: &str, is_channel: bool) -> String {
 /// neither is visible afterwards: they leave, and they cannot come back on
 /// their own.
 pub fn member_removal_body(name: &str, is_channel: bool) -> String {
-    let where_from = if is_channel { "channel" } else { "group" };
-    format!(
-        "{name} will be removed from the {where_from} and will not be able to \
-         rejoin on their own. You can add them back from the Removed list."
-    )
+    if is_channel {
+        t!("admin-remove-from-channel-body", name = name)
+    } else {
+        t!("admin-remove-from-group-body", name = name)
+    }
 }
 
 /// Said once the server has answered, naming the person: the list under the
 /// cursor has already changed by then.
 pub fn member_status_announcement(name: &str, status: &ChatMemberStatus) -> String {
     match status {
-        ChatMemberStatus::Creator { .. } => format!("{name} is now the owner"),
-        ChatMemberStatus::Administrator { .. } => format!("{name} is now an administrator"),
-        ChatMemberStatus::Member => format!("{name} is now an ordinary member"),
-        ChatMemberStatus::Restricted { .. } => format!("{name} restricted"),
-        ChatMemberStatus::Left => format!("{name} removed"),
-        ChatMemberStatus::Banned { .. } => format!("{name} removed"),
+        ChatMemberStatus::Creator { .. } => t!("admin-status-owner", name = name),
+        ChatMemberStatus::Administrator { .. } => t!("admin-status-administrator", name = name),
+        ChatMemberStatus::Member => t!("admin-status-member", name = name),
+        ChatMemberStatus::Restricted { .. } => t!("admin-status-restricted", name = name),
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => {
+            t!("admin-status-removed", name = name)
+        }
     }
 }
 
 /// The minimum interval between two members' messages.
 pub fn slow_mode_label(seconds: i64) -> String {
     match seconds {
-        0 => "Off".to_owned(),
-        1 => "1 second".to_owned(),
-        s if s < 60 => format!("{s} seconds"),
-        60 => "1 minute".to_owned(),
-        s if s < 3600 => format!("{} minutes", s / 60),
-        3600 => "1 hour".to_owned(),
-        s => format!("{} hours", s / 3600),
+        0 => t!("common-off"),
+        s if s < 60 => t!("admin-slow-mode-seconds", count = s),
+        s if s < 3600 => t!("admin-slow-mode-minutes", count = s / 60),
+        s => t!("admin-slow-mode-hours", count = s / 3600),
     }
 }
 
@@ -4331,18 +4826,14 @@ pub fn slow_mode_label(seconds: i64) -> String {
 pub fn ownership_transfer_blocked(readiness: OwnershipTransferReadiness) -> String {
     match readiness {
         OwnershipTransferReadiness::Ready => String::new(),
-        OwnershipTransferReadiness::PasswordNeeded => {
-            "Handing a chat over needs two-step verification on this account. \
-             Turn it on in Settings, Privacy and security, then try again."
-                .to_owned()
-        }
-        OwnershipTransferReadiness::PasswordTooFresh { retry_after } => format!(
-            "Two-step verification was changed too recently. Try again in {}.",
-            approximate_wait(retry_after)
+        OwnershipTransferReadiness::PasswordNeeded => t!("admin-transfer-needs-password"),
+        OwnershipTransferReadiness::PasswordTooFresh { retry_after } => t!(
+            "admin-transfer-password-too-fresh",
+            wait = approximate_wait(retry_after)
         ),
-        OwnershipTransferReadiness::SessionTooFresh { retry_after } => format!(
-            "This session signed in too recently. Try again in {}.",
-            approximate_wait(retry_after)
+        OwnershipTransferReadiness::SessionTooFresh { retry_after } => t!(
+            "admin-transfer-session-too-fresh",
+            wait = approximate_wait(retry_after)
         ),
     }
 }
@@ -4350,22 +4841,30 @@ pub fn ownership_transfer_blocked(readiness: OwnershipTransferReadiness) -> Stri
 /// The question asked before a chat changes hands. It names everything that
 /// is lost, because none of it can be taken back afterwards.
 pub fn ownership_transfer_body(name: &str, chat_title: &str, is_channel: bool) -> String {
-    let kind = if is_channel { "channel" } else { "group" };
-    format!(
-        "{name} will become the owner of {chat_title}. You will stay an \
-         administrator of the {kind}, but you will not be able to take \
-         ownership back, and only {name} will be able to delete it. This \
-         cannot be undone."
-    )
+    if is_channel {
+        t!(
+            "admin-transfer-channel-body",
+            name = name,
+            chat_title = chat_title
+        )
+    } else {
+        t!(
+            "admin-transfer-group-body",
+            name = name,
+            chat_title = chat_title
+        )
+    }
 }
 
+/// How long until a refused transfer can be tried again, rounded up to the
+/// unit it is said in.
 fn approximate_wait(seconds: i64) -> String {
     match seconds {
-        s if s <= 0 => "a moment".to_owned(),
-        s if s < 60 => format!("{s} seconds"),
-        s if s < 3600 => format!("{} minutes", (s + 59) / 60),
-        s if s < 86_400 => format!("{} hours", (s + 3599) / 3600),
-        s => format!("{} days", (s + 86_399) / 86_400),
+        s if s <= 0 => t!("admin-wait-moment"),
+        s if s < 60 => t!("admin-wait-seconds", count = s),
+        s if s < 3600 => t!("admin-wait-minutes", count = (s + 59) / 60),
+        s if s < 86_400 => t!("admin-wait-hours", count = (s + 3599) / 3600),
+        s => t!("admin-wait-days", count = (s + 86_399) / 86_400),
     }
 }
 
@@ -4405,247 +4904,355 @@ pub fn chat_event_subject(action: &ChatEventAction) -> Option<MessageSender> {
 /// — where the event carries a message — what that message was. The order is
 /// fixed and tested, as message narration's is: actor, action, subject,
 /// detail.
+///
+/// Every sentence that names the second person is also given
+/// `subject_known` ("yes" or "no"): a language that inflects names can say
+/// "someone" with a sentence of its own rather than put a case ending on a
+/// stand-in word.
 pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> String {
     let actor = if actor.trim().is_empty() {
-        "Someone"
+        t!("admin-event-unknown-actor")
     } else {
-        actor
+        actor.to_owned()
     };
-    let subject = if subject.trim().is_empty() {
-        "someone"
+    let (subject, subject_known) = if subject.trim().is_empty() {
+        (t!("admin-event-unknown-subject"), "no")
     } else {
-        subject
+        (subject.to_owned(), "yes")
     };
+    let actor = actor.as_str();
+    let subject = subject.as_str();
     let preview = |message: &Message| {
         let summary = content_summary(&message.content);
-        if summary.trim().is_empty() {
-            String::new()
-        } else {
-            format!(": {summary}")
-        }
-    };
-    let changed = |what: &str, old: &str, new: &str| match (old.trim(), new.trim()) {
-        ("", "") => format!("{actor} changed the {what}"),
-        ("", new) => format!("{actor} set the {what} to {new}"),
-        (_, "") => format!("{actor} removed the {what}"),
-        (_, new) => format!("{actor} changed the {what} to {new}"),
-    };
-    let toggled = |on: bool, when_on: &str, when_off: &str| {
-        format!("{actor} {}", if on { when_on } else { when_off })
+        (!summary.trim().is_empty()).then_some(summary)
     };
 
     match &event.action {
-        ChatEventAction::MessageEdited { new, .. } => {
-            format!("{actor} edited a message{}", preview(new))
-        }
-        ChatEventAction::MessageDeleted { message, .. } => {
-            format!("{actor} deleted a message{}", preview(message))
-        }
-        ChatEventAction::MessagePinned { message } => {
-            format!("{actor} pinned a message{}", preview(message))
-        }
-        ChatEventAction::MessageUnpinned { message } => {
-            format!("{actor} unpinned a message{}", preview(message))
-        }
-        ChatEventAction::PollStopped { message } => {
-            format!("{actor} stopped a poll{}", preview(message))
-        }
-        ChatEventAction::MemberJoined => format!("{actor} joined"),
-        ChatEventAction::MemberJoinedByInviteLink { link_name } => {
-            format!("{actor} joined using the invite link {link_name}")
-        }
-        ChatEventAction::MemberJoinedByRequest { .. } => {
-            format!("{actor} joined after {subject} approved the request")
-        }
-        ChatEventAction::MemberInvited { .. } => format!("{actor} added {subject}"),
-        ChatEventAction::MemberLeft => format!("{actor} left"),
+        ChatEventAction::MessageEdited { new, .. } => match preview(new) {
+            Some(preview) => t!(
+                "admin-event-message-edited-preview",
+                actor = actor,
+                preview = preview
+            ),
+            None => t!("admin-event-message-edited", actor = actor),
+        },
+        ChatEventAction::MessageDeleted { message, .. } => match preview(message) {
+            Some(preview) => t!(
+                "admin-event-message-deleted-preview",
+                actor = actor,
+                preview = preview
+            ),
+            None => t!("admin-event-message-deleted", actor = actor),
+        },
+        ChatEventAction::MessagePinned { message } => match preview(message) {
+            Some(preview) => t!(
+                "admin-event-message-pinned-preview",
+                actor = actor,
+                preview = preview
+            ),
+            None => t!("admin-event-message-pinned", actor = actor),
+        },
+        ChatEventAction::MessageUnpinned { message } => match preview(message) {
+            Some(preview) => t!(
+                "admin-event-message-unpinned-preview",
+                actor = actor,
+                preview = preview
+            ),
+            None => t!("admin-event-message-unpinned", actor = actor),
+        },
+        ChatEventAction::PollStopped { message } => match preview(message) {
+            Some(preview) => t!(
+                "admin-event-poll-stopped-preview",
+                actor = actor,
+                preview = preview
+            ),
+            None => t!("admin-event-poll-stopped", actor = actor),
+        },
+        ChatEventAction::MemberJoined => t!("admin-event-member-joined", actor = actor),
+        ChatEventAction::MemberJoinedByInviteLink { link_name } => t!(
+            "admin-event-member-joined-by-link",
+            actor = actor,
+            link = link_name.as_str()
+        ),
+        ChatEventAction::MemberJoinedByRequest { .. } => t!(
+            "admin-event-member-joined-by-request",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        ChatEventAction::MemberInvited { .. } => t!(
+            "admin-event-member-invited",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        ChatEventAction::MemberLeft => t!("admin-event-member-left", actor = actor),
         ChatEventAction::MemberPromoted {
             old_status,
             new_status,
             ..
-        } => member_rights_sentence(actor, subject, *old_status, *new_status),
+        } => member_rights_sentence(actor, subject, subject_known, *old_status, *new_status),
         ChatEventAction::MemberRestricted {
             old_status,
             new_status,
             ..
-        } => member_rights_sentence(actor, subject, *old_status, *new_status),
-        ChatEventAction::MemberTagChanged { new_tag, .. } if new_tag.trim().is_empty() => {
-            format!("{actor} removed {subject}'s tag")
-        }
-        ChatEventAction::MemberTagChanged { new_tag, .. } => {
-            format!("{actor} changed {subject}'s tag to {new_tag}")
-        }
-        ChatEventAction::MemberSubscriptionExtended { .. } => {
-            format!("{subject}'s subscription was extended")
-        }
-        ChatEventAction::TitleChanged { new_title, .. } => {
-            format!("{actor} changed the title to {new_title}")
-        }
+        } => member_rights_sentence(actor, subject, subject_known, *old_status, *new_status),
+        ChatEventAction::MemberTagChanged { new_tag, .. } if new_tag.trim().is_empty() => t!(
+            "admin-event-member-tag-removed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        ChatEventAction::MemberTagChanged { new_tag, .. } => t!(
+            "admin-event-member-tag-changed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known,
+            tag = new_tag.as_str()
+        ),
+        ChatEventAction::MemberSubscriptionExtended { .. } => t!(
+            "admin-event-member-subscription-extended",
+            subject = subject,
+            subject_known = subject_known
+        ),
+        ChatEventAction::TitleChanged { new_title, .. } => t!(
+            "admin-event-title-changed",
+            actor = actor,
+            title = new_title.as_str()
+        ),
         ChatEventAction::DescriptionChanged {
             old_description,
             new_description,
-        } => changed("description", old_description, new_description),
+        } => match (old_description.trim(), new_description.trim()) {
+            ("", "") => t!("admin-event-description-changed", actor = actor),
+            ("", new) => t!("admin-event-description-set", actor = actor, value = new),
+            (_, "") => t!("admin-event-description-removed", actor = actor),
+            (_, new) => t!(
+                "admin-event-description-changed-to",
+                actor = actor,
+                value = new
+            ),
+        },
         ChatEventAction::UsernameChanged {
             old_username,
             new_username,
-        } => changed("link", old_username, new_username),
+        } => match (old_username.trim(), new_username.trim()) {
+            ("", "") => t!("admin-event-link-changed", actor = actor),
+            ("", new) => t!("admin-event-link-set", actor = actor, value = new),
+            (_, "") => t!("admin-event-link-removed", actor = actor),
+            (_, new) => t!("admin-event-link-changed-to", actor = actor, value = new),
+        },
         ChatEventAction::ActiveUsernamesChanged { new_usernames, .. } => {
             if new_usernames.is_empty() {
-                format!("{actor} removed the public links")
+                t!("admin-event-public-links-removed", actor = actor)
             } else {
-                format!(
-                    "{actor} changed the public links to {}",
-                    new_usernames.join(", ")
+                t!(
+                    "admin-event-public-links-changed",
+                    actor = actor,
+                    links = new_usernames.join(", ")
                 )
             }
         }
-        ChatEventAction::PhotoChanged { removed } => {
-            toggled(*removed, "removed the photo", "changed the photo")
+        ChatEventAction::PhotoChanged { removed: true } => {
+            t!("admin-event-photo-removed", actor = actor)
         }
+        ChatEventAction::PhotoChanged { .. } => t!("admin-event-photo-changed", actor = actor),
         ChatEventAction::PermissionsChanged { .. } => {
-            format!("{actor} changed the default permissions")
+            t!("admin-event-permissions-changed", actor = actor)
         }
         ChatEventAction::MessageAutoDeleteTimeChanged { new_seconds, .. } => {
             if *new_seconds == 0 {
-                format!("{actor} turned auto-delete off")
+                t!("admin-event-auto-delete-off", actor = actor)
             } else {
-                format!(
-                    "{actor} set auto-delete to {}",
-                    self_destruct_timer_label(*new_seconds)
+                t!(
+                    "admin-event-auto-delete-set",
+                    actor = actor,
+                    duration = self_destruct_timer_label(*new_seconds)
                 )
             }
         }
         ChatEventAction::SlowModeDelayChanged { new_seconds, .. } => {
             if *new_seconds == 0 {
-                format!("{actor} turned slow mode off")
+                t!("admin-event-slow-mode-off", actor = actor)
             } else {
-                format!("{actor} set slow mode to {}", slow_mode_label(*new_seconds))
+                t!(
+                    "admin-event-slow-mode-set",
+                    actor = actor,
+                    duration = slow_mode_label(*new_seconds)
+                )
             }
         }
-        ChatEventAction::LinkedChatChanged { new_chat_id, .. } => toggled(
-            *new_chat_id == 0,
-            "removed the linked chat",
-            "changed the linked chat",
-        ),
-        ChatEventAction::StickerSetChanged { removed } => toggled(
-            *removed,
-            "removed the sticker set",
-            "changed the sticker set",
-        ),
-        ChatEventAction::CustomEmojiStickerSetChanged { removed } => toggled(
-            *removed,
-            "removed the custom emoji set",
-            "changed the custom emoji set",
-        ),
+        ChatEventAction::LinkedChatChanged { new_chat_id, .. } => {
+            if *new_chat_id == 0 {
+                t!("admin-event-linked-chat-removed", actor = actor)
+            } else {
+                t!("admin-event-linked-chat-changed", actor = actor)
+            }
+        }
+        ChatEventAction::StickerSetChanged { removed: true } => {
+            t!("admin-event-sticker-set-removed", actor = actor)
+        }
+        ChatEventAction::StickerSetChanged { .. } => {
+            t!("admin-event-sticker-set-changed", actor = actor)
+        }
+        ChatEventAction::CustomEmojiStickerSetChanged { removed: true } => {
+            t!("admin-event-emoji-set-removed", actor = actor)
+        }
+        ChatEventAction::CustomEmojiStickerSetChanged { .. } => {
+            t!("admin-event-emoji-set-changed", actor = actor)
+        }
         ChatEventAction::AvailableReactionsChanged => {
-            format!("{actor} changed the available reactions")
+            t!("admin-event-reactions-changed", actor = actor)
         }
-        ChatEventAction::BackgroundChanged => format!("{actor} changed the background"),
-        ChatEventAction::EmojiStatusChanged => format!("{actor} changed the emoji status"),
-        ChatEventAction::LocationChanged => format!("{actor} changed the location"),
-        ChatEventAction::AccentColorChanged => format!("{actor} changed the accent colour"),
+        ChatEventAction::BackgroundChanged => t!("admin-event-background-changed", actor = actor),
+        ChatEventAction::EmojiStatusChanged => {
+            t!("admin-event-emoji-status-changed", actor = actor)
+        }
+        ChatEventAction::LocationChanged => t!("admin-event-location-changed", actor = actor),
+        ChatEventAction::AccentColorChanged => {
+            t!("admin-event-accent-colour-changed", actor = actor)
+        }
         ChatEventAction::ProfileAccentColorChanged => {
-            format!("{actor} changed the profile colour")
+            t!("admin-event-profile-colour-changed", actor = actor)
         }
-        ChatEventAction::HasProtectedContentToggled(on) => toggled(
-            *on,
-            "turned restricted saving on",
-            "turned restricted saving off",
+        ChatEventAction::HasProtectedContentToggled(true) => {
+            t!("admin-event-protected-content-on", actor = actor)
+        }
+        ChatEventAction::HasProtectedContentToggled(false) => {
+            t!("admin-event-protected-content-off", actor = actor)
+        }
+        ChatEventAction::InvitesToggled(true) => t!("admin-event-invites-on", actor = actor),
+        ChatEventAction::InvitesToggled(false) => t!("admin-event-invites-off", actor = actor),
+        ChatEventAction::IsAllHistoryAvailableToggled(true) => {
+            t!("admin-event-history-visible", actor = actor)
+        }
+        ChatEventAction::IsAllHistoryAvailableToggled(false) => {
+            t!("admin-event-history-hidden", actor = actor)
+        }
+        ChatEventAction::HasAggressiveAntiSpamEnabledToggled(true) => {
+            t!("admin-event-anti-spam-on", actor = actor)
+        }
+        ChatEventAction::HasAggressiveAntiSpamEnabledToggled(false) => {
+            t!("admin-event-anti-spam-off", actor = actor)
+        }
+        ChatEventAction::SignMessagesToggled(true) => {
+            t!("admin-event-signatures-on", actor = actor)
+        }
+        ChatEventAction::SignMessagesToggled(false) => {
+            t!("admin-event-signatures-off", actor = actor)
+        }
+        ChatEventAction::ShowMessageSenderToggled(true) => {
+            t!("admin-event-show-sender-on", actor = actor)
+        }
+        ChatEventAction::ShowMessageSenderToggled(false) => {
+            t!("admin-event-show-sender-off", actor = actor)
+        }
+        ChatEventAction::AutomaticTranslationToggled(true) => {
+            t!("admin-event-translation-on", actor = actor)
+        }
+        ChatEventAction::AutomaticTranslationToggled(false) => {
+            t!("admin-event-translation-off", actor = actor)
+        }
+        ChatEventAction::InviteLinkEdited { link_name } => t!(
+            "admin-event-invite-link-edited",
+            actor = actor,
+            link = link_name.as_str()
         ),
-        ChatEventAction::InvitesToggled(on) => toggled(
-            *on,
-            "allowed members to add others",
-            "stopped members adding others",
+        ChatEventAction::InviteLinkRevoked { link_name } => t!(
+            "admin-event-invite-link-revoked",
+            actor = actor,
+            link = link_name.as_str()
         ),
-        ChatEventAction::IsAllHistoryAvailableToggled(on) => toggled(
-            *on,
-            "made the history visible to new members",
-            "hid the history from new members",
+        ChatEventAction::InviteLinkDeleted { link_name } => t!(
+            "admin-event-invite-link-deleted",
+            actor = actor,
+            link = link_name.as_str()
         ),
-        ChatEventAction::HasAggressiveAntiSpamEnabledToggled(on) => toggled(
-            *on,
-            "turned aggressive anti-spam on",
-            "turned aggressive anti-spam off",
+        ChatEventAction::VideoChatCreated => t!("admin-event-video-chat-started", actor = actor),
+        ChatEventAction::VideoChatEnded => t!("admin-event-video-chat-ended", actor = actor),
+        ChatEventAction::VideoChatMuteNewParticipantsToggled(true) => {
+            t!("admin-event-video-chat-mute-new-on", actor = actor)
+        }
+        ChatEventAction::VideoChatMuteNewParticipantsToggled(false) => {
+            t!("admin-event-video-chat-mute-new-off", actor = actor)
+        }
+        ChatEventAction::VideoChatParticipantIsMutedToggled { is_muted: true, .. } => t!(
+            "admin-event-participant-muted",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
         ),
-        ChatEventAction::SignMessagesToggled(on) => toggled(
-            *on,
-            "turned signed messages on",
-            "turned signed messages off",
+        ChatEventAction::VideoChatParticipantIsMutedToggled { .. } => t!(
+            "admin-event-participant-unmuted",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
         ),
-        ChatEventAction::ShowMessageSenderToggled(on) => toggled(
-            *on,
-            "started showing the author of each message",
-            "stopped showing the author of each message",
+        ChatEventAction::VideoChatParticipantVolumeLevelChanged { volume_level, .. } => t!(
+            "admin-event-participant-volume",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known,
+            // TDLib counts in hundredths of a per cent: 10000 is 100 %.
+            percent = volume_level / 100
         ),
-        ChatEventAction::AutomaticTranslationToggled(on) => toggled(
-            *on,
-            "turned automatic translation on",
-            "turned automatic translation off",
+        ChatEventAction::IsForumToggled(true) => t!("admin-event-topics-on", actor = actor),
+        ChatEventAction::IsForumToggled(false) => t!("admin-event-topics-off", actor = actor),
+        ChatEventAction::ForumTopicCreated { name } => t!(
+            "admin-event-topic-created",
+            actor = actor,
+            name = name.as_str()
         ),
-        ChatEventAction::InviteLinkEdited { link_name } => {
-            format!("{actor} edited the invite link {link_name}")
-        }
-        ChatEventAction::InviteLinkRevoked { link_name } => {
-            format!("{actor} revoked the invite link {link_name}")
-        }
-        ChatEventAction::InviteLinkDeleted { link_name } => {
-            format!("{actor} deleted the invite link {link_name}")
-        }
-        ChatEventAction::VideoChatCreated => format!("{actor} started a video chat"),
-        ChatEventAction::VideoChatEnded => format!("{actor} ended the video chat"),
-        ChatEventAction::VideoChatMuteNewParticipantsToggled(on) => toggled(
-            *on,
-            "muted new video chat participants by default",
-            "unmuted new video chat participants by default",
+        ChatEventAction::ForumTopicEdited { new_name, .. } => t!(
+            "admin-event-topic-edited",
+            actor = actor,
+            name = new_name.as_str()
         ),
-        ChatEventAction::VideoChatParticipantIsMutedToggled { is_muted: true, .. } => {
-            format!("{actor} muted {subject} in the video chat")
-        }
-        ChatEventAction::VideoChatParticipantIsMutedToggled { .. } => {
-            format!("{actor} unmuted {subject} in the video chat")
-        }
-        ChatEventAction::VideoChatParticipantVolumeLevelChanged { volume_level, .. } => {
-            format!(
-                "{actor} set {subject}'s video chat volume to {} per cent",
-                volume_level / 10
-            )
-        }
-        ChatEventAction::IsForumToggled(on) => {
-            toggled(*on, "turned topics on", "turned topics off")
-        }
-        ChatEventAction::ForumTopicCreated { name } => {
-            format!("{actor} created the topic {name}")
-        }
-        ChatEventAction::ForumTopicEdited { new_name, .. } => {
-            format!("{actor} edited the topic {new_name}")
-        }
         ChatEventAction::ForumTopicToggleIsClosed {
             name,
             is_closed: true,
-        } => format!("{actor} closed the topic {name}"),
-        ChatEventAction::ForumTopicToggleIsClosed { name, .. } => {
-            format!("{actor} reopened the topic {name}")
-        }
+        } => t!(
+            "admin-event-topic-closed",
+            actor = actor,
+            name = name.as_str()
+        ),
+        ChatEventAction::ForumTopicToggleIsClosed { name, .. } => t!(
+            "admin-event-topic-reopened",
+            actor = actor,
+            name = name.as_str()
+        ),
         ChatEventAction::ForumTopicToggleIsHidden {
             name,
             is_hidden: true,
-        } => format!("{actor} hid the topic {name}"),
-        ChatEventAction::ForumTopicToggleIsHidden { name, .. } => {
-            format!("{actor} showed the topic {name}")
-        }
-        ChatEventAction::ForumTopicDeleted { name } => {
-            format!("{actor} deleted the topic {name}")
-        }
-        ChatEventAction::ForumTopicPinned { name, pinned: true } => {
-            format!("{actor} pinned the topic {name}")
-        }
-        ChatEventAction::ForumTopicPinned { name, .. } => {
-            format!("{actor} unpinned the topic {name}")
-        }
+        } => t!(
+            "admin-event-topic-hidden",
+            actor = actor,
+            name = name.as_str()
+        ),
+        ChatEventAction::ForumTopicToggleIsHidden { name, .. } => t!(
+            "admin-event-topic-shown",
+            actor = actor,
+            name = name.as_str()
+        ),
+        ChatEventAction::ForumTopicDeleted { name } => t!(
+            "admin-event-topic-deleted",
+            actor = actor,
+            name = name.as_str()
+        ),
+        ChatEventAction::ForumTopicPinned { name, pinned: true } => t!(
+            "admin-event-topic-pinned",
+            actor = actor,
+            name = name.as_str()
+        ),
+        ChatEventAction::ForumTopicPinned { name, .. } => t!(
+            "admin-event-topic-unpinned",
+            actor = actor,
+            name = name.as_str()
+        ),
         // A newer TDLib's action. The log says something happened and who did
         // it rather than skipping the line, which would leave a gap the user
         // cannot even tell is there.
-        ChatEventAction::Unsupported(_) => format!("{actor} changed something in this chat"),
+        ChatEventAction::Unsupported(_) => t!("admin-event-unsupported", actor = actor),
     }
 }
 
@@ -4655,26 +5262,59 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
 fn member_rights_sentence(
     actor: &str,
     subject: &str,
+    subject_known: &str,
     old_status: ChatMemberStatus,
     new_status: ChatMemberStatus,
 ) -> String {
     match (old_status, new_status) {
-        (_, ChatMemberStatus::Banned { .. }) => format!("{actor} removed {subject}"),
-        (ChatMemberStatus::Banned { .. }, _) => format!("{actor} added {subject} back"),
-        (_, ChatMemberStatus::Restricted { .. }) => format!("{actor} restricted {subject}"),
-        (ChatMemberStatus::Restricted { .. }, _) => {
-            format!("{actor} lifted the restrictions on {subject}")
-        }
-        (old, ChatMemberStatus::Administrator { .. }) if !old.is_administrator() => {
-            format!("{actor} promoted {subject} to administrator")
-        }
-        (ChatMemberStatus::Administrator { .. }, ChatMemberStatus::Administrator { .. }) => {
-            format!("{actor} changed {subject}'s administrator rights")
-        }
-        (ChatMemberStatus::Administrator { .. }, _) => {
-            format!("{actor} dismissed {subject} as administrator")
-        }
-        _ => format!("{actor} changed {subject}'s rights"),
+        (_, ChatMemberStatus::Banned { .. }) => t!(
+            "admin-event-member-removed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (ChatMemberStatus::Banned { .. }, _) => t!(
+            "admin-event-member-added-back",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (_, ChatMemberStatus::Restricted { .. }) => t!(
+            "admin-event-member-restricted",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (ChatMemberStatus::Restricted { .. }, _) => t!(
+            "admin-event-member-unrestricted",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (old, ChatMemberStatus::Administrator { .. }) if !old.is_administrator() => t!(
+            "admin-event-member-promoted",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (ChatMemberStatus::Administrator { .. }, ChatMemberStatus::Administrator { .. }) => t!(
+            "admin-event-admin-rights-changed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        (ChatMemberStatus::Administrator { .. }, _) => t!(
+            "admin-event-admin-dismissed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        _ => t!(
+            "admin-event-member-rights-changed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
     }
 }
 
@@ -4694,6 +5334,24 @@ mod moderation_summary_tests {
 
     fn sentence(action: ChatEventAction) -> String {
         chat_event_sentence(&event(action), "Ada", "Bob")
+    }
+
+    /// TDLib's volume is in hundredths of a per cent (1–20000), so 10000 is
+    /// the participant's own level and 5000 half of it.
+    #[test]
+    fn a_volume_change_is_said_in_per_cent() {
+        let volume = |volume_level| ChatEventAction::VideoChatParticipantVolumeLevelChanged {
+            participant_id: Some(MessageSender::User(8)),
+            volume_level,
+        };
+        assert_eq!(
+            sentence(volume(10_000)),
+            "Ada set Bob's video chat volume to 100 per cent"
+        );
+        assert_eq!(
+            sentence(volume(5_000)),
+            "Ada set Bob's video chat volume to 50 per cent"
+        );
     }
 
     #[test]
@@ -4866,36 +5524,32 @@ mod moderation_summary_tests {
 /// act on. One sender is named; several are counted, because a dialog cannot
 /// read out a list and still be a dialog.
 pub fn delete_extra_labels(sender: &str, sender_count: usize) -> (String, String, String) {
-    let who = match sender_count {
-        0 | 1 => sender.to_owned(),
-        n => format!("{n} senders"),
+    let (sweep, ban) = match sender_count {
+        0 | 1 => (
+            t!("admin-delete-extra-sweep-one", name = sender),
+            t!("admin-delete-extra-ban-one", name = sender),
+        ),
+        n => (
+            t!("admin-delete-extra-sweep-many", count = n),
+            t!("admin-delete-extra-ban-many", count = n),
+        ),
     };
-    (
-        format!("Also delete everything else {who} posted here"),
-        format!("Remove {who} from the group"),
-        "Report as spam to Telegram".to_owned(),
-    )
+    (sweep, ban, t!("admin-delete-extra-report"))
 }
 
 /// Said after a delete that carried moderator actions, naming each one that
 /// was asked for. They are separate requests, so the sentence is built from
 /// what actually succeeded rather than from what was ticked.
 pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> String {
-    let mut done: Vec<&str> = Vec::new();
-    if swept {
-        done.push("their other messages deleted");
-    }
-    if banned {
-        done.push("removed from the group");
-    }
-    if reported {
-        done.push("reported as spam");
-    }
-    match done.len() {
-        0 => String::new(),
-        1 => format!("Also {}", done[0]),
-        2 => format!("Also {} and {}", done[0], done[1]),
-        _ => format!("Also {}, {} and {}", done[0], done[1], done[2]),
+    match (swept, banned, reported) {
+        (false, false, false) => String::new(),
+        (true, false, false) => t!("admin-delete-extras-swept"),
+        (false, true, false) => t!("admin-delete-extras-banned"),
+        (false, false, true) => t!("admin-delete-extras-reported"),
+        (true, true, false) => t!("admin-delete-extras-swept-banned"),
+        (true, false, true) => t!("admin-delete-extras-swept-reported"),
+        (false, true, true) => t!("admin-delete-extras-banned-reported"),
+        (true, true, true) => t!("admin-delete-extras-all"),
     }
 }
 
@@ -4913,37 +5567,45 @@ pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> 
 pub fn topic_row_label(topic: &ForumTopic) -> String {
     // TDLib leaves the General topic's name to the client in some versions;
     // naming it here means the first row is never blank.
-    let label = trimmed_or(
-        &topic.info.name,
-        if topic.info.is_general {
-            "General"
-        } else {
-            "Untitled topic"
-        },
-    )
-    .to_owned();
+    let name = topic.info.name.trim();
+    let label = if !name.is_empty() {
+        name.to_owned()
+    } else if topic.info.is_general {
+        t!("admin-topic-general")
+    } else {
+        t!("admin-topic-untitled")
+    };
 
     let mut parts: Vec<String> = Vec::new();
     if topic.info.is_closed {
-        parts.push("closed".to_owned());
+        parts.push(t!("admin-topic-closed"));
     }
     if topic.is_pinned {
-        parts.push("pinned".to_owned());
+        parts.push(t!("admin-topic-pinned"));
     }
     if topic.is_muted {
-        parts.push("muted".to_owned());
+        parts.push(t!("admin-topic-muted"));
     }
     if topic.unread_mention_count > 0 {
-        parts.push(plural(topic.unread_mention_count, "mention"));
+        parts.push(t!(
+            "admin-topic-mentions",
+            count = topic.unread_mention_count
+        ));
     }
     if topic.unread_reaction_count > 0 {
-        parts.push(plural(topic.unread_reaction_count, "unread reaction"));
+        parts.push(t!(
+            "admin-topic-unread-reactions",
+            count = topic.unread_reaction_count
+        ));
     }
     if topic.unread_poll_vote_count > 0 {
-        parts.push(plural(topic.unread_poll_vote_count, "unread poll vote"));
+        parts.push(t!(
+            "admin-topic-unread-poll-votes",
+            count = topic.unread_poll_vote_count
+        ));
     }
     if topic.unread_count > 0 {
-        parts.push(format!("{} unread", topic.unread_count));
+        parts.push(t!("admin-topic-unread", count = topic.unread_count));
     }
     if let Some(message) = &topic.last_message {
         let preview = content_summary(&message.content);
@@ -4961,49 +5623,46 @@ pub fn topic_row_label(topic: &ForumTopic) -> String {
 pub fn topic_list_summary(shown: usize, total: i64, searching: bool, truncated: bool) -> String {
     if shown == 0 {
         return if searching {
-            "No topics match".to_owned()
+            t!("admin-topic-list-no-match")
         } else {
-            "No topics yet".to_owned()
+            t!("admin-topic-list-empty")
         };
     }
-    let noun = if shown == 1 { "topic" } else { "topics" };
-    let mut text = if !searching && total > shown as i64 {
-        format!("{shown} of {total} topics")
+    let text = if !searching && total > shown as i64 {
+        t!("admin-topic-list-some", shown = shown, total = total)
     } else {
-        format!("{shown} {noun}")
+        t!("admin-topic-list-all", count = shown)
     };
     if truncated {
-        text.push_str(". This is as far as the list goes");
+        t!("admin-topic-list-truncated", summary = text)
+    } else {
+        text
     }
-    text
 }
 
 /// Said once the server has answered, naming the topic: the list under the
 /// cursor has already been rebuilt by then.
 pub fn topic_action_announcement(name: &str, action: TopicAction) -> String {
     match action {
-        TopicAction::Open => format!("{name} opened"),
-        TopicAction::Edit => format!("{name} saved"),
-        TopicAction::Pin => format!("{name} pinned"),
-        TopicAction::Unpin => format!("{name} unpinned"),
-        TopicAction::Close => format!("{name} closed"),
-        TopicAction::Reopen => format!("{name} reopened"),
-        TopicAction::Hide => format!("{name} hidden"),
-        TopicAction::Unhide => format!("{name} shown"),
-        TopicAction::Mute => format!("{name} muted"),
-        TopicAction::Unmute => format!("{name} unmuted"),
-        TopicAction::MarkRead => format!("{name} marked as read"),
-        TopicAction::Delete => format!("{name} deleted"),
+        TopicAction::Open => t!("admin-topic-opened", name = name),
+        TopicAction::Edit => t!("admin-topic-saved", name = name),
+        TopicAction::Pin => t!("admin-topic-now-pinned", name = name),
+        TopicAction::Unpin => t!("admin-topic-now-unpinned", name = name),
+        TopicAction::Close => t!("admin-topic-now-closed", name = name),
+        TopicAction::Reopen => t!("admin-topic-reopened", name = name),
+        TopicAction::Hide => t!("admin-topic-now-hidden", name = name),
+        TopicAction::Unhide => t!("admin-topic-now-shown", name = name),
+        TopicAction::Mute => t!("admin-topic-now-muted", name = name),
+        TopicAction::Unmute => t!("admin-topic-now-unmuted", name = name),
+        TopicAction::MarkRead => t!("admin-topic-marked-read", name = name),
+        TopicAction::Delete => t!("admin-topic-deleted", name = name),
     }
 }
 
 /// The question asked before a topic is deleted. Deleting a topic deletes
 /// every message in it, which is the part nobody can see from the row.
 pub fn topic_delete_body(name: &str) -> String {
-    format!(
-        "{name} and every message in it will be deleted for everyone. \
-         This cannot be undone."
-    )
+    t!("admin-topic-delete-body", name = name)
 }
 
 /// What is wrong with a topic name, in the user's terms. Shown in the
@@ -5011,25 +5670,23 @@ pub fn topic_delete_body(name: &str) -> String {
 /// arrive after the dialog had closed.
 pub fn topic_name_problem_text(problem: TopicNameProblem) -> String {
     match problem {
-        TopicNameProblem::Empty => "A topic needs a name.".to_owned(),
-        TopicNameProblem::TooLong => {
-            format!("A topic name can be at most {MAX_TOPIC_NAME} characters.")
-        }
+        TopicNameProblem::Empty => t!("admin-topic-name-empty"),
+        TopicNameProblem::TooLong => t!("admin-topic-name-too-long", max = MAX_TOPIC_NAME),
     }
 }
 
 /// The name of one topic colour. Telegram gives them no names, so they are
 /// named by what they look like — a colour with no name is a radio button
 /// that cannot be chosen without sight.
-pub fn topic_color_label(color: i64) -> &'static str {
+pub fn topic_color_label(color: i64) -> String {
     match color {
-        0x6F_B9F0 => "Blue",
-        0xFF_D67E => "Yellow",
-        0xCB_86DB => "Purple",
-        0x8E_EE98 => "Green",
-        0xFF_93B2 => "Pink",
-        0xFB_6F5F => "Red",
-        _ => "Colour",
+        0x6F_B9F0 => t!("admin-topic-colour-blue"),
+        0xFF_D67E => t!("admin-topic-colour-yellow"),
+        0xCB_86DB => t!("admin-topic-colour-purple"),
+        0x8E_EE98 => t!("admin-topic-colour-green"),
+        0xFF_93B2 => t!("admin-topic-colour-pink"),
+        0xFB_6F5F => t!("admin-topic-colour-red"),
+        _ => t!("admin-topic-colour-other"),
     }
 }
 
@@ -5105,5 +5762,164 @@ mod topic_summary_tests {
     #[test]
     fn the_delete_question_names_what_else_goes_with_the_topic() {
         assert!(topic_delete_body("Off topic").contains("every message in it"));
+    }
+}
+
+/// The administration wording in Turkish, where the sentences are built
+/// differently from English: names never take a case ending, counts take no
+/// plural, and "someone" gets a sentence of its own.
+#[cfg(test)]
+mod admin_turkish_tests {
+    use super::*;
+    use tg_core::types::ChatAdministratorRights;
+
+    fn event(action: ChatEventAction) -> ChatEvent {
+        ChatEvent {
+            id: 1,
+            date: 0,
+            member_id: Some(MessageSender::User(7)),
+            action,
+        }
+    }
+
+    #[test]
+    fn a_named_member_stands_alone_and_an_unknown_one_gets_its_own_sentence() {
+        tg_i18n::with_language("tr", || {
+            let promoted = event(ChatEventAction::MemberPromoted {
+                user_id: 9,
+                old_status: ChatMemberStatus::Member,
+                new_status: ChatMemberStatus::administrator(ChatAdministratorRights {
+                    can_change_info: true,
+                    ..ChatAdministratorRights::default()
+                }),
+            });
+            assert_eq!(
+                chat_event_sentence(&promoted, "Ada", "Bob"),
+                "Ada, Bob adlı kişiyi yönetici yaptı"
+            );
+            assert_eq!(
+                chat_event_sentence(&promoted, "", ""),
+                "Biri birini yönetici yaptı"
+            );
+            let approved = event(ChatEventAction::MemberJoinedByRequest {
+                approver_user_id: 9,
+            });
+            assert_eq!(
+                chat_event_sentence(&approved, "Ada", ""),
+                "Ada, katılma isteğini biri onaylayınca katıldı"
+            );
+        });
+    }
+
+    #[test]
+    fn values_and_toggles_read_as_whole_sentences() {
+        tg_i18n::with_language("tr", || {
+            let slow = event(ChatEventAction::SlowModeDelayChanged {
+                old_seconds: 0,
+                new_seconds: 300,
+            });
+            assert_eq!(
+                chat_event_sentence(&slow, "Ada", ""),
+                "Ada yavaş modu 5 dakika olarak ayarladı"
+            );
+            let unmuted = event(ChatEventAction::VideoChatParticipantIsMutedToggled {
+                participant_id: Some(MessageSender::User(9)),
+                is_muted: false,
+            });
+            assert_eq!(
+                chat_event_sentence(&unmuted, "Ada", "Bob"),
+                "Ada, görüntülü sohbette Bob adlı katılımcının sesini açtı"
+            );
+            assert_eq!(
+                chat_event_sentence(&unmuted, "Ada", " "),
+                "Ada görüntülü sohbette bir katılımcının sesini açtı"
+            );
+            assert_eq!(
+                chat_event_sentence(
+                    &event(ChatEventAction::IsAllHistoryAvailableToggled(false)),
+                    "Ada",
+                    ""
+                ),
+                "Ada sohbet geçmişini yeni üyelerden gizledi"
+            );
+        });
+    }
+
+    #[test]
+    fn counts_take_no_plural_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(slow_mode_label(1), "1 saniye");
+            assert_eq!(slow_mode_label(30), "30 saniye");
+            assert_eq!(slow_mode_label(7_200), "2 saat");
+            assert_eq!(slow_mode_label(0), "Kapalı");
+            assert_eq!(topic_list_summary(3, 3, false, false), "3 konu");
+            assert_eq!(
+                topic_list_summary(3, 10, false, true),
+                "Toplam 10 konudan 3 tanesi gösteriliyor. Liste daha fazlasını gösteremiyor"
+            );
+            assert_eq!(delete_extra_labels("Bob", 3).1, "Bu 3 kişiyi gruptan çıkar");
+        });
+    }
+
+    #[test]
+    fn the_english_list_wording_keeps_its_plurals() {
+        assert_eq!(topic_list_summary(1, 1, false, false), "1 topic");
+        assert_eq!(
+            topic_list_summary(3, 10, false, true),
+            "3 of 10 topics. This is as far as the list goes"
+        );
+        assert_eq!(
+            delete_extras_announcement(true, true, true),
+            "Also their other messages deleted, removed from the group and reported as spam"
+        );
+        assert_eq!(
+            delete_extras_announcement(false, true, true),
+            "Also removed from the group and reported as spam"
+        );
+    }
+
+    #[test]
+    fn a_topic_row_reads_in_turkish_with_its_counts() {
+        tg_i18n::with_language("tr", || {
+            let mut row = ForumTopic {
+                info: tg_core::types::ForumTopicInfo {
+                    chat_id: 1,
+                    id: 2,
+                    name: String::new(),
+                    icon: tg_core::types::ForumTopicIcon::default(),
+                    creation_date: 0,
+                    creator_id: None,
+                    is_general: true,
+                    is_outgoing: false,
+                    is_closed: true,
+                    is_hidden: false,
+                },
+                last_message: None,
+                order: 0,
+                is_pinned: false,
+                unread_count: 4,
+                unread_mention_count: 2,
+                unread_reaction_count: 0,
+                unread_poll_vote_count: 0,
+                last_read_inbox_message_id: 0,
+                is_muted: false,
+                draft: None,
+            };
+            assert_eq!(
+                topic_row_label(&row),
+                "Genel, kapalı, 2 bahsetme, 4 okunmamış"
+            );
+            row.info.is_general = false;
+            row.info.is_closed = false;
+            row.unread_mention_count = 0;
+            row.unread_count = 0;
+            assert_eq!(topic_row_label(&row), "Adsız konu");
+            assert_eq!(
+                ownership_transfer_blocked(OwnershipTransferReadiness::SessionTooFresh {
+                    retry_after: 90
+                }),
+                "Bu oturumda çok kısa süre önce giriş yapıldı. Yeniden denemek için 2 dakika bekleyin."
+            );
+        });
     }
 }

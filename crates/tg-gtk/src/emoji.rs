@@ -47,16 +47,16 @@ impl Picker {
         set_open: impl Fn(bool) + 'static,
         message_box: impl Fn() -> Option<gtk::Widget> + 'static,
     ) -> Rc<Self> {
-        let category_names: Vec<&str> = tg_summary::EMOJI_CATEGORIES
+        let category_names: gtk::StringList = tg_summary::EMOJI_CATEGORIES
             .iter()
-            .map(|category| category.name)
+            .map(|category| category.name())
             .collect();
         let category_label = gtk::Label::builder()
             .label("Emoji category")
             .xalign(0.0)
             .build();
         let category = gtk::DropDown::builder()
-            .model(&gtk::StringList::new(&category_names))
+            .model(&category_names)
             .selected(0)
             .hexpand(true)
             .build();

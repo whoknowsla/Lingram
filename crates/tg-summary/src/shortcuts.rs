@@ -9,44 +9,45 @@
 
 use tg_core::call::CallRefusal;
 use tg_core::shortcuts::{Category, Chord, Command, Keymap};
+use tg_i18n::t;
 
-pub fn shortcut_category_label(category: Category) -> &'static str {
+pub fn shortcut_category_label(category: Category) -> String {
     match category {
-        Category::General => "General",
-        Category::Conversation => "Conversation",
-        Category::History => "Message history",
-        Category::Calls => "Calls",
+        Category::General => t!("shortcuts-category-general"),
+        Category::Conversation => t!("shortcuts-category-conversation"),
+        Category::History => t!("shortcuts-category-history"),
+        Category::Calls => t!("shortcuts-category-calls"),
     }
 }
 
 /// What a command is called in the list of shortcuts.
-pub fn shortcut_command_label(command: Command) -> &'static str {
+pub fn shortcut_command_label(command: Command) -> String {
     match command {
-        Command::ShowChats => "Show the Chats tab",
-        Command::ShowSettings => "Show the Settings tab",
-        Command::SearchChats => "Search chats",
-        Command::SearchConversation => "Search this conversation",
-        Command::Attach => "Attach",
-        Command::EmojiPicker => "Emoji picker",
-        Command::RecordVoice => "Record a voice message",
-        Command::Reply => "Reply",
-        Command::Edit => "Edit",
-        Command::Forward => "Forward",
-        Command::OpenComments => "Open comments",
-        Command::Delete => "Delete",
-        Command::CopyText => "Copy text",
-        Command::SaveFile => "Save file",
-        Command::RetrySend => "Try sending again",
-        Command::ReadText => "Open selectable text",
-        Command::JumpToNewest => "Jump to the newest message",
-        Command::VoiceCall => "Voice call, or a group's video chat",
-        Command::VideoCall => "Video call",
-        Command::AnswerCall => "Answer a call",
-        Command::DeclineCall => "Decline a call",
-        Command::MuteMicrophone => "Mute or unmute the microphone",
-        Command::ReturnToCall => "Return to the call window",
-        Command::ShareScreen => "Share screen in a video chat",
-        Command::MuteParticipant => "Mute a video chat participant",
+        Command::ShowChats => t!("shortcuts-command-show-chats"),
+        Command::ShowSettings => t!("shortcuts-command-show-settings"),
+        Command::SearchChats => t!("shortcuts-command-search-chats"),
+        Command::SearchConversation => t!("shortcuts-command-search-conversation"),
+        Command::Attach => t!("shortcuts-command-attach"),
+        Command::EmojiPicker => t!("shortcuts-command-emoji-picker"),
+        Command::RecordVoice => t!("shortcuts-command-record-voice"),
+        Command::Reply => t!("shortcuts-command-reply"),
+        Command::Edit => t!("shortcuts-command-edit"),
+        Command::Forward => t!("shortcuts-command-forward"),
+        Command::OpenComments => t!("shortcuts-command-open-comments"),
+        Command::Delete => t!("shortcuts-command-delete"),
+        Command::CopyText => t!("shortcuts-command-copy-text"),
+        Command::SaveFile => t!("shortcuts-command-save-file"),
+        Command::RetrySend => t!("shortcuts-command-retry-send"),
+        Command::ReadText => t!("shortcuts-command-read-text"),
+        Command::JumpToNewest => t!("shortcuts-command-jump-to-newest"),
+        Command::VoiceCall => t!("shortcuts-command-voice-call"),
+        Command::VideoCall => t!("shortcuts-command-video-call"),
+        Command::AnswerCall => t!("shortcuts-command-answer-call"),
+        Command::DeclineCall => t!("shortcuts-command-decline-call"),
+        Command::MuteMicrophone => t!("shortcuts-command-mute-microphone"),
+        Command::ReturnToCall => t!("shortcuts-command-return-to-call"),
+        Command::ShareScreen => t!("shortcuts-command-share-screen"),
+        Command::MuteParticipant => t!("shortcuts-command-mute-participant"),
     }
 }
 
@@ -56,13 +57,13 @@ pub fn shortcut_command_label(command: Command) -> &'static str {
 pub fn chord_spoken(chord: &Chord) -> String {
     let mut words: Vec<String> = Vec::new();
     if chord.control {
-        words.push("Control".to_owned());
+        words.push(t!("shortcuts-modifier-control-spoken"));
     }
     if chord.alt {
-        words.push("Alt".to_owned());
+        words.push(t!("shortcuts-modifier-alt"));
     }
     if chord.shift {
-        words.push("Shift".to_owned());
+        words.push(t!("shortcuts-modifier-shift"));
     }
     words.push(key_spoken(chord.key()));
     words.join(" ")
@@ -72,13 +73,13 @@ pub fn chord_spoken(chord: &Chord) -> String {
 pub fn chord_visible(chord: &Chord) -> String {
     let mut parts: Vec<String> = Vec::new();
     if chord.control {
-        parts.push("Ctrl".to_owned());
+        parts.push(t!("shortcuts-modifier-control"));
     }
     if chord.alt {
-        parts.push("Alt".to_owned());
+        parts.push(t!("shortcuts-modifier-alt"));
     }
     if chord.shift {
-        parts.push("Shift".to_owned());
+        parts.push(t!("shortcuts-modifier-shift"));
     }
     parts.push(key_spoken(chord.key()));
     parts.join("+")
@@ -87,65 +88,78 @@ pub fn chord_visible(chord: &Chord) -> String {
 /// A GDK key name as a person would say it.
 fn key_spoken(key: &str) -> String {
     let named = match key {
-        "Return" => "Enter",
-        "Page_Up" => "Page Up",
-        "Page_Down" => "Page Down",
-        "comma" => "Comma",
-        "period" => "Period",
-        "slash" => "Slash",
-        "backslash" => "Backslash",
-        "minus" => "Minus",
-        "equal" => "Equals",
-        "plus" => "Plus",
-        "semicolon" => "Semicolon",
-        "colon" => "Colon",
-        "apostrophe" => "Apostrophe",
-        "quotedbl" => "Quote",
-        "grave" => "Grave accent",
-        "asciitilde" => "Tilde",
-        "bracketleft" => "Left bracket",
-        "bracketright" => "Right bracket",
-        "braceleft" => "Left brace",
-        "braceright" => "Right brace",
-        "parenleft" => "Left parenthesis",
-        "parenright" => "Right parenthesis",
-        "less" => "Less than",
-        "greater" => "Greater than",
-        "question" => "Question mark",
-        "exclam" => "Exclamation mark",
-        "at" => "At sign",
-        "numbersign" => "Number sign",
-        "dollar" => "Dollar",
-        "percent" => "Percent",
-        "asciicircum" => "Caret",
-        "ampersand" => "Ampersand",
-        "asterisk" => "Asterisk",
-        "underscore" => "Underscore",
-        "bar" => "Vertical bar",
-        "Print" => "Print Screen",
+        "Return" => t!("shortcuts-key-enter"),
+        "Page_Up" => t!("shortcuts-key-page-up"),
+        "Page_Down" => t!("shortcuts-key-page-down"),
+        "Home" => t!("shortcuts-key-home"),
+        "End" => t!("shortcuts-key-end"),
+        "Delete" => t!("shortcuts-key-delete"),
+        "Left" => t!("shortcuts-key-left"),
+        "Right" => t!("shortcuts-key-right"),
+        "Up" => t!("shortcuts-key-up"),
+        "Down" => t!("shortcuts-key-down"),
+        "Print" => t!("shortcuts-key-print"),
+        "comma" => t!("shortcuts-key-comma"),
+        "period" => t!("shortcuts-key-period"),
+        "slash" => t!("shortcuts-key-slash"),
+        "backslash" => t!("shortcuts-key-backslash"),
+        "minus" => t!("shortcuts-key-minus"),
+        "equal" => t!("shortcuts-key-equal"),
+        "plus" => t!("shortcuts-key-plus"),
+        "semicolon" => t!("shortcuts-key-semicolon"),
+        "colon" => t!("shortcuts-key-colon"),
+        "apostrophe" => t!("shortcuts-key-apostrophe"),
+        "quotedbl" => t!("shortcuts-key-quote"),
+        "grave" => t!("shortcuts-key-grave"),
+        "asciitilde" => t!("shortcuts-key-tilde"),
+        "bracketleft" => t!("shortcuts-key-left-bracket"),
+        "bracketright" => t!("shortcuts-key-right-bracket"),
+        "braceleft" => t!("shortcuts-key-left-brace"),
+        "braceright" => t!("shortcuts-key-right-brace"),
+        "parenleft" => t!("shortcuts-key-left-parenthesis"),
+        "parenright" => t!("shortcuts-key-right-parenthesis"),
+        "less" => t!("shortcuts-key-less"),
+        "greater" => t!("shortcuts-key-greater"),
+        "question" => t!("shortcuts-key-question"),
+        "exclam" => t!("shortcuts-key-exclamation"),
+        "at" => t!("shortcuts-key-at"),
+        "numbersign" => t!("shortcuts-key-number-sign"),
+        "dollar" => t!("shortcuts-key-dollar"),
+        "percent" => t!("shortcuts-key-percent"),
+        "asciicircum" => t!("shortcuts-key-caret"),
+        "ampersand" => t!("shortcuts-key-ampersand"),
+        "asterisk" => t!("shortcuts-key-asterisk"),
+        "underscore" => t!("shortcuts-key-underscore"),
+        "bar" => t!("shortcuts-key-bar"),
+        // The capital of `i` is İ in Turkish: the letter's name is the
+        // language's, or a Turkish reader hears the key beside it (ı).
+        "i" => t!("shortcuts-key-i"),
         // Letters outside ASCII reach this as GDK's names for them, which no
         // one would recognise read aloud. These are the Turkish Q letters and
-        // the commonest Western European ones.
-        "ccedilla" => "Ç",
-        "gbreve" => "Ğ",
-        "idotless" => "ı",
-        "odiaeresis" => "Ö",
-        "scedilla" => "Ş",
-        "udiaeresis" => "Ü",
-        "adiaeresis" => "Ä",
-        "ssharp" => "ß",
-        "eacute" => "É",
-        "egrave" => "È",
-        "agrave" => "À",
-        "ntilde" => "Ñ",
-        "aring" => "Å",
-        "ae" => "Æ",
-        "oslash" => "Ø",
-        _ => "",
+        // the commonest Western European ones. A letter is the same in every
+        // language, so these are not wording.
+        "ccedilla" => "Ç".to_owned(),
+        "gbreve" => "Ğ".to_owned(),
+        "idotless" => "ı".to_owned(),
+        "odiaeresis" => "Ö".to_owned(),
+        "scedilla" => "Ş".to_owned(),
+        "udiaeresis" => "Ü".to_owned(),
+        "adiaeresis" => "Ä".to_owned(),
+        "ssharp" => "ß".to_owned(),
+        "eacute" => "É".to_owned(),
+        "egrave" => "È".to_owned(),
+        "agrave" => "À".to_owned(),
+        "ntilde" => "Ñ".to_owned(),
+        "aring" => "Å".to_owned(),
+        "ae" => "Æ".to_owned(),
+        "oslash" => "Ø".to_owned(),
+        _ => String::new(),
     };
     if !named.is_empty() {
-        return named.to_owned();
+        return named;
     }
+    // Anything else is printed on the key as GDK names it: a letter or digit
+    // (shown in capitals, as on the keycap), F1 to F24, or a rarer key.
     let mut chars = key.chars();
     match (chars.next(), chars.next()) {
         (Some(letter), None) => letter.to_uppercase().collect(),
@@ -163,12 +177,20 @@ fn spoken(keymap: &Keymap, command: Command) -> Option<String> {
 /// shortcut is recognisable as changed without opening it.
 pub fn shortcut_row_label(keymap: &Keymap, command: Command) -> String {
     let label = shortcut_command_label(command);
-    let current = spoken(keymap, command).unwrap_or_else(|| "no shortcut".to_owned());
-    if keymap.is_default(command) {
-        format!("{label}: {current}")
-    } else {
-        let default = chord_spoken(&command.default_chord());
-        format!("{label}: {current}. Default {default}")
+    let default = || chord_spoken(&command.default_chord());
+    match spoken(keymap, command) {
+        Some(chord) if keymap.is_default(command) => {
+            t!("shortcuts-row", command = label, chord = chord)
+        }
+        Some(chord) => t!(
+            "shortcuts-row-changed",
+            command = label,
+            chord = chord,
+            default = default()
+        ),
+        // A command without a key is never at its default: every default is
+        // a key.
+        None => t!("shortcuts-row-none", command = label, default = default()),
     }
 }
 
@@ -177,7 +199,7 @@ pub fn shortcut_row_value(keymap: &Keymap, command: Command) -> String {
     keymap
         .chord(command)
         .map(chord_visible)
-        .unwrap_or_else(|| "No shortcut".to_owned())
+        .unwrap_or_else(|| t!("shortcuts-no-shortcut"))
 }
 
 /// One row of the list of categories: its name, how many shortcuts it holds
@@ -191,8 +213,13 @@ pub fn shortcut_category_row_label(keymap: &Keymap, category: Category) -> Strin
     let name = shortcut_category_label(category);
     let count = commands.len();
     match changed {
-        0 => format!("{name}, {count} shortcuts"),
-        changed => format!("{name}, {count} shortcuts, {changed} changed"),
+        0 => t!("shortcuts-category-row", category = name, count = count),
+        changed => t!(
+            "shortcuts-category-row-changed",
+            category = name,
+            count = count,
+            changed = changed
+        ),
     }
 }
 
@@ -201,44 +228,53 @@ pub fn shortcut_category_row_label(keymap: &Keymap, category: Category) -> Strin
 pub fn shortcut_capture_prompt(command: Command) -> String {
     let label = shortcut_command_label(command);
     let default = chord_spoken(&command.default_chord());
-    let rule = if command.takes_plain_keys() {
-        ""
+    if command.takes_plain_keys() {
+        t!(
+            "shortcuts-capture-prompt",
+            command = label,
+            default = default
+        )
     } else {
-        " It needs Control or Alt, or a function key."
-    };
-    format!(
-        "Waiting for a new shortcut for {label}.{rule} Enter now restores the default, \
-         {default}; Escape cancels."
-    )
+        t!(
+            "shortcuts-capture-prompt-modified",
+            command = label,
+            default = default
+        )
+    }
 }
 
 /// Said once when a chord is pressed in the editor. Names what the key does
 /// elsewhere, because confirming it changes that too.
 pub fn shortcut_held(keymap: &Keymap, command: Command, chord: &Chord) -> String {
-    let mut sentence = chord_spoken(chord);
-    sentence.push('.');
+    let mut sentences = vec![t!("shortcuts-held", chord = chord_spoken(chord))];
     let losers = keymap.conflicts(command, chord);
     if !losers.is_empty() {
-        sentence.push_str(&format!(
-            " It is the shortcut for {} now, which will be left without one.",
-            join_labels(&losers)
+        sentences.push(t!(
+            "shortcuts-held-takes",
+            commands = join_labels(&losers),
+            count = losers.len()
         ));
     }
     let shared = keymap.shares(command, chord);
     if !shared.is_empty() {
         let others = join_labels(&shared);
-        if command.heard_only_during_calls() {
-            sentence.push_str(&format!(
-                " Outside calls it stays the shortcut for {others}."
-            ));
+        let count = shared.len();
+        sentences.push(if command.heard_only_during_calls() {
+            t!(
+                "shortcuts-held-shared-outside-calls",
+                commands = others,
+                count = count
+            )
         } else {
-            sentence.push_str(&format!(
-                " During a call it is the shortcut for {others} instead."
-            ));
-        }
+            t!(
+                "shortcuts-held-shared-during-calls",
+                commands = others,
+                count = count
+            )
+        });
     }
-    sentence.push_str(" Enter confirms, Escape cancels.");
-    sentence
+    sentences.push(t!("shortcuts-held-confirm"));
+    sentences.join(" ")
 }
 
 /// Said after a change, when it took the key from something else. Nothing
@@ -246,54 +282,60 @@ pub fn shortcut_held(keymap: &Keymap, command: Command, chord: &Chord) -> String
 pub fn shortcut_taken_from(losers: &[Command]) -> Option<String> {
     match losers {
         [] => None,
-        [one] => Some(format!(
-            "{} has no shortcut now",
-            shortcut_command_label(*one)
+        losers => Some(t!(
+            "shortcuts-taken-from",
+            commands = join_labels(losers),
+            count = losers.len()
         )),
-        many => Some(format!("{} have no shortcut now", join_labels(many))),
     }
 }
 
 /// Said after Enter restored a command's default in the editor.
 pub fn shortcut_restored(command: Command, losers: &[Command]) -> String {
-    let mut sentence = format!(
-        "{} is back to {}",
-        shortcut_command_label(command),
-        chord_spoken(&command.default_chord())
-    );
-    if let Some(taken) = shortcut_taken_from(losers) {
-        sentence.push_str(". ");
-        sentence.push_str(&taken);
+    let label = shortcut_command_label(command);
+    let chord = chord_spoken(&command.default_chord());
+    match shortcut_taken_from(losers) {
+        None => t!("shortcuts-restored", command = label, chord = chord),
+        Some(taken) => t!(
+            "shortcuts-restored-taking",
+            command = label,
+            chord = chord,
+            taken = taken
+        ),
     }
-    sentence
 }
 
-pub fn shortcuts_reset_all_heading() -> &'static str {
-    "Reset all shortcuts?"
+pub fn shortcuts_reset_all_heading() -> String {
+    t!("shortcuts-reset-all-heading")
 }
 
-pub fn shortcuts_reset_all_body() -> &'static str {
-    "Every keyboard shortcut goes back to its default."
+pub fn shortcuts_reset_all_body() -> String {
+    t!("shortcuts-reset-all-body")
 }
 
 /// Said after Reset all, or instead of asking when there is nothing to reset.
-pub fn shortcuts_reset_all_done(changed_anything: bool) -> &'static str {
+pub fn shortcuts_reset_all_done(changed_anything: bool) -> String {
     if changed_anything {
-        "Every shortcut is back to its default"
+        t!("shortcuts-reset-all-done")
     } else {
-        "Every shortcut is already at its default"
+        t!("shortcuts-reset-all-nothing")
     }
 }
 
+/// "Reply, Edit and Forward": command names as one list.
 fn join_labels(commands: &[Command]) -> String {
-    let labels: Vec<&str> = commands
+    let labels: Vec<String> = commands
         .iter()
         .map(|command| shortcut_command_label(*command))
         .collect();
     match labels.as_slice() {
         [] => String::new(),
-        [one] => (*one).to_owned(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        [one] => one.clone(),
+        [init @ .., last] => t!(
+            "shortcuts-list",
+            items = init.join(", "),
+            last = last.as_str()
+        ),
     }
 }
 
@@ -301,132 +343,108 @@ fn join_labels(commands: &[Command]) -> String {
 /// the command has no key.
 pub fn shortcut_hint(keymap: &Keymap, command: Command) -> String {
     spoken(keymap, command)
-        .map(|chord| format!("Shortcut: {chord}"))
+        .map(|chord| t!("shortcuts-hint", chord = chord))
         .unwrap_or_default()
 }
 
 /// The history list's description: its fixed keys and every changeable one
 /// the user still has.
 pub fn history_key_description(keymap: &Keymap) -> String {
-    let clause = |command: Command, what: &str| {
-        spoken(keymap, command).map(|chord| format!("{chord} {what}"))
-    };
-    let fixed = |text: &str| Some(text.to_owned());
+    let key = |command: Command| spoken(keymap, command);
     let clauses: Vec<String> = [
-        fixed("Up and Down move between messages"),
-        clause(Command::Reply, "replies"),
-        clause(Command::Edit, "edits"),
-        clause(Command::Forward, "forwards"),
-        clause(Command::OpenComments, "opens a channel post's comments"),
-        fixed(
-            "Space selects — or plays and pauses a voice message, Shift with Left and Right \
-             change the playback speed",
-        ),
-        clause(Command::Delete, "deletes"),
-        clause(Command::CopyText, "copies"),
-        clause(Command::SaveFile, "saves media"),
-        clause(Command::RecordVoice, "records a voice message"),
-        clause(Command::RetrySend, "retries a failed send"),
-        clause(Command::ReadText, "opens selectable message text"),
-        fixed("Enter opens media, a poll, comments, or the quoted message"),
-        clause(Command::JumpToNewest, "jumps to the newest"),
+        Some(t!("shortcuts-history-move")),
+        key(Command::Reply).map(|chord| t!("shortcuts-history-reply", chord = chord)),
+        key(Command::Edit).map(|chord| t!("shortcuts-history-edit", chord = chord)),
+        key(Command::Forward).map(|chord| t!("shortcuts-history-forward", chord = chord)),
+        key(Command::OpenComments)
+            .map(|chord| t!("shortcuts-history-open-comments", chord = chord)),
+        Some(t!("shortcuts-history-space")),
+        key(Command::Delete).map(|chord| t!("shortcuts-history-delete", chord = chord)),
+        key(Command::CopyText).map(|chord| t!("shortcuts-history-copy-text", chord = chord)),
+        key(Command::SaveFile).map(|chord| t!("shortcuts-history-save-file", chord = chord)),
+        key(Command::RecordVoice).map(|chord| t!("shortcuts-history-record-voice", chord = chord)),
+        key(Command::RetrySend).map(|chord| t!("shortcuts-history-retry-send", chord = chord)),
+        key(Command::ReadText).map(|chord| t!("shortcuts-history-read-text", chord = chord)),
+        Some(t!("shortcuts-history-enter")),
+        key(Command::JumpToNewest)
+            .map(|chord| t!("shortcuts-history-jump-to-newest", chord = chord)),
     ]
     .into_iter()
     .flatten()
     .collect();
-    format!(
-        "{}. The Menu key or Shift F10 opens all actions for the focused message.",
-        clauses.join(", ")
-    )
+    t!("shortcuts-history-description", keys = clauses.join(", "))
 }
 
 /// The Attach button's description.
 pub fn attach_button_description(keymap: &Keymap) -> String {
-    let opens = spoken(keymap, Command::Attach)
-        .map(|chord| format!(" {chord} opens it from anywhere in this conversation"))
-        .unwrap_or_default();
-    format!("Opens the attach menu: photo, file, or a new poll.{opens}")
+    match spoken(keymap, Command::Attach) {
+        Some(chord) => t!("shortcuts-attach-description-key", chord = chord),
+        None => t!("shortcuts-attach-description"),
+    }
 }
 
 /// The record button's description.
 pub fn record_button_description(keymap: &Keymap) -> String {
     match spoken(keymap, Command::RecordVoice) {
-        Some(chord) => {
-            format!("{chord} starts recording, {chord} again sends it, Escape cancels it")
-        }
-        None => {
-            "Starts recording; pressing it again sends the recording. Escape cancels it".to_owned()
-        }
+        Some(chord) => t!("shortcuts-record-description-key", chord = chord),
+        None => t!("shortcuts-record-description"),
     }
 }
 
 /// The status while a voice message is being recorded.
 pub fn recording_status(keymap: &Keymap) -> String {
     match spoken(keymap, Command::RecordVoice) {
-        Some(chord) => format!("Recording. {chord} sends it, Escape cancels it"),
-        None => "Recording. The record button sends it, Escape cancels it".to_owned(),
+        Some(chord) => t!("shortcuts-recording-status-key", chord = chord),
+        None => t!("shortcuts-recording-status"),
     }
 }
 
 /// The emoji button's description.
 pub fn emoji_button_description(keymap: &Keymap) -> String {
-    let opens = spoken(keymap, Command::EmojiPicker)
-        .map(|chord| format!(" {chord} opens it from the conversation."))
-        .unwrap_or_default();
-    format!(
-        "Opens categorized emoji.{opens} In the picker, Control Left and Control Right switch \
-         categories"
-    )
+    match spoken(keymap, Command::EmojiPicker) {
+        Some(chord) => t!("shortcuts-emoji-description-key", chord = chord),
+        None => t!("shortcuts-emoji-description"),
+    }
 }
 
 /// A channel post's hint for reaching its comments.
 pub fn comments_hint(keymap: &Keymap) -> String {
     match spoken(keymap, Command::OpenComments) {
-        Some(chord) => format!(
-            "Press {chord} to open this post's comments. Menu or Shift F10 also lists Open \
-             comments."
-        ),
-        None => "Menu or Shift F10 lists Open comments.".to_owned(),
+        Some(chord) => t!("shortcuts-comments-hint-key", chord = chord),
+        None => t!("shortcuts-comments-hint"),
     }
 }
 
 /// The footer of a message that failed to send.
 pub fn failed_send_footer(keymap: &Keymap) -> String {
     match spoken(keymap, Command::RetrySend) {
-        Some(chord) => format!("not sent — press {chord} to retry"),
-        None => "not sent — the message menu retries it".to_owned(),
+        Some(chord) => t!("shortcuts-failed-send-key", chord = chord),
+        None => t!("shortcuts-failed-send"),
     }
 }
 
 /// Said when Escape leaves a call window for Lingram.
 pub fn call_still_running(keymap: &Keymap) -> String {
     match spoken(keymap, Command::ReturnToCall) {
-        Some(chord) => format!(
-            "Lingram. The call is still running in its own window; Alt Tab or {chord} returns \
-             to it"
-        ),
-        None => {
-            "Lingram. The call is still running in its own window; Alt Tab returns to it".to_owned()
-        }
+        Some(chord) => t!("shortcuts-call-still-running-key", chord = chord),
+        None => t!("shortcuts-call-still-running"),
     }
 }
 
 /// The conversation header's Voice call button.
 pub fn voice_call_button_description(keymap: &Keymap) -> String {
-    with_shortcut(
-        "Calls this person without video",
-        keymap,
-        Command::VoiceCall,
-    )
+    match spoken(keymap, Command::VoiceCall) {
+        Some(chord) => t!("shortcuts-voice-call-description-key", chord = chord),
+        None => t!("shortcuts-voice-call-description"),
+    }
 }
 
 /// The conversation header's Video call button.
 pub fn video_call_button_description(keymap: &Keymap) -> String {
-    with_shortcut(
-        "Calls this person with the camera enabled",
-        keymap,
-        Command::VideoCall,
-    )
+    match spoken(keymap, Command::VideoCall) {
+        Some(chord) => t!("shortcuts-video-call-description-key", chord = chord),
+        None => t!("shortcuts-video-call-description"),
+    }
 }
 
 /// The conversation header's video-chat button, whose label already says
@@ -435,58 +453,35 @@ pub fn video_chat_button_description(keymap: &Keymap) -> String {
     shortcut_hint(keymap, Command::VoiceCall)
 }
 
-fn with_shortcut(sentence: &str, keymap: &Keymap, command: Command) -> String {
-    match spoken(keymap, command) {
-        Some(chord) => format!("{sentence}. Shortcut: {chord}"),
-        None => sentence.to_owned(),
-    }
-}
-
 /// Said when a call would start while another is running; the running
 /// call's window comes up with it.
-pub fn call_already_running() -> &'static str {
-    "A call is already in progress"
+pub fn call_already_running() -> String {
+    t!("shortcuts-call-already-running")
 }
 
 /// Said when a start-call key finds nothing to call, naming the reason.
 pub fn call_refusal(refusal: CallRefusal, keymap: &Keymap) -> String {
     match refusal {
-        CallRefusal::NoChat => {
-            "No chat to call. Focus a chat in the list or open a conversation first".to_owned()
-        }
-        CallRefusal::SavedMessages => "Saved Messages cannot be called".to_owned(),
-        CallRefusal::Bot => "Bots cannot be called".to_owned(),
-        CallRefusal::DeletedAccount => "A deleted account cannot be called".to_owned(),
-        CallRefusal::PersonNotLoaded => {
-            "This person's details have not loaded yet. Try again in a moment".to_owned()
-        }
-        CallRefusal::SecretChat => {
-            "Calls go through the ordinary chat with this person, not the secret chat".to_owned()
-        }
-        CallRefusal::NoVideoChat => {
-            "No video chat is running here, and starting one needs the right to manage video \
-             chats"
-                .to_owned()
-        }
-        CallRefusal::VideoChatHasNoCamera => {
-            match spoken(keymap, Command::VoiceCall) {
-                Some(chord) => {
-                    format!("Video chats have no camera in Lingram. {chord} goes to this chat's video chat")
-                }
-                None => "Video chats have no camera in Lingram. The chat's Call menu goes to its \
-                     video chat"
-                    .to_owned(),
-            }
-        }
+        CallRefusal::NoChat => t!("shortcuts-call-refusal-no-chat"),
+        CallRefusal::SavedMessages => t!("shortcuts-call-refusal-saved-messages"),
+        CallRefusal::Bot => t!("shortcuts-call-refusal-bot"),
+        CallRefusal::DeletedAccount => t!("shortcuts-call-refusal-deleted-account"),
+        CallRefusal::PersonNotLoaded => t!("shortcuts-call-refusal-person-not-loaded"),
+        CallRefusal::SecretChat => t!("shortcuts-call-refusal-secret-chat"),
+        CallRefusal::NoVideoChat => t!("shortcuts-call-refusal-no-video-chat"),
+        CallRefusal::VideoChatHasNoCamera => match spoken(keymap, Command::VoiceCall) {
+            Some(chord) => t!("shortcuts-call-refusal-no-camera-key", chord = chord),
+            None => t!("shortcuts-call-refusal-no-camera"),
+        },
     }
 }
 
 /// The video chat's participant list description.
 pub fn participants_description(keymap: &Keymap) -> String {
-    let mute = spoken(keymap, Command::MuteParticipant)
-        .map(|chord| format!(" {chord} mutes the one you are on."))
-        .unwrap_or_default();
-    format!("Up and Down read participants.{mute} Menu key opens actions.")
+    match spoken(keymap, Command::MuteParticipant) {
+        Some(chord) => t!("shortcuts-participants-description-key", chord = chord),
+        None => t!("shortcuts-participants-description"),
+    }
 }
 
 #[cfg(test)]
@@ -654,5 +649,171 @@ mod tests {
         assert!(history.contains("R edits"), "{history}");
         assert!(history.contains("Alt V records"), "{history}");
         assert!(recording_status(&changed).contains("Alt V sends it"));
+    }
+
+    /// The English sentences, whole: every word, space and stop as they were
+    /// before the wording moved into the catalog.
+    #[test]
+    fn the_english_sentences_are_unchanged() {
+        let defaults = Keymap::default();
+        assert_eq!(
+            shortcut_capture_prompt(Command::SearchChats),
+            "Waiting for a new shortcut for Search chats. It needs Control or Alt, or a \
+             function key. Enter now restores the default, Control K; Escape cancels."
+        );
+        assert_eq!(
+            shortcut_capture_prompt(Command::Reply),
+            "Waiting for a new shortcut for Reply. Enter now restores the default, R; Escape \
+             cancels."
+        );
+        assert_eq!(
+            shortcut_held(&defaults, Command::Reply, &chord("<Control>k")),
+            "Control K. It is the shortcut for Search chats now, which will be left without \
+             one. Enter confirms, Escape cancels."
+        );
+        assert_eq!(
+            shortcut_held(&defaults, Command::MuteMicrophone, &chord("<Control>k")),
+            "Control K. Outside calls it stays the shortcut for Search chats. Enter confirms, \
+             Escape cancels."
+        );
+        assert_eq!(
+            history_key_description(&defaults),
+            "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
+             channel post's comments, Space selects — or plays and pauses a voice message, \
+             Shift with Left and Right change the playback speed, Delete deletes, Control C \
+             copies, Control S saves media, Control R records a voice message, F5 retries a \
+             failed send, Control Enter opens selectable message text, Enter opens media, a \
+             poll, comments, or the quoted message, Control End jumps to the newest. The Menu \
+             key or Shift F10 opens all actions for the focused message."
+        );
+        assert_eq!(
+            emoji_button_description(&defaults),
+            "Opens categorized emoji. Control Shift E opens it from the conversation. In the \
+             picker, Control Left and Control Right switch categories"
+        );
+        assert_eq!(
+            attach_button_description(&defaults),
+            "Opens the attach menu: photo, file, or a new poll. Control Shift A opens it from \
+             anywhere in this conversation"
+        );
+        assert_eq!(
+            participants_description(&defaults),
+            "Up and Down read participants. Control M mutes the one you are on. Menu key opens \
+             actions."
+        );
+        assert_eq!(shortcut_row_value(&defaults, Command::Reply), "R");
+        assert_eq!(chord_spoken(&chord("<Control>i")), "Control I");
+        assert_eq!(chord_visible(&chord("<Control>Left")), "Ctrl+Left");
+        assert_eq!(
+            shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
+            Some("Reply, Edit and Forward have no shortcut now")
+        );
+        assert_eq!(
+            shortcuts_reset_all_done(false),
+            "Every shortcut is already at its default"
+        );
+    }
+
+    #[test]
+    fn keys_are_named_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(chord_spoken(&chord("<Control><Shift>a")), "Ctrl Shift A");
+            assert_eq!(chord_visible(&chord("<Control><Shift>a")), "Ctrl+Shift+A");
+            assert_eq!(chord_spoken(&chord("<Control>Return")), "Ctrl Enter");
+            assert_eq!(chord_spoken(&chord("<Alt>Page_Down")), "Alt Page Down");
+            assert_eq!(chord_spoken(&chord("<Control>period")), "Ctrl Nokta");
+            assert_eq!(chord_visible(&chord("<Control>Left")), "Ctrl+Sol ok");
+            // The dotted i's capital, not the dotless key beside it.
+            assert_eq!(chord_spoken(&chord("<Control>i")), "Ctrl İ");
+            assert_eq!(chord_spoken(&chord("<Alt>idotless")), "Alt ı");
+        });
+    }
+
+    #[test]
+    fn rows_and_counts_read_in_turkish() {
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::Reply, chord("<Control>k"));
+        let changed = Keymap::new(&overrides);
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                shortcut_row_label(&Keymap::default(), Command::Reply),
+                "Yanıtla: R"
+            );
+            assert_eq!(
+                shortcut_row_label(&changed, Command::Reply),
+                "Yanıtla: Ctrl K. Varsayılan: R"
+            );
+            assert_eq!(
+                shortcut_row_label(&changed, Command::SearchChats),
+                "Sohbetlerde ara: kısayol yok. Varsayılan: Ctrl K"
+            );
+            assert_eq!(
+                shortcut_category_row_label(&changed, Category::General),
+                "Genel, 4 kısayol, 1 tanesi değiştirildi"
+            );
+            assert_eq!(
+                shortcut_category_row_label(&changed, Category::History),
+                "Mesaj geçmişi, 10 kısayol, 1 tanesi değiştirildi"
+            );
+        });
+    }
+
+    #[test]
+    fn losing_and_taking_read_in_turkish() {
+        let keymap = Keymap::default();
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                shortcut_taken_from(&[Command::Edit]).as_deref(),
+                Some("Artık kısayolu yok: Düzenle")
+            );
+            assert_eq!(
+                shortcut_taken_from(&[Command::Reply, Command::Edit, Command::Forward]).as_deref(),
+                Some("Artık kısayolları yok: Yanıtla, Düzenle ve İlet")
+            );
+            assert_eq!(
+                shortcut_restored(Command::Reply, &[Command::Forward]),
+                "Yanıtla kısayolu varsayılana döndü: R. Artık kısayolu yok: İlet"
+            );
+            assert_eq!(
+                shortcut_held(&keymap, Command::Reply, &chord("<Control>k")),
+                "Ctrl K. Şu anda bu kısayolu şu komut kullanıyor: Sohbetlerde ara. \
+                 Onaylarsanız o komut kısayolsuz kalacak. Enter onaylar, Esc iptal eder."
+            );
+            assert_eq!(
+                shortcut_held(&keymap, Command::MuteMicrophone, &chord("<Control>k")),
+                "Ctrl K. Arama yokken bu kısayolu yine şu komut kullanır: Sohbetlerde ara. \
+                 Enter onaylar, Esc iptal eder."
+            );
+        });
+    }
+
+    #[test]
+    fn descriptions_read_in_turkish() {
+        let defaults = Keymap::default();
+        tg_i18n::with_language("tr", || {
+            let history = history_key_description(&defaults);
+            assert!(history.starts_with("Yukarı ve Aşağı oklar"), "{history}");
+            assert!(history.contains(", R yanıtlar, E düzenler, "), "{history}");
+            assert!(
+                history.ends_with(
+                    "Ctrl End en yeni mesaja gider. Menü tuşu veya Shift F10, odaktaki \
+                     mesajın tüm işlemlerini açar."
+                ),
+                "{history}"
+            );
+            assert_eq!(
+                record_button_description(&defaults),
+                "Ctrl R kaydı başlatır, yeniden Ctrl R kaydı gönderir, Esc iptal eder"
+            );
+            assert_eq!(
+                shortcut_capture_prompt(Command::SearchChats),
+                "Yeni kısayol bekleniyor: Sohbetlerde ara. Kısayolda Ctrl ya da Alt veya bir \
+                 işlev tuşu olmalı. Enter şimdi varsayılanı geri yükler: Ctrl K. Esc iptal eder."
+            );
+            assert_eq!(
+                shortcut_hint(&defaults, Command::MuteMicrophone),
+                "Kısayol: Ctrl Shift M"
+            );
+        });
     }
 }

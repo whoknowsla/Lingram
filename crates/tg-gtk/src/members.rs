@@ -143,11 +143,12 @@ pub fn build(
     // between; a drop-down with one entry is a tab stop that does nothing.
     let chooser = (filters.len() > 1).then(|| {
         let label = gtk::Label::builder().label("Show").xalign(0.0).build();
-        let names: Vec<&str> = filters
+        let names: Vec<String> = filters
             .iter()
             .map(|filter| tg_summary::member_filter_label(*filter, is_channel))
             .collect();
-        let drop_down = gtk::DropDown::from_strings(&names);
+        let drop_down =
+            gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
         // A `GtkDropDown` renames itself after its selection, so the name
         // comes from the relation to a real label.
         drop_down.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);

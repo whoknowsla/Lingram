@@ -305,7 +305,7 @@ impl Coordinator {
         if self.inner.active.borrow().is_some() {
             self.inner
                 .announcer
-                .announce(Class::Urgent, tg_summary::call_already_running());
+                .announce(Class::Urgent, &tg_summary::call_already_running());
             self.present_window();
             return;
         }
@@ -792,7 +792,7 @@ impl Coordinator {
                     }
                     self.inner.announcer.announce(
                         Class::Urgent,
-                        tg_summary::call_control_failed(summary_control(control)),
+                        &tg_summary::call_control_failed(summary_control(control)),
                     );
                 }
                 // Only a group call negotiates through a join payload or a

@@ -108,10 +108,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     }
 
     // -- Default auto-delete timer ----------------------------------------
-    let delete_labels: Vec<&str> = AUTO_DELETE_OPTIONS
-        .iter()
-        .map(|(label, _)| *label)
-        .collect();
+    let delete_labels = tg_core::account::auto_delete_labels();
+    let delete_labels: Vec<&str> = delete_labels.iter().map(String::as_str).collect();
     let (auto_delete_row, auto_delete) = super::choice_row(
         "Delete new messages after",
         "Applies to chats you start from now on",
@@ -126,8 +124,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             if ctx.syncing.get() {
                 return;
             }
-            let Some((_, seconds)) = AUTO_DELETE_OPTIONS.get(combo.selected() as usize).copied()
-            else {
+            let Some(seconds) = AUTO_DELETE_OPTIONS.get(combo.selected() as usize).copied() else {
                 return;
             };
             let ctx2 = Rc::clone(&ctx);
@@ -200,7 +197,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 if let Ok(seconds) = ctx.session.default_auto_delete_time().await {
                     let index = AUTO_DELETE_OPTIONS
                         .iter()
-                        .position(|(_, value)| *value == seconds)
+                        .position(|value| *value == seconds)
                         .unwrap_or(0) as u32;
                     ctx.quietly(|| auto_delete.set_selected(index));
                 }

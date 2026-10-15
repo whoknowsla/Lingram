@@ -9,6 +9,7 @@
 //! rules are testable without a network.
 
 use crate::types::{Chat, ChatId};
+use tg_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchSection {
@@ -19,10 +20,10 @@ pub enum SearchSection {
 }
 
 impl SearchSection {
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> String {
         match self {
-            SearchSection::Chats => "Chats",
-            SearchSection::Global => "Global search",
+            SearchSection::Chats => t!("core-search-chats"),
+            SearchSection::Global => t!("core-search-global"),
         }
     }
 }

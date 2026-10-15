@@ -829,11 +829,12 @@ impl Controller {
         // would be a control that changes nothing.
         let colors = (!editing).then(|| {
             let label = gtk::Label::builder().label("Colour").xalign(0.0).build();
-            let names: Vec<&str> = topics::TOPIC_COLORS
+            let names: Vec<String> = topics::TOPIC_COLORS
                 .iter()
                 .map(|color| tg_summary::topic_color_label(*color))
                 .collect();
-            let choice = gtk::DropDown::from_strings(&names);
+            let choice =
+                gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
             choice.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.append(&label);

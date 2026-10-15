@@ -259,7 +259,7 @@ pub fn present(
                             page
                         }
                     };
-                    tabs.add_titled(&page, Some(tab_id(tab)), name);
+                    tabs.add_titled(&page, Some(tab_id(tab)), &name);
                 }
                 tabs.connect_visible_child_notify(move |tabs| {
                     let Some(name) = tabs.visible_child_name() else {
@@ -575,7 +575,7 @@ fn information_page(
     }
     if profile.can_edit {
         let is_channel = profile.kind.is_channel();
-        let label = tg_summary::chat_edit_title(is_channel);
+        let label = &*tg_summary::chat_edit_title(is_channel);
         edit_button.set_label(label);
         edit_button.update_property(&[
             gtk::accessible::Property::Label(label),
@@ -714,9 +714,9 @@ fn wire_profile_block(
             } else {
                 ChatAction::Block { bot }.label()
             };
-            button.set_label(label);
+            button.set_label(&label);
             button.update_property(&[
-                gtk::accessible::Property::Label(label),
+                gtk::accessible::Property::Label(&label),
                 // A bot is neither called nor told when you are online, so
                 // it is not promised either — the confirmation and the
                 // conversation's own button describe a bot the same way.
@@ -755,7 +755,7 @@ fn wire_profile_block(
         dialog.add_response("cancel", "Cancel");
         dialog.add_response(
             confirm,
-            if blocking {
+            &if blocking {
                 ChatAction::Block { bot }.label()
             } else {
                 ChatAction::Unblock { bot }.label()
@@ -838,14 +838,11 @@ fn media_page(
     // A `GtkDropDown` renames itself after its selected item, so a `Label`
     // property never survives; the name comes from a real label through the
     // `labelled-by` relation.
-    let labels: Vec<&str> = MediaFilter::ALL
+    let labels: gtk::StringList = MediaFilter::ALL
         .iter()
         .map(|filter| tg_summary::media_filter_label(*filter))
         .collect();
-    let chooser = gtk::DropDown::builder()
-        .model(&gtk::StringList::new(&labels))
-        .selected(0)
-        .build();
+    let chooser = gtk::DropDown::builder().model(&labels).selected(0).build();
     // Not `Presentation`: that role removes the node from the accessibility
     // tree entirely, and the `labelled-by` below would then name the
     // drop-down after something that is not there. `settings::choice_row`

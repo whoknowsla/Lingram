@@ -7,6 +7,7 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use td_client::{TdError, TdHandle, TdResult, TdRuntime};
+use tg_i18n::t;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -758,17 +759,18 @@ impl Store {
 /// `subsystem-error-handling-concurrency.md`.
 pub fn describe_auth_error(error: &TdError) -> String {
     let TdError::Api { message, .. } = error else {
-        return "Connection problem, please try again".to_owned();
+        return t!("core-auth-error-connection");
     };
     if let Some(secs) = error.flood_wait_secs() {
-        return format!("Too many attempts, please wait {secs} seconds");
+        return t!("core-auth-error-flood", seconds = secs);
     }
     match message.as_str() {
-        "PHONE_NUMBER_INVALID" => "Invalid phone number".to_owned(),
-        "PHONE_CODE_INVALID" => "Incorrect code".to_owned(),
-        "PHONE_CODE_EXPIRED" => "Code expired, request a new one".to_owned(),
-        "PASSWORD_HASH_INVALID" => "Incorrect password".to_owned(),
-        "PHONE_NUMBER_BANNED" => "This phone number is banned".to_owned(),
+        "PHONE_NUMBER_INVALID" => t!("core-auth-error-phone-invalid"),
+        "PHONE_CODE_INVALID" => t!("core-auth-error-code-invalid"),
+        "PHONE_CODE_EXPIRED" => t!("core-auth-error-code-expired"),
+        "PASSWORD_HASH_INVALID" => t!("core-auth-error-password-invalid"),
+        "PHONE_NUMBER_BANNED" => t!("core-auth-error-phone-banned"),
+        // TDLib's own error code, read as words: data, not wording.
         other => other.replace('_', " ").to_lowercase(),
     }
 }
@@ -1154,5 +1156,28 @@ mod tests {
             })),
             "primary"
         );
+    }
+
+    #[test]
+    fn sign_in_errors_are_said_in_the_readers_language() {
+        let flood = TdError::Api {
+            code: 429,
+            message: "FLOOD_WAIT_30".to_owned(),
+        };
+        let wrong = TdError::Api {
+            code: 400,
+            message: "PHONE_CODE_INVALID".to_owned(),
+        };
+        assert_eq!(
+            describe_auth_error(&flood),
+            "Too many attempts, please wait 30 seconds"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                describe_auth_error(&flood),
+                "Çok fazla deneme yapıldı, lütfen 30 saniye bekleyin"
+            );
+            assert_eq!(describe_auth_error(&wrong), "Kod yanlış");
+        });
     }
 }

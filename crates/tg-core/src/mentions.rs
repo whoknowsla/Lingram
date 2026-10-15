@@ -5,6 +5,7 @@
 //! session supplies them with `searchChatMembers`.
 
 use crate::types::{User, UserId};
+use tg_i18n::t;
 
 /// One user TDLib says may be mentioned in the current chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +33,7 @@ impl From<&User> for MentionCandidate {
 impl MentionCandidate {
     pub fn full_name(&self) -> String {
         match (self.first_name.trim(), self.last_name.trim()) {
-            ("", "") => "Deleted account".to_owned(),
+            ("", "") => t!("core-deleted-account"),
             (first, "") => first.to_owned(),
             ("", last) => last.to_owned(),
             (first, last) => format!("{first} {last}"),
@@ -72,7 +73,7 @@ impl MentionCandidate {
         } else if !self.last_name.trim().is_empty() {
             self.last_name.trim().to_owned()
         } else {
-            "Deleted account".to_owned()
+            t!("core-deleted-account")
         }
     }
 }

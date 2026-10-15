@@ -1254,7 +1254,7 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
     let play = player_play_button(" video");
     content.append(&play);
 
-    let scale = player_position_scale("Video position", tg_summary::player_keys(false));
+    let scale = player_position_scale("Video position", &tg_summary::player_keys(false));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
@@ -1642,7 +1642,7 @@ fn present_audio(
 
     // A slider is the one control a screen reader already knows how to
     // announce and drive: Left/Right seek, and its value reads as a position.
-    let scale = player_position_scale("Audio position", tg_summary::player_keys(true));
+    let scale = player_position_scale("Audio position", &tg_summary::player_keys(true));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
@@ -1933,7 +1933,7 @@ fn player_play_button(noun: &str) -> gtk::Button {
     update_play_button(&button, PlayerState::Playing, noun);
     // Only the audio window has a speed control.
     button.update_property(&[gtk::accessible::Property::Description(
-        tg_summary::player_button_description(noun != " video"),
+        &tg_summary::player_button_description(noun != " video"),
     )]);
     button
 }

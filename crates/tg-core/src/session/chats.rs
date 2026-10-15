@@ -607,7 +607,9 @@ impl Session {
                             .as_ref()
                             .map(User::full_name)
                             .filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| format!("User {user_id}")),
+                            .unwrap_or_else(|| {
+                                t!("core-user-fallback-name", id = user_id.to_string())
+                            }),
                         username: user.as_ref().map(User::first_username).unwrap_or_default(),
                         status,
                         is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
@@ -625,7 +627,9 @@ impl Session {
                         .store
                         .with_chat(sender_chat_id, |chat| chat.title.clone())
                         .filter(|title| !title.trim().is_empty())
-                        .unwrap_or_else(|| format!("Chat {sender_chat_id}")),
+                        .unwrap_or_else(|| {
+                            t!("core-chat-fallback-name", id = sender_chat_id.to_string())
+                        }),
                     username: String::new(),
                     status,
                     is_bot: false,

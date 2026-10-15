@@ -47,8 +47,15 @@ t!("chats-forwarded-from", name = sender.as_str())
   Give the catalog the whole sentence with variables. Joining complete,
   self-contained items (a list, the parts of a message row's narration) with
   a separator is fine.
-- **Plurals belong to the catalog**:
-  `content-files = { $count -> [one] one file *[other] { $count } files }`.
+- **Plurals belong to the catalog**, with each variant on its own line
+  (Fluent does not accept them on one line):
+
+  ```
+  content-files = { $count ->
+      [one] one file
+     *[other] { $count } files
+  }
+  ```
   Pass numbers as numbers (`count = n`), never pre-formatted text, so the
   selector can choose.
 - **Decimals** are formatted with `tg_i18n::decimal(value, digits)` and

@@ -591,7 +591,7 @@ fn build_restriction_editor(
         .filter(|flag| flag.get(&facts.permissions))
         .collect();
     for flag in &flags {
-        let check = gtk::CheckButton::with_label(tg_summary::permission_label(*flag));
+        let check = gtk::CheckButton::with_label(&tg_summary::permission_label(*flag));
         check.set_active(flag.get(&draft.borrow()));
         let flag = *flag;
         let draft_check = Rc::clone(&draft);
@@ -608,11 +608,16 @@ fn build_restriction_editor(
     let existing_until = moderation::restriction_until(status);
     let durations = RestrictionDuration::options(existing_until);
     let duration_label = gtk::Label::builder().label("Until").xalign(0.0).build();
-    let duration_names: Vec<&str> = durations
+    let duration_names: Vec<String> = durations
         .iter()
         .map(|duration| tg_summary::restriction_duration_label(*duration))
         .collect();
-    let duration = gtk::DropDown::from_strings(&duration_names);
+    let duration = gtk::DropDown::from_strings(
+        &duration_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
     duration.set_selected(if existing_until > 0 {
         0
     } else {

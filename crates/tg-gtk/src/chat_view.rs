@@ -576,8 +576,8 @@ pub fn build(
         .css_classes(["inline-list"])
         .build();
     bot_list.update_property(&[
-        gtk::accessible::Property::Label(tg_summary::bot_items_region_label()),
-        gtk::accessible::Property::Description(tg_summary::bot_items_region_description()),
+        gtk::accessible::Property::Label(&tg_summary::bot_items_region_label()),
+        gtk::accessible::Property::Description(&tg_summary::bot_items_region_description()),
     ]);
     let bot_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -5537,7 +5537,7 @@ fn wire_unblock(inner: &Rc<Inner>) {
                 Some(&tg_summary::block_confirmation_body(&title, false, bot)),
             );
             dialog.add_response("cancel", "Cancel");
-            dialog.add_response("unblock", ChatAction::Unblock { bot }.label());
+            dialog.add_response("unblock", &ChatAction::Unblock { bot }.label());
             dialog.set_default_response(Some("cancel"));
             dialog.set_close_response("cancel");
             let button = button.clone();
@@ -5619,9 +5619,9 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     inner.unblock_button.set_sensitive(true);
     if let Some(bot) = blocked_bot {
         let label = ChatAction::Unblock { bot }.label();
-        inner.unblock_button.set_label(label);
+        inner.unblock_button.set_label(&label);
         inner.unblock_button.update_property(&[
-            gtk::accessible::Property::Label(label),
+            gtk::accessible::Property::Label(&label),
             gtk::accessible::Property::Description(if bot {
                 "Lets this bot send messages here again"
             } else {
@@ -5650,7 +5650,7 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
             let reason = if join.is_some() {
                 "Join the discussion group to post a comment"
             } else {
-                tg_summary::send_restriction_reason(restriction)
+                &tg_summary::send_restriction_reason(restriction)
             };
             inner.restricted_label.set_label(reason);
             inner.restricted_label.set_visible(true);
@@ -5939,7 +5939,7 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
         }
         let refused = {
             let announcer = inner.announcer.clone();
-            move || announcer.announce(Class::Info, tg_summary::not_savable_sentence(1))
+            move || announcer.announce(Class::Info, &tg_summary::not_savable_sentence(1))
         };
         let closing = Rc::clone(&inner);
         crate::message_text::present(
@@ -6431,7 +6431,7 @@ fn report_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             }
             resuming
                 .announcer
-                .announce(Class::Urgent, tg_summary::report_choose_messages());
+                .announce(Class::Urgent, &tg_summary::report_choose_messages());
             focus::focus_list(&resuming.list);
         })),
         Rc::new(move || {
@@ -6470,7 +6470,7 @@ fn copy_flow(inner: &Rc<Inner>, ids: Vec<MessageId>, on_copied: impl FnOnce() + 
         if !properties.can_be_saved {
             inner
                 .announcer
-                .announce(Class::Info, tg_summary::not_savable_sentence(ids.len()));
+                .announce(Class::Info, &tg_summary::not_savable_sentence(ids.len()));
             return;
         }
         if copy_messages(&inner, &ids) {
@@ -6496,7 +6496,7 @@ fn save_flow(inner: &Rc<Inner>, message: Message) {
         if !savable {
             inner
                 .announcer
-                .announce(Class::Info, tg_summary::not_savable_sentence(1));
+                .announce(Class::Info, &tg_summary::not_savable_sentence(1));
             return;
         }
         media::save(

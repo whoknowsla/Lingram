@@ -861,7 +861,7 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
         }
         Err(e) => report_unencrypted(
             &bootstrap,
-            format!("the database could not be encrypted ({e})"),
+            tg_i18n::t!("core-database-not-encrypted", error = e.to_string()),
         ),
     }
 }

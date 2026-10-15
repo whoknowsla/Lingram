@@ -530,7 +530,7 @@ fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
     // that asked it cannot drift apart.
     dialog.add_response(
         confirm,
-        if blocking {
+        &if blocking {
             ChatAction::Block { bot }.label()
         } else {
             ChatAction::Unblock { bot }.label()

@@ -271,7 +271,7 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
         let noun = if compressed { "photo" } else { "file" };
         ctx.announcer.announce(
             Class::Info,
-            &tg_summary::attachment_sending(noun, &file_name),
+            &tg_summary::attachment_sending(compressed, &file_name),
         );
         let result = if compressed {
             ctx.session
@@ -441,7 +441,7 @@ fn create_poll(ctx: Rc<Ctx>) {
         let draft = read_draft();
         if let Err(problem) = draft.validate(max_options) {
             ctx.announcer
-                .announce(Class::Urgent, tg_summary::poll_problem_message(problem));
+                .announce(Class::Urgent, &tg_summary::poll_problem_message(problem));
             return;
         }
         ctx.announcer.announce(Class::Info, "Sending poll");

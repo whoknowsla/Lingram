@@ -28,6 +28,7 @@
 
 use crate::actions::MenuEntry;
 use crate::types::{ChatAdministratorRights, ChatKind, ChatMemberStatus, ChatPermissions, UserId};
+use tg_i18n::t;
 
 /// What a member's context menu may offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,16 +60,16 @@ impl MemberAction {
 
     /// `is_channel` changes only the wording, as it does in Unigram
     /// (`ChannelRemoveUser` against `KickFromGroup`).
-    pub fn label(self, is_channel: bool) -> &'static str {
+    pub fn label(self, is_channel: bool) -> String {
         match self {
-            MemberAction::OpenChat => "Open chat",
-            MemberAction::Promote { editing: false } => "Promote to administrator\u{2026}",
-            MemberAction::Promote { editing: true } => "Edit administrator rights\u{2026}",
-            MemberAction::Restrict { editing: false } => "Restrict\u{2026}",
-            MemberAction::Restrict { editing: true } => "Change restrictions\u{2026}",
-            MemberAction::Remove if is_channel => "Remove from channel",
-            MemberAction::Remove => "Remove from group",
-            MemberAction::Reinstate => "Add back",
+            MemberAction::OpenChat => t!("core-member-open-chat"),
+            MemberAction::Promote { editing: false } => t!("core-member-promote"),
+            MemberAction::Promote { editing: true } => t!("core-member-edit-rights"),
+            MemberAction::Restrict { editing: false } => t!("core-member-restrict"),
+            MemberAction::Restrict { editing: true } => t!("core-member-change-restrictions"),
+            MemberAction::Remove if is_channel => t!("core-member-remove-channel"),
+            MemberAction::Remove => t!("core-member-remove-group"),
+            MemberAction::Reinstate => t!("core-member-add-back"),
         }
     }
 

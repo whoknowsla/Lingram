@@ -243,15 +243,15 @@ fn set_row_text(row: &gtk::ListBoxRow, visible: &str, narration: &str) {
 fn reset_everything(env: &Rc<Env>) {
     if !env.prefs.keymap().is_customized() {
         env.announcer
-            .announce(Class::Info, tg_summary::shortcuts_reset_all_done(false));
+            .announce(Class::Info, &tg_summary::shortcuts_reset_all_done(false));
         return;
     }
     let env = Rc::clone(env);
     glib::spawn_future_local(async move {
         let confirmed = super::confirm_in(
             &env.window,
-            tg_summary::shortcuts_reset_all_heading(),
-            tg_summary::shortcuts_reset_all_body(),
+            &tg_summary::shortcuts_reset_all_heading(),
+            &tg_summary::shortcuts_reset_all_body(),
             "Reset",
         )
         .await;
@@ -260,7 +260,7 @@ fn reset_everything(env: &Rc<Env>) {
         }
         env.prefs.update(|settings| settings.shortcuts.reset_all());
         env.announcer
-            .announce(Class::Info, tg_summary::shortcuts_reset_all_done(true));
+            .announce(Class::Info, &tg_summary::shortcuts_reset_all_done(true));
     });
 }
 

@@ -13,6 +13,7 @@ use crate::call::CallChoices;
 use crate::permissions::AttachRights;
 use crate::shortcuts::{Chord, Command, Keymap};
 use crate::types::{ChatListKey, MediaKind, MessageProperties, SendingState};
+use tg_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageAction {
@@ -66,11 +67,11 @@ impl AttachAction {
 
     /// The ellipsis is load-bearing: every one of these opens something else
     /// before anything is sent.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            AttachAction::Photo => "Photo\u{2026}",
-            AttachAction::File => "File\u{2026}",
-            AttachAction::Poll => "Create a poll\u{2026}",
+            AttachAction::Photo => t!("core-attach-photo"),
+            AttachAction::File => t!("core-attach-file"),
+            AttachAction::Poll => t!("core-attach-poll"),
         }
     }
 }
@@ -155,7 +156,7 @@ pub enum MenuEntry<T> {
     /// An entry that opens a second level of the menu, holding `items`.
     /// Right, Enter or Space opens it; Left or Escape comes back.
     Submenu {
-        label: &'static str,
+        label: String,
         items: Vec<T>,
     },
 }
@@ -201,25 +202,25 @@ impl MessageAction {
 
     pub fn label(self) -> String {
         match self {
-            MessageAction::Reply => "Reply".to_owned(),
-            MessageAction::Edit => "Edit".to_owned(),
-            MessageAction::React => "React".to_owned(),
-            MessageAction::OpenComments => "Open comments".to_owned(),
-            MessageAction::ShowOriginal => "Go to the original message".to_owned(),
-            MessageAction::Pin => "Pin".to_owned(),
-            MessageAction::Unpin => "Unpin".to_owned(),
-            MessageAction::Forward => "Forward…".to_owned(),
-            MessageAction::Delete => "Delete".to_owned(),
-            MessageAction::Select => "Select".to_owned(),
-            MessageAction::Copy => "Copy text".to_owned(),
-            MessageAction::CopyLink => "Copy link".to_owned(),
-            MessageAction::OpenMedia(kind) => kind.open_label().to_owned(),
-            MessageAction::OpenPoll => "Open poll".to_owned(),
-            MessageAction::SaveMedia => "Save as…".to_owned(),
-            MessageAction::Retry => "Try sending again".to_owned(),
+            MessageAction::Reply => t!("core-message-reply"),
+            MessageAction::Edit => t!("common-edit"),
+            MessageAction::React => t!("core-message-react"),
+            MessageAction::OpenComments => t!("core-message-open-comments"),
+            MessageAction::ShowOriginal => t!("core-message-show-original"),
+            MessageAction::Pin => t!("core-message-pin"),
+            MessageAction::Unpin => t!("core-message-unpin"),
+            MessageAction::Forward => t!("core-message-forward"),
+            MessageAction::Delete => t!("common-delete"),
+            MessageAction::Select => t!("core-message-select"),
+            MessageAction::Copy => t!("core-message-copy-text"),
+            MessageAction::CopyLink => t!("core-message-copy-link"),
+            MessageAction::OpenMedia(kind) => kind.open_label(),
+            MessageAction::OpenPoll => t!("core-message-open-poll"),
+            MessageAction::SaveMedia => t!("core-message-save-as"),
+            MessageAction::Retry => t!("core-message-retry"),
             // The ellipsis is the honest part: nothing is reported until the
             // user has walked the moderators' own questions.
-            MessageAction::Report => "Report\u{2026}".to_owned(),
+            MessageAction::Report => t!("core-message-report"),
         }
     }
 
@@ -274,29 +275,29 @@ impl ChatAction {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            ChatAction::Archive => "Archive",
-            ChatAction::Unarchive => "Unarchive",
-            ChatAction::Pin => "Pin to top",
-            ChatAction::Unpin => "Unpin from top",
-            ChatAction::Mute => "Mute notifications",
-            ChatAction::Unmute => "Unmute notifications",
-            ChatAction::MarkRead => "Mark as read",
-            ChatAction::MarkUnread => "Mark as unread",
-            ChatAction::VoiceCall => "Voice call",
-            ChatAction::VideoCall => "Video call",
-            ChatAction::VideoChat => "Video chat",
-            ChatAction::StartSecretChat => "Start secret chat",
-            ChatAction::Block { bot: false } => "Block user",
-            ChatAction::Block { bot: true } => "Block bot",
-            ChatAction::Unblock { bot: false } => "Unblock user",
+            ChatAction::Archive => t!("core-chat-archive"),
+            ChatAction::Unarchive => t!("core-chat-unarchive"),
+            ChatAction::Pin => t!("core-chat-pin"),
+            ChatAction::Unpin => t!("core-chat-unpin"),
+            ChatAction::Mute => t!("core-chat-mute"),
+            ChatAction::Unmute => t!("core-chat-unmute"),
+            ChatAction::MarkRead => t!("core-chat-mark-read"),
+            ChatAction::MarkUnread => t!("core-chat-mark-unread"),
+            ChatAction::VoiceCall => t!("core-chat-voice-call"),
+            ChatAction::VideoCall => t!("core-chat-video-call"),
+            ChatAction::VideoChat => t!("core-chat-video-chat"),
+            ChatAction::StartSecretChat => t!("core-chat-start-secret"),
+            ChatAction::Block { bot: false } => t!("core-chat-block-user"),
+            ChatAction::Block { bot: true } => t!("core-chat-block-bot"),
+            ChatAction::Unblock { bot: false } => t!("core-chat-unblock-user"),
             // Unigram says "Restart Bot" here because unblocking a bot also
             // sends it `/start`. This client only unblocks, so the label says
             // only that: a button must not promise a message it never sends.
-            ChatAction::Unblock { bot: true } => "Unblock bot",
-            ChatAction::Report => "Report\u{2026}",
-            ChatAction::Delete => "Delete chat",
+            ChatAction::Unblock { bot: true } => t!("core-chat-unblock-bot"),
+            ChatAction::Report => t!("core-chat-report"),
+            ChatAction::Delete => t!("core-chat-delete"),
         }
     }
 
@@ -331,13 +332,12 @@ impl SelectionAction {
     /// Counted label ("Forward 3 messages"), the way Unigram's manage panel
     /// counts its buttons.
     pub fn label(self, count: usize) -> String {
-        let plural = if count == 1 { "message" } else { "messages" };
         match self {
-            SelectionAction::ForwardAll => format!("Forward {count} {plural}…"),
-            SelectionAction::DeleteAll => format!("Delete {count} {plural}"),
-            SelectionAction::CopyAll => format!("Copy {count} {plural}"),
-            SelectionAction::ReportAll => format!("Report {count} {plural}\u{2026}"),
-            SelectionAction::ClearSelection => "Clear selection".to_owned(),
+            SelectionAction::ForwardAll => t!("core-selection-forward", count = count),
+            SelectionAction::DeleteAll => t!("core-selection-delete", count = count),
+            SelectionAction::CopyAll => t!("core-selection-copy", count = count),
+            SelectionAction::ReportAll => t!("core-selection-report", count = count),
+            SelectionAction::ClearSelection => t!("core-selection-clear"),
         }
     }
 
@@ -561,7 +561,7 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
     if !calls.is_empty() {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::Submenu {
-            label: "Call",
+            label: t!("core-chat-call-submenu"),
             items: calls,
         });
     }
@@ -966,7 +966,7 @@ mod tests {
         let submenus: Vec<_> = menu
             .iter()
             .filter_map(|entry| match entry {
-                MenuEntry::Submenu { label, items } => Some((*label, items.clone())),
+                MenuEntry::Submenu { label, items } => Some((label.as_str(), items.clone())),
                 _ => None,
             })
             .collect();
@@ -1103,5 +1103,21 @@ mod tests {
         let ids =
             [AttachAction::Photo, AttachAction::File, AttachAction::Poll].map(AttachAction::id);
         assert_eq!(ids.len(), std::collections::HashSet::from(ids).len());
+    }
+
+    #[test]
+    fn counted_selection_labels_follow_each_languages_plural_rules() {
+        assert_eq!(SelectionAction::CopyAll.label(1), "Copy 1 message");
+        assert_eq!(SelectionAction::CopyAll.label(0), "Copy 0 messages");
+        tg_i18n::with_language("tr", || {
+            // Turkish never pluralises after a number.
+            assert_eq!(SelectionAction::ForwardAll.label(3), "3 mesajı ilet…");
+            assert_eq!(SelectionAction::DeleteAll.label(1), "1 mesajı sil");
+            assert_eq!(
+                ChatAction::Unblock { bot: true }.label(),
+                "Botun engelini kaldır"
+            );
+            assert_eq!(MessageAction::Edit.label(), "Düzenle");
+        });
     }
 }

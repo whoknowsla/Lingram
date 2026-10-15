@@ -657,8 +657,8 @@ fn build_card_form(
             let message = payment::validate_card(read_card(), &provider)
                 .err()
                 .map(|problem| problem.message())
-                .unwrap_or("");
-            problem.set_label(message);
+                .unwrap_or_default();
+            problem.set_label(&message);
             problem.set_visible(!message.is_empty());
             on_valid(message.is_empty());
         })

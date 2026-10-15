@@ -757,7 +757,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     &tg_summary::call_refusal(refusal, &prefs.keymap()),
                 ),
                 (CallShortcut::Busy(running), _) => {
-                    announcer.announce(Class::Urgent, tg_summary::call_already_running());
+                    announcer.announce(Class::Urgent, &tg_summary::call_already_running());
                     match running {
                         RunningCall::Private => call_coordinator.present_window(),
                         RunningCall::VideoChat { .. } => group_call_coordinator.present_window(),
