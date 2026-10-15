@@ -4,6 +4,7 @@ members = [
     "crates/td-client",
     "crates/tg-core",
     "crates/tg-summary",
+    "crates/tg-i18n",
     "crates/tg-gtk",
 ]
 

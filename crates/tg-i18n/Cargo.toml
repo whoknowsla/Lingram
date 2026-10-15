@@ -1,0 +1,15 @@
+[package]
+name = "tg-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Project Fluent: plural and selector rules belong to each language's file,
+# not to the code that asks for the sentence.
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+tracing.workspace = true
+
+[dev-dependencies]
+fluent-syntax = "0.12"

@@ -7,6 +7,7 @@ build = "../../build-support/dev-rpath.rs"
 
 [dependencies]
 td-client = { path = "../td-client" }
+tg-i18n = { path = "../tg-i18n" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

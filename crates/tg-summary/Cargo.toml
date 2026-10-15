@@ -7,3 +7,4 @@ build = "../../build-support/dev-rpath.rs"
 
 [dependencies]
 tg-core = { path = "../tg-core" }
+tg-i18n = { path = "../tg-i18n" }

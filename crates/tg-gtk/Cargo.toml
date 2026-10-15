@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 tg-core = { path = "../tg-core" }
 tg-summary = { path = "../tg-summary" }
+tg-i18n = { path = "../tg-i18n" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 glib = "0.22"
