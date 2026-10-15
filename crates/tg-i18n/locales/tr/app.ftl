@@ -66,7 +66,7 @@ chat-list-mute-failed = Bildirimler değiştirilemedi: { $error }
 chat-list-marked-read = Sohbet okundu olarak işaretlendi
 chat-list-marked-unread = Sohbet okunmadı olarak işaretlendi
 chat-list-read-failed = Okunma durumu değiştirilemedi: { $error }
-chat-list-block-failed = Engelleme değiştirilemedi: { $error }
+chat-list-block-failed = Engelleme durumu değiştirilemedi: { $error }
 
 ## Sohbet listesinden gizli sohbet başlatmak
 
@@ -78,7 +78,7 @@ chat-list-secret-failed = Gizli sohbet başlatılamadı: { $error }
 
 ## Sohbeti silmek
 
-chat-list-delete-heading = { $title } silinsin mi?
+chat-list-delete-heading = { $title } sohbeti silinsin mi?
 chat-list-delete-leaves = Böylece gruptan ya da kanaldan da ayrılırsınız. Bu işlem geri alınamaz.
 chat-list-delete-history = Sohbet geçmişi sohbet listenizden kaldırılır. Bu işlem geri alınamaz.
 chat-list-delete-revoke = { $title } için de sil
@@ -109,7 +109,7 @@ attach-choose = Seç
 attach-images-filter = Görseller
 attach-photo-not-chosen = Fotoğraf seçilemedi: { $error }
 attach-file-not-chosen = Dosya seçilemedi: { $error }
-attach-no-local-file = Bu konumda, bu uygulamanın yükleyebileceği yerel bir dosya yok
+attach-no-local-file = Bu konumda Lingram'ın yükleyebileceği yerel bir dosya yok
 attach-send-photo = Fotoğraf gönder
 attach-send-file = Dosya gönder
 attach-send = Gönder

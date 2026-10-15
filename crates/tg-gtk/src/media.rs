@@ -1062,9 +1062,9 @@ impl VideoPlayer {
             };
             let player = VideoPlayer { inner };
             match probe {
-                GstreamerProbe::MissingPlugins(details) => player.final_failure(
-                    &playback_failure_message("missing GStreamer plugins", &details),
-                ),
+                GstreamerProbe::MissingPlugins(details) => {
+                    player.final_failure(&playback_failure_message(true, &details))
+                }
                 GstreamerProbe::Ready | GstreamerProbe::Unknown => {
                     player.finish_start_gstreamer(generation);
                 }
@@ -1113,7 +1113,7 @@ impl VideoPlayer {
                 if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     tracing::warn!(error = %error, "GStreamer video fallback failed");
                     VideoPlayer { inner }
-                        .final_failure(&playback_failure_message(&error.to_string(), &[]));
+                        .final_failure(&playback_failure_message(is_missing_decoder(&error), &[]));
                 }
             });
         }
@@ -2046,13 +2046,27 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     button
 }
 
+/// Whether a GStreamer error is the missing-decoder case. Told first by the
+/// error's domain and code: GStreamer translates its messages through
+/// gettext, so they follow the interface language (`LANGUAGE`, `main.rs`)
+/// and an English phrase stops matching. The English phrases stay as a
+/// second test for an error that reaches here re-wrapped in another domain
+/// (`GtkMediaFile` reports what its own player reported).
+pub(crate) fn is_missing_decoder(error: &glib::Error) -> bool {
+    let message = error.message();
+    error.matches(gst::CoreError::MissingPlugin)
+        || error.matches(gst::StreamError::CodecNotFound)
+        || message.contains("missing a plug-in")
+        || message.contains("No suitable plugins found")
+}
+
 /// Keep GStreamer's implementation details out of screen-reader speech while
 /// still telling the user how to resolve the common missing-decoder case.
-pub(crate) fn playback_failure_message(error: &str, missing_plugins: &[String]) -> String {
-    if !missing_plugins.is_empty()
-        || error.contains("missing a plug-in")
-        || error.contains("No suitable plugins found")
-    {
+pub(crate) fn playback_failure_message(
+    missing_decoder: bool,
+    missing_plugins: &[String],
+) -> String {
+    if missing_decoder || !missing_plugins.is_empty() {
         // GStreamer's own descriptions of what is missing are its data, and
         // a list of them is joined as a list.
         let detail = if missing_plugins.is_empty() {
@@ -2067,7 +2081,11 @@ pub(crate) fn playback_failure_message(error: &str, missing_plugins: &[String]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{playback_failure_message, prefers_mpv_audio, timestamp_seconds, PendingDownloads};
+    use super::{
+        is_missing_decoder, playback_failure_message, prefers_mpv_audio, timestamp_seconds,
+        PendingDownloads,
+    };
+    use gstreamer as gst;
     use tg_core::types::MediaKind;
 
     #[test]
@@ -2096,26 +2114,39 @@ mod tests {
 
     #[test]
     fn missing_plugin_error_names_the_codec_package() {
-        let message = playback_failure_message(
-            "Your GStreamer installation is missing a plug-in. No suitable plugins found",
-            &[],
-        );
+        // Recognised by domain and code, whatever language GStreamer wrote
+        // its message in.
+        for error in [
+            glib::Error::new(
+                gst::CoreError::MissingPlugin,
+                "Kurulumunuzda bir eklenti eksik",
+            ),
+            glib::Error::new(gst::StreamError::CodecNotFound, "Uygun eklenti bulunamadı"),
+        ] {
+            assert!(is_missing_decoder(&error));
+        }
+        assert!(is_missing_decoder(&glib::Error::new(
+            gst::ResourceError::Failed,
+            "Your GStreamer installation is missing a plug-in."
+        )));
+        assert!(!is_missing_decoder(&glib::Error::new(
+            gst::StreamError::Decode,
+            "The file is corrupt at gstdecodebin.c:719"
+        )));
+        let message = playback_failure_message(true, &[]);
         assert!(message.contains("gst-libav"));
         assert!(message.contains("Opening it in your media player instead"));
-        assert!(!message.contains("No suitable plugins found"));
     }
 
     #[test]
     fn structured_plugin_description_is_used_without_backend_noise() {
-        let message =
-            playback_failure_message("Internal data stream error", &["H.264 decoder".to_owned()]);
+        let message = playback_failure_message(false, &["H.264 decoder".to_owned()]);
         assert!(message.contains("H.264 decoder"));
-        assert!(!message.contains("Internal data stream error"));
     }
 
     #[test]
     fn other_errors_are_sanitized_for_speech() {
-        let message = playback_failure_message("The file is corrupt at gstdecodebin.c:719", &[]);
+        let message = playback_failure_message(false, &[]);
         assert!(!message.contains("gstdecodebin"));
         assert!(message.contains("cannot play"));
     }
@@ -2175,7 +2206,7 @@ mod tests {
             );
             assert_eq!(
                 play_button_text(PlayerState::Idle, PlayerKind::Audio),
-                ("Bitti".to_owned(), "Ses bitti".to_owned())
+                ("Bitti".to_owned(), "Ses dosyası bitti".to_owned())
             );
         });
     }
@@ -2188,7 +2219,8 @@ mod tests {
         tg_i18n::with_language("tr", || {
             let one = t!("media-missing-decoders", count = 1);
             assert_eq!(one, "gerekli bir kod çözücü");
-            let message = playback_failure_message("", &[t!("media-missing-decoders", count = 3)]);
+            let message =
+                playback_failure_message(false, &[t!("media-missing-decoders", count = 3)]);
             assert!(
                 message.contains("eksik olan: 3 gerekli kod çözücü."),
                 "{message}"

@@ -298,7 +298,7 @@ button.
 ## Settings
 
 The second tab (Ctrl+2, or Shift+Tab twice from the search box onto the tab
-list). Ten categories; Enter opens one as its own page and its values
+list). Twelve categories; Enter opens one as its own page and its values
 load from TDLib right then, because another device can change any of them.
 
 | Category | What is in it |
@@ -306,18 +306,34 @@ load from TDLib right then, because another device can change any of them.
 | Account | First and last name, username, bio, phone number, log out |
 | Notifications and sounds | Notifications, message preview and pinned-message alerts per chat type; the send/receive cues |
 | Privacy and security | Eight privacy rules with per-person "always allow"/"never allow" exceptions, two-step verification, blocked people |
-| Data and storage | Cache size and clearing, network use and reset, auto-download per network, default auto-delete timer, language, chat folders, sticker sets |
+| Data and storage | Cache size and clearing, network use and reset, auto-download per network, default auto-delete timer, chat folders, sticker sets |
 | Audio | The microphone and speaker used everywhere: calls, voice messages, media playback and sound cues |
 | Calls | The camera new video calls use |
 | Devices and connections | Signed-in devices with individual and bulk logout, idle-device timeout, connected websites, proxies (SOCKS5/HTTP/MTProto) |
 | Appearance | Theme, message text size |
+| Language | English or Türkçe; takes effect after Restart now |
 | Accessibility and behaviour | Announcement verbosity, which key sends, mark-as-read while reading |
+| Keyboard shortcuts | Every changeable key, by area; Enter on one captures a new key |
 | About | Version and where the settings file lives |
 
 Local preferences live in `~/.local/share/lingram/settings.json`: sound cues,
 announcement verbosity (quiet / important / verbose), theme, message text
 size, whether Enter or Ctrl+Enter sends, whether messages are marked read
 while you read them, and the audio devices.
+
+### Language
+
+Lingram speaks English and Turkish. Until you choose, it follows the
+system's locale (`LANGUAGE`, then `LC_ALL`, `LC_MESSAGES`, `LANG`) — a
+Turkish system gets Turkish — and anything else gets English. Settings >
+Language lists each language under its own name; the choice is saved in
+`settings.json`, wins over the system's locale from then on, and takes
+effect when Lingram restarts, which the page offers to do (not while a
+call is in progress). Telegram is told the same language, so bots and
+Telegram's own messages can answer in it.
+
+The wording lives in `crates/tg-i18n/locales/<language>/*.ftl`; adding a
+language is adding a directory there (`crates/tg-i18n/README.md`).
 
 The audio devices are one choice for the whole app, not a call setting.
 Picking a speaker sends calls, voice messages, videos and cues to it; picking

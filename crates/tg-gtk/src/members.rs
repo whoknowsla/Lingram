@@ -699,7 +699,7 @@ mod tests {
     fn named_lists_are_counted_in_whole_sentences() {
         assert_eq!(
             list_summary(MemberFilter::Administrators, false, 0, 0, false),
-            "No one is administrators"
+            "No one is an administrator"
         );
         assert_eq!(
             list_summary(MemberFilter::Banned, true, 3, 3, false),

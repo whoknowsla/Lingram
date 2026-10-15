@@ -88,7 +88,8 @@ t!("chats-forwarded-from", name = sender.as_str())
 - Dates: "15 Ekim 2026", 24-hour clock "14:05".
 - Key names: Ctrl, Alt, Shift, Enter, Tab, Esc, Page Up, Home, End, Delete
   stay as printed on the key; Space is "Boşluk"; arrows are "Yukarı ok",
-  "Aşağı ok", "Sol ok", "Sağ ok".
+  "Aşağı ok", "Sol ok", "Sağ ok". Where a key is *spoken* rather than
+  shown, Control is "Kontrol": a speech synthesizer spells "Ctrl" out.
 - Keep "…" and typographic quotes “ ”.
 
 ### Terms
@@ -104,7 +105,7 @@ t!("chats-forwarded-from", name = sender.as_str())
 | channel | kanal |
 | member / subscriber | üye / abone |
 | administrator | yönetici |
-| owner (creator) / ownership | kurucu / sahiplik |
+| owner / creator / ownership | sahip / kurucu / sahiplik |
 | bot | bot |
 | secret chat | gizli sohbet |
 | reply (verb / noun) | yanıtla / yanıt |
@@ -126,7 +127,7 @@ t!("chats-forwarded-from", name = sender.as_str())
 | GIF | GIF |
 | music, audio file | müzik, ses dosyası |
 | location / live location | konum / canlı konum |
-| poll / quiz | anket / test |
+| poll / quiz / poll option | anket / test / seçenek |
 | story | hikâye |
 | reaction | tepki |
 | comments / discussion group | yorumlar / tartışma grubu |
@@ -138,6 +139,7 @@ t!("chats-forwarded-from", name = sender.as_str())
 | report | şikâyet et |
 | restrict / ban / remove member | kısıtla / yasakla / gruptan çıkar |
 | permissions | izinler |
+| administrator's custom title / member tag | özel unvan / etiket |
 | slow mode | yavaş mod |
 | recent actions | son işlemler |
 | join / leave / request to join | katıl / ayrıl / katılma isteği gönder |
@@ -146,6 +148,7 @@ t!("chats-forwarded-from", name = sender.as_str())
 | sign in / sign out | giriş yap / çıkış yap |
 | verification code | doğrulama kodu |
 | two-step verification / password | iki adımlı doğrulama / şifre |
+| password store (keyring) | parola deposu |
 | privacy and security | gizlilik ve güvenlik |
 | notifications and sounds | bildirimler ve sesler |
 | data and storage / cache | veri ve depolama / önbellek |

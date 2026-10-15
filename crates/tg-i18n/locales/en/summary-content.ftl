@@ -346,4 +346,7 @@ content-report-choose-messages = Choose the messages to report with the space ba
 content-size-gb = { $size } GB
 content-size-mb = { $size } MB
 content-size-kb = { $size } KB
-content-size-bytes = { $count } bytes
+content-size-bytes = { $count ->
+    [one] { $count } byte
+   *[other] { $count } bytes
+}

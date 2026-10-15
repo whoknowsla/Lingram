@@ -233,11 +233,13 @@ chat-view-this-sender = this sender
 chat-view-delete-extra-sweep-description = Removes every message they have posted in this chat, not only the ones selected
 chat-view-delete-extra-ban-description = They will not be able to rejoin on their own
 chat-view-delete-extra-report-description = Sends the selected messages to Telegram's moderators
-# What did not happen of the moderator's extras. They are joined with ". ",
-# so each must stand alone.
+# What did not happen of the moderator's extras: clauses, joined with "; "
+# after a lead-in, so each starts lower-case.
 chat-view-delete-extra-sweep-failed = their other messages were not deleted: { $error }
 chat-view-delete-extra-ban-failed = they were not removed: { $error }
 chat-view-delete-extra-report-failed = the spam report was not sent: { $error }
+# Nothing the moderator added went through; $failures are the clauses above.
+chat-view-delete-extras-none = None of the extras went through: { $failures }
 # $done says what did happen ("Also removed from the group"), $failures what
 # did not (the sentences above, joined).
 chat-view-delete-extras-partial = { $done }. But { $failures }

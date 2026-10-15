@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use tg_core::settings::AppSettings;
 use tg_i18n::t;
 
 use super::{button_row, category, choice_row, Category, ChoiceRow, Ctx};
@@ -40,16 +41,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
                 .map_or_else(|| code.to_owned(), |language| language.name.clone())
         }
     };
-    // What the settings file holds, or the language in force when nothing
-    // was ever chosen: the system's locale picked it, and that is what the
-    // reader is hearing now.
-    let chosen = ctx
-        .prefs
-        .get()
-        .language
-        .as_deref()
-        .and_then(tg_i18n::supported)
-        .unwrap_or(running);
+    let chosen = chosen_language(&ctx.prefs.get());
 
     let description = t!("settings-language-description");
     let (choice, drop_down) = language_choice(&languages, chosen);
@@ -86,12 +78,36 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
             restart_row.set_visible(pending);
         }
     };
-    show(chosen);
+
+    // The page follows the saved choice wherever it was made — here, or on
+    // the Language page of another account's Settings, which is the same
+    // preference — and is written once now. Following is done quietly, so it
+    // is not taken for the user choosing. Weak: the preferences outlive any
+    // one account's Settings.
+    ctx.prefs.connect_changed({
+        let ctx = Rc::downgrade(ctx);
+        let drop_down = drop_down.clone();
+        let languages = Rc::clone(&languages);
+        move |settings| {
+            let Some(ctx) = ctx.upgrade() else {
+                return;
+            };
+            let chosen = chosen_language(settings);
+            select(&ctx, &drop_down, &languages, chosen);
+            show(chosen);
+        }
+    });
 
     {
-        let ctx = Rc::clone(ctx);
+        let ctx = Rc::downgrade(ctx);
         let languages = Rc::clone(&languages);
         drop_down.connect_selected_notify(move |drop_down| {
+            let Some(ctx) = ctx.upgrade() else {
+                return;
+            };
+            if ctx.syncing.get() {
+                return;
+            }
             let Some(language) = languages.get(drop_down.selected() as usize) else {
                 return;
             };
@@ -101,7 +117,6 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
                 .update_and_save(|settings| settings.language = Some(code.to_owned()))
             {
                 Ok(()) => {
-                    show(code);
                     let said = if code == running {
                         t!("settings-language-unchanged", language = name_of(code))
                     } else {
@@ -110,7 +125,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
                     ctx.announcer.announce(Class::Info, &said);
                 }
                 Err(e) => {
+                    // Nothing was kept, so the combo box goes back to what
+                    // is: a choice shown but not saved would be a lie.
                     tracing::warn!(error = %e, "could not save the language");
+                    select(
+                        &ctx,
+                        drop_down,
+                        &languages,
+                        chosen_language(&ctx.prefs.get()),
+                    );
                     ctx.announcer.announce(
                         Class::Urgent,
                         &t!("settings-language-not-saved", error = e.to_string()),
@@ -158,4 +181,25 @@ fn language_choice(languages: &[tg_i18n::Language], chosen: &str) -> (ChoiceRow,
 pub(crate) fn fixture() -> gtk::Box {
     let (choice, _) = language_choice(&tg_i18n::languages(), tg_i18n::current());
     choice.widget().clone()
+}
+
+/// The language the settings file holds, or the one in force when nothing
+/// was ever chosen: the system's locale picked it, and that is what the
+/// reader is hearing now.
+fn chosen_language(settings: &AppSettings) -> &'static str {
+    settings
+        .language
+        .as_deref()
+        .and_then(tg_i18n::supported)
+        .unwrap_or_else(tg_i18n::current)
+}
+
+/// Shows `code` as the combo box's answer without it counting as a choice.
+fn select(ctx: &Ctx, drop_down: &gtk::DropDown, languages: &[tg_i18n::Language], code: &str) {
+    let Some(index) = languages.iter().position(|language| language.code == code) else {
+        return;
+    };
+    if drop_down.selected() != index as u32 {
+        ctx.quietly(|| drop_down.set_selected(index as u32));
+    }
 }

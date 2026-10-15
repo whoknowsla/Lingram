@@ -179,7 +179,10 @@ core-person-not-contact = not in contacts
 ## Sign-in errors.
 
 core-auth-error-connection = Connection problem, please try again
-core-auth-error-flood = Too many attempts, please wait { $seconds } seconds
+core-auth-error-flood = { $seconds ->
+    [one] Too many attempts, please wait { $seconds } second
+   *[other] Too many attempts, please wait { $seconds } seconds
+}
 core-auth-error-phone-invalid = Invalid phone number
 core-auth-error-code-invalid = Incorrect code
 core-auth-error-code-expired = Code expired, request a new one

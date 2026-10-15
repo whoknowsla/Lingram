@@ -142,7 +142,7 @@ fn main() -> glib::ExitCode {
     // GTK consumes no CLI arguments here.
     let code = app.run_with_args::<&str>(&[]);
     if restart::requested() {
-        let error = restart::exec(&app, inherited_language);
+        let error = restart::exec(inherited_language);
         eprintln!("lingram: could not start again: {error}");
         return glib::ExitCode::FAILURE;
     }

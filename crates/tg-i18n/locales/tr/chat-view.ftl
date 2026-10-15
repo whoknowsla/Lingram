@@ -9,9 +9,9 @@
 ## Başlık
 
 chat-view-profile-picture = Profil fotoğrafı
-chat-view-profile-picture-description = Varsa geçerli profil fotoğrafını açar
+chat-view-profile-picture-description = Varsa güncel profil fotoğrafını açar
 chat-view-profile-picture-named = Profil fotoğrafı, { $title }
-chat-view-profile-picture-opens = Geçerli profil fotoğrafını açar
+chat-view-profile-picture-opens = Güncel profil fotoğrafını açar
 chat-view-profile-picture-none = Profil fotoğrafı yok
 chat-view-profile-picture-closed = Açık sohbet yok
 chat-view-profile-picture-discussion-description = Tartışma grubunun profilini açar
@@ -38,7 +38,7 @@ chat-view-topic-title = { $topic }, { $forum }
 chat-view-discussion-in = Tartışma grubu: { $group }
 chat-view-discussion-description = Kanal gönderisinin yorumları: { $post }. Esc o gönderiye döner
 chat-view-discussion-source = Kanal gönderisi: { $post }
-chat-view-comments-unavailable = Bu mesajda yorumlar kullanılamıyor
+chat-view-comments-unavailable = Bu mesaj için yorumlar kullanılamıyor
 chat-view-comments-not-allowed = Bu gönderiye yorum yapılamaz
 chat-view-comments-failed = Yorumlar açılamadı: { $error }
 chat-view-comments-opening = Açılıyor: { $comments }
@@ -83,10 +83,10 @@ chat-view-original-deleted = Asıl mesaj silinmiş
 
 chat-view-composer = Mesaj
 chat-view-composer-comment = Yorum
-chat-view-composer-keys-enter = Enter gönderir, Shift+Enter satır sonu ekler, Shift+Tab önce Emoji, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-ctrl-enter = Ctrl+Enter gönderir, Enter satır sonu ekler, Shift+Tab önce Emoji, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift+Enter satır sonu ekler, Shift+Tab önce Emoji, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
-chat-view-composer-keys-comment-ctrl-enter = Ctrl+Enter yorumu gönderir, Enter satır sonu ekler, Shift+Tab önce Emoji, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-enter = Enter gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-ctrl-enter = Kontrol Enter gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-comment-ctrl-enter = Kontrol Enter yorumu gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
 chat-view-record-button = Sesli mesaj kaydet
 chat-view-record-button-stop = Kaydı durdur ve sesli mesajı gönder
 chat-view-attach-button = Ekle
@@ -171,14 +171,16 @@ chat-view-delete-cannot-undo = Bu işlem geri alınamaz.
 chat-view-delete-for-me = Benim için sil
 chat-view-delete-for-everyone = Herkes için sil
 chat-view-delete-failed = Silinemedi: { $error }
-# "{ $name } adlı kişinin…" cümlelerinde adın yerine geçer.
-chat-view-this-sender = Bilinmeyen gönderen
-chat-view-delete-extra-sweep-description = Yalnızca seçilenleri değil, bu sohbette gönderdikleri her mesajı kaldırır
+# Yöneticinin onay kutularında, adı bilinmeyen bir gönderenin adı yerine geçer
+# ("Şu kişiyi gruptan çıkar: adı bilinmeyen gönderen").
+chat-view-this-sender = adı bilinmeyen gönderen
+chat-view-delete-extra-sweep-description = Yalnızca seçilenleri değil, bu sohbetteki tüm mesajlarını kaldırır
 chat-view-delete-extra-ban-description = Kendi başlarına yeniden katılamazlar
 chat-view-delete-extra-report-description = Seçilen mesajları Telegram moderatörlerine gönderir
 chat-view-delete-extra-sweep-failed = diğer mesajları silinmedi: { $error }
 chat-view-delete-extra-ban-failed = gruptan çıkarılmadı: { $error }
 chat-view-delete-extra-report-failed = spam şikâyeti gönderilmedi: { $error }
+chat-view-delete-extras-none = Ek işlemlerin hiçbiri yapılamadı: { $failures }
 chat-view-delete-extras-partial = { $done }. Ancak { $failures }
 
 ## Tepkiler
@@ -230,7 +232,7 @@ chat-view-link-open-failed = Bağlantı açılamadı: { $error }
 
 message-text-title = Mesaj metni
 message-text-protected-description = Salt okunur ve korumalı: seçilemez ve kopyalanamaz. Okumak için ok tuşlarını, kapatmak için Esc tuşunu kullanın.
-message-text-description = Salt okunur. Okumak için ok tuşlarını, seçmek için Shift ile ok tuşlarını kullanın; Ctrl+A tümünü seçer, Ctrl+C kopyalar, Esc kapatır.
+message-text-description = Salt okunur. Okumak için ok tuşlarını, seçmek için Shift ile ok tuşlarını kullanın; Kontrol A tümünü seçer, Kontrol C kopyalar, Esc kapatır.
 
 ## Emoji seçici
 
@@ -253,7 +255,7 @@ search-result-count = { $count } sonuç
 
 ## Bir sohbetin mesajlarında arama
 
-search-messages-title = Arama: { $chat }
+search-messages-title = Sohbette ara: { $chat }
 search-messages-placeholder = Mesajlarda ara
 search-messages-label = Şu sohbetin mesajlarında ara: { $chat }
 search-messages-description = Bir sözcük veya ifade yazın. Aşağı ok sonuçlara gider. Esc aramayı kapatır.

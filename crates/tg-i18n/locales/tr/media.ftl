@@ -57,7 +57,7 @@ media-ready = { $kind ->
 
 # Görüntüleyici penceresinin başlığı. $title sohbetin ya da kişinin adıdır.
 media-profile-picture-title = Profil fotoğrafı, { $title }
-media-profile-picture-description = Tam boyutlu fotoğraf inerken önizleme hemen gösterilir
+media-profile-picture-description = Tam boyutlu fotoğraf indirilirken önizleme hemen gösterilir
 # İndirme ilerleme çubuğunun adı.
 media-profile-picture-progress = Tam boyutlu profil fotoğrafının indirilmesi
 media-profile-picture-cancel = Profil fotoğrafının indirilmesini iptal et
@@ -92,7 +92,7 @@ media-file-unavailable = Dosya kullanılamıyor
 media-save-as = Farklı kaydet
 media-location-not-writable = O konuma yazılamıyor
 # $path kaydedilen dosyanın tam yoludur.
-media-saved-as = Şu adla kaydedildi: { $path }
+media-saved-as = Kaydedildi: { $path }
 # $error sistemin hataya dair kendi açıklamasıdır.
 media-save-failed = Dosya kaydedilemedi: { $error }
 
@@ -107,12 +107,12 @@ media-play = Oynat
 media-pause-video = Videoyu duraklat
 media-play-video = Videoyu oynat
 media-finished-video = Video bitti
-media-pause-audio = Sesi duraklat
-media-play-audio = Sesi oynat
-media-finished-audio = Ses bitti
+media-pause-audio = Ses dosyasını duraklat
+media-play-audio = Ses dosyasını oynat
+media-finished-audio = Ses dosyası bitti
 # Konum kaydırıcılarının adları.
-media-video-position = Video konumu
-media-audio-position = Ses konumu
+media-video-position = Videoda konum
+media-audio-position = Ses dosyasında konum
 # Kaydırıcının altında gösterilir. $position ve $duration 1:05 gibi sürelerdir.
 media-elapsed = { $position } / { $duration }
 # Süre öğrenilince söylenir. $duration 1:05 gibi bir süredir.
@@ -120,7 +120,7 @@ media-playing-duration = Oynatılıyor, { $duration }
 media-playback-speed = Oynatma hızı
 media-open-externally = Medya oynatıcınızda aç
 media-mpv-video-failed = libmpv bu videoyu oynatamadı; GStreamer deneniyor
-media-mpv-audio-failed = libmpv bu sesi oynatamadı; GStreamer deneniyor
+media-mpv-audio-failed = libmpv bu ses dosyasını oynatamadı; GStreamer deneniyor
 media-mpv-unavailable = libmpv kullanılamıyor; medya GStreamer ile oynatılacak
 
 ## GStreamer bir dosyayı çözemediğinde.
@@ -134,14 +134,14 @@ media-missing-decoders = { $count ->
 media-missing-decoder-unknown = bir ses ya da video kod çözücüsü
 # $detail eksik olandır: media-missing-decoders, media-missing-decoder-unknown
 # ya da GStreamer'ın eksik parçalara verdiği, virgülle ayrılmış adlar.
-media-missing-plugins = GStreamer bu dosyayı oynatamıyor; eksik olan: { $detail }. GStreamer libav codec paketini kurun: Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav. Dosya bunun yerine medya oynatıcınızda açılıyor.
+media-missing-plugins = GStreamer bu dosyayı oynatamıyor; eksik olan: { $detail }. GStreamer libav kodek paketini kurun: Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav. Dosya bunun yerine medya oynatıcınızda açılıyor.
 media-cannot-play = Bu uygulama o dosyayı oynatamıyor. Dosya bunun yerine medya oynatıcınızda açılıyor.
 
 ## Sesli mesaj oynatıcısı ve kaydedicisi.
 
 voice-playback-unavailable = Bu sistemde ses oynatılamıyor
 voice-invalid-path = Ses dosyasının yerel yolu geçersiz
-voice-could-not-play = Bu ses oynatılamadı
+voice-could-not-play = Bu ses dosyası oynatılamadı
 voice-recording-unavailable = Bu sistemde kayıt yapılamıyor
 # $error sistemin hataya dair kendi açıklamasıdır.
 voice-recording-folder-failed = Kayıt klasörü hazırlanamadı: { $error }

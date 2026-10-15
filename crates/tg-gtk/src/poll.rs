@@ -334,10 +334,7 @@ mod tests {
     #[test]
     fn option_and_status_narration_in_turkish() {
         tg_i18n::with_language("tr", || {
-            assert_eq!(
-                option_label(&poll(), 0, true),
-                "Yes, %100, 2 oy, sizin seçiminiz"
-            );
+            assert_eq!(option_label(&poll(), 0, true), "Yes, %100, 2 oy, seçiminiz");
             let mut closed = poll();
             closed.is_closed = true;
             closed.total_voter_count = 1;

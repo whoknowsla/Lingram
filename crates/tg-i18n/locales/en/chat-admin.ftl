@@ -198,7 +198,8 @@ members-load-failed-detail = This list could not be loaded: { $error }
 members-load-more = Load more
 # The status line of the Administrators, Restricted and Removed lists.
 members-summary-administrators = { $count ->
-    [0] No one is administrators
+    [0] No one is an administrator
+    [one] { $count } administrator
    *[other] { $count } administrators
 }
 members-summary-restricted = { $count ->

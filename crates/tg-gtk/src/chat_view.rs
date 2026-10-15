@@ -6382,11 +6382,12 @@ async fn run_delete_extras(
 }
 
 /// What a moderator's extras failed to do, after what they did do if
-/// anything: each failure is its own sentence.
+/// anything. The failures are clauses, so they are joined with "; " and
+/// always follow a lead-in: a sentence never starts on a lower-case clause.
 fn delete_extras_report(done: String, failures: &[String]) -> String {
-    let failures = failures.join(". ");
+    let failures = failures.join("; ");
     if done.is_empty() {
-        failures
+        t!("chat-view-delete-extras-none", failures = failures)
     } else {
         t!(
             "chat-view-delete-extras-partial",
@@ -7335,7 +7336,7 @@ mod tests {
         ];
         assert_eq!(
             delete_extras_report(String::new(), &failures),
-            "they were not removed: FLOOD_WAIT. the spam report was not sent: TIMEOUT"
+            "None of the extras went through: they were not removed: FLOOD_WAIT; the spam report was not sent: TIMEOUT"
         );
         assert_eq!(
             delete_extras_report(
@@ -7347,8 +7348,16 @@ mod tests {
         tg_i18n::with_language("tr", || {
             let failure = t!("chat-view-delete-extra-ban-failed", error = "FLOOD_WAIT");
             assert_eq!(
-                delete_extras_report("Ayrıca diğer mesajları silindi".to_owned(), &[failure]),
+                delete_extras_report(
+                    "Ayrıca diğer mesajları silindi".to_owned(),
+                    std::slice::from_ref(&failure)
+                ),
                 "Ayrıca diğer mesajları silindi. Ancak gruptan çıkarılmadı: FLOOD_WAIT"
+            );
+            assert_eq!(
+                delete_extras_report(String::new(), &[failure.clone(), failure]),
+                "Ek işlemlerin hiçbiri yapılamadı: gruptan çıkarılmadı: FLOOD_WAIT; \
+                 gruptan çıkarılmadı: FLOOD_WAIT"
             );
         });
     }

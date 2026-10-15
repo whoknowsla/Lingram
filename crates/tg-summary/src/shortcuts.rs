@@ -717,14 +717,14 @@ mod tests {
     #[test]
     fn keys_are_named_in_turkish() {
         tg_i18n::with_language("tr", || {
-            assert_eq!(chord_spoken(&chord("<Control><Shift>a")), "Ctrl Shift A");
+            assert_eq!(chord_spoken(&chord("<Control><Shift>a")), "Kontrol Shift A");
             assert_eq!(chord_visible(&chord("<Control><Shift>a")), "Ctrl+Shift+A");
-            assert_eq!(chord_spoken(&chord("<Control>Return")), "Ctrl Enter");
+            assert_eq!(chord_spoken(&chord("<Control>Return")), "Kontrol Enter");
             assert_eq!(chord_spoken(&chord("<Alt>Page_Down")), "Alt Page Down");
-            assert_eq!(chord_spoken(&chord("<Control>period")), "Ctrl Nokta");
+            assert_eq!(chord_spoken(&chord("<Control>period")), "Kontrol Nokta");
             assert_eq!(chord_visible(&chord("<Control>Left")), "Ctrl+Sol ok");
             // The dotted i's capital, not the dotless key beside it.
-            assert_eq!(chord_spoken(&chord("<Control>i")), "Ctrl İ");
+            assert_eq!(chord_spoken(&chord("<Control>i")), "Kontrol İ");
             assert_eq!(chord_spoken(&chord("<Alt>idotless")), "Alt ı");
         });
     }
@@ -741,11 +741,11 @@ mod tests {
             );
             assert_eq!(
                 shortcut_row_label(&changed, Command::Reply),
-                "Yanıtla: Ctrl K. Varsayılan: R"
+                "Yanıtla: Kontrol K. Varsayılan: R"
             );
             assert_eq!(
                 shortcut_row_label(&changed, Command::SearchChats),
-                "Sohbetlerde ara: kısayol yok. Varsayılan: Ctrl K"
+                "Sohbetlerde ara: kısayol yok. Varsayılan: Kontrol K"
             );
             assert_eq!(
                 shortcut_category_row_label(&changed, Category::General),
@@ -776,12 +776,12 @@ mod tests {
             );
             assert_eq!(
                 shortcut_held(&keymap, Command::Reply, &chord("<Control>k")),
-                "Ctrl K. Şu anda bu kısayolu şu komut kullanıyor: Sohbetlerde ara. \
+                "Kontrol K. Şu anda bu kısayolu şu komut kullanıyor: Sohbetlerde ara. \
                  Onaylarsanız o komut kısayolsuz kalacak. Enter onaylar, Esc iptal eder."
             );
             assert_eq!(
                 shortcut_held(&keymap, Command::MuteMicrophone, &chord("<Control>k")),
-                "Ctrl K. Arama yokken bu kısayolu yine şu komut kullanır: Sohbetlerde ara. \
+                "Kontrol K. Arama yokken bu kısayolu yine şu komut kullanır: Sohbetlerde ara. \
                  Enter onaylar, Esc iptal eder."
             );
         });
@@ -796,23 +796,24 @@ mod tests {
             assert!(history.contains(", R yanıtlar, E düzenler, "), "{history}");
             assert!(
                 history.ends_with(
-                    "Ctrl End en yeni mesaja gider. Menü tuşu veya Shift F10, odaktaki \
+                    "Kontrol End en yeni mesaja gider. Menü tuşu veya Shift F10, odaktaki \
                      mesajın tüm işlemlerini açar."
                 ),
                 "{history}"
             );
             assert_eq!(
                 record_button_description(&defaults),
-                "Ctrl R kaydı başlatır, yeniden Ctrl R kaydı gönderir, Esc iptal eder"
+                "Kontrol R kaydı başlatır, yeniden Kontrol R kaydı gönderir, Esc iptal eder"
             );
             assert_eq!(
                 shortcut_capture_prompt(Command::SearchChats),
-                "Yeni kısayol bekleniyor: Sohbetlerde ara. Kısayolda Ctrl ya da Alt veya bir \
-                 işlev tuşu olmalı. Enter şimdi varsayılanı geri yükler: Ctrl K. Esc iptal eder."
+                "Yeni kısayol bekleniyor: Sohbetlerde ara. Kısayolda Kontrol ya da Alt veya bir \
+                 işlev tuşu olmalı. Şimdi Enter'a basarsanız varsayılan kısayol geri yüklenir: \
+                 Kontrol K. Esc iptal eder."
             );
             assert_eq!(
                 shortcut_hint(&defaults, Command::MuteMicrophone),
-                "Kısayol: Ctrl Shift M"
+                "Kısayol: Kontrol Shift M"
             );
         });
     }

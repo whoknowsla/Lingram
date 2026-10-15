@@ -110,20 +110,20 @@ group-call-start-failed = Görüntülü sohbet başlatılamadı: { $error }
 group-call-notify-on = Görüntülü sohbet başladığında size haber verilecek
 group-call-notify-off = Görüntülü sohbet başladığında size haber verilmeyecek
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
-group-call-change-failed = Bu değiştirilemedi: { $error }
+group-call-change-failed = Değişiklik yapılamadı: { $error }
 group-call-leave-first = Başka bir görüntülü sohbete katılmadan önce şu anki görüntülü sohbetten ayrılın
 group-call-no-connection-details = Görüntülü sohbet bağlantı bilgisi göndermedi
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
-group-call-join-refused = Görüntülü sohbete katılma reddedildi: { $error }
+group-call-join-refused = Görüntülü sohbete katılım reddedildi: { $error }
 group-call-joined = Görüntülü sohbete katıldınız
 group-call-connection-failed = Görüntülü sohbet bağlantısı başarısız oldu
 # $error medya motorunun hataya dair açıklamasıdır.
 group-call-media-failed = Görüntülü sohbetin ses ve görüntüsünde hata oluştu: { $error }
 # Bir yönetici kullanıcının sesini kapattı ama mikrofon hâlâ açık; Lingram yeniden kapatıyor.
 group-call-forced-mute-retrying = Bir yönetici sesinizi kapattı ama mikrofonunuz hâlâ açık. Şimdi kapatılıyor
-group-call-forced-mute-failed = Bir yönetici sesinizi kapattı ama mikrofonunuz kapatılamadı. Sesinizin gitmesini durdurmak için aramadan ayrılın
+group-call-forced-mute-failed = Bir yönetici sesinizi kapattı ama mikrofonunuz kapatılamadı. Sesinizin iletilmesini durdurmak için aramadan ayrılın
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
-group-call-mute-refused = Sunucu mikrofon değişikliğini reddetti: { $error }
+group-call-mute-refused = Sunucu, mikrofon durumunuzdaki değişikliği reddetti: { $error }
 group-call-hand-raised = El kaldırıldı
 group-call-hand-lowered = El indirildi
 # $error Telegram'ın hataya dair kendi açıklamasıdır.

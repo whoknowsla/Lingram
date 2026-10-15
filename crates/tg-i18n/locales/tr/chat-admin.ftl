@@ -16,7 +16,7 @@ chat-create-members-chosen = { $count ->
     [0] Üyeler: kimse seçilmedi
    *[other] Üyeler: { $count } kişi seçildi
 }
-chat-create-members-help = Konuştuğunuz kişilerin ve kişilerinizin listesini açar. Grup, içinde kimse olmadan da oluşturulabilir.
+chat-create-members-help = Kişilerinizin ve konuştuğunuz diğer kişilerin listesini açar. Grup, içinde kimse olmadan da oluşturulabilir.
 chat-create-creating = Oluşturuluyor…
 chat-create-user-fallback = Kullanıcı { $id }
 chat-create-description-failed = Açıklama ayarlanamadı: { $error }
@@ -84,7 +84,7 @@ event-log-heading = { $chat } sohbetindeki son işlemler
 event-log-intro = Yöneticilerin son 48 saatte burada yaptıkları. Bunu yalnızca yöneticiler görebilir ve kayıt düzenlenemez.
 event-log-search-placeholder = Kayıtta ara
 event-log-filters-button = Filtreler…
-event-log-list-help = Yukarı ok ve Aşağı ok işlemleri en yeniden başlayarak okur. Menü tuşu ya da Shift F10, bir işlemle ilgili yapılabilecekleri sunar. Sondaki satır daha eski işlemleri yükler.
+event-log-list-help = Yukarı ve Aşağı oklar işlemleri en yeniden başlayarak okur. Menü tuşu ya da Shift F10, bir işlemle ilgili yapılabilecekleri sunar. Sondaki satır daha eski işlemleri yükler.
 event-log-load-failed = Son işlemler yüklenemedi
 event-log-load-failed-detail = Son işlemler yüklenemedi: { $error }
 event-log-load-older = Daha eski işlemleri yükle
@@ -168,7 +168,7 @@ member-edit-reinstate-failed = { $name } geri eklenemedi: { $error }
 members-show = Göster
 members-list-members = Üyeler
 members-list-subscribers = Aboneler
-members-list-help = Yukarı ok ve Aşağı ok kişiler arasında gezinir, Enter kullanıcı adını kopyalar, Menü tuşu ya da Shift F10 o kişiyle ilgili yapılabilecekleri açar, sondaki Daha fazla yükle satırı sonraki sayfayı getirir
+members-list-help = Yukarı ve Aşağı oklar kişiler arasında gezinir, Enter kullanıcı adını kopyalar, Menü tuşu ya da Shift F10 o kişiyle ilgili yapılabilecekleri açar, sondaki Daha fazla yükle satırı sonraki sayfayı getirir
 members-add-members = Üye ekle…
 members-add-subscribers = Abone ekle…
 members-username-copied = Kullanıcı adı kopyalandı

@@ -3559,7 +3559,7 @@ mod tests {
 
         assert_eq!(format_size(0), "0 bytes");
         assert_eq!(format_size(-5), "0 bytes");
-        assert_eq!(format_size(1), "1 bytes");
+        assert_eq!(format_size(1), "1 byte");
         assert_eq!(format_size(1023), "1023 bytes");
         assert_eq!(format_size(1024), "1.0 KB");
         assert_eq!(format_size(1_572_864), "1.5 MB");
@@ -5498,7 +5498,7 @@ mod moderation_summary_tests {
             ownership_transfer_blocked(OwnershipTransferReadiness::SessionTooFresh {
                 retry_after: 3_600
             })
-            .contains("1 hours")
+            .contains("1 hour.")
         );
         assert!(ownership_transfer_blocked(OwnershipTransferReadiness::Ready).is_empty());
     }
@@ -5857,7 +5857,10 @@ mod admin_turkish_tests {
                 topic_list_summary(3, 10, false, true),
                 "Toplam 10 konudan 3 tanesi gösteriliyor. Liste daha fazlasını gösteremiyor"
             );
-            assert_eq!(delete_extra_labels("Bob", 3).1, "Bu 3 kişiyi gruptan çıkar");
+            assert_eq!(
+                delete_extra_labels("Bob", 3).1,
+                "Bu 3 göndereni gruptan çıkar"
+            );
         });
     }
 

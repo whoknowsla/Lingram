@@ -75,8 +75,21 @@ impl Prefs {
     /// written down: one that only applies at the next start, where a failed
     /// save means the choice is simply gone. Answers whether it reached the
     /// disk, so the caller can say so.
+    ///
+    /// A change that did not reach the disk is undone in memory too:
+    /// otherwise the next save of any other preference would write it after
+    /// all, and the user was told it was not kept.
     pub fn update_and_save(&self, edit: impl FnOnce(&mut AppSettings)) -> std::io::Result<()> {
+        let before = self.get();
         let (updated, saved) = self.apply(edit);
+        if saved.is_err() {
+            let mut settings = self.inner.settings.borrow_mut();
+            if settings.shortcuts != before.shortcuts {
+                *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&before.shortcuts));
+            }
+            *settings = before;
+            return saved;
+        }
         if let Some(updated) = updated {
             self.notify(&updated);
         }
@@ -134,5 +147,35 @@ impl Prefs {
         let listener: Listener = Rc::new(listener);
         listener(&self.get());
         self.inner.listeners.borrow_mut().push(listener);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The settings "directory" is a plain file, so nothing can be written
+    /// under it: the choice must be refused, and not linger in memory for
+    /// the next successful save of something else to write after all.
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_kept() {
+        let blocker =
+            std::env::temp_dir().join(format!("lingram-prefs-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, b"").expect("scratch file");
+        let prefs = Prefs::load(blocker.clone());
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        prefs.connect_changed({
+            let heard = Rc::clone(&heard);
+            move |settings| heard.borrow_mut().push(settings.language.clone())
+        });
+
+        assert!(prefs
+            .update_and_save(|settings| settings.language = Some("tr".to_owned()))
+            .is_err());
+        assert_eq!(prefs.get().language, None);
+        // Listeners heard only the initial call, never the refused value.
+        assert_eq!(*heard.borrow(), [None]);
+
+        std::fs::remove_file(&blocker).ok();
     }
 }

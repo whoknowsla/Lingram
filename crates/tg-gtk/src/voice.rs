@@ -366,11 +366,14 @@ impl Player {
                         .announce(Class::Info, &t!("media-finished"));
                 }
                 gst::MessageView::Error(error) => {
-                    let text = error.error().to_string();
-                    tracing::warn!(error = %text, "voice playback failed");
+                    let error = error.error();
+                    tracing::warn!(%error, "voice playback failed");
                     let missing = player.inner.missing_plugins.borrow().clone();
                     player.stop();
-                    player.report_failure(crate::media::playback_failure_message(&text, &missing));
+                    player.report_failure(crate::media::playback_failure_message(
+                        crate::media::is_missing_decoder(&error),
+                        &missing,
+                    ));
                 }
                 gst::MessageView::Element(_) => {
                     if let Ok(missing) = gstreamer_pbutils::MissingPluginMessage::parse(message) {

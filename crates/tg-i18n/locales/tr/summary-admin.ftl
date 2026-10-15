@@ -46,12 +46,12 @@ admin-filter-removed = Çıkarılanlar
 
 admin-remove-from-channel-heading = { $name } kanaldan çıkarılsın mı?
 admin-remove-from-group-heading = { $name } gruptan çıkarılsın mı?
-admin-remove-from-channel-body = { $name } kanaldan çıkarılacak ve kendi başına yeniden katılamayacak. Bu kişiyi Çıkarılanlar listesinden yeniden ekleyebilirsiniz.
-admin-remove-from-group-body = { $name } gruptan çıkarılacak ve kendi başına yeniden katılamayacak. Bu kişiyi Çıkarılanlar listesinden yeniden ekleyebilirsiniz.
+admin-remove-from-channel-body = { $name } kanaldan çıkarılacak ve kendi başına yeniden katılamayacak. Çıkarılanlar listesinden yeniden ekleyebilirsiniz.
+admin-remove-from-group-body = { $name } gruptan çıkarılacak ve kendi başına yeniden katılamayacak. Çıkarılanlar listesinden yeniden ekleyebilirsiniz.
 
 ## Sunucu birinin durumunu değiştirdikten sonra söylenir.
 
-admin-status-owner = { $name } artık kurucu
+admin-status-owner = { $name } artık sohbetin sahibi
 admin-status-administrator = { $name } artık yönetici
 admin-status-member = { $name } artık sıradan bir üye
 admin-status-restricted = { $name } kısıtlandı
@@ -68,8 +68,8 @@ admin-slow-mode-hours = { $count } saat
 admin-transfer-needs-password = Bir sohbeti devretmek için bu hesapta iki adımlı doğrulamanın açık olması gerekir. Ayarlar'daki Gizlilik ve güvenlik bölümünden açıp yeniden deneyin.
 admin-transfer-password-too-fresh = İki adımlı doğrulama çok kısa süre önce değiştirildi. Yeniden denemek için { $wait } bekleyin.
 admin-transfer-session-too-fresh = Bu oturumda çok kısa süre önce giriş yapıldı. Yeniden denemek için { $wait } bekleyin.
-admin-transfer-channel-body = { $name }, { $chat_title } kanalının kurucusu olacak. Kanalın yöneticisi olarak kalacaksınız, ancak sahipliği geri alamayacaksınız ve kanalı yalnızca { $name } silebilecek. Bu işlem geri alınamaz.
-admin-transfer-group-body = { $name }, { $chat_title } grubunun kurucusu olacak. Grubun yöneticisi olarak kalacaksınız, ancak sahipliği geri alamayacaksınız ve grubu yalnızca { $name } silebilecek. Bu işlem geri alınamaz.
+admin-transfer-channel-body = { $name }, { $chat_title } kanalının sahibi olacak. Kanalın yöneticisi olarak kalacaksınız, ancak sahipliği geri alamayacaksınız ve kanalı yalnızca { $name } silebilecek. Bu işlem geri alınamaz.
+admin-transfer-group-body = { $name }, { $chat_title } grubunun sahibi olacak. Grubun yöneticisi olarak kalacaksınız, ancak sahipliği geri alamayacaksınız ve grubu yalnızca { $name } silebilecek. Bu işlem geri alınamaz.
 
 # "Yeniden denemek için … bekleyin" cümlesine girer.
 admin-wait-moment = biraz
@@ -227,20 +227,22 @@ admin-event-topic-unpinned = { $actor }, { $name } adlı konunun sabitlemesini k
 admin-event-unsupported = { $actor } bu sohbette bir şeyi değiştirdi
 
 ## Silme penceresindeki yönetici onay kutuları.
+## { $name } gönderenin adıdır ya da adı bilinmiyorsa "Bilinmeyen gönderen";
+## cümle ikisiyle de doğru okunmalı. Gönderen bir kanal da olabilir.
 
-admin-delete-extra-sweep-one = { $name } adlı kişinin burada gönderdiği diğer her şeyi de sil
-admin-delete-extra-sweep-many = Bu { $count } kişinin burada gönderdiği diğer her şeyi de sil
-admin-delete-extra-ban-one = { $name } adlı kişiyi gruptan çıkar
-admin-delete-extra-ban-many = Bu { $count } kişiyi gruptan çıkar
+admin-delete-extra-sweep-one = Şu gönderenin buradaki diğer tüm mesajlarını da sil: { $name }
+admin-delete-extra-sweep-many = Bu { $count } gönderenin buradaki diğer tüm mesajlarını da sil
+admin-delete-extra-ban-one = Şu göndereni gruptan çıkar: { $name }
+admin-delete-extra-ban-many = Bu { $count } göndereni gruptan çıkar
 admin-delete-extra-report = Telegram'a spam olarak şikâyet et
 
 admin-delete-extras-swept = Ayrıca diğer mesajları silindi
 admin-delete-extras-banned = Ayrıca gruptan çıkarıldı
 admin-delete-extras-reported = Ayrıca spam olarak şikâyet edildi
-admin-delete-extras-swept-banned = Ayrıca diğer mesajları silindi ve gruptan çıkarıldı
+admin-delete-extras-swept-banned = Ayrıca gruptan çıkarıldı ve diğer mesajları silindi
 admin-delete-extras-swept-reported = Ayrıca diğer mesajları silindi ve spam olarak şikâyet edildi
 admin-delete-extras-banned-reported = Ayrıca gruptan çıkarıldı ve spam olarak şikâyet edildi
-admin-delete-extras-all = Ayrıca diğer mesajları silindi, gruptan çıkarıldı ve spam olarak şikâyet edildi
+admin-delete-extras-all = Ayrıca gruptan çıkarıldı, diğer mesajları silindi ve spam olarak şikâyet edildi
 
 ## Forum konuları.
 

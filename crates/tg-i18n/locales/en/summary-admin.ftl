@@ -91,10 +91,22 @@ admin-transfer-group-body = { $name } will become the owner of { $chat_title }. 
 # How long until ownership transfer can be tried again, put into the two
 # messages above. { $count } is rounded up and is always at least 1.
 admin-wait-moment = a moment
-admin-wait-seconds = { $count } seconds
-admin-wait-minutes = { $count } minutes
-admin-wait-hours = { $count } hours
-admin-wait-days = { $count } days
+admin-wait-seconds = { $count ->
+    [one] { $count } second
+   *[other] { $count } seconds
+}
+admin-wait-minutes = { $count ->
+    [one] { $count } minute
+   *[other] { $count } minutes
+}
+admin-wait-hours = { $count ->
+    [one] { $count } hour
+   *[other] { $count } hours
+}
+admin-wait-days = { $count ->
+    [one] { $count } day
+   *[other] { $count } days
+}
 
 ## Recent actions: one sentence per row of the log.
 ##

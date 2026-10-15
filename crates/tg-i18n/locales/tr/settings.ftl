@@ -27,7 +27,7 @@ settings-account-bio-updated = Biyografi güncellendi
 settings-account-log-out = Çıkış yap
 settings-account-log-out-subtitle = Bu oturumu sonlandırır ve yerel veritabanını siler
 settings-account-log-out-heading = Çıkış yapılsın mı?
-settings-account-log-out-body = Geri dönmek için giriş koduna yeniden ihtiyacınız olacak.
+settings-account-log-out-body = Yeniden giriş yaparken giriş kodu tekrar istenecek.
 
 ## Bildirimler ve sesler.
 
@@ -44,11 +44,11 @@ settings-notifications-sound-cues-subtitle = Bir mesaj gönderildiğinde ya da a
 ## Gizlilik ve güvenlik.
 
 settings-privacy-title = Gizlilik ve güvenlik
-settings-privacy-subtitle = Sizi kimlerin görebileceği, istisnalar, iki adımlı doğrulama, engellenen kişiler
+settings-privacy-subtitle = Sizi kimlerin görebileceği, istisnalar, iki adımlı doğrulama, engellenen kullanıcılar
 settings-privacy-who = Bunu kimler görebilir
 settings-privacy-updated = Gizlilik güncellendi
 settings-privacy-always-allow-row = { $setting } — her zaman izin ver
-settings-privacy-always-allow-subtitle = Yukarıdaki yanıt ne olursa olsun bunu görebilecek kişiler
+settings-privacy-always-allow-subtitle = Yukarıdaki seçim ne olursa olsun bunu görebilecek kişiler
 settings-privacy-never-allow-row = { $setting } — hiçbir zaman izin verme
 settings-privacy-never-allow-subtitle = Bunu hiçbir zaman göremeyecek kişiler
 settings-privacy-choose = Seç…
@@ -58,12 +58,12 @@ settings-privacy-always-allow = Her zaman izin ver
 settings-privacy-never-allow = Hiçbir zaman izin verme
 settings-privacy-exceptions-updated = İstisnalar güncellendi
 settings-privacy-storage = Bu cihazda saklanan mesajlar
-settings-privacy-checking = Denetleniyor…
+settings-privacy-checking = Kontrol ediliyor…
 settings-privacy-change = Değiştir…
-settings-privacy-blocked = Engellenen kişiler
+settings-privacy-blocked = Engellenen kullanıcılar
 settings-privacy-blocked-count = { $count ->
-    [0] Kimse engellenmedi
-   *[other] { $count } kişi
+    [0] Engellenen kimse yok
+   *[other] { $count } kullanıcı
 }
 settings-privacy-blocked-row = Engellendi
 settings-privacy-unblock = Engeli kaldır
@@ -106,7 +106,7 @@ settings-data-auto-download-other = Otomatik indirme: diğer bağlantılar
 settings-data-auto-download-subtitle = Fotoğrafları ve küçük dosyaları sormadan indir
 settings-data-auto-download-updated = Otomatik indirme güncellendi
 settings-data-auto-download-failed = Otomatik indirme değiştirilmedi: { $error }
-settings-data-auto-delete = Yeni mesajları otomatik sil
+settings-data-auto-delete = Yeni mesajlar için otomatik silme
 settings-data-auto-delete-subtitle = Bundan sonra başlattığınız sohbetlere uygulanır
 settings-data-auto-delete-updated = Otomatik silme güncellendi
 settings-data-folders = Sohbet klasörleri
@@ -140,11 +140,11 @@ settings-audio-subtitle = Her yerde kullanılan mikrofon ve hoparlör: aramalar,
 settings-audio-microphone = Mikrofon
 settings-audio-microphone-subtitle = Sesli mesajlarda ve aramalarda sesinizi alır
 settings-audio-microphone-follows-system = Mikrofon sistem varsayılanını kullanıyor
-settings-audio-microphone-set = Mikrofon: { $device }
+settings-audio-microphone-set = Mikrofon { $device } olarak ayarlandı
 settings-audio-speaker = Hoparlör
 settings-audio-speaker-subtitle = Sesli mesajları, medyayı, uyarı seslerini ve aramaları çalar
 settings-audio-speaker-follows-system = Hoparlör sistem varsayılanını kullanıyor
-settings-audio-speaker-set = Hoparlör: { $device }
+settings-audio-speaker-set = Hoparlör { $device } olarak ayarlandı
 settings-audio-not-connected = { $device } — bağlı değil
 
 ## Aramalar.
@@ -227,7 +227,7 @@ settings-appearance-theme-subtitle = Açık, koyu ya da masaüstü ne kullanıyo
 settings-appearance-text-size = Mesaj yazı boyutu
 settings-appearance-text-size-subtitle = Sohbete uygulanan bir çarpan
 settings-appearance-split-view = Bölünmüş görünüm: sohbetler kendi pencerelerinde
-settings-appearance-split-view-subtitle = Bir sohbeti açmak, yalnızca o sohbeti içeren ayrı bir pencere açar; Tab bu pencerenin içinde kalır, Esc pencereyi kapatıp sohbet listesine döner
+settings-appearance-split-view-subtitle = Bir sohbet açıldığında yalnızca o sohbeti içeren ayrı bir pencere açılır; Tab bu pencerenin içinde kalır, Esc pencereyi kapatıp sohbet listesine döner
 
 ## Erişilebilirlik ve davranış.
 
@@ -252,9 +252,9 @@ settings-about-settings-file = Ayarlar dosyası
 ## Klavye kısayolları.
 
 settings-shortcuts-title = Klavye kısayolları
-settings-shortcuts-subtitle = Arama, ekleme, mesaj işlemleri ve sesli ya da görüntülü aramalar için tuşları değiştirin
+settings-shortcuts-subtitle = Sohbetlerde arama, ekleme, mesaj işlemleri ve sesli ya da görüntülü aramalar için tuşları değiştirin
 settings-shortcuts-categories-label = Kısayol kategorileri
-settings-shortcuts-categories-description = Yukarı ve Aşağı oklar kategoriler arasında gezinir, Enter birini açar, Tab ile Tüm kısayolları sıfırla seçeneğine geçilir
+settings-shortcuts-categories-description = Yukarı ve Aşağı oklar kategoriler arasında gezinir, Enter birini açar, Tab ile Tüm kısayolları sıfırla düğmesine geçilir
 settings-shortcuts-reset-all = Tüm kısayolları sıfırla
 settings-shortcuts-reset-all-description = Tüm klavye kısayollarını varsayılanlarına döndürür
 settings-shortcuts-reset = Sıfırla
@@ -263,7 +263,7 @@ settings-shortcuts-list-description = Yukarı ve Aşağı oklar kısayollar aras
 settings-shortcuts-row-description = Enter bu kısayolu değiştirir
 settings-shortcuts-row = { $command }: { $chord }
 settings-shortcuts-editor-title = Kısayolu değiştir: { $command }
-settings-shortcuts-current = Şu anki kısayol: { $chord }
+settings-shortcuts-current = Mevcut kısayol: { $chord }
 settings-shortcuts-press = Yeni kısayola basın
 settings-shortcuts-held = Yeni kısayol: { $chord }. Enter kaydeder.
 settings-shortcuts-restore-default = Varsayılana döndür

@@ -993,7 +993,7 @@ mod tests {
                 PaymentError::Provider("declined".to_owned()).to_string(),
                 "Ödeme sağlayıcısı kartı reddetti: declined"
             );
-            assert_eq!(card_brand("6011000000000004"), "Kart");
+            assert_eq!(card_brand("6011000000000004"), "kart");
         });
         assert_eq!(format_amount(-5, "EUR"), "-0.05 EUR");
         assert_eq!(

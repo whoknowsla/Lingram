@@ -72,18 +72,15 @@ pub fn requested() -> bool {
 /// `language` is `LANGUAGE` as this process found it: `main` may have set it
 /// for GTK's own text, and the new process must choose its language from the
 /// same environment this one started with.
-pub fn exec(application: &adw::Application, language: Option<OsString>) -> std::io::Error {
-    // Give the application's bus name back first. The next instance asks for
-    // the same name, and finding it still held would make it hand its start
-    // to this process — which is exiting.
-    if let Some(connection) = application.dbus_connection() {
-        if let Err(e) = connection.close_sync(gtk::gio::Cancellable::NONE) {
-            tracing::warn!(error = %e, "could not close the session bus before restarting");
-        }
-    }
+///
+/// The application's bus name needs nothing here: `GApplication` gives it
+/// back as `run` returns, and the session bus socket is close-on-exec, so the
+/// next instance finds the name free and becomes the primary one.
+pub fn exec(language: Option<OsString>) -> std::io::Error {
     let Some(program) = executable() else {
         return std::io::Error::new(std::io::ErrorKind::NotFound, "the program is gone");
     };
+    close_on_exec_from(3);
     let mut args = std::env::args_os();
     let mut command = std::process::Command::new(program);
     if let Some(name) = args.next() {
@@ -95,4 +92,28 @@ pub fn exec(application: &adw::Application, language: Option<OsString>) -> std::
         None => command.env_remove("LANGUAGE"),
     };
     command.exec()
+}
+
+/// Marks every descriptor from `first` up as close-on-exec. Not everything
+/// this process opened asked for that: TDLib's file log (`td_init_logging`)
+/// is opened without `O_CLOEXEC`, and each restart would otherwise hand the
+/// next process one more open `tdlib.log`.
+fn close_on_exec_from(first: i32) {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let descriptors: Vec<i32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd >= first)
+        .collect();
+    for fd in descriptors {
+        // SAFETY: fcntl on a descriptor number only changes its flags; one
+        // that has since closed (the directory listing's own) answers EBADF.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }

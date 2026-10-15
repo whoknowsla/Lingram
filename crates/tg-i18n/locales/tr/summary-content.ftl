@@ -67,7 +67,7 @@ content-profile-account = Hesap
 content-profile-about = Hakkında
 content-profile-invite-link = Davet bağlantısı
 content-profile-encryption = Şifreleme
-content-profile-self-destruct = Kendini imha zamanlayıcısı
+content-profile-self-destruct = Yok etme zamanlayıcısı
 content-profile-auto-delete = Otomatik silme
 content-type-bot = Bot
 content-type-secret-chat = Gizli sohbet
@@ -104,7 +104,7 @@ content-media-all = { $shown } { $kind }
 ## Üyeler
 
 content-member-bot = bot
-content-member-creator = kurucu
+content-member-creator = sahip
 content-member-administrator = yönetici
 content-member-restricted = kısıtlı
 content-member-banned = yasaklı
@@ -130,7 +130,7 @@ content-secret-joined-yours = { $name } gizli sohbetinize katıldı
 content-secret-you-joined = Gizli sohbete katıldınız
 content-secret-cancelled = Gizli sohbet iptal edildi
 content-encryption-key-description = Bu anahtar, bu gizli sohbetin şifreleme anahtarından türetildi. Karşı tarafın cihazında da aynıysa uçtan uca şifreleme garanti altındadır.
-content-encryption-key-description-with = Bu anahtar, { $name } ile olan bu gizli sohbetin şifreleme anahtarından türetildi. { $name } adlı kişinin cihazında da aynıysa uçtan uca şifreleme garanti altındadır.
+content-encryption-key-description-with = Bu anahtar, { $name } ile aranızdaki bu gizli sohbetin şifreleme anahtarından türetildi. { $name } adlı kişinin cihazında da aynıysa uçtan uca şifreleme garanti altındadır.
 
 ## Süreler
 
@@ -216,11 +216,11 @@ content-speed = { $rate }×
 content-speed-normal = Hız: normal
 content-speed-times = Hız: { $rate } kat
 content-volume-muted = Ses: kapalı
-content-volume-full = Ses: tam
+content-volume-full = Ses: en yüksek
 content-volume-percent = Ses: yüzde { $percent }
-content-player-keys-speed = Sol ok ve Sağ ok beş saniye geri ve ileri sarar; Shift ile bir dakika, Ctrl ile beş dakika. Yukarı ok ve Aşağı ok sesi değiştirir. Ctrl ve Shift ile Sol ok ve Sağ ok hızı değiştirir. Boşluk oynatır ya da duraklatır. Esc oynatıcıyı kapatır
-content-player-keys = Sol ok ve Sağ ok beş saniye geri ve ileri sarar; Shift ile bir dakika, Ctrl ile beş dakika. Yukarı ok ve Aşağı ok sesi değiştirir. Boşluk oynatır ya da duraklatır. Esc oynatıcıyı kapatır
-content-player-button-speed = Boşluk oynatır ya da duraklatır, Sol ok ve Sağ ok geri ve ileri sarar, Ctrl ve Shift ile Sol ok ve Sağ ok hızı değiştirir, Esc oynatıcıyı kapatır
+content-player-keys-speed = Sol ok ve Sağ ok beş saniye geri ve ileri sarar; Shift ile bir dakika, Kontrol ile beş dakika. Yukarı ok ve Aşağı ok ses düzeyini değiştirir. Kontrol ve Shift ile Sol ok ve Sağ ok hızı değiştirir. Boşluk oynatır ya da duraklatır. Esc oynatıcıyı kapatır
+content-player-keys = Sol ok ve Sağ ok beş saniye geri ve ileri sarar; Shift ile bir dakika, Kontrol ile beş dakika. Yukarı ok ve Aşağı ok ses düzeyini değiştirir. Boşluk oynatır ya da duraklatır. Esc oynatıcıyı kapatır
+content-player-button-speed = Boşluk oynatır ya da duraklatır, Sol ok ve Sağ ok geri ve ileri sarar, Kontrol ve Shift ile Sol ok ve Sağ ok hızı değiştirir, Esc oynatıcıyı kapatır
 content-player-button = Boşluk oynatır ya da duraklatır, Sol ok ve Sağ ok beş saniye geri ve ileri sarar, Esc oynatıcıyı kapatır
 
 ## Bir sohbette mesaj kutusunun neden olmadığı
@@ -237,13 +237,13 @@ content-restricted-blocked-bot = Bu botu engellediniz. Buraya yazmak için engel
 ## Engelleme
 
 content-block-heading = { $name } engellensin mi?
-content-unblock-heading = { $name } için engel kaldırılsın mı?
+content-unblock-heading = { $name } adlı kullanıcının engeli kaldırılsın mı?
 content-block-body-person = { $name } size mesaj gönderemeyecek, sizi arayamayacak ve çevrimiçi olduğunuzu göremeyecek.
 content-block-body-bot = { $name } artık size mesaj göndermeyecek. Engeli istediğiniz zaman kaldırabilirsiniz.
 content-unblock-body-person = { $name } size yeniden mesaj gönderebilecek ve sizi arayabilecek.
 content-unblock-body-bot = { $name } size yeniden mesaj gönderebilecek.
 content-blocked = { $name } engellendi
-content-unblocked = { $name } için engel kaldırıldı
+content-unblocked = { $name } adlı kullanıcının engeli kaldırıldı
 
 ## Şikâyetler
 

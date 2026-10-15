@@ -70,7 +70,7 @@ core-topic-open = Konuyu aç
 core-topic-edit = Konuyu düzenle…
 core-topic-close = Konuyu kapat
 core-topic-reopen = Konuyu yeniden aç
-core-topic-hide = Listede gizle
+core-topic-hide = Listeden gizle
 core-topic-unhide = Listede göster
 core-topic-delete = Konuyu sil
 
@@ -240,7 +240,7 @@ core-service-video-expired = Videonun süresi doldu
 ## Ödeme.
 
 core-payment-card-number = Geçerli bir kart numarası girin
-core-payment-card-expiry = Geçerli ve ileri bir son kullanma tarihini ay eğik çizgi yıl biçiminde girin
+core-payment-card-expiry = Geçerli ve henüz geçmemiş bir son kullanma tarihini ay eğik çizgi yıl biçiminde girin
 core-payment-card-security-code = 3 veya 4 haneli güvenlik kodunu girin
 core-payment-card-holder = Kart sahibinin adını girin
 core-payment-card-country = İki harfli fatura ülke kodunu girin
@@ -252,12 +252,12 @@ core-payment-error-rejected = Ödeme sağlayıcısı kartı reddetti: { $reason 
 core-payment-error-invalid-response = Ödeme sağlayıcısı geçersiz bir yanıt döndürdü
 core-payment-no-reason = sağlayıcı bir neden belirtmedi
 core-payment-card-title = { $digits } ile biten { $brand }
-core-payment-card-generic = Kart
+core-payment-card-generic = kart
 core-payment-amount = { $whole },{ $fraction } { $currency }
 core-payment-amount-whole = { $whole } { $currency }
 
-## Mesaj veritabanının neden şifrelenmediği. Her biri "…çünkü …" ve
-## "Şifrelenmedi: …" cümlelerini tamamlar.
+## Mesaj veritabanının neden şifrelenmediği. Her biri "…şifrelenmeden saklanıyor, çünkü …"
+## ve "Şifreli değil: …" cümlelerini tamamlar, bu yüzden küçük harfle başlar.
 
 core-keystore-no-randomness = bu sistemde rastgelelik kaynağı yok: { $error }
 core-keystore-unreachable = parola deposuna ulaşılamadı ({ $error })

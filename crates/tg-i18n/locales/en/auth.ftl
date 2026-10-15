@@ -94,8 +94,14 @@ payment-loading = Loading secure checkout
 payment-form-failed = Could not load the payment form: { $error }
 payment-form-unsupported = Telegram returned a payment form this version cannot process
 # $count is a number of Telegram Stars, the in-app currency.
-payment-stars-cost = Cost: { $count } Telegram Stars.
-payment-stars-pay = Pay { $count } Stars
+payment-stars-cost = { $count ->
+    [one] Cost: { $count } Telegram Star.
+   *[other] Cost: { $count } Telegram Stars.
+}
+payment-stars-pay = { $count ->
+    [one] Pay { $count } Star
+   *[other] Pay { $count } Stars
+}
 payment-test-invoice = This is a test invoice; no real charge will be made.
 # The button that goes on to pay; $amount is the price with its currency.
 payment-continue-amount = Continue, { $amount }

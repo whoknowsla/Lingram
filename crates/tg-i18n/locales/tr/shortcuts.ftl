@@ -2,7 +2,9 @@
 # yakalayan düzenleyici, tuş adları ve hangi tuşun ne yaptığını söyleyen
 # bütün açıklamalar.
 #
-# $chord, sesli okunduğu biçimiyle bir tuş birleşimidir: "Ctrl Shift A".
+# $chord, sesli okunduğu biçimiyle bir tuş birleşimidir: "Kontrol Shift A".
+# Ekranda gösterilen tuşlar yazıldığı gibi kalır ("Ctrl+Shift+A"); sesli
+# okunan metinde Control, "Kontrol" diye yazılır.
 # $command bir kısayolun komut adıdır; $commands bu adların listesidir.
 # Komut adları emir kipinde olduğundan ("Yanıtla") cümlede ek almadan,
 # iki noktadan sonra durur.
@@ -40,11 +42,11 @@ shortcuts-command-decline-call = Aramayı reddet
 shortcuts-command-mute-microphone = Mikrofonu kapat veya aç
 shortcuts-command-return-to-call = Arama penceresine dön
 shortcuts-command-share-screen = Görüntülü sohbette ekranı paylaş
-shortcuts-command-mute-participant = Görüntülü sohbette katılımcının sesini kapat
+shortcuts-command-mute-participant = Görüntülü sohbette bir katılımcıyı sessize al
 
 ## Değiştirici tuşlar.
 
-shortcuts-modifier-control-spoken = Ctrl
+shortcuts-modifier-control-spoken = Kontrol
 shortcuts-modifier-control = Ctrl
 shortcuts-modifier-alt = Alt
 shortcuts-modifier-shift = Shift
@@ -108,8 +110,8 @@ shortcuts-list = { $items } ve { $last }
 
 ## Yeni kısayolu yakalayan düzenleyici.
 
-shortcuts-capture-prompt = Yeni kısayol bekleniyor: { $command }. Enter şimdi varsayılanı geri yükler: { $default }. Esc iptal eder.
-shortcuts-capture-prompt-modified = Yeni kısayol bekleniyor: { $command }. Kısayolda Ctrl ya da Alt veya bir işlev tuşu olmalı. Enter şimdi varsayılanı geri yükler: { $default }. Esc iptal eder.
+shortcuts-capture-prompt = Yeni kısayol bekleniyor: { $command }. Şimdi Enter'a basarsanız varsayılan kısayol geri yüklenir: { $default }. Esc iptal eder.
+shortcuts-capture-prompt-modified = Yeni kısayol bekleniyor: { $command }. Kısayolda Kontrol ya da Alt veya bir işlev tuşu olmalı. Şimdi Enter'a basarsanız varsayılan kısayol geri yüklenir: { $default }. Esc iptal eder.
 shortcuts-held = { $chord }.
 shortcuts-held-takes = { $count ->
         [one] Şu anda bu kısayolu şu komut kullanıyor: { $commands }. Onaylarsanız o komut kısayolsuz kalacak.
@@ -159,8 +161,8 @@ shortcuts-record-description = Kaydı başlatır; yeniden basınca kayıt gönde
 shortcuts-record-description-key = { $chord } kaydı başlatır, yeniden { $chord } kaydı gönderir, Esc iptal eder
 shortcuts-recording-status = Kaydediliyor. Kayıt düğmesi gönderir, Esc iptal eder
 shortcuts-recording-status-key = Kaydediliyor. { $chord } gönderir, Esc iptal eder
-shortcuts-emoji-description = Kategorilere ayrılmış emojileri açar. Seçicide Ctrl Sol ok ve Ctrl Sağ ok kategoriler arasında geçiş yapar
-shortcuts-emoji-description-key = Kategorilere ayrılmış emojileri açar. { $chord } ile sohbetten açılır. Seçicide Ctrl Sol ok ve Ctrl Sağ ok kategoriler arasında geçiş yapar
+shortcuts-emoji-description = Kategorilere ayrılmış emojileri açar. Seçicide Kontrol Sol ok ve Kontrol Sağ ok kategoriler arasında geçiş yapar
+shortcuts-emoji-description-key = Kategorilere ayrılmış emojileri açar. { $chord } ile sohbetten açılır. Seçicide Kontrol Sol ok ve Kontrol Sağ ok kategoriler arasında geçiş yapar
 shortcuts-comments-hint = Menü tuşu veya Shift F10, Yorumları aç komutunu listeler.
 shortcuts-comments-hint-key = Bu gönderinin yorumlarını açmak için { $chord } kısayoluna basın. Menü tuşu veya Shift F10 da Yorumları aç komutunu listeler.
 shortcuts-failed-send = gönderilmedi — mesaj menüsünden yeniden gönderebilirsiniz
@@ -172,17 +174,17 @@ shortcuts-voice-call-description-key = Bu kişiyi görüntü olmadan arar. Kısa
 shortcuts-video-call-description = Bu kişiyi kameranız açık olarak arar
 shortcuts-video-call-description-key = Bu kişiyi kameranız açık olarak arar. Kısayol: { $chord }
 shortcuts-participants-description = Yukarı ve Aşağı oklar katılımcıları okur. Menü tuşu işlemleri açar.
-shortcuts-participants-description-key = Yukarı ve Aşağı oklar katılımcıları okur. { $chord } üzerinde bulunduğunuz katılımcının sesini kapatır. Menü tuşu işlemleri açar.
+shortcuts-participants-description-key = Yukarı ve Aşağı oklar katılımcıları okur. { $chord } üzerinde bulunduğunuz katılımcıyı sessize alır. Menü tuşu işlemleri açar.
 
 ## Arama başlatan tuş arama başlatamadığında.
 
 shortcuts-call-already-running = Zaten süren bir arama var
-shortcuts-call-refusal-no-chat = Aranacak sohbet yok. Önce listede bir sohbetin üzerine gelin ya da bir sohbet açın
+shortcuts-call-refusal-no-chat = Aranacak sohbet yok. Önce listede bir sohbete gidin ya da bir sohbet açın
 shortcuts-call-refusal-saved-messages = Kayıtlı Mesajlar aranamaz
 shortcuts-call-refusal-bot = Botlar aranamaz
 shortcuts-call-refusal-deleted-account = Silinmiş bir hesap aranamaz
 shortcuts-call-refusal-person-not-loaded = Bu kişinin bilgileri henüz yüklenmedi. Birazdan yeniden deneyin
 shortcuts-call-refusal-secret-chat = Aramalar gizli sohbetten değil, bu kişiyle olan normal sohbetten yapılır
-shortcuts-call-refusal-no-video-chat = Burada süren bir görüntülü sohbet yok ve başlatmak için görüntülü sohbetleri yönetme izni gerekir
-shortcuts-call-refusal-no-camera = Lingram'da görüntülü sohbetlerde kamera yok. Sohbetin Arama menüsü görüntülü sohbetine götürür
-shortcuts-call-refusal-no-camera-key = Lingram'da görüntülü sohbetlerde kamera yok. { $chord } bu sohbetin görüntülü sohbetine gider
+shortcuts-call-refusal-no-video-chat = Burada süren bir görüntülü sohbet yok ve başlatmak için görüntülü sohbetleri yönetme yetkisi gerekir
+shortcuts-call-refusal-no-camera = Lingram'da görüntülü sohbetlerde kamera kullanılamaz. Görüntülü sohbete, sohbetin Ara menüsünden geçebilirsiniz
+shortcuts-call-refusal-no-camera-key = Lingram'da görüntülü sohbetlerde kamera kullanılamaz. { $chord } bu sohbetin görüntülü sohbetine geçer

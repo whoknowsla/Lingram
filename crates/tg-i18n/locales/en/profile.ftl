@@ -123,7 +123,10 @@ report-reasons = Reasons
 report-reasons-help = Use Up and Down to move, Enter to choose a reason
 # Said when a page of reasons appears; { $name } is the page's question
 # from Telegram, or "Reasons".
-report-reasons-page = { $name }, { $count } reasons
+report-reasons-page = { $count ->
+    [one] { $name }, { $count } reason
+   *[other] { $name }, { $count } reasons
+}
 report-comment-too-long = The comment is { $over } characters over the { $max } allowed.
 # Said when the page changes: { $heading } is the dialog's heading (the
 # reason chosen so far), { $page } what the page asks for.

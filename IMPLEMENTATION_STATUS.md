@@ -59,8 +59,9 @@ ADRs); divergences are listed at the bottom.
 | Telegram application links: `@username`, ID mentions, `t.me`/`telegram.me`/`telegram.dog`, and `tg:` public-chat, message, and invite links stay in-app; private invites show accessible information plus Join/Request to join, linked messages receive a focused history slice, and unsupported Telegram deep-link types are announced without opening a browser | Implemented + live invite/link/Orca pass required | `tg-core/src/{links,session}.rs`, `tg-summary`, `tg-gtk/src/chat_view.rs` |
 | No message box in a chat that refuses messages (read-only channel, muted group, restricted user, left/banned), with the reason spoken | Done | `tg-core/src/permissions.rs`, `tg-gtk/src/chat_view.rs` |
 | Blocking a person: Block/Unblock on the private chat row and in the chat profile, a confirmation in both directions, `chat.block_list` + `updateChatBlockList` in the store, and a blocked conversation that offers the unblock where its message box was | Implemented + open-chat Orca pass required | `tg-core/src/{block,types,store,reducer,actions,permissions}.rs`, `session/`, `tg-summary`, `tg-gtk/src/{chat_list,chat_profile,chat_view}.rs` |
-| Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, language, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
+| Settings — profile, notifications per scope (incl. pinned), privacy rules **with per-person exceptions**, two-step verification, blocked users, storage & network, auto-download, folders, sticker sets, auto-delete timer, devices + idle TTL, connected websites, proxies | Done | `tg-core/src/account.rs`, `tg-gtk/src/settings/` |
 | Local preferences (sound cues, verbosity tier, theme, text size, send key, read-on-scroll, split view, application-wide audio devices), persisted | Done | `tg-core/src/settings.rs`, `tg-gtk/src/prefs.rs` |
+| Interface language: every sentence from Project Fluent catalogs (English, complete Turkish), Settings > Language under each language's own name, the system locale until a choice is made, English fallback for anything missing, applied by Restart now; Telegram told the same language through TDLib | Implemented + Turkish Orca pass required | `tg-i18n`, `tg-gtk/src/settings/language.rs`, `tg-gtk/src/restart.rs`, `tg-core/src/reducer.rs` |
 | Split view: the conversation in a window of its own, Tab confined to it, Escape closes it and returns to the chat list | Implemented + Orca pass required | `tg-core/src/interaction.rs`, `tg-gtk/src/app.rs`, `settings/local.rs` |
 | A call runs beside the app: separate window, Escape returns to Lingram, Ctrl+Shift+C returns to the call, and no second call can be started while one runs | Implemented + Orca pass required | `tg-core/src/call.rs`, `tg-gtk/src/calls.rs`, `group_calls.rs`, `chat_view.rs` |
 | Application-wide microphone and speaker: one Settings choice applied to calls, voice-message playback and recording, media windows and sound cues | Implemented + device-switch Orca pass required | `tg-gtk/src/audio.rs`, `settings/audio.rs`, `voice.rs`, `sounds.rs`, `media.rs`, `call_native.rs` |
@@ -2583,6 +2584,61 @@ a control that already existed at one point and was bypassed at a sibling.
        the prefix from the same facts as "From you:"); the bubble's clock,
        "edited" and ticks are in the message's. Nothing is shown that is not
        said.
+125. **Wording is a catalog, and one language holds for the whole run.**
+     *Divergence from Unigram.* Unigram reads its strings from TDLib's
+     language packs (`LocaleService.GetString` → `getLanguagePackString`,
+     localization target `unigram`) with `Strings.resw` behind them. Those
+     packs are the official apps' string tables, keyed by their own
+     identifiers and fetched per account at run time; none of this client's
+     sentences — its narration, its key descriptions, its announcements — are
+     in them, and a third-party client cannot add any. So the wording lives
+     in `crates/tg-i18n/locales/<code>/*.ftl` (Project Fluent), compiled into
+     the binary, and code asks for it with `t!("id", name = value)`.
+     - **TDLib is still told the language.** `send_language_options` sets
+       `localization_target` (`unigram`), `language_pack_id` (the interface
+       language) and a `language_pack_database_path` shared by every
+       account, before `setTdlibParameters`. TDLib puts `lang_pack` and
+       `lang_code` into `initConnection` only once a target is set
+       (`MtprotoHeader.cpp`), so before this the server never learned the
+       user's language: bots, country names, emoji keyword search and
+       Telegram's service texts now follow it. The old Data and storage >
+       Language row set `language_pack_id` alone, which TDLib refused with
+       "Option localization_target needs to be set first"; it is gone.
+     - **Which language.** `tg_i18n::resolve`: the choice saved in
+       `settings.json` (`language`) if it still ships, else the system's
+       locale names in gettext order (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
+       `LANG`, matched on the language alone), else English. An explicit
+       choice is also written to `LANGUAGE` before GTK starts, so GTK's and
+       libadwaita's own words agree with the window. The accessibility
+       fixture is English unless `LINGRAM_LANGUAGE` names another.
+     - **A change applies at the next start**, by design: the interface is
+       built once, and re-labelling every widget in place would be a
+       registration in every builder for the sake of a setting changed once.
+       A half-translated window is worse for a screen-reader user than a
+       restart. Settings > Language says the language that waits, and offers
+       Restart now: the shell's own close path, a normal quit, then `exec` of
+       the same program once every account and thread has shut down
+       (`restart.rs`). It refuses while a call window is open, and says why.
+     - **English is the fallback at every step**: an unknown code, a message
+       the active catalog lacks, or one it cannot format (a variable the
+       caller did not give) all yield the English sentence.
+     - **The catalogs are tested against the code.** `tg-i18n`'s tests find
+       every `t!` call in the workspace and check that the message exists,
+       that every language translates every message and formats it cleanly,
+       that no translation reads a variable the call does not pass, and that
+       no message is unused. Identifiers are therefore always literals.
+     - **The tree is the same in every language.** `scripts/check-atspi.sh`
+       runs the fixture twice: in English, asserting every name as before,
+       and with `LINGRAM_LANGUAGE=tr`, asserting the same bounds (every
+       focusable named, no stray expandable) and that no name a real builder
+       gives is still English. Both runs walk the same roles in the same
+       order; only the words differ.
+     - **Sentences, not fragments.** Turkish word order and suffixes differ
+       from English, so a sentence is one message with variables, plurals are
+       the catalog's selectors, and translated text is never case-folded or
+       sliced (Turkish `I`/`İ`; a month name cut at three bytes). In Turkish
+       a name never takes a case ending, because the ending follows vowels
+       the catalog cannot know: "{ $name } adlı kişiyi engelle".
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

@@ -318,9 +318,9 @@ mod tests {
         assert_eq!(blocked(1), "1 person");
         assert_eq!(blocked(4), "4 people");
         with_language("tr", || {
-            assert_eq!(blocked(0), "Kimse engellenmedi");
-            assert_eq!(blocked(1), "1 kişi");
-            assert_eq!(blocked(4), "4 kişi");
+            assert_eq!(blocked(0), "Engellenen kimse yok");
+            assert_eq!(blocked(1), "1 kullanıcı");
+            assert_eq!(blocked(4), "4 kullanıcı");
             assert_eq!(
                 t!(
                     "settings-privacy-never-allow-row",
