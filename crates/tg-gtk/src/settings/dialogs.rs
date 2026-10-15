@@ -11,6 +11,7 @@ use adw::prelude::*;
 use glib::clone;
 use tg_core::account::ProxyKind;
 use tg_core::types::{ChatId, ChatListKey, UserId};
+use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use super::Ctx;
@@ -75,13 +76,13 @@ fn pick(
         checks.borrow_mut().push((id, check));
     }
     if checks.borrow().is_empty() {
-        content.append(&gtk::Label::new(Some("Nothing to choose from")));
+        content.append(&gtk::Label::new(Some(&t!("settings-pick-nothing"))));
     }
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let save = gtk::Button::with_label("Save");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let save = gtk::Button::with_label(&t!("common-save"));
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
@@ -136,11 +137,12 @@ fn pick(
 /// people would write their removal.
 pub(super) fn pick_users(
     ctx: &Rc<Ctx>,
-    title: &'static str,
+    title: &str,
     selected: Vec<UserId>,
     on_save: impl Fn(Vec<UserId>) + 'static,
 ) {
     let ctx = Rc::clone(ctx);
+    let title = title.to_owned();
     glib::spawn_future_local(async move {
         let contacts = match ctx.session.contacts().await {
             Ok(contacts) => contacts,
@@ -148,7 +150,7 @@ pub(super) fn pick_users(
                 tracing::warn!(%error, "contacts read failed; exception editor not opened");
                 ctx.announcer.announce(
                     crate::announcer::Class::Urgent,
-                    "Could not read your contacts, so the exceptions were left as they are",
+                    &t!("settings-privacy-contacts-unreadable"),
                 );
                 return;
             }
@@ -163,14 +165,14 @@ pub(super) fn pick_users(
             };
             let name = user.map(|user| user.full_name()).unwrap_or_default();
             let name = if name.trim().is_empty() {
-                format!("User {id}")
+                t!("settings-user-fallback-name", id = id.to_string())
             } else {
                 name
             };
             entries.push((id, name));
         }
         let previous = selected.clone();
-        pick(&ctx, title, entries, selected, move |ticked| {
+        pick(&ctx, &title, entries, selected, move |ticked| {
             on_save(tg_core::account::apply_exception_edit(
                 &previous, &offered, &ticked,
             ));
@@ -179,11 +181,7 @@ pub(super) fn pick_users(
 }
 
 /// Picks chats from the top of the main list.
-pub(super) fn pick_chats(
-    ctx: &Rc<Ctx>,
-    title: &'static str,
-    on_save: impl Fn(Vec<ChatId>) + 'static,
-) {
+pub(super) fn pick_chats(ctx: &Rc<Ctx>, title: &str, on_save: impl Fn(Vec<ChatId>) + 'static) {
     let ids = ctx
         .session
         .store
@@ -193,7 +191,7 @@ pub(super) fn pick_chats(
         .filter_map(|id| ctx.session.store.chat(id))
         .map(|chat| {
             let title = if chat.title.trim().is_empty() {
-                format!("Chat {}", chat.id)
+                t!("settings-chat-fallback-name", id = chat.id.to_string())
             } else {
                 chat.title.clone()
             };
@@ -206,14 +204,14 @@ pub(super) fn pick_chats(
 /// Sets, changes or removes two-step verification. Leaving the new password
 /// empty removes it, which is how every Telegram client spells "turn it off".
 pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, "Two-step verification");
+    let (window, content) = shell(ctx, &t!("settings-two-step-title"));
     window.set_default_height(360);
 
     let explain = gtk::Label::builder()
         .label(if has_password {
-            "Enter your current password to change or remove it. Leave the new password empty to turn two-step verification off."
+            t!("settings-two-step-explain-change")
         } else {
-            "A password is asked for in addition to the login code when you sign in on a new device."
+            t!("settings-two-step-explain-new")
         })
         .wrap(true)
         .xalign(0.0)
@@ -221,26 +219,34 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     content.append(&explain);
 
     let old = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    old.update_property(&[gtk::accessible::Property::Label("Current password")]);
+    old.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-two-step-current"
+    ))]);
     let new = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    new.update_property(&[gtk::accessible::Property::Label("New password")]);
+    new.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-two-step-new"
+    ))]);
     let confirm = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    confirm.update_property(&[gtk::accessible::Property::Label("Repeat the new password")]);
+    confirm.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-two-step-repeat"
+    ))]);
     let hint = gtk::Entry::new();
-    hint.update_property(&[gtk::accessible::Property::Label("Hint")]);
+    hint.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-two-step-hint"
+    ))]);
     let email = gtk::Entry::new();
-    email.update_property(&[gtk::accessible::Property::Label(
-        "Recovery email address, optional",
-    )]);
+    email.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-two-step-email-optional"
+    ))]);
 
     let grid = gtk::Box::new(gtk::Orientation::Vertical, 6);
     if has_password {
-        grid.append(&labelled("Current password", &old));
+        grid.append(&labelled(&t!("settings-two-step-current"), &old));
     }
-    grid.append(&labelled("New password", &new));
-    grid.append(&labelled("Repeat the new password", &confirm));
-    grid.append(&labelled("Hint", &hint));
-    grid.append(&labelled("Recovery email address", &email));
+    grid.append(&labelled(&t!("settings-two-step-new"), &new));
+    grid.append(&labelled(&t!("settings-two-step-repeat"), &confirm));
+    grid.append(&labelled(&t!("settings-two-step-hint"), &hint));
+    grid.append(&labelled(&t!("settings-two-step-email"), &email));
     content.append(&grid);
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
@@ -249,8 +255,8 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let save = gtk::Button::with_label("Save");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let save = gtk::Button::with_label(&t!("common-save"));
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
@@ -282,11 +288,10 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
             let new_password = Zeroizing::new(new.text().to_string());
             let repeated = Zeroizing::new(confirm.text().to_string());
             if *new_password != *repeated {
-                status.set_label("The two new passwords do not match");
-                ctx.announcer.announce(
-                    crate::announcer::Class::Urgent,
-                    "The two new passwords do not match",
-                );
+                let mismatch = t!("settings-two-step-mismatch");
+                status.set_label(&mismatch);
+                ctx.announcer
+                    .announce(crate::announcer::Class::Urgent, &mismatch);
                 return;
             }
             let old_password = Zeroizing::new(old.text().to_string());
@@ -309,17 +314,17 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
                     Ok(_) => {
                         ctx.announcer.announce(
                             crate::announcer::Class::Info,
-                            if removing {
-                                "Two-step verification turned off"
+                            &if removing {
+                                t!("settings-two-step-turned-off")
                             } else {
-                                "Two-step verification updated"
+                                t!("settings-two-step-updated")
                             },
                         );
                         window.close();
                         on_done();
                     }
                     Err(e) => {
-                        let message = format!("That did not work: {e}");
+                        let message = t!("common-error-detail", error = e.to_string());
                         status.set_label(&message);
                         ctx.announcer
                             .announce(crate::announcer::Class::Urgent, &message);
@@ -339,29 +344,37 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
 
 /// Adds a proxy.
 pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, "Add a proxy");
+    let (window, content) = shell(ctx, &t!("settings-proxy-title"));
     window.set_default_height(380);
 
     let server = gtk::Entry::new();
-    server.update_property(&[gtk::accessible::Property::Label("Server")]);
+    server.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-proxy-server"
+    ))]);
     let port = gtk::Entry::new();
-    port.update_property(&[gtk::accessible::Property::Label("Port")]);
+    port.update_property(&[gtk::accessible::Property::Label(&t!("settings-proxy-port"))]);
     let kinds = gtk::StringList::new(&["SOCKS5", "HTTP", "MTProto"]);
     let kind = gtk::DropDown::builder().model(&kinds).build();
-    kind.update_property(&[gtk::accessible::Property::Label("Type")]);
+    kind.update_property(&[gtk::accessible::Property::Label(&t!("settings-proxy-type"))]);
     let username = gtk::Entry::new();
-    username.update_property(&[gtk::accessible::Property::Label("Username, optional")]);
+    username.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-proxy-username-optional"
+    ))]);
     let password = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    password.update_property(&[gtk::accessible::Property::Label("Password, optional")]);
+    password.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-proxy-password-optional"
+    ))]);
     let secret = gtk::Entry::new();
-    secret.update_property(&[gtk::accessible::Property::Label("MTProto secret")]);
+    secret.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-proxy-secret"
+    ))]);
 
-    content.append(&labelled("Server", &server));
-    content.append(&labelled("Port", &port));
-    content.append(&labelled("Type", &kind));
-    content.append(&labelled("Username", &username));
-    content.append(&labelled("Password", &password));
-    content.append(&labelled("MTProto secret", &secret));
+    content.append(&labelled(&t!("settings-proxy-server"), &server));
+    content.append(&labelled(&t!("settings-proxy-port"), &port));
+    content.append(&labelled(&t!("settings-proxy-type"), &kind));
+    content.append(&labelled(&t!("settings-proxy-username"), &username));
+    content.append(&labelled(&t!("settings-proxy-password"), &password));
+    content.append(&labelled(&t!("settings-proxy-secret"), &secret));
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
     status.set_accessible_role(gtk::AccessibleRole::Status);
@@ -369,8 +382,8 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let save = gtk::Button::with_label("Add and use");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let save = gtk::Button::with_label(&t!("settings-proxy-add-and-use"));
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
@@ -403,11 +416,11 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
         move |_| {
             let host = server.text().trim().to_owned();
             let Ok(port_number) = port.text().trim().parse::<i64>() else {
-                status.set_label("The port must be a number");
+                status.set_label(&t!("settings-proxy-port-not-number"));
                 return;
             };
             if host.is_empty() {
-                status.set_label("A server address is required");
+                status.set_label(&t!("settings-proxy-server-required"));
                 return;
             }
             let proxy_kind = match kind.selected() {
@@ -433,12 +446,12 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
                 {
                     Ok(()) => {
                         ctx.announcer
-                            .announce(crate::announcer::Class::Info, "Proxy added and in use");
+                            .announce(crate::announcer::Class::Info, &t!("settings-proxy-added"));
                         window.close();
                         on_done();
                     }
                     Err(e) => {
-                        let message = format!("That did not work: {e}");
+                        let message = t!("common-error-detail", error = e.to_string());
                         status.set_label(&message);
                         ctx.announcer
                             .announce(crate::announcer::Class::Urgent, &message);
@@ -454,12 +467,14 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 
 /// Creates a chat folder from a name and a set of chats.
 pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, "New folder");
+    let (window, content) = shell(ctx, &t!("settings-folder-new-title"));
     window.set_default_height(220);
 
     let name = gtk::Entry::new();
-    name.update_property(&[gtk::accessible::Property::Label("Folder name")]);
-    content.append(&labelled("Folder name", &name));
+    name.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-folder-name"
+    ))]);
+    content.append(&labelled(&t!("settings-folder-name"), &name));
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
     status.set_accessible_role(gtk::AccessibleRole::Status);
@@ -467,8 +482,8 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let next = gtk::Button::with_label("Choose chats");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let next = gtk::Button::with_label(&t!("settings-folder-choose-chats"));
     next.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&next);
@@ -491,17 +506,17 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
         move |_| {
             let title = name.text().trim().to_owned();
             if title.is_empty() {
-                status.set_label("A name is required");
+                status.set_label(&t!("settings-folder-name-required"));
                 return;
             }
             window.close();
             let ctx2 = Rc::clone(&ctx);
             let on_done = Rc::clone(&on_done);
-            pick_chats(&ctx, "Chats in this folder", move |chat_ids| {
+            pick_chats(&ctx, &t!("settings-folder-chats-title"), move |chat_ids| {
                 if chat_ids.is_empty() {
                     ctx2.announcer.announce(
                         crate::announcer::Class::Info,
-                        "A folder needs at least one chat",
+                        &t!("settings-folder-needs-chat"),
                     );
                     return;
                 }
@@ -511,13 +526,15 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
                 glib::spawn_future_local(async move {
                     match ctx3.session.create_chat_folder(&title, chat_ids).await {
                         Ok(()) => {
-                            ctx3.announcer
-                                .announce(crate::announcer::Class::Info, "Folder created");
+                            ctx3.announcer.announce(
+                                crate::announcer::Class::Info,
+                                &t!("settings-folder-created"),
+                            );
                             on_done();
                         }
                         Err(e) => ctx3.announcer.announce(
                             crate::announcer::Class::Urgent,
-                            &format!("That did not work: {e}"),
+                            &t!("common-error-detail", error = e.to_string()),
                         ),
                     }
                 });

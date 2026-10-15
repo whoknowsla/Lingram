@@ -30,6 +30,7 @@ use tg_core::playback::{playback_command, step_volume, PlaybackCommand, Playback
 use tg_core::settings::{nearest_playback_speed, step_playback_speed, PLAYBACK_SPEEDS};
 use tg_core::types::{ChatPhoto, FileId, FileRef, MediaKind, Message};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::audio::Audio;
@@ -111,7 +112,7 @@ pub fn open(
 ) {
     let announcer = &env.announcer;
     let Some((kind, file)) = message.content.media() else {
-        announcer.announce(Class::Info, "This message has nothing to open");
+        announcer.announce(Class::Info, &t!("media-nothing-to-open"));
         return;
     };
     let file_id = file.id;
@@ -125,7 +126,7 @@ pub fn open(
         let Some(pending) = pending_downloads.begin(file_id) else {
             announcer.announce(
                 Class::Info,
-                &format!("{} download is already in progress", noun_capitalized(kind)),
+                &t!("media-download-in-progress", kind = kind_key(kind)),
             );
             return;
         };
@@ -135,7 +136,7 @@ pub fn open(
     };
 
     if needs_download {
-        announcer.announce(Class::Info, &format!("Downloading {}", noun(kind)));
+        announcer.announce(Class::Info, &t!("media-downloading", kind = kind_key(kind)));
     }
 
     let session = Arc::clone(session);
@@ -151,13 +152,16 @@ pub fn open(
                 tracing::warn!(error = %e, "media download failed");
                 announcer.announce(
                     Class::Urgent,
-                    &format!("Could not download the {}", noun(kind)),
+                    &t!("media-download-failed", kind = kind_key(kind)),
                 );
                 return;
             }
         };
         let Some(path) = file.ready_path() else {
-            announcer.announce(Class::Urgent, &format!("The {} is unavailable", noun(kind)));
+            announcer.announce(
+                Class::Urgent,
+                &t!("media-unavailable", kind = kind_key(kind)),
+            );
             return;
         };
 
@@ -167,7 +171,7 @@ pub fn open(
             session.open_message_content(chat_id, message_id);
         }
         if needs_download {
-            announcer.announce(Class::Info, &format!("{} ready", noun_capitalized(kind)));
+            announcer.announce(Class::Info, &t!("media-ready", kind = kind_key(kind)));
         }
 
         match kind {
@@ -197,7 +201,7 @@ pub fn open_profile_photo(
     title: &str,
     photo: &ChatPhoto,
 ) {
-    let viewer_title = format!("Profile picture, {title}");
+    let viewer_title = t!("media-profile-picture-title", title = title);
     let (window, content) = shell(parent, announcer, &viewer_title);
 
     let picture = gtk::Picture::new();
@@ -207,9 +211,7 @@ pub fn open_profile_photo(
     picture.set_focusable(true);
     picture.update_property(&[
         gtk::accessible::Property::Label(&viewer_title),
-        gtk::accessible::Property::Description(
-            "A preview is shown immediately while the full picture downloads",
-        ),
+        gtk::accessible::Property::Description(&t!("media-profile-picture-description")),
     ]);
     content.append(&picture);
 
@@ -222,16 +224,16 @@ pub fn open_profile_photo(
     content.append(&status);
 
     let progress = gtk::ProgressBar::builder().show_text(true).build();
-    progress.update_property(&[gtk::accessible::Property::Label(
-        "Full profile picture download",
-    )]);
+    progress.update_property(&[gtk::accessible::Property::Label(&t!(
+        "media-profile-picture-progress"
+    ))]);
     progress.set_visible(false);
     content.append(&progress);
 
-    let action = gtk::Button::with_label("Cancel profile picture download");
-    action.update_property(&[gtk::accessible::Property::Description(
-        "Cancels the full-resolution download; the preview remains available",
-    )]);
+    let action = gtk::Button::with_label(&t!("media-profile-picture-cancel"));
+    action.update_property(&[gtk::accessible::Property::Description(&t!(
+        "media-profile-picture-cancel-description"
+    ))]);
     action.set_visible(false);
     content.append(&action);
 
@@ -263,10 +265,9 @@ pub fn open_profile_photo(
     if !state.full_ready.get() {
         start_profile_thumbnail_download(&state);
         start_profile_full_download(&state, 16);
-        state.announcer.announce(
-            Class::Info,
-            "Profile picture preview opened; downloading the full picture",
-        );
+        state
+            .announcer
+            .announce(Class::Info, &t!("media-profile-picture-opened"));
     }
 
     {
@@ -328,11 +329,13 @@ fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
             state.picture.set_paintable(Some(&texture));
             state
                 .status
-                .set_label("Showing a low-resolution preview; downloading full picture");
+                .set_label(&t!("media-profile-picture-low-resolution"));
             return;
         }
     }
-    state.status.set_label("Downloading profile picture…");
+    state
+        .status
+        .set_label(&t!("media-profile-picture-downloading"));
 }
 
 fn start_profile_thumbnail_download(state: &Rc<ProfilePhotoViewer>) {
@@ -370,18 +373,17 @@ fn start_profile_full_download(state: &Rc<ProfilePhotoViewer>, priority: i64) {
     state.progress.set_fraction(0.0);
     state
         .progress
-        .set_text(Some("Downloading full profile picture"));
+        .set_text(Some(&t!("media-profile-picture-downloading-full")));
     state.progress.set_visible(true);
-    state.action.set_label("Cancel profile picture download");
+    let cancel = t!("media-profile-picture-cancel");
+    state.action.set_label(&cancel);
     state
         .action
-        .update_property(&[gtk::accessible::Property::Label(
-            "Cancel profile picture download",
-        )]);
+        .update_property(&[gtk::accessible::Property::Label(&cancel)]);
     state.action.set_visible(true);
     state
         .status
-        .set_label("Downloading the full-resolution profile picture…");
+        .set_label(&t!("media-profile-picture-downloading-full-resolution"));
 
     abort_profile_file_task(state);
     let mut events = state.session.subscribe(EventFilter::File(state.big.id));
@@ -421,12 +423,12 @@ fn start_profile_full_download(state: &Rc<ProfilePhotoViewer>, priority: i64) {
             Ok(file) => match ready_existing_path(&file) {
                 Some(path) => finish_profile_full_download(&state, path),
                 None => {
-                    fail_profile_full_download(&state, "The full profile picture is unavailable")
+                    fail_profile_full_download(&state, &t!("media-profile-picture-unavailable"))
                 }
             },
             Err(error) => {
                 tracing::warn!(%error, "profile picture download failed");
-                fail_profile_full_download(&state, "Could not download the full profile picture");
+                fail_profile_full_download(&state, &t!("media-profile-picture-download-failed"));
             }
         }
     });
@@ -437,15 +439,15 @@ fn update_profile_download_progress(state: &Rc<ProfilePhotoViewer>, file: &FileR
     if total > 0 {
         let fraction = (file.downloaded_size.max(0) as f64 / total as f64).clamp(0.0, 1.0);
         state.progress.set_fraction(fraction);
-        state.progress.set_text(Some(&format!(
-            "Downloading full profile picture, {:.0}%",
-            fraction * 100.0
+        state.progress.set_text(Some(&t!(
+            "media-profile-picture-downloading-percent",
+            percent = tg_i18n::fixed(fraction * 100.0, 0)
         )));
     } else {
         state.progress.pulse();
         state
             .progress
-            .set_text(Some("Downloading full profile picture"));
+            .set_text(Some(&t!("media-profile-picture-downloading-full")));
     }
 }
 
@@ -457,18 +459,17 @@ fn finish_profile_full_download(state: &Rc<ProfilePhotoViewer>, path: &str) {
     abort_profile_file_task(state);
     state
         .announcer
-        .announce(Class::Info, "Full profile picture ready");
+        .announce(Class::Info, &t!("media-profile-picture-ready"));
 }
 
 fn fail_profile_full_download(state: &Rc<ProfilePhotoViewer>, message: &str) {
     state.downloading.set(false);
     state.progress.set_visible(false);
-    state.action.set_label("Download full profile picture");
+    let download = t!("media-profile-picture-download");
+    state.action.set_label(&download);
     state
         .action
-        .update_property(&[gtk::accessible::Property::Label(
-            "Download full profile picture",
-        )]);
+        .update_property(&[gtk::accessible::Property::Label(&download)]);
     state.action.set_visible(true);
     state.status.set_label(message);
     abort_profile_file_task(state);
@@ -480,43 +481,41 @@ fn cancel_profile_full_download(state: &Rc<ProfilePhotoViewer>) {
     state.downloading.set(false);
     state.session.cancel_file_download(state.big.id);
     state.progress.set_visible(false);
-    state.action.set_label("Download full profile picture");
+    let download = t!("media-profile-picture-download");
+    state.action.set_label(&download);
     state
         .action
-        .update_property(&[gtk::accessible::Property::Label(
-            "Download full profile picture",
-        )]);
+        .update_property(&[gtk::accessible::Property::Label(&download)]);
     state.action.set_visible(true);
     state
         .status
-        .set_label("Full picture download cancelled; preview remains available");
+        .set_label(&t!("media-profile-picture-cancelled-status"));
     abort_profile_file_task(state);
     state
         .announcer
-        .announce(Class::Info, "Profile picture download cancelled");
+        .announce(Class::Info, &t!("media-profile-picture-cancelled"));
 }
 
 fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: bool) {
     if !picture_within_limits(path) {
-        state.status.set_label(TOO_LARGE_PROFILE_PICTURE);
-        state
-            .announcer
-            .announce(Class::Urgent, TOO_LARGE_PROFILE_PICTURE);
+        let too_large = t!("media-profile-picture-too-large");
+        state.status.set_label(&too_large);
+        state.announcer.announce(Class::Urgent, &too_large);
         return;
     }
     state.picture.set_filename(Some(path));
     state.full_ready.set(full);
     state
         .picture
-        .update_property(&[gtk::accessible::Property::Description(if full {
-            "Full-resolution profile picture"
+        .update_property(&[gtk::accessible::Property::Description(&if full {
+            t!("media-profile-picture-full")
         } else {
-            "Small profile picture preview; full resolution is downloading"
+            t!("media-profile-picture-small-description")
         })]);
-    state.status.set_label(if full {
-        "Full-resolution profile picture"
+    state.status.set_label(&if full {
+        t!("media-profile-picture-full")
     } else {
-        "Showing the small profile picture; downloading full picture"
+        t!("media-profile-picture-small-status")
     });
 }
 
@@ -561,7 +560,10 @@ pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Ann
                     Some(&tg_summary::open_risky_file_question(&name, risk)),
                     Some(&tg_summary::open_risky_file_detail(risk)),
                 );
-                dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
+                dialog.add_responses(&[
+                    ("cancel", t!("common-cancel").as_str()),
+                    ("open", t!("common-open").as_str()),
+                ]);
                 // Cancel is the default and the close response: the user got
                 // here expecting a document to be read to them.
                 dialog.set_default_response(Some("cancel"));
@@ -570,7 +572,7 @@ pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Ann
                 if dialog.choose_future(Some(&parent)).await == "open" {
                     launch_file(&path, &announcer);
                 } else {
-                    announcer.announce(Class::Info, "Not opened");
+                    announcer.announce(Class::Info, &t!("media-not-opened"));
                 }
             });
         }
@@ -602,13 +604,10 @@ fn resolved_type_risk(path: &str) -> Option<tg_core::launch::FileRisk> {
 fn launch_file(path: &str, announcer: &Announcer) {
     let uri = gio::File::for_path(path).uri();
     match gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
-        Ok(()) => announcer.announce(Class::Info, "Opened in your default application"),
+        Ok(()) => announcer.announce(Class::Info, &t!("media-opened-externally")),
         Err(e) => {
             tracing::warn!(error = %e, "launching the default application failed");
-            announcer.announce(
-                Class::Urgent,
-                "No application on this system can open that file",
-            );
+            announcer.announce(Class::Urgent, &t!("media-no-application"));
         }
     }
 }
@@ -635,17 +634,17 @@ pub fn save(
                 tracing::warn!(error = %e, "download before save failed");
                 announcer.announce(
                     Class::Urgent,
-                    &format!("Could not download the {}", noun(kind)),
+                    &t!("media-download-failed", kind = kind_key(kind)),
                 );
                 return;
             }
         };
         let Some(source) = file.ready_path().map(str::to_owned) else {
-            announcer.announce(Class::Urgent, "The file is unavailable");
+            announcer.announce(Class::Urgent, &t!("media-file-unavailable"));
             return;
         };
         let dialog = gtk::FileDialog::builder()
-            .title("Save as")
+            .title(t!("media-save-as"))
             .initial_name(&suggested)
             .modal(true)
             .build();
@@ -653,7 +652,7 @@ pub fn save(
             return; // cancelled
         };
         let Some(destination) = destination.path() else {
-            announcer.announce(Class::Urgent, "That location cannot be written to");
+            announcer.announce(Class::Urgent, &t!("media-location-not-writable"));
             return;
         };
         match std::fs::copy(&source, &destination) {
@@ -661,38 +660,33 @@ pub fn save(
             // folder off the dialog they just confirmed; here the
             // announcement is the only account of where the file went, and
             // the proposed name came from the sender.
-            Ok(_) => {
-                announcer.announce(Class::Info, &format!("Saved as {}", destination.display()))
-            }
+            Ok(_) => announcer.announce(
+                Class::Info,
+                &t!("media-saved-as", path = destination.display().to_string()),
+            ),
             Err(e) => {
                 tracing::warn!(error = %e, "saving media failed");
-                announcer.announce(Class::Urgent, &format!("Could not save the file: {e}"));
+                announcer.announce(
+                    Class::Urgent,
+                    &t!("media-save-failed", error = e.to_string()),
+                );
             }
         }
     });
 }
 
-fn noun(kind: MediaKind) -> &'static str {
+/// The kind of media as the catalog's selectors name it: each download
+/// sentence is written whole for every kind, because the noun's case and
+/// position differ between languages.
+fn kind_key(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Photo => "photo",
         MediaKind::Video => "video",
-        MediaKind::Animation => "GIF",
+        MediaKind::Animation => "gif",
         MediaKind::Audio => "music",
-        MediaKind::Voice => "voice message",
-        MediaKind::VideoNote => "round message",
+        MediaKind::Voice => "voice",
+        MediaKind::VideoNote => "round",
         MediaKind::Document => "document",
-    }
-}
-
-fn noun_capitalized(kind: MediaKind) -> &'static str {
-    match kind {
-        MediaKind::Photo => "Photo",
-        MediaKind::Video => "Video",
-        MediaKind::Animation => "GIF",
-        MediaKind::Audio => "Music",
-        MediaKind::Voice => "Voice message",
-        MediaKind::VideoNote => "Round message",
-        MediaKind::Document => "Document",
     }
 }
 
@@ -746,8 +740,6 @@ fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Wind
     (window, content)
 }
 
-const TOO_LARGE_PROFILE_PICTURE: &str = "This profile picture is too large to show safely";
-
 /// Whether the picture at `path` may be decoded in this process: its header
 /// is read and measured first (`tg_core::image`), because the decoder
 /// allocates for whatever pixel count the header claims and the process it
@@ -774,10 +766,7 @@ fn present_photo(
         // Refused rather than risked; the file stays reachable through the
         // desktop's own viewer, a separate process, behind the same checks
         // every downloaded file gets.
-        announcer.announce(
-            Class::Urgent,
-            "This picture is too large or unusual to show here. Opening it in your image viewer instead.",
-        );
+        announcer.announce(Class::Urgent, &t!("media-picture-too-large"));
         open_externally(Some(parent), path, announcer);
         return;
     }
@@ -1039,7 +1028,10 @@ impl VideoPlayer {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
                 if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
-                    inner.core.announcer.announce(Class::Info, "Finished");
+                    inner
+                        .core
+                        .announcer
+                        .announce(Class::Info, &t!("media-finished"));
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -1104,7 +1096,10 @@ impl VideoPlayer {
             let weak = Rc::downgrade(&self.inner);
             media.connect_ended_notify(move |_| {
                 if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
-                    inner.core.announcer.announce(Class::Info, "Finished");
+                    inner
+                        .core
+                        .announcer
+                        .announce(Class::Info, &t!("media-finished"));
                     VideoPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -1131,10 +1126,10 @@ impl VideoPlayer {
 
     fn fallback_from_mpv(&self, error: String) {
         tracing::warn!(error = %error, "libmpv video playback failed; trying GStreamer");
-        self.inner.core.announcer.announce(
-            Class::Info,
-            "libmpv could not play this video; trying GStreamer",
-        );
+        self.inner
+            .core
+            .announcer
+            .announce(Class::Info, &t!("media-mpv-video-failed"));
         if let Some(VideoBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
             player.stop();
         }
@@ -1204,12 +1199,8 @@ fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) 
                 // Installer details are deliberately not spoken: they are
                 // backend identifiers, not useful codec names. Their presence
                 // is the structured proof that this is a package problem.
-                let count = info.missing_elements_installer_details().len();
-                let details = if count <= 1 {
-                    vec!["a required decoder".to_owned()]
-                } else {
-                    vec![format!("{count} required decoders")]
-                };
+                let count = info.missing_elements_installer_details().len().max(1);
+                let details = vec![t!("media-missing-decoders", count = count)];
                 GstreamerProbe::MissingPlugins(details)
             }
             _ => GstreamerProbe::Unknown,
@@ -1251,14 +1242,14 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
     content.append(&stack);
     let player = VideoPlayer::new(&stack, env, path);
 
-    let play = player_play_button(" video");
+    let play = player_play_button(PlayerKind::Video);
     content.append(&play);
 
-    let scale = player_position_scale("Video position", &tg_summary::player_keys(false));
+    let scale = player_position_scale(&t!("media-video-position"), &tg_summary::player_keys(false));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
-        .label("Loading…")
+        .label(t!("common-loading"))
         .xalign(0.0)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
@@ -1267,9 +1258,9 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
 
     {
         let play = play.clone();
-        player.connect_state(move |state| update_play_button(&play, state, " video"));
+        player.connect_state(move |state| update_play_button(&play, state, PlayerKind::Video));
     }
-    update_play_button(&play, player.state(), " video");
+    update_play_button(&play, player.state(), PlayerKind::Video);
     play.connect_clicked(glib::clone!(
         #[strong]
         player,
@@ -1319,11 +1310,7 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
                 syncing.set(true);
                 scale.set_value(position.clamp(0.0, duration.max(0.0)));
                 syncing.set(false);
-                elapsed.set_label(&format!(
-                    "{} of {}",
-                    tg_summary::format_duration(position as i64),
-                    tg_summary::format_duration(duration as i64)
-                ));
+                elapsed.set_label(&elapsed_label(position, duration));
                 glib::ControlFlow::Continue
             }
         ),
@@ -1533,7 +1520,10 @@ impl AudioPlayer {
             let weak = Rc::downgrade(&self.inner);
             player.connect_finished(move || {
                 if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
-                    inner.core.announcer.announce(Class::Info, "Finished");
+                    inner
+                        .core
+                        .announcer
+                        .announce(Class::Info, &t!("media-finished"));
                     AudioPlayer { inner }.set_state(PlayerState::Idle);
                 }
             });
@@ -1579,10 +1569,10 @@ impl AudioPlayer {
 
     fn fallback_from_mpv(&self, error: String) {
         tracing::warn!(error = %error, "libmpv audio playback failed; trying GStreamer");
-        self.inner.core.announcer.announce(
-            Class::Info,
-            "libmpv could not play this audio; trying GStreamer",
-        );
+        self.inner
+            .core
+            .announcer
+            .announce(Class::Info, &t!("media-mpv-audio-failed"));
         if let Some(AudioBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
             player.stop();
         }
@@ -1605,10 +1595,7 @@ impl AudioPlayer {
 fn announce_mpv_fallback_once(announcer: &Announcer) {
     static ANNOUNCED: AtomicBool = AtomicBool::new(false);
     if !ANNOUNCED.swap(true, Ordering::AcqRel) {
-        announcer.announce(
-            Class::Info,
-            "libmpv is unavailable; using GStreamer for media playback",
-        );
+        announcer.announce(Class::Info, &t!("media-mpv-unavailable"));
     }
 }
 
@@ -1637,16 +1624,16 @@ fn present_audio(
 
     let player = AudioPlayer::new(env, path, rate, prefer_mpv);
 
-    let play = player_play_button(" audio");
+    let play = player_play_button(PlayerKind::Audio);
     content.append(&play);
 
     // A slider is the one control a screen reader already knows how to
     // announce and drive: Left/Right seek, and its value reads as a position.
-    let scale = player_position_scale("Audio position", &tg_summary::player_keys(true));
+    let scale = player_position_scale(&t!("media-audio-position"), &tg_summary::player_keys(true));
     content.append(&scale);
 
     let elapsed = gtk::Label::builder()
-        .label("Loading…")
+        .label(t!("common-loading"))
         .xalign(0.0)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
@@ -1665,10 +1652,10 @@ fn present_audio(
     {
         let play = play.clone();
         player.connect_state(move |state| {
-            update_play_button(&play, state, " audio");
+            update_play_button(&play, state, PlayerKind::Audio);
         });
     }
-    update_play_button(&play, player.state(), " audio");
+    update_play_button(&play, player.state(), PlayerKind::Audio);
 
     play.connect_clicked(glib::clone!(
         #[strong]
@@ -1742,17 +1729,16 @@ fn present_audio(
                 if duration > 0.0 && !announced_duration.replace(true) {
                     announcer.announce(
                         Class::Info,
-                        &format!("Playing, {}", tg_summary::format_duration(duration as i64)),
+                        &t!(
+                            "media-playing-duration",
+                            duration = tg_summary::format_duration(duration as i64)
+                        ),
                     );
                 }
                 syncing.set(true);
                 scale.set_value(position);
                 syncing.set(false);
-                elapsed.set_label(&format!(
-                    "{} of {}",
-                    tg_summary::format_duration(position as i64),
-                    tg_summary::format_duration(duration as i64)
-                ));
+                elapsed.set_label(&elapsed_label(position, duration));
                 glib::ControlFlow::Continue
             }
         ),
@@ -1888,13 +1874,40 @@ fn announce_volume(announcer: &Announcer, volume: f64) {
     announcer.announce(Class::Navigation, &tg_summary::volume_announcement(volume));
 }
 
-fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {
-    let action = match state {
-        PlayerState::Playing => "Pause",
-        PlayerState::Paused => "Play",
-        PlayerState::Idle => "Finished",
-    };
-    let accessible = format!("{action}{noun}");
+/// Which window a play button belongs to; its name says what it plays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlayerKind {
+    Video,
+    Audio,
+}
+
+/// "3:05 of 4:10" under the position slider.
+fn elapsed_label(position: f64, duration: f64) -> String {
+    t!(
+        "media-elapsed",
+        position = tg_summary::format_duration(position as i64),
+        duration = tg_summary::format_duration(duration as i64)
+    )
+}
+
+/// The word painted on a play button, and its full accessible name.
+fn play_button_text(state: PlayerState, kind: PlayerKind) -> (String, String) {
+    match (state, kind) {
+        (PlayerState::Playing, PlayerKind::Video) => (t!("media-pause"), t!("media-pause-video")),
+        (PlayerState::Playing, PlayerKind::Audio) => (t!("media-pause"), t!("media-pause-audio")),
+        (PlayerState::Paused, PlayerKind::Video) => (t!("media-play"), t!("media-play-video")),
+        (PlayerState::Paused, PlayerKind::Audio) => (t!("media-play"), t!("media-play-audio")),
+        (PlayerState::Idle, PlayerKind::Video) => {
+            (t!("media-finished"), t!("media-finished-video"))
+        }
+        (PlayerState::Idle, PlayerKind::Audio) => {
+            (t!("media-finished"), t!("media-finished-audio"))
+        }
+    }
+}
+
+fn update_play_button(button: &gtk::Button, state: PlayerState, kind: PlayerKind) {
+    let (action, accessible) = play_button_text(state, kind);
     let icon = match state {
         PlayerState::Playing => "media-playback-pause-symbolic",
         PlayerState::Paused | PlayerState::Idle => "media-playback-start-symbolic",
@@ -1904,7 +1917,7 @@ fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {
     let mut child = button.child().and_then(|visual| visual.first_child());
     while let Some(widget) = child {
         if let Some(label) = widget.downcast_ref::<gtk::Label>() {
-            label.set_label(action);
+            label.set_label(&action);
         } else if let Some(image) = widget.downcast_ref::<gtk::Image>() {
             image.set_icon_name(crate::style::icon_name(&[icon]));
         }
@@ -1913,7 +1926,7 @@ fn update_play_button(button: &gtk::Button, state: PlayerState, noun: &str) {
     button.update_property(&[gtk::accessible::Property::Label(&accessible)]);
 }
 
-fn player_play_button(noun: &str) -> gtk::Button {
+fn player_play_button(kind: PlayerKind) -> gtk::Button {
     // Decoration all the way down: the button's name is set explicitly.
     let visual = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1924,16 +1937,16 @@ fn player_play_button(noun: &str) -> gtk::Button {
     if let Some(image) = crate::style::decorative_icon(&["media-playback-pause-symbolic"], 16) {
         visual.append(&image);
     }
-    visual.append(&crate::style::visual_label("Pause", &[]));
+    visual.append(&crate::style::visual_label(&t!("media-pause"), &[]));
     let button = gtk::Button::builder()
         .child(&visual)
         .halign(gtk::Align::Center)
         .css_classes(["pill", "suggested-action"])
         .build();
-    update_play_button(&button, PlayerState::Playing, noun);
+    update_play_button(&button, PlayerState::Playing, kind);
     // Only the audio window has a speed control.
     button.update_property(&[gtk::accessible::Property::Description(
-        &tg_summary::player_button_description(noun != " video"),
+        &tg_summary::player_button_description(kind == PlayerKind::Audio),
     )]);
     button
 }
@@ -1951,7 +1964,7 @@ fn player_position_scale(label: &str, description: &str) -> gtk::Scale {
 
 fn playback_speed_control(rate: f64) -> (gtk::Box, gtk::DropDown) {
     let label = gtk::Label::builder()
-        .label("Playback speed")
+        .label(t!("media-playback-speed"))
         .xalign(0.0)
         .build();
     let options: Vec<String> = PLAYBACK_SPEEDS
@@ -1987,21 +2000,20 @@ pub(crate) fn accessibility_fixture() -> gtk::Box {
         .accessible_role(gtk::AccessibleRole::Heading)
         .build();
     fixture.append(&heading);
-    fixture.append(&player_play_button(" video"));
+    fixture.append(&player_play_button(PlayerKind::Video));
     fixture.append(&player_position_scale(
-        "Video position",
+        &t!("media-video-position"),
         "Left and Right seek five seconds; Space plays or pauses; Escape closes the player",
     ));
-    fixture.append(&player_play_button(" audio"));
+    fixture.append(&player_play_button(PlayerKind::Audio));
     fixture.append(&player_position_scale(
-        "Audio position",
+        &t!("media-audio-position"),
         "Left and Right seek; Space plays or pauses; Escape closes the player",
     ));
     fixture.append(&playback_speed_control(1.0).0);
-    let external = gtk::Button::with_label("Open in your media player");
-    external.update_property(&[gtk::accessible::Property::Label(
-        "Open in your media player",
-    )]);
+    let open_external = t!("media-open-externally");
+    let external = gtk::Button::with_label(&open_external);
+    external.update_property(&[gtk::accessible::Property::Label(&open_external)]);
     fixture.append(&external);
     fixture
 }
@@ -2018,13 +2030,12 @@ pub fn speed_index(rate: f64) -> u32 {
 /// "Open in your media player" — always present, because neither optional
 /// libmpv nor the installed GStreamer plugin set guarantees every codec.
 fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> gtk::Button {
+    let label = t!("media-open-externally");
     let button = gtk::Button::builder()
-        .label("Open in your media player")
+        .label(label.as_str())
         .halign(gtk::Align::Start)
         .build();
-    button.update_property(&[gtk::accessible::Property::Label(
-        "Open in your media player",
-    )]);
+    button.update_property(&[gtk::accessible::Property::Label(&label)]);
     let path = path.to_owned();
     let announcer = announcer.clone();
     let window = window.clone();
@@ -2042,16 +2053,16 @@ pub(crate) fn playback_failure_message(error: &str, missing_plugins: &[String]) 
         || error.contains("missing a plug-in")
         || error.contains("No suitable plugins found")
     {
+        // GStreamer's own descriptions of what is missing are its data, and
+        // a list of them is joined as a list.
         let detail = if missing_plugins.is_empty() {
-            "an audio or video decoder".to_owned()
+            t!("media-missing-decoder-unknown")
         } else {
             missing_plugins.join(", ")
         };
-        return format!(
-            "This file needs {detail}, which GStreamer does not have. Install the GStreamer libav codec package: gst-libav on Arch, or gstreamer1.0-libav on Debian and Ubuntu. Opening it in your media player instead."
-        );
+        return t!("media-missing-plugins", detail = detail);
     }
-    "This app cannot play that file. Opening it in your media player instead.".to_owned()
+    t!("media-cannot-play")
 }
 
 #[cfg(test)]
@@ -2107,5 +2118,83 @@ mod tests {
         let message = playback_failure_message("The file is corrupt at gstdecodebin.c:719", &[]);
         assert!(!message.contains("gstdecodebin"));
         assert!(message.contains("cannot play"));
+    }
+
+    #[test]
+    fn download_sentences_name_each_kind_whole() {
+        use super::kind_key;
+        use tg_i18n::t;
+        assert_eq!(
+            t!(
+                "media-download-in-progress",
+                kind = kind_key(MediaKind::Animation)
+            ),
+            "GIF download is already in progress"
+        );
+        assert_eq!(
+            t!("media-downloading", kind = kind_key(MediaKind::VideoNote)),
+            "Downloading round message"
+        );
+        assert_eq!(
+            t!("media-download-failed", kind = kind_key(MediaKind::Voice)),
+            "Could not download the voice message"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                t!("media-downloading", kind = kind_key(MediaKind::Voice)),
+                "Sesli mesaj indiriliyor"
+            );
+            assert_eq!(
+                t!("media-unavailable", kind = kind_key(MediaKind::Document)),
+                "Belge kullanılamıyor"
+            );
+            assert_eq!(
+                t!("media-ready", kind = kind_key(MediaKind::VideoNote)),
+                "Görüntülü mesaj hazır"
+            );
+        });
+    }
+
+    #[test]
+    fn play_button_says_what_it_plays() {
+        use super::{play_button_text, PlayerKind};
+        use crate::voice::PlayerState;
+        // The English names the old "{action}{noun}" produced, word for word.
+        assert_eq!(
+            play_button_text(PlayerState::Playing, PlayerKind::Video),
+            ("Pause".to_owned(), "Pause video".to_owned())
+        );
+        assert_eq!(
+            play_button_text(PlayerState::Idle, PlayerKind::Audio),
+            ("Finished".to_owned(), "Finished audio".to_owned())
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                play_button_text(PlayerState::Paused, PlayerKind::Video),
+                ("Oynat".to_owned(), "Videoyu oynat".to_owned())
+            );
+            assert_eq!(
+                play_button_text(PlayerState::Idle, PlayerKind::Audio),
+                ("Bitti".to_owned(), "Ses bitti".to_owned())
+            );
+        });
+    }
+
+    #[test]
+    fn missing_decoders_are_counted_in_turkish() {
+        use super::elapsed_label;
+        use tg_i18n::t;
+        assert_eq!(elapsed_label(65.0, 250.0), "1:05 of 4:10");
+        tg_i18n::with_language("tr", || {
+            let one = t!("media-missing-decoders", count = 1);
+            assert_eq!(one, "gerekli bir kod çözücü");
+            let message = playback_failure_message("", &[t!("media-missing-decoders", count = 3)]);
+            assert!(
+                message.contains("eksik olan: 3 gerekli kod çözücü."),
+                "{message}"
+            );
+            assert!(message.contains("gst-libav"));
+            assert_eq!(elapsed_label(65.0, 250.0), "1:05 / 4:10");
+        });
     }
 }

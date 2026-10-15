@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::account::{BlockedSender, PrivacyRule, PrivacySetting};
+use tg_i18n::t;
 
 use super::dialogs;
 use super::{button_row, category, on_open, run, Ctx, DynamicRows};
@@ -14,8 +15,8 @@ use crate::announcer::Class;
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "privacy-and-security",
-        "Privacy and security",
-        "Who can see you, exceptions, two-step verification, blocked people",
+        &t!("settings-privacy-title"),
+        &t!("settings-privacy-subtitle"),
     )
     .with_icon(&["channel-secure-symbolic", "security-high-symbolic"], 3);
 
@@ -24,7 +25,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let mut combos = Vec::new();
     for setting in PrivacySetting::ALL {
         let (combo_row, combo) =
-            super::choice_row(&setting.label(), "Who can see this", &labels, 0);
+            super::choice_row(&setting.label(), &t!("settings-privacy-who"), &labels, 0);
         row.add_row(combo_row.widget());
         combo.connect_selected_notify(clone!(
             #[strong]
@@ -40,7 +41,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 };
                 let ctx2 = Rc::clone(&ctx);
                 let combo_row = combo_row.clone();
-                run(&ctx, "Privacy updated", async move {
+                run(&ctx, t!("settings-privacy-updated"), async move {
                     // Read first: the per-person exceptions another device set
                     // must survive a change to the broad answer.
                     // A failed read writes nothing: a default written back
@@ -59,14 +60,20 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
         // Exceptions live one row below the answer they modify.
         let (always_row, always) = button_row(
-            &format!("{} — always allow", setting.label()),
-            "People who can see it whatever the answer above says",
-            "Choose…",
+            &t!(
+                "settings-privacy-always-allow-row",
+                setting = setting.label()
+            ),
+            &t!("settings-privacy-always-allow-subtitle"),
+            &t!("settings-privacy-choose"),
         );
         let (never_row, never) = button_row(
-            &format!("{} — never allow", setting.label()),
-            "People who can never see it",
-            "Choose…",
+            &t!(
+                "settings-privacy-never-allow-row",
+                setting = setting.label()
+            ),
+            &t!("settings-privacy-never-allow-subtitle"),
+            &t!("settings-privacy-choose"),
         );
         row.add_row(&always_row);
         row.add_row(&never_row);
@@ -87,7 +94,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 tracing::warn!(%error, "privacy rules read failed; not editing");
                                 ctx.announcer.announce(
                                     Class::Urgent,
-                                    "Could not read this setting, so the exceptions were left as they are",
+                                    &t!("settings-privacy-setting-unreadable"),
                                 );
                                 return;
                             }
@@ -97,9 +104,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         } else {
                             rules.restricted_users.clone()
                         };
-                        let title = if allow { "Always allow" } else { "Never allow" };
+                        let title = if allow {
+                            t!("settings-privacy-always-allow")
+                        } else {
+                            t!("settings-privacy-never-allow")
+                        };
                         let ctx2 = Rc::clone(&ctx);
-                        dialogs::pick_users(&ctx, title, selected, move |chosen| {
+                        dialogs::pick_users(&ctx, &title, selected, move |chosen| {
                             let ctx3 = Rc::clone(&ctx2);
                             let mut rules = rules.clone();
                             if allow {
@@ -108,13 +119,18 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 rules.restricted_users = chosen;
                             }
                             let combo_row = combo_row.clone();
-                            run(&ctx2, "Exceptions updated", async move {
-                                let result = ctx3.session.set_privacy_rules(setting, &rules).await;
-                                if result.is_ok() {
-                                    combo_row.set_subtitle(&rules.describe());
-                                }
-                                result
-                            });
+                            run(
+                                &ctx2,
+                                t!("settings-privacy-exceptions-updated"),
+                                async move {
+                                    let result =
+                                        ctx3.session.set_privacy_rules(setting, &rules).await;
+                                    if result.is_ok() {
+                                        combo_row.set_subtitle(&rules.describe());
+                                    }
+                                    result
+                                },
+                            );
                         });
                     });
                 }
@@ -127,16 +143,22 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     // Read from the session rather than remembered: the answer is settled
     // asynchronously during bootstrap, and a machine whose password store is
     // unlocked later gives a different one.
-    let storage_row = super::action_row("Messages stored on this device", "Checking…");
+    let storage_row = super::action_row(
+        &t!("settings-privacy-storage"),
+        &t!("settings-privacy-checking"),
+    );
     row.add_row(&storage_row);
 
     // -- Two-step verification --------------------------------------------
-    let (password_row, password_button) =
-        button_row("Two-step verification", "Reading…", "Change…");
+    let (password_row, password_button) = button_row(
+        &t!("settings-two-step-title"),
+        &t!("common-reading"),
+        &t!("settings-privacy-change"),
+    );
     row.add_row(&password_row);
 
     // -- Blocked people ----------------------------------------------------
-    let blocked_header = super::action_row("Blocked people", "Reading…");
+    let blocked_header = super::action_row(&t!("settings-privacy-blocked"), &t!("common-reading"));
     row.add_row(&blocked_header);
     let blocked_rows = Rc::new(DynamicRows::default());
 
@@ -186,11 +208,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     return;
                 };
                 blocked_rows.clear(&row);
-                blocked_header.set_subtitle(&match senders.len() {
-                    0 => "Nobody is blocked".to_owned(),
-                    1 => "1 person".to_owned(),
-                    n => format!("{n} people"),
-                });
+                blocked_header
+                    .set_subtitle(&t!("settings-privacy-blocked-count", count = senders.len()));
                 for sender in senders {
                     let entry = blocked_row(&ctx_blocked, &row, &blocked_header, &sender).await;
                     blocked_rows.add(&row, &entry);
@@ -244,15 +263,29 @@ async fn blocked_row(
             .store
             .user(sender.user_id)
             .map(|u| u.full_name())
-            .unwrap_or_else(|| format!("User {}", sender.user_id))
+            .unwrap_or_else(|| {
+                t!(
+                    "settings-user-fallback-name",
+                    id = sender.user_id.to_string()
+                )
+            })
     } else {
         ctx.session
             .get_chat(sender.chat_id)
             .await
             .map(|c| c.title)
-            .unwrap_or_else(|_| format!("Chat {}", sender.chat_id))
+            .unwrap_or_else(|_| {
+                t!(
+                    "settings-chat-fallback-name",
+                    id = sender.chat_id.to_string()
+                )
+            })
     };
-    let (row, button) = button_row(&name, "Blocked", "Unblock");
+    let (row, button) = button_row(
+        &name,
+        &t!("settings-privacy-blocked-row"),
+        &t!("settings-privacy-unblock"),
+    );
     let sender = sender.clone();
     let category = category.clone();
     let landing: gtk::Widget = landing.clone().upcast();
@@ -266,10 +299,35 @@ async fn blocked_row(
                 &ctx,
                 &category,
                 Some(landing.clone()),
-                "Unblocked",
+                t!("settings-privacy-unblocked"),
                 async move { ctx2.session.unblock_sender(&sender).await },
             );
         }
     ));
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use tg_i18n::{t, with_language};
+
+    #[test]
+    fn blocked_count_and_exception_rows_read_in_both_languages() {
+        let blocked = |count: usize| t!("settings-privacy-blocked-count", count = count);
+        assert_eq!(blocked(0), "Nobody is blocked");
+        assert_eq!(blocked(1), "1 person");
+        assert_eq!(blocked(4), "4 people");
+        with_language("tr", || {
+            assert_eq!(blocked(0), "Kimse engellenmedi");
+            assert_eq!(blocked(1), "1 kişi");
+            assert_eq!(blocked(4), "4 kişi");
+            assert_eq!(
+                t!(
+                    "settings-privacy-never-allow-row",
+                    setting = tg_core::account::PrivacySetting::Calls.label()
+                ),
+                "Aramalar — hiçbir zaman izin verme"
+            );
+        });
+    }
 }

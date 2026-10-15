@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use tg_core::shortcuts::{Capture, CaptureStep, Category as ShortcutCategory, Command, Keymap};
+use tg_i18n::t;
 
 use super::{category, Category};
 use crate::announcer::{Announcer, Class};
@@ -45,8 +46,8 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
     let env = &Rc::new(env.clone());
     let page = category(
         "keyboard-shortcuts",
-        "Keyboard shortcuts",
-        "Change the keys for search, attaching, message actions and calls",
+        &t!("settings-shortcuts-title"),
+        &t!("settings-shortcuts-subtitle"),
     )
     .with_icon(&["input-keyboard-symbolic"], 1);
 
@@ -55,11 +56,8 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
         .css_classes(["boxed-list"])
         .build();
     categories.update_property(&[
-        gtk::accessible::Property::Label("Shortcut categories"),
-        gtk::accessible::Property::Description(
-            "Up and Down move between categories, Enter opens one, Tab reaches Reset all \
-             shortcuts",
-        ),
+        gtk::accessible::Property::Label(&t!("settings-shortcuts-categories-label")),
+        gtk::accessible::Property::Description(&t!("settings-shortcuts-categories-description")),
     ]);
     focus::ignore_horizontal_arrows(&categories);
 
@@ -67,9 +65,9 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
     let mut command_rows = Vec::new();
     for shortcut_category in ShortcutCategory::ALL {
         let row = append_narration_row(&categories, "");
-        row.update_property(&[gtk::accessible::Property::Description(
-            "Enter opens this category",
-        )]);
+        row.update_property(&[gtk::accessible::Property::Description(&t!(
+            "settings-category-row-description"
+        ))]);
         let (sub_page, rows) = category_page(env, shortcut_category);
         view.add(&sub_page);
         // Back from a category lands on the row it was opened from.
@@ -93,13 +91,13 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
     }
 
     let reset_all = gtk::Button::builder()
-        .label("Reset all shortcuts")
+        .label(t!("settings-shortcuts-reset-all"))
         .halign(gtk::Align::Start)
         .margin_top(12)
         .build();
-    reset_all.update_property(&[gtk::accessible::Property::Description(
-        "Puts every keyboard shortcut back to its default",
-    )]);
+    reset_all.update_property(&[gtk::accessible::Property::Description(&t!(
+        "settings-shortcuts-reset-all-description"
+    ))]);
     reset_all.add_css_class("destructive-action");
     reset_all.connect_clicked({
         let env = Rc::clone(env);
@@ -146,14 +144,21 @@ pub(super) fn page_tag(shortcut_category: ShortcutCategory) -> String {
     format!("shortcuts-{}", shortcut_category.id())
 }
 
+/// The title of a category's page: "General shortcuts".
+fn category_title(shortcut_category: ShortcutCategory) -> String {
+    t!(
+        "settings-shortcuts-category-title",
+        category = tg_summary::shortcut_category_label(shortcut_category)
+    )
+}
+
 /// One category's page: its shortcuts, one row each. Enter on a row opens the
 /// editor.
 fn category_page(
     env: &Rc<Env>,
     shortcut_category: ShortcutCategory,
 ) -> (adw::NavigationPage, Vec<Rc<CommandRow>>) {
-    let name = tg_summary::shortcut_category_label(shortcut_category);
-    let title = format!("{name} shortcuts");
+    let title = category_title(shortcut_category);
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -161,10 +166,7 @@ fn category_page(
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label(&title),
-        gtk::accessible::Property::Description(
-            "Up and Down move between shortcuts, Enter changes the focused one, Escape goes \
-             back",
-        ),
+        gtk::accessible::Property::Description(&t!("settings-shortcuts-list-description")),
     ]);
     focus::ignore_horizontal_arrows(&list);
 
@@ -173,9 +175,9 @@ fn category_page(
         .into_iter()
         .map(|command| {
             let row = append_labelled_row(&list, "", "", true);
-            row.update_property(&[gtk::accessible::Property::Description(
-                "Enter changes this shortcut",
-            )]);
+            row.update_property(&[gtk::accessible::Property::Description(&t!(
+                "settings-shortcuts-row-description"
+            ))]);
             Rc::new(CommandRow { command, row })
         })
         .collect();
@@ -220,10 +222,10 @@ fn category_page(
 
 fn describe_command_row(keymap: &Keymap, command_row: &CommandRow) {
     let command = command_row.command;
-    let visible = format!(
-        "{}: {}",
-        tg_summary::shortcut_command_label(command),
-        tg_summary::shortcut_row_value(keymap, command)
+    let visible = t!(
+        "settings-shortcuts-row",
+        command = tg_summary::shortcut_command_label(command),
+        chord = tg_summary::shortcut_row_value(keymap, command)
     );
     let narration = tg_summary::shortcut_row_label(keymap, command);
     set_row_text(&command_row.row, &visible, &narration);
@@ -252,7 +254,7 @@ fn reset_everything(env: &Rc<Env>) {
             &env.window,
             &tg_summary::shortcuts_reset_all_heading(),
             &tg_summary::shortcuts_reset_all_body(),
-            "Reset",
+            &t!("settings-shortcuts-reset"),
         )
         .await;
         if !confirmed {
@@ -271,7 +273,10 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
     let window = gtk::Window::builder()
         .transient_for(&env.window)
         .modal(true)
-        .title(format!("New shortcut for {label}"))
+        .title(t!(
+            "settings-shortcuts-editor-title",
+            command = label.as_str()
+        ))
         .default_width(420)
         .resizable(false)
         .build();
@@ -284,9 +289,9 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
         .accessible_role(gtk::AccessibleRole::Heading)
         .build();
     let current = gtk::Label::builder()
-        .label(format!(
-            "Current shortcut: {}",
-            tg_summary::shortcut_row_value(&env.prefs.keymap(), command)
+        .label(t!(
+            "settings-shortcuts-current",
+            chord = tg_summary::shortcut_row_value(&env.prefs.keymap(), command)
         ))
         .xalign(0.0)
         .wrap(true)
@@ -294,7 +299,7 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
     // Not a Status node on purpose: the chord is announced once, and a live
     // region changing with it would say it a second time.
     let held = gtk::Label::builder()
-        .label("Press the new shortcut")
+        .label(t!("settings-shortcuts-press"))
         .xalign(0.0)
         .wrap(true)
         .css_classes(["title-2"])
@@ -306,9 +311,9 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
     // For a pointer. None of them takes focus: every key in this window is
     // the editor's, and a focused button would take Enter and Space from it.
     let buttons = crate::widgets::button_row();
-    let cancel = pointer_button("Cancel");
-    let restore = pointer_button("Restore default");
-    let save = pointer_button("Save");
+    let cancel = pointer_button(&t!("common-cancel"));
+    let restore = pointer_button(&t!("settings-shortcuts-restore-default"));
+    let save = pointer_button(&t!("common-save"));
     save.set_sensitive(false);
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
@@ -333,9 +338,9 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
                 CaptureStep::Ignore => {}
                 CaptureStep::Hold(chord) => {
                     let keymap = env.prefs.keymap();
-                    held.set_label(&format!(
-                        "New shortcut: {}. Enter saves it.",
-                        tg_summary::chord_visible(&chord)
+                    held.set_label(&t!(
+                        "settings-shortcuts-held",
+                        chord = tg_summary::chord_visible(&chord)
                     ));
                     save.set_sensitive(true);
                     env.announcer.announce(
@@ -455,4 +460,28 @@ fn pointer_button(label: &str) -> gtk::Button {
 fn finish(window: &gtk::Window, command_row: &CommandRow) {
     window.close();
     command_row.row.grab_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_i18n::with_language;
+
+    #[test]
+    fn category_pages_are_titled_in_both_languages() {
+        assert_eq!(
+            category_title(ShortcutCategory::History),
+            "Message history shortcuts"
+        );
+        with_language("tr", || {
+            assert_eq!(
+                category_title(ShortcutCategory::History),
+                "Kısayollar: Mesaj geçmişi"
+            );
+            assert_eq!(
+                t!("settings-shortcuts-editor-title", command = "Yanıtla"),
+                "Kısayolu değiştir: Yanıtla"
+            );
+        });
+    }
 }

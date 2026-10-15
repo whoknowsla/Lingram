@@ -18,6 +18,7 @@ use tg_core::settings::DevicePreference;
 use tg_core::shortcuts::{Chord, Command, Keymap};
 use tg_core::types::{Call, CallDiscardReason, CallId, CallState, Chat, UserId};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::busy::BusyBroadcast;
@@ -322,10 +323,10 @@ impl Coordinator {
         self.poll_native();
         self.notify_busy();
         self.ensure_window(user_id, is_video);
-        self.set_status(if is_video {
-            "Starting video call"
+        self.set_status(&if is_video {
+            t!("calls-starting-video")
         } else {
-            "Starting voice call"
+            t!("calls-starting-voice")
         });
         self.show_outgoing_controls();
 
@@ -357,12 +358,12 @@ impl Coordinator {
                 }
                 Ok(_) => {
                     if let Some(coordinator) = weak.upgrade() {
-                        coordinator.fail("Telegram did not return a call identifier");
+                        coordinator.fail(&t!("calls-no-call-identifier"));
                     }
                 }
                 Err(error) => {
                     if let Some(coordinator) = weak.upgrade() {
-                        coordinator.fail(&format!("The call could not be started: {error}"));
+                        coordinator.fail(&t!("calls-start-failed", error = error.to_string()));
                     }
                 }
             }
@@ -454,10 +455,14 @@ impl Coordinator {
         // where the status line changing is nothing the user can hear.
         if answer {
             self.accept();
-            self.inner.announcer.announce(Class::Info, "Accepting call");
+            self.inner
+                .announcer
+                .announce(Class::Info, &t!("calls-accepting"));
         } else {
             self.decline();
-            self.inner.announcer.announce(Class::Info, "Call declined");
+            self.inner
+                .announcer
+                .announce(Class::Info, &t!("calls-declined"));
         }
         true
     }
@@ -549,30 +554,24 @@ impl Coordinator {
             } => {
                 if call.is_outgoing {
                     self.show_outgoing_controls();
-                    self.set_status(if *is_received {
-                        "Ringing"
+                    self.set_status(&if *is_received {
+                        t!("calls-ringing")
                     } else if *is_created {
-                        "Waiting for the other person"
+                        t!("calls-waiting")
                     } else {
-                        "Requesting call"
+                        t!("calls-requesting")
                     });
                     self.inner.sounds.play(CallEffect::Ringback);
                 } else {
                     self.show_incoming_controls();
-                    self.set_status(if call.is_video {
-                        "Incoming video call"
+                    let incoming = if call.is_video {
+                        t!("calls-incoming-video")
                     } else {
-                        "Incoming voice call"
-                    });
+                        t!("calls-incoming-voice")
+                    };
+                    self.set_status(&incoming);
                     self.inner.sounds.play(CallEffect::Incoming);
-                    self.inner.announcer.announce(
-                        Class::Urgent,
-                        if call.is_video {
-                            "Incoming video call"
-                        } else {
-                            "Incoming voice call"
-                        },
-                    );
+                    self.inner.announcer.announce(Class::Urgent, &incoming);
                     // Presenting a separate transient application window is
                     // GTK's foreground request. On Wayland the compositor has
                     // the final say about focus stealing.
@@ -585,26 +584,26 @@ impl Coordinator {
             CallState::ExchangingKeys => {
                 self.inner.sounds.play(CallEffect::Connecting);
                 self.show_outgoing_controls();
-                self.set_status("Exchanging encryption keys");
+                self.set_status(&t!("calls-exchanging-keys"));
             }
             CallState::Ready { emojis, .. } => {
                 self.show_active_controls();
-                self.set_status("Connecting");
+                self.set_status(&t!("calls-connecting"));
                 self.show_encryption(emojis);
                 self.inner.sounds.play(CallEffect::Connecting);
                 self.start_media(&call);
             }
-            CallState::HangingUp => self.set_status("Ending call"),
+            CallState::HangingUp => self.set_status(&t!("calls-ending")),
             CallState::Discarded { reason } => self.finish(*reason),
             CallState::Error { message, .. } => {
                 let message = if message.is_empty() {
-                    "The call failed".to_owned()
+                    t!("calls-failed")
                 } else {
-                    format!("The call failed: {message}")
+                    t!("calls-failed-detail", message = message.as_str())
                 };
                 self.fail(&message);
             }
-            CallState::Unsupported(_) => self.fail("This call state is not supported"),
+            CallState::Unsupported(_) => self.fail(&t!("calls-state-unsupported")),
         }
     }
 
@@ -647,7 +646,7 @@ impl Coordinator {
             }
             Err(error) => {
                 drop(active_ref);
-                self.fail(&format!("Call media could not start: {error}"));
+                self.fail(&t!("calls-media-start-failed", error = error.to_string()));
                 return;
             }
         }
@@ -731,22 +730,23 @@ impl Coordinator {
                     });
                 }
                 NativeEvent::Connection(ConnectionState::Connecting) => {
-                    self.set_status("Connecting");
+                    self.set_status(&t!("calls-connecting"));
                 }
                 NativeEvent::Connection(ConnectionState::Connected) => {
                     self.inner.sounds.stop();
                     if let Some(active) = self.inner.active.borrow_mut().as_mut() {
                         active.connected_at.get_or_insert_with(Instant::now);
                     }
-                    self.set_status("Call connected");
-                    self.inner.announcer.announce(Class::Info, "Call connected");
+                    let connected = t!("calls-connected");
+                    self.set_status(&connected);
+                    self.inner.announcer.announce(Class::Info, &connected);
                 }
                 NativeEvent::Connection(ConnectionState::Failed) => {
-                    self.fail("The call connection failed");
+                    self.fail(&t!("calls-connection-failed"));
                     self.discard(true);
                 }
                 NativeEvent::Connection(ConnectionState::Closed) => {
-                    self.set_status("Call ended");
+                    self.set_status(&t!("calls-ended"));
                 }
                 NativeEvent::RemoteMedia(change) => self.remote_media_changed(change),
                 // The engine's own answer about this call's outgoing media.
@@ -801,7 +801,7 @@ impl Coordinator {
                 | NativeEvent::PresentationPayload { .. }
                 | NativeEvent::PresentationStarted => {}
                 NativeEvent::Error(error) => {
-                    self.fail(&format!("Call media failed: {error}"));
+                    self.fail(&t!("calls-media-failed", error = error.to_string()));
                     self.discard(true);
                 }
             }
@@ -912,8 +912,8 @@ impl Coordinator {
 
     fn ensure_window(self: &Rc<Self>, user_id: UserId, is_video: bool) {
         if self.inner.window.borrow().is_none() {
-            let title =
-                user_name(&self.inner.session, user_id).unwrap_or_else(|| "Telegram user".into());
+            let title = user_name(&self.inner.session, user_id)
+                .unwrap_or_else(|| t!("calls-telegram-user"));
             let inventory = self
                 .inner
                 .native
@@ -955,7 +955,7 @@ impl Coordinator {
             }
         };
         self.inner.sounds.stop();
-        self.set_status("Accepting call");
+        self.set_status(&t!("calls-accepting"));
         // Accept and Decline are about to be hidden, and one of them is where
         // the call window put focus when it rang. Left there, focus would sit
         // on nothing; Mute is the first control of the call that follows.
@@ -979,7 +979,7 @@ impl Coordinator {
         glib::spawn_future_local(async move {
             if let Err(error) = session.accept_call(call_id, &protocol).await {
                 if let Some(coordinator) = weak.upgrade() {
-                    coordinator.fail(&format!("The call could not be accepted: {error}"));
+                    coordinator.fail(&t!("calls-accept-failed", error = error.to_string()));
                 }
             }
         });
@@ -1015,10 +1015,10 @@ impl Coordinator {
                     .borrow_mut()
                     .insert(active.user_id);
             }
-            self.set_status("Canceling call");
+            self.set_status(&t!("calls-canceling"));
             return;
         }
-        self.set_status("Ending call");
+        self.set_status(&t!("calls-ending"));
         let session = Arc::clone(&self.inner.session);
         glib::spawn_future_local(async move {
             if let Err(error) = session
@@ -1060,12 +1060,16 @@ impl Coordinator {
     /// Puts the engine's answer on the button and says it.
     fn show_mute_state(&self, muted: bool) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
-            window.mute.set_label(if muted { "Unmute" } else { "Mute" });
+            window.mute.set_label(&if muted {
+                t!("calls-unmute")
+            } else {
+                t!("calls-mute")
+            });
             window.mute.update_property(&[
-                gtk::accessible::Property::Label(if muted {
-                    "Unmute microphone"
+                gtk::accessible::Property::Label(&if muted {
+                    t!("calls-unmute-microphone")
                 } else {
-                    "Mute microphone"
+                    t!("calls-mute-microphone")
                 }),
                 gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
                     &self.inner.prefs.keymap(),
@@ -1074,11 +1078,11 @@ impl Coordinator {
             ]);
         }
         let message = if muted {
-            "Microphone muted"
+            t!("calls-microphone-muted")
         } else {
-            "Microphone unmuted"
+            t!("calls-microphone-unmuted")
         };
-        self.inner.announcer.announce(Class::Info, message);
+        self.inner.announcer.announce(Class::Info, &message);
     }
 
     /// Asks the engine to turn the camera on or off. Nothing on screen moves
@@ -1114,21 +1118,25 @@ impl Coordinator {
     fn show_camera_state(&self, enabled: bool) {
         if let Some(window) = self.inner.window.borrow().as_ref() {
             let label = if enabled {
-                "Turn camera off"
+                t!("calls-camera-turn-off")
             } else {
-                "Turn camera on"
+                t!("calls-camera-turn-on")
             };
             // The accessible name was set explicitly when the button was
             // built, so it overrides the visible label and has to move too.
-            window.camera.set_label(label);
+            window.camera.set_label(&label);
             window
                 .camera
-                .update_property(&[gtk::accessible::Property::Label(label)]);
+                .update_property(&[gtk::accessible::Property::Label(&label)]);
             window.local_video.set_visible(enabled);
         }
         self.inner.announcer.announce(
             Class::Info,
-            if enabled { "Camera on" } else { "Camera off" },
+            &if enabled {
+                t!("calls-camera-on")
+            } else {
+                t!("calls-camera-off")
+            },
         );
     }
 
@@ -1146,7 +1154,7 @@ impl Coordinator {
         drop(active_ref);
         self.inner
             .announcer
-            .announce(Class::Info, "Call device changed");
+            .announce(Class::Info, &t!("calls-device-changed"));
     }
 
     fn finish(self: &Rc<Self>, reason: CallDiscardReason) {
@@ -1171,13 +1179,13 @@ impl Coordinator {
             )
         {
             self.inner.sounds.play(CallEffect::Busy);
-            self.set_status("Call declined");
+            self.set_status(&t!("calls-declined"));
         } else {
             self.inner.sounds.play(CallEffect::End);
-            self.set_status(if matches!(reason, CallDiscardReason::Missed) {
-                "Missed call"
+            self.set_status(&if matches!(reason, CallDiscardReason::Missed) {
+                t!("calls-missed")
             } else {
-                "Call ended"
+                t!("calls-ended")
             });
         }
         self.mark_terminal_and_close();
@@ -1348,7 +1356,7 @@ impl CallWindow {
         // top-level window that Alt+Tab reaches like any other.
         let window = adw::ApplicationWindow::builder()
             .application(application)
-            .title(format!("Call with {title}"))
+            .title(t!("calls-window-title", name = title))
             .default_width(if is_video { 760 } else { 420 })
             .default_height(if is_video { 600 } else { 380 })
             .build();
@@ -1360,11 +1368,11 @@ impl CallWindow {
             .build();
         person.set_accessible_role(gtk::AccessibleRole::Heading);
         let call_type = gtk::Label::builder()
-            .label(if is_video { "Video call" } else { "Voice call" })
+            .label(call_type_label(is_video))
             .css_classes(["dim-label"])
             .build();
         let status = gtk::Label::builder()
-            .label("Preparing call")
+            .label(t!("calls-preparing"))
             .wrap(true)
             .build();
         status.set_accessible_role(gtk::AccessibleRole::Status);
@@ -1375,7 +1383,7 @@ impl CallWindow {
             .build();
         remote_status.set_accessible_role(gtk::AccessibleRole::Status);
         let encryption = gtk::Button::builder()
-            .label("Encryption key")
+            .label(t!("calls-encryption-key"))
             .visible(false)
             .build();
 
@@ -1386,8 +1394,8 @@ impl CallWindow {
             .visible(is_video)
             .build();
         remote_video.update_property(&[
-            gtk::accessible::Property::Label("Remote video"),
-            gtk::accessible::Property::Description("Video from the other call participant"),
+            gtk::accessible::Property::Label(&t!("calls-remote-video")),
+            gtk::accessible::Property::Description(&t!("calls-remote-video-description")),
         ]);
         let local_video = gtk::Picture::builder()
             .content_fit(gtk::ContentFit::Contain)
@@ -1397,8 +1405,8 @@ impl CallWindow {
             .build();
         local_video.set_size_request(180, 120);
         local_video.update_property(&[
-            gtk::accessible::Property::Label("Camera preview"),
-            gtk::accessible::Property::Description("Your outgoing camera video"),
+            gtk::accessible::Property::Label(&t!("calls-camera-preview")),
+            gtk::accessible::Property::Description(&t!("calls-camera-preview-description")),
         ]);
         let videos = gtk::Overlay::new();
         videos.set_child(Some(&remote_video));
@@ -1407,35 +1415,39 @@ impl CallWindow {
         videos.set_vexpand(is_video);
 
         let accept = gtk::Button::builder()
-            .label("Accept")
+            .label(t!("calls-accept"))
             .css_classes(["suggested-action", "call-accept"])
             .build();
         let keymap = keymap_of(&coordinator);
         let hint = |command| tg_summary::shortcut_hint(&keymap, command);
         accept.update_property(&[
-            gtk::accessible::Property::Label("Accept call"),
+            gtk::accessible::Property::Label(&t!("calls-accept-call")),
             gtk::accessible::Property::Description(&hint(Command::AnswerCall)),
         ]);
         let decline = gtk::Button::builder()
-            .label("Decline")
+            .label(t!("calls-decline"))
             .css_classes(["destructive-action"])
             .build();
         decline.update_property(&[
-            gtk::accessible::Property::Label("Decline call"),
+            gtk::accessible::Property::Label(&t!("calls-decline-call")),
             gtk::accessible::Property::Description(&hint(Command::DeclineCall)),
         ]);
-        let mute = gtk::Button::builder().label("Mute").visible(false).build();
-        mute.update_property(&[
-            gtk::accessible::Property::Label("Mute microphone"),
-            gtk::accessible::Property::Description(&hint(Command::MuteMicrophone)),
-        ]);
-        let camera = gtk::Button::builder()
-            .label("Turn camera off")
+        let mute = gtk::Button::builder()
+            .label(t!("calls-mute"))
             .visible(false)
             .build();
-        camera.update_property(&[gtk::accessible::Property::Label("Turn camera off")]);
+        mute.update_property(&[
+            gtk::accessible::Property::Label(&t!("calls-mute-microphone")),
+            gtk::accessible::Property::Description(&hint(Command::MuteMicrophone)),
+        ]);
+        let camera_label = t!("calls-camera-turn-off");
+        let camera = gtk::Button::builder()
+            .label(camera_label.as_str())
+            .visible(false)
+            .build();
+        camera.update_property(&[gtk::accessible::Property::Label(&camera_label)]);
         let end = gtk::Button::builder()
-            .label("End call")
+            .label(t!("calls-end"))
             .css_classes(["destructive-action"])
             .visible(false)
             .build();
@@ -1450,15 +1462,15 @@ impl CallWindow {
 
         let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
         devices.set_visible(false);
-        for (kind, label, preference) in [
-            (DeviceKind::Microphone, "Microphone", microphone),
-            (DeviceKind::Speaker, "Speaker", speaker),
-            (DeviceKind::Camera, "Camera", camera_preference),
+        for (kind, preference) in [
+            (DeviceKind::Microphone, microphone),
+            (DeviceKind::Speaker, speaker),
+            (DeviceKind::Camera, camera_preference),
         ] {
             if kind == DeviceKind::Camera && !is_video {
                 continue;
             }
-            let choice = device_choice(inventory, kind, label, preference);
+            let choice = device_choice(inventory, kind, preference);
             choice.connect_selected({
                 let coordinator = coordinator.clone();
                 move |preference| {
@@ -1502,13 +1514,18 @@ impl CallWindow {
         encryption.connect_clicked({
             let coordinator = coordinator.clone();
             let window = window.clone();
-            move |button| {
+            move |_| {
                 let Some(coordinator) = coordinator.upgrade() else {
                     return;
                 };
-                let text = button
-                    .label()
-                    .map(|label| label.to_string())
+                // The emoji themselves, as `set_encryption` stored them, not
+                // read back out of the translated label around them.
+                let emoji = coordinator
+                    .inner
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .map(|window| window.encryption_text.borrow().clone())
                     .unwrap_or_default();
                 let name = coordinator
                     .inner
@@ -1519,10 +1536,6 @@ impl CallWindow {
                     .and_then(|user_id| coordinator.inner.session.store.user(user_id))
                     .map(|user| user.full_name())
                     .unwrap_or_default();
-                let emoji = text
-                    .split_once(": ")
-                    .map(|(_, rest)| rest.to_owned())
-                    .unwrap_or(text);
                 present_encryption_emoji(
                     &window.clone().upcast(),
                     &coordinator.inner.announcer,
@@ -1618,7 +1631,7 @@ impl CallWindow {
     /// four emoji aloud to somebody is easier from a field than from a label.
     fn set_encryption(&self, text: &str, peer_name: &str) {
         *self.encryption_text.borrow_mut() = text.to_owned();
-        let label = format!("Encryption key: {text}");
+        let label = t!("calls-encryption-key-value", emoji = text);
         let description = tg_summary::call_encryption_description(peer_name);
         self.encryption.set_label(&label);
         self.encryption.update_property(&[
@@ -1629,7 +1642,7 @@ impl CallWindow {
     }
 
     fn set_identity(&self, user_id: UserId, is_video: bool, session: &Session) {
-        let title = user_name(session, user_id).unwrap_or_else(|| "Telegram user".into());
+        let title = user_name(session, user_id).unwrap_or_else(|| t!("calls-telegram-user"));
         crate::style::set_avatar(
             &self.avatar,
             &title,
@@ -1637,9 +1650,18 @@ impl CallWindow {
         );
         self.avatar.set_visible(!is_video);
         self.person.set_label(&title);
-        self.call_type
-            .set_label(if is_video { "Video call" } else { "Voice call" });
-        self.window.set_title(Some(&format!("Call with {title}")));
+        self.call_type.set_label(&call_type_label(is_video));
+        self.window
+            .set_title(Some(&t!("calls-window-title", name = title.as_str())));
+    }
+}
+
+/// The line under the person's name: what kind of call this is.
+fn call_type_label(is_video: bool) -> String {
+    if is_video {
+        t!("calls-type-video")
+    } else {
+        t!("calls-type-voice")
     }
 }
 
@@ -1712,7 +1734,7 @@ fn present_encryption_emoji(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Encryption key")
+        .title(t!("calls-encryption-key"))
         .default_width(420)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1722,7 +1744,7 @@ fn present_encryption_emoji(
     root.set_margin_end(12);
 
     let heading = gtk::Label::builder()
-        .label("Encryption key of this call")
+        .label(t!("calls-encryption-heading"))
         .xalign(0.0)
         .wrap(true)
         .css_classes(["title-3"])
@@ -1746,15 +1768,15 @@ fn present_encryption_emoji(
         .build();
     view.buffer().set_text(emoji);
     view.update_property(&[
-        gtk::accessible::Property::Label("Encryption key"),
+        gtk::accessible::Property::Label(&t!("calls-encryption-key")),
         gtk::accessible::Property::Description(&description),
     ]);
     root.append(&view);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let copy = gtk::Button::with_label("Copy key");
-    let close = gtk::Button::with_label("Close");
+    let copy = gtk::Button::with_label(&t!("calls-copy-key"));
+    let close = gtk::Button::with_label(&t!("common-close"));
     buttons.append(&copy);
     buttons.append(&close);
     root.append(&buttons);
@@ -1764,7 +1786,7 @@ fn present_encryption_emoji(
     let announcer_copy = announcer.clone();
     copy.connect_clicked(move |button| {
         button.clipboard().set_text(&copied);
-        announcer_copy.announce(Class::Chatter, "Encryption key copied");
+        announcer_copy.announce(Class::Chatter, &t!("calls-encryption-copied"));
     });
     crate::widgets::close_on_click(&close, &window);
     focus::wire_escape(&window);
@@ -1832,7 +1854,7 @@ pub(crate) struct DeviceChoice {
     pub row: gtk::Box,
     button: gtk::MenuButton,
     action: gio::SimpleAction,
-    label_text: String,
+    kind: DeviceKind,
     choices: Rc<Vec<Option<MediaDevice>>>,
 }
 
@@ -1842,7 +1864,7 @@ impl DeviceChoice {
     /// device in use does not restart the stream.
     pub fn connect_selected(&self, on_change: impl Fn(DevicePreference) + 'static) {
         let button = self.button.clone();
-        let label_text = self.label_text.clone();
+        let kind = self.kind;
         let choices = Rc::clone(&self.choices);
         self.action.connect_activate(move |action, target| {
             let Some(index) = target.and_then(glib::Variant::get::<i32>) else {
@@ -1853,7 +1875,7 @@ impl DeviceChoice {
             }
             action.set_state(&index.to_variant());
             let choice = choices.get(index as usize).and_then(Clone::clone);
-            set_device_label(&button, &label_text, choice.as_ref());
+            set_device_label(&button, kind, choice.as_ref());
             on_change(choice.map(|device| device.preference()).unwrap_or_default());
         });
     }
@@ -1861,19 +1883,29 @@ impl DeviceChoice {
 
 /// The button's visible label and its accessible name, kept identical: the
 /// name *is* the current answer, so a screen reader and the screen agree.
-fn set_device_label(button: &gtk::MenuButton, label_text: &str, device: Option<&MediaDevice>) {
-    let name = device.map_or(DEVICE_SYSTEM_DEFAULT, |device| device.name.as_str());
-    let label = format!("{label_text}: {name}");
+fn set_device_label(button: &gtk::MenuButton, kind: DeviceKind, device: Option<&MediaDevice>) {
+    let name = device_name(device);
+    let label = match kind {
+        DeviceKind::Microphone => t!("calls-device-microphone", name = name),
+        DeviceKind::Speaker => t!("calls-device-speaker", name = name),
+        DeviceKind::Camera => t!("calls-device-camera", name = name),
+    };
     button.set_label(&label);
     button.update_property(&[gtk::accessible::Property::Label(&label)]);
 }
 
-const DEVICE_SYSTEM_DEFAULT: &str = "System default";
+/// A device as a menu names it; the first item of every menu is the
+/// system's own choice rather than a device.
+fn device_name(device: Option<&MediaDevice>) -> String {
+    device.map_or_else(
+        || t!("calls-device-system-default"),
+        |device| device.name.clone(),
+    )
+}
 
 pub(crate) fn device_choice(
     inventory: &DeviceInventory,
     kind: DeviceKind,
-    label_text: &str,
     preference: &DevicePreference,
 ) -> DeviceChoice {
     let mut choices = vec![None];
@@ -1901,10 +1933,8 @@ pub(crate) fn device_choice(
 
     let menu = gio::Menu::new();
     for (index, choice) in choices.iter().enumerate() {
-        let name = choice
-            .as_ref()
-            .map_or(DEVICE_SYSTEM_DEFAULT, |device| device.name.as_str());
-        let item = gio::MenuItem::new(Some(name), None);
+        let name = device_name(choice.as_ref());
+        let item = gio::MenuItem::new(Some(&name), None);
         item.set_action_and_target_value(Some("device.choose"), Some(&(index as i32).to_variant()));
         menu.append_item(&item);
     }
@@ -1917,11 +1947,12 @@ pub(crate) fn device_choice(
     button.insert_action_group("device", Some(&actions));
     crate::menu::keep_focus_in_button_menu(&button);
     let current = choices.get(selected as usize).and_then(Clone::clone);
-    set_device_label(&button, label_text, current.as_ref());
-    button.update_property(&[gtk::accessible::Property::Description(&format!(
-        "Chooses which {} this call uses",
-        label_text.to_lowercase()
-    ))]);
+    set_device_label(&button, kind, current.as_ref());
+    button.update_property(&[gtk::accessible::Property::Description(&match kind {
+        DeviceKind::Microphone => t!("calls-device-microphone-description"),
+        DeviceKind::Speaker => t!("calls-device-speaker-description"),
+        DeviceKind::Camera => t!("calls-device-camera-description"),
+    })]);
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.append(&button);
@@ -1929,7 +1960,7 @@ pub(crate) fn device_choice(
         row,
         button,
         action,
-        label_text: label_text.to_owned(),
+        kind,
         choices: Rc::new(choices),
     }
 }
@@ -1996,6 +2027,31 @@ fn i420_to_rgba(frame: &VideoFrame) -> Option<(u16, u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_window_wording_reads_in_turkish() {
+        assert_eq!(call_type_label(true), "Video call");
+        assert_eq!(t!("calls-window-title", name = "Ayşe"), "Call with Ayşe");
+        assert_eq!(
+            t!("calls-device-speaker", name = "USB headset"),
+            "Speaker: USB headset"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(call_type_label(false), "Sesli arama");
+            assert_eq!(t!("calls-window-title", name = "Ayşe"), "Ayşe ile arama");
+            assert_eq!(
+                t!(
+                    "calls-device-microphone",
+                    name = t!("calls-device-system-default")
+                ),
+                "Mikrofon: Sistem varsayılanı"
+            );
+            assert_eq!(
+                t!("calls-failed-detail", message = "USER_BUSY"),
+                "Arama başarısız oldu: USER_BUSY"
+            );
+        });
+    }
 
     #[test]
     fn i420_frame_is_copied_to_opaque_rgba() {

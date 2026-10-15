@@ -1,0 +1,343 @@
+# The open conversation: its header, message history, reactions, bot
+# buttons, the message box with its reply and edit header, voice messages,
+# selection, deleting and moderating, the links a message opens, and the
+# announcements all of these make. Also the read-only message text window,
+# the emoji picker and the two searches (chats, and messages in one chat).
+#
+# $error is always the reason Telegram gave, word for word.
+
+## Header
+
+# Accessible name of the chat's picture at the start of the header.
+chat-view-profile-picture = Profile picture
+chat-view-profile-picture-description = Opens the current profile picture, if one is available
+# $title is the chat's name.
+chat-view-profile-picture-named = Profile picture, { $title }
+chat-view-profile-picture-opens = Opens the current profile picture
+chat-view-profile-picture-none = No profile picture is available
+chat-view-profile-picture-closed = No conversation is open
+chat-view-profile-picture-discussion-description = Opens the discussion group's profile
+chat-view-no-profile-picture = No profile picture
+# Shown in the header while no chat is open.
+chat-view-no-conversation = No conversation open
+# The chat's name in the header is a button.
+chat-view-title-description = Opens chat information
+# $title is the chat's name, $status what the header says under it
+# ("online", "3 members").
+chat-view-title-label = { $title }, { $status }
+chat-view-search-button = Search messages
+chat-view-search-button-description = Searches only within the current conversation
+# Tooltips of the header's call buttons.
+chat-view-voice-call-tooltip = Voice call
+chat-view-video-call-tooltip = Video call
+# Accessible names of the same buttons.
+chat-view-voice-call-button = Start voice call
+chat-view-video-call-button = Start video call
+chat-view-video-chat-button = Video chat
+
+## Opening and closing a conversation
+
+chat-view-closed = Conversation closed
+chat-view-unnamed-chat = Unnamed chat
+# A forum topic's conversation: $topic is the topic's name, $forum the
+# group's.
+chat-view-topic-title = { $topic }, { $forum }
+
+## A channel post's comments
+
+# Under the comments' title in the header; $group is the discussion group's
+# name.
+chat-view-discussion-in = Discussion in { $group }
+# $post describes the channel post the comments are about.
+chat-view-discussion-description = Comments on channel post: { $post }. Escape returns to that post
+chat-view-discussion-source = Channel post: { $post }
+chat-view-comments-unavailable = Comments are not available for this message
+chat-view-comments-not-allowed = Comments are not allowed on this post
+chat-view-comments-failed = Comments could not be opened: { $error }
+# $comments is "Leave a comment" or the number of comments ("3 comments").
+chat-view-comments-opening = Opening { $comments }
+# $title is the comments' title ("Comments", "3 comments").
+chat-view-comments-closed = Closed { $title }
+chat-view-no-comments = No comments here yet
+chat-view-no-comments-start = No comments here yet. Write a message to start the discussion
+chat-view-discussion-source-deleted = The channel post for these comments was deleted
+chat-view-join-discussion = Join discussion
+chat-view-request-discussion = Request to join discussion
+chat-view-join-discussion-description = Joins the linked discussion group so comments can be posted
+# Shown where the message box would be.
+chat-view-join-discussion-to-comment = Join the discussion group to post a comment
+chat-view-discussion-joined = Joined the discussion group
+# The join button, once a request to join has been sent.
+chat-view-discussion-request-button = Join request sent
+chat-view-discussion-request-sent = Request to join the discussion sent
+chat-view-discussion-needs-bot = A bot must approve joining this discussion
+chat-view-discussion-declined = The discussion join request was declined
+chat-view-discussion-join-failed = The discussion could not be joined
+chat-view-discussion-join-failed-error = The discussion could not be joined: { $error }
+
+## Message history
+
+chat-view-history = Message history
+# $title is the chat's name.
+chat-view-history-named = Message history, { $title }
+chat-view-reactions-region = Reactions to focused message
+chat-view-reactions-region-description = Up and Down move between reactions. Shift Tab returns to the message.
+chat-view-linked-message-failed = The linked message could not be loaded
+chat-view-linked-message-gone = The linked message is no longer available
+chat-view-send-failed = Message not sent
+chat-view-send-failed-error = Message not sent: { $error }
+# Said while the user reads older messages and new ones arrive.
+chat-view-new-below = { $count ->
+    [one] 1 new message below
+   *[other] { $count } new messages below
+}
+# A new message in the open chat; $sender is who sent it, $summary
+# describes it.
+chat-view-incoming = { $sender }: { $summary }
+chat-view-message-deleted = Message deleted
+chat-view-unread-divider = Unread messages
+# The line above a reply's text in its bubble.
+chat-view-bubble-reply = ↳ reply
+# $name is the sender of the message replied to.
+chat-view-bubble-reply-to = ↳ { $name }
+# $preview is the beginning of the message replied to.
+chat-view-bubble-reply-to-preview = ↳ { $name }: { $preview }
+# Under a message being sent.
+chat-view-bubble-sending = sending…
+chat-view-original-unavailable = Original message unavailable
+chat-view-original-deleted = Original message was deleted
+
+## Message box
+
+chat-view-composer = Message
+# The message box's name inside a channel post's comments.
+chat-view-composer-comment = Comment
+# The key help of the message box, for each choice of the send key, and in
+# a channel post's comments.
+chat-view-composer-keys-enter = Enter sends, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-ctrl-enter = Ctrl+Enter sends, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-comment-enter = Enter sends a comment, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-composer-keys-comment-ctrl-enter = Ctrl+Enter sends a comment, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-record-button = Record voice message
+# The record button while recording: pressing it sends.
+chat-view-record-button-stop = Stop and send voice message
+chat-view-attach-button = Attach
+# Tooltip of the emoji button.
+chat-view-emoji-tooltip = Emoji
+chat-view-emoji-button = Emoji picker
+# The list of bot commands or people that pops up while typing / or @.
+chat-view-suggestions = Composer suggestions
+chat-view-suggestions-commands = Bot commands
+chat-view-suggestions-people = Mentionable people
+chat-view-suggestions-closed = Suggestions closed
+chat-view-mentions-failed = Mention suggestions could not be loaded
+# $item is the bot command ("/start") or the person just completed.
+chat-view-completed = { $item } completed
+chat-view-unblock-user-description = Lets this person message and call you again
+chat-view-unblock-bot-description = Lets this bot send messages here again
+chat-view-unblock-failed = Could not unblock: { $error }
+chat-view-could-not-send = Could not send: { $error }
+
+## Replying and editing
+
+chat-view-reply-not-allowed = You cannot send messages here, so you cannot reply
+chat-view-reply-refused = This message cannot be replied to
+# The reply has no sender to name.
+chat-view-replying-to-message = Replying to message
+# $name is the sender of the message being replied to.
+chat-view-replying-to = Replying to { $name }
+# $preview is the beginning of that message.
+chat-view-replying-to-preview = Replying to { $name }: { $preview }
+# The message box's name while a reply is written; $header is the line above
+# the box ("Replying to Ali: hello").
+chat-view-composer-replying = { $header } — edit text
+# The line above the message box while a message is edited.
+chat-view-editing = Editing message
+# The message box's name while a message is edited.
+chat-view-composer-editing = Edit message
+# Escape took the reply or edit away.
+chat-view-header-cancelled = Cancelled
+chat-view-edit-refused = This message cannot be edited
+chat-view-edit-too-late = This message can no longer be edited
+chat-view-edit-failed = Edit failed: { $error }
+chat-view-resending = Resending message
+chat-view-resend-failed = Resend failed: { $error }
+
+## Voice messages
+
+chat-view-voice-playing = Playing
+chat-view-voice-paused = Paused
+chat-view-voice-stopped = Stopped
+chat-view-voice-already-downloading = Voice message download is already in progress
+chat-view-voice-downloading = Downloading voice message
+chat-view-voice-download-failed = Could not download the voice message
+chat-view-voice-unavailable = The voice message is unavailable
+# $speed says the playback speed ("Normal speed", "1.5 times speed").
+chat-view-voice-playing-message = Playing voice message. { $speed }
+# $length is how long the message is ("1:05").
+chat-view-voice-playing-length = Playing voice message, { $length }. { $speed }
+chat-view-voice-none-playing = No voice message is playing
+# The speed could not go further; $speed is the speed it stays at.
+chat-view-voice-fastest = { $speed } — the fastest
+chat-view-voice-slowest = { $speed } — the slowest
+chat-view-voice-not-allowed = Voice messages are not allowed in this chat
+# $length is how long the recording is ("0:12").
+chat-view-voice-sending = Sending voice message, { $length }
+chat-view-voice-send-failed = Voice message not sent: { $error }
+chat-view-recording-cancelled = Recording cancelled
+
+## Selection and the message menu
+
+chat-view-selected = Selected, { $count } selected
+chat-view-deselected = Deselected, { $count } selected
+chat-view-selection-cleared = Selection cleared
+chat-view-copied-messages = { $count ->
+    [one] Copied { $count } message
+   *[other] Copied { $count } messages
+}
+chat-view-forward-refused = { $count ->
+    [one] This message cannot be forwarded
+   *[other] These messages cannot be forwarded
+}
+# The title of the menu for the selected messages.
+chat-view-selection-menu = { $count ->
+    [one] Actions for { $count } selected message
+   *[other] Actions for { $count } selected messages
+}
+# The title of the focused message's menu.
+chat-view-message-menu = Message actions
+chat-view-link-copied = Link copied
+chat-view-no-public-link = This message has no public link
+chat-view-message-pinned = Message pinned
+chat-view-message-unpinned = Message unpinned
+chat-view-pin-failed = Could not change the pin: { $error }
+
+## Deleting
+
+chat-view-delete-refused = { $count ->
+    [one] This message cannot be deleted
+   *[other] These messages cannot be deleted
+}
+chat-view-delete-question = { $count ->
+    [one] Delete message?
+   *[other] Delete { $count } messages?
+}
+chat-view-delete-cannot-undo = This cannot be undone.
+chat-view-delete-for-me = Delete for me
+chat-view-delete-for-everyone = Delete for everyone
+chat-view-delete-failed = Delete failed: { $error }
+# Stands in for a sender whose name is unknown, in the moderator's check
+# boxes ("Also delete everything this sender posted here").
+chat-view-this-sender = this sender
+# Descriptions of the moderator's check boxes in the delete dialog.
+chat-view-delete-extra-sweep-description = Removes every message they have posted in this chat, not only the ones selected
+chat-view-delete-extra-ban-description = They will not be able to rejoin on their own
+chat-view-delete-extra-report-description = Sends the selected messages to Telegram's moderators
+# What did not happen of the moderator's extras. They are joined with ". ",
+# so each must stand alone.
+chat-view-delete-extra-sweep-failed = their other messages were not deleted: { $error }
+chat-view-delete-extra-ban-failed = they were not removed: { $error }
+chat-view-delete-extra-report-failed = the spam report was not sent: { $error }
+# $done says what did happen ("Also removed from the group"), $failures what
+# did not (the sentences above, joined).
+chat-view-delete-extras-partial = { $done }. But { $failures }
+
+## Reactions
+
+chat-view-reactions-unavailable = Reactions are not available for this message
+chat-view-react-title = React
+chat-view-react-list = Available reactions
+chat-view-react-list-description = Use Up and Down, then press Enter to add or remove a reaction. Escape closes.
+# $reaction names the reaction (an emoji, or its name).
+chat-view-react-chosen = { $reaction }, selected; press Enter to remove
+chat-view-react-available = { $reaction }; press Enter to react
+chat-view-reaction-removed = { $reaction } reaction removed
+chat-view-reaction-added = Reacted with { $reaction }
+chat-view-reaction-failed = Could not change the reaction: { $error }
+
+## Bot buttons
+
+chat-view-button-gone = That button is no longer there
+chat-view-button-message-gone = That message is no longer open
+chat-view-bot-no-answer = The bot did not answer: { $error }
+chat-view-button-unsupported = This button is not supported yet
+# The bot took its buttons away; focus returns to the messages.
+chat-view-bot-menu-closed = Menu closed, message list
+
+## Links in messages
+
+chat-view-link-unsupported = This kind of Telegram link is not supported yet
+chat-view-link-failed = This Telegram link could not be opened: { $error }
+chat-view-username-failed = The Telegram username could not be opened: { $error }
+chat-view-link-draft-unsupported = This link's draft text is not supported yet; the chat was opened without it
+chat-view-cannot-join = You cannot join this chat
+chat-view-person-failed = This person could not be opened: { $error }
+chat-view-invite-failed = This chat invitation could not be opened: { $error }
+chat-view-join-failed = The chat could not be joined: { $error }
+chat-view-message-link-failed = The Telegram message link could not be opened: { $error }
+# $title is the name of the group or channel.
+chat-view-join-question = Join { $title }?
+chat-view-join = Join
+chat-view-request-to-join = Request to join
+chat-view-join-request-sent-channel = Request to join the channel sent
+chat-view-join-request-sent-group = Request to join the group sent
+chat-view-join-needs-bot = This chat requires bot approval, which Lingram does not support yet
+chat-view-join-declined-channel = The channel declined the join request
+chat-view-join-declined-group = The group declined the join request
+chat-view-join-unsupported-channel = The channel could not be joined
+chat-view-join-unsupported-group = The group could not be joined
+# The user declined to open a link.
+chat-view-link-not-opened = Not opened
+# $host is the web site the link went to.
+chat-view-link-opened = Opened { $host }
+chat-view-link-open-failed = Could not open the link: { $error }
+
+## The read-only message text window
+
+message-text-title = Message text
+message-text-protected-description = Read only and protected: it cannot be selected or copied. Use the arrow keys to read, and Escape to close.
+message-text-description = Read only. Use the arrow keys to read, Shift with the arrow keys to select, Ctrl+A to select all, Ctrl+C to copy, and Escape to close.
+
+## The emoji picker
+
+emoji-category-label = Emoji category
+emoji-category-description = Choose an emoji category. Control Left and Control Right switch categories from the emoji list
+emoji-list = Emoji
+emoji-list-description = Up and Down move between emoji. Enter inserts. Control Left and Control Right switch categories. Escape closes the picker
+emoji-picker = Emoji picker
+emoji-row-description = Press Enter to insert this emoji
+# $emoji is the emoji itself.
+emoji-inserted = { $emoji } inserted
+
+## Searching chats
+
+search-placeholder = Search chats or @username
+search-label = Search chats
+search-description = Type a name or @username. Down moves to the results, Escape clears the search.
+search-results = Search results
+# $query is what the user typed.
+search-no-results = No results for { $query }
+search-result-count = { $count ->
+    [one] { $count } result
+   *[other] { $count } results
+}
+
+## Searching messages in one conversation
+
+# $chat is the conversation's name.
+search-messages-title = Search in { $chat }
+search-messages-placeholder = Search messages
+search-messages-label = Search messages in { $chat }
+search-messages-description = Type a word or phrase. Down moves to the results. Escape closes search.
+search-messages-prompt = Type a word or phrase to search this conversation
+search-messages-results = Message search results
+search-messages-results-description = Use Up and Down, then Enter to jump to a message. A final Load more row fetches older results.
+search-messages-searching = Searching…
+search-messages-loading-more = Loading more results…
+# $shown results are listed of the $total Telegram found.
+search-messages-shown-of-total = { $shown } of { $total } results
+search-messages-failed = Message search failed
+search-messages-failed-error = Message search failed: { $error }
+# The last row of the results.
+search-messages-more = Load more results
+search-messages-more-label = Load more message search results

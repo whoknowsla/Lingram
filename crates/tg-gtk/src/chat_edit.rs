@@ -28,6 +28,7 @@ use tg_core::chat_admin::{
 };
 use tg_core::types::ChatId;
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -82,13 +83,13 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Edit chat")
+        .title(t!("chat-edit-window-title"))
         .default_width(560)
         .default_height(620)
         .build();
 
     let loading = gtk::Label::builder()
-        .label("Loading chat settings\u{2026}")
+        .label(t!("chat-edit-loading"))
         .wrap(true)
         .build();
     loading.set_accessible_role(gtk::AccessibleRole::Status);
@@ -118,7 +119,7 @@ pub fn present(
                 on_chat_replaced,
             ),
             Err(error) => {
-                let message = format!("Chat settings could not be loaded: {error}");
+                let message = t!("chat-edit-load-failed", error = error.to_string());
                 loading.set_label(&message);
                 announcer.announce(Class::Urgent, &message);
             }
@@ -186,9 +187,9 @@ fn build(
             move |entry| editor.draft.borrow_mut().description = entry.text().to_string()
         });
         column.append(&field(
-            "Description",
+            &t!("chat-edit-description"),
             &about,
-            "Shown to anyone who opens the chat's information.",
+            &t!("chat-edit-description-help"),
         ));
     } else {
         column.append(
@@ -197,7 +198,7 @@ fn build(
                     "{}\n{}",
                     state.title,
                     if state.description.is_empty() {
-                        "No description".to_owned()
+                        t!("chat-edit-no-description")
                     } else {
                         state.description.clone()
                     }
@@ -251,9 +252,9 @@ fn build(
             }
         });
         let row = field(
-            "Chat history for new members",
+            &t!("chat-edit-history"),
             &choice,
-            "Whether people who join later can read what was said before.",
+            &t!("chat-edit-history-help"),
         );
         row.append(&caption);
         column.append(&row);
@@ -279,9 +280,8 @@ fn build(
         // being one history — so it says what happens rather than only what
         // it toggles.
         let forum = switch_row(
-            "Topics",
-            "Messages are organised into topics instead of one conversation. \
-             Opening the group then shows its topic list.",
+            &t!("chat-edit-topics"),
+            &t!("chat-edit-topics-help"),
             state.is_forum,
         );
         forum.switch.connect_active_notify({
@@ -322,20 +322,17 @@ fn build(
             }
         });
         column.append(&field(
-            "Slow mode",
+            &t!("chat-edit-slow-mode"),
             &choice,
-            "How long a member must wait between messages. Administrators are \
-             not affected.",
+            &t!("chat-edit-slow-mode-help"),
         ));
 
         // Absent, not disabled, where Telegram will not honour it: TDLib
         // offers the filter only above a member threshold of its own.
         if state.can_toggle_aggressive_anti_spam {
             let anti_spam = switch_row(
-                "Aggressive anti-spam",
-                "Lets Telegram delete more suspected spam automatically. It \
-                 sometimes deletes ordinary messages, which Recent actions \
-                 then lets you report.",
+                &t!("chat-edit-anti-spam"),
+                &t!("chat-edit-anti-spam-help"),
                 state.has_aggressive_anti_spam_enabled,
             );
             anti_spam.switch.connect_active_notify({
@@ -350,13 +347,13 @@ fn build(
 
     if sections.sign_messages {
         let sign = switch_row(
-            "Sign Messages",
-            "Adds the name of the administrator who posted to each message.",
+            &t!("chat-edit-sign-messages"),
+            &t!("chat-edit-sign-messages-help"),
             state.sign_messages,
         );
         let sender = switch_row(
-            "Show the author's profile",
-            "Links each signature to the administrator's profile.",
+            &t!("chat-edit-show-author"),
+            &t!("chat-edit-show-author-help"),
             state.show_message_sender,
         );
         sign.switch.connect_active_notify({
@@ -382,10 +379,10 @@ fn build(
     }
 
     if sections.invite_link {
-        let invite = gtk::Button::with_label("Copy invite link");
-        invite.update_property(&[gtk::accessible::Property::Description(
-            "Copies the link that lets someone join this chat. One is created if there is none.",
-        )]);
+        let invite = gtk::Button::with_label(&t!("chat-edit-copy-invite"));
+        invite.update_property(&[gtk::accessible::Property::Description(&t!(
+            "chat-edit-copy-invite-help"
+        ))]);
         invite.connect_clicked({
             let editor = Rc::clone(&editor);
             move |_| editor.copy_invite_link()
@@ -395,8 +392,8 @@ fn build(
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let save = gtk::Button::with_label("Save");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let save = gtk::Button::with_label(&t!("common-save"));
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
@@ -469,7 +466,7 @@ fn build(
     window.add_controller(keys);
 
     window.set_child(Some(&view));
-    editor.set_status("Chat settings loaded");
+    editor.set_status(&t!("chat-edit-loaded"));
     // Focus starts on the first thing there is to change; Save is the last
     // stop, not the first, and replacing the loading label left focus
     // nowhere.
@@ -496,10 +493,11 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
     let state = editor.state.borrow().clone();
     let is_channel = state.is_channel();
     let title = if is_channel {
-        "Channel type"
+        t!("chat-edit-channel-type")
     } else {
-        "Group type"
+        t!("chat-edit-group-type")
     };
+    let title = title.as_str();
 
     let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
     column.set_margin_top(12);
@@ -507,8 +505,8 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
     column.set_margin_start(12);
     column.set_margin_end(12);
 
-    let public = gtk::CheckButton::with_label("Public");
-    let private = gtk::CheckButton::with_label("Private");
+    let public = gtk::CheckButton::with_label(&t!("chat-edit-public"));
+    let private = gtk::CheckButton::with_label(&t!("chat-edit-private"));
     private.set_group(Some(&public));
     public.set_active(state.is_public());
     private.set_active(!state.is_public());
@@ -535,10 +533,9 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
     let link = gtk::Entry::builder().text(&state.username).build();
     link.set_sensitive(state.is_public());
     column.append(&field(
-        "Public link",
+        &t!("chat-edit-public-link"),
         &link,
-        "Letters, numbers and underscores; at least 5 characters. \
-         The chat is reached at t.me followed by this link.",
+        &t!("chat-edit-public-link-help"),
     ));
 
     let link_status = gtk::Label::builder()
@@ -567,8 +564,8 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
     column.append(&remaining);
 
     let protect = switch_row(
-        "Restrict saving content",
-        "Stops members from forwarding, saving or copying what is posted here.",
+        &t!("chat-edit-protect"),
+        &t!("chat-edit-protect-help"),
         state.has_protected_content,
     );
     protect.switch.connect_active_notify({
@@ -650,10 +647,8 @@ fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::Navigatio
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Member permissions"),
-        gtk::accessible::Property::Description(
-            "What everyone in this chat may do. Space allows or forbids one.",
-        ),
+        gtk::accessible::Property::Label(&t!("chat-edit-member-permissions")),
+        gtk::accessible::Property::Description(&t!("chat-edit-member-permissions-help")),
     ]);
     focus::ignore_horizontal_arrows(&list);
 
@@ -687,11 +682,11 @@ fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::Navigatio
     // chain, so without this Tab walks all fourteen check boxes instead of
     // leaving the list — and the only way out would be to tab through the
     // lot. Arrows still move within it; Space still toggles.
-    let back = gtk::Button::with_label("Back");
+    let back = gtk::Button::with_label(&t!("common-back"));
     back.set_halign(gtk::Align::Start);
-    back.update_property(&[gtk::accessible::Property::Description(
-        "Returns to the chat settings. Escape does the same.",
-    )]);
+    back.update_property(&[gtk::accessible::Property::Description(&t!(
+        "chat-edit-back-help"
+    ))]);
     back.connect_clicked({
         let editor = Rc::clone(editor);
         move |_| {
@@ -725,9 +720,10 @@ fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::Navigatio
         .child(&column)
         .vexpand(true)
         .build();
+    let title = t!("chat-edit-permissions");
     adw::NavigationPage::builder()
-        .child(&page_shell(&scroller, "Permissions"))
-        .title("Permissions")
+        .child(&page_shell(&scroller, &title))
+        .title(title.as_str())
         .tag("permissions")
         .build()
 }
@@ -774,7 +770,7 @@ impl Editor {
             status.set_label(&tg_summary::username_problem_message(problem));
             return;
         }
-        status.set_label("Checking the link\u{2026}");
+        status.set_label(&t!("chat-edit-checking-link"));
 
         let editor = Rc::clone(self);
         let status = status.clone();
@@ -798,7 +794,10 @@ impl Editor {
                         *editor.checked.borrow_mut() = Some((username, availability));
                     }
                     Err(error) => {
-                        status.set_label(&format!("The link could not be checked: {error}"));
+                        status.set_label(&t!(
+                            "chat-edit-link-check-failed",
+                            error = error.to_string()
+                        ));
                     }
                 }
             });
@@ -829,7 +828,7 @@ impl Editor {
             Some((checked, availability)) if *checked == username => Err(
                 tg_summary::username_availability_message(*availability, &username),
             ),
-            _ => Err("The link has not been checked yet.".to_owned()),
+            _ => Err(t!("chat-edit-link-not-checked")),
         }
     }
 
@@ -848,8 +847,8 @@ impl Editor {
         if chat_admin::edit_sections(&self.state.borrow()).name {
             if let Some(problem) = chat_admin::title_problem(&self.draft.borrow().title) {
                 self.saving.set(false);
-                self.report(match problem {
-                    chat_admin::TitleProblem::Empty => "Enter a name for this chat.",
+                self.report(&match problem {
+                    chat_admin::TitleProblem::Empty => t!("chat-edit-name-empty"),
                 });
                 return;
             }
@@ -868,7 +867,7 @@ impl Editor {
             return;
         }
         button.set_sensitive(false);
-        self.set_status("Saving\u{2026}");
+        self.set_status(&t!("chat-edit-saving"));
         let editor = Rc::clone(self);
         let button = button.clone();
         glib::spawn_future_local(async move {
@@ -916,16 +915,12 @@ impl Editor {
                     // the state is re-read from the server before Save is
                     // offered again.
                     let reloaded = editor.reload_state().await;
-                    let mut message = format!(
-                        "{}. The rest could not be saved: {error}",
-                        tg_summary::chat_edit_saved_announcement(applied)
-                    );
-                    if !reloaded {
-                        message.push_str(
-                            ". The chat's current settings could not be re-read either, so \
-                             close this window and open it again before retrying",
-                        );
-                    }
+                    let saved = tg_summary::chat_edit_saved_announcement(applied);
+                    let message = if reloaded {
+                        t!("chat-edit-partial", saved = saved, error = error)
+                    } else {
+                        t!("chat-edit-partial-stale", saved = saved, error = error)
+                    };
                     editor.report(&message);
                     editor.saving.set(false);
                     button.set_sensitive(reloaded);
@@ -971,7 +966,7 @@ impl Editor {
                         link
                     }
                     Err(error) => {
-                        editor.report(&format!("The invite link could not be created: {error}"));
+                        editor.report(&t!("chat-edit-invite-failed", error = error.to_string()));
                         return;
                     }
                 }
@@ -979,14 +974,15 @@ impl Editor {
                 existing
             };
             if link.is_empty() {
-                editor.report("This chat has no invite link");
+                editor.report(&t!("chat-edit-no-invite"));
                 return;
             }
             if let Some(window) = editor.window() {
                 window.clipboard().set_text(&link);
             }
-            editor.set_status("Invite link copied");
-            editor.announcer.announce(Class::Info, "Invite link copied");
+            let copied = t!("chat-edit-invite-copied");
+            editor.set_status(&copied);
+            editor.announcer.announce(Class::Info, &copied);
         });
     }
 
@@ -999,7 +995,7 @@ impl Editor {
             Some(&tg_summary::delete_chat_label(is_channel)),
             Some(&tg_summary::delete_chat_confirmation(is_channel, &title)),
         );
-        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("cancel", &t!("common-cancel"));
         dialog.add_response("delete", &tg_summary::delete_chat_label(is_channel));
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         // Enter must never delete a chat merely because the dialog appeared.
@@ -1022,15 +1018,17 @@ impl Editor {
                 Ok(()) => {
                     editor.announcer.announce(
                         Class::Info,
-                        if is_channel {
-                            "Channel deleted"
+                        &if is_channel {
+                            t!("chat-edit-channel-deleted")
                         } else {
-                            "Group deleted"
+                            t!("chat-edit-group-deleted")
                         },
                     );
                     editor.close();
                 }
-                Err(error) => editor.report(&format!("The chat could not be deleted: {error}")),
+                Err(error) => {
+                    editor.report(&t!("chat-edit-delete-failed", error = error.to_string()))
+                }
             }
         });
     }
@@ -1101,6 +1099,6 @@ fn set_permissions_label(button: &gtk::Button, permissions: &tg_core::types::Cha
     button.set_label(&label);
     button.update_property(&[
         gtk::accessible::Property::Label(&label),
-        gtk::accessible::Property::Description("Opens what everyone in this chat may do."),
+        gtk::accessible::Property::Description(&t!("chat-edit-permissions-help")),
     ]);
 }

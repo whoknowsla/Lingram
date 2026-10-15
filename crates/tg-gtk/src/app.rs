@@ -30,6 +30,7 @@ use tg_core::interaction::{ConversationHost, EscapeAction};
 use tg_core::shortcuts::{Chord, Command};
 use tg_core::types::{AuthState, ChatId, ChatListKey, ConnectionState, NotificationItem};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::accounts::AccountManager;
 use crate::announcer::{Announcer, Class};
@@ -656,17 +657,23 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
     menu.remove_all();
 
     let places = gio::Menu::new();
-    places.append(Some("Chats"), Some("nav.chat-list"));
-    places.append(Some("Archived Chats"), Some("nav.archived-chats"));
-    places.append(Some("Saved Messages"), Some("nav.saved-messages"));
+    places.append(Some(&t!("app-menu-chats")), Some("nav.chat-list"));
+    places.append(
+        Some(&t!("app-menu-archived-chats")),
+        Some("nav.archived-chats"),
+    );
+    places.append(
+        Some(&t!("app-menu-saved-messages")),
+        Some("nav.saved-messages"),
+    );
     menu.append_section(None, &places);
 
     // Creating a chat is where Telegram Desktop and Unigram both put it: in
     // the menu behind the hamburger, above the account switcher
     // (`MainPage.RootDestination.NewGroup` / `NewChannel`).
     let create = gio::Menu::new();
-    create.append(Some("New Group"), Some("nav.new-group"));
-    create.append(Some("New Channel"), Some("nav.new-channel"));
+    create.append(Some(&t!("app-menu-new-group")), Some("nav.new-group"));
+    create.append(Some(&t!("app-menu-new-channel")), Some("nav.new-channel"));
     menu.append_section(None, &create);
 
     let switcher = gio::Menu::new();
@@ -678,11 +685,11 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
         item.set_action_and_target_value(Some("win.switch-account"), Some(&record.id.to_variant()));
         switcher.append_item(&item);
     }
-    menu.append_section(Some("Accounts"), &switcher);
+    menu.append_section(Some(&t!("app-menu-accounts")), &switcher);
 
     if can_add {
         let add = gio::Menu::new();
-        add.append(Some("Add Account"), Some("win.add-account"));
+        add.append(Some(&t!("app-menu-add-account")), Some("win.add-account"));
         menu.append_section(None, &add);
     }
 }
@@ -899,15 +906,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     /// Opens a chat, optionally scoped to one of its forum topics.
     type OpenScoped = Rc<dyn Fn(tg_core::types::ChatId, Option<tg_core::types::ForumTopic>)>;
 
-    let conversation_page = adw::NavigationPage::new(&chat_view.root, "Conversation");
+    let conversation_page = adw::NavigationPage::new(&chat_view.root, &t!("app-conversation"));
     // A forum supergroup has no single history, so opening one opens its
     // topic list instead of a conversation. It is a page of its own in the
     // same content slot: the split view already attaches and detaches one
     // page there, and a forum simply has one more rung on the way in.
     let topics = crate::topics::build(session, &announcer, window.upcast_ref::<gtk::Window>());
-    let topics_page = adw::NavigationPage::new(&topics.root, "Topics");
+    let topics_page = adw::NavigationPage::new(&topics.root, &t!("app-topics"));
     let split = adw::NavigationSplitView::builder()
-        .sidebar(&adw::NavigationPage::new(&sidebar_box, "Chats"))
+        .sidebar(&adw::NavigationPage::new(&sidebar_box, &t!("app-sidebar")))
         .build();
     split.set_show_content(false);
 
@@ -926,7 +933,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     let conversation_window = adw::Window::builder()
         .transient_for(window)
         .hide_on_close(true)
-        .title("Conversation")
+        .title(t!("app-conversation"))
         .default_width(760)
         .default_height(700)
         .build();
@@ -1087,12 +1094,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             let open = Rc::clone(&open);
             let announcer = announcer.clone();
             glib::spawn_future_local(async move {
-                announcer.announce(Class::Info, "Opening Saved Messages");
+                announcer.announce(Class::Info, &t!("app-opening-saved-messages"));
                 match session.saved_messages_chat_id().await {
                     Ok(chat_id) => open(chat_id),
                     Err(error) => announcer.announce(
                         Class::Urgent,
-                        &format!("Saved Messages could not be opened: {error}"),
+                        &t!("app-saved-messages-failed", error = error.to_string()),
                     ),
                 }
                 action.set_enabled(true);
@@ -1162,8 +1169,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         call_media.as_ref(),
     ));
     let tabs = adw::ViewStack::new();
-    tabs.add_titled(&split, Some("chats"), "Chats");
-    tabs.add_titled(&settings_view.root, Some("settings"), "Settings");
+    tabs.add_titled(&split, Some("chats"), &t!("app-tab-chats"));
+    tabs.add_titled(
+        &settings_view.root,
+        Some("settings"),
+        &t!("app-tab-settings"),
+    );
     tabs.set_visible_child_name("chats");
 
     let switcher = adw::ViewSwitcher::builder()
@@ -1197,7 +1208,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             .map(|record| {
                 tg_summary::cancel_new_account_label(&record, shell.accounts.position(fallback))
             })
-            .unwrap_or_else(|| "Cancel adding this account".to_owned());
+            .unwrap_or_else(|| t!("app-cancel-new-account"));
         auth::Cancel {
             label,
             run: Rc::new({
@@ -1249,12 +1260,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             };
             let tabs_keys = [Command::ShowChats, Command::ShowSettings];
             let (name, spoken) = match prefs.keymap().command_among(&chord, &tabs_keys) {
-                Some(Command::ShowChats) => ("chats", "Chats"),
-                Some(Command::ShowSettings) => ("settings", "Settings"),
+                Some(Command::ShowChats) => ("chats", t!("app-tab-chats")),
+                Some(Command::ShowSettings) => ("settings", t!("app-tab-settings")),
                 _ => return glib::Propagation::Proceed,
             };
             tabs.set_visible_child_name(name);
-            announcer_for_tabs.announce(Class::Urgent, spoken);
+            announcer_for_tabs.announce(Class::Urgent, &spoken);
             // A tab is only useful once focus is inside it; the settings list
             // needs a *row* focused, not the box (see `focus::focus_list`).
             if name == "settings" {
@@ -1560,7 +1571,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 // Say where focus went: at start-up the screen reader may
                 // still have been building its view of the window when the
                 // focus moved, and this is the event that settles it.
-                announcer_for_focus.announce(Class::Info, "Chat list");
+                announcer_for_focus.announce(Class::Info, &t!("app-chat-list"));
             }
         });
     }
@@ -1696,7 +1707,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 EscapeAction::ClearSearch => {
                     search.reset();
                     focus::focus_list(&chats_list);
-                    announcer.announce(Class::Chatter, "Search cleared");
+                    announcer.announce(Class::Chatter, &t!("app-search-cleared"));
                     glib::Propagation::Stop
                 }
                 action => {
@@ -1786,11 +1797,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     {
         let conversation_window = conversation_window.clone();
         chat_view.connect_title_changed(move |title| {
-            conversation_window.set_title(Some(if title.is_empty() {
-                "Conversation"
+            if title.is_empty() {
+                conversation_window.set_title(Some(&t!("app-conversation")));
             } else {
-                title
-            }));
+                conversation_window.set_title(Some(title));
+            }
         });
     }
 
@@ -1841,10 +1852,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
             announcer.announce(
                 Class::Info,
-                if relocation.host.is_separate_window() {
-                    "Split view on: conversations open in their own window"
+                &if relocation.host.is_separate_window() {
+                    t!("app-split-view-on")
                 } else {
-                    "Split view off: conversations open beside the chat list"
+                    t!("app-split-view-off")
                 },
             );
         });
@@ -1867,7 +1878,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     // Signing in on a background account must not speak or
                     // steal focus from the account being read.
                     if outer_for_auth.is_mapped() {
-                        announcer_for_auth.announce(Class::Info, "Signed in, chat list");
+                        announcer_for_auth.announce(Class::Info, &t!("app-signed-in"));
                         focus::focus_list(&chats_list);
                     }
                 } else {
@@ -1890,15 +1901,17 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         loop {
             let state = *connection_rx.borrow_and_update();
             let text = match state {
-                ConnectionState::WaitingForNetwork => "Waiting for network…",
-                ConnectionState::Connecting | ConnectionState::ConnectingToProxy => "Connecting…",
-                ConnectionState::Updating => "Updating…",
-                ConnectionState::Ready => "Connected",
+                ConnectionState::WaitingForNetwork => t!("app-connection-waiting"),
+                ConnectionState::Connecting | ConnectionState::ConnectingToProxy => {
+                    t!("app-connection-connecting")
+                }
+                ConnectionState::Updating => t!("app-connection-updating"),
+                ConnectionState::Ready => t!("app-connection-ready"),
             };
             connection_label.set_label(if state == ConnectionState::Ready {
                 ""
             } else {
-                text
+                &text
             });
             if state != previous {
                 // Announce transitions into and out of degraded states once,
@@ -1907,7 +1920,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 let announce =
                     state != ConnectionState::Ready || previous != ConnectionState::Ready;
                 if announce && outer_for_conn.is_mapped() {
-                    announcer_for_conn.announce(Class::Connection, text);
+                    announcer_for_conn.announce(Class::Connection, &text);
                 }
                 previous = state;
             }
@@ -1945,16 +1958,13 @@ pub(crate) fn navigation_button(menu_model: &gio::Menu) -> gtk::MenuButton {
         .build();
     match crate::style::icon_name(&["open-menu-symbolic"]) {
         Some(icon) => button.set_icon_name(icon),
-        None => button.set_label("Navigation menu"),
+        None => button.set_label(&t!("app-navigation-menu")),
     }
-    crate::style::Tooltip::attach(&button, "Menu");
+    crate::style::Tooltip::attach(&button, &t!("app-navigation-menu-tooltip"));
     menu::keep_focus_in_button_menu(&button);
     button.update_property(&[
-        gtk::accessible::Property::Label("Navigation menu"),
-        gtk::accessible::Property::Description(
-            "Opens navigation options such as Saved Messages, creating a group or channel, \
-             switching account, and adding an account",
-        ),
+        gtk::accessible::Property::Label(&t!("app-navigation-menu")),
+        gtk::accessible::Property::Description(&t!("app-navigation-menu-description")),
     ]);
     button
 }
@@ -2054,6 +2064,25 @@ mod tests {
         let sections = labels(&menu);
         assert_eq!(sections.len(), 3);
         assert_eq!(sections[2].len(), MAX_ACCOUNTS);
+    }
+
+    /// The menu's own words follow the language; the account names are data
+    /// and do not.
+    #[test]
+    fn the_navigation_menu_reads_in_turkish() {
+        let menu = gio::Menu::new();
+        tg_i18n::with_language("tr", || {
+            fill_navigation_menu(&menu, &[account(0, "Ada")], true);
+        });
+        assert_eq!(
+            labels(&menu),
+            vec![
+                vec!["Sohbetler", "Arşivlenmiş sohbetler", "Kayıtlı Mesajlar"],
+                vec!["Yeni grup", "Yeni kanal"],
+                vec!["Ada"],
+                vec!["Hesap ekle"],
+            ]
+        );
     }
 
     /// A switch item must carry the account id as its action target,

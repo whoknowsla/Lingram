@@ -27,6 +27,7 @@ use tg_core::permissions::AttachRights;
 use tg_core::poll::{PollDraft, MAX_OPTION_CHARS, MAX_QUESTION_CHARS, MIN_OPTIONS};
 use tg_core::types::{ChatId, MessageId};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::menu::{self, Anchor, MenuItem};
@@ -97,7 +98,7 @@ pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
         anchor,
         Anchor::Widget(anchor),
         lines,
-        "Attach",
+        &t!("attach-menu"),
         on_activate,
         on_closed,
     );
@@ -110,17 +111,27 @@ enum Kind {
 }
 
 impl Kind {
-    fn noun(self) -> &'static str {
+    fn dialog_title(self) -> String {
         match self {
-            Kind::Photo => "photo",
-            Kind::File => "file",
+            Kind::Photo => t!("attach-choose-photo"),
+            Kind::File => t!("attach-choose-file"),
         }
     }
 
-    fn dialog_title(self) -> &'static str {
+    /// The chooser failed for a reason other than being dismissed.
+    fn not_chosen(self, error: &str) -> String {
         match self {
-            Kind::Photo => "Choose a photo to send",
-            Kind::File => "Choose a file to send",
+            Kind::Photo => t!("attach-photo-not-chosen", error = error),
+            Kind::File => t!("attach-file-not-chosen", error = error),
+        }
+    }
+
+    /// TDLib refused the send. `self` is the mode it was sent in, which the
+    /// dialog's switch may have changed from the one chosen in the menu.
+    fn not_sent(self, error: &str) -> String {
+        match self {
+            Kind::Photo => t!("attach-photo-not-sent", error = error),
+            Kind::File => t!("attach-file-not-sent", error = error),
         }
     }
 }
@@ -135,14 +146,14 @@ impl Kind {
 fn choose_and_send(ctx: Rc<Ctx>, kind: Kind) {
     let dialog = gtk::FileDialog::builder()
         .title(kind.dialog_title())
-        .accept_label("Choose")
+        .accept_label(t!("attach-choose"))
         .modal(true)
         .build();
     if kind == Kind::Photo {
         // A named filter beats an extension list: the chooser announces the
         // filter by this name.
         let images = gtk::FileFilter::new();
-        images.set_name(Some("Images"));
+        images.set_name(Some(&t!("attach-images-filter")));
         images.add_mime_type("image/*");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&images);
@@ -160,20 +171,16 @@ fn choose_and_send(ctx: Rc<Ctx>, kind: Kind) {
                 // Dismissing the chooser is not a failure worth speaking; it
                 // arrives as the same error as a real one.
                 if !error.matches(gtk::DialogError::Dismissed) {
-                    ctx.announcer.announce(
-                        Class::Urgent,
-                        &format!("The {} could not be chosen: {error}", kind.noun()),
-                    );
+                    ctx.announcer
+                        .announce(Class::Urgent, &kind.not_chosen(&error.to_string()));
                 }
                 (ctx.restore_focus)();
                 return;
             }
         };
         let Some(path) = file.path() else {
-            ctx.announcer.announce(
-                Class::Urgent,
-                "That location has no local file this app can upload",
-            );
+            ctx.announcer
+                .announce(Class::Urgent, &t!("attach-no-local-file"));
             (ctx.restore_focus)();
             return;
         };
@@ -202,19 +209,19 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
     let caption_limit = ctx.session.store.message_caption_length_max();
 
     let dialog = adw::AlertDialog::new(
-        Some(match kind {
-            Kind::Photo => "Send photo",
-            Kind::File => "Send file",
+        Some(&match kind {
+            Kind::Photo => t!("attach-send-photo"),
+            Kind::File => t!("attach-send-file"),
         }),
         Some(&file_name),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("send", "Send");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("send", &t!("attach-send"));
     dialog.set_response_appearance("send", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("send"));
     dialog.set_close_response("cancel");
 
-    let caption = adw::EntryRow::builder().title("Caption (optional)").build();
+    let caption = adw::EntryRow::builder().title(t!("attach-caption")).build();
     let group = adw::PreferencesGroup::new();
     group.add(&caption);
 
@@ -224,8 +231,8 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
     // one available and a dead switch would just be a lie.
     let can_choose = ctx.rights.photo && ctx.rights.document && looks_like_an_image(&file_name);
     let as_file = adw::SwitchRow::builder()
-        .title("Send as file")
-        .subtitle("Keeps the original quality instead of compressing it")
+        .title(t!("attach-as-file"))
+        .subtitle(t!("attach-as-file-subtitle"))
         .active(kind == Kind::File)
         .visible(can_choose)
         .build();
@@ -248,7 +255,11 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
         move |entry| {
             let length: usize = entry.text().encode_utf16().count();
             let over = length > caption_limit;
-            too_long.set_label(if over { "The caption is too long" } else { "" });
+            if over {
+                too_long.set_label(&t!("attach-caption-too-long"));
+            } else {
+                too_long.set_label("");
+            }
             too_long.set_visible(over);
             dialog.set_response_enabled("send", !over);
         }
@@ -268,7 +279,7 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
         } else {
             kind == Kind::Photo
         };
-        let noun = if compressed { "photo" } else { "file" };
+        let sent_as = if compressed { Kind::Photo } else { Kind::File };
         ctx.announcer.announce(
             Class::Info,
             &tg_summary::attachment_sending(compressed, &file_name),
@@ -283,10 +294,8 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
                 .await
         };
         if let Err(error) = result {
-            ctx.announcer.announce(
-                Class::Urgent,
-                &format!("The {noun} could not be sent: {error}"),
-            );
+            ctx.announcer
+                .announce(Class::Urgent, &sent_as.not_sent(&error.to_string()));
         }
     });
 }
@@ -297,29 +306,33 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
 fn create_poll(ctx: Rc<Ctx>) {
     let max_options = ctx.session.store.poll_answer_count_max();
 
-    let dialog = adw::AlertDialog::new(Some("Create a poll"), None);
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("create", "Create");
+    let dialog = adw::AlertDialog::new(Some(&t!("attach-poll-heading")), None);
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("create", &t!("common-create"));
     dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("create"));
     dialog.set_close_response("cancel");
 
-    let question = adw::EntryRow::builder().title("Question").build();
+    let question = adw::EntryRow::builder()
+        .title(t!("attach-poll-question"))
+        .build();
     question.set_max_width_chars(MAX_QUESTION_CHARS as i32);
     let question_group = adw::PreferencesGroup::new();
     question_group.add(&question);
 
-    let answers_group = adw::PreferencesGroup::builder().title("Answers").build();
+    let answers_group = adw::PreferencesGroup::builder()
+        .title(t!("attach-poll-answers"))
+        .build();
     let answer_rows: Rc<RefCell<Vec<adw::EntryRow>>> = Rc::new(RefCell::new(Vec::new()));
 
     let anonymous = adw::SwitchRow::builder()
-        .title("Anonymous")
-        .subtitle("Nobody sees who voted for what")
+        .title(t!("attach-poll-anonymous"))
+        .subtitle(t!("attach-poll-anonymous-subtitle"))
         .active(true)
         .build();
     let multiple = adw::SwitchRow::builder()
-        .title("Multiple answers")
-        .subtitle("Each person may choose more than one")
+        .title(t!("attach-poll-multiple"))
+        .subtitle(t!("attach-poll-multiple-subtitle"))
         .active(false)
         .build();
     let options_group = adw::PreferencesGroup::new();
@@ -387,7 +400,7 @@ fn create_poll(ctx: Rc<Ctx>) {
                 return;
             }
             let row = adw::EntryRow::builder()
-                .title(format!("Answer {}", index + 1))
+                .title(t!("attach-poll-answer", number = index + 1))
                 .build();
             row.set_max_width_chars(MAX_OPTION_CHARS as i32);
             row.connect_changed({
@@ -444,7 +457,8 @@ fn create_poll(ctx: Rc<Ctx>) {
                 .announce(Class::Urgent, &tg_summary::poll_problem_message(problem));
             return;
         }
-        ctx.announcer.announce(Class::Info, "Sending poll");
+        ctx.announcer
+            .announce(Class::Info, &t!("attach-poll-sending"));
         if let Err(error) = ctx
             .session
             .send_poll(ctx.chat_id, ctx.topic, ctx.reply_to, &draft)
@@ -452,8 +466,35 @@ fn create_poll(ctx: Rc<Ctx>) {
         {
             ctx.announcer.announce(
                 Class::Urgent,
-                &format!("The poll could not be sent: {error}"),
+                &t!("attach-poll-not-sent", error = error.to_string()),
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each failure is a whole sentence of its own, not "The {noun} could
+    /// not be sent", so Turkish can put the noun where it belongs.
+    #[test]
+    fn failures_are_whole_sentences_in_english_and_turkish() {
+        assert_eq!(
+            Kind::Photo.not_sent("too big"),
+            "The photo could not be sent: too big"
+        );
+        assert_eq!(
+            Kind::File.not_chosen("gone"),
+            "The file could not be chosen: gone"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                Kind::Photo.not_sent("too big"),
+                "Fotoğraf gönderilemedi: too big"
+            );
+            assert_eq!(Kind::File.not_chosen("gone"), "Dosya seçilemedi: gone");
+            assert_eq!(t!("attach-poll-answer", number = 3_usize), "Seçenek 3");
+        });
+    }
 }

@@ -4,14 +4,15 @@ use std::rc::Rc;
 
 use glib::clone;
 use tg_core::account::NotificationScope;
+use tg_i18n::t;
 
 use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "notifications-and-sounds",
-        "Notifications and sounds",
-        "Per chat type, plus the send and receive cues",
+        &t!("settings-notifications-title"),
+        &t!("settings-notifications-subtitle"),
     )
     .with_icon(
         &[
@@ -24,14 +25,14 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let mut scopes = Vec::new();
     for scope in NotificationScope::ALL {
         let enabled = adw::SwitchRow::builder()
-            .title(format!("{} — notifications", scope.label()))
+            .title(t!("settings-notifications-enabled", scope = scope.label()))
             .build();
         let preview = adw::SwitchRow::builder()
-            .title(format!("{} — message preview", scope.label()))
-            .subtitle("Show who wrote and what they wrote")
+            .title(t!("settings-notifications-preview", scope = scope.label()))
+            .subtitle(t!("settings-notifications-preview-subtitle"))
             .build();
         let pinned = adw::SwitchRow::builder()
-            .title(format!("{} — pinned messages", scope.label()))
+            .title(t!("settings-notifications-pinned", scope = scope.label()))
             .build();
         row.add_row(&enabled);
         row.add_row(&preview);
@@ -57,7 +58,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         pinned.is_active(),
                     );
                     let ctx2 = Rc::clone(&ctx);
-                    run(&ctx, "Notifications updated", async move {
+                    run(&ctx, t!("settings-notifications-updated"), async move {
                         // Read-modify-write: the object carries fields this
                         // client does not model, and writing a fresh one
                         // would reset them.
@@ -77,8 +78,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
     // This client's own cue preference lives here, where a user looks for it.
     let cues = adw::SwitchRow::builder()
-        .title("Sound cues")
-        .subtitle("Play a sound when a message is sent or received")
+        .title(t!("settings-notifications-sound-cues"))
+        .subtitle(t!("settings-notifications-sound-cues-subtitle"))
         .active(ctx.prefs.get().sound_cues)
         .build();
     row.add_row(&cues);

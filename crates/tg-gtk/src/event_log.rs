@@ -33,6 +33,7 @@ use tg_core::types::{
     ChatEvent, ChatEventAction, ChatEventLogFilters, ChatId, MessageSender, UserId,
 };
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus::wire_escape;
@@ -85,23 +86,23 @@ const FILTER_FLAGS: [EventFilterFlag; 15] = [
 ];
 
 impl EventFilterFlag {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            EventFilterFlag::MessageEdits => "Edited messages",
-            EventFilterFlag::MessageDeletions => "Deleted messages",
-            EventFilterFlag::MessagePins => "Pinned messages",
-            EventFilterFlag::MemberJoins => "New members",
-            EventFilterFlag::MemberLeaves => "Members who left",
-            EventFilterFlag::MemberInvites => "Added members",
-            EventFilterFlag::MemberPromotions => "Administrator changes",
-            EventFilterFlag::MemberRestrictions => "Restrictions and removals",
-            EventFilterFlag::MemberTagChanges => "Tag changes",
-            EventFilterFlag::InfoChanges => "Name, description and photo",
-            EventFilterFlag::SettingChanges => "Settings",
-            EventFilterFlag::InviteLinkChanges => "Invite links",
-            EventFilterFlag::VideoChatChanges => "Video chats",
-            EventFilterFlag::ForumChanges => "Topics",
-            EventFilterFlag::SubscriptionExtensions => "Subscriptions",
+            EventFilterFlag::MessageEdits => t!("event-log-kind-edits"),
+            EventFilterFlag::MessageDeletions => t!("event-log-kind-deletions"),
+            EventFilterFlag::MessagePins => t!("event-log-kind-pins"),
+            EventFilterFlag::MemberJoins => t!("event-log-kind-joins"),
+            EventFilterFlag::MemberLeaves => t!("event-log-kind-leaves"),
+            EventFilterFlag::MemberInvites => t!("event-log-kind-invites"),
+            EventFilterFlag::MemberPromotions => t!("event-log-kind-promotions"),
+            EventFilterFlag::MemberRestrictions => t!("event-log-kind-restrictions"),
+            EventFilterFlag::MemberTagChanges => t!("event-log-kind-tags"),
+            EventFilterFlag::InfoChanges => t!("event-log-kind-info"),
+            EventFilterFlag::SettingChanges => t!("event-log-kind-settings"),
+            EventFilterFlag::InviteLinkChanges => t!("event-log-kind-invite-links"),
+            EventFilterFlag::VideoChatChanges => t!("event-log-kind-video-chats"),
+            EventFilterFlag::ForumChanges => t!("event-log-kind-topics"),
+            EventFilterFlag::SubscriptionExtensions => t!("event-log-kind-subscriptions"),
         }
     }
 
@@ -179,7 +180,7 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Recent actions")
+        .title(t!("event-log-title"))
         .default_width(640)
         .default_height(600)
         .build();
@@ -188,7 +189,7 @@ pub fn present(
     let content = crate::widgets::dialog_content(10);
     content.append(
         &gtk::Label::builder()
-            .label(format!("Recent actions in {chat_title}"))
+            .label(t!("event-log-heading", chat = chat_title))
             .wrap(true)
             .xalign(0.0)
             .css_classes(["title-3"])
@@ -197,18 +198,18 @@ pub fn present(
     );
     content.append(
         &gtk::Label::builder()
-            .label(
-                "What administrators have done here in the last 48 hours. \
-                 Only administrators can see this, and it cannot be edited.",
-            )
+            .label(t!("event-log-intro"))
             .wrap(true)
             .xalign(0.0)
             .build(),
     );
 
     let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Search the log"));
-    let search_label = gtk::Label::builder().label("Search").xalign(0.0).build();
+    search.set_placeholder_text(Some(&t!("event-log-search-placeholder")));
+    let search_label = gtk::Label::builder()
+        .label(t!("common-search"))
+        .xalign(0.0)
+        .build();
     search.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
         search_label.upcast_ref()
     ])]);
@@ -216,11 +217,11 @@ pub fn present(
     search_row.append(&search_label);
     search.set_hexpand(true);
     search_row.append(&search);
-    let filters_button = gtk::Button::with_label("Filters\u{2026}");
+    let filters_button = gtk::Button::with_label(&t!("event-log-filters-button"));
     search_row.append(&filters_button);
     content.append(&search_row);
 
-    let status = crate::widgets::status_label("Loading\u{2026}");
+    let status = crate::widgets::status_label(t!("common-loading"));
     content.append(&status);
 
     let list = gtk::ListBox::builder()
@@ -228,12 +229,8 @@ pub fn present(
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Recent actions"),
-        gtk::accessible::Property::Description(
-            "Up and Down read each action, newest first. The Menu key or \
-             Shift F10 offers what can be done about one. A final Load more \
-             row fetches older actions.",
-        ),
+        gtk::accessible::Property::Label(&t!("event-log-title")),
+        gtk::accessible::Property::Description(&t!("event-log-list-help")),
     ]);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -242,7 +239,7 @@ pub fn present(
         .build();
     content.append(&scroller);
 
-    let close = gtk::Button::with_label("Close");
+    let close = gtk::Button::with_label(&t!("common-close"));
     close.set_halign(gtk::Align::End);
     content.append(&close);
     window.set_child(Some(&content));
@@ -332,7 +329,7 @@ fn reload(controller: &Rc<Controller>) {
     while let Some(row) = controller.list.first_child() {
         controller.list.remove(&row);
     }
-    controller.status.set_label("Loading\u{2026}");
+    controller.status.set_label(&t!("common-loading"));
     load(controller);
 }
 
@@ -377,12 +374,10 @@ fn load(controller: &Rc<Controller>) {
             Ok(events) => events,
             Err(error) => {
                 tracing::warn!(%error, "loading the chat event log failed");
-                controller
-                    .status
-                    .set_label("Recent actions could not be loaded");
+                controller.status.set_label(&t!("event-log-load-failed"));
                 controller.announcer.announce(
                     Class::Urgent,
-                    &format!("Recent actions could not be loaded: {error}"),
+                    &t!("event-log-load-failed-detail", error = error.to_string()),
                 );
                 return;
             }
@@ -413,7 +408,7 @@ fn load(controller: &Rc<Controller>) {
         if events.is_empty() {
             controller.exhausted.set(true);
         } else if !capped {
-            let row = append_row(&controller.list, "Load older actions");
+            let row = append_row(&controller.list, &t!("event-log-load-older"));
             *controller.more_row.borrow_mut() = Some(row);
             controller.rows.borrow_mut().push(Row {
                 anti_spam_message: None,
@@ -433,26 +428,32 @@ fn load(controller: &Rc<Controller>) {
 }
 
 fn summary(controller: &Rc<Controller>, capped: bool) -> String {
-    let shown = controller.shown.get();
     let filtered = !controller.search.text().is_empty()
         || controller.filters.get().is_some()
         || !controller.user_ids.borrow().is_empty();
+    summary_text(controller.shown.get(), filtered, capped)
+}
+
+/// The status line: how many actions are listed, whether a filter narrowed
+/// them, and whether the list stopped short of the log.
+fn summary_text(shown: usize, filtered: bool, capped: bool) -> String {
     if shown == 0 {
         return if filtered {
-            "No actions match this filter".to_owned()
+            t!("event-log-no-match")
         } else {
-            "No actions in the last 48 hours".to_owned()
+            t!("event-log-empty")
         };
     }
-    let noun = if shown == 1 { "action" } else { "actions" };
-    let mut text = format!("{shown} {noun}");
-    if filtered {
-        text.push_str(", filtered");
-    }
+    let text = if filtered {
+        t!("event-log-count-filtered", count = shown)
+    } else {
+        t!("event-log-count", count = shown)
+    };
     if capped {
-        text.push_str(". This is as far as the list goes");
+        t!("event-log-truncated", summary = text)
+    } else {
+        text
     }
-    text
 }
 
 /// Resolves every id a page's events name, once each.
@@ -566,7 +567,7 @@ fn open_event_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         // is better than a menu key that appears broken.
         controller
             .announcer
-            .announce(Class::Info, "This action can be read but not acted on");
+            .announce(Class::Info, &t!("event-log-no-actions"));
         return;
     };
     let anchor = match point {
@@ -580,10 +581,10 @@ fn open_event_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         anchor,
         vec![MenuLine::Item(MenuItem {
             id: "report-anti-spam".to_owned(),
-            label: "This was not spam".to_owned(),
+            label: t!("event-log-not-spam"),
             accelerator: None,
         })],
-        "Actions for this entry",
+        &t!("event-log-entry-actions"),
         move |_| report_false_positive(&acting, message_id),
         move || {
             if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
@@ -603,13 +604,13 @@ fn report_false_positive(controller: &Rc<Controller>, message_id: i64) {
             .report_supergroup_anti_spam_false_positive(controller.supergroup_id, message_id)
             .await
         {
-            Ok(()) => controller.announcer.announce(
-                Class::Info,
-                "Reported. Telegram will look at why this message was deleted.",
-            ),
-            Err(error) => controller
+            Ok(()) => controller
                 .announcer
-                .announce(Class::Urgent, &format!("The report was not sent: {error}")),
+                .announce(Class::Info, &t!("event-log-reported")),
+            Err(error) => controller.announcer.announce(
+                Class::Urgent,
+                &t!("event-log-report-failed", error = error.to_string()),
+            ),
         }
     });
 }
@@ -619,7 +620,7 @@ fn present_filters(controller: &Rc<Controller>) {
     let window = gtk::Window::builder()
         .transient_for(&controller.window)
         .modal(true)
-        .title("Filter recent actions")
+        .title(t!("event-log-filter-title"))
         .default_width(460)
         .default_height(560)
         .build();
@@ -628,7 +629,7 @@ fn present_filters(controller: &Rc<Controller>) {
     let content = crate::widgets::dialog_content(10);
     content.append(
         &gtk::Label::builder()
-            .label("Filter recent actions")
+            .label(t!("event-log-filter-title"))
             .wrap(true)
             .xalign(0.0)
             .css_classes(["title-3"])
@@ -637,7 +638,7 @@ fn present_filters(controller: &Rc<Controller>) {
     );
     content.append(
         &gtk::Label::builder()
-            .label("With nothing ticked, every kind of action is shown.")
+            .label(t!("event-log-filter-intro"))
             .wrap(true)
             .xalign(0.0)
             .build(),
@@ -650,8 +651,8 @@ fn present_filters(controller: &Rc<Controller>) {
         .css_classes(["card-list"])
         .build();
     kinds.update_property(&[
-        gtk::accessible::Property::Label("Kinds of action"),
-        gtk::accessible::Property::Description("Space includes or excludes one kind"),
+        gtk::accessible::Property::Label(&t!("event-log-filter-kinds")),
+        gtk::accessible::Property::Description(&t!("event-log-filter-kinds-help")),
     ]);
     focus::ignore_horizontal_arrows(&kinds);
     for flag in FILTER_FLAGS {
@@ -692,10 +693,8 @@ fn present_filters(controller: &Rc<Controller>) {
         .css_classes(["card-list"])
         .build();
     people.update_property(&[
-        gtk::accessible::Property::Label("Administrators"),
-        gtk::accessible::Property::Description(
-            "Space includes or excludes one. With nobody ticked, everyone is shown.",
-        ),
+        gtk::accessible::Property::Label(&t!("event-log-filter-admins")),
+        gtk::accessible::Property::Description(&t!("event-log-filter-admins-help")),
     ]);
     focus::ignore_horizontal_arrows(&people);
     let chosen: Rc<RefCell<Vec<UserId>>> =
@@ -708,10 +707,10 @@ fn present_filters(controller: &Rc<Controller>) {
     content.append(&people_scroller);
 
     let buttons = crate::widgets::button_row();
-    let clear = gtk::Button::with_label("Show everything");
-    let cancel = gtk::Button::with_label("Cancel");
+    let clear = gtk::Button::with_label(&t!("event-log-filter-clear"));
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
     let apply = gtk::Button::builder()
-        .label("Apply")
+        .label(t!("event-log-filter-apply"))
         .css_classes(["suggested-action"])
         .build();
     buttons.append(&clear);
@@ -801,9 +800,9 @@ fn present_filters(controller: &Rc<Controller>) {
                 .user(admin.user_id)
                 .map(|user| user.full_name())
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| format!("User {}", admin.user_id));
+                .unwrap_or_else(|| t!("event-log-user-fallback", id = admin.user_id.to_string()));
             let label = if admin.is_owner {
-                format!("{name}, owner")
+                t!("event-log-filter-owner", name = name)
             } else {
                 name
             };
@@ -853,5 +852,38 @@ fn flag_is_set(filters: &ChatEventLogFilters, flag: EventFilterFlag) -> bool {
         EventFilterFlag::VideoChatChanges => filters.video_chat_changes,
         EventFilterFlag::ForumChanges => filters.forum_changes,
         EventFilterFlag::SubscriptionExtensions => filters.subscription_extensions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_counts_and_qualifies() {
+        assert_eq!(
+            summary_text(0, false, false),
+            "No actions in the last 48 hours"
+        );
+        assert_eq!(summary_text(1, false, false), "1 action");
+        assert_eq!(
+            summary_text(500, true, true),
+            "500 actions, filtered. This is as far as the list goes"
+        );
+    }
+
+    #[test]
+    fn summary_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                summary_text(0, true, false),
+                "Bu filtreyle eşleşen işlem yok"
+            );
+            assert_eq!(summary_text(1, false, false), "1 işlem");
+            assert_eq!(
+                summary_text(500, true, true),
+                "500 işlem, filtrelenmiş. Liste daha fazlasını gösteremiyor"
+            );
+        });
     }
 }

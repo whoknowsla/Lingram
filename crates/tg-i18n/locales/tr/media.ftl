@@ -1,0 +1,155 @@
+# Mesaj medyasını görüntüleme ve dinleme: fotoğraf, video ve ses pencereleri,
+# profil fotoğrafı görüntüleyicisi, dosyaları Lingram dışında açma ve
+# kaydetme, sesli mesaj oynatıcısı ve kaydedicisi, ses cihazları.
+
+## Bir mesajın medyasını açma. $kind şunlardan biridir: photo, video, gif,
+## music, voice (sesli mesaj), round (görüntülü mesaj), document.
+
+media-nothing-to-open = Bu mesajda açılacak bir şey yok
+media-download-in-progress = { $kind ->
+    [photo] Fotoğraf zaten indiriliyor
+    [video] Video zaten indiriliyor
+    [gif] GIF zaten indiriliyor
+    [music] Müzik zaten indiriliyor
+    [voice] Sesli mesaj zaten indiriliyor
+    [round] Görüntülü mesaj zaten indiriliyor
+   *[document] Belge zaten indiriliyor
+}
+media-downloading = { $kind ->
+    [photo] Fotoğraf indiriliyor
+    [video] Video indiriliyor
+    [gif] GIF indiriliyor
+    [music] Müzik indiriliyor
+    [voice] Sesli mesaj indiriliyor
+    [round] Görüntülü mesaj indiriliyor
+   *[document] Belge indiriliyor
+}
+media-download-failed = { $kind ->
+    [photo] Fotoğraf indirilemedi
+    [video] Video indirilemedi
+    [gif] GIF indirilemedi
+    [music] Müzik indirilemedi
+    [voice] Sesli mesaj indirilemedi
+    [round] Görüntülü mesaj indirilemedi
+   *[document] Belge indirilemedi
+}
+media-unavailable = { $kind ->
+    [photo] Fotoğraf kullanılamıyor
+    [video] Video kullanılamıyor
+    [gif] GIF kullanılamıyor
+    [music] Müzik kullanılamıyor
+    [voice] Sesli mesaj kullanılamıyor
+    [round] Görüntülü mesaj kullanılamıyor
+   *[document] Belge kullanılamıyor
+}
+media-ready = { $kind ->
+    [photo] Fotoğraf hazır
+    [video] Video hazır
+    [gif] GIF hazır
+    [music] Müzik hazır
+    [voice] Sesli mesaj hazır
+    [round] Görüntülü mesaj hazır
+   *[document] Belge hazır
+}
+
+## Profil fotoğrafı görüntüleyicisi: önce küçük bir önizleme, indirildikçe
+## tam boyutlu fotoğraf.
+
+# Görüntüleyici penceresinin başlığı. $title sohbetin ya da kişinin adıdır.
+media-profile-picture-title = Profil fotoğrafı, { $title }
+media-profile-picture-description = Tam boyutlu fotoğraf inerken önizleme hemen gösterilir
+# İndirme ilerleme çubuğunun adı.
+media-profile-picture-progress = Tam boyutlu profil fotoğrafının indirilmesi
+media-profile-picture-cancel = Profil fotoğrafının indirilmesini iptal et
+media-profile-picture-cancel-description = Tam çözünürlüklü indirmeyi iptal eder; önizleme açık kalır
+media-profile-picture-opened = Profil fotoğrafının önizlemesi açıldı; tam boyutlu fotoğraf indiriliyor
+media-profile-picture-low-resolution = Düşük çözünürlüklü önizleme gösteriliyor; tam boyutlu fotoğraf indiriliyor
+media-profile-picture-downloading = Profil fotoğrafı indiriliyor…
+media-profile-picture-downloading-full = Tam boyutlu profil fotoğrafı indiriliyor
+# $percent 0 ile 100 arasında bir tam sayıdır.
+media-profile-picture-downloading-percent = Tam boyutlu profil fotoğrafı indiriliyor, %{ $percent }
+media-profile-picture-downloading-full-resolution = Tam çözünürlüklü profil fotoğrafı indiriliyor…
+media-profile-picture-unavailable = Tam boyutlu profil fotoğrafı kullanılamıyor
+media-profile-picture-download-failed = Tam boyutlu profil fotoğrafı indirilemedi
+media-profile-picture-ready = Tam boyutlu profil fotoğrafı hazır
+media-profile-picture-download = Tam boyutlu profil fotoğrafını indir
+media-profile-picture-cancelled-status = Tam boyutlu fotoğrafın indirilmesi iptal edildi; önizleme açık kalıyor
+media-profile-picture-cancelled = Profil fotoğrafının indirilmesi iptal edildi
+media-profile-picture-too-large = Bu profil fotoğrafı güvenle gösterilemeyecek kadar büyük
+media-profile-picture-full = Tam çözünürlüklü profil fotoğrafı
+media-profile-picture-small-description = Küçük profil fotoğrafı önizlemesi; tam çözünürlüklüsü indiriliyor
+media-profile-picture-small-status = Küçük profil fotoğrafı gösteriliyor; tam boyutlu fotoğraf indiriliyor
+
+## Dosyaları Lingram dışında açma ve kaydetme.
+
+media-picture-too-large = Bu resim burada gösterilemeyecek kadar büyük ya da alışılmadık. Bunun yerine resim görüntüleyicinizde açılıyor.
+# Kullanıcı riskli bir dosyayı açmaktan vazgeçtiğinde söylenir.
+media-not-opened = Açılmadı
+media-opened-externally = Varsayılan uygulamanızda açıldı
+media-no-application = Bu sistemde o dosyayı açabilecek bir uygulama yok
+media-file-unavailable = Dosya kullanılamıyor
+# Mesajın medyasını kaydeden dosya seçicinin başlığı.
+media-save-as = Farklı kaydet
+media-location-not-writable = O konuma yazılamıyor
+# $path kaydedilen dosyanın tam yoludur.
+media-saved-as = Şu adla kaydedildi: { $path }
+# $error sistemin hataya dair kendi açıklamasıdır.
+media-save-failed = Dosya kaydedilemedi: { $error }
+
+## Video ve ses oynatıcıları.
+
+# Oynatma sona erdiğinde söylenir ve oynat düğmesinde gösterilir.
+media-finished = Bitti
+# Bir şey oynarken oynat düğmesinde yazan sözcük.
+media-pause = Duraklat
+# Oynatma duraklatılmışken oynat düğmesinde yazan sözcük.
+media-play = Oynat
+media-pause-video = Videoyu duraklat
+media-play-video = Videoyu oynat
+media-finished-video = Video bitti
+media-pause-audio = Sesi duraklat
+media-play-audio = Sesi oynat
+media-finished-audio = Ses bitti
+# Konum kaydırıcılarının adları.
+media-video-position = Video konumu
+media-audio-position = Ses konumu
+# Kaydırıcının altında gösterilir. $position ve $duration 1:05 gibi sürelerdir.
+media-elapsed = { $position } / { $duration }
+# Süre öğrenilince söylenir. $duration 1:05 gibi bir süredir.
+media-playing-duration = Oynatılıyor, { $duration }
+media-playback-speed = Oynatma hızı
+media-open-externally = Medya oynatıcınızda aç
+media-mpv-video-failed = libmpv bu videoyu oynatamadı; GStreamer deneniyor
+media-mpv-audio-failed = libmpv bu sesi oynatamadı; GStreamer deneniyor
+media-mpv-unavailable = libmpv kullanılamıyor; medya GStreamer ile oynatılacak
+
+## GStreamer bir dosyayı çözemediğinde.
+
+# GStreamer'ın eksik bildirdiği kod çözücü sayısı; media-missing-plugins içinde okunur.
+media-missing-decoders = { $count ->
+    [one] gerekli bir kod çözücü
+   *[other] { $count } gerekli kod çözücü
+}
+# GStreamer neyin eksik olduğunu söylemediğinde media-missing-plugins içinde kullanılır.
+media-missing-decoder-unknown = bir ses ya da video kod çözücüsü
+# $detail eksik olandır: media-missing-decoders, media-missing-decoder-unknown
+# ya da GStreamer'ın eksik parçalara verdiği, virgülle ayrılmış adlar.
+media-missing-plugins = GStreamer bu dosyayı oynatamıyor; eksik olan: { $detail }. GStreamer libav codec paketini kurun: Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav. Dosya bunun yerine medya oynatıcınızda açılıyor.
+media-cannot-play = Bu uygulama o dosyayı oynatamıyor. Dosya bunun yerine medya oynatıcınızda açılıyor.
+
+## Sesli mesaj oynatıcısı ve kaydedicisi.
+
+voice-playback-unavailable = Bu sistemde ses oynatılamıyor
+voice-invalid-path = Ses dosyasının yerel yolu geçersiz
+voice-could-not-play = Bu ses oynatılamadı
+voice-recording-unavailable = Bu sistemde kayıt yapılamıyor
+# $error sistemin hataya dair kendi açıklamasıdır.
+voice-recording-folder-failed = Kayıt klasörü hazırlanamadı: { $error }
+voice-no-recorder = Bu sistemde çalışan bir ses kaydedici yok
+voice-microphone-failed = Mikrofon başlatılamadı
+voice-nothing-recorded = Hiçbir şey kaydedilmedi
+
+## Ses cihazları.
+
+# Kendi adını bildirmeyen bir ses kartına ya da kulaklığa verilen ad.
+audio-device-unnamed = Ses cihazı

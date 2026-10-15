@@ -13,6 +13,7 @@ use adw::prelude::*;
 use glib::clone;
 use tg_core::types::{ChatId, Message, MessageContent, Poll, PollKind};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -35,7 +36,7 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Poll")
+        .title(t!("poll-title"))
         .default_width(520)
         .default_height(560)
         .build();
@@ -59,11 +60,11 @@ pub fn present(
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Poll answers"),
-        gtk::accessible::Property::Description(if can_vote {
-            "Use Up and Down to move, Enter or Space to choose, then Tab to Vote"
+        gtk::accessible::Property::Label(&t!("poll-answers")),
+        gtk::accessible::Property::Description(&if can_vote {
+            t!("poll-answers-help-vote")
         } else {
-            "Use Up and Down to read the results, then Tab to Close"
+            t!("poll-answers-help-results")
         }),
     ]);
 
@@ -115,12 +116,12 @@ pub fn present(
 
     let buttons = crate::widgets::button_row();
     let vote = gtk::Button::builder()
-        .label("Vote")
+        .label(t!("poll-vote"))
         .css_classes(["suggested-action"])
         .sensitive(false)
         .visible(can_vote)
         .build();
-    let close = gtk::Button::with_label("Close");
+    let close = gtk::Button::with_label(&t!("common-close"));
     buttons.append(&close);
     buttons.append(&vote);
     content.append(&buttons);
@@ -154,12 +155,12 @@ pub fn present(
             let label = poll
                 .options
                 .get(index as usize)
-                .map(|option| option.text.as_str())
-                .unwrap_or("Answer");
+                .map(|option| option.text.clone())
+                .unwrap_or_else(|| t!("poll-answer-fallback"));
             let announcement = if chosen.contains(&index) {
-                format!("Selected {label}")
+                t!("poll-selected", answer = label)
             } else {
-                format!("Unselected {label}")
+                t!("poll-unselected", answer = label)
             };
             announcer.announce(Class::Info, &announcement);
         }
@@ -187,11 +188,14 @@ pub fn present(
                     .await
                 {
                     Ok(()) => {
-                        announcer.announce(Class::Info, "Vote submitted");
+                        announcer.announce(Class::Info, &t!("poll-vote-submitted"));
                         window.close();
                     }
                     Err(error) => {
-                        announcer.announce(Class::Urgent, &format!("Vote failed: {error}"));
+                        announcer.announce(
+                            Class::Urgent,
+                            &t!("poll-vote-failed", error = error.to_string()),
+                        );
                         button.set_sensitive(true);
                         button.grab_focus();
                     }
@@ -240,22 +244,17 @@ pub fn present(
 
 fn poll_status(poll: &Poll, can_vote: bool) -> String {
     let mut parts = vec![match &poll.kind {
-        PollKind::Quiz { .. } => "Quiz".to_owned(),
-        PollKind::Regular if poll.is_anonymous => "Anonymous poll".to_owned(),
-        PollKind::Regular => "Public poll".to_owned(),
+        PollKind::Quiz { .. } => t!("poll-kind-quiz"),
+        PollKind::Regular if poll.is_anonymous => t!("poll-kind-anonymous"),
+        PollKind::Regular => t!("poll-kind-public"),
     }];
-    let noun = if poll.total_voter_count == 1 {
-        "vote"
-    } else {
-        "votes"
-    };
-    parts.push(format!("{} {noun}", poll.total_voter_count));
+    parts.push(t!("poll-votes", count = poll.total_voter_count));
     if poll.is_closed {
-        parts.push("Final results".to_owned());
+        parts.push(t!("poll-final-results"));
     } else if !poll.vote_restriction.is_empty() {
         parts.push(poll.vote_restriction.clone());
     } else if !can_vote {
-        parts.push("You already voted".to_owned());
+        parts.push(t!("poll-already-voted"));
     }
     parts.join(", ")
 }
@@ -264,23 +263,18 @@ fn option_label(poll: &Poll, index: usize, include_choice_text: bool) -> String 
     let option = &poll.options[index];
     let mut parts = vec![option.text.clone()];
     if poll.can_see_results || poll.is_closed || option.is_chosen {
-        parts.push(format!("{} percent", option.vote_percentage));
-        let noun = if option.voter_count == 1 {
-            "vote"
-        } else {
-            "votes"
-        };
-        parts.push(format!("{} {noun}", option.voter_count));
+        parts.push(t!("poll-option-percent", percent = option.vote_percentage));
+        parts.push(t!("poll-votes", count = option.voter_count));
     }
     if option.is_chosen && include_choice_text {
-        parts.push("your choice".to_owned());
+        parts.push(t!("poll-your-choice"));
     }
     if let PollKind::Quiz {
         correct_option_ids, ..
     } = &poll.kind
     {
         if correct_option_ids.contains(&(index as i32)) {
-            parts.push("correct answer".to_owned());
+            parts.push(t!("poll-correct-answer"));
         }
     }
     parts.join(", ")
@@ -334,6 +328,33 @@ mod tests {
         assert_eq!(
             option_label(&poll(), 0, true),
             "Yes, 100 percent, 2 votes, your choice"
+        );
+    }
+
+    #[test]
+    fn option_and_status_narration_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                option_label(&poll(), 0, true),
+                "Yes, %100, 2 oy, sizin seçiminiz"
+            );
+            let mut closed = poll();
+            closed.is_closed = true;
+            closed.total_voter_count = 1;
+            assert_eq!(
+                poll_status(&closed, false),
+                "Anonim anket, 1 oy, Kesin sonuçlar"
+            );
+        });
+    }
+
+    #[test]
+    fn status_counts_one_vote_in_the_singular() {
+        let mut one = poll();
+        one.total_voter_count = 1;
+        assert_eq!(
+            poll_status(&one, false),
+            "Anonymous poll, 1 vote, You already voted"
         );
     }
 }

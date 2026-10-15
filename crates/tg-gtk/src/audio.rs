@@ -445,7 +445,7 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
     Some(AudioDevice {
         id,
         name: if name.is_empty() {
-            "Audio device".to_owned()
+            tg_i18n::t!("audio-device-unnamed")
         } else {
             name
         },

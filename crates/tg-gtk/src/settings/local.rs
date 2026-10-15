@@ -7,6 +7,7 @@ use glib::clone;
 use tg_core::settings::{
     nearest_playback_speed, AppSettings, ColorScheme, Verbosity, PLAYBACK_SPEEDS,
 };
+use tg_i18n::t;
 
 use super::{action_row, category, Category, Ctx};
 use crate::announcer::Class;
@@ -14,8 +15,8 @@ use crate::announcer::Class;
 pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let row = category(
         "appearance",
-        "Appearance",
-        "Theme, message text size, and where conversations open",
+        &t!("settings-appearance-title"),
+        &t!("settings-appearance-subtitle"),
     )
     .with_icon(
         &[
@@ -29,8 +30,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let scheme_labels: Vec<String> = ColorScheme::ALL.iter().map(|s| s.label()).collect();
     let scheme_labels: Vec<&str> = scheme_labels.iter().map(String::as_str).collect();
     let (scheme_row, scheme) = super::choice_row(
-        "Theme",
-        "Light, dark, or whatever the desktop uses",
+        &t!("settings-appearance-theme"),
+        &t!("settings-appearance-theme-subtitle"),
         &scheme_labels,
         ColorScheme::ALL
             .iter()
@@ -51,8 +52,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
 
     let (min, max) = AppSettings::FONT_SCALE_RANGE;
     let scale = adw::SpinRow::builder()
-        .title("Message text size")
-        .subtitle("A multiplier applied to the conversation")
+        .title(t!("settings-appearance-text-size"))
+        .subtitle(t!("settings-appearance-text-size-subtitle"))
         .adjustment(&gtk::Adjustment::new(
             settings.font_scale,
             min,
@@ -78,10 +79,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     // window of its own is the only container Tab cannot leave, so nothing
     // outside the conversation is reachable until Escape closes it.
     let split_view = adw::SwitchRow::builder()
-        .title("Split view: conversations in their own window")
-        .subtitle(
-            "Opening a chat opens a separate window holding only that conversation; Tab stays inside it and Escape closes it and returns to the chat list",
-        )
+        .title(t!("settings-appearance-split-view"))
+        .subtitle(t!("settings-appearance-split-view-subtitle"))
         .active(settings.split_view)
         .build();
     row.add_row(&split_view);
@@ -100,8 +99,8 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
 pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let row = category(
         "accessibility-and-behaviour",
-        "Accessibility and behaviour",
-        "How much is spoken, which key sends, voice message speed, read receipts",
+        &t!("settings-accessibility-title"),
+        &t!("settings-accessibility-subtitle"),
     )
     .with_icon(&["preferences-desktop-accessibility-symbolic"], 5);
     let settings = ctx.prefs.get();
@@ -109,8 +108,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     let verbosity_labels: Vec<String> = Verbosity::ALL.iter().map(|v| v.label()).collect();
     let verbosity_labels: Vec<&str> = verbosity_labels.iter().map(String::as_str).collect();
     let (verbosity_row, verbosity) = super::choice_row(
-        "Spoken announcements",
-        "How much the app says on its own",
+        &t!("settings-accessibility-announcements"),
+        &t!("settings-accessibility-announcements-subtitle"),
         &verbosity_labels,
         Verbosity::ALL
             .iter()
@@ -128,14 +127,19 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
             ctx.prefs.update(|settings| settings.verbosity = value);
             // Announced as urgent so it is heard even when the new tier would
             // otherwise silence it.
-            ctx.announcer
-                .announce(Class::Urgent, &format!("Announcements: {}", value.label()));
+            ctx.announcer.announce(
+                Class::Urgent,
+                &t!(
+                    "settings-accessibility-announcements-changed",
+                    level = value.label()
+                ),
+            );
         }
     ));
 
     let enter = adw::SwitchRow::builder()
-        .title("Enter sends the message")
-        .subtitle("When off, Enter starts a new line and Ctrl+Enter sends")
+        .title(t!("settings-accessibility-enter-sends"))
+        .subtitle(t!("settings-accessibility-enter-sends-subtitle"))
         .active(settings.send_by_enter)
         .build();
     row.add_row(&enter);
@@ -157,8 +161,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         .collect();
     let speed_refs: Vec<&str> = speed_labels.iter().map(String::as_str).collect();
     let (speed_row, speed) = super::choice_row(
-        "Voice message speed",
-        "The speed voice messages start playing at; Shift with Left and Right change the one playing",
+        &t!("settings-accessibility-voice-speed"),
+        &t!("settings-accessibility-voice-speed-subtitle"),
         &speed_refs,
         PLAYBACK_SPEEDS
             .iter()
@@ -181,8 +185,8 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
     ));
 
     let mark_read = adw::SwitchRow::builder()
-        .title("Mark messages as read while reading")
-        .subtitle("When off, messages stay unread until you send something")
+        .title(t!("settings-accessibility-mark-read"))
+        .subtitle(t!("settings-accessibility-mark-read-subtitle"))
         .active(settings.mark_read_on_scroll)
         .build();
     row.add_row(&mark_read);
@@ -200,25 +204,26 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
 }
 
 pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
+    // "Lingram" and the version are data; only the sentence around them is
+    // wording.
     let row = category(
         "about",
-        "About",
+        &t!("settings-about-title"),
         concat!("Lingram ", env!("CARGO_PKG_VERSION")),
     )
     .with_icon(&["help-about-symbolic"], 4);
     row.add_row(&action_row(
         "Lingram",
-        concat!(
-            "version ",
-            env!("CARGO_PKG_VERSION"),
-            " — keyboard-first Telegram for Linux"
+        &t!(
+            "settings-about-version",
+            version = env!("CARGO_PKG_VERSION")
         ),
     ));
     // The file really in use, not where it usually is: the data directory
     // follows `XDG_DATA_HOME`, and the user reading this is usually about to
     // go and look at it.
     row.add_row(&action_row(
-        "Settings file",
+        &t!("settings-about-settings-file"),
         &ctx.prefs.file().display().to_string(),
     ));
     row

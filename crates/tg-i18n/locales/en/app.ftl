@@ -1,0 +1,178 @@
+# The main window: its navigation menu, tabs and connection status, the chat
+# list and its actions, forwarding, the Attach menu, and desktop
+# notifications.
+
+## The navigation menu
+
+app-menu-chats = Chats
+app-menu-archived-chats = Archived Chats
+app-menu-saved-messages = Saved Messages
+app-menu-new-group = New Group
+app-menu-new-channel = New Channel
+# The heading over the list of signed-in accounts.
+app-menu-accounts = Accounts
+app-menu-add-account = Add Account
+app-navigation-menu = Navigation menu
+# The short tooltip on the menu's button.
+app-navigation-menu-tooltip = Menu
+app-navigation-menu-description = Opens navigation options such as Saved Messages, creating a group or channel, switching account, and adding an account
+
+## Tabs, pages and windows
+
+app-tab-chats = Chats
+app-tab-settings = Settings
+# The title of the side panel that holds the chat list.
+app-sidebar = Chats
+# The title of an open chat's page, and of its window in split view while the
+# chat has no title of its own.
+app-conversation = Conversation
+# A forum's list of topics.
+app-topics = Topics
+# The button that leaves the sign-in screen of an account being added, when
+# the account to return to has no name yet.
+app-cancel-new-account = Cancel adding this account
+
+## Announcements
+
+app-opening-saved-messages = Opening Saved Messages
+app-saved-messages-failed = Saved Messages could not be opened: { $error }
+# Said when focus lands on the chat list.
+app-chat-list = Chat list
+app-search-cleared = Search cleared
+app-split-view-on = Split view on: conversations open in their own window
+app-split-view-off = Split view off: conversations open beside the chat list
+app-signed-in = Signed in, chat list
+
+## The connection status line
+
+app-connection-waiting = Waiting for network…
+app-connection-connecting = Connecting…
+app-connection-updating = Updating…
+app-connection-ready = Connected
+
+## Accounts
+## These complete "The database could not be set aside: …".
+
+accounts-gone = the account no longer exists
+accounts-not-closed = TDLib did not confirm it closed
+
+## The chat list
+
+chat-list-label = Chat list
+chat-list-archived-label = Archived chats
+# The list's description: the keys that work in it.
+chat-list-keys = Up and Down move between chats, Enter opens the focused chat, the Menu key or Shift F10 opens chat actions, Tab leaves the list
+chat-list-empty = No chats
+chat-list-archived-empty = No archived chats
+# The name of a chat's context menu; $title is the chat's name.
+chat-list-actions = Actions for { $title }
+chat-list-archived = Chat archived
+chat-list-unarchived = Chat unarchived
+# $error is the reason Telegram gave.
+chat-list-move-failed = Could not move the chat: { $error }
+chat-list-pinned = Chat pinned
+chat-list-unpinned = Chat unpinned
+chat-list-pin-failed = Could not change the chat pin: { $error }
+chat-list-muted = Chat muted
+chat-list-unmuted = Chat unmuted
+chat-list-mute-failed = Could not change notifications: { $error }
+chat-list-marked-read = Chat marked as read
+chat-list-marked-unread = Chat marked as unread
+chat-list-read-failed = Could not change the read state: { $error }
+chat-list-block-failed = Could not change the block: { $error }
+
+## Starting a secret chat from the chat list
+
+# $title is the other person's name.
+chat-list-secret-heading = Start a secret chat with { $title }?
+chat-list-secret-body = Secret chats are end-to-end encrypted and live only on the two devices that take part. This opens a new conversation, separate from the existing one, and it stays empty until the other person's device comes online.
+chat-list-secret-start = Start
+chat-list-secret-created = Secret chat with { $title } created, waiting for their device
+chat-list-secret-failed = Could not start the secret chat: { $error }
+
+## Deleting a chat
+
+# $title is the chat's name.
+chat-list-delete-heading = Delete { $title }?
+chat-list-delete-leaves = This also leaves the group or channel. This cannot be undone.
+chat-list-delete-history = The chat history will be removed from your chat list. This cannot be undone.
+# A check box; $title is the other person's name.
+chat-list-delete-revoke = Also delete for { $title }
+chat-list-delete-revoke-description = Removes the conversation from their device too, not only from yours
+chat-list-delete-confirm = Delete chat
+chat-list-deleted-both = Chat deleted for both of you
+chat-list-deleted = Chat deleted
+chat-list-delete-failed = Could not delete the chat: { $error }
+
+## Forwarding messages
+
+# The window's title.
+forward-title = { $count ->
+    [one] Forward { $count } message
+   *[other] Forward { $count } messages
+}
+forward-search-placeholder = Search chats or @username
+forward-search-label = Forward to
+forward-search-description = Type a name, then press Down and Enter to choose a chat.
+# The name of the list of chats to forward to.
+forward-results = Chats
+forward-without-author = Forward without quoting the author
+# $title is the chat the messages went to.
+forward-done = { $count ->
+    [one] Forwarded { $count } message to { $title }
+   *[other] Forwarded { $count } messages to { $title }
+}
+# The same, for a chat with no title.
+forward-done-unnamed = { $count ->
+    [one] Forwarded { $count } message to the chat
+   *[other] Forwarded { $count } messages to the chat
+}
+forward-failed = Could not forward: { $error }
+
+## Attaching a photo or a file
+
+# The name of the Attach menu.
+attach-menu = Attach
+attach-choose-photo = Choose a photo to send
+attach-choose-file = Choose a file to send
+# The file chooser's confirm button.
+attach-choose = Choose
+# The name of the file chooser's filter that shows only pictures.
+attach-images-filter = Images
+# $error is the desktop's own reason.
+attach-photo-not-chosen = The photo could not be chosen: { $error }
+attach-file-not-chosen = The file could not be chosen: { $error }
+attach-no-local-file = That location has no local file this app can upload
+attach-send-photo = Send photo
+attach-send-file = Send file
+attach-send = Send
+attach-caption = Caption (optional)
+attach-as-file = Send as file
+attach-as-file-subtitle = Keeps the original quality instead of compressing it
+attach-caption-too-long = The caption is too long
+# $error is the reason Telegram gave.
+attach-photo-not-sent = The photo could not be sent: { $error }
+attach-file-not-sent = The file could not be sent: { $error }
+
+## Creating a poll
+
+attach-poll-heading = Create a poll
+attach-poll-question = Question
+attach-poll-answers = Answers
+# The field for one answer; $number counts from 1.
+attach-poll-answer = Answer { $number }
+attach-poll-anonymous = Anonymous
+attach-poll-anonymous-subtitle = Nobody sees who voted for what
+attach-poll-multiple = Multiple answers
+attach-poll-multiple-subtitle = Each person may choose more than one
+attach-poll-sending = Sending poll
+attach-poll-not-sent = The poll could not be sent: { $error }
+
+## Desktop notifications
+
+notifications-call-title = Telegram call
+notifications-call-body = Incoming call
+notifications-secret-message = You have a new secret message
+notifications-new-message = You have a new message
+# A group message's notification: $name is who sent it, $text the message.
+notifications-sender-body = { $name }: { $text }

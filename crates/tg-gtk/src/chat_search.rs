@@ -15,6 +15,7 @@ use gtk::prelude::*;
 use tg_core::localtime::now_unix;
 use tg_core::types::{ChatId, ChatMessageSearchOffset, Message, MessageId, MessageTopic};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -66,7 +67,7 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(format!("Search in {chat_title}"))
+        .title(t!("search-messages-title", chat = chat_title))
         .default_width(620)
         .default_height(520)
         .build();
@@ -77,18 +78,16 @@ pub fn present(
     root.set_margin_end(12);
 
     let entry = gtk::SearchEntry::builder()
-        .placeholder_text("Search messages")
+        .placeholder_text(t!("search-messages-placeholder"))
         .build();
     entry.update_property(&[
-        gtk::accessible::Property::Label(&format!("Search messages in {chat_title}")),
-        gtk::accessible::Property::Description(
-            "Type a word or phrase. Down moves to the results. Escape closes search.",
-        ),
+        gtk::accessible::Property::Label(&t!("search-messages-label", chat = chat_title)),
+        gtk::accessible::Property::Description(&t!("search-messages-description")),
     ]);
     root.append(&entry);
 
     let status = gtk::Label::builder()
-        .label("Type a word or phrase to search this conversation")
+        .label(t!("search-messages-prompt"))
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -100,10 +99,8 @@ pub fn present(
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Message search results"),
-        gtk::accessible::Property::Description(
-            "Use Up and Down, then Enter to jump to a message. A final Load more row fetches older results.",
-        ),
+        gtk::accessible::Property::Label(&t!("search-messages-results")),
+        gtk::accessible::Property::Description(&t!("search-messages-results-description")),
     ]);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -113,7 +110,7 @@ pub fn present(
     root.append(&scroller);
 
     let close = gtk::Button::builder()
-        .label("Close")
+        .label(t!("common-close"))
         .halign(gtk::Align::End)
         .build();
     root.append(&close);
@@ -232,12 +229,10 @@ fn schedule_query(inner: &Rc<Inner>, query: String) {
         if let Some(timer) = inner.timer.borrow_mut().take() {
             timer.remove();
         }
-        inner
-            .status
-            .set_label("Type a word or phrase to search this conversation");
+        inner.status.set_label(&t!("search-messages-prompt"));
         return;
     }
-    inner.status.set_label("Searching…");
+    inner.status.set_label(&t!("search-messages-searching"));
     crate::timers::debounce(
         inner,
         |inner| &inner.timer,
@@ -257,7 +252,7 @@ fn load_more(inner: &Rc<Inner>) {
     // The "Load more" row stays until the page is in hand: removed now, a
     // failed request would leave nothing to retry with, and the row the user
     // is standing on would vanish from under them while they wait.
-    inner.status.set_label("Loading more results…");
+    inner.status.set_label(&t!("search-messages-loading-more"));
     request_page(
         inner,
         inner.query.borrow().clone(),
@@ -312,15 +307,7 @@ fn request_page(
                         .iter()
                         .filter(|row| matches!(row, SearchRow::Message(_)))
                         .count();
-                    let text = if shown == 0 {
-                        format!("No results for {query}")
-                    } else if page.total_count >= 0 {
-                        format!("{shown} of {} results", page.total_count)
-                    } else if page_count == 1 {
-                        "1 result".to_owned()
-                    } else {
-                        format!("{shown} results")
-                    };
+                    let text = results_status(&query, shown, page.total_count, page_count);
                     inner.status.set_label(&text);
                     inner.announcer.announce(Class::Info, &text);
                     if append {
@@ -336,14 +323,34 @@ fn request_page(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "message search failed");
-                    inner.status.set_label("Message search failed");
-                    inner
-                        .announcer
-                        .announce(Class::Urgent, &format!("Message search failed: {error}"));
+                    inner.status.set_label(&t!("search-messages-failed"));
+                    inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("search-messages-failed-error", error = error.to_string()),
+                    );
                 }
             }
         }
     ));
+}
+
+/// The status line and announcement after a page of results: how many are
+/// listed, of how many Telegram found when it says (`total_count` is -1
+/// when it does not).
+fn results_status(query: &str, shown: usize, total_count: i64, page_count: usize) -> String {
+    if shown == 0 {
+        t!("search-no-results", query = query)
+    } else if total_count >= 0 {
+        t!(
+            "search-messages-shown-of-total",
+            shown = shown,
+            total = total_count
+        )
+    } else if page_count == 1 {
+        t!("search-result-count", count = 1)
+    } else {
+        t!("search-result-count", count = shown)
+    }
 }
 
 fn append_messages(inner: &Rc<Inner>, messages: Vec<Message>) {
@@ -370,7 +377,7 @@ fn append_messages(inner: &Rc<Inner>, messages: Vec<Message>) {
 
 fn append_more_row(inner: &Rc<Inner>) {
     let label = gtk::Label::builder()
-        .label("Load more results")
+        .label(t!("search-messages-more"))
         .xalign(0.0)
         .margin_top(10)
         .margin_bottom(10)
@@ -379,9 +386,9 @@ fn append_more_row(inner: &Rc<Inner>) {
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     let row = gtk::ListBoxRow::builder().child(&label).build();
-    row.update_property(&[gtk::accessible::Property::Label(
-        "Load more message search results",
-    )]);
+    row.update_property(&[gtk::accessible::Property::Label(&t!(
+        "search-messages-more-label"
+    ))]);
     inner.list.append(&row);
     inner.rows.borrow_mut().push(SearchRow::More);
 }
@@ -401,4 +408,30 @@ fn clear_rows(inner: &Rc<Inner>) {
         inner.list.remove(&child);
     }
     inner.rows.borrow_mut().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::results_status;
+
+    #[test]
+    fn the_status_counts_what_is_listed() {
+        assert_eq!(results_status("cats", 0, -1, 0), "No results for cats");
+        assert_eq!(results_status("cats", 5, 12, 5), "5 of 12 results");
+        assert_eq!(results_status("cats", 1, -1, 1), "1 result");
+        assert_eq!(results_status("cats", 3, -1, 3), "3 results");
+    }
+
+    #[test]
+    fn the_status_reads_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                results_status("kediler", 0, -1, 0),
+                "kediler için sonuç bulunamadı"
+            );
+            assert_eq!(results_status("kediler", 5, 12, 5), "12 sonuçtan 5 tanesi");
+            assert_eq!(results_status("kediler", 1, -1, 1), "1 sonuç");
+            assert_eq!(results_status("kediler", 3, -1, 3), "3 sonuç");
+        });
+    }
 }

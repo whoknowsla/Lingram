@@ -27,6 +27,7 @@ use tg_core::localtime::now_unix;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
 use tg_core::types::{ChatId, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
 use tg_core::Session;
+use tg_i18n::t;
 use tg_summary::ProfileRow;
 
 use crate::announcer::{Announcer, Class};
@@ -92,7 +93,7 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(format!("{title} information"))
+        .title(t!("profile-window-title", title = title))
         .default_width(560)
         .default_height(560)
         .build();
@@ -110,7 +111,7 @@ pub fn present(
         .accessible_role(gtk::AccessibleRole::Heading)
         .build();
     let status = gtk::Label::builder()
-        .label("Loading chat information…")
+        .label(t!("profile-loading"))
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -162,7 +163,7 @@ pub fn present(
     root.append(&tabs);
 
     let close = gtk::Button::builder()
-        .label("Close")
+        .label(t!("common-close"))
         .halign(gtk::Align::End)
         .build();
     root.append(&close);
@@ -270,7 +271,7 @@ pub fn present(
                     }
                 });
                 switcher.set_visible(true);
-                status.set_label("Chat information loaded");
+                status.set_label(&t!("profile-loaded"));
                 // Start on the facts, and put focus in them rather than on
                 // the switcher: the details are what the window was opened
                 // for, and the tabs are one Shift+Tab away.
@@ -281,10 +282,10 @@ pub fn present(
             }
             Err(error) => {
                 tracing::warn!(%error, "loading chat profile failed");
-                status.set_label("Chat information could not be loaded");
+                status.set_label(&t!("profile-load-failed"));
                 announcer.announce(
                     Class::Urgent,
-                    &format!("Chat information could not be loaded: {error}"),
+                    &t!("profile-load-failed-detail", error = error.to_string()),
                 );
                 close.grab_focus();
             }
@@ -366,7 +367,7 @@ fn take_more_row(
 /// cannot speak about a tab the user is not on.
 fn page_status(page: &gtk::Box) -> gtk::Label {
     let status = gtk::Label::builder()
-        .label("Loading\u{2026}")
+        .label(t!("common-loading"))
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -399,8 +400,8 @@ fn information_page(
 ) -> gtk::Widget {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let (list, scroller) = paged_list(
-        "Chat information",
-        "Use Up and Down to read each detail. Enter copies a username, phone number or link.",
+        &t!("profile-information-list"),
+        &t!("profile-information-help"),
     );
     page.append(&scroller);
 
@@ -408,7 +409,11 @@ fn information_page(
     for row in rows.iter() {
         crate::widgets::append_labelled_row(
             &list,
-            &format!("{}: {}", row.name, row.value),
+            &t!(
+                "profile-row",
+                name = row.name.as_str(),
+                value = row.value.as_str()
+            ),
             &row.narration(),
             row.copy.is_some(),
         );
@@ -440,21 +445,21 @@ fn information_page(
     actions.set_halign(gtk::Align::End);
     actions.set_visible(false);
     let timer_button = gtk::Button::builder()
-        .label("Self-destruct timer\u{2026}")
+        .label(t!("profile-self-destruct-button"))
         .visible(false)
         .build();
-    timer_button.update_property(&[gtk::accessible::Property::Description(
-        "Chooses how long after sending a message disappears from both devices",
-    )]);
+    timer_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-self-destruct-help"
+    ))]);
     let key_button = gtk::Button::builder()
-        .label("Encryption key\u{2026}")
+        .label(t!("profile-encryption-key-button"))
         .visible(false)
         .build();
-    key_button.update_property(&[gtk::accessible::Property::Description(
-        "Shows the key fingerprint to compare with the other person's device",
-    )]);
+    key_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-encryption-key-help"
+    ))]);
     let edit_button = gtk::Button::builder()
-        .label("Edit\u{2026}")
+        .label(t!("profile-edit-button"))
         .visible(false)
         .build();
     // Blocking is about the person, not the chat, so it sits with the other
@@ -466,12 +471,12 @@ fn information_page(
     // Recent actions is a moderator's view of this chat, so it sits with the
     // editor rather than with the things this window does to a person.
     let log_button = gtk::Button::builder()
-        .label("Recent actions\u{2026}")
+        .label(t!("profile-recent-actions-button"))
         .visible(false)
         .build();
-    log_button.update_property(&[gtk::accessible::Property::Description(
-        "What administrators have done here in the last 48 hours",
-    )]);
+    log_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-recent-actions-help"
+    ))]);
 
     // Reporting is about the chat, and it is the one control here that sends
     // something outside Telegram's own conversation, so it sits last.
@@ -479,9 +484,9 @@ fn information_page(
         .label(ChatAction::Report.label())
         .visible(false)
         .build();
-    report_button.update_property(&[gtk::accessible::Property::Description(
-        "Asks Telegram's moderators to look at this chat",
-    )]);
+    report_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-report-help"
+    ))]);
     actions.append(&edit_button);
     actions.append(&log_button);
     actions.append(&timer_button);
@@ -547,11 +552,10 @@ fn information_page(
     if profile.can_set_auto_delete {
         timer_button.set_visible(true);
         if profile.secret_chat.is_none() {
-            timer_button.set_label("Auto-delete messages\u{2026}");
-            timer_button.update_property(&[gtk::accessible::Property::Description(
-                "Chooses how long after sending a message is deleted for everyone, \
-                 or turns an existing timer off",
-            )]);
+            timer_button.set_label(&t!("profile-auto-delete-button"));
+            timer_button.update_property(&[gtk::accessible::Property::Description(&t!(
+                "profile-auto-delete-help"
+            ))]);
         }
         let session_timer = Arc::clone(session);
         let announcer_timer = announcer.clone();
@@ -579,9 +583,7 @@ fn information_page(
         edit_button.set_label(label);
         edit_button.update_property(&[
             gtk::accessible::Property::Label(label),
-            gtk::accessible::Property::Description(
-                "Opens the name, description, type, permissions and history settings of this chat",
-            ),
+            gtk::accessible::Property::Description(&t!("profile-edit-help")),
         ]);
         edit_button.set_visible(true);
         let session_edit = Arc::clone(session);
@@ -720,11 +722,11 @@ fn wire_profile_block(
                 // A bot is neither called nor told when you are online, so
                 // it is not promised either — the confirmation and the
                 // conversation's own button describe a bot the same way.
-                gtk::accessible::Property::Description(match (blocked.get(), bot) {
-                    (true, false) => "Lets this person message and call you again",
-                    (true, true) => "Lets this bot send messages again",
-                    (false, false) => "Stops this person messaging and calling you",
-                    (false, true) => "Stops this bot sending messages",
+                gtk::accessible::Property::Description(&match (blocked.get(), bot) {
+                    (true, false) => t!("profile-unblock-person-help"),
+                    (true, true) => t!("profile-unblock-bot-help"),
+                    (false, false) => t!("profile-block-person-help"),
+                    (false, true) => t!("profile-block-bot-help"),
                 }),
             ]);
         }
@@ -752,7 +754,7 @@ fn wire_profile_block(
             Some(&tg_summary::block_confirmation_body(&title, blocking, bot)),
         );
         let confirm = if blocking { "block" } else { "unblock" };
-        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("cancel", &t!("common-cancel"));
         dialog.add_response(
             confirm,
             &if blocking {
@@ -807,7 +809,7 @@ fn wire_profile_block(
                 // was never changed.
                 Err(error) => announcer.announce(
                     Class::Urgent,
-                    &format!("Could not change the block: {error}"),
+                    &t!("profile-block-failed", error = error.to_string()),
                 ),
             }
         });
@@ -848,23 +850,22 @@ fn media_page(
     // drop-down after something that is not there. `settings::choice_row`
     // and `chat_create::labelled` both point the relation at a real label
     // for the same reason.
-    let caption = gtk::Label::builder().label("Show").xalign(0.0).build();
+    let caption = gtk::Label::builder()
+        .label(t!("profile-media-show"))
+        .xalign(0.0)
+        .build();
     chooser.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
         caption.upcast_ref()
     ])]);
-    chooser.update_property(&[gtk::accessible::Property::Description(
-        "Chooses which kind of shared media is listed",
-    )]);
+    chooser.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-media-filter-help"
+    ))]);
     let chooser_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     chooser_row.append(&caption);
     chooser_row.append(&chooser);
     page.append(&chooser_row);
 
-    let (list, scroller) = paged_list(
-        "Shared media",
-        "Use Up and Down to read each item, then Enter to open it in the conversation. \
-         A final Load more row fetches older items.",
-    );
+    let (list, scroller) = paged_list(&t!("profile-media-list"), &t!("profile-media-help"));
     page.append(&scroller);
     focus::make_single_tab_stop(
         &list,
@@ -992,10 +993,11 @@ fn media_page(
                         let capped = shown.get() >= MAX_ROWS;
                         let more = next.borrow().is_some() && !page.messages.is_empty();
                         if more && !capped {
+                            let more_label = t!("profile-load-more");
                             *more_row.borrow_mut() = Some(crate::widgets::append_labelled_row(
                                 &list,
-                                "Load more",
-                                "Load more",
+                                &more_label,
+                                &more_label,
                                 true,
                             ));
                             rows.borrow_mut().push(PagedRow::More);
@@ -1011,17 +1013,20 @@ fn media_page(
                         let summary =
                             tg_summary::media_result_summary(filter, shown.get(), page.total_count);
                         status.set_label(&if capped && more {
-                            format!("{summary}. This is as far as the list goes")
+                            t!("profile-media-truncated", summary = summary)
                         } else {
                             summary
                         });
                     }
                     Err(error) => {
                         tracing::warn!(%error, "loading shared media failed");
-                        status.set_label("Shared media could not be loaded");
+                        status.set_label(&t!("profile-media-load-failed"));
                         announcer.announce(
                             Class::Urgent,
-                            &format!("Shared media could not be loaded: {error}"),
+                            &t!(
+                                "profile-media-load-failed-detail",
+                                error = error.to_string()
+                            ),
                         );
                     }
                 }

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::account::{NetworkKind, AUTO_DELETE_OPTIONS};
+use tg_i18n::t;
 
 use super::dialogs;
 use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
@@ -15,14 +16,22 @@ use crate::announcer::Class;
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "data-and-storage",
-        "Data and storage",
-        "Cache, network use, auto-download, folders, stickers",
+        &t!("settings-data-title"),
+        &t!("settings-data-subtitle"),
     )
     .with_icon(&["drive-harddisk-symbolic", "folder-symbolic"], 4);
 
     // -- Storage and network ----------------------------------------------
-    let (storage_row, clear) = button_row("Storage used", "Reading…", "Clear cache");
-    let (network_row, reset) = button_row("Network used", "Reading…", "Reset statistics");
+    let (storage_row, clear) = button_row(
+        &t!("settings-data-storage"),
+        &t!("common-reading"),
+        &t!("settings-data-clear-cache"),
+    );
+    let (network_row, reset) = button_row(
+        &t!("settings-data-network"),
+        &t!("common-reading"),
+        &t!("settings-data-reset-statistics"),
+    );
     row.add_row(&storage_row);
     row.add_row(&network_row);
 
@@ -31,7 +40,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ctx,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Cache cleared", async move {
+            run(&ctx, t!("settings-data-cache-cleared"), async move {
                 ctx2.session.clear_cache().await
             });
         }
@@ -41,7 +50,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ctx,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Statistics reset", async move {
+            run(&ctx, t!("settings-data-statistics-reset"), async move {
                 ctx2.session.reset_network_statistics().await
             });
         }
@@ -56,11 +65,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let mut auto_switches = Vec::new();
     for network in NetworkKind::ALL {
         let switch = adw::SwitchRow::builder()
-            .title(format!(
-                "Auto-download on {}",
-                network.label().to_lowercase()
-            ))
-            .subtitle("Download photos and small files without asking")
+            .title(match network {
+                NetworkKind::WiFi => t!("settings-data-auto-download-wifi"),
+                NetworkKind::Mobile => t!("settings-data-auto-download-mobile"),
+                NetworkKind::Other => t!("settings-data-auto-download-other"),
+            })
+            .subtitle(t!("settings-data-auto-download-subtitle"))
             .sensitive(false)
             .build();
         row.add_row(&switch);
@@ -88,7 +98,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 settings.auto_download.set(user_id, network, enabled)
                             });
                             ctx2.announcer
-                                .announce(Class::Info, "Auto-download updated");
+                                .announce(Class::Info, &t!("settings-data-auto-download-updated"));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "auto-download write failed");
@@ -97,7 +107,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             ctx2.quietly(|| switch.set_active(!enabled));
                             ctx2.announcer.announce(
                                 Class::Urgent,
-                                &format!("Auto-download was not changed: {error}"),
+                                &t!(
+                                    "settings-data-auto-download-failed",
+                                    error = error.to_string()
+                                ),
                             );
                         }
                     }
@@ -111,8 +124,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let delete_labels = tg_core::account::auto_delete_labels();
     let delete_labels: Vec<&str> = delete_labels.iter().map(String::as_str).collect();
     let (auto_delete_row, auto_delete) = super::choice_row(
-        "Delete new messages after",
-        "Applies to chats you start from now on",
+        &t!("settings-data-auto-delete"),
+        &t!("settings-data-auto-delete-subtitle"),
         &delete_labels,
         0,
     );
@@ -128,19 +141,23 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 return;
             };
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Auto-delete updated", async move {
+            run(&ctx, t!("settings-data-auto-delete-updated"), async move {
                 ctx2.session.set_default_auto_delete_time(seconds).await
             });
         }
     ));
 
     // -- Folders -----------------------------------------------------------
-    let (folders_header, new_folder) = button_row("Chat folders", "Reading…", "New folder…");
+    let (folders_header, new_folder) = button_row(
+        &t!("settings-data-folders"),
+        &t!("common-reading"),
+        &t!("settings-data-new-folder"),
+    );
     row.add_row(&folders_header);
     let folder_rows = Rc::new(DynamicRows::default());
 
     // -- Sticker sets ------------------------------------------------------
-    let stickers_header = action_row("Sticker sets", "Reading…");
+    let stickers_header = action_row(&t!("settings-data-sticker-sets"), &t!("common-reading"));
     row.add_row(&stickers_header);
     let sticker_rows = Rc::new(DynamicRows::default());
 
@@ -180,18 +197,17 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 }
 
                 if let Ok(stats) = ctx.session.storage_statistics().await {
-                    storage_row.set_subtitle(&format!(
-                        "{} in {} files, database {}",
-                        tg_summary::format_size(stats.files_size),
+                    storage_row.set_subtitle(&storage_summary(
+                        stats.files_size,
                         stats.file_count,
-                        tg_summary::format_size(stats.database_size)
+                        stats.database_size,
                     ));
                 }
                 if let Ok(stats) = ctx.session.network_statistics().await {
-                    network_row.set_subtitle(&format!(
-                        "{} received, {} sent",
-                        tg_summary::format_size(stats.received),
-                        tg_summary::format_size(stats.sent)
+                    network_row.set_subtitle(&t!(
+                        "settings-data-network-summary",
+                        received = tg_summary::format_size(stats.received),
+                        sent = tg_summary::format_size(stats.sent)
                     ));
                 }
                 if let Ok(seconds) = ctx.session.default_auto_delete_time().await {
@@ -204,13 +220,14 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 folder_rows.clear(&row);
                 match ctx.session.chat_folders().await {
                     Ok(folders) if !folders.is_empty() => {
-                        folders_header.set_subtitle(&match folders.len() {
-                            1 => "1 folder".to_owned(),
-                            n => format!("{n} folders"),
-                        });
+                        folders_header
+                            .set_subtitle(&t!("settings-data-folder-count", count = folders.len()));
                         for folder in folders {
-                            let (entry, delete) =
-                                super::destructive_button_row(&folder.title, "Folder", "Delete");
+                            let (entry, delete) = super::destructive_button_row(
+                                &folder.title,
+                                &t!("settings-data-folder"),
+                                &t!("common-delete"),
+                            );
                             let id = folder.id;
                             let title = folder.title.clone();
                             delete.connect_clicked(clone!(
@@ -228,9 +245,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                     glib::spawn_future_local(async move {
                                         if super::confirm(
                                             &ctx,
-                                            &format!("Delete the folder “{title}”?"),
-                                            "The chats in it are not deleted.",
-                                            "Delete",
+                                            &t!(
+                                                "settings-data-delete-folder-heading",
+                                                title = title.as_str()
+                                            ),
+                                            &t!("settings-data-delete-folder-body"),
+                                            &t!("common-delete"),
                                         )
                                         .await
                                         {
@@ -239,7 +259,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                                 &ctx,
                                                 &category,
                                                 Some(landing),
-                                                "Folder deleted",
+                                                t!("settings-data-folder-deleted"),
                                                 async move {
                                                     ctx2.session.delete_chat_folder(id).await
                                                 },
@@ -251,21 +271,21 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             folder_rows.add(&row, &entry);
                         }
                     }
-                    _ => folders_header.set_subtitle("No folders"),
+                    _ => folders_header.set_subtitle(&t!("settings-data-no-folders")),
                 }
 
                 sticker_rows.clear(&row);
                 match ctx.session.installed_sticker_sets().await {
                     Ok(sets) if !sets.is_empty() => {
-                        stickers_header.set_subtitle(&match sets.len() {
-                            1 => "1 set installed".to_owned(),
-                            n => format!("{n} sets installed"),
-                        });
+                        stickers_header.set_subtitle(&t!(
+                            "settings-data-sticker-set-count",
+                            count = sets.len()
+                        ));
                         for set in sets {
                             let (entry, remove) = super::destructive_button_row(
                                 &set.title,
-                                &format!("{} stickers", set.count),
-                                "Remove",
+                                &t!("settings-data-sticker-count", count = set.count),
+                                &t!("common-remove"),
                             );
                             let id = set.id;
                             remove.connect_clicked(clone!(
@@ -281,7 +301,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                         &ctx,
                                         &category,
                                         Some(stickers_header.clone().upcast()),
-                                        "Sticker set removed",
+                                        t!("settings-data-sticker-set-removed"),
                                         async move { ctx2.session.remove_sticker_set(id).await },
                                     );
                                 }
@@ -289,7 +309,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             sticker_rows.add(&row, &entry);
                         }
                     }
-                    _ => stickers_header.set_subtitle("No sticker sets installed"),
+                    _ => stickers_header.set_subtitle(&t!("settings-data-no-sticker-sets")),
                 }
             });
         }
@@ -308,4 +328,43 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
     on_open(&row, reload);
     row
+}
+
+/// The storage row's line: the cached files, how many, and the database.
+fn storage_summary(files_size: i64, file_count: i64, database_size: i64) -> String {
+    t!(
+        "settings-data-storage-summary",
+        files_size = tg_summary::format_size(files_size),
+        count = file_count,
+        database_size = tg_summary::format_size(database_size)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_i18n::with_language;
+
+    #[test]
+    fn storage_summary_counts_files_in_both_languages() {
+        assert_eq!(
+            storage_summary(1_572_864, 12, 512),
+            "1.5 MB in 12 files, database 512 bytes"
+        );
+        assert_eq!(
+            storage_summary(1_572_864, 1, 512),
+            "1.5 MB in 1 file, database 512 bytes"
+        );
+        with_language("tr", || {
+            assert_eq!(
+                storage_summary(1_572_864, 12, 512),
+                "12 dosyada toplam 1,5 MB, veritabanı 512 bayt"
+            );
+            assert_eq!(t!("settings-data-sticker-count", count = 1), "1 çıkartma");
+            assert_eq!(
+                t!("settings-data-auto-download-wifi"),
+                "Otomatik indirme: Wi-Fi"
+            );
+        });
+    }
 }

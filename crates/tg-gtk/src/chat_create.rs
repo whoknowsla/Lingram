@@ -19,6 +19,7 @@ use tg_core::chat_admin::{self, NewChatKind};
 use tg_core::secret::{self_destruct_index, self_destruct_options_for};
 use tg_core::types::{ChatId, ChatKind, UserId};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -58,9 +59,9 @@ pub fn present(
 
     let status = gtk::Label::builder()
         .label(if is_channel {
-            "Enter a channel name."
+            t!("chat-create-status-channel-name")
         } else {
-            "Enter a group name."
+            t!("chat-create-status-group-name")
         })
         .xalign(0.0)
         .wrap(true)
@@ -77,9 +78,9 @@ pub fn present(
 
     let description = gtk::Entry::new();
     root.append(&labelled(
-        "Description",
+        &t!("chat-create-description"),
         &description,
-        "Optional. Shown to anyone who opens the chat's information.",
+        &t!("chat-create-description-help"),
     ));
 
     // The auto-delete timer Unigram offers on the create form, from the same
@@ -95,15 +96,15 @@ pub fn present(
         .selected(self_destruct_index(&ttl_options, 0).unwrap_or(0) as u32)
         .build();
     root.append(&labelled(
-        "Auto-delete messages",
+        &t!("chat-create-auto-delete"),
         &ttl,
-        "How long after sending a message is deleted for everyone.",
+        &t!("chat-create-auto-delete-help"),
     ));
 
     // A channel is created empty and grows by invitation; a group can be
     // created with people already in it, which is what Unigram's flow does.
     let members: Rc<RefCell<Vec<UserId>>> = Rc::new(RefCell::new(Vec::new()));
-    let members_button = gtk::Button::with_label("Choose members\u{2026}");
+    let members_button = gtk::Button::with_label(&t!("chat-create-choose-members"));
     if !is_channel {
         set_members_label(&members_button, 0);
         root.append(&members_button);
@@ -131,8 +132,8 @@ pub fn present(
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let create = gtk::Button::with_label("Create");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let create = gtk::Button::with_label(&t!("common-create"));
     create.add_css_class("suggested-action");
     create.set_sensitive(false);
     buttons.append(&cancel);
@@ -154,11 +155,11 @@ pub fn present(
             };
             let problem = chat_admin::title_problem(&name.text());
             create.set_sensitive(problem.is_none());
-            status.set_label(match problem {
-                Some(_) if is_channel => "Enter a channel name.",
-                Some(_) => "Enter a group name.",
-                None if is_channel => "Ready to create the channel.",
-                None => "Ready to create the group.",
+            status.set_label(&match problem {
+                Some(_) if is_channel => t!("chat-create-status-channel-name"),
+                Some(_) => t!("chat-create-status-group-name"),
+                None if is_channel => t!("chat-create-status-channel-ready"),
+                None => t!("chat-create-status-group-ready"),
             });
         }
     };
@@ -199,7 +200,7 @@ pub fn present(
                 .unwrap_or(0);
             let chosen = members.borrow().clone();
             button.set_sensitive(false);
-            status.set_label("Creating\u{2026}");
+            status.set_label(&t!("chat-create-creating"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let button = button.clone();
@@ -227,7 +228,9 @@ pub fn present(
                                         .user(*id)
                                         .map(|user| user.full_name())
                                         .filter(|name| !name.trim().is_empty())
-                                        .unwrap_or_else(|| format!("User {id}"))
+                                        .unwrap_or_else(|| {
+                                            t!("chat-create-user-fallback", id = id.to_string())
+                                        })
                                 })
                                 .collect();
                             announcer.announce(
@@ -238,14 +241,14 @@ pub fn present(
                         if let Some(error) = &created.description_error {
                             announcer.announce(
                                 Class::Urgent,
-                                &format!("The description could not be set: {error}"),
+                                &t!("chat-create-description-failed", error = error.to_string()),
                             );
                         }
                         window.close();
                         on_created(created.chat_id);
                     }
                     Err(error) => {
-                        let message = format!("The chat could not be created: {error}");
+                        let message = t!("chat-create-failed", error = error.to_string());
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         button.set_sensitive(true);
@@ -283,18 +286,11 @@ pub(crate) fn labelled(text: &str, widget: &impl IsA<gtk::Widget>, description: 
 }
 
 fn set_members_label(button: &gtk::Button, count: usize) {
-    let label = match count {
-        0 => "Members: none chosen".to_owned(),
-        1 => "Members: 1 chosen".to_owned(),
-        n => format!("Members: {n} chosen"),
-    };
+    let label = t!("chat-create-members-chosen", count = count);
     button.set_label(&label);
     button.update_property(&[
         gtk::accessible::Property::Label(&label),
-        gtk::accessible::Property::Description(
-            "Opens the list of people you have talked with and your contacts. \
-             A group can also be created with nobody in it.",
-        ),
+        gtk::accessible::Property::Description(&t!("chat-create-members-help")),
     ]);
 }
 
@@ -321,16 +317,13 @@ pub(crate) fn pick_members(
             // failure, not an empty picker — say which.
             announcer.announce(
                 Class::Urgent,
-                &format!(
-                    "Your contacts could not be loaded: {error}. \
-                     People you have talked with are still listed."
-                ),
+                &t!("chat-create-contacts-failed", error = error.to_string()),
             );
         }
         let window = gtk::Window::builder()
             .transient_for(&parent)
             .modal(true)
-            .title("Choose members")
+            .title(t!("chat-create-choose-members-title"))
             .default_width(420)
             .default_height(520)
             .build();
@@ -345,8 +338,8 @@ pub(crate) fn pick_members(
             .css_classes(["card-list"])
             .build();
         list.update_property(&[
-            gtk::accessible::Property::Label("People"),
-            gtk::accessible::Property::Description("Space adds or removes a person."),
+            gtk::accessible::Property::Label(&t!("chat-create-people")),
+            gtk::accessible::Property::Description(&t!("chat-create-people-help")),
         ]);
         let checks: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -372,16 +365,13 @@ pub(crate) fn pick_members(
             .build();
         root.append(&scroller);
         if candidates.is_empty() {
-            root.append(&gtk::Label::new(Some(
-                "There is nobody to add yet. The group can be created empty, \
-                 and people can be added once you have talked with them.",
-            )));
+            root.append(&gtk::Label::new(Some(&t!("chat-create-nobody"))));
         }
 
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         buttons.set_halign(gtk::Align::End);
-        let cancel = gtk::Button::with_label("Cancel");
-        let save = gtk::Button::with_label("Done");
+        let cancel = gtk::Button::with_label(&t!("common-cancel"));
+        let save = gtk::Button::with_label(&t!("common-done"));
         save.add_css_class("suggested-action");
         buttons.append(&cancel);
         buttons.append(&save);
@@ -428,4 +418,29 @@ pub(crate) fn pick_members(
             save.grab_focus();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn members_button_counts_the_chosen() {
+        assert_eq!(
+            tg_i18n::t!("chat-create-members-chosen", count = 0usize),
+            "Members: none chosen"
+        );
+        assert_eq!(
+            tg_i18n::t!("chat-create-members-chosen", count = 1usize),
+            "Members: 1 chosen"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                tg_i18n::t!("chat-create-members-chosen", count = 0usize),
+                "Üyeler: kimse seçilmedi"
+            );
+            assert_eq!(
+                tg_i18n::t!("chat-create-members-chosen", count = 3usize),
+                "Üyeler: 3 kişi seçildi"
+            );
+        });
+    }
 }

@@ -23,6 +23,7 @@ use std::rc::Rc;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gtk::glib;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::audio::Audio;
@@ -200,18 +201,18 @@ impl Player {
         *self.inner.path.borrow_mut() = path.to_owned();
         self.inner.missing_plugins.borrow_mut().clear();
         if !ensure_gstreamer() {
-            self.report_failure("Audio playback is unavailable on this system".to_owned());
+            self.report_failure(t!("voice-playback-unavailable"));
             return false;
         }
         let Some(pipeline) = build_playbin() else {
-            self.report_failure("Audio playback is unavailable on this system".to_owned());
+            self.report_failure(t!("voice-playback-unavailable"));
             return false;
         };
         let uri = match glib::filename_to_uri(path, None) {
             Ok(uri) => uri,
             Err(e) => {
                 tracing::warn!(error = %e, "voice note path is not a valid URI");
-                self.report_failure("The audio file has an invalid local path".to_owned());
+                self.report_failure(t!("voice-invalid-path"));
                 return false;
             }
         };
@@ -229,7 +230,7 @@ impl Player {
             tracing::warn!("voice note pipeline refused to start");
             let _ = pipeline.set_state(gst::State::Null);
             self.inner.watch.borrow_mut().take();
-            self.report_failure("This audio could not be played".to_owned());
+            self.report_failure(t!("voice-could-not-play"));
             return false;
         }
         *self.inner.pipeline.borrow_mut() = Some(pipeline);
@@ -359,7 +360,10 @@ impl Player {
             match message.view() {
                 gst::MessageView::Eos(_) => {
                     player.stop();
-                    player.inner.announcer.announce(Class::Info, "Finished");
+                    player
+                        .inner
+                        .announcer
+                        .announce(Class::Info, &t!("media-finished"));
                 }
                 gst::MessageView::Error(error) => {
                     let text = error.error().to_string();
@@ -476,12 +480,12 @@ impl Recorder {
     /// announced as-is.
     pub fn start(directory: &std::path::Path, audio: &Audio) -> Result<Recorder, String> {
         if !ensure_gstreamer() {
-            return Err("Recording is unavailable on this system".to_owned());
+            return Err(t!("voice-recording-unavailable"));
         }
         // Owner-only: these are recordings of the user's own voice, and they
         // sit in the cache for a day after they are sent.
         tg_core::private_files::create_dir_all(directory)
-            .map_err(|e| format!("Could not prepare the recording folder: {e}"))?;
+            .map_err(|e| t!("voice-recording-folder-failed", error = e.to_string()))?;
         sweep_old_recordings(directory);
         let path = directory.join(format!(
             "voice-{}.ogg",
@@ -502,7 +506,7 @@ impl Recorder {
                     .build()
                     .map_err(|e| {
                         tracing::warn!(error = %e, "no audio source element is installed");
-                        "This system has no working audio recorder".to_owned()
+                        t!("voice-no-recorder")
                     })
             },
             Ok,
@@ -515,7 +519,7 @@ impl Recorder {
             .and_then(|()| source.link(&encoder))
             .map_err(|e| {
                 tracing::warn!(error = %e, "recording pipeline could not be linked");
-                "This system has no working audio recorder".to_owned()
+                t!("voice-no-recorder")
             })?;
 
         let levels = Rc::new(RefCell::new(Vec::new()));
@@ -538,7 +542,7 @@ impl Recorder {
 
         pipeline.set_state(gst::State::Playing).map_err(|e| {
             tracing::warn!(error = %e, "recorder refused to start");
-            "The microphone could not be started".to_owned()
+            t!("voice-microphone-failed")
         })?;
 
         Ok(Recorder {
@@ -587,7 +591,7 @@ impl Recorder {
             }),
             _ => {
                 let _ = std::fs::remove_file(&self.path);
-                Err("Nothing was recorded".to_owned())
+                Err(t!("voice-nothing-recorded"))
             }
         }
     }
@@ -615,7 +619,7 @@ fn build_encoder(location: &str) -> Result<gst::Bin, String> {
     let unavailable = |what: &'static str| {
         move |e: glib::BoolError| {
             tracing::warn!(element = what, error = %e, "recording pipeline could not be built");
-            "This system has no working audio recorder".to_owned()
+            t!("voice-no-recorder")
         }
     };
     let convert = gst::ElementFactory::make("audioconvert")
@@ -657,25 +661,25 @@ fn build_encoder(location: &str) -> Result<gst::Bin, String> {
     let chain = [&convert, &resample, &caps, &level, &encoder, &muxer, &sink];
     bin.add_many(chain).map_err(|e| {
         tracing::warn!(error = %e, "recording pipeline could not be assembled");
-        "This system has no working audio recorder".to_owned()
+        t!("voice-no-recorder")
     })?;
     gst::Element::link_many(chain).map_err(|e| {
         tracing::warn!(error = %e, "recording pipeline could not be linked");
-        "This system has no working audio recorder".to_owned()
+        t!("voice-no-recorder")
     })?;
 
     // The caller links the microphone to this bin, so the head of the chain
     // has to be reachable from outside it.
     let entry = convert
         .static_pad("sink")
-        .ok_or_else(|| "This system has no working audio recorder".to_owned())?;
+        .ok_or_else(|| t!("voice-no-recorder"))?;
     let ghost = gst::GhostPad::with_target(&entry).map_err(|e| {
         tracing::warn!(error = %e, "recording pipeline has no input");
-        "This system has no working audio recorder".to_owned()
+        t!("voice-no-recorder")
     })?;
     bin.add_pad(&ghost).map_err(|e| {
         tracing::warn!(error = %e, "recording pipeline input could not be exposed");
-        "This system has no working audio recorder".to_owned()
+        t!("voice-no-recorder")
     })?;
     Ok(bin)
 }

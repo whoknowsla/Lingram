@@ -145,8 +145,8 @@ def inside_named_composite_control(node) -> bool:
     return False
 
 
-def assert_tree(root) -> None:
-    nodes = list(walk(root))
+def assert_language_independent(nodes) -> dict:
+    """What holds in every interface language. Returns nodes by name."""
     if len(nodes) > 220:
         raise AssertionError(f"fixture tree is unbounded: {len(nodes)} nodes")
 
@@ -168,6 +168,80 @@ def assert_tree(root) -> None:
                 f"focusable {node.get_role_name()!r} has no accessible name; "
                 f"path: {node_path(node)}; named descendants: {named_descendants}"
             )
+
+    # Orca turns *any* expandable object into "<name> collapsed" whenever the
+    # expanded state is not true (generator.py, _generate_state_expanded), and
+    # a GtkMenuButton's node is an ancestor of every entry in its popover — so
+    # a stray expandable there is read out while the user is on "New Group".
+    # Only a real combo box, whose whole job is to expand, may carry it.
+    expandable = [
+        node
+        for node in nodes
+        if state(node, Atspi.StateType.EXPANDABLE)
+        and node.get_role_name() != "combo box"
+    ]
+    if expandable:
+        offenders = [
+            f"{node.get_name()!r} ({node.get_role_name()})" for node in expandable
+        ]
+        raise AssertionError(
+            "these nodes are expandable but are not combo boxes, so a screen "
+            f"reader appends \"collapsed\" to them: {offenders}"
+        )
+    return by_name
+
+
+# Names the real builders give in English. In another language none of them
+# may survive: each would be a control the screen reader still reads in
+# English. (Names the fixture writes itself — its sample chats and
+# history — are fixture data and stay English.)
+BUILDER_NAMES = [
+    "Navigation menu",
+    "Shortcut categories",
+    "Reset all shortcuts",
+    "Message history shortcuts",
+    "Settings categories",
+    "Account. Your name, username, bio and phone number",
+    "Appearance. Theme, message text size, and where conversations open",
+    "Language",
+    "Card number",
+    "Security code",
+    "Cardholder name",
+    "Pause video",
+    "Pause audio",
+    "Video position",
+    "Audio position",
+    "Playback speed",
+    "Open in your media player",
+    "Unread messages",
+]
+
+
+def assert_translated(root, language: str) -> None:
+    """The fixture in a language other than English: the same tree, named
+    in that language."""
+    nodes = list(walk(root))
+    by_name = assert_language_independent(nodes)
+    leftovers = [name for name in BUILDER_NAMES if name in by_name]
+    if leftovers:
+        raise AssertionError(f"still English in {language!r}: {leftovers}")
+    if language == "tr":
+        choosers = [
+            node for node in by_name.get("Dil", []) if node.get_role_name() == "combo box"
+        ]
+        if len(choosers) != 1 or not any(
+            (shown.get_name() or "") == "Türkçe" for shown in walk(choosers[0])
+        ):
+            raise AssertionError("the language chooser is not one combo box Dil showing Türkçe")
+    print(
+        f"AT-SPI checks passed in {language!r}: {len(nodes)} nodes, every focusable "
+        "named, nothing left in English"
+    )
+
+
+def assert_tree(root) -> None:
+    nodes = list(walk(root))
+    by_name = assert_language_independent(nodes)
 
     required = [
         "Navigation menu",
@@ -296,25 +370,6 @@ def assert_tree(root) -> None:
     if not speed_controls:
         raise AssertionError("media playback speed is not exposed as a combo box")
 
-    # Orca turns *any* expandable object into "<name> collapsed" whenever the
-    # expanded state is not true (generator.py, _generate_state_expanded), and
-    # a GtkMenuButton's node is an ancestor of every entry in its popover — so
-    # a stray expandable there is read out while the user is on "New Group".
-    # Only a real combo box, whose whole job is to expand, may carry it.
-    expandable = [
-        node
-        for node in nodes
-        if state(node, Atspi.StateType.EXPANDABLE)
-        and node.get_role_name() != "combo box"
-    ]
-    if expandable:
-        offenders = [
-            f"{node.get_name()!r} ({node.get_role_name()})" for node in expandable
-        ]
-        raise AssertionError(
-            "these nodes are expandable but are not combo boxes, so a screen "
-            f"reader appends \"collapsed\" to them: {offenders}"
-        )
     for name in ("Auto-delete messages", "Playback speed"):
         if not by_name.get(name):
             raise AssertionError(f"{name} chooser is missing its accessible name")
@@ -343,6 +398,7 @@ def main() -> int:
     env = os.environ.copy()
     env["GTK_A11Y"] = "atspi"
     env["LINGRAM_ATSPI_FIXTURE"] = "1"
+    language = env.setdefault("LINGRAM_LANGUAGE", "en")
     fixture = subprocess.Popen(
         [str(binary)],
         stdout=subprocess.DEVNULL,
@@ -354,7 +410,10 @@ def main() -> int:
         Atspi.init()
         fixture_root = find_fixture()
         settle(fixture_root)
-        assert_tree(fixture_root)
+        if language == "en":
+            assert_tree(fixture_root)
+        else:
+            assert_translated(fixture_root, language)
         return 0
     finally:
         fixture.terminate()

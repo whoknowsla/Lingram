@@ -10,18 +10,23 @@
 use std::rc::Rc;
 
 use tg_core::settings::DevicePreference;
+use tg_i18n::t;
 
 use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
 
 use super::{action_row, category, choice_row, Category, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
-    let category = category("calls", "Calls", "The camera new video calls use")
-        .with_icon(&["call-start-symbolic"], 3);
+    let category = category(
+        "calls",
+        &t!("settings-calls-title"),
+        &t!("settings-calls-camera-description"),
+    )
+    .with_icon(&["call-start-symbolic"], 3);
     let Some(native) = native else {
         category.add_row(&action_row(
-            "Call media unavailable",
-            "Run scripts/setup-ntgcalls.sh, then restart Lingram",
+            &t!("settings-calls-unavailable"),
+            &t!("settings-calls-unavailable-subtitle"),
         ));
         return category;
     };
@@ -38,9 +43,9 @@ pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
 fn add_engine(category: &Category, native: &NativeLibrary) {
     let subtitle = match native.version() {
         Some(version) => format!("NTgCalls {version}"),
-        None => "NTgCalls, version not reported".to_owned(),
+        None => t!("settings-calls-engine-no-version"),
     };
-    category.add_row(&action_row("Call media engine", &subtitle));
+    category.add_row(&action_row(&t!("settings-calls-engine"), &subtitle));
 }
 
 fn add_camera(
@@ -53,7 +58,7 @@ fn add_camera(
     let cameras = inventory.list(DeviceKind::Camera);
     let mut choices: Vec<Option<MediaDevice>> = vec![None];
     choices.extend(cameras.iter().cloned().map(Some));
-    let labels: Vec<String> = std::iter::once("System default".to_owned())
+    let labels: Vec<String> = std::iter::once(t!("settings-device-system-default"))
         .chain(cameras.iter().map(|device| device.name.clone()))
         .collect();
     let labels_ref: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -66,8 +71,8 @@ fn add_camera(
         })
         .unwrap_or(0) as u32;
     let (row, dropdown) = choice_row(
-        "Camera",
-        "The camera new video calls use",
+        &t!("settings-calls-camera"),
+        &t!("settings-calls-camera-description"),
         &labels_ref,
         selected,
     );
@@ -82,8 +87,10 @@ fn add_camera(
                 .unwrap_or_default();
             ctx.prefs
                 .update(|settings| settings.call_camera = preference);
-            ctx.announcer
-                .announce(crate::announcer::Class::Info, "Default call camera saved");
+            ctx.announcer.announce(
+                crate::announcer::Class::Info,
+                &t!("settings-calls-camera-saved"),
+            );
         }
     });
     category.add_row(row.widget());

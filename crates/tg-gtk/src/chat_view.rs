@@ -40,6 +40,7 @@ use tg_core::types::{
     MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic, SendingState,
 };
 use tg_core::Session;
+use tg_i18n::t;
 use tg_summary::MessageRowFacts;
 
 use crate::announcer::{Announcer, Class};
@@ -55,12 +56,12 @@ const READ_DEBOUNCE_MS: u64 = 200;
 /// Draft save debounce.
 const DRAFT_DEBOUNCE_MS: u64 = 1000;
 
-fn composer_key_description(send_by_enter: bool, discussion: bool) -> &'static str {
+fn composer_key_description(send_by_enter: bool, discussion: bool) -> String {
     match (send_by_enter, discussion) {
-        (true, false) => "Enter sends, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
-        (false, false) => "Ctrl+Enter sends, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation",
-        (true, true) => "Enter sends a comment, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
-        (false, true) => "Ctrl+Enter sends a comment, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post",
+        (true, false) => t!("chat-view-composer-keys-enter"),
+        (false, false) => t!("chat-view-composer-keys-ctrl-enter"),
+        (true, true) => t!("chat-view-composer-keys-comment-enter"),
+        (false, true) => t!("chat-view-composer-keys-comment-ctrl-enter"),
     }
 }
 
@@ -431,13 +432,11 @@ pub fn build(
         .valign(gtk::Align::Center)
         .build();
     profile_button.update_property(&[
-        gtk::accessible::Property::Label("Profile picture"),
-        gtk::accessible::Property::Description(
-            "Opens the current profile picture, if one is available",
-        ),
+        gtk::accessible::Property::Label(&t!("chat-view-profile-picture")),
+        gtk::accessible::Property::Description(&t!("chat-view-profile-picture-description")),
     ]);
     let title_visual = gtk::Label::builder()
-        .label("No conversation open")
+        .label(t!("chat-view-no-conversation"))
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -462,9 +461,9 @@ pub fn build(
         .halign(gtk::Align::Fill)
         .css_classes(["flat", "title-button"])
         .build();
-    title_button.update_property(&[gtk::accessible::Property::Description(
-        "Opens chat information",
-    )]);
+    title_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "chat-view-title-description"
+    ))]);
     let search_button = gtk::Button::builder()
         .css_classes(["flat"])
         .valign(gtk::Align::Center)
@@ -472,32 +471,44 @@ pub fn build(
     style::icon_button(
         &search_button,
         &["system-search-symbolic", "edit-find-symbolic"],
-        "Search",
+        &t!("common-search"),
     );
     search_button.update_property(&[
-        gtk::accessible::Property::Label("Search messages"),
-        gtk::accessible::Property::Description("Searches only within the current conversation"),
+        gtk::accessible::Property::Label(&t!("chat-view-search-button")),
+        gtk::accessible::Property::Description(&t!("chat-view-search-button-description")),
     ]);
     let voice_call_button = gtk::Button::builder()
         .css_classes(["flat"])
         .valign(gtk::Align::Center)
         .visible(false)
         .build();
-    style::icon_button(&voice_call_button, &["call-start-symbolic"], "Voice call");
+    style::icon_button(
+        &voice_call_button,
+        &["call-start-symbolic"],
+        &t!("chat-view-voice-call-tooltip"),
+    );
     // Its description names the changeable key (`describe_shortcuts`).
-    voice_call_button.update_property(&[gtk::accessible::Property::Label("Start voice call")]);
+    voice_call_button.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-voice-call-button"
+    ))]);
     let video_call_button = gtk::Button::builder()
         .css_classes(["flat"])
         .valign(gtk::Align::Center)
         .visible(false)
         .build();
-    style::icon_button(&video_call_button, &["camera-video-symbolic"], "Video call");
-    video_call_button.update_property(&[gtk::accessible::Property::Label("Start video call")]);
+    style::icon_button(
+        &video_call_button,
+        &["camera-video-symbolic"],
+        &t!("chat-view-video-call-tooltip"),
+    );
+    video_call_button.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-video-call-button"
+    ))]);
     // A group's call control. Its label carries the whole state, because the
     // same button starts, joins or returns to a call depending on what TDLib
     // says is running (`tg_core::group_call::entry`).
     let video_chat_button = gtk::Button::builder()
-        .label("Video chat")
+        .label(t!("chat-view-video-chat-button"))
         .css_classes(["flat"])
         .valign(gtk::Align::Center)
         .visible(false)
@@ -529,7 +540,7 @@ pub fn build(
     // (`describe_shortcuts`).
     let keymap = prefs.keymap();
     list.update_property(&[
-        gtk::accessible::Property::Label("Message history"),
+        gtk::accessible::Property::Label(&t!("chat-view-history")),
         gtk::accessible::Property::Description(&tg_summary::history_key_description(&keymap)),
     ]);
 
@@ -541,7 +552,7 @@ pub fn build(
         .build();
 
     let empty_discussion_label = gtk::Label::builder()
-        .label("No comments here yet")
+        .label(t!("chat-view-no-comments"))
         .xalign(0.0)
         .wrap(true)
         .visible(false)
@@ -554,10 +565,8 @@ pub fn build(
         .css_classes(["inline-list"])
         .build();
     reaction_list.update_property(&[
-        gtk::accessible::Property::Label("Reactions to focused message"),
-        gtk::accessible::Property::Description(
-            "Up and Down move between reactions. Shift Tab returns to the message.",
-        ),
+        gtk::accessible::Property::Label(&t!("chat-view-reactions-region")),
+        gtk::accessible::Property::Description(&t!("chat-view-reactions-region-description")),
     ]);
     let reaction_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -616,8 +625,8 @@ pub fn build(
     // interactions, but gtk4-rs 0.11 does not bind that property yet, so the
     // key map goes in Description — which is what Orca reads today anyway.
     composer_view.update_property(&[
-        gtk::accessible::Property::Label("Message"),
-        gtk::accessible::Property::Description(composer_key_description(true, false)),
+        gtk::accessible::Property::Label(&t!("chat-view-composer")),
+        gtk::accessible::Property::Description(&composer_key_description(true, false)),
         gtk::accessible::Property::MultiLine(true),
     ]);
     let composer_frame = gtk::Frame::builder()
@@ -633,9 +642,10 @@ pub fn build(
         .valign(gtk::Align::Center)
         .css_classes(["suggested-action"])
         .build();
-    let record_tooltip = style::icon_button(&record_button, RECORD_ICONS, "Record voice message");
+    let record_tooltip =
+        style::icon_button(&record_button, RECORD_ICONS, &t!("chat-view-record-button"));
     record_button.update_property(&[
-        gtk::accessible::Property::Label("Record voice message"),
+        gtk::accessible::Property::Label(&t!("chat-view-record-button")),
         gtk::accessible::Property::Description(&tg_summary::record_button_description(&keymap)),
     ]);
 
@@ -645,9 +655,13 @@ pub fn build(
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
-    style::icon_button(&attach_button, &["mail-attachment-symbolic"], "Attach");
+    style::icon_button(
+        &attach_button,
+        &["mail-attachment-symbolic"],
+        &t!("chat-view-attach-button"),
+    );
     attach_button.update_property(&[
-        gtk::accessible::Property::Label("Attach"),
+        gtk::accessible::Property::Label(&t!("chat-view-attach-button")),
         gtk::accessible::Property::Description(&tg_summary::attach_button_description(&keymap)),
         gtk::accessible::Property::HasPopup(true),
     ]);
@@ -656,9 +670,13 @@ pub fn build(
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
-    style::icon_button(&emoji_button, &["face-smile-symbolic"], "Emoji");
+    style::icon_button(
+        &emoji_button,
+        &["face-smile-symbolic"],
+        &t!("chat-view-emoji-tooltip"),
+    );
     emoji_button.update_property(&[
-        gtk::accessible::Property::Label("Emoji picker"),
+        gtk::accessible::Property::Label(&t!("chat-view-emoji-button")),
         gtk::accessible::Property::Description(&tg_summary::emoji_button_description(&keymap)),
         gtk::accessible::Property::HasPopup(true),
     ]);
@@ -669,7 +687,9 @@ pub fn build(
     let command_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
-    command_list.update_property(&[gtk::accessible::Property::Label("Composer suggestions")]);
+    command_list.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-suggestions"
+    ))]);
     let command_scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .max_content_height(240)
@@ -683,7 +703,9 @@ pub fn build(
         .child(&command_scroller)
         .build();
     command_popup.set_parent(&composer_frame);
-    command_popup.update_property(&[gtk::accessible::Property::Label("Composer suggestions")]);
+    command_popup.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-suggestions"
+    ))]);
 
     let composer_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer_box.add_css_class("composer");
@@ -704,13 +726,13 @@ pub fn build(
         .build();
     restricted_label.set_accessible_role(gtk::AccessibleRole::Status);
     let discussion_join_button = gtk::Button::builder()
-        .label("Join discussion")
+        .label(t!("chat-view-join-discussion"))
         .halign(gtk::Align::Center)
         .css_classes(["pill", "suggested-action", "composer-alternative"])
         .visible(false)
         .build();
     let unblock_button = gtk::Button::builder()
-        .label("Unblock user")
+        .label(ChatAction::Unblock { bot: false }.label())
         .halign(gtk::Align::Center)
         .css_classes(["pill", "composer-alternative"])
         .visible(false)
@@ -857,7 +879,7 @@ pub fn build(
             inner
                 .composer_view
                 .update_property(&[gtk::accessible::Property::Description(
-                    composer_key_description(
+                    &composer_key_description(
                         settings.send_by_enter,
                         inner.discussion.borrow().is_some(),
                     ),
@@ -1213,23 +1235,27 @@ fn close_view(inner: &Rc<Inner>) {
     sync_header_ui(inner);
     sync_composer_text(inner);
     apply_send_rights(inner, SendRights::default());
-    inner.title_visual.set_label("No conversation open");
+    inner
+        .title_visual
+        .set_label(&t!("chat-view-no-conversation"));
     inner.title_status_visual.set_label("");
     inner.title_status_visual.set_visible(false);
     style::set_avatar(&inner.profile_avatar, "", 0);
     inner
         .title_button
-        .update_property(&[gtk::accessible::Property::Label("No conversation open")]);
+        .update_property(&[gtk::accessible::Property::Label(&t!(
+            "chat-view-no-conversation"
+        ))]);
     inner.profile_button.update_property(&[
-        gtk::accessible::Property::Label("Profile picture"),
-        gtk::accessible::Property::Description("No conversation is open"),
+        gtk::accessible::Property::Label(&t!("chat-view-profile-picture")),
+        gtk::accessible::Property::Description(&t!("chat-view-profile-picture-closed")),
     ]);
     inner.voice_call_button.set_visible(false);
     inner.video_call_button.set_visible(false);
     inner.video_chat_button.set_visible(false);
     inner
         .list
-        .update_property(&[gtk::accessible::Property::Label("Message history")]);
+        .update_property(&[gtk::accessible::Property::Label(&t!("chat-view-history"))]);
 
     // Clone out of the RefCell before calling: the handler moves focus and
     // may re-enter this controller.
@@ -1239,7 +1265,7 @@ fn close_view(inner: &Rc<Inner>) {
     }
     inner
         .announcer
-        .announce(Class::Chatter, "Conversation closed");
+        .announce(Class::Chatter, &t!("chat-view-closed"));
 }
 
 /// Chat name for the header, with the same empty-title fallbacks the chat
@@ -1265,7 +1291,11 @@ fn conversation_title(inner: &Rc<Inner>, chat: &Chat) -> String {
     // A topic's title names the forum too: the conversation is reached from
     // the topic list, and "Off topic" alone would not say where it is.
     if let Some(scope) = inner.forum_topic.borrow().as_ref() {
-        return format!("{}, {}", scope.name, display_title(inner, chat));
+        return t!(
+            "chat-view-topic-title",
+            topic = scope.name.as_str(),
+            forum = display_title(inner, chat)
+        );
     }
     display_title(inner, chat)
 }
@@ -1344,10 +1374,10 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         let title = tg_summary::comments_title(discussion.reply_count());
         let group_title = display_title(inner, chat);
-        let status = format!("Discussion in {group_title}");
-        let description = format!(
-            "Comments on channel post: {}. Escape returns to that post",
-            discussion.source_preview
+        let status = t!("chat-view-discussion-in", group = group_title.as_str());
+        let description = t!(
+            "chat-view-discussion-description",
+            post = discussion.source_preview.as_str()
         );
         inner.title_visual.set_label(&title);
         inner.title_status_visual.set_label(&status);
@@ -1358,12 +1388,21 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
             tg_core::appearance::chat_color(chat),
         );
         inner.title_button.update_property(&[
-            gtk::accessible::Property::Label(&format!("{title}, {status}")),
+            gtk::accessible::Property::Label(&t!(
+                "chat-view-title-label",
+                title = title.as_str(),
+                status = status.as_str()
+            )),
             gtk::accessible::Property::Description(&description),
         ]);
         inner.profile_button.update_property(&[
-            gtk::accessible::Property::Label(&format!("Profile picture, {group_title}")),
-            gtk::accessible::Property::Description("Opens the discussion group's profile"),
+            gtk::accessible::Property::Label(&t!(
+                "chat-view-profile-picture-named",
+                title = group_title.as_str()
+            )),
+            gtk::accessible::Property::Description(&t!(
+                "chat-view-profile-picture-discussion-description"
+            )),
         ]);
         inner.voice_call_button.set_visible(false);
         inner.video_call_button.set_visible(false);
@@ -1478,22 +1517,26 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
     let accessible_title = if status.is_empty() {
         title.clone()
     } else {
-        format!("{title}, {status}")
+        t!(
+            "chat-view-title-label",
+            title = title.as_str(),
+            status = status.as_str()
+        )
     };
     inner.title_button.update_property(&[
         gtk::accessible::Property::Label(&accessible_title),
-        gtk::accessible::Property::Description("Opens chat information"),
+        gtk::accessible::Property::Description(&t!("chat-view-title-description")),
     ]);
     schedule_header_status_refresh(inner, presence);
-    let photo_label = format!("Profile picture, {title}");
+    let photo_label = t!("chat-view-profile-picture-named", title = title.as_str());
     let photo_description = if chat.photo.is_some() {
-        "Opens the current profile picture"
+        t!("chat-view-profile-picture-opens")
     } else {
-        "No profile picture is available"
+        t!("chat-view-profile-picture-none")
     };
     inner.profile_button.update_property(&[
         gtk::accessible::Property::Label(&photo_label),
-        gtk::accessible::Property::Description(photo_description),
+        gtk::accessible::Property::Description(&photo_description),
     ]);
     apply_call_controls(inner, chat);
     apply_video_chat_entry(inner, chat);
@@ -1599,7 +1642,9 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
                     &title,
                     photo,
                 ),
-                None => inner.announcer.announce(Class::Info, "No profile picture"),
+                None => inner
+                    .announcer
+                    .announce(Class::Info, &t!("chat-view-no-profile-picture")),
             }
         }
     ));
@@ -1721,12 +1766,12 @@ fn open_scope(
     *inner.discussion.borrow_mut() = discussion;
     *inner.forum_topic.borrow_mut() = forum_topic;
     inner.composer_view.update_property(&[
-        gtk::accessible::Property::Label(if inner.discussion.borrow().is_some() {
-            "Comment"
+        gtk::accessible::Property::Label(&if inner.discussion.borrow().is_some() {
+            t!("chat-view-composer-comment")
         } else {
-            "Message"
+            t!("chat-view-composer")
         }),
-        gtk::accessible::Property::Description(composer_key_description(
+        gtk::accessible::Property::Description(&composer_key_description(
             inner.send_by_enter.get(),
             inner.discussion.borrow().is_some(),
         )),
@@ -1744,9 +1789,10 @@ fn open_scope(
     inner.unseen_below.set(0);
     inner.empty_discussion_label.set_visible(false);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
-        inner
-            .discussion_source_label
-            .set_label(&format!("Channel post: {}", discussion.source_preview));
+        inner.discussion_source_label.set_label(&t!(
+            "chat-view-discussion-source",
+            post = discussion.source_preview.as_str()
+        ));
         inner.discussion_source_label.set_visible(true);
     } else {
         inner.discussion_source_label.set_label("");
@@ -1765,8 +1811,9 @@ fn open_scope(
     // Naming the list itself tells Orca which conversation it just entered.
     inner
         .list
-        .update_property(&[gtk::accessible::Property::Label(&format!(
-            "Message history, {title}"
+        .update_property(&[gtk::accessible::Property::Label(&t!(
+            "chat-view-history-named",
+            title = title.as_str()
         ))]);
     inner.session.open_chat(chat_id);
     // Before the draft and before focus: a chat with no message box must not
@@ -1829,7 +1876,7 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
     else {
         inner
             .announcer
-            .announce(Class::Info, "Comments are not available for this message");
+            .announce(Class::Info, &t!("chat-view-comments-unavailable"));
         return;
     };
     let source_chat_id = message.chat_id;
@@ -1856,22 +1903,22 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
                 Ok(_) => {
                     inner
                         .announcer
-                        .announce(Class::Info, "Comments are not allowed on this post");
+                        .announce(Class::Info, &t!("chat-view-comments-not-allowed"));
                     return;
                 }
                 Err(error) => {
                     inner.announcer.announce(
                         Class::Urgent,
-                        &format!("Comments could not be opened: {error}"),
+                        &t!("chat-view-comments-failed", error = error.to_string()),
                     );
                     return;
                 }
             }
             inner.announcer.announce(
                 Class::Info,
-                &format!(
-                    "Opening {}",
-                    tg_summary::comments_label(reply_info.reply_count)
+                &t!(
+                    "chat-view-comments-opening",
+                    comments = tg_summary::comments_label(reply_info.reply_count)
                 ),
             );
             match inner
@@ -1901,7 +1948,7 @@ fn open_comments(inner: &Rc<Inner>, message: &Message) {
                 {
                     inner.announcer.announce(
                         Class::Urgent,
-                        &format!("Comments could not be opened: {error}"),
+                        &t!("chat-view-comments-failed", error = error.to_string()),
                     )
                 }
                 Err(_) => {}
@@ -1942,9 +1989,10 @@ fn return_from_discussion(inner: &Rc<Inner>) {
         None,
         None,
     );
-    inner
-        .announcer
-        .announce(Class::Chatter, &format!("Closed {title}"));
+    inner.announcer.announce(
+        Class::Chatter,
+        &t!("chat-view-comments-closed", title = title),
+    );
 }
 
 async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: MessageId) {
@@ -1960,7 +2008,7 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             tracing::warn!(%error, chat_id = chat.id, message_id, "linked message load failed");
             inner
                 .announcer
-                .announce(Class::Info, "The linked message could not be loaded");
+                .announce(Class::Info, &t!("chat-view-linked-message-failed"));
             initial_load(inner, chat).await;
             return;
         }
@@ -1985,7 +2033,7 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
         }
         None => inner
             .announcer
-            .announce(Class::Info, "The linked message is no longer available"),
+            .announce(Class::Info, &t!("chat-view-linked-message-gone")),
     }
     schedule_read_scan(inner);
 }
@@ -2073,10 +2121,9 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
     }
     reconcile(inner, ScrollAnchor::Free);
     if inner.empty_discussion_label.is_visible() {
-        inner.announcer.announce(
-            Class::Info,
-            "No comments here yet. Write a message to start the discussion",
-        );
+        inner
+            .announcer
+            .announce(Class::Info, &t!("chat-view-no-comments-start"));
     }
 
     // Focus: first unread message if any, else the newest row; screen
@@ -2150,9 +2197,9 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
                     reconcile(inner, ScrollAnchor::Free);
                 }
                 let text = if error.is_empty() {
-                    "Message not sent".to_owned()
+                    t!("chat-view-send-failed")
                 } else {
-                    format!("Message not sent: {error}")
+                    t!("chat-view-send-failed-error", error = error.as_str())
                 };
                 inner.announcer.announce(Class::Urgent, &text);
             }
@@ -2203,10 +2250,9 @@ async fn handle_event(inner: &Rc<Inner>, event: SemanticEvent) {
             .any(|id| is_discussion_source(inner, source_chat_id, *id)) =>
         {
             close_view(inner);
-            inner.announcer.announce(
-                Class::Urgent,
-                "The channel post for these comments was deleted",
-            );
+            inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-discussion-source-deleted"));
         }
         _ => {}
     }
@@ -2274,11 +2320,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         } else {
             let n = inner.unseen_below.get() + 1;
             inner.unseen_below.set(n);
-            let text = if n == 1 {
-                "1 new message below".to_owned()
-            } else {
-                format!("{n} new messages below")
-            };
+            let text = t!("chat-view-new-below", count = n);
             inner.announcer.announce(Class::NewBelow, &text);
         }
         return;
@@ -2306,7 +2348,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
             let text = if sender.is_empty() {
                 summary
             } else {
-                format!("{sender}: {summary}")
+                t!("chat-view-incoming", sender = sender, summary = summary)
             };
             inner.announcer.announce(Class::Incoming, &text);
         }
@@ -2379,7 +2421,9 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         } else {
             inner.composer_view.grab_focus();
         }
-        inner.announcer.announce(Class::Urgent, "Message deleted");
+        inner
+            .announcer
+            .announce(Class::Urgent, &t!("chat-view-message-deleted"));
     }
 }
 
@@ -2460,11 +2504,18 @@ fn row_render_state(
             let facts = message_facts(inner, msg, chat, entry.is_first);
             let reply_line = msg.reply_to.as_ref().map(|_| {
                 if facts.reply_sender.is_empty() {
-                    "↳ reply".to_owned()
+                    t!("chat-view-bubble-reply")
                 } else if facts.reply_preview.is_empty() {
-                    format!("↳ {}", facts.reply_sender)
+                    t!(
+                        "chat-view-bubble-reply-to",
+                        name = facts.reply_sender.as_str()
+                    )
                 } else {
-                    format!("↳ {}: {}", facts.reply_sender, facts.reply_preview)
+                    t!(
+                        "chat-view-bubble-reply-to-preview",
+                        name = facts.reply_sender.as_str(),
+                        preview = facts.reply_preview.as_str()
+                    )
                 }
             });
             let body = tg_summary::content_summary(&msg.content);
@@ -2729,15 +2780,16 @@ fn render_date_row(widget_row: &gtk::ListBoxRow, text: &str) {
 }
 
 fn render_unread_row(widget_row: &gtk::ListBoxRow) {
+    let text = t!("chat-view-unread-divider");
     let label = gtk::Label::builder()
-        .label("Unread messages")
+        .label(text.as_str())
         .css_classes(["unread-divider"])
         .hexpand(true)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     widget_row.set_child(Some(&label));
     widget_row.set_activatable(false);
-    widget_row.update_property(&[gtk::accessible::Property::Label("Unread messages")]);
+    widget_row.update_property(&[gtk::accessible::Property::Label(&text)]);
 }
 
 /// Fills a history row with one message: its narration as the row's name and
@@ -2842,7 +2894,10 @@ fn render_message_row(
         match &state.delivery {
             Delivery::None => {}
             Delivery::Sending => {
-                footer.append(&style::visual_label("sending…", &["delivery"]));
+                footer.append(&style::visual_label(
+                    &t!("chat-view-bubble-sending"),
+                    &["delivery"],
+                ));
             }
             Delivery::Sent => {
                 footer.append(&style::visual_label(
@@ -3141,13 +3196,13 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
     let Some(item) = item else {
         inner
             .announcer
-            .announce(Class::Urgent, "That button is no longer there");
+            .announce(Class::Urgent, &t!("chat-view-button-gone"));
         return;
     };
     if message_id == 0 {
         inner
             .announcer
-            .announce(Class::Urgent, "That message is no longer open");
+            .announce(Class::Urgent, &t!("chat-view-button-message-gone"));
         return;
     }
     match item {
@@ -3177,16 +3232,19 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                                 &tg_summary::callback_answer_announcement(&answer.text),
                             );
                         }
-                        Err(error) => inner
-                            .announcer
-                            .announce(Class::Urgent, &format!("The bot did not answer: {error}")),
+                        Err(error) => inner.announcer.announce(
+                            Class::Urgent,
+                            &t!("chat-view-bot-no-answer", error = error.to_string()),
+                        ),
                     }
                 });
             }
             ButtonAction::Url(url) => open_url(inner, &url),
             ButtonAction::Copy(text) => {
                 view_window(inner).clipboard().set_text(&text);
-                inner.announcer.announce(Class::Chatter, "Copied");
+                inner
+                    .announcer
+                    .announce(Class::Chatter, &t!("common-copied"));
             }
             // A reply-keyboard button is a message the user is sending, so it
             // goes through the ordinary send path and is echoed back as a row.
@@ -3194,9 +3252,10 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                 let inner = Rc::clone(inner);
                 glib::spawn_future_local(async move {
                     if let Err(error) = inner.session.send_text(chat_id, topic, None, &text).await {
-                        inner
-                            .announcer
-                            .announce(Class::Urgent, &format!("Could not send: {error}"));
+                        inner.announcer.announce(
+                            Class::Urgent,
+                            &t!("chat-view-could-not-send", error = error.to_string()),
+                        );
                     }
                 });
             }
@@ -3225,7 +3284,7 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
             ButtonAction::Unsupported(_) => {
                 inner
                     .announcer
-                    .announce(Class::Urgent, "This button is not supported yet");
+                    .announce(Class::Urgent, &t!("chat-view-button-unsupported"));
             }
         },
         BotItem::Link(link) => match link.action {
@@ -3241,9 +3300,10 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                         .send_text(chat_id, topic, None, &command)
                         .await
                     {
-                        inner
-                            .announcer
-                            .announce(Class::Urgent, &format!("Could not send: {error}"));
+                        inner.announcer.announce(
+                            Class::Urgent,
+                            &t!("chat-view-could-not-send", error = error.to_string()),
+                        );
                     }
                 });
             }
@@ -3270,13 +3330,12 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
             }) => open_public_chat(&inner, &username, open_profile, &draft_text),
             Ok(TelegramLink::ChatInvite { invite_link }) => open_chat_invite(&inner, invite_link),
             Ok(TelegramLink::Message { url }) => open_message_link(&inner, url),
-            Ok(TelegramLink::Unsupported { .. }) => inner.announcer.announce(
-                Class::Urgent,
-                "This kind of Telegram link is not supported yet",
-            ),
+            Ok(TelegramLink::Unsupported { .. }) => inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
-                &format!("This Telegram link could not be opened: {error}"),
+                &t!("chat-view-link-failed", error = error.to_string()),
             ),
         }
     });
@@ -3292,16 +3351,15 @@ fn open_public_chat(inner: &Rc<Inner>, username: &str, open_profile: bool, draft
             Err(error) => {
                 inner.announcer.announce(
                     Class::Urgent,
-                    &format!("The Telegram username could not be opened: {error}"),
+                    &t!("chat-view-username-failed", error = error.to_string()),
                 );
                 return;
             }
         };
         if !draft_text.is_empty() {
-            inner.announcer.announce(
-                Class::Info,
-                "This link's draft text is not supported yet; the chat was opened without it",
-            );
+            inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-link-draft-unsupported"));
         }
         match (chat.kind, inner.session.store.member_status(&chat)) {
             (ChatKind::BasicGroup | ChatKind::Supergroup { .. }, Some(ChatMemberStatus::Left)) => {
@@ -3313,7 +3371,7 @@ fn open_public_chat(inner: &Rc<Inner>, username: &str, open_profile: bool, draft
             ) => {
                 inner
                     .announcer
-                    .announce(Class::Urgent, "You cannot join this chat");
+                    .announce(Class::Urgent, &t!("chat-view-cannot-join"));
                 present_chat_profile(&inner, &chat);
             }
             _ if open_profile => present_chat_profile(&inner, &chat),
@@ -3329,7 +3387,7 @@ fn open_private_chat(inner: &Rc<Inner>, user_id: i64) {
             Ok(chat_id) => open_chat(&inner, chat_id),
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
-                &format!("This person could not be opened: {error}"),
+                &t!("chat-view-person-failed", error = error.to_string()),
             ),
         }
     });
@@ -3343,7 +3401,7 @@ fn open_chat_invite(inner: &Rc<Inner>, invite_link: String) {
             Err(error) => {
                 inner.announcer.announce(
                     Class::Urgent,
-                    &format!("This chat invitation could not be opened: {error}"),
+                    &t!("chat-view-invite-failed", error = error.to_string()),
                 );
                 return;
             }
@@ -3359,7 +3417,7 @@ fn open_chat_invite(inner: &Rc<Inner>, invite_link: String) {
             Ok(result) => finish_chat_join(&inner, result, invite.kind),
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
-                &format!("The chat could not be joined: {error}"),
+                &t!("chat-view-join-failed", error = error.to_string()),
             ),
         }
     });
@@ -3376,11 +3434,11 @@ fn open_message_link(inner: &Rc<Inner>, url: String) {
                 open_chat(&inner, target.chat_id);
                 inner
                     .announcer
-                    .announce(Class::Info, "The linked message is no longer available");
+                    .announce(Class::Info, &t!("chat-view-linked-message-gone"));
             }
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
-                &format!("The Telegram message link could not be opened: {error}"),
+                &t!("chat-view-message-link-failed", error = error.to_string()),
             ),
         }
     });
@@ -3418,10 +3476,13 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
     };
     let title = nonempty_chat_title(&profile.title);
     let dialog = adw::AlertDialog::new(
-        Some(&format!("Join {title}?")),
+        Some(&t!("chat-view-join-question", title = title.as_str())),
         Some(&tg_summary::public_chat_join_preview(&profile)),
     );
-    dialog.add_responses(&[("cancel", "Cancel"), ("join", "Join")]);
+    dialog.add_responses(&[
+        ("cancel", t!("common-cancel").as_str()),
+        ("join", t!("chat-view-join").as_str()),
+    ]);
     dialog.set_default_response(Some("join"));
     dialog.set_close_response("cancel");
     dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
@@ -3440,7 +3501,7 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
         Ok(result) => finish_chat_join(inner, result, kind),
         Err(error) => inner.announcer.announce(
             Class::Urgent,
-            &format!("The chat could not be joined: {error}"),
+            &t!("chat-view-join-failed", error = error.to_string()),
         ),
     }
 }
@@ -3448,18 +3509,18 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
 async fn confirm_chat_invite(inner: &Rc<Inner>, invite: &ChatInvite) -> bool {
     let title = nonempty_chat_title(&invite.title);
     let dialog = adw::AlertDialog::new(
-        Some(&format!("Join {title}?")),
+        Some(&t!("chat-view-join-question", title = title.as_str())),
         Some(&tg_summary::chat_invite_preview(invite)),
     );
-    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("cancel", &t!("common-cancel"));
     dialog.set_close_response("cancel");
     if !invite.requires_subscription {
         let label = if invite.creates_join_request {
-            "Request to join"
+            t!("chat-view-request-to-join")
         } else {
-            "Join"
+            t!("chat-view-join")
         };
-        dialog.add_response("join", label);
+        dialog.add_response("join", &label);
         dialog.set_default_response(Some("join"));
         dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
     }
@@ -3470,27 +3531,36 @@ async fn confirm_chat_invite(inner: &Rc<Inner>, invite: &ChatInvite) -> bool {
 }
 
 fn finish_chat_join(inner: &Rc<Inner>, result: ChatJoin, kind: InviteChatKind) {
-    let noun = if kind == InviteChatKind::Channel {
-        "channel"
-    } else {
-        "group"
-    };
+    let channel = kind == InviteChatKind::Channel;
     match result {
         ChatJoin::Joined(chat_id) => open_chat(inner, chat_id),
-        ChatJoin::RequestSent => inner
-            .announcer
-            .announce(Class::Info, &format!("Request to join the {noun} sent")),
-        ChatJoin::ApprovalRequired => inner.announcer.announce(
-            Class::Urgent,
-            "This chat requires bot approval, which Lingram does not support yet",
+        ChatJoin::RequestSent => inner.announcer.announce(
+            Class::Info,
+            &if channel {
+                t!("chat-view-join-request-sent-channel")
+            } else {
+                t!("chat-view-join-request-sent-group")
+            },
         ),
+        ChatJoin::ApprovalRequired => inner
+            .announcer
+            .announce(Class::Urgent, &t!("chat-view-join-needs-bot")),
         ChatJoin::Declined => inner.announcer.announce(
             Class::Urgent,
-            &format!("The {noun} declined the join request"),
+            &if channel {
+                t!("chat-view-join-declined-channel")
+            } else {
+                t!("chat-view-join-declined-group")
+            },
         ),
-        ChatJoin::Unsupported(_) => inner
-            .announcer
-            .announce(Class::Urgent, &format!("The {noun} could not be joined")),
+        ChatJoin::Unsupported(_) => inner.announcer.announce(
+            Class::Urgent,
+            &if channel {
+                t!("chat-view-join-unsupported-channel")
+            } else {
+                t!("chat-view-join-unsupported-group")
+            },
+        ),
     }
 }
 
@@ -3519,7 +3589,7 @@ fn present_chat_profile(inner: &Rc<Inner>, chat: &Chat) {
 fn nonempty_chat_title(title: &str) -> String {
     let title = title.trim();
     if title.is_empty() {
-        "Unnamed chat".to_owned()
+        t!("chat-view-unnamed-chat")
     } else {
         title.to_owned()
     }
@@ -3552,7 +3622,10 @@ fn open_external(inner: &Rc<Inner>, uri: &str) {
                     Some(&tg_summary::open_uri_question(&uri)),
                     Some(&tg_summary::open_uri_detail(&uri)),
                 );
-                dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open")]);
+                dialog.add_responses(&[
+                    ("cancel", t!("common-cancel").as_str()),
+                    ("open", t!("common-open").as_str()),
+                ]);
                 dialog.set_default_response(Some("cancel"));
                 dialog.set_close_response("cancel");
                 dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
@@ -3562,7 +3635,9 @@ fn open_external(inner: &Rc<Inner>, uri: &str) {
                 if response == "open" {
                     launch_uri(&inner, uri);
                 } else {
-                    inner.announcer.announce(Class::Info, "Not opened");
+                    inner
+                        .announcer
+                        .announce(Class::Info, &t!("chat-view-link-not-opened"));
                 }
             });
         }
@@ -3576,12 +3651,14 @@ fn launch_uri(inner: &Rc<Inner>, uri: String) {
         Some(&view_window(&inner)),
         gtk::gio::Cancellable::NONE,
         move |result| match result {
-            Ok(()) => inner
-                .announcer
-                .announce(Class::Info, &format!("Opened {}", links::link_host(&uri))),
-            Err(error) => inner
-                .announcer
-                .announce(Class::Urgent, &format!("Could not open the link: {error}")),
+            Ok(()) => inner.announcer.announce(
+                Class::Info,
+                &t!("chat-view-link-opened", host = links::link_host(&uri)),
+            ),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-link-open-failed", error = error.to_string()),
+            ),
         },
     );
 }
@@ -3611,7 +3688,7 @@ fn refresh_visible_bot_items(inner: &Rc<Inner>, id: MessageId) {
         if had_focus {
             inner
                 .announcer
-                .announce(Class::Navigation, "Menu closed, message list");
+                .announce(Class::Navigation, &t!("chat-view-bot-menu-closed"));
             focus::focus_list(&inner.list);
         }
         return;
@@ -3761,7 +3838,7 @@ fn sync_command_completion(inner: &Rc<Inner>) {
                     hide_completion_rows(&inner);
                     inner
                         .announcer
-                        .announce(Class::Info, "Mention suggestions could not be loaded");
+                        .announce(Class::Info, &t!("chat-view-mentions-failed"));
                 }
             }
         });
@@ -3779,16 +3856,16 @@ fn render_completion(inner: &Rc<Inner>, matches: Vec<CompletionItem>) {
             inner.command_list.remove(&child);
         }
         let list_name = match matches.first() {
-            Some(CompletionItem::Command(_)) => "Bot commands",
-            Some(CompletionItem::Mention(_)) => "Mentionable people",
-            None => "Composer suggestions",
+            Some(CompletionItem::Command(_)) => t!("chat-view-suggestions-commands"),
+            Some(CompletionItem::Mention(_)) => t!("chat-view-suggestions-people"),
+            None => t!("chat-view-suggestions"),
         };
         inner
             .command_list
-            .update_property(&[gtk::accessible::Property::Label(list_name)]);
+            .update_property(&[gtk::accessible::Property::Label(&list_name)]);
         inner
             .command_popup
-            .update_property(&[gtk::accessible::Property::Label(list_name)]);
+            .update_property(&[gtk::accessible::Property::Label(&list_name)]);
         for item in &matches {
             let text = match item {
                 CompletionItem::Command(command) => tg_summary::bot_command_label(command),
@@ -3925,12 +4002,15 @@ fn accept_command_completion(inner: &Rc<Inner>) -> bool {
             let insertion = completion_insertion(&completed.text, query.start, completed.caret);
             replace_completion_range(&buffer, &text, query.start, caret, insertion);
             if completed.named_mention.is_some() {
+                // The same name `tg_core::mentions::complete` inserted, so
+                // the tag covers exactly that text.
+                let deleted = t!("core-deleted-account");
                 let name = if !candidate.first_name.trim().is_empty() {
                     candidate.first_name.trim()
                 } else if !candidate.last_name.trim().is_empty() {
                     candidate.last_name.trim()
                 } else {
-                    "Deleted account"
+                    deleted.as_str()
                 };
                 let end = query.start + name.chars().count();
                 apply_named_mention_tag(&buffer, candidate.user_id, query.start, end);
@@ -3947,9 +4027,10 @@ fn accept_command_completion(inner: &Rc<Inner>) -> bool {
         .set_formatted_text_from_user(formatted);
     close_command_completion(inner);
     inner.composer_view.grab_focus();
-    inner
-        .announcer
-        .announce(Class::Chatter, &format!("{completed_label} completed"));
+    inner.announcer.announce(
+        Class::Chatter,
+        &t!("chat-view-completed", item = completed_label),
+    );
     schedule_draft_flush(inner);
     true
 }
@@ -4541,7 +4622,7 @@ fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
             close_command_completion(inner);
             inner
                 .announcer
-                .announce(Class::Chatter, "Suggestions closed");
+                .announce(Class::Chatter, &t!("chat-view-suggestions-closed"));
         }
         EscapeAction::CancelRecording => cancel_recording(inner),
         EscapeAction::ClearSelection => leave_selection(inner),
@@ -4550,7 +4631,9 @@ fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
             sync_header_ui(inner);
             sync_composer_text(inner);
             inner.composer_view.grab_focus();
-            inner.announcer.announce(Class::Chatter, "Cancelled");
+            inner
+                .announcer
+                .announce(Class::Chatter, &t!("chat-view-header-cancelled"));
         }
         EscapeAction::JumpBack(origin) => {
             inner.replies_stack.borrow_mut().pop();
@@ -4705,9 +4788,10 @@ fn submit_composer(inner: &Rc<Inner>) {
                             sync_composer_text(&inner);
                         }
                         Err(e) => {
-                            inner
-                                .announcer
-                                .announce(Class::Urgent, &format!("Edit failed: {e}"));
+                            inner.announcer.announce(
+                                Class::Urgent,
+                                &t!("chat-view-edit-failed", error = e.to_string()),
+                            );
                         }
                     }
                 }
@@ -4732,9 +4816,10 @@ fn submit_composer(inner: &Rc<Inner>) {
                         .send_formatted_text(chat_id, topic, reply_to, &formatted)
                         .await
                     {
-                        inner
-                            .announcer
-                            .announce(Class::Urgent, &format!("Message not sent: {e}"));
+                        inner.announcer.announce(
+                            Class::Urgent,
+                            &t!("chat-view-send-failed-error", error = e.to_string()),
+                        );
                         // Restore the text so nothing is lost.
                         inner.programmatic_edit.set(true);
                         let buffer = inner.composer_view.buffer();
@@ -4785,7 +4870,7 @@ fn start_edit_last(inner: &Rc<Inner>) {
             if !editable {
                 inner
                     .announcer
-                    .announce(Class::Info, "This message can no longer be edited");
+                    .announce(Class::Info, &t!("chat-view-edit-too-late"));
                 return;
             }
             begin_edit_ui(&inner, &message);
@@ -4818,10 +4903,9 @@ fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
     // and a reply header over nothing would be a promise of a send that
     // cannot happen.
     if !inner.rights.get().text {
-        inner.announcer.announce(
-            Class::Info,
-            "You cannot send messages here, so you cannot reply",
-        );
+        inner
+            .announcer
+            .announce(Class::Info, &t!("chat-view-reply-not-allowed"));
         return;
     }
     let sender = inner.session.store.sender_name(message);
@@ -4832,14 +4916,12 @@ fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
         .begin_reply(message.id, sender.clone(), preview);
     sync_header_ui(inner);
     inner.composer_view.grab_focus();
-    let name = if sender.is_empty() {
-        "message".to_owned()
+    let text = if sender.is_empty() {
+        t!("chat-view-replying-to-message")
     } else {
-        sender
+        t!("chat-view-replying-to", name = sender)
     };
-    inner
-        .announcer
-        .announce(Class::Info, &format!("Replying to {name}"));
+    inner.announcer.announce(Class::Info, &text);
 }
 
 fn sync_header_ui(inner: &Rc<Inner>) {
@@ -4850,30 +4932,41 @@ fn sync_header_ui(inner: &Rc<Inner>) {
             inner.header_label.set_label("");
             inner
                 .composer_view
-                .update_property(&[gtk::accessible::Property::Label("Message")]);
+                .update_property(&[gtk::accessible::Property::Label(&t!("chat-view-composer"))]);
         }
         ComposerHeader::Reply {
             sender, preview, ..
         } => {
-            let text = if preview.is_empty() {
-                format!("Replying to {sender}")
-            } else {
-                format!("Replying to {sender}: {preview}")
-            };
+            let text = reply_header_text(sender, preview);
             inner.header_label.set_label(&text);
             inner.header_revealer.set_reveal_child(true);
-            let a11y = format!("{text} — edit text");
+            let a11y = t!("chat-view-composer-replying", header = text);
             inner
                 .composer_view
                 .update_property(&[gtk::accessible::Property::Label(&a11y)]);
         }
         ComposerHeader::Edit { .. } => {
-            inner.header_label.set_label("Editing message");
+            inner.header_label.set_label(&t!("chat-view-editing"));
             inner.header_revealer.set_reveal_child(true);
             inner
                 .composer_view
-                .update_property(&[gtk::accessible::Property::Label("Edit message")]);
+                .update_property(&[gtk::accessible::Property::Label(&t!(
+                    "chat-view-composer-editing"
+                ))]);
         }
+    }
+}
+
+/// The line above the message box while a reply is written.
+fn reply_header_text(sender: &str, preview: &str) -> String {
+    if preview.is_empty() {
+        t!("chat-view-replying-to", name = sender)
+    } else {
+        t!(
+            "chat-view-replying-to-preview",
+            name = sender,
+            preview = preview
+        )
     }
 }
 
@@ -4958,10 +5051,10 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
         let state = inner.player.toggle();
         inner.announcer.announce(
             Class::Info,
-            match state {
-                PlayerState::Playing => "Playing",
-                PlayerState::Paused => "Paused",
-                PlayerState::Idle => "Stopped",
+            &match state {
+                PlayerState::Playing => t!("chat-view-voice-playing"),
+                PlayerState::Paused => t!("chat-view-voice-paused"),
+                PlayerState::Idle => t!("chat-view-voice-stopped"),
             },
         );
         return;
@@ -4976,7 +5069,7 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
         let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
             inner
                 .announcer
-                .announce(Class::Info, "Voice message download is already in progress");
+                .announce(Class::Info, &t!("chat-view-voice-already-downloading"));
             return;
         };
         Some(pending)
@@ -4990,7 +5083,7 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     if needs_download {
         inner
             .announcer
-            .announce(Class::Info, "Downloading voice message");
+            .announce(Class::Info, &t!("chat-view-voice-downloading"));
     }
     let chat_id = inner.chat_id.get();
     let message_id = message.id;
@@ -5006,14 +5099,14 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
                     tracing::warn!(error = %e, "voice note download failed");
                     inner
                         .announcer
-                        .announce(Class::Urgent, "Could not download the voice message");
+                        .announce(Class::Urgent, &t!("chat-view-voice-download-failed"));
                     return;
                 }
             };
             let Some(path) = file.ready_path() else {
                 inner
                     .announcer
-                    .announce(Class::Urgent, "The voice message is unavailable");
+                    .announce(Class::Urgent, &t!("chat-view-voice-unavailable"));
                 return;
             };
             if inner.chat_id.get() != chat_id {
@@ -5026,18 +5119,17 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
             }
             let rate = inner.default_speed.get();
             if inner.player.play(&token, path, rate) {
-                let length = if duration > 0 {
-                    format!(", {}", tg_summary::format_duration(duration))
+                let speed = tg_summary::playback_speed_announcement(rate);
+                let text = if duration > 0 {
+                    t!(
+                        "chat-view-voice-playing-length",
+                        length = tg_summary::format_duration(duration),
+                        speed = speed
+                    )
                 } else {
-                    String::new()
+                    t!("chat-view-voice-playing-message", speed = speed)
                 };
-                inner.announcer.announce(
-                    Class::Info,
-                    &format!(
-                        "Playing voice message{length}. {}",
-                        tg_summary::playback_speed_announcement(rate)
-                    ),
-                );
+                inner.announcer.announce(Class::Info, &text);
             }
         }
     ));
@@ -5050,7 +5142,7 @@ fn step_voice_speed(inner: &Rc<Inner>, faster: bool) {
     if inner.player.state() == PlayerState::Idle {
         inner
             .announcer
-            .announce(Class::Info, "No voice message is playing");
+            .announce(Class::Info, &t!("chat-view-voice-none-playing"));
         return;
     }
     let current = inner.player.rate();
@@ -5061,14 +5153,17 @@ fn step_voice_speed(inner: &Rc<Inner>, faster: bool) {
                 .announcer
                 .announce(Class::Info, &tg_summary::playback_speed_announcement(rate));
         }
-        None => inner.announcer.announce(
-            Class::Info,
-            &format!(
-                "{} — {}",
-                tg_summary::playback_speed_announcement(current),
-                if faster { "the fastest" } else { "the slowest" }
-            ),
-        ),
+        None => {
+            let speed = tg_summary::playback_speed_announcement(current);
+            inner.announcer.announce(
+                Class::Info,
+                &if faster {
+                    t!("chat-view-voice-fastest", speed = speed)
+                } else {
+                    t!("chat-view-voice-slowest", speed = speed)
+                },
+            )
+        }
     }
 }
 
@@ -5172,7 +5267,7 @@ fn start_recording(inner: &Rc<Inner>) {
     if !inner.rights.get().voice {
         inner
             .announcer
-            .announce(Class::Info, "Voice messages are not allowed in this chat");
+            .announce(Class::Info, &t!("chat-view-voice-not-allowed"));
         return;
     }
     // Recording while a voice message plays would put both through the same
@@ -5212,9 +5307,9 @@ fn finish_recording(inner: &Rc<Inner>) {
     };
     inner.announcer.announce(
         Class::Info,
-        &format!(
-            "Sending voice message, {}",
-            tg_summary::format_duration(recording.duration)
+        &t!(
+            "chat-view-voice-sending",
+            length = tg_summary::format_duration(recording.duration)
         ),
     );
     // The reply header has been consumed by the voice message, exactly as a
@@ -5239,9 +5334,10 @@ fn finish_recording(inner: &Rc<Inner>) {
                 )
                 .await;
             if let Err(e) = result {
-                inner
-                    .announcer
-                    .announce(Class::Urgent, &format!("Voice message not sent: {e}"));
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-voice-send-failed", error = e.to_string()),
+                );
             }
         }
     ));
@@ -5255,7 +5351,7 @@ fn cancel_recording(inner: &Rc<Inner>) {
     set_record_button(inner, false);
     inner
         .announcer
-        .announce(Class::Urgent, "Recording cancelled");
+        .announce(Class::Urgent, &t!("chat-view-recording-cancelled"));
 }
 
 /// The button says what pressing it does next, not what state it is in — a
@@ -5268,20 +5364,20 @@ const RECORDING_ICONS: &[&str] = &["document-send-symbolic", "mail-send-symbolic
 
 fn set_record_button(inner: &Rc<Inner>, recording: bool) {
     let label = if recording {
-        "Stop and send voice message"
+        t!("chat-view-record-button-stop")
     } else {
-        "Record voice message"
+        t!("chat-view-record-button")
     };
     let icons = if recording {
         RECORDING_ICONS
     } else {
         RECORD_ICONS
     };
-    style::set_button_icon(&inner.record_button, icons, label);
-    inner.record_tooltip.set(label);
+    style::set_button_icon(&inner.record_button, icons, &label);
+    inner.record_tooltip.set(&label);
     inner
         .record_button
-        .update_property(&[gtk::accessible::Property::Label(label)]);
+        .update_property(&[gtk::accessible::Property::Label(&label)]);
 }
 
 /// Moves focus onto the Attach button, or reports that there is none to move
@@ -5445,29 +5541,31 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
                 match inner.session.join_chat(chat_id).await {
                     Ok(ChatJoin::Joined(_)) => inner
                         .announcer
-                        .announce(Class::Info, "Joined the discussion group"),
+                        .announce(Class::Info, &t!("chat-view-discussion-joined")),
                     Ok(ChatJoin::RequestSent) => {
-                        button.set_label("Join request sent");
-                        button.update_property(&[gtk::accessible::Property::Label(
-                            "Join request sent",
-                        )]);
+                        let sent = t!("chat-view-discussion-request-button");
+                        button.set_label(&sent);
+                        button.update_property(&[gtk::accessible::Property::Label(&sent)]);
                         inner
                             .announcer
-                            .announce(Class::Info, "Request to join the discussion sent");
+                            .announce(Class::Info, &t!("chat-view-discussion-request-sent"));
                         return;
                     }
                     Ok(ChatJoin::ApprovalRequired) => inner
                         .announcer
-                        .announce(Class::Info, "A bot must approve joining this discussion"),
+                        .announce(Class::Info, &t!("chat-view-discussion-needs-bot")),
                     Ok(ChatJoin::Declined) => inner
                         .announcer
-                        .announce(Class::Urgent, "The discussion join request was declined"),
+                        .announce(Class::Urgent, &t!("chat-view-discussion-declined")),
                     Ok(ChatJoin::Unsupported(_)) => inner
                         .announcer
-                        .announce(Class::Urgent, "The discussion could not be joined"),
+                        .announce(Class::Urgent, &t!("chat-view-discussion-join-failed")),
                     Err(error) => inner.announcer.announce(
                         Class::Urgent,
-                        &format!("The discussion could not be joined: {error}"),
+                        &t!(
+                            "chat-view-discussion-join-failed-error",
+                            error = error.to_string()
+                        ),
                     ),
                 }
                 if inner.chat_id.get() == chat_id && inner.discussion.borrow().is_some() {
@@ -5536,7 +5634,7 @@ fn wire_unblock(inner: &Rc<Inner>) {
                 Some(&tg_summary::block_confirmation_heading(&title, false)),
                 Some(&tg_summary::block_confirmation_body(&title, false, bot)),
             );
-            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("cancel", &t!("common-cancel"));
             dialog.add_response("unblock", &ChatAction::Unblock { bot }.label());
             dialog.set_default_response(Some("cancel"));
             dialog.set_close_response("cancel");
@@ -5560,9 +5658,10 @@ fn wire_unblock(inner: &Rc<Inner>) {
                         .announcer
                         .announce(Class::Info, &tg_summary::block_announcement(&title, false)),
                     Err(error) => {
-                        inner
-                            .announcer
-                            .announce(Class::Urgent, &format!("Could not unblock: {error}"));
+                        inner.announcer.announce(
+                            Class::Urgent,
+                            &t!("chat-view-unblock-failed", error = error.to_string()),
+                        );
                         // Nothing changed, so the button is still the place
                         // the user is standing.
                         if button.is_visible() {
@@ -5622,10 +5721,10 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
         inner.unblock_button.set_label(&label);
         inner.unblock_button.update_property(&[
             gtk::accessible::Property::Label(&label),
-            gtk::accessible::Property::Description(if bot {
-                "Lets this bot send messages here again"
+            gtk::accessible::Property::Description(&if bot {
+                t!("chat-view-unblock-bot-description")
             } else {
-                "Lets this person message and call you again"
+                t!("chat-view-unblock-user-description")
             }),
         ]);
     }
@@ -5634,30 +5733,28 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     inner.discussion_join_button.set_sensitive(true);
     if let Some(join) = join {
         let label = match join {
-            DiscussionJoin::Join => "Join discussion",
-            DiscussionJoin::Request => "Request to join discussion",
+            DiscussionJoin::Join => t!("chat-view-join-discussion"),
+            DiscussionJoin::Request => t!("chat-view-request-discussion"),
         };
-        inner.discussion_join_button.set_label(label);
+        inner.discussion_join_button.set_label(&label);
         inner.discussion_join_button.update_property(&[
-            gtk::accessible::Property::Label(label),
-            gtk::accessible::Property::Description(
-                "Joins the linked discussion group so comments can be posted",
-            ),
+            gtk::accessible::Property::Label(&label),
+            gtk::accessible::Property::Description(&t!("chat-view-join-discussion-description")),
         ]);
     }
     match rights.restriction {
         Some(restriction) => {
             let reason = if join.is_some() {
-                "Join the discussion group to post a comment"
+                t!("chat-view-join-discussion-to-comment")
             } else {
-                &tg_summary::send_restriction_reason(restriction)
+                tg_summary::send_restriction_reason(restriction)
             };
-            inner.restricted_label.set_label(reason);
+            inner.restricted_label.set_label(&reason);
             inner.restricted_label.set_visible(true);
             // Only when it changes: re-entering the same channel should not
             // repeat the sentence.
             if previous.restriction != Some(restriction) || previous.text {
-                inner.announcer.announce(Class::Info, reason);
+                inner.announcer.announce(Class::Info, &reason);
             }
         }
         None => {
@@ -5852,7 +5949,7 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
                 } else {
                     inner
                         .announcer
-                        .announce(Class::Info, "This message cannot be replied to");
+                        .announce(Class::Info, &t!("chat-view-reply-refused"));
                 }
             });
             true
@@ -5874,7 +5971,7 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
                 } else {
                     inner
                         .announcer
-                        .announce(Class::Info, "This message cannot be edited");
+                        .announce(Class::Info, &t!("chat-view-edit-refused"));
                 }
             });
             true
@@ -6003,10 +6100,13 @@ fn resend(inner: &Rc<Inner>, message_id: MessageId) {
         inner,
         async move {
             match inner.session.resend_message(chat_id, message_id).await {
-                Ok(()) => inner.announcer.announce(Class::Info, "Resending message"),
-                Err(e) => inner
+                Ok(()) => inner
                     .announcer
-                    .announce(Class::Urgent, &format!("Resend failed: {e}")),
+                    .announce(Class::Info, &t!("chat-view-resending")),
+                Err(e) => inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-resend-failed", error = e.to_string()),
+                ),
             }
         }
     ));
@@ -6033,20 +6133,13 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             if !properties.can_be_deleted() {
                 inner.announcer.announce(
                     Class::Info,
-                    if ids.len() == 1 {
-                        "This message cannot be deleted"
-                    } else {
-                        "These messages cannot be deleted"
-                    },
+                    &t!("chat-view-delete-refused", count = ids.len()),
                 );
                 return;
             }
-            let heading = if ids.len() == 1 {
-                "Delete message?".to_owned()
-            } else {
-                format!("Delete {} messages?", ids.len())
-            };
-            let dialog = adw::AlertDialog::new(Some(&heading), Some("This cannot be undone."));
+            let heading = t!("chat-view-delete-question", count = ids.len());
+            let dialog =
+                adw::AlertDialog::new(Some(&heading), Some(&t!("chat-view-delete-cannot-undo")));
 
             // The moderator's three extras, offered in the same dialog the
             // way Unigram offers them: they are what somebody deleting spam
@@ -6054,12 +6147,12 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             // alone.
             let extras = build_delete_extras(&inner, chat_id, &ids, &properties, &dialog);
 
-            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("cancel", &t!("common-cancel"));
             if properties.can_be_deleted_only_for_self {
-                dialog.add_response("me", "Delete for me");
+                dialog.add_response("me", &t!("chat-view-delete-for-me"));
             }
             if properties.can_be_deleted_for_all_users {
-                dialog.add_response("all", "Delete for everyone");
+                dialog.add_response("all", &t!("chat-view-delete-for-everyone"));
                 dialog.set_response_appearance("all", adw::ResponseAppearance::Destructive);
             }
             dialog.set_default_response(Some("cancel"));
@@ -6078,9 +6171,10 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
                 .delete_messages(chat_id, ids.clone(), revoke)
                 .await
             {
-                inner
-                    .announcer
-                    .announce(Class::Urgent, &format!("Delete failed: {e}"));
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-delete-failed", error = e.to_string()),
+                );
                 return;
             }
             // Row removal + focus handling happen on updateDeleteMessages.
@@ -6154,14 +6248,14 @@ fn build_delete_extras(
             .user(*user_id)
             .map(|user| user.full_name())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "this sender".to_owned()),
+            .unwrap_or_else(|| t!("chat-view-this-sender")),
         Some(MessageSender::Chat(sender_chat_id)) => inner
             .session
             .store
             .with_chat(*sender_chat_id, |chat| chat.title.clone())
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "this sender".to_owned()),
-        None => "this sender".to_owned(),
+            .unwrap_or_else(|| t!("chat-view-this-sender")),
+        None => t!("chat-view-this-sender"),
     };
     let (sweep_label, ban_label, report_label) =
         tg_summary::delete_extra_labels(&name, senders.len());
@@ -6176,16 +6270,16 @@ fn build_delete_extras(
     let delete_all = allowed.delete_all.then(|| {
         check(
             &sweep_label,
-            "Removes every message they have posted in this chat, not only the ones selected",
+            &t!("chat-view-delete-extra-sweep-description"),
         )
     });
     let ban = allowed
         .ban
-        .then(|| check(&ban_label, "They will not be able to rejoin on their own"));
+        .then(|| check(&ban_label, &t!("chat-view-delete-extra-ban-description")));
     let report_spam = allowed.report_spam.then(|| {
         check(
             &report_label,
-            "Sends the selected messages to Telegram's moderators",
+            &t!("chat-view-delete-extra-report-description"),
         )
     });
     dialog.set_extra_child(Some(&box_));
@@ -6228,7 +6322,10 @@ async fn run_delete_extras(
                 .await
             {
                 swept = false;
-                failures.push(format!("their other messages were not deleted: {error}"));
+                failures.push(t!(
+                    "chat-view-delete-extra-sweep-failed",
+                    error = error.to_string()
+                ));
             }
         }
         if ban {
@@ -6241,7 +6338,10 @@ async fn run_delete_extras(
                 .await
             {
                 banned = false;
-                failures.push(format!("they were not removed: {error}"));
+                failures.push(t!(
+                    "chat-view-delete-extra-ban-failed",
+                    error = error.to_string()
+                ));
             }
         }
     }
@@ -6260,7 +6360,10 @@ async fn run_delete_extras(
             .await
         {
             reported = false;
-            failures.push(format!("the spam report was not sent: {error}"));
+            failures.push(t!(
+                "chat-view-delete-extra-report-failed",
+                error = error.to_string()
+            ));
         }
     }
 
@@ -6273,11 +6376,24 @@ async fn run_delete_extras(
     }
     // A partial result is urgent: the user believes they have dealt with
     // somebody, and half of it did not happen.
-    let mut message = failures.join(". ");
-    if !done.is_empty() {
-        message = format!("{done}. But {message}");
+    inner
+        .announcer
+        .announce(Class::Urgent, &delete_extras_report(done, &failures));
+}
+
+/// What a moderator's extras failed to do, after what they did do if
+/// anything: each failure is its own sentence.
+fn delete_extras_report(done: String, failures: &[String]) -> String {
+    let failures = failures.join(". ");
+    if done.is_empty() {
+        failures
+    } else {
+        t!(
+            "chat-view-delete-extras-partial",
+            done = done,
+            failures = failures
+        )
     }
-    inner.announcer.announce(Class::Urgent, &message);
 }
 
 /// Intersection of `messageProperties` over several messages: an action is
@@ -6368,14 +6484,11 @@ fn toggle_selection(inner: &Rc<Inner>, id: MessageId) {
     let count = inner.selection.borrow().len();
     inner.announcer.announce(
         Class::Info,
-        &format!(
-            "{}, {count} selected",
-            if now_selected {
-                "Selected"
-            } else {
-                "Deselected"
-            }
-        ),
+        &if now_selected {
+            t!("chat-view-selected", count = count)
+        } else {
+            t!("chat-view-deselected", count = count)
+        },
     );
 }
 
@@ -6450,7 +6563,9 @@ fn leave_selection(inner: &Rc<Inner>) {
         return;
     }
     rebuild_rows(inner);
-    inner.announcer.announce(Class::Info, "Selection cleared");
+    inner
+        .announcer
+        .announce(Class::Info, &t!("chat-view-selection-cleared"));
 }
 
 /// Copies the messages' text once the server has said every one of them may
@@ -6527,9 +6642,9 @@ fn copy_messages(inner: &Rc<Inner>, ids: &[MessageId]) -> bool {
     inner.announcer.announce(
         Class::Chatter,
         &if ids.len() == 1 {
-            "Copied".to_owned()
+            t!("common-copied")
         } else {
-            format!("Copied {} messages", text.len())
+            t!("chat-view-copied-messages", count = text.len())
         },
     );
     true
@@ -6551,11 +6666,7 @@ fn forward_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             if !properties.can_be_forwarded {
                 inner.announcer.announce(
                     Class::Info,
-                    if ids.len() == 1 {
-                        "This message cannot be forwarded"
-                    } else {
-                        "These messages cannot be forwarded"
-                    },
+                    &t!("chat-view-forward-refused", count = ids.len()),
                 );
                 return;
             }
@@ -6667,7 +6778,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                     };
                     (
                         selection_lines(&selection_menu(&context), ids.len()),
-                        format!("Actions for {} selected messages", ids.len()),
+                        t!("chat-view-selection-menu", count = ids.len()),
                         Vec::new(),
                     )
                 }
@@ -6725,7 +6836,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
-                        "Message actions".to_owned(),
+                        t!("chat-view-message-menu"),
                         available_reactions,
                     )
                 }
@@ -6859,13 +6970,13 @@ fn present_reaction_picker(
     if available.is_empty() {
         inner
             .announcer
-            .announce(Class::Info, "Reactions are not available for this message");
+            .announce(Class::Info, &t!("chat-view-reactions-unavailable"));
         return;
     }
     let window = gtk::Window::builder()
         .transient_for(&view_window(inner))
         .modal(true)
-        .title("React")
+        .title(t!("chat-view-react-title"))
         .default_width(360)
         .default_height(420)
         .build();
@@ -6874,10 +6985,8 @@ fn present_reaction_picker(
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Available reactions"),
-        gtk::accessible::Property::Description(
-            "Use Up and Down, then press Enter to add or remove a reaction. Escape closes.",
-        ),
+        gtk::accessible::Property::Label(&t!("chat-view-react-list")),
+        gtk::accessible::Property::Description(&t!("chat-view-react-list-description")),
     ]);
     for (index, reaction) in available.iter().enumerate() {
         let chosen = message
@@ -6885,9 +6994,12 @@ fn present_reaction_picker(
             .iter()
             .any(|existing| existing.is_chosen && existing.reaction_type == reaction.reaction_type);
         let text = if chosen {
-            format!("{}, selected; press Enter to remove", reaction.label)
+            t!("chat-view-react-chosen", reaction = reaction.label.as_str())
         } else {
-            format!("{}; press Enter to react", reaction.label)
+            t!(
+                "chat-view-react-available",
+                reaction = reaction.label.as_str()
+            )
         };
         let label = gtk::Label::builder()
             .label(&reaction.label)
@@ -6944,14 +7056,20 @@ fn present_reaction_picker(
                         Ok(()) => inner.announcer.announce(
                             Class::Chatter,
                             &if remove {
-                                format!("{} reaction removed", reaction.label)
+                                t!(
+                                    "chat-view-reaction-removed",
+                                    reaction = reaction.label.as_str()
+                                )
                             } else {
-                                format!("Reacted with {}", reaction.label)
+                                t!(
+                                    "chat-view-reaction-added",
+                                    reaction = reaction.label.as_str()
+                                )
                             },
                         ),
                         Err(error) => inner.announcer.announce(
                             Class::Urgent,
-                            &format!("Could not change the reaction: {error}"),
+                            &t!("chat-view-reaction-failed", error = error.to_string()),
                         ),
                     }
                 }
@@ -7002,11 +7120,13 @@ fn copy_link(inner: &Rc<Inner>, message_id: MessageId) {
             match inner.session.message_link(chat_id, message_id).await {
                 Ok(link) if !link.is_empty() => {
                     inner.list.clipboard().set_text(&link);
-                    inner.announcer.announce(Class::Chatter, "Link copied");
+                    inner
+                        .announcer
+                        .announce(Class::Chatter, &t!("chat-view-link-copied"));
                 }
                 _ => inner
                     .announcer
-                    .announce(Class::Info, "This message has no public link"),
+                    .announce(Class::Info, &t!("chat-view-no-public-link")),
             }
         }
     ));
@@ -7026,15 +7146,16 @@ fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
             match result {
                 Ok(()) => inner.announcer.announce(
                     Class::Info,
-                    if pin {
-                        "Message pinned"
+                    &if pin {
+                        t!("chat-view-message-pinned")
                     } else {
-                        "Message unpinned"
+                        t!("chat-view-message-unpinned")
                     },
                 ),
-                Err(e) => inner
-                    .announcer
-                    .announce(Class::Urgent, &format!("Could not change the pin: {e}")),
+                Err(e) => inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-pin-failed", error = e.to_string()),
+                ),
             }
         }
     ));
@@ -7074,7 +7195,7 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
             let Ok(messages) = inner.session.fetch_history(chat_id, topic, &request).await else {
                 inner
                     .announcer
-                    .announce(Class::Info, "Original message unavailable");
+                    .announce(Class::Info, &t!("chat-view-original-unavailable"));
                 return;
             };
             if inner.chat_id.get() != chat_id || inner.scope_generation.get() != generation {
@@ -7097,7 +7218,7 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
                 None => {
                     inner
                         .announcer
-                        .announce(Class::Info, "Original message was deleted");
+                        .announce(Class::Info, &t!("chat-view-original-deleted"));
                 }
             }
             schedule_read_scan(&inner);
@@ -7181,6 +7302,92 @@ mod tests {
 
         cache.retain(&HashSet::new());
         assert!(cache.needs_render("u", &unread));
+    }
+
+    #[test]
+    fn the_message_box_names_its_send_key() {
+        assert!(composer_key_description(true, false).starts_with("Enter sends, Shift+Enter"));
+        assert!(composer_key_description(false, true).starts_with("Ctrl+Enter sends a comment"));
+        tg_i18n::with_language("tr", || {
+            assert!(composer_key_description(true, false).starts_with("Enter gönderir"));
+            assert!(composer_key_description(false, true).ends_with("Esc kanal gönderisine döner"));
+        });
+    }
+
+    #[test]
+    fn the_reply_header_names_the_sender_and_the_message() {
+        assert_eq!(reply_header_text("Ali", ""), "Replying to Ali");
+        assert_eq!(reply_header_text("Ali", "Photo"), "Replying to Ali: Photo");
+        tg_i18n::with_language("tr", || {
+            assert_eq!(reply_header_text("Ali", ""), "Ali yanıtlanıyor");
+            assert_eq!(
+                reply_header_text("Ali", "Fotoğraf"),
+                "Ali yanıtlanıyor: Fotoğraf"
+            );
+        });
+    }
+
+    #[test]
+    fn a_partial_moderation_says_what_happened_then_what_did_not() {
+        let failures = [
+            t!("chat-view-delete-extra-ban-failed", error = "FLOOD_WAIT"),
+            t!("chat-view-delete-extra-report-failed", error = "TIMEOUT"),
+        ];
+        assert_eq!(
+            delete_extras_report(String::new(), &failures),
+            "they were not removed: FLOOD_WAIT. the spam report was not sent: TIMEOUT"
+        );
+        assert_eq!(
+            delete_extras_report(
+                "Also deleted their other messages".to_owned(),
+                &failures[..1]
+            ),
+            "Also deleted their other messages. But they were not removed: FLOOD_WAIT"
+        );
+        tg_i18n::with_language("tr", || {
+            let failure = t!("chat-view-delete-extra-ban-failed", error = "FLOOD_WAIT");
+            assert_eq!(
+                delete_extras_report("Ayrıca diğer mesajları silindi".to_owned(), &[failure]),
+                "Ayrıca diğer mesajları silindi. Ancak gruptan çıkarılmadı: FLOOD_WAIT"
+            );
+        });
+    }
+
+    #[test]
+    fn counted_sentences_choose_their_plural() {
+        assert_eq!(t!("chat-view-new-below", count = 1), "1 new message below");
+        assert_eq!(t!("chat-view-new-below", count = 4), "4 new messages below");
+        assert_eq!(
+            t!("chat-view-delete-question", count = 1),
+            "Delete message?"
+        );
+        assert_eq!(
+            t!("chat-view-delete-question", count = 3),
+            "Delete 3 messages?"
+        );
+        assert_eq!(
+            t!("chat-view-delete-refused", count = 2),
+            "These messages cannot be deleted"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(t!("chat-view-new-below", count = 4), "Aşağıda 4 yeni mesaj");
+            assert_eq!(
+                t!("chat-view-delete-question", count = 1),
+                "Mesaj silinsin mi?"
+            );
+            assert_eq!(
+                t!("chat-view-delete-question", count = 3),
+                "3 mesaj silinsin mi?"
+            );
+            assert_eq!(
+                t!("chat-view-forward-refused", count = 1),
+                "Bu mesaj iletilemez"
+            );
+            assert_eq!(
+                t!("chat-view-selection-menu", count = 2),
+                "Seçili 2 mesaj için işlemler"
+            );
+        });
     }
 
     #[test]

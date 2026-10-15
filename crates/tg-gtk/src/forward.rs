@@ -17,6 +17,7 @@ use gtk::prelude::*;
 use tg_core::search::{build_rows, SearchRow};
 use tg_core::types::{ChatId, ChatListKey, MessageId};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -46,41 +47,37 @@ pub fn present(
     if message_ids.is_empty() {
         return;
     }
-    let count = message_ids.len();
-    let plural = if count == 1 { "message" } else { "messages" };
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(format!("Forward {count} {plural}"))
+        .title(t!("forward-title", count = message_ids.len()))
         .default_width(420)
         .default_height(520)
         .build();
 
     let entry = gtk::SearchEntry::builder()
-        .placeholder_text("Search chats or @username")
+        .placeholder_text(t!("forward-search-placeholder"))
         .build();
     entry.update_property(&[
-        gtk::accessible::Property::Label("Forward to"),
-        gtk::accessible::Property::Description(
-            "Type a name, then press Down and Enter to choose a chat.",
-        ),
+        gtk::accessible::Property::Label(&t!("forward-search-label")),
+        gtk::accessible::Property::Description(&t!("forward-search-description")),
     ]);
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["card-list"])
         .build();
-    list.update_property(&[gtk::accessible::Property::Label("Chats")]);
+    list.update_property(&[gtk::accessible::Property::Label(&t!("forward-results"))]);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&list)
         .vexpand(true)
         .build();
 
-    let send_copy = gtk::CheckButton::with_label("Forward without quoting the author");
-    send_copy.update_property(&[gtk::accessible::Property::Label(
-        "Forward without quoting the author",
-    )]);
+    let send_copy = gtk::CheckButton::with_label(&t!("forward-without-author"));
+    send_copy.update_property(&[gtk::accessible::Property::Label(&t!(
+        "forward-without-author"
+    ))]);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_top(12);
@@ -153,8 +150,7 @@ pub fn present(
                 .store
                 .chat(chat_id)
                 .map(|c| c.title)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "the chat".to_owned());
+                .filter(|t| !t.is_empty());
             let send_copy = send_copy.is_active();
             let ids = message_ids.clone();
             let count = ids.len();
@@ -170,16 +166,11 @@ pub fn present(
                         .forward_messages(chat_id, from_chat_id, ids, send_copy, false)
                         .await
                     {
-                        Ok(()) => announcer.announce(
-                            Class::Info,
-                            &format!(
-                                "Forwarded {count} {} to {title}",
-                                if count == 1 { "message" } else { "messages" }
-                            ),
-                        ),
-                        Err(e) => {
-                            announcer.announce(Class::Urgent, &format!("Could not forward: {e}"))
+                        Ok(()) => {
+                            announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
                         }
+                        Err(e) => announcer
+                            .announce(Class::Urgent, &t!("forward-failed", error = e.to_string())),
                     }
                 }
             ));
@@ -189,6 +180,15 @@ pub fn present(
     focus::ignore_horizontal_arrows(&list);
     window.present();
     entry.grab_focus();
+}
+
+/// What is said once the messages have gone: how many, and where to — the
+/// chat's title, or "the chat" when it has none.
+fn forwarded(count: usize, title: Option<&str>) -> String {
+    match title {
+        Some(title) => t!("forward-done", count = count, title = title),
+        None => t!("forward-done-unnamed", count = count),
+    }
 }
 
 /// The top of the main chat list, which is what the user forwards to most of
@@ -279,5 +279,22 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                 picker.rows.borrow_mut().push(Some(chat.id));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_forward_announcement_counts_in_english_and_turkish() {
+        assert_eq!(forwarded(1, Some("Ada")), "Forwarded 1 message to Ada");
+        assert_eq!(forwarded(3, Some("Ada")), "Forwarded 3 messages to Ada");
+        assert_eq!(forwarded(1, None), "Forwarded 1 message to the chat");
+        tg_i18n::with_language("tr", || {
+            assert_eq!(forwarded(3, Some("Ada")), "3 mesaj şuraya iletildi: Ada");
+            assert_eq!(forwarded(1, None), "1 mesaj sohbete iletildi");
+            assert_eq!(t!("forward-title", count = 2_usize), "2 mesajı ilet");
+        });
     }
 }

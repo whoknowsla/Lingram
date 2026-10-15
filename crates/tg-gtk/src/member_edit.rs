@@ -27,6 +27,7 @@ use tg_core::localtime::now_unix;
 use tg_core::moderation::{self, AdminRight, RestrictionDuration};
 use tg_core::types::{ChatId, ChatKind, ChatMemberEntry, ChatMemberStatus, ChatPermissions};
 use tg_core::Session;
+use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
@@ -72,7 +73,11 @@ pub fn present_admin(
             Err(error) => {
                 announcer.announce(
                     Class::Urgent,
-                    &format!("{}'s rights could not be read: {error}", member.name),
+                    &t!(
+                        "member-edit-rights-read-failed",
+                        name = member.name.as_str(),
+                        error = error.to_string()
+                    ),
                 );
                 on_done();
                 return;
@@ -105,9 +110,9 @@ fn build_admin_editor(
         .transient_for(parent)
         .modal(true)
         .title(if was_administrator {
-            "Administrator rights"
+            t!("member-edit-admin-title")
         } else {
-            "Promote to administrator"
+            t!("member-edit-promote-title")
         })
         .default_width(520)
         .default_height(560)
@@ -142,10 +147,7 @@ fn build_admin_editor(
 
     if rights.is_empty() {
         let note = gtk::Label::builder()
-            .label(
-                "An administrator of a basic group holds every right there is, \
-                 so there is nothing to choose here.",
-            )
+            .label(t!("member-edit-basic-group-note"))
             .wrap(true)
             .xalign(0.0)
             .build();
@@ -170,12 +172,12 @@ fn build_admin_editor(
         };
         check.set_sensitive(editable && right.get(&mine) && !moot);
         if !check.is_sensitive() {
-            check.update_property(&[gtk::accessible::Property::Description(if moot {
-                "Every member of this chat already has this"
+            check.update_property(&[gtk::accessible::Property::Description(&if moot {
+                t!("member-edit-right-moot")
             } else if editable {
-                "This account does not hold this right, so it cannot grant it"
+                t!("member-edit-right-not-held")
             } else {
-                "This administrator was appointed by someone else"
+                t!("member-edit-right-locked")
             })]);
         }
         let right = *right;
@@ -191,7 +193,7 @@ fn build_admin_editor(
     // — and neither does a basic group, whose members carry no tag.
     let tag_entry = matches!(facts.kind, ChatKind::Supergroup { is_channel: false }).then(|| {
         let label = gtk::Label::builder()
-            .label("Custom title")
+            .label(t!("member-edit-custom-title"))
             .xalign(0.0)
             .build();
         let entry = gtk::Entry::builder()
@@ -200,9 +202,10 @@ fn build_admin_editor(
             .sensitive(editable)
             .build();
         entry.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
-        entry.update_property(&[gtk::accessible::Property::Description(
-            "Shown instead of \"admin\" beside their messages, up to 16 characters",
-        )]);
+        entry.update_property(&[gtk::accessible::Property::Description(&t!(
+            "member-edit-custom-title-help",
+            max = TAG_LIMIT
+        ))]);
         content.append(&label);
         content.append(&entry);
         entry
@@ -213,7 +216,7 @@ fn build_admin_editor(
 
     let buttons = crate::widgets::button_row();
     let transfer = gtk::Button::builder()
-        .label("Transfer ownership\u{2026}")
+        .label(t!("member-edit-transfer-button"))
         .visible(moderation::can_transfer_ownership(
             &facts.kind,
             facts.is_forum,
@@ -223,13 +226,17 @@ fn build_admin_editor(
         ))
         .build();
     let dismiss = gtk::Button::builder()
-        .label("Dismiss")
+        .label(t!("member-edit-dismiss"))
         .css_classes(["destructive-action"])
         .visible(was_administrator && editable)
         .build();
-    let cancel = gtk::Button::with_label("Cancel");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
     let save = gtk::Button::builder()
-        .label(if was_administrator { "Save" } else { "Promote" })
+        .label(if was_administrator {
+            t!("common-save")
+        } else {
+            t!("member-edit-promote")
+        })
         .css_classes(["suggested-action"])
         .sensitive(editable)
         .build();
@@ -262,7 +269,7 @@ fn build_admin_editor(
         Rc::new(
             move |new_status: ChatMemberStatus, also_tag: bool, busy: gtk::Button| {
                 busy.set_sensitive(false);
-                status_label.set_label("Saving\u{2026}");
+                status_label.set_label(&t!("member-edit-saving"));
                 let session = Arc::clone(&session);
                 let announcer = announcer.clone();
                 let window = window.clone();
@@ -277,7 +284,11 @@ fn build_admin_editor(
                         .set_chat_member_status(facts.chat_id, member.member_id, new_status)
                         .await;
                     if let Err(error) = result {
-                        let message = format!("{}'s rights were not changed: {error}", member.name);
+                        let message = t!(
+                            "member-edit-rights-failed",
+                            name = member.name.as_str(),
+                            error = error.to_string()
+                        );
                         status_label.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         busy.set_sensitive(true);
@@ -295,9 +306,10 @@ fn build_admin_editor(
                             {
                                 announcer.announce(
                                     Class::Urgent,
-                                    &format!(
-                                        "{}'s rights were changed, but the custom title was not: {error}",
-                                        member.name
+                                    &t!(
+                                        "member-edit-title-failed",
+                                        name = member.name.as_str(),
+                                        error = error.to_string()
                                     ),
                                 );
                                 window.close();
@@ -380,7 +392,10 @@ fn transfer_ownership(
             Err(error) => {
                 announcer.announce(
                     Class::Urgent,
-                    &format!("Ownership could not be transferred: {error}"),
+                    &t!(
+                        "member-edit-transfer-check-failed",
+                        error = error.to_string()
+                    ),
                 );
                 return;
             }
@@ -388,8 +403,8 @@ fn transfer_ownership(
         if readiness != tg_core::session::OwnershipTransferReadiness::Ready {
             let message = tg_summary::ownership_transfer_blocked(readiness);
             let dialog =
-                adw::AlertDialog::new(Some("Cannot transfer ownership yet"), Some(&message));
-            dialog.add_response("close", "Close");
+                adw::AlertDialog::new(Some(&t!("member-edit-transfer-not-yet")), Some(&message));
+            dialog.add_response("close", &t!("common-close"));
             dialog.set_default_response(Some("close"));
             dialog.set_close_response("close");
             announcer.announce(Class::Urgent, &message);
@@ -398,15 +413,18 @@ fn transfer_ownership(
         }
 
         let dialog = adw::AlertDialog::new(
-            Some(&format!("Make {} the owner?", member.name)),
+            Some(&t!(
+                "member-edit-transfer-heading",
+                name = member.name.as_str()
+            )),
             Some(&tg_summary::ownership_transfer_body(
                 &member.name,
                 &facts.title,
                 facts.is_channel(),
             )),
         );
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("transfer", "Transfer ownership");
+        dialog.add_response("cancel", &t!("common-cancel"));
+        dialog.add_response("transfer", &t!("member-edit-transfer"));
         dialog.set_response_appearance("transfer", adw::ResponseAppearance::Destructive);
         // Cancel is the default: Enter must not hand a chat away.
         dialog.set_default_response(Some("cancel"));
@@ -428,23 +446,27 @@ fn ask_password(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Confirm with your password")
+        .title(t!("member-edit-password-title"))
         .default_width(420)
         .build();
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
     let content = column();
-    content.append(&heading("Confirm with your password"));
+    content.append(&heading(&t!("member-edit-password-title")));
     let explain = gtk::Label::builder()
-        .label(format!(
-            "Enter your two-step verification password to make {} the owner of {}.",
-            member.name, facts.title
+        .label(t!(
+            "member-edit-password-explain",
+            name = member.name.as_str(),
+            chat = facts.title.as_str()
         ))
         .wrap(true)
         .xalign(0.0)
         .build();
     content.append(&explain);
 
-    let label = gtk::Label::builder().label("Password").xalign(0.0).build();
+    let label = gtk::Label::builder()
+        .label(t!("member-edit-password"))
+        .xalign(0.0)
+        .build();
     let entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
     entry.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
     content.append(&label);
@@ -454,9 +476,9 @@ fn ask_password(
     content.append(&status);
 
     let buttons = crate::widgets::button_row();
-    let cancel = gtk::Button::with_label("Cancel");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
     let confirm = gtk::Button::builder()
-        .label("Transfer ownership")
+        .label(t!("member-edit-transfer"))
         .css_classes(["destructive-action"])
         .sensitive(false)
         .build();
@@ -484,7 +506,7 @@ fn ask_password(
             // password, held only as long as the request takes.
             let password = Zeroizing::new(entry.text().to_string());
             confirm.set_sensitive(false);
-            status.set_label("Transferring\u{2026}");
+            status.set_label(&t!("member-edit-transferring"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
@@ -499,11 +521,14 @@ fn ask_password(
                     .await
                 {
                     Ok(()) => {
-                        announcer.announce(Class::Urgent, &format!("{name} is now the owner"));
+                        announcer.announce(
+                            Class::Urgent,
+                            &t!("member-edit-now-owner", name = name.as_str()),
+                        );
                         window.close();
                     }
                     Err(error) => {
-                        let message = format!("Ownership was not transferred: {error}");
+                        let message = t!("member-edit-transfer-failed", error = error.to_string());
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         confirm.set_sensitive(true);
@@ -536,7 +561,11 @@ pub fn present_restriction(
             Err(error) => {
                 announcer.announce(
                     Class::Urgent,
-                    &format!("{}'s restrictions could not be read: {error}", member.name),
+                    &t!(
+                        "member-edit-restrictions-read-failed",
+                        name = member.name.as_str(),
+                        error = error.to_string()
+                    ),
                 );
                 on_done();
                 return;
@@ -560,7 +589,7 @@ fn build_restriction_editor(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Restrictions")
+        .title(t!("member-edit-restrictions-title"))
         .default_width(520)
         .default_height(600)
         .build();
@@ -570,10 +599,7 @@ fn build_restriction_editor(
     content.append(&heading(&member.name));
     content.append(
         &gtk::Label::builder()
-            .label(
-                "A ticked box is something this member may still do. Unticking one \
-                 takes it away from them only, not from the chat.",
-            )
+            .label(t!("member-edit-restrictions-intro"))
             .wrap(true)
             .xalign(0.0)
             .build(),
@@ -607,7 +633,10 @@ fn build_restriction_editor(
     // fresh deadline measured from now.
     let existing_until = moderation::restriction_until(status);
     let durations = RestrictionDuration::options(existing_until);
-    let duration_label = gtk::Label::builder().label("Until").xalign(0.0).build();
+    let duration_label = gtk::Label::builder()
+        .label(t!("member-edit-until"))
+        .xalign(0.0)
+        .build();
     let duration_names: Vec<String> = durations
         .iter()
         .map(|duration| tg_summary::restriction_duration_label(*duration))
@@ -635,9 +664,9 @@ fn build_restriction_editor(
     content.append(&status_label);
 
     let buttons = crate::widgets::button_row();
-    let cancel = gtk::Button::with_label("Cancel");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
     let save = gtk::Button::builder()
-        .label("Save")
+        .label(t!("common-save"))
         .css_classes(["suggested-action"])
         .build();
     buttons.append(&cancel);
@@ -682,7 +711,7 @@ fn build_restriction_editor(
                 moderation::restriction_is_member(status),
             );
             save.set_sensitive(false);
-            status_label.set_label("Saving\u{2026}");
+            status_label.set_label(&t!("member-edit-saving"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
@@ -704,7 +733,11 @@ fn build_restriction_editor(
                         window.close();
                     }
                     Err(error) => {
-                        let message = format!("{name} was not restricted: {error}");
+                        let message = t!(
+                            "member-edit-restrict-failed",
+                            name = name.as_str(),
+                            error = error.to_string()
+                        );
                         status_label.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         save.set_sensitive(true);
@@ -753,8 +786,8 @@ pub fn confirm_removal(
         )),
         Some(&tg_summary::member_removal_body(&member.name, is_channel)),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("remove", "Remove");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("remove", &t!("common-remove"));
     dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
     // Cancel is the default: Enter on a dialog the user did not mean to open
     // must not take somebody out of a chat.
@@ -782,7 +815,11 @@ pub fn confirm_removal(
             ),
             Err(error) => announcer.announce(
                 Class::Urgent,
-                &format!("{} was not removed: {error}", member.name),
+                &t!(
+                    "member-edit-remove-failed",
+                    name = member.name.as_str(),
+                    error = error.to_string()
+                ),
             ),
         }
         on_done();
@@ -810,10 +847,17 @@ pub fn reinstate(
             .set_chat_member_status(facts.chat_id, member.member_id, status)
             .await
         {
-            Ok(()) => announcer.announce(Class::Info, &format!("{} may join again", member.name)),
+            Ok(()) => announcer.announce(
+                Class::Info,
+                &t!("member-edit-reinstated", name = member.name.as_str()),
+            ),
             Err(error) => announcer.announce(
                 Class::Urgent,
-                &format!("{} was not added back: {error}", member.name),
+                &t!(
+                    "member-edit-reinstate-failed",
+                    name = member.name.as_str(),
+                    error = error.to_string()
+                ),
             ),
         }
         on_done();

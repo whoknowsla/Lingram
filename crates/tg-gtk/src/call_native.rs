@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tg_core::call::{RemoteMediaChange, RemoteStream, RemoteStreamState};
 use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
+use tg_i18n::t;
 
 const NTG_DEVICE: i32 = 1 << 3;
 /// `ntg_media_source_enum`'s `NTG_SHELL`. NTgCalls runs the string through
@@ -270,7 +271,7 @@ fn next_device_with_default(
 /// produced nothing to choose from.
 fn conventional_default(kind: DeviceKind) -> MediaDevice {
     MediaDevice {
-        name: "System default".into(),
+        name: t!("calls-device-system-default"),
         metadata: serde_json::json!({
             "is_microphone": kind == DeviceKind::Microphone,
             "id": "default",
@@ -517,7 +518,7 @@ impl NativeLibrary {
             ..
         } = &call.state
         else {
-            return Err("The call is not ready for media yet".into());
+            return Err(t!("call-native-not-ready"));
         };
 
         let inventory = self.devices();
@@ -632,7 +633,7 @@ impl GroupEngine {
                     let _ = events_tx.send(NativeEvent::Error(error));
                 }
             })
-            .map_err(|error| format!("Could not start the group call media thread: {error}"))?;
+            .map_err(|error| t!("call-native-group-thread-failed", error = error.to_string()))?;
 
         Ok(Self {
             commands: commands_tx,
@@ -706,7 +707,7 @@ unsafe fn run_group_engine(
 ) -> Result<(), String> {
     let ptr = (api.init)();
     if ptr == 0 {
-        return Err("The native call engine could not be initialized".into());
+        return Err(t!("call-native-init-failed"));
     }
     let _guard = InstanceGuard { api, ptr };
     check_immediate((api.on_connection)(
@@ -717,9 +718,8 @@ unsafe fn run_group_engine(
 
     let key = config.chat_id;
     let payload = create_group_call(api, ptr, key)?;
-    let audio_source_id = join_payload_source(&payload).ok_or_else(|| {
-        "The native call engine produced a join payload without an audio source".to_owned()
-    })?;
+    let audio_source_id =
+        join_payload_source(&payload).ok_or_else(|| t!("call-native-join-without-source"))?;
     // Sources have to be attached after the connection exists — NTgCalls
     // refuses a description for a call it does not have yet — and the
     // playback pass is what makes it accept incoming audio at all.
@@ -845,7 +845,7 @@ unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, S
     wait_async(|future| (api.create_group)(ptr, key, &mut buffer, future))?;
     let payload = api
         .take_string(buffer)
-        .ok_or("The native call engine produced no join payload")?;
+        .ok_or_else(|| t!("call-native-no-join-payload"))?;
     Ok(payload)
 }
 
@@ -970,7 +970,7 @@ impl Engine {
                     let _ = events_tx.send(NativeEvent::Error(error));
                 }
             })
-            .map_err(|error| format!("Could not start the call media thread: {error}"))?;
+            .map_err(|error| t!("call-native-thread-failed", error = error.to_string()))?;
 
         Ok(Self {
             commands: commands_tx,
@@ -1080,7 +1080,7 @@ unsafe fn run_engine(
 ) -> Result<(), String> {
     let ptr = (api.init)();
     if ptr == 0 {
-        return Err("The native call engine could not be initialized".into());
+        return Err(t!("call-native-init-failed"));
     }
     let _guard = InstanceGuard { api, ptr };
 
@@ -1594,7 +1594,7 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
 }
 
 fn c_string(value: &str) -> Result<CString, String> {
-    CString::new(value).map_err(|_| "A media device or server name contains a NUL byte".into())
+    CString::new(value).map_err(|_| t!("call-native-nul-byte"))
 }
 
 /// How long a native engine operation may take before it is reported as
@@ -1649,7 +1649,7 @@ unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), Strin
         // will be written and nothing will call the promise.
         drop(Box::from_raw(user_data));
         reclaim(error_code, error_message);
-        return Err(format!("Native call engine error {immediate}"));
+        return Err(engine_error(immediate, ""));
     }
     match rx.recv_timeout(ASYNC_TIMEOUT) {
         Ok(()) => {}
@@ -1657,10 +1657,10 @@ unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), Strin
             // The operation is still outstanding: the sender inside NTgCalls
             // owns `user_data`, and the engine may still write both
             // out-parameters. Everything stays allocated.
-            return Err("The native call engine did not answer in time".to_owned());
+            return Err(t!("call-native-timeout"));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err("The native call engine ended an operation unexpectedly".to_owned());
+            return Err(t!("call-native-ended-unexpectedly"));
         }
     }
     // The promise fired, so the engine is done with all three.
@@ -1677,10 +1677,8 @@ unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), Strin
     };
     if error_code == 0 {
         Ok(())
-    } else if message.is_empty() {
-        Err(format!("Native call engine error {error_code}"))
     } else {
-        Err(format!("Native call engine error {error_code}: {message}"))
+        Err(engine_error(error_code, &message))
     }
 }
 
@@ -1688,7 +1686,21 @@ fn check_immediate(code: c_int) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("Native call engine error {code}"))
+        Err(engine_error(code, ""))
+    }
+}
+
+/// NTgCalls' refusal as a sentence: its code, and its own message when it
+/// gave one. The message is the engine's text and is passed on as it is.
+fn engine_error(code: impl std::fmt::Display, message: &str) -> String {
+    if message.is_empty() {
+        t!("call-native-engine-error", code = code.to_string())
+    } else {
+        t!(
+            "call-native-engine-error-detail",
+            code = code.to_string(),
+            message = message
+        )
     }
 }
 
@@ -2104,9 +2116,9 @@ impl Api {
                 }
             }
         }
-        Err(format!(
-            "Calling needs libntgcalls.so. Run scripts/setup-ntgcalls.sh, or set LINGRAM_NTGCALLS_LIB. {}",
-            errors.join("; ")
+        Err(t!(
+            "call-native-library-missing",
+            errors = errors.join("; ")
         ))
     }
 
@@ -2271,10 +2283,12 @@ unsafe fn optional_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T
 
 /// What this module says when `dlerror` reports nothing. It can reach an
 /// urgent announcement, so it is a sentence rather than a code.
-const NO_DL_DETAIL: &str = "unknown dynamic-loader error";
+fn no_dl_detail() -> String {
+    t!("call-native-no-loader-detail")
+}
 
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
-    crate::ffi::symbol(handle, name, NO_DL_DETAIL)
+    crate::ffi::symbol(handle, name, &no_dl_detail())
 }
 
 unsafe fn copy_string_array(api: &Api, values: *mut *mut c_char, size: c_int) -> Vec<String> {
@@ -2307,7 +2321,7 @@ unsafe fn copy_devices(
         for device in std::slice::from_raw_parts(values, size as usize) {
             let name = api
                 .take_string(device.name)
-                .unwrap_or_else(|| "Unnamed device".into());
+                .unwrap_or_else(|| t!("calls-device-unnamed"));
             let metadata = api.take_string(device.metadata).unwrap_or_default();
             copied.push(MediaDevice {
                 name,
@@ -2320,12 +2334,36 @@ unsafe fn copy_devices(
 }
 
 unsafe fn dl_error() -> String {
-    crate::ffi::dl_error(NO_DL_DETAIL)
+    crate::ffi::dl_error(&no_dl_detail())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_errors_wrap_the_engines_own_text() {
+        assert_eq!(engine_error(-204, ""), "Native call engine error -204");
+        assert_eq!(
+            engine_error(3, "Unsupported platform"),
+            "Native call engine error 3: Unsupported platform"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                engine_error(-204, "Unsupported platform"),
+                "Yerel arama motoru hatası -204: Unsupported platform"
+            );
+            assert_eq!(
+                t!(
+                    "call-native-library-missing",
+                    errors = "libntgcalls.so: not found"
+                ),
+                "Arama yapmak için libntgcalls.so gerekiyor. scripts/setup-ntgcalls.sh \
+                 betiğini çalıştırın ya da LINGRAM_NTGCALLS_LIB değişkenini ayarlayın. \
+                 libntgcalls.so: not found"
+            );
+        });
+    }
 
     fn microphone(id: &str) -> MediaDevice {
         MediaDevice {

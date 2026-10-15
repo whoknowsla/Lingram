@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gtk::prelude::*;
 use tg_core::types::{ChatId, ChatKind, SecretChat};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus::wire_escape;
@@ -31,7 +32,7 @@ pub fn present_encryption_key(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Encryption key")
+        .title(t!("secret-key-title"))
         .default_width(460)
         .build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -41,7 +42,7 @@ pub fn present_encryption_key(
     root.set_margin_end(12);
 
     let heading = gtk::Label::builder()
-        .label("Encryption key")
+        .label(t!("secret-key-title"))
         .xalign(0.0)
         .wrap(true)
         .css_classes(["title-3"])
@@ -67,9 +68,7 @@ pub fn present_encryption_key(
     let body = if key_text.is_empty() {
         // A pending secret chat has no key yet. Saying so is the whole
         // answer; an empty box would read as a broken dialog.
-        "This secret chat has no encryption key yet. It appears once the \
-         other person's device has accepted."
-            .to_owned()
+        t!("secret-key-pending")
     } else {
         key_text
     };
@@ -77,7 +76,7 @@ pub fn present_encryption_key(
     // The view renames itself from its own contents, so the name is set
     // explicitly and the description carries what it is for.
     view.update_property(&[
-        gtk::accessible::Property::Label("Encryption key"),
+        gtk::accessible::Property::Label(&t!("secret-key-title")),
         gtk::accessible::Property::Description(&description),
     ]);
     let scroller = gtk::ScrolledWindow::builder()
@@ -89,8 +88,8 @@ pub fn present_encryption_key(
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let copy = gtk::Button::with_label("Copy key");
-    let close = gtk::Button::with_label("Close");
+    let copy = gtk::Button::with_label(&t!("secret-copy-key"));
+    let close = gtk::Button::with_label(&t!("common-close"));
     buttons.append(&copy);
     buttons.append(&close);
     root.append(&buttons);
@@ -103,7 +102,7 @@ pub fn present_encryption_key(
         // `Info`, not `Chatter`: a clipboard write is otherwise imperceptible,
         // and `Chatter` is silent at the default verbosity (the rule every
         // other copy confirmation here follows).
-        announcer_copy.announce(Class::Info, "Encryption key copied");
+        announcer_copy.announce(Class::Info, &t!("secret-key-copied"));
     });
     crate::widgets::close_on_click(&close, &window);
     wire_escape(&window);
@@ -138,9 +137,9 @@ pub fn present_self_destruct_timer(
         .transient_for(parent)
         .modal(true)
         .title(if secret {
-            "Self-destruct timer"
+            t!("secret-self-destruct-title")
         } else {
-            "Auto-delete messages"
+            t!("secret-auto-delete-title")
         })
         .default_width(420)
         .build();
@@ -152,9 +151,9 @@ pub fn present_self_destruct_timer(
 
     let heading = gtk::Label::builder()
         .label(if secret {
-            "Self-destruct timer"
+            t!("secret-self-destruct-title")
         } else {
-            "Auto-delete messages"
+            t!("secret-auto-delete-title")
         })
         .xalign(0.0)
         .wrap(true)
@@ -164,11 +163,9 @@ pub fn present_self_destruct_timer(
     root.append(&heading);
     let explanation = gtk::Label::builder()
         .label(if secret {
-            "Messages sent from now on disappear from both devices after the \
-             time you choose. Messages already sent are not affected."
+            t!("secret-self-destruct-explain")
         } else {
-            "Messages sent from now on are deleted for everyone after the time \
-             you choose. Messages already sent are not affected."
+            t!("secret-auto-delete-explain")
         })
         .xalign(0.0)
         .wrap(true)
@@ -177,7 +174,10 @@ pub fn present_self_destruct_timer(
 
     // A drop-down renames itself after its selection, so a Label property
     // would not survive; the relation to a real label widget does.
-    let choice_label = gtk::Label::builder().label("Timer").xalign(0.0).build();
+    let choice_label = gtk::Label::builder()
+        .label(t!("secret-timer"))
+        .xalign(0.0)
+        .build();
     let model: Vec<&str> = labels.iter().map(String::as_str).collect();
     let drop_down = gtk::DropDown::from_strings(&model);
     if let Some(index) = tg_core::secret::self_destruct_index(&options, current_seconds) {
@@ -201,8 +201,8 @@ pub fn present_self_destruct_timer(
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let apply = gtk::Button::with_label("Set timer");
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
+    let apply = gtk::Button::with_label(&t!("secret-set-timer"));
     buttons.append(&cancel);
     buttons.append(&apply);
     root.append(&buttons);
@@ -226,7 +226,7 @@ pub fn present_self_destruct_timer(
                 return;
             }
             apply.set_sensitive(false);
-            status.set_label("Setting the timer\u{2026}");
+            status.set_label(&t!("secret-setting-timer"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let apply = apply.clone();
@@ -237,15 +237,15 @@ pub fn present_self_destruct_timer(
                     Ok(()) => {
                         announcer.announce(
                             Class::Info,
-                            &format!(
-                                "Timer set to {}",
-                                tg_summary::self_destruct_timer_label(seconds)
+                            &t!(
+                                "secret-timer-set",
+                                duration = tg_summary::self_destruct_timer_label(seconds)
                             ),
                         );
                         window.close();
                     }
                     Err(error) => {
-                        let message = format!("The timer could not be set: {error}");
+                        let message = t!("secret-timer-failed", error = error.to_string());
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         apply.set_sensitive(true);

@@ -17,6 +17,7 @@ use adw::prelude::*;
 use glib::clone;
 
 use tg_core::interaction::{emoji_picker_return, PickerReturn};
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -52,7 +53,7 @@ impl Picker {
             .map(|category| category.name())
             .collect();
         let category_label = gtk::Label::builder()
-            .label("Emoji category")
+            .label(t!("emoji-category-label"))
             .xalign(0.0)
             .build();
         let category = gtk::DropDown::builder()
@@ -63,9 +64,9 @@ impl Picker {
         category.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
             category_label.upcast_ref()
         ])]);
-        category.update_property(&[gtk::accessible::Property::Description(
-            "Choose an emoji category. Control Left and Control Right switch categories from the emoji list",
-        )]);
+        category.update_property(&[gtk::accessible::Property::Description(&t!(
+            "emoji-category-description"
+        ))]);
 
         let category_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         category_row.append(&category_label);
@@ -76,10 +77,8 @@ impl Picker {
             .css_classes(["card-list"])
             .build();
         list.update_property(&[
-            gtk::accessible::Property::Label("Emoji"),
-            gtk::accessible::Property::Description(
-                "Up and Down move between emoji. Enter inserts. Control Left and Control Right switch categories. Escape closes the picker",
-            ),
+            gtk::accessible::Property::Label(&t!("emoji-list")),
+            gtk::accessible::Property::Description(&t!("emoji-list-description")),
         ]);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -103,7 +102,7 @@ impl Picker {
             .child(&content)
             .build();
         popover.set_parent(anchor);
-        popover.update_property(&[gtk::accessible::Property::Label("Emoji picker")]);
+        popover.update_property(&[gtk::accessible::Property::Label(&t!("emoji-picker"))]);
 
         let picker = Rc::new(Self {
             popover,
@@ -129,7 +128,7 @@ impl Picker {
                 (picker.insert)(emoji);
                 picker
                     .announcer
-                    .announce(Class::Chatter, &format!("{emoji} inserted"));
+                    .announce(Class::Chatter, &t!("emoji-inserted", emoji = *emoji));
             }
         ));
         picker.category.connect_selected_notify(clone!(
@@ -248,11 +247,12 @@ impl Picker {
             self.list.remove(&child);
         }
         let category = &tg_summary::EMOJI_CATEGORIES[self.current.get()];
+        let row_description = t!("emoji-row-description");
         for emoji in category.emoji {
             let row = gtk::ListBoxRow::new();
             row.update_property(&[
                 gtk::accessible::Property::Label(emoji),
-                gtk::accessible::Property::Description("Press Enter to insert this emoji"),
+                gtk::accessible::Property::Description(&row_description),
             ]);
             let visual = gtk::Label::builder()
                 .label(*emoji)

@@ -281,7 +281,7 @@ impl AccountManager {
     /// screen never sits on a closed session.
     pub async fn set_aside_database(self: Rc<Self>, id: u32) -> Result<PathBuf, String> {
         if self.registry.borrow().get(id).is_none() {
-            return Err("the account no longer exists".to_owned());
+            return Err(tg_i18n::t!("accounts-gone"));
         }
         self.closing.borrow_mut().insert(id);
         let session = self.sessions.borrow_mut().remove(&id);
@@ -293,7 +293,7 @@ impl AccountManager {
             let kept = self.registry.borrow().set_aside_directory(id);
             kept.map_err(|e| e.to_string())
         } else {
-            Err("TDLib did not confirm it closed".to_owned())
+            Err(tg_i18n::t!("accounts-not-closed"))
         };
         self.closing.borrow_mut().remove(&id);
         if outcome.is_ok() {

@@ -33,6 +33,7 @@ use tg_core::session::ForumTopicOffset;
 use tg_core::topics::{self, TopicAction, TopicContext};
 use tg_core::types::{ChatId, ChatMemberStatus, ForumTopic, ForumTopicId};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::menu::{Anchor, MenuItem};
@@ -137,7 +138,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     root.set_margin_end(8);
 
     let heading = gtk::Label::builder()
-        .label("Topics")
+        .label(t!("topics-title"))
         .wrap(true)
         .xalign(0.0)
         .css_classes(["title-4"])
@@ -146,9 +147,9 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     root.append(&heading);
 
     let search = gtk::SearchEntry::new();
-    search.set_placeholder_text(Some("Search topics"));
+    search.set_placeholder_text(Some(&t!("topics-search")));
     let search_label = gtk::Label::builder()
-        .label("Search topics")
+        .label(t!("topics-search"))
         .xalign(0.0)
         .build();
     search.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
@@ -156,7 +157,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
     ])]);
     search.set_hexpand(true);
     let new_button = gtk::Button::builder()
-        .label("New topic\u{2026}")
+        .label(t!("topics-new-button"))
         .visible(false)
         .build();
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -172,12 +173,8 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         .css_classes(["navigation-sidebar"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Topics"),
-        gtk::accessible::Property::Description(
-            "Up and Down move between topics, Enter opens the focused topic, \
-             the Menu key or Shift F10 opens topic actions, Escape returns to \
-             the chat list, Tab leaves the list",
-        ),
+        gtk::accessible::Property::Label(&t!("topics-title")),
+        gtk::accessible::Property::Description(&t!("topics-list-help")),
     ]);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -276,7 +273,7 @@ impl Controller {
             .chat(chat_id)
             .map(|chat| chat.title)
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Topics".to_owned());
+            .unwrap_or_else(|| t!("topics-title"));
         controller.heading.set_label(&title);
 
         // Subscribing before the first load, like every other surface here:
@@ -327,7 +324,7 @@ impl Controller {
                             if let Some(handler) = handler {
                                 controller
                                     .announcer
-                                    .announce(Class::Urgent, "This group no longer uses topics");
+                                    .announce(Class::Urgent, &t!("topics-turned-off"));
                                 handler();
                             }
                             return;
@@ -421,7 +418,7 @@ impl Controller {
         while let Some(row) = controller.list.first_child() {
             controller.list.remove(&row);
         }
-        controller.status.set_label("Loading\u{2026}");
+        controller.status.set_label(&t!("common-loading"));
         Self::load(controller);
     }
 
@@ -461,10 +458,10 @@ impl Controller {
                 Ok(page) => page,
                 Err(error) => {
                     tracing::warn!(%error, "loading forum topics failed");
-                    controller.status.set_label("Topics could not be loaded");
+                    controller.status.set_label(&t!("topics-load-failed"));
                     controller.announcer.announce(
                         Class::Urgent,
-                        &format!("Topics could not be loaded: {error}"),
+                        &t!("topics-load-failed-detail", error = error.to_string()),
                     );
                     return;
                 }
@@ -502,7 +499,7 @@ impl Controller {
                     message_id: page.next_offset_message_id,
                     topic_id: page.next_offset_topic_id,
                 });
-                let row = append_row(&controller.list, "Load more topics");
+                let row = append_row(&controller.list, &t!("topics-load-more"));
                 *controller.more_row.borrow_mut() = Some(row);
                 controller.rows.borrow_mut().push(None);
             }
@@ -652,7 +649,7 @@ impl Controller {
             &controller.list,
             anchor,
             lines,
-            &format!("Actions for {name}"),
+            &t!("topics-menu-title", name = name),
             move |id| Self::run_action(&acting, id, &topic),
             move || {
                 if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
@@ -734,20 +731,28 @@ impl Controller {
                     Class::Info,
                     &tg_summary::topic_action_announcement(&topic.info.name, action),
                 ),
-                Err(error) => controller
-                    .announcer
-                    .announce(Class::Urgent, &format!("{name} was not changed: {error}")),
+                Err(error) => controller.announcer.announce(
+                    Class::Urgent,
+                    &t!(
+                        "topics-change-failed",
+                        topic = name,
+                        error = error.to_string()
+                    ),
+                ),
             }
         });
     }
 
     fn confirm_delete(controller: &Rc<Controller>, topic: ForumTopic) {
         let dialog = adw::AlertDialog::new(
-            Some(&format!("Delete {}?", topic.info.name)),
+            Some(&t!(
+                "topics-delete-heading",
+                name = topic.info.name.as_str()
+            )),
             Some(&tg_summary::topic_delete_body(&topic.info.name)),
         );
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("delete", "Delete topic");
+        dialog.add_response("cancel", &t!("common-cancel"));
+        dialog.add_response("delete", &t!("topics-delete"));
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
         // Cancel is the default: Enter must not delete a topic and everything
         // in it.
@@ -781,7 +786,11 @@ impl Controller {
                 }
                 Err(error) => controller.announcer.announce(
                     Class::Urgent,
-                    &format!("{} was not deleted: {error}", topic.info.name),
+                    &t!(
+                        "topics-delete-failed",
+                        name = topic.info.name.as_str(),
+                        error = error.to_string()
+                    ),
                 ),
             }
         });
@@ -793,7 +802,11 @@ impl Controller {
         let window = gtk::Window::builder()
             .transient_for(&controller.window)
             .modal(true)
-            .title(if editing { "Edit topic" } else { "New topic" })
+            .title(if editing {
+                t!("topics-edit-title")
+            } else {
+                t!("topics-new-title")
+            })
             .default_width(420)
             .build();
         window.update_property(&[gtk::accessible::Property::Modal(true)]);
@@ -801,7 +814,11 @@ impl Controller {
         let content = crate::widgets::dialog_content(10);
         content.append(
             &gtk::Label::builder()
-                .label(if editing { "Edit topic" } else { "New topic" })
+                .label(if editing {
+                    t!("topics-edit-title")
+                } else {
+                    t!("topics-new-title")
+                })
                 .wrap(true)
                 .xalign(0.0)
                 .css_classes(["title-3"])
@@ -809,7 +826,10 @@ impl Controller {
                 .build(),
         );
 
-        let name_label = gtk::Label::builder().label("Name").xalign(0.0).build();
+        let name_label = gtk::Label::builder()
+            .label(t!("topics-name"))
+            .xalign(0.0)
+            .build();
         let name = gtk::Entry::builder()
             .text(
                 existing
@@ -828,7 +848,10 @@ impl Controller {
         // changes the custom emoji, never the colour, so a chooser there
         // would be a control that changes nothing.
         let colors = (!editing).then(|| {
-            let label = gtk::Label::builder().label("Colour").xalign(0.0).build();
+            let label = gtk::Label::builder()
+                .label(t!("topics-colour"))
+                .xalign(0.0)
+                .build();
             let names: Vec<String> = topics::TOPIC_COLORS
                 .iter()
                 .map(|color| tg_summary::topic_color_label(*color))
@@ -847,9 +870,13 @@ impl Controller {
         content.append(&status);
 
         let buttons = crate::widgets::button_row();
-        let cancel = gtk::Button::with_label("Cancel");
+        let cancel = gtk::Button::with_label(&t!("common-cancel"));
         let save = gtk::Button::builder()
-            .label(if editing { "Save" } else { "Create" })
+            .label(if editing {
+                t!("common-save")
+            } else {
+                t!("common-create")
+            })
             .css_classes(["suggested-action"])
             .sensitive(false)
             .build();
@@ -913,7 +940,7 @@ impl Controller {
                     })
                     .unwrap_or(topics::TOPIC_COLORS[0]);
                 save.set_sensitive(false);
-                status.set_label("Saving\u{2026}");
+                status.set_label(&t!("topics-saving"));
                 let controller = Rc::clone(&controller);
                 let window = window.clone();
                 let status = status.clone();
@@ -948,9 +975,9 @@ impl Controller {
                             controller.announcer.announce(
                                 Class::Info,
                                 &if created.is_some() {
-                                    format!("Topic {text} created")
+                                    t!("topics-created", name = text.as_str())
                                 } else {
-                                    format!("Topic renamed to {text}")
+                                    t!("topics-renamed", name = text.as_str())
                                 },
                             );
                             // Focus follows the topic just saved: the dialog
@@ -975,7 +1002,7 @@ impl Controller {
                             Self::reload(&controller);
                         }
                         Err(error) => {
-                            let message = format!("The topic was not saved: {error}");
+                            let message = t!("topics-save-failed", error = error.to_string());
                             status.set_label(&message);
                             controller.announcer.announce(Class::Urgent, &message);
                             save.set_sensitive(true);

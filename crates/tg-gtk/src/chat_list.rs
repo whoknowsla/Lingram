@@ -17,6 +17,7 @@ use tg_core::localtime::now_unix;
 use tg_core::shortcuts::Keymap;
 use tg_core::types::{Chat, ChatId, ChatKind, ChatListKey, UserKind};
 use tg_core::Session;
+use tg_i18n::t;
 use tg_summary::ChatRowFacts;
 
 use crate::announcer::{Announcer, Class};
@@ -151,11 +152,9 @@ pub fn build(
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar", "chat-list"])
         .build();
-    const CHAT_LIST_KEYS: &str =
-        "Up and Down move between chats, Enter opens the focused chat, the Menu key or Shift F10 opens chat actions, Tab leaves the list";
     list.update_property(&[
-        gtk::accessible::Property::Label("Chat list"),
-        gtk::accessible::Property::Description(CHAT_LIST_KEYS),
+        gtk::accessible::Property::Label(&t!("chat-list-label")),
+        gtk::accessible::Property::Description(&t!("chat-list-keys")),
     ]);
 
     let scroller = gtk::ScrolledWindow::builder()
@@ -334,7 +333,7 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         &controller.list,
         anchor,
         lines,
-        &format!("Actions for {title}"),
+        &t!("chat-list-actions", title = title.as_str()),
         move |id| run_chat_action(&acting, id, &chat),
         move || {
             let index = closing.order.borrow().iter().position(|id| *id == chat_id);
@@ -379,15 +378,16 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                 match controller.session.move_chat_to_list(chat.id, target).await {
                     Ok(()) => controller.announcer.announce(
                         Class::Info,
-                        if archive {
-                            "Chat archived"
+                        &if archive {
+                            t!("chat-list-archived")
                         } else {
-                            "Chat unarchived"
+                            t!("chat-list-unarchived")
                         },
                     ),
-                    Err(error) => controller
-                        .announcer
-                        .announce(Class::Urgent, &format!("Could not move the chat: {error}")),
+                    Err(error) => controller.announcer.announce(
+                        Class::Urgent,
+                        &t!("chat-list-move-failed", error = error.to_string()),
+                    ),
                 }
             });
         }
@@ -398,11 +398,15 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                 match controller.session.set_chat_pinned(chat.id, list, pin).await {
                     Ok(()) => controller.announcer.announce(
                         Class::Info,
-                        if pin { "Chat pinned" } else { "Chat unpinned" },
+                        &if pin {
+                            t!("chat-list-pinned")
+                        } else {
+                            t!("chat-list-unpinned")
+                        },
                     ),
                     Err(error) => controller.announcer.announce(
                         Class::Urgent,
-                        &format!("Could not change the chat pin: {error}"),
+                        &t!("chat-list-pin-failed", error = error.to_string()),
                     ),
                 }
             });
@@ -414,11 +418,15 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                 match controller.session.set_chat_muted(chat.id, mute).await {
                     Ok(()) => controller.announcer.announce(
                         Class::Info,
-                        if mute { "Chat muted" } else { "Chat unmuted" },
+                        &if mute {
+                            t!("chat-list-muted")
+                        } else {
+                            t!("chat-list-unmuted")
+                        },
                     ),
                     Err(error) => controller.announcer.announce(
                         Class::Urgent,
-                        &format!("Could not change notifications: {error}"),
+                        &t!("chat-list-mute-failed", error = error.to_string()),
                     ),
                 }
             });
@@ -430,15 +438,15 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                 match controller.session.toggle_chat_read(&chat).await {
                     Ok(()) => controller.announcer.announce(
                         Class::Info,
-                        if mark_read {
-                            "Chat marked as read"
+                        &if mark_read {
+                            t!("chat-list-marked-read")
                         } else {
-                            "Chat marked as unread"
+                            t!("chat-list-marked-unread")
                         },
                     ),
                     Err(error) => controller.announcer.announce(
                         Class::Urgent,
-                        &format!("Could not change the read state: {error}"),
+                        &t!("chat-list-read-failed", error = error.to_string()),
                     ),
                 }
             });
@@ -471,16 +479,11 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
     };
     let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
     let dialog = adw::AlertDialog::new(
-        Some(&format!("Start a secret chat with {title}?")),
-        Some(
-            "Secret chats are end-to-end encrypted and live only on the two devices \
-             that take part. This opens a new conversation, separate from the \
-             existing one, and it stays empty until the other person's device \
-             comes online.",
-        ),
+        Some(&t!("chat-list-secret-heading", title = title.as_str())),
+        Some(&t!("chat-list-secret-body")),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("start", "Start");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("start", &t!("chat-list-secret-start"));
     dialog.set_default_response(Some("start"));
     dialog.set_close_response("cancel");
     let controller = Rc::clone(controller);
@@ -496,13 +499,13 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
                 // Urgent: the whole surface is about to change under the user.
                 controller.announcer.announce(
                     Class::Urgent,
-                    &format!("Secret chat with {title} created, waiting for their device"),
+                    &t!("chat-list-secret-created", title = title.as_str()),
                 );
                 controller.open(chat_id);
             }
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
-                &format!("Could not start the secret chat: {error}"),
+                &t!("chat-list-secret-failed", error = error.to_string()),
             ),
         }
     });
@@ -525,7 +528,7 @@ fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
         Some(&tg_summary::block_confirmation_body(&title, blocking, bot)),
     );
     let confirm = if blocking { "block" } else { "unblock" };
-    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("cancel", &t!("common-cancel"));
     // The same label the menu entry carried, so the question and the item
     // that asked it cannot drift apart.
     dialog.add_response(
@@ -559,7 +562,7 @@ fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
             ),
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
-                &format!("Could not change the block: {error}"),
+                &t!("chat-list-block-failed", error = error.to_string()),
             ),
         }
     });
@@ -603,11 +606,14 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
             chat.kind,
             ChatKind::BasicGroup | ChatKind::Supergroup { .. }
         ) {
-            "This also leaves the group or channel. This cannot be undone."
+            t!("chat-list-delete-leaves")
         } else {
-            "The chat history will be removed from your chat list. This cannot be undone."
+            t!("chat-list-delete-history")
         };
-        let dialog = adw::AlertDialog::new(Some(&format!("Delete {title}?")), Some(detail));
+        let dialog = adw::AlertDialog::new(
+            Some(&t!("chat-list-delete-heading", title = title.as_str())),
+            Some(&detail),
+        );
 
         // "Also delete for {name}" — only where TDLib will honour a revoke.
         let revoke_box = tg_core::permissions::delete_offers_revoke(
@@ -616,16 +622,19 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
             controller.session.store.my_id(),
         )
         .then(|| {
-            let check = gtk::CheckButton::with_label(&format!("Also delete for {title}"));
-            check.update_property(&[gtk::accessible::Property::Description(
-                "Removes the conversation from their device too, not only from yours",
-            )]);
+            let check = gtk::CheckButton::with_label(&t!(
+                "chat-list-delete-revoke",
+                title = title.as_str()
+            ));
+            check.update_property(&[gtk::accessible::Property::Description(&t!(
+                "chat-list-delete-revoke-description"
+            ))]);
             dialog.set_extra_child(Some(&check));
             check
         });
 
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("delete", "Delete chat");
+        dialog.add_response("cancel", &t!("common-cancel"));
+        dialog.add_response("delete", &t!("chat-list-delete-confirm"));
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
@@ -640,10 +649,10 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
             Ok(()) => {
                 controller.announcer.announce(
                     Class::Info,
-                    if revoke {
-                        "Chat deleted for both of you"
+                    &if revoke {
+                        t!("chat-list-deleted-both")
                     } else {
-                        "Chat deleted"
+                        t!("chat-list-deleted")
                     },
                 );
                 if let Some(handler) = controller.on_deleted.borrow().clone() {
@@ -652,7 +661,7 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
             }
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
-                &format!("Could not delete the chat: {error}"),
+                &t!("chat-list-delete-failed", error = error.to_string()),
             ),
         }
     });
@@ -668,10 +677,10 @@ impl Controller {
         controller
             .list
             .update_property(&[gtk::accessible::Property::Label(
-                if list == ChatListKey::Archive {
-                    "Archived chats"
+                &if list == ChatListKey::Archive {
+                    t!("chat-list-archived-label")
                 } else {
-                    "Chat list"
+                    t!("chat-list-label")
                 },
             )]);
         controller.rebuild_from_store();
@@ -685,19 +694,19 @@ impl Controller {
             if focus::focus_list(&controller.list) && !controller.order.borrow().is_empty() {
                 controller.announcer.announce(
                     Class::Info,
-                    if list == ChatListKey::Archive {
-                        "Archived chats"
+                    &if list == ChatListKey::Archive {
+                        t!("chat-list-archived-label")
                     } else {
-                        "Chat list"
+                        t!("chat-list-label")
                     },
                 );
             } else {
                 controller.announcer.announce(
                     Class::Info,
-                    if list == ChatListKey::Archive {
-                        "No archived chats"
+                    &if list == ChatListKey::Archive {
+                        t!("chat-list-archived-empty")
                     } else {
-                        "No chats"
+                        t!("chat-list-empty")
                     },
                 );
             }

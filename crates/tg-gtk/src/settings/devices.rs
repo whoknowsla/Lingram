@@ -5,28 +5,38 @@ use std::rc::Rc;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::account::ActiveSession;
+use tg_i18n::t;
 
 use super::dialogs;
 use super::{action_row, button_row, category, on_open, run, run_and_reload, Ctx, DynamicRows};
 
-/// Telegram's own choices for "log out devices that have been idle this long".
-const TTL_OPTIONS: [(&str, i64); 4] = [
-    ("After 1 week", 7),
-    ("After 1 month", 30),
-    ("After 3 months", 90),
-    ("After 6 months", 183),
-];
+/// Telegram's own choices for "log out devices that have been idle this
+/// long", in days.
+const TTL_OPTIONS: [i64; 4] = [7, 30, 90, 183];
+
+/// How one of `TTL_OPTIONS` is offered.
+fn ttl_label(days: i64) -> String {
+    match days {
+        7 => t!("settings-devices-ttl-week"),
+        30 => t!("settings-devices-ttl-month"),
+        90 => t!("settings-devices-ttl-three-months"),
+        _ => t!("settings-devices-ttl-six-months"),
+    }
+}
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "devices-and-connections",
-        "Devices and connections",
-        "Logged-in devices, connected websites, proxies",
+        &t!("settings-devices-title"),
+        &t!("settings-devices-subtitle"),
     )
     .with_icon(&["computer-symbolic", "phone-symbolic"], 1);
 
-    let (all_row, terminate_all) =
-        super::destructive_button_row("Other devices", "Reading…", "Log out everywhere else");
+    let (all_row, terminate_all) = super::destructive_button_row(
+        &t!("settings-devices-other"),
+        &t!("common-reading"),
+        &t!("settings-devices-log-out-others"),
+    );
     row.add_row(&all_row);
     terminate_all.connect_clicked(clone!(
         #[strong]
@@ -39,9 +49,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             glib::spawn_future_local(async move {
                 if super::confirm(
                     &ctx,
-                    "Log out everywhere else?",
-                    "Every other device signed in with this account will be logged out.",
-                    "Log out",
+                    &t!("settings-devices-log-out-others-heading"),
+                    &t!("settings-devices-log-out-others-body"),
+                    &t!("settings-devices-log-out"),
                 )
                 .await
                 {
@@ -50,7 +60,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         &ctx,
                         &category,
                         None,
-                        "Other devices logged out",
+                        t!("settings-devices-others-logged-out"),
                         async move { ctx2.session.terminate_other_sessions().await },
                     );
                 }
@@ -58,10 +68,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    let ttl_labels: Vec<&str> = TTL_OPTIONS.iter().map(|(label, _)| *label).collect();
+    let ttl_labels: Vec<String> = TTL_OPTIONS.iter().map(|days| ttl_label(*days)).collect();
+    let ttl_labels: Vec<&str> = ttl_labels.iter().map(String::as_str).collect();
     let (ttl_row, ttl) = super::choice_row(
-        "Log out idle devices",
-        "Devices you have not used for this long are signed out",
+        &t!("settings-devices-ttl"),
+        &t!("settings-devices-ttl-subtitle"),
         &ttl_labels,
         1,
     );
@@ -73,11 +84,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             if ctx.syncing.get() {
                 return;
             }
-            let Some((_, days)) = TTL_OPTIONS.get(combo.selected() as usize).copied() else {
+            let Some(days) = TTL_OPTIONS.get(combo.selected() as usize).copied() else {
                 return;
             };
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, "Updated", async move {
+            run(&ctx, t!("settings-devices-ttl-updated"), async move {
                 ctx2.session.set_inactive_session_ttl(days).await
             });
         }
@@ -86,8 +97,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let device_rows = Rc::new(DynamicRows::default());
 
     // -- Websites ----------------------------------------------------------
-    let (websites_header, disconnect_all) =
-        super::destructive_button_row("Connected websites", "Reading…", "Disconnect all");
+    let (websites_header, disconnect_all) = super::destructive_button_row(
+        &t!("settings-devices-websites"),
+        &t!("common-reading"),
+        &t!("settings-devices-disconnect-all"),
+    );
     row.add_row(&websites_header);
     let website_rows = Rc::new(DynamicRows::default());
     disconnect_all.connect_clicked(clone!(
@@ -101,17 +115,24 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 &ctx,
                 &category,
                 None,
-                "All websites disconnected",
+                t!("settings-devices-websites-disconnected"),
                 async move { ctx2.session.disconnect_all_websites().await },
             );
         }
     ));
 
     // -- Proxies -----------------------------------------------------------
-    let (proxy_header, add_proxy) = button_row("Proxies", "Reading…", "Add a proxy…");
+    let (proxy_header, add_proxy) = button_row(
+        &t!("settings-devices-proxies"),
+        &t!("common-reading"),
+        &t!("settings-devices-add-proxy"),
+    );
     row.add_row(&proxy_header);
-    let (direct_row, direct) =
-        button_row("Connect directly", "Stop using any proxy", "Use no proxy");
+    let (direct_row, direct) = button_row(
+        &t!("settings-devices-direct"),
+        &t!("settings-devices-direct-subtitle"),
+        &t!("settings-devices-direct-button"),
+    );
     row.add_row(&direct_row);
     let proxy_rows = Rc::new(DynamicRows::default());
     direct.connect_clicked(clone!(
@@ -121,9 +142,13 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         row,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run_and_reload(&ctx, &category, None, "Connecting directly", async move {
-                ctx2.session.disable_proxy().await
-            });
+            run_and_reload(
+                &ctx,
+                &category,
+                None,
+                t!("settings-devices-connecting-directly"),
+                async move { ctx2.session.disable_proxy().await },
+            );
         }
     ));
 
@@ -149,11 +174,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 device_rows.clear(&row);
                 if let Ok(sessions) = ctx.session.active_sessions().await {
                     let others = sessions.iter().filter(|s| !s.is_current).count();
-                    all_row.set_subtitle(&match others {
-                        0 => "No other device is signed in".to_owned(),
-                        1 => "1 other device".to_owned(),
-                        n => format!("{n} other devices"),
-                    });
+                    all_row.set_subtitle(&t!("settings-devices-other-count", count = others));
                     for session in sessions {
                         let entry = device_row(&ctx, &row, &all_row, &session);
                         device_rows.add(&row, &entry);
@@ -163,15 +184,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 website_rows.clear(&row);
                 match ctx.session.web_sessions().await {
                     Ok(sites) if !sites.is_empty() => {
-                        websites_header.set_subtitle(&match sites.len() {
-                            1 => "1 website".to_owned(),
-                            n => format!("{n} websites"),
-                        });
+                        websites_header.set_subtitle(&t!(
+                            "settings-devices-website-count",
+                            count = sites.len()
+                        ));
                         for site in sites {
                             let (entry, disconnect) = super::destructive_button_row(
                                 &site.domain,
                                 &site.describe(),
-                                "Disconnect",
+                                &t!("settings-devices-disconnect"),
                             );
                             let id = site.id;
                             disconnect.connect_clicked(clone!(
@@ -187,7 +208,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                         &ctx,
                                         &category,
                                         Some(websites_header.clone().upcast()),
-                                        "Website disconnected",
+                                        t!("settings-devices-website-disconnected"),
                                         async move { ctx2.session.disconnect_website(id).await },
                                     );
                                 }
@@ -195,7 +216,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             website_rows.add(&row, &entry);
                         }
                     }
-                    _ => websites_header.set_subtitle("No websites are connected"),
+                    _ => websites_header.set_subtitle(&t!("settings-devices-no-websites")),
                 }
 
                 proxy_rows.clear(&row);
@@ -203,18 +224,26 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     Ok(proxies) if !proxies.is_empty() => {
                         let active = proxies.iter().find(|p| p.is_enabled);
                         proxy_header.set_subtitle(&match active {
-                            Some(proxy) => format!("Using {}:{}", proxy.server, proxy.port),
-                            None => format!("{} configured, none in use", proxies.len()),
+                            Some(proxy) => t!(
+                                "settings-devices-proxy-using",
+                                server = proxy.server.as_str(),
+                                port = proxy.port.to_string()
+                            ),
+                            None => t!("settings-devices-proxy-none-in-use", count = proxies.len()),
                         });
                         for proxy in proxies {
                             let (entry, use_button) = button_row(
                                 &proxy.server,
                                 &proxy.describe(),
-                                if proxy.is_enabled { "In use" } else { "Use" },
+                                &if proxy.is_enabled {
+                                    t!("settings-devices-proxy-in-use-button")
+                                } else {
+                                    t!("settings-devices-proxy-use")
+                                },
                             );
                             use_button.set_sensitive(!proxy.is_enabled);
                             let remove = gtk::Button::builder()
-                                .label("Remove")
+                                .label(t!("common-remove"))
                                 .valign(gtk::Align::Center)
                                 .css_classes(["destructive-action"])
                                 .build();
@@ -233,7 +262,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                         &ctx,
                                         &category,
                                         Some(proxy_header.clone().upcast()),
-                                        "Proxy in use",
+                                        t!("settings-devices-proxy-in-use"),
                                         async move { ctx2.session.enable_proxy(id).await },
                                     );
                                 }
@@ -251,7 +280,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                         &ctx,
                                         &category,
                                         Some(proxy_header.clone().upcast()),
-                                        "Proxy removed",
+                                        t!("settings-devices-proxy-removed"),
                                         async move { ctx2.session.remove_proxy(id).await },
                                     );
                                 }
@@ -259,7 +288,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             proxy_rows.add(&row, &entry);
                         }
                     }
-                    _ => proxy_header.set_subtitle("No proxies configured"),
+                    _ => proxy_header.set_subtitle(&t!("settings-devices-no-proxies")),
                 }
             });
         }
@@ -287,14 +316,15 @@ fn device_row(
     session: &ActiveSession,
 ) -> adw::ActionRow {
     let title = if session.application_name.is_empty() {
-        "Unknown application".to_owned()
+        t!("settings-devices-unknown-application")
     } else {
         session.application_name.clone()
     };
     if session.is_current {
         return action_row(&title, &session.describe());
     }
-    let (row, button) = super::destructive_button_row(&title, &session.describe(), "Log out");
+    let (row, button) =
+        super::destructive_button_row(&title, &session.describe(), &t!("settings-devices-log-out"));
     let id = session.id;
     let category = category.clone();
     let landing: gtk::Widget = landing.clone().upcast();
@@ -307,10 +337,39 @@ fn device_row(
                 &ctx,
                 &category,
                 Some(landing.clone()),
-                "Device logged out",
+                t!("settings-devices-device-logged-out"),
                 async move { ctx2.session.terminate_session(id).await },
             );
         }
     ));
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_i18n::with_language;
+
+    #[test]
+    fn device_counts_and_idle_choices_read_in_both_languages() {
+        let others = |count: usize| t!("settings-devices-other-count", count = count);
+        assert_eq!(others(0), "No other device is signed in");
+        assert_eq!(others(1), "1 other device");
+        assert_eq!(others(3), "3 other devices");
+        assert_eq!(ttl_label(90), "After 3 months");
+        with_language("tr", || {
+            assert_eq!(others(0), "Başka hiçbir cihazda giriş yapılmamış");
+            assert_eq!(others(1), "1 başka cihaz");
+            assert_eq!(others(3), "3 başka cihaz");
+            assert_eq!(ttl_label(183), "6 ay sonra");
+            assert_eq!(
+                t!(
+                    "settings-devices-proxy-using",
+                    server = "proxy.example",
+                    port = 1080.to_string()
+                ),
+                "Kullanılan: proxy.example:1080"
+            );
+        });
+    }
 }

@@ -5,34 +5,35 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use glib::clone;
+use tg_i18n::t;
 
 use super::{category, on_open, run, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
         "account",
-        "Account",
-        "Your name, username, bio and phone number",
+        &t!("settings-account-title"),
+        &t!("settings-account-subtitle"),
     )
     .with_icon(&["avatar-default-symbolic"], 5);
 
     let first = adw::EntryRow::builder()
-        .title("First name")
+        .title(t!("settings-account-first-name"))
         .show_apply_button(true)
         .build();
     let last = adw::EntryRow::builder()
-        .title("Last name")
+        .title(t!("settings-account-last-name"))
         .show_apply_button(true)
         .build();
     let username = adw::EntryRow::builder()
-        .title("Username")
+        .title(t!("settings-account-username"))
         .show_apply_button(true)
         .build();
     let bio = adw::EntryRow::builder()
-        .title("Bio")
+        .title(t!("settings-account-bio"))
         .show_apply_button(true)
         .build();
-    let phone = super::action_row("Phone number", "—");
+    let phone = super::action_row(&t!("settings-account-phone"), "—");
 
     for entry in [&first, &last, &username, &bio] {
         row.add_row(entry);
@@ -54,7 +55,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 }
                 let (first_name, last_name) = (first.text().to_string(), last.text().to_string());
                 let session = Arc::clone(&ctx.session);
-                run(&ctx, "Name updated", async move {
+                run(&ctx, t!("settings-account-name-updated"), async move {
                     session.set_name(&first_name, &last_name).await
                 });
             }
@@ -70,7 +71,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             }
             let value = entry.text().trim().trim_start_matches('@').to_owned();
             let session = Arc::clone(&ctx.session);
-            run(&ctx, "Username updated", async move {
+            run(&ctx, t!("settings-account-username-updated"), async move {
                 session.set_username(&value).await
             });
         }
@@ -85,18 +86,16 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             }
             let value = entry.text().to_string();
             let session = Arc::clone(&ctx.session);
-            run(
-                &ctx,
-                "Bio updated",
-                async move { session.set_bio(&value).await },
-            );
+            run(&ctx, t!("settings-account-bio-updated"), async move {
+                session.set_bio(&value).await
+            });
         }
     ));
 
     let (logout_row, logout) = super::destructive_button_row(
-        "Log out",
-        "Ends this session and erases the local database",
-        "Log out",
+        &t!("settings-account-log-out"),
+        &t!("settings-account-log-out-subtitle"),
+        &t!("settings-account-log-out"),
     );
     row.add_row(&logout_row);
     logout.connect_clicked(clone!(
@@ -107,9 +106,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             glib::spawn_future_local(async move {
                 if super::confirm(
                     &ctx,
-                    "Log out?",
-                    "You will need the login code again to come back.",
-                    "Log out",
+                    &t!("settings-account-log-out-heading"),
+                    &t!("settings-account-log-out-body"),
+                    &t!("settings-account-log-out"),
                 )
                 .await
                 {

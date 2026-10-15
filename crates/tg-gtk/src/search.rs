@@ -16,6 +16,7 @@ use tg_core::localtime::now_unix;
 use tg_core::search::{build_rows, result_count, SearchRow};
 use tg_core::types::ChatId;
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -51,21 +52,19 @@ struct Inner {
 
 pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
     let entry = gtk::SearchEntry::builder()
-        .placeholder_text("Search chats or @username")
+        .placeholder_text(t!("search-placeholder"))
         .css_classes(["sidebar-search"])
         .build();
-    const SEARCH_KEYS: &str =
-        "Type a name or @username. Down moves to the results, Escape clears the search.";
     entry.update_property(&[
-        gtk::accessible::Property::Label("Search chats"),
-        gtk::accessible::Property::Description(SEARCH_KEYS),
+        gtk::accessible::Property::Label(&t!("search-label")),
+        gtk::accessible::Property::Description(&t!("search-description")),
     ]);
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar", "chat-list"])
         .build();
-    list.update_property(&[gtk::accessible::Property::Label("Search results")]);
+    list.update_property(&[gtk::accessible::Property::Label(&t!("search-results"))]);
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -193,14 +192,19 @@ fn run_query(inner: &Rc<Inner>, query: String) {
             let rows = build_rows(&results);
             let count = result_count(&rows);
             render(&inner, &rows);
-            let message = match count {
-                0 => format!("No results for {query}"),
-                1 => "1 result".to_owned(),
-                n => format!("{n} results"),
-            };
-            inner.announcer.announce(Class::Info, &message);
+            inner
+                .announcer
+                .announce(Class::Info, &results_announcement(&query, count));
         }
     ));
+}
+
+/// Said once a query's results are in.
+fn results_announcement(query: &str, count: usize) -> String {
+    match count {
+        0 => t!("search-no-results", query = query),
+        n => t!("search-result-count", count = n),
+    }
 }
 
 fn clear_results(inner: &Rc<Inner>) {
@@ -253,5 +257,29 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                 inner.rows.borrow_mut().push(Some(chat.id));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::results_announcement;
+
+    #[test]
+    fn the_announcement_counts_results() {
+        assert_eq!(results_announcement("@ali", 0), "No results for @ali");
+        assert_eq!(results_announcement("@ali", 1), "1 result");
+        assert_eq!(results_announcement("@ali", 4), "4 results");
+    }
+
+    #[test]
+    fn the_announcement_reads_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                results_announcement("@ali", 0),
+                "@ali için sonuç bulunamadı"
+            );
+            assert_eq!(results_announcement("@ali", 1), "1 sonuç");
+            assert_eq!(results_announcement("@ali", 4), "4 sonuç");
+        });
     }
 }

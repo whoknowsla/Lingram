@@ -26,6 +26,7 @@ use tg_core::settings::DevicePreference;
 use tg_core::shortcuts::Command;
 use tg_core::types::{Chat, ChatId, GroupCallId, GroupCallParticipant, MessageSender};
 use tg_core::Session;
+use tg_i18n::t;
 use tg_summary::GroupCallEnd;
 
 use crate::announcer::{Announcer, Class};
@@ -388,9 +389,12 @@ impl Coordinator {
                 Ok(group_call_id) if group_call_id != 0 => {
                     coordinator.join(chat_id, group_call_id);
                 }
-                Ok(_) => coordinator.report("The video chat could not be created"),
+                Ok(_) => coordinator.report(&t!("group-call-create-failed")),
                 Err(error) => {
-                    coordinator.report(&format!("The video chat could not be created: {error}"));
+                    coordinator.report(&t!(
+                        "group-call-create-failed-detail",
+                        error = error.to_string()
+                    ));
                 }
             }
         });
@@ -405,33 +409,27 @@ impl Coordinator {
         let session = Arc::clone(&self.inner.session);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let (result, done, failed) = if can_start {
-                (
-                    session.start_scheduled_video_chat(group_call_id).await,
-                    "Starting the video chat".to_owned(),
-                    "The video chat could not be started".to_owned(),
-                )
+            let enabled = !notification_enabled;
+            let result = if can_start {
+                session.start_scheduled_video_chat(group_call_id).await
             } else {
-                let enabled = !notification_enabled;
-                (
-                    session
-                        .toggle_video_chat_start_notification(group_call_id, enabled)
-                        .await,
-                    if enabled {
-                        "You will be notified when the video chat starts".to_owned()
-                    } else {
-                        "You will not be notified when the video chat starts".to_owned()
-                    },
-                    "That could not be changed".to_owned(),
-                )
+                session
+                    .toggle_video_chat_start_notification(group_call_id, enabled)
+                    .await
             };
             let Some(coordinator) = weak.upgrade() else {
                 return;
             };
-            match result {
-                Ok(()) => coordinator.report(&done),
-                Err(error) => coordinator.report(&format!("{failed}: {error}")),
-            }
+            let outcome = match result {
+                Ok(()) if can_start => t!("group-call-starting"),
+                Ok(()) if enabled => t!("group-call-notify-on"),
+                Ok(()) => t!("group-call-notify-off"),
+                Err(error) if can_start => {
+                    t!("group-call-start-failed", error = error.to_string())
+                }
+                Err(error) => t!("group-call-change-failed", error = error.to_string()),
+            };
+            coordinator.report(&outcome);
         });
     }
 
@@ -441,7 +439,7 @@ impl Coordinator {
             return;
         }
         if self.inner.active.borrow().is_some() {
-            self.report("Leave the current video chat before joining another");
+            self.report(&t!("group-call-leave-first"));
             return;
         }
         let native = match &self.inner.native {
@@ -465,7 +463,7 @@ impl Coordinator {
         let engine = match native.start_group(chat_id, &microphone, &speaker, true) {
             Ok(engine) => engine,
             Err(error) => {
-                self.report(&format!("The video chat could not be started: {error}"));
+                self.report(&t!("group-call-start-failed", error = error.to_string()));
                 return;
             }
         };
@@ -580,9 +578,9 @@ impl Coordinator {
                         }
                     }
                 }
-                Ok(_) => coordinator.fail("The video chat returned no connection details"),
+                Ok(_) => coordinator.fail(&t!("group-call-no-connection-details")),
                 Err(error) => {
-                    coordinator.fail(&format!("The video chat refused the join: {error}"))
+                    coordinator.fail(&t!("group-call-join-refused", error = error.to_string()))
                 }
             }
         });
@@ -637,14 +635,14 @@ impl Coordinator {
                     };
                     if changed {
                         self.set_status_now(false);
-                        self.announce("Joined the video chat", Class::Info);
+                        self.announce(&t!("group-call-joined"), Class::Info);
                         // Screen sharing needs the RTC connection that just
                         // came up, so this is where its control appears.
                         self.refresh_controls();
                     }
                 }
                 NativeEvent::Connection(crate::call_native::ConnectionState::Failed) => {
-                    self.fail("The video chat connection failed");
+                    self.fail(&t!("group-call-connection-failed"));
                 }
                 NativeEvent::Connection(crate::call_native::ConnectionState::Closed) => {
                     self.finish(GroupCallEnd::Disconnected);
@@ -699,7 +697,7 @@ impl Coordinator {
                     self.announce(&tg_summary::screen_share_announcement(true), Class::Urgent);
                 }
                 NativeEvent::Error(error) => {
-                    self.fail(&format!("Video chat media failed: {error}"));
+                    self.fail(&t!("group-call-media-failed", error = error.to_string()));
                 }
             }
         }
@@ -840,7 +838,12 @@ impl Coordinator {
             if let Some(active) = self.inner.active.borrow_mut().as_mut() {
                 active.force_retried = false;
             }
-            self.announce("Muted by an administrator", Class::Urgent);
+            self.announce(
+                &tg_summary::self_mute_announcement(SelfMuteState::MutedByAdmin {
+                    hand_raised: false,
+                }),
+                Class::Urgent,
+            );
         } else if forced {
             let retried = {
                 let mut active = self.inner.active.borrow_mut();
@@ -856,11 +859,10 @@ impl Coordinator {
                 }
             };
             self.announce(
-                if retried {
-                    "An administrator muted you, but your microphone is still on. Muting it now"
+                &if retried {
+                    t!("group-call-forced-mute-retrying")
                 } else {
-                    "An administrator muted you, but your microphone could not be muted. \
-                     Leave the call to stop transmitting"
+                    t!("group-call-forced-mute-failed")
                 },
                 Class::Urgent,
             );
@@ -894,7 +896,7 @@ impl Coordinator {
                 .await
             {
                 if let Some(coordinator) = weak.upgrade() {
-                    coordinator.report(&format!("The server refused the mute change: {error}"));
+                    coordinator.report(&t!("group-call-mute-refused", error = error.to_string()));
                 }
             }
         });
@@ -915,15 +917,15 @@ impl Coordinator {
             };
             match result {
                 Ok(()) => coordinator.announce(
-                    if raised {
-                        "Hand raised"
+                    &if raised {
+                        t!("group-call-hand-raised")
                     } else {
-                        "Hand lowered"
+                        t!("group-call-hand-lowered")
                     },
                     Class::Info,
                 ),
                 Err(error) => {
-                    coordinator.report(&format!("The hand could not be changed: {error}"))
+                    coordinator.report(&t!("group-call-hand-failed", error = error.to_string()))
                 }
             }
         });
@@ -937,7 +939,7 @@ impl Coordinator {
     /// arrive.
     fn mute_shortcut(self: &Rc<Self>, participant_id: Option<MessageSender>) {
         let Some(participant_id) = participant_id else {
-            self.announce("No participant is selected", Class::Urgent);
+            self.announce(&t!("group-call-no-participant"), Class::Urgent);
             return;
         };
         let Some(group_call_id) = self.active_call_id() else {
@@ -982,7 +984,9 @@ impl Coordinator {
                 }
                 // Every write reports its outcome: a silent failure would
                 // leave the list claiming a change the server never made.
-                Err(error) => coordinator.report(&format!("That could not be changed: {error}")),
+                Err(error) => {
+                    coordinator.report(&t!("group-call-change-failed", error = error.to_string()))
+                }
             }
         });
     }
@@ -1010,7 +1014,7 @@ impl Coordinator {
                 match result {
                     Ok(()) => coordinator.finish(GroupCallEnd::EndedForEveryone),
                     Err(error) => {
-                        coordinator.report(&format!("The video chat could not be ended: {error}"))
+                        coordinator.report(&t!("group-call-end-failed", error = error.to_string()))
                     }
                 }
             }
@@ -1043,12 +1047,13 @@ impl Coordinator {
             match link {
                 Ok(link) if !link.is_empty() => {
                     coordinator.inner.parent.clipboard().set_text(&link);
-                    coordinator.announce("Invite link copied", Class::Info);
+                    coordinator.announce(&t!("group-call-invite-copied"), Class::Info);
                 }
-                Ok(_) => coordinator.report("This video chat has no invite link"),
-                Err(error) => {
-                    coordinator.report(&format!("The invite link is unavailable: {error}"))
-                }
+                Ok(_) => coordinator.report(&t!("group-call-no-invite-link")),
+                Err(error) => coordinator.report(&t!(
+                    "group-call-invite-unavailable",
+                    error = error.to_string()
+                )),
             }
         });
     }
@@ -1119,7 +1124,7 @@ impl Coordinator {
             .chat(chat_id)
             .map(|chat| chat.title)
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| "Video chat".into());
+            .unwrap_or_else(|| t!("group-call-untitled"));
         let inventory = self
             .inner
             .native
@@ -1279,7 +1284,7 @@ impl Coordinator {
         // in a call that has no control for it — on Wayland, before the RTC
         // connection, or while an administrator has this microphone shut.
         if self.screen_share_entry() == group_call::ScreenShareEntry::Unavailable {
-            self.announce("Screen sharing is not available here", Class::Info);
+            self.announce(&t!("group-call-screen-unavailable"), Class::Info);
             return;
         }
         let action = {
@@ -1317,8 +1322,8 @@ impl Coordinator {
                 self.refresh_controls();
                 self.end_screen_sharing();
             }
-            Some(true) => self.announce("Starting screen sharing", Class::Info),
-            None => self.announce("Screen sharing is already starting", Class::Info),
+            Some(true) => self.announce(&t!("group-call-screen-starting"), Class::Info),
+            None => self.announce(&t!("group-call-screen-already-starting"), Class::Info),
         }
     }
 
@@ -1367,8 +1372,9 @@ impl Coordinator {
         glib::spawn_future_local(async move {
             if let Err(error) = session.end_group_call_screen_sharing(group_call_id).await {
                 if let Some(coordinator) = weak.upgrade() {
-                    coordinator.report(&format!(
-                        "The server refused to end screen sharing: {error}"
+                    coordinator.report(&t!(
+                        "group-call-screen-stop-refused",
+                        error = error.to_string()
                     ));
                 }
             }
@@ -1430,7 +1436,7 @@ impl Coordinator {
                 Err(error) => {
                     coordinator.cancel_screen_share();
                     coordinator.announce(
-                        &format!("The server refused to share the screen: {error}"),
+                        &t!("group-call-screen-refused", error = error.to_string()),
                         Class::Urgent,
                     );
                 }
@@ -1479,7 +1485,7 @@ impl Coordinator {
     fn sender_name(&self, sender: MessageSender) -> String {
         match sender {
             MessageSender::User(user_id) => crate::calls::user_name(&self.inner.session, user_id)
-                .unwrap_or_else(|| "Telegram user".into()),
+                .unwrap_or_else(|| t!("calls-telegram-user")),
             MessageSender::Chat(chat_id) => self
                 .inner
                 .session
@@ -1487,7 +1493,7 @@ impl Coordinator {
                 .chat(chat_id)
                 .map(|chat| chat.title)
                 .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| "Chat".into()),
+                .unwrap_or_else(|| t!("group-call-unnamed-chat")),
         }
     }
 
@@ -1528,7 +1534,7 @@ impl Coordinator {
             row,
             anchor,
             lines,
-            &format!("Actions for {name}"),
+            &t!("group-call-participant-actions", name = name.as_str()),
             move |id| {
                 let Some(coordinator) = weak.upgrade() else {
                     return;
@@ -1603,7 +1609,7 @@ impl CallWindow {
         // Alt+Tab, which is the opposite of what a call window is for.
         let window = adw::ApplicationWindow::builder()
             .application(application)
-            .title(format!("Video chat in {title}"))
+            .title(t!("group-call-window-title", title = title))
             .default_width(480)
             .default_height(560)
             .build();
@@ -1616,7 +1622,7 @@ impl CallWindow {
         heading.set_accessible_role(gtk::AccessibleRole::Heading);
 
         let status = gtk::Label::builder()
-            .label("Joining the video chat")
+            .label(t!("group-call-joining"))
             .wrap(true)
             .build();
         status.set_accessible_role(gtk::AccessibleRole::Status);
@@ -1629,7 +1635,7 @@ impl CallWindow {
             .map(|coordinator| coordinator.inner.prefs.keymap())
             .unwrap_or_default();
         participants.update_property(&[
-            gtk::accessible::Property::Label("Participants"),
+            gtk::accessible::Property::Label(&t!("group-call-participants")),
             gtk::accessible::Property::Description(&tg_summary::participants_description(&keymap)),
         ]);
         // Left and Right inside a list otherwise reach the window and look
@@ -1640,9 +1646,12 @@ impl CallWindow {
             .vexpand(true)
             .build();
 
-        let mute = gtk::Button::builder().label("Unmute").build();
+        // Joined muted, always, so the button starts out offering the
+        // microphone; `refresh_controls` keeps it in step from then on.
+        let mute_label = tg_summary::self_mute_label(SelfMuteState::Muted);
+        let mute = gtk::Button::builder().label(mute_label.as_str()).build();
         mute.update_property(&[
-            gtk::accessible::Property::Label("Unmute"),
+            gtk::accessible::Property::Label(&mute_label),
             gtk::accessible::Property::Description(&tg_summary::shortcut_hint(
                 &keymap,
                 Command::MuteMicrophone,
@@ -1662,10 +1671,12 @@ impl CallWindow {
                 Command::ShareScreen,
             )),
         ]);
-        let invite = gtk::Button::builder().label("Copy invite link").build();
-        let leave = gtk::Button::builder().label("Leave").build();
+        let invite = gtk::Button::builder()
+            .label(t!("group-call-copy-invite"))
+            .build();
+        let leave = gtk::Button::builder().label(t!("group-call-leave")).build();
         let end = gtk::Button::builder()
-            .label("End for everyone")
+            .label(t!("group-call-end-for-everyone"))
             .css_classes(["destructive-action"])
             .visible(false)
             .build();
@@ -1681,11 +1692,11 @@ impl CallWindow {
 
         let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
         if let Some(inventory) = inventory {
-            for (kind, label, preference) in [
-                (DeviceKind::Microphone, "Microphone", microphone),
-                (DeviceKind::Speaker, "Speaker", speaker),
+            for (kind, preference) in [
+                (DeviceKind::Microphone, microphone),
+                (DeviceKind::Speaker, speaker),
             ] {
-                let choice = crate::calls::device_choice(inventory, kind, label, preference);
+                let choice = crate::calls::device_choice(inventory, kind, preference);
                 choice.connect_selected({
                     let coordinator = coordinator.clone();
                     move |preference| {

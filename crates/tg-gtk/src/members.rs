@@ -27,6 +27,7 @@ use adw::prelude::*;
 use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
 use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus, MessageSender};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::member_edit::ChatFacts;
@@ -142,7 +143,10 @@ pub fn build(
     // The chooser exists only where there is more than one list to choose
     // between; a drop-down with one entry is a tab stop that does nothing.
     let chooser = (filters.len() > 1).then(|| {
-        let label = gtk::Label::builder().label("Show").xalign(0.0).build();
+        let label = gtk::Label::builder()
+            .label(t!("members-show"))
+            .xalign(0.0)
+            .build();
         let names: Vec<String> = filters
             .iter()
             .map(|filter| tg_summary::member_filter_label(*filter, is_channel))
@@ -160,7 +164,7 @@ pub fn build(
     });
 
     let status = gtk::Label::builder()
-        .label("Loading\u{2026}")
+        .label(t!("common-loading"))
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -172,12 +176,12 @@ pub fn build(
         .css_classes(["card-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label(if is_channel { "Subscribers" } else { "Members" }),
-        gtk::accessible::Property::Description(
-            "Up and Down move between people, Enter copies a username, \
-             the Menu key or Shift F10 opens what can be done about them, \
-             a final Load more row fetches the next page",
-        ),
+        gtk::accessible::Property::Label(&if is_channel {
+            t!("members-list-subscribers")
+        } else {
+            t!("members-list-members")
+        }),
+        gtk::accessible::Property::Description(&t!("members-list-help")),
     ]);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -190,9 +194,9 @@ pub fn build(
     // subscribers.
     let add = gtk::Button::builder()
         .label(if is_channel {
-            "Add subscribers\u{2026}"
+            t!("members-add-subscribers")
         } else {
-            "Add members\u{2026}"
+            t!("members-add-members")
         })
         .halign(gtk::Align::End)
         .visible(my_status.rights().can_invite_users)
@@ -282,7 +286,7 @@ pub fn build(
                     list.clipboard().set_text(&text);
                     controller
                         .announcer
-                        .announce(Class::Info, "Username copied");
+                        .announce(Class::Info, &t!("members-username-copied"));
                 }
                 Activation::More => {
                     *controller.resume.borrow_mut() = Some(Resume::At(index));
@@ -321,7 +325,7 @@ fn reload(controller: &Rc<Controller>) {
     while let Some(row) = controller.list.first_child() {
         controller.list.remove(&row);
     }
-    controller.status.set_label("Loading\u{2026}");
+    controller.status.set_label(&t!("common-loading"));
     load(controller);
 }
 
@@ -358,10 +362,10 @@ fn load(controller: &Rc<Controller>) {
             Ok(page) => page,
             Err(error) => {
                 tracing::warn!(%error, "loading chat members failed");
-                controller.status.set_label("This list could not be loaded");
+                controller.status.set_label(&t!("members-load-failed"));
                 controller.announcer.announce(
                     Class::Urgent,
-                    &format!("This list could not be loaded: {error}"),
+                    &t!("members-load-failed-detail", error = error.to_string()),
                 );
                 return;
             }
@@ -380,18 +384,15 @@ fn load(controller: &Rc<Controller>) {
         let shown = controller.loaded.get() as usize;
         let capped = shown >= MAX_ROWS;
         if page.has_more && !capped {
-            let row = crate::widgets::append_labelled_row(
-                &controller.list,
-                "Load more",
-                "Load more",
-                true,
-            );
+            let more = t!("members-load-more");
+            let row = crate::widgets::append_labelled_row(&controller.list, &more, &more, true);
             *controller.more_row.borrow_mut() = Some(row);
             controller.rows.borrow_mut().push(Row::More);
         }
         resume_focus(&controller);
         controller.status.set_label(&list_summary(
-            &controller,
+            controller.filter(),
+            controller.is_channel,
             shown,
             page.total_count,
             capped && page.has_more,
@@ -422,25 +423,26 @@ fn resume_focus(controller: &Rc<Controller>) {
     }
 }
 
-fn list_summary(controller: &Rc<Controller>, shown: usize, total: i64, truncated: bool) -> String {
-    let filter = controller.filter();
+/// The status line under the list. Each list has whole sentences of its own,
+/// never its name lowercased into a shared one: a list's name and the
+/// sentence that counts it do not decline alike in every language.
+fn list_summary(
+    filter: MemberFilter,
+    is_channel: bool,
+    shown: usize,
+    total: i64,
+    truncated: bool,
+) -> String {
     let base = match filter {
-        MemberFilter::Recent => {
-            tg_summary::chat_member_summary(shown, total, controller.is_channel)
-        }
+        MemberFilter::Recent => tg_summary::chat_member_summary(shown, total, is_channel),
         // The other three lists are small and named, so the count alone reads
         // better than the members wording.
-        _ => {
-            let name = tg_summary::member_filter_label(filter, controller.is_channel);
-            if shown == 0 {
-                format!("No one is {}", name.to_lowercase())
-            } else {
-                format!("{shown} {}", name.to_lowercase())
-            }
-        }
+        MemberFilter::Administrators => t!("members-summary-administrators", count = shown),
+        MemberFilter::Restricted => t!("members-summary-restricted", count = shown),
+        MemberFilter::Banned => t!("members-summary-removed", count = shown),
     };
     if truncated {
-        format!("{base}. This is as far as the list goes")
+        t!("members-list-truncated", summary = base)
     } else {
         base
     }
@@ -449,13 +451,13 @@ fn list_summary(controller: &Rc<Controller>, shown: usize, total: i64, truncated
 fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
     let mut narration = tg_summary::chat_member_label(member);
     if !member.tag.trim().is_empty() {
-        narration.push_str(", titled ");
-        narration.push_str(member.tag.trim());
+        narration.push_str(", ");
+        narration.push_str(&t!("members-row-titled", tag = member.tag.trim()));
     }
     let spoken = if member.username.is_empty() {
         narration.clone()
     } else {
-        format!("{narration}, press Enter to copy username")
+        format!("{narration}, {}", t!("members-row-copy-hint"))
     };
     crate::widgets::append_labelled_row(&controller.list, &narration, &spoken, true);
     controller
@@ -513,7 +515,7 @@ fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         // than a menu key that appears broken.
         controller.announcer.announce(
             Class::Info,
-            &format!("Nothing can be done about {} from here", member.name),
+            &t!("members-nothing-to-do", name = member.name.as_str()),
         );
         return;
     }
@@ -528,7 +530,7 @@ fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         &controller.list,
         anchor,
         lines,
-        &format!("Actions for {}", member.name),
+        &t!("members-menu-title", name = member.name.as_str()),
         move |id| run_member_action(&acting, id, &member_for_action, facts.clone()),
         move || {
             if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
@@ -622,7 +624,11 @@ fn open_member_chat(controller: &Rc<Controller>, member: &ChatMemberEntry) {
             }
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
-                &format!("The chat with {name} could not be opened: {error}"),
+                &t!(
+                    "members-open-chat-failed",
+                    name = name,
+                    error = error.to_string()
+                ),
             ),
         }
     });
@@ -656,7 +662,7 @@ fn add_members(controller: &Rc<Controller>) {
                         .user(*user_id)
                         .map(|user| user.full_name())
                         .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_else(|| format!("User {user_id}"));
+                        .unwrap_or_else(|| t!("members-user-fallback", id = user_id.to_string()));
                     match controller
                         .session
                         .add_chat_member(controller.chat_id, *user_id)
@@ -683,4 +689,43 @@ fn add_members(controller: &Rc<Controller>) {
             });
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_lists_are_counted_in_whole_sentences() {
+        assert_eq!(
+            list_summary(MemberFilter::Administrators, false, 0, 0, false),
+            "No one is administrators"
+        );
+        assert_eq!(
+            list_summary(MemberFilter::Banned, true, 3, 3, false),
+            "3 removed"
+        );
+        assert_eq!(
+            list_summary(MemberFilter::Restricted, false, 2, 9, true),
+            "2 restricted. This is as far as the list goes"
+        );
+    }
+
+    #[test]
+    fn named_lists_are_counted_in_turkish() {
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                list_summary(MemberFilter::Administrators, false, 0, 0, false),
+                "Yönetici yok"
+            );
+            assert_eq!(
+                list_summary(MemberFilter::Banned, true, 3, 3, false),
+                "3 çıkarılan kişi"
+            );
+            assert_eq!(
+                list_summary(MemberFilter::Restricted, false, 2, 9, true),
+                "2 kısıtlanan kişi. Liste daha fazlasını gösteremiyor"
+            );
+        });
+    }
 }

@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use tg_core::settings::DevicePreference;
+use tg_i18n::t;
 
 use crate::announcer::Class;
 use crate::audio::{AudioDevice, Direction};
@@ -18,23 +19,26 @@ use super::{category, choice_row, on_open, set_choices, Category, Ctx};
 pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     let category = category(
         "audio",
-        "Audio",
-        "The microphone and speaker used everywhere: calls, voice messages, media playback and sounds",
+        &t!("settings-audio-title"),
+        &t!("settings-audio-subtitle"),
     )
-        .with_icon(&["audio-speakers-symbolic", "audio-volume-high-symbolic"], 6);
+    .with_icon(
+        &["audio-speakers-symbolic", "audio-volume-high-symbolic"],
+        6,
+    );
     let microphone = device_row(
         ctx,
         &category,
         Direction::Input,
-        "Microphone",
-        "Records voice messages and calls",
+        &t!("settings-audio-microphone"),
+        &t!("settings-audio-microphone-subtitle"),
     );
     let speaker = device_row(
         ctx,
         &category,
         Direction::Output,
-        "Speaker",
-        "Plays voice messages, media, sound cues and calls",
+        &t!("settings-audio-speaker"),
+        &t!("settings-audio-speaker-subtitle"),
     );
     on_open(&category, move || {
         microphone();
@@ -48,10 +52,15 @@ fn device_row(
     ctx: &Rc<Ctx>,
     category: &Category,
     direction: Direction,
-    title: &'static str,
+    title: &str,
     subtitle: &str,
 ) -> impl Fn() {
-    let (row, drop_down) = choice_row(title, subtitle, &["System default"], 0);
+    let (row, drop_down) = choice_row(
+        title,
+        subtitle,
+        &[t!("settings-device-system-default").as_str()],
+        0,
+    );
     category.add_row(row.widget());
 
     // The widget's positions mean nothing on their own: position 0 is always
@@ -73,10 +82,12 @@ fn device_row(
                 .get(drop_down.selected() as usize)
                 .cloned()
                 .unwrap_or_default();
-            let spoken = if chosen.follows_system() {
-                format!("{title} follows the system default")
-            } else {
-                format!("{title} set to {}", chosen.name)
+            let device = chosen.name.as_str();
+            let spoken = match (direction, chosen.follows_system()) {
+                (Direction::Input, true) => t!("settings-audio-microphone-follows-system"),
+                (Direction::Input, false) => t!("settings-audio-microphone-set", device = device),
+                (Direction::Output, true) => t!("settings-audio-speaker-follows-system"),
+                (Direction::Output, false) => t!("settings-audio-speaker-set", device = device),
             };
             ctx.prefs.update(|settings| match direction {
                 Direction::Input => settings.audio_input = chosen.clone(),
@@ -105,11 +116,14 @@ fn device_row(
                 .iter()
                 .map(|option| {
                     if option.follows_system() {
-                        "System default".to_owned()
+                        t!("settings-device-system-default")
                     } else if devices.iter().any(|device| device.id == option.id) {
                         option.name.clone()
                     } else {
-                        format!("{} — not connected", option.name)
+                        t!(
+                            "settings-audio-not-connected",
+                            device = option.name.as_str()
+                        )
                     }
                 })
                 .collect();

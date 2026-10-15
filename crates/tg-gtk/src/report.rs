@@ -26,6 +26,7 @@ use gtk::prelude::*;
 use tg_core::report::{ReportFlow, ReportOption, ReportPrompt, MAX_REPORT_TEXT};
 use tg_core::types::{ChatId, ChatKind};
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -89,7 +90,7 @@ pub fn present(
 ) {
     // Nothing on screen changes until the answer arrives, so the wait itself
     // has to be spoken.
-    announcer.announce(Class::Info, "Contacting Telegram\u{2026}");
+    announcer.announce(Class::Info, &t!("report-contacting"));
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let parent = parent.clone();
@@ -102,7 +103,7 @@ pub fn present(
             Err(error) => {
                 announcer.announce(
                     Class::Urgent,
-                    &format!("The report could not be sent: {error}"),
+                    &t!("report-failed", error = error.to_string()),
                 );
                 on_close();
                 return;
@@ -200,13 +201,16 @@ fn build(
     content.append(&status);
 
     let buttons = crate::widgets::button_row();
-    let back = gtk::Button::builder().label("Back").visible(false).build();
-    back.update_property(&[gtk::accessible::Property::Description(
-        "Returns to the previous question, Alt+Left",
-    )]);
-    let cancel = gtk::Button::with_label("Cancel");
+    let back = gtk::Button::builder()
+        .label(t!("common-back"))
+        .visible(false)
+        .build();
+    back.update_property(&[gtk::accessible::Property::Description(&t!(
+        "report-back-help"
+    ))]);
+    let cancel = gtk::Button::with_label(&t!("common-cancel"));
     let send = gtk::Button::builder()
-        .label("Send report")
+        .label(t!("report-send"))
         .css_classes(["suggested-action"])
         .visible(false)
         .build();
@@ -268,7 +272,7 @@ fn step(dialog: &Rc<Dialog>) {
         return;
     }
     set_controls_sensitive(dialog, false);
-    dialog.ui.status.set_label("Contacting Telegram\u{2026}");
+    dialog.ui.status.set_label(&t!("report-contacting"));
     let request = dialog.flow.borrow().request().clone();
     let dialog = Rc::clone(dialog);
     glib::spawn_future_local(async move {
@@ -283,7 +287,7 @@ fn step(dialog: &Rc<Dialog>) {
             Err(error) => {
                 // The walk keeps its place: the same request can be retried,
                 // or the user can step back and answer differently.
-                let message = format!("The report could not be sent: {error}");
+                let message = t!("report-failed", error = error.to_string());
                 dialog.ui.status.set_label(&message);
                 dialog.announcer.announce(Class::Urgent, &message);
                 dialog.ui.cancel.grab_focus();
@@ -357,9 +361,9 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
     if options.is_empty() {
         // The server asked for a choice and offered none. Nothing here can
         // recover from that, so say so rather than showing an empty list.
-        let message = "Telegram offered no reasons to choose from. Try again later.";
-        dialog.ui.status.set_label(message);
-        dialog.announcer.announce(Class::Urgent, message);
+        let message = t!("report-no-options");
+        dialog.ui.status.set_label(&message);
+        dialog.announcer.announce(Class::Urgent, &message);
         dialog.ui.cancel.grab_focus();
         return;
     }
@@ -369,13 +373,13 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
         .css_classes(["card-list"])
         .build();
     let name = if subtitle.is_empty() {
-        "Reasons".to_owned()
+        t!("report-reasons")
     } else {
         subtitle.to_owned()
     };
     list.update_property(&[
         gtk::accessible::Property::Label(&name),
-        gtk::accessible::Property::Description("Use Up and Down to move, Enter to choose a reason"),
+        gtk::accessible::Property::Description(&t!("report-reasons-help")),
     ]);
     for option in options {
         let row = gtk::ListBoxRow::new();
@@ -433,7 +437,10 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
         },
     );
     focus::ignore_horizontal_arrows(&list);
-    announce_page(dialog, &format!("{name}, {count} reasons"));
+    announce_page(
+        dialog,
+        &t!("report-reasons-page", name = name.as_str(), count = count),
+    );
     focus::focus_list(&list);
 }
 
@@ -479,8 +486,10 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
             if over > 0 {
                 // Refused rather than truncated: a comment silently cut in
                 // half would report something the user did not write.
-                dialog.ui.status.set_label(&format!(
-                    "The comment is {over} characters over the {MAX_REPORT_TEXT} allowed."
+                dialog.ui.status.set_label(&t!(
+                    "report-comment-too-long",
+                    over = over,
+                    max = MAX_REPORT_TEXT
                 ));
                 set_send_enabled(&dialog, false);
             } else {
@@ -550,9 +559,10 @@ fn wire_keys(dialog: &Rc<Dialog>) {
 /// otherwise perceive.
 fn announce_page(dialog: &Rc<Dialog>, what: &str) {
     let heading = dialog.flow.borrow().heading().to_owned();
-    dialog
-        .announcer
-        .announce(Class::Info, &format!("{heading}: {what}"));
+    dialog.announcer.announce(
+        Class::Info,
+        &t!("report-page", heading = heading, page = what),
+    );
 }
 
 fn set_controls_sensitive(dialog: &Rc<Dialog>, sensitive: bool) {

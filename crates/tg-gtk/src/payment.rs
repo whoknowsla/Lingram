@@ -14,6 +14,7 @@ use tg_core::payment::{
 };
 use tg_core::types::{ChatId, MessageId};
 use tg_core::Session;
+use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
@@ -49,12 +50,11 @@ pub(crate) fn start(
         restore_focus,
     });
     (ctx.set_modal)(true);
-    ctx.announcer
-        .announce(Class::Info, "Loading secure checkout");
+    ctx.announcer.announce(Class::Info, &t!("payment-loading"));
     glib::spawn_future_local(async move {
         let result = match ctx.session.payment_form(chat_id, message_id).await {
             Ok(form) => checkout(&ctx, form).await,
-            Err(error) => Err(format!("Could not load the payment form: {error}")),
+            Err(error) => Err(t!("payment-form-failed", error = error.to_string())),
         };
         (ctx.set_modal)(false);
         (ctx.restore_focus)();
@@ -72,9 +72,7 @@ async fn checkout(ctx: &Rc<Ctx>, form: PaymentForm) -> Result<(), String> {
         PaymentFormKind::StarSubscription { star_count, period } => {
             stars_checkout(ctx, &form, star_count, Some(period)).await
         }
-        PaymentFormKind::Unsupported(_) => {
-            Err("Telegram returned a payment form this version cannot process".into())
-        }
+        PaymentFormKind::Unsupported(_) => Err(t!("payment-form-unsupported")),
     }
 }
 
@@ -84,18 +82,17 @@ async fn stars_checkout(
     star_count: i64,
     period: Option<i32>,
 ) -> Result<(), String> {
-    let period_text = period
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| format!(" {}", tg_summary::star_subscription_renewal(seconds)))
-        .unwrap_or_default();
-    let body = format!(
-        "{}\n\nCost: {star_count} Telegram Stars.{period_text}",
-        form.product.description
-    );
+    // Two sentences of their own: the cost, then how often it renews.
+    let cost = t!("payment-stars-cost", count = star_count);
+    let cost = match period.filter(|seconds| *seconds > 0) {
+        Some(seconds) => format!("{cost} {}", tg_summary::star_subscription_renewal(seconds)),
+        None => cost,
+    };
+    let body = format!("{}\n\n{cost}", form.product.description);
     let dialog = review_dialog(
         &form.product.title,
         &body,
-        &format!("Pay {star_count} Stars"),
+        &t!("payment-stars-pay", count = star_count),
     );
     if dialog.choose_future(Some(&ctx.window)).await != "pay" {
         return Ok(());
@@ -111,9 +108,9 @@ async fn regular_checkout(
     let invoice = &regular.invoice;
     let initial_total = payment::format_amount(invoice.subtotal(), &invoice.currency);
     let test_notice = if invoice.is_test {
-        "\n\nThis is a test invoice; no real charge will be made."
+        format!("\n\n{}", t!("payment-test-invoice"))
     } else {
-        ""
+        String::new()
     };
     let body = format!(
         "{}\n\n{}{}",
@@ -124,7 +121,7 @@ async fn regular_checkout(
     let dialog = continue_dialog(
         &form.product.title,
         &body,
-        &format!("Continue, {initial_total}"),
+        &t!("payment-continue-amount", amount = initial_total),
     );
     if dialog.choose_future(Some(&ctx.window)).await != "continue" {
         return Ok(());
@@ -132,10 +129,10 @@ async fn regular_checkout(
 
     let provider = regular.provider.clone();
     if matches!(provider, PaymentProvider::Other { .. }) {
-        return Err("This payment provider requires an embedded web form, which Lingram cannot yet complete securely".into());
+        return Err(t!("payment-provider-web-form"));
     }
     if matches!(provider, PaymentProvider::Unsupported(_)) {
-        return Err("This invoice uses an unknown payment provider".into());
+        return Err(t!("payment-provider-unknown"));
     }
 
     if !accept_terms(ctx, invoice).await {
@@ -153,14 +150,12 @@ async fn regular_checkout(
     else {
         return Ok(());
     };
-    ctx.announcer.announce(
-        Class::Info,
-        "Checking card details with the payment provider",
-    );
+    ctx.announcer
+        .announce(Class::Info, &t!("payment-checking-card"));
     let tokenized = tg_core::runtime()
         .spawn(payment::tokenize_card(provider, card, allow_save))
         .await
-        .map_err(|_| "The payment provider task stopped unexpectedly".to_owned())?
+        .map_err(|_| t!("payment-provider-task-stopped"))?
         .map_err(|error| error.to_string())?;
 
     let total = invoice.subtotal().saturating_add(shipping_amount);
@@ -180,7 +175,7 @@ async fn regular_checkout(
 
 fn continue_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
-    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("cancel", &t!("common-cancel"));
     dialog.add_response("continue", action);
     dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("cancel"));
@@ -190,7 +185,7 @@ fn continue_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog 
 
 fn review_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
-    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("cancel", &t!("common-cancel"));
     dialog.add_response("pay", action);
     dialog.set_response_appearance("pay", adw::ResponseAppearance::Suggested);
     // Enter must never charge merely because the dialog appeared.
@@ -204,16 +199,16 @@ fn price_breakdown(invoice: &Invoice) -> String {
         .price_parts
         .iter()
         .map(|part| {
-            format!(
-                "{}: {}",
-                part.label,
-                payment::format_amount(part.amount, &invoice.currency)
+            t!(
+                "payment-price-part",
+                label = part.label.as_str(),
+                amount = payment::format_amount(part.amount, &invoice.currency)
             )
         })
         .collect();
-    lines.push(format!(
-        "Total: {}",
-        payment::format_amount(invoice.subtotal(), &invoice.currency)
+    lines.push(t!(
+        "payment-total",
+        amount = payment::format_amount(invoice.subtotal(), &invoice.currency)
     ));
     lines.join("\n")
 }
@@ -229,42 +224,40 @@ async fn accept_terms(ctx: &Rc<Ctx>, invoice: &Invoice) -> bool {
     // The terms must be readable before they can be accepted, and the link is
     // the seller's own string: a non-web address is refused, not opened.
     if !tg_core::launch::is_web_url(url) {
-        ctx.announcer.announce(
-            Class::Urgent,
-            "The seller's payment terms are not a web address, so this payment cannot continue",
-        );
+        ctx.announcer
+            .announce(Class::Urgent, &t!("payment-terms-not-web"));
         return false;
     }
 
     let dialog = adw::AlertDialog::new(
-        Some("Payment terms"),
-        Some(if invoice.recurring_terms_url.is_empty() {
-            "Read and accept the seller's payment terms before continuing."
+        Some(&t!("payment-terms-heading")),
+        Some(&if invoice.recurring_terms_url.is_empty() {
+            t!("payment-terms-body")
         } else {
-            "This is a recurring payment. Read and accept its recurring-payment terms before continuing."
+            t!("payment-terms-body-recurring")
         }),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("continue", "Continue");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("continue", &t!("common-continue"));
     dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
     dialog.set_response_enabled("continue", false);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
 
     let link = gtk::LinkButton::builder()
-        .label("Read payment terms in browser")
+        .label(t!("payment-terms-read"))
         .uri(url)
         .halign(gtk::Align::Start)
         .build();
     let accepted = adw::SwitchRow::builder()
-        .title("I accept the payment terms")
+        .title(t!("payment-terms-accept"))
         .active(false)
         .build();
     accepted.connect_active_notify({
         let dialog = dialog.clone();
         move |row| dialog.set_response_enabled("continue", row.is_active())
     });
-    let group = form_group("Payment terms acceptance");
+    let group = form_group(&t!("payment-terms-group"));
     group.append(&accepted);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.append(&link);
@@ -283,27 +276,24 @@ async fn collect_order(
     }
 
     let dialog = adw::AlertDialog::new(
-        Some("Order information"),
-        Some("The seller needs these details to process the invoice."),
+        Some(&t!("payment-order-heading")),
+        Some(&t!("payment-order-body")),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("continue", "Continue");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("continue", &t!("common-continue"));
     dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
 
-    let name = entry("Name", invoice.need_name);
-    let phone = entry("Phone number", invoice.need_phone_number);
-    let email = entry("Email address", invoice.need_email_address);
-    let country = entry("Shipping country code", invoice.need_shipping_address);
-    let state = entry("Shipping state or region", invoice.need_shipping_address);
-    let city = entry("Shipping city", invoice.need_shipping_address);
-    let street1 = entry("Shipping address line 1", invoice.need_shipping_address);
-    let street2 = entry(
-        "Shipping address line 2 (optional)",
-        invoice.need_shipping_address,
-    );
-    let postal = entry("Shipping postal code", invoice.need_shipping_address);
+    let name = entry(&t!("payment-order-name"), invoice.need_name);
+    let phone = entry(&t!("payment-order-phone"), invoice.need_phone_number);
+    let email = entry(&t!("payment-order-email"), invoice.need_email_address);
+    let country = entry(&t!("payment-order-country"), invoice.need_shipping_address);
+    let state = entry(&t!("payment-order-state"), invoice.need_shipping_address);
+    let city = entry(&t!("payment-order-city"), invoice.need_shipping_address);
+    let street1 = entry(&t!("payment-order-street1"), invoice.need_shipping_address);
+    let street2 = entry(&t!("payment-order-street2"), invoice.need_shipping_address);
+    let postal = entry(&t!("payment-order-postal"), invoice.need_shipping_address);
     if let Some(saved) = saved {
         name.set_text(&saved.name);
         phone.set_text(&saved.phone_number);
@@ -318,12 +308,12 @@ async fn collect_order(
         }
     }
     let save = adw::SwitchRow::builder()
-        .title("Save order information")
-        .subtitle("Telegram can fill it in for a future payment")
+        .title(t!("payment-order-save"))
+        .subtitle(t!("payment-order-save-subtitle"))
         .active(saved.is_some())
         .build();
 
-    let group = form_group("Order information fields");
+    let group = form_group(&t!("payment-order-group"));
     for row in [
         &name, &phone, &email, &country, &state, &city, &street1, &street2, &postal,
     ] {
@@ -369,8 +359,8 @@ async fn collect_order(
         let invoice = (*invoice).clone();
         Rc::new(move || {
             let order = order();
-            let message = order_problem(&order, &invoice).unwrap_or("");
-            problem.set_label(message);
+            let message = order_problem(&order, &invoice).unwrap_or_default();
+            problem.set_label(&message);
             problem.set_visible(!message.is_empty());
             dialog.set_response_enabled("continue", message.is_empty());
         })
@@ -393,7 +383,7 @@ async fn collect_order(
         .session
         .validate_order_info(ctx.chat_id, ctx.message_id, &order, save.is_active())
         .await
-        .map_err(|error| format!("The seller did not accept the order information: {error}"))?;
+        .map_err(|error| t!("payment-order-refused", error = error.to_string()))?;
     choose_shipping(ctx, invoice, validated).await
 }
 
@@ -415,17 +405,17 @@ fn status_label() -> gtk::Label {
     label
 }
 
-fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<&'static str> {
+fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<String> {
     if invoice.need_name && order.name.trim().is_empty() {
-        return Some("Enter your name");
+        return Some(t!("payment-order-need-name"));
     }
     if invoice.need_phone_number && order.phone_number.trim().is_empty() {
-        return Some("Enter your phone number");
+        return Some(t!("payment-order-need-phone"));
     }
     if invoice.need_email_address
         && (!order.email_address.contains('@') || order.email_address.trim().starts_with('@'))
     {
-        return Some("Enter a valid email address");
+        return Some(t!("payment-order-need-email"));
     }
     if let Some(address) = &order.shipping_address {
         if address.country_code.len() != 2
@@ -434,16 +424,16 @@ fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<&'static str> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphabetic())
         {
-            return Some("Enter a two-letter shipping country code");
+            return Some(t!("payment-order-need-country"));
         }
         if address.city.trim().is_empty() {
-            return Some("Enter the shipping city");
+            return Some(t!("payment-order-need-city"));
         }
         if address.street_line1.trim().is_empty() {
-            return Some("Enter the first shipping address line");
+            return Some(t!("payment-order-need-street"));
         }
         if address.postal_code.trim().is_empty() {
-            return Some("Enter the shipping postal code");
+            return Some(t!("payment-order-need-postal"));
         }
     }
     None
@@ -466,7 +456,7 @@ async fn choose_shipping(
     let model = gtk::StringList::new(&label_refs);
     let drop_down = gtk::DropDown::builder().model(&model).selected(0).build();
     let label = gtk::Label::builder()
-        .label("Shipping method")
+        .label(t!("payment-shipping-method"))
         .xalign(0.0)
         .build();
     drop_down.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
@@ -475,9 +465,9 @@ async fn choose_shipping(
     content.append(&drop_down);
 
     let dialog = continue_dialog(
-        "Shipping method",
-        "Choose one delivery method. Use Up and Down to change the selection.",
-        "Continue",
+        &t!("payment-shipping-method"),
+        &t!("payment-shipping-body"),
+        &t!("common-continue"),
     );
     dialog.set_extra_child(Some(&content));
     if dialog.choose_future(Some(&ctx.window)).await != "continue" {
@@ -487,15 +477,15 @@ async fn choose_shipping(
     let option = validated
         .shipping_options
         .get(index)
-        .ok_or_else(|| "Choose a shipping method".to_owned())?;
+        .ok_or_else(|| t!("payment-shipping-none"))?;
     Ok((validated.id, option.id.clone(), option.total()))
 }
 
 fn shipping_label(option: &ShippingOption, currency: &str) -> String {
-    format!(
-        "{}, {}",
-        option.title,
-        payment::format_amount(option.total(), currency)
+    t!(
+        "payment-shipping-option",
+        title = option.title.as_str(),
+        amount = payment::format_amount(option.total(), currency)
     )
 }
 
@@ -505,11 +495,11 @@ async fn collect_card(
     can_save: bool,
 ) -> Option<(CardInput, bool)> {
     let dialog = adw::AlertDialog::new(
-        Some("Card information"),
-        Some("Card details go directly to Telegram's selected payment provider and are not stored by Lingram."),
+        Some(&t!("payment-card-heading")),
+        Some(&t!("payment-card-body")),
     );
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("continue", "Continue");
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("continue", &t!("common-continue"));
     dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
@@ -582,16 +572,16 @@ fn build_card_form(
         _ => (false, false, false),
     };
     let number = adw::EntryRow::builder()
-        .title("Card number")
+        .title(t!("payment-card-number"))
         .input_purpose(gtk::InputPurpose::Digits)
         .build();
     let expiry = adw::EntryRow::builder()
-        .title("Expiry date, month slash year")
+        .title(t!("payment-card-expiry"))
         .input_purpose(gtk::InputPurpose::Digits)
         .build();
     let security_code = gtk::PasswordEntry::builder().show_peek_icon(false).build();
     let security_label = gtk::Label::builder()
-        .label("Security code")
+        .label(t!("payment-card-security-code"))
         .xalign(0.0)
         .build();
     security_code.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
@@ -610,17 +600,17 @@ fn build_card_form(
         .selectable(false)
         .focusable(false)
         .build();
-    let cardholder = entry("Cardholder name", need_name);
-    let country = entry("Billing country code", need_country);
-    let postal = entry("Billing postal code", need_postal);
+    let cardholder = entry(&t!("payment-card-holder"), need_name);
+    let country = entry(&t!("payment-card-country"), need_country);
+    let postal = entry(&t!("payment-card-postal"), need_postal);
     let save = adw::SwitchRow::builder()
-        .title("Save card with Telegram")
-        .subtitle("Lingram never stores the card details")
+        .title(t!("payment-card-save"))
+        .subtitle(t!("payment-card-save-subtitle"))
         .active(can_save)
         .visible(can_save)
         .build();
 
-    let group = form_group("Card information fields");
+    let group = form_group(&t!("payment-card-group"));
     group.append(&number);
     group.append(&expiry);
     group.append(&security_row);
@@ -737,30 +727,62 @@ async fn review_regular_payment(
     card: &TokenizedCard,
     total: i64,
 ) -> bool {
-    let seller = user_name(ctx, form.seller_bot_user_id, "the seller");
-    let provider = user_name(
-        ctx,
-        regular.payment_provider_user_id,
-        "the payment provider",
-    );
     let amount = payment::format_amount(total, &regular.invoice.currency);
-    let body = format!(
-        "Pay {amount} to {seller} for {} using {}. Payment is processed by {provider}. Only continue if you trust the seller.",
-        form.product.title, card.title
+    let body = review_body(
+        &amount,
+        user_name(ctx, form.seller_bot_user_id).as_deref(),
+        &form.product.title,
+        &card.title,
+        user_name(ctx, regular.payment_provider_user_id).as_deref(),
     );
-    review_dialog("Review payment", &body, &format!("Pay {amount}"))
-        .choose_future(Some(&ctx.window))
-        .await
+    review_dialog(
+        &t!("payment-review-heading"),
+        &body,
+        &t!("payment-pay-amount", amount = amount.as_str()),
+    )
+    .choose_future(Some(&ctx.window))
+    .await
         == "pay"
 }
 
-fn user_name(ctx: &Rc<Ctx>, user_id: i64, fallback: &str) -> String {
+/// The review's three sentences: what is paid to whom, who processes it, and
+/// the warning. A seller or provider with no name known here is spoken of as
+/// "the seller" / "the payment provider", in sentences of their own.
+fn review_body(
+    amount: &str,
+    seller: Option<&str>,
+    product: &str,
+    card: &str,
+    provider: Option<&str>,
+) -> String {
+    let pay = match seller {
+        Some(seller) => t!(
+            "payment-review-pay",
+            amount = amount,
+            seller = seller,
+            product = product,
+            card = card
+        ),
+        None => t!(
+            "payment-review-pay-unknown-seller",
+            amount = amount,
+            product = product,
+            card = card
+        ),
+    };
+    let processed = match provider {
+        Some(provider) => t!("payment-review-provider", provider = provider),
+        None => t!("payment-review-provider-unknown"),
+    };
+    [pay, processed, t!("payment-review-trust")].join(" ")
+}
+
+fn user_name(ctx: &Rc<Ctx>, user_id: i64) -> Option<String> {
     ctx.session
         .store
         .user(user_id)
         .map(|user| user.full_name())
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| fallback.to_owned())
 }
 
 async fn submit(
@@ -771,7 +793,8 @@ async fn submit(
     credentials: Option<&PaymentCredentials>,
     tip_amount: i64,
 ) -> Result<(), String> {
-    ctx.announcer.announce(Class::Info, "Submitting payment");
+    ctx.announcer
+        .announce(Class::Info, &t!("payment-submitting"));
     let result = ctx
         .session
         .send_payment_form(
@@ -784,33 +807,61 @@ async fn submit(
             tip_amount,
         )
         .await
-        .map_err(|error| format!("Payment failed: {error}"))?;
+        .map_err(|error| t!("payment-failed", error = error.to_string()))?;
     if result.success {
-        ctx.announcer.announce(Class::Info, "Payment successful");
+        ctx.announcer
+            .announce(Class::Info, &t!("payment-successful"));
         return Ok(());
     }
     if result.verification_url.is_empty() {
-        return Err("The payment was not completed".into());
+        return Err(t!("payment-not-completed"));
     }
     if !tg_core::launch::is_web_url(&result.verification_url) {
-        return Err(
-            "The payment provider asked to open something that is not a web page; \
-                    it was not opened and the payment was not completed"
-                .into(),
-        );
+        return Err(t!("payment-verification-not-web"));
     }
     gio::AppInfo::launch_default_for_uri(&result.verification_url, None::<&gio::AppLaunchContext>)
-        .map_err(|error| format!("Could not open payment verification: {error}"))?;
-    ctx.announcer.announce(
-        Class::Info,
-        "Payment verification opened in your web browser",
-    );
+        .map_err(|error| t!("payment-verification-failed", error = error.to_string()))?;
+    ctx.announcer
+        .announce(Class::Info, &t!("payment-verification-opened"));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review is three sentences, and a seller or provider without a
+    /// name is not spliced into the sentence written for a name.
+    #[test]
+    fn the_review_reads_whole_sentences_in_english_and_turkish() {
+        assert_eq!(
+            review_body(
+                "5 USD",
+                Some("Shop"),
+                "Tea",
+                "Visa ending in 4242",
+                Some("Stripe")
+            ),
+            "Pay 5 USD to Shop for Tea using Visa ending in 4242. \
+             Payment is processed by Stripe. Only continue if you trust the seller."
+        );
+        assert_eq!(
+            review_body("5 USD", None, "Tea", "Visa ending in 4242", None),
+            "Pay 5 USD to the seller for Tea using Visa ending in 4242. \
+             Payment is processed by the payment provider. Only continue if you trust the seller."
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                review_body("5 USD", None, "Çay", "4242 ile biten Visa", Some("Stripe")),
+                "Çay için satıcıya 5 USD ödenecek. Kart: 4242 ile biten Visa. \
+                 Ödemeyi işleyen: Stripe. Yalnızca satıcıya güveniyorsanız devam edin."
+            );
+            assert_eq!(
+                t!("payment-stars-cost", count = 50_i64),
+                "Tutar: 50 Telegram Yıldızı."
+            );
+        });
+    }
 
     #[test]
     fn required_order_fields_report_the_first_spoken_problem() {
@@ -830,7 +881,7 @@ mod tests {
             is_flexible: false,
         };
         assert_eq!(
-            order_problem(&OrderInfo::default(), &invoice),
+            order_problem(&OrderInfo::default(), &invoice).as_deref(),
             Some("Enter your name")
         );
     }

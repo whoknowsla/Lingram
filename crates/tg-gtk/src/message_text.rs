@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use tg_i18n::t;
 
 use crate::focus;
 
@@ -24,7 +25,7 @@ pub fn present(
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Message text")
+        .title(t!("message-text-title"))
         .default_width(640)
         .default_height(480)
         .build();
@@ -36,7 +37,7 @@ pub fn present(
     root.set_margin_end(12);
 
     let heading = gtk::Label::builder()
-        .label("Message text")
+        .label(t!("message-text-title"))
         .xalign(0.0)
         .css_classes(["title-3"])
         .accessible_role(gtk::AccessibleRole::Heading)
@@ -56,13 +57,13 @@ pub fn present(
     text_view.set_top_margin(8);
     text_view.set_bottom_margin(8);
     let description = if copy_refused.is_some() {
-        "Read only and protected: it cannot be selected or copied. Use the arrow keys to read, and Escape to close."
+        t!("message-text-protected-description")
     } else {
-        "Read only. Use the arrow keys to read, Shift with the arrow keys to select, Ctrl+A to select all, Ctrl+C to copy, and Escape to close."
+        t!("message-text-description")
     };
     text_view.update_property(&[
-        gtk::accessible::Property::Label("Message text"),
-        gtk::accessible::Property::Description(description),
+        gtk::accessible::Property::Label(&t!("message-text-title")),
+        gtk::accessible::Property::Description(&description),
     ]);
     if let Some(refused) = copy_refused {
         // The keyboard copy is a keybinding signal and the context menu's
@@ -125,7 +126,7 @@ pub fn present(
     root.append(&scroller);
 
     let close = gtk::Button::builder()
-        .label("Close")
+        .label(t!("common-close"))
         .halign(gtk::Align::End)
         .build();
     root.append(&close);

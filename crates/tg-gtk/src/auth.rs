@@ -14,6 +14,7 @@ use gtk::prelude::*;
 use qrcode::{Color, QrCode};
 use tg_core::types::{AuthState, DatabaseState};
 use tg_core::{describe_auth_error, Session, TdError};
+use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
@@ -111,18 +112,17 @@ pub fn build(
     // -- Phone ------------------------------------------------------------
     let phone_entry = gtk::Entry::builder()
         .input_purpose(gtk::InputPurpose::Phone)
-        .placeholder_text("+1 555 123 4567")
+        .placeholder_text(t!("auth-phone-placeholder"))
         .activates_default(false)
         .width_chars(24)
         .build();
-    phone_entry.update_property(&[gtk::accessible::Property::Label("Phone number")]);
-    let (phone_page, phone_button) = page("Enter your phone number", &phone_entry, "Next");
-    let qr_choice_button = gtk::Button::with_label("Sign in with QR code");
+    phone_entry.update_property(&[gtk::accessible::Property::Label(&t!("auth-phone-label"))]);
+    let (phone_page, phone_button) =
+        page(&t!("auth-phone-heading"), &phone_entry, &t!("common-next"));
+    let qr_choice_button = gtk::Button::with_label(&t!("auth-qr-choice"));
     qr_choice_button.update_property(&[
-        gtk::accessible::Property::Label("Sign in with QR code"),
-        gtk::accessible::Property::Description(
-            "Secondary sign-in method. Phone number is the default",
-        ),
+        gtk::accessible::Property::Label(&t!("auth-qr-choice")),
+        gtk::accessible::Property::Description(&t!("auth-qr-choice-description")),
     ]);
     phone_page.root.append(&qr_choice_button);
 
@@ -134,10 +134,8 @@ pub fn build(
         .accessible_role(gtk::AccessibleRole::Img)
         .build();
     qr_area.update_property(&[
-        gtk::accessible::Property::Label("Telegram sign-in QR code"),
-        gtk::accessible::Property::Description(
-            "Scan this code from Settings, Devices, Link Desktop Device in Telegram on your phone",
-        ),
+        gtk::accessible::Property::Label(&t!("auth-qr-image")),
+        gtk::accessible::Property::Description(&t!("auth-qr-image-description")),
     ]);
     qr_area.set_draw_func({
         let qr_code = Rc::clone(&qr_code);
@@ -173,60 +171,58 @@ pub fn build(
         .editable(false)
         .width_chars(36)
         .build();
-    qr_link.update_property(&[gtk::accessible::Property::Label(
-        "QR sign-in link, read only",
-    )]);
+    qr_link.update_property(&[gtk::accessible::Property::Label(&t!("auth-qr-link"))]);
     let qr_group = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
         .build();
     qr_group.append(&qr_area);
     qr_group.append(&qr_link);
-    let (qr_page, qr_copy_button) = page(
-        "Scan this QR code with Telegram on your phone",
-        &qr_group,
-        "Copy sign-in link",
-    );
-    qr_copy_button.update_property(&[gtk::accessible::Property::Description(
-        "Scan the QR code from Settings, Devices, Link Desktop Device in Telegram on your phone",
-    )]);
+    let (qr_page, qr_copy_button) = page(&t!("auth-qr-heading"), &qr_group, &t!("auth-qr-copy"));
+    qr_copy_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "auth-qr-copy-description"
+    ))]);
 
     // -- Code -------------------------------------------------------------
     let code_entry = gtk::Entry::builder()
         .input_purpose(gtk::InputPurpose::Digits)
         .width_chars(12)
         .build();
-    let (code_page, code_button) = page("Enter the code", &code_entry, "Sign in");
-    let code_resend_button = gtk::Button::with_label("Resend code");
+    let (code_page, code_button) = page(&t!("auth-code-heading"), &code_entry, &t!("auth-sign-in"));
+    let code_resend_button = gtk::Button::with_label(&t!("auth-code-resend"));
     code_page.root.append(&code_resend_button);
 
     // -- Email ------------------------------------------------------------
     let email_entry = gtk::Entry::builder()
         .input_purpose(gtk::InputPurpose::Email)
-        .placeholder_text("name@example.com")
+        .placeholder_text(t!("auth-email-placeholder"))
         .width_chars(32)
         .build();
-    email_entry.update_property(&[gtk::accessible::Property::Label("Email address")]);
-    let (email_page, email_button) = page("Enter your email address", &email_entry, "Next");
+    email_entry.update_property(&[gtk::accessible::Property::Label(&t!("auth-email-label"))]);
+    let (email_page, email_button) =
+        page(&t!("auth-email-heading"), &email_entry, &t!("common-next"));
 
     let email_code_entry = gtk::Entry::builder()
         .input_purpose(gtk::InputPurpose::Digits)
         .width_chars(12)
         .build();
-    let (email_code_page, email_code_button) =
-        page("Enter the email code", &email_code_entry, "Sign in");
-    let email_resend_button = gtk::Button::with_label("Resend email code");
+    let (email_code_page, email_code_button) = page(
+        &t!("auth-email-code-heading"),
+        &email_code_entry,
+        &t!("auth-sign-in"),
+    );
+    let email_resend_button = gtk::Button::with_label(&t!("auth-email-code-resend"));
     email_code_page.root.append(&email_resend_button);
 
     // -- Password ---------------------------------------------------------
     let password_entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    password_entry.update_property(&[gtk::accessible::Property::Label("Two-step password")]);
+    password_entry.update_property(&[gtk::accessible::Property::Label(&t!("auth-password-label"))]);
     let (password_page, password_button) = page(
-        "Enter your two-step verification password",
+        &t!("auth-password-heading"),
         &password_entry,
-        "Sign in",
+        &t!("auth-sign-in"),
     );
-    let forgot_password_button = gtk::Button::with_label("Forgot password?");
+    let forgot_password_button = gtk::Button::with_label(&t!("auth-password-forgot"));
     password_page.root.append(&forgot_password_button);
 
     // -- Password recovery ------------------------------------------------
@@ -236,11 +232,15 @@ pub fn build(
         .input_purpose(gtk::InputPurpose::Digits)
         .width_chars(12)
         .build();
-    recovery_code_entry
-        .update_property(&[gtk::accessible::Property::Label("Password recovery code")]);
-    let (recovery_code_page, recovery_code_button) =
-        page("Enter the recovery code", &recovery_code_entry, "Next");
-    let recovery_code_back = gtk::Button::with_label("Back to password");
+    recovery_code_entry.update_property(&[gtk::accessible::Property::Label(&t!(
+        "auth-recovery-code-label"
+    ))]);
+    let (recovery_code_page, recovery_code_button) = page(
+        &t!("auth-recovery-code-heading"),
+        &recovery_code_entry,
+        &t!("common-next"),
+    );
+    let recovery_code_back = gtk::Button::with_label(&t!("auth-back-to-password"));
     recovery_code_page.root.append(&recovery_code_back);
 
     let reset_group = gtk::Box::builder()
@@ -248,19 +248,27 @@ pub fn build(
         .spacing(8)
         .accessible_role(gtk::AccessibleRole::Group)
         .build();
-    reset_group.update_property(&[gtk::accessible::Property::Label("New password details")]);
+    reset_group.update_property(&[gtk::accessible::Property::Label(&t!(
+        "auth-new-password-group"
+    ))]);
     let new_password_entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    new_password_entry.update_property(&[gtk::accessible::Property::Label(
-        "New two-step password, leave empty to remove it",
-    )]);
+    new_password_entry.update_property(&[gtk::accessible::Property::Label(&t!(
+        "auth-new-password-label"
+    ))]);
     let new_hint_entry = gtk::Entry::builder()
-        .placeholder_text("New password hint")
+        .placeholder_text(t!("auth-new-password-hint"))
         .build();
-    new_hint_entry.update_property(&[gtk::accessible::Property::Label("New password hint")]);
+    new_hint_entry.update_property(&[gtk::accessible::Property::Label(&t!(
+        "auth-new-password-hint"
+    ))]);
     reset_group.append(&new_password_entry);
     reset_group.append(&new_hint_entry);
-    let (reset_page, reset_button) = page("Choose a new password", &reset_group, "Recover account");
-    let reset_back = gtk::Button::with_label("Back to password");
+    let (reset_page, reset_button) = page(
+        &t!("auth-new-password-heading"),
+        &reset_group,
+        &t!("auth-recover-account"),
+    );
+    let reset_back = gtk::Button::with_label(&t!("auth-back-to-password"));
     reset_page.root.append(&reset_back);
 
     // -- Registration -----------------------------------------------------
@@ -269,14 +277,18 @@ pub fn build(
         .spacing(8)
         .accessible_role(gtk::AccessibleRole::Group)
         .build();
-    reg_box.update_property(&[gtk::accessible::Property::Label("Your name")]);
-    let first_entry = gtk::Entry::builder().placeholder_text("First name").build();
-    first_entry.update_property(&[gtk::accessible::Property::Label("First name")]);
-    let last_entry = gtk::Entry::builder().placeholder_text("Last name").build();
-    last_entry.update_property(&[gtk::accessible::Property::Label("Last name")]);
+    reg_box.update_property(&[gtk::accessible::Property::Label(&t!("auth-register-group"))]);
+    let first_entry = gtk::Entry::builder()
+        .placeholder_text(t!("auth-first-name"))
+        .build();
+    first_entry.update_property(&[gtk::accessible::Property::Label(&t!("auth-first-name"))]);
+    let last_entry = gtk::Entry::builder()
+        .placeholder_text(t!("auth-last-name"))
+        .build();
+    last_entry.update_property(&[gtk::accessible::Property::Label(&t!("auth-last-name"))]);
     reg_box.append(&first_entry);
     reg_box.append(&last_entry);
-    let (reg_page, reg_button) = page("Create your account", &reg_box, "Register");
+    let (reg_page, reg_button) = page(&t!("auth-register-heading"), &reg_box, &t!("auth-register"));
 
     // -- A wrong number -----------------------------------------------------
     // Every step after the phone number can go back to it: TDLib takes a new
@@ -293,20 +305,20 @@ pub fn build(
     ]
     .into_iter()
     .map(|page_root| {
-        let button = gtk::Button::with_label("Change phone number");
+        let button = gtk::Button::with_label(&t!("auth-change-phone"));
         page_root.append(&button);
         button
     })
     .collect();
     let keep_number_button = gtk::Button::builder()
-        .label("Back without changing the number")
+        .label(t!("auth-keep-phone"))
         .visible(false)
         .build();
     phone_page.root.append(&keep_number_button);
 
     // -- Progress / terminal states ---------------------------------------
     let wait_label = gtk::Label::builder()
-        .label("Connecting to Telegram…")
+        .label(t!("auth-connecting"))
         .css_classes(["title-2"])
         .build();
     wait_label.set_accessible_role(gtk::AccessibleRole::Status);
@@ -337,12 +349,12 @@ pub fn build(
         .justify(gtk::Justification::Center)
         .build();
     let retry_button = gtk::Button::builder()
-        .label("Try again")
+        .label(t!("common-try-again"))
         .css_classes(["suggested-action"])
         .halign(gtk::Align::Center)
         .build();
     let set_aside_button = gtk::Button::builder()
-        .label("Set aside and sign in again")
+        .label(t!("auth-set-aside"))
         .halign(gtk::Align::Center)
         .build();
     set_aside_button.update_property(&[gtk::accessible::Property::Description(
@@ -414,7 +426,7 @@ pub fn build(
             let link = qr_link.text();
             if !link.is_empty() {
                 qr_link.clipboard().set_text(&link);
-                announcer.announce(Class::Info, "Sign-in link copied");
+                announcer.announce(Class::Info, &t!("auth-qr-copied"));
             }
         }
     ));
@@ -530,7 +542,7 @@ pub fn build(
                 let result = session.resend_authentication_code().await;
                 button.set_sensitive(true);
                 match result {
-                    Ok(()) => announcer.announce(Class::Info, "A new code was requested"),
+                    Ok(()) => announcer.announce(Class::Info, &t!("auth-code-resent")),
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
                     }
@@ -640,7 +652,7 @@ pub fn build(
                 let result = session.resend_authentication_code().await;
                 button.set_sensitive(true);
                 match result {
-                    Ok(()) => announcer.announce(Class::Info, "A new email code was requested"),
+                    Ok(()) => announcer.announce(Class::Info, &t!("auth-email-code-resent")),
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
                     }
@@ -1003,9 +1015,13 @@ pub fn build(
             AuthState::WaitCode(info) => {
                 let via = &info.via;
                 let text = if info.length > 0 {
-                    format!("Enter the {}-digit code sent via {via}", info.length)
+                    t!(
+                        "auth-code-heading-length",
+                        length = info.length,
+                        via = via.as_str()
+                    )
                 } else {
-                    format!("Enter the code sent via {via}")
+                    t!("auth-code-heading-via", via = via.as_str())
                 };
                 code_heading.set_label(&text);
                 code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
@@ -1018,16 +1034,20 @@ pub fn build(
                 recovery_pattern,
             } => {
                 if hint.is_empty() {
-                    password_heading.set_label("Enter your two-step verification password");
+                    password_heading.set_label(&t!("auth-password-heading"));
                 } else {
-                    password_heading.set_label(&format!("Enter your password (hint: {hint})"));
+                    password_heading
+                        .set_label(&t!("auth-password-heading-hint", hint = hint.as_str()));
                 }
                 forgot_password_button.set_visible(*has_recovery_email_address);
                 if recovery_step.get() == 1 {
                     let text = if recovery_pattern.is_empty() {
-                        "Enter the recovery code".to_owned()
+                        t!("auth-recovery-code-heading")
                     } else {
-                        format!("Enter the recovery code sent to {recovery_pattern}")
+                        t!(
+                            "auth-recovery-code-heading-pattern",
+                            pattern = recovery_pattern.as_str()
+                        )
                     };
                     recovery_heading.set_label(&text);
                     stack_for_watch.set_visible_child_name("recovery-code");
@@ -1054,9 +1074,7 @@ pub fn build(
                     }
                     Err(_) => {
                         *qr_code.borrow_mut() = None;
-                        qr_page.error.set_label(
-                            "The QR code could not be drawn. Copy the sign-in link instead.",
-                        );
+                        qr_page.error.set_label(&t!("auth-qr-not-drawn"));
                     }
                 }
                 let first_show = stack_for_watch.visible_child_name().as_deref() != Some("qr");
@@ -1073,12 +1091,19 @@ pub fn build(
                 pattern, length, ..
             } => {
                 let text = match (*length > 0, pattern.is_empty()) {
-                    (true, false) => {
-                        format!("Enter the {length}-digit code sent to {pattern}")
+                    (true, false) => t!(
+                        "auth-email-code-heading-length-pattern",
+                        length = *length,
+                        pattern = pattern.as_str()
+                    ),
+                    (true, true) => t!("auth-email-code-heading-length", length = *length),
+                    (false, false) => {
+                        t!(
+                            "auth-email-code-heading-pattern",
+                            pattern = pattern.as_str()
+                        )
                     }
-                    (true, true) => format!("Enter the {length}-digit email code"),
-                    (false, false) => format!("Enter the code sent to {pattern}"),
-                    (false, true) => "Enter the email code".to_owned(),
+                    (false, true) => t!("auth-email-code-heading"),
                 };
                 email_code_heading.set_label(&text);
                 email_code_entry.update_property(&[gtk::accessible::Property::Label(&text)]);
@@ -1086,7 +1111,7 @@ pub fn build(
                 focus_watch();
             }
             AuthState::Unknown(name) => {
-                wait_label_watch.set_label(&format!("Unsupported authorization step: {name}"));
+                wait_label_watch.set_label(&t!("auth-unsupported-step", name = name.as_str()));
                 stack_for_watch.set_visible_child_name("wait");
             }
             // A refused database keeps its own page: TDLib stays here
@@ -1097,7 +1122,7 @@ pub fn build(
             | AuthState::LoggingOut
             | AuthState::Closing
             | AuthState::Closed => {
-                wait_label_watch.set_label("Connecting to Telegram…");
+                wait_label_watch.set_label(&t!("auth-connecting"));
                 stack_for_watch.set_visible_child_name("wait");
             }
             AuthState::Ready => {
@@ -1233,7 +1258,7 @@ pub fn build(
         .build();
     button.update_property(&[
         gtk::accessible::Property::Label(&cancel.label),
-        gtk::accessible::Property::Description("Escape does the same"),
+        gtk::accessible::Property::Description(&t!("auth-cancel-description")),
     ]);
     button.connect_clicked({
         let run = Rc::clone(&cancel.run);

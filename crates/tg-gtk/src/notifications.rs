@@ -16,6 +16,7 @@ use tg_core::types::{
     ChatKind, NotificationGroupKind, NotificationItem, NotificationKey, NotificationPayload,
 };
 use tg_core::Session;
+use tg_i18n::t;
 
 const MAX_NOTIFICATION_AGE_SECONDS: i64 = 60 * 60;
 
@@ -267,25 +268,22 @@ fn desktop_id(account_id: u32, key: NotificationKey) -> String {
 fn notification_text(session: &Session, item: &NotificationItem) -> (String, String) {
     match &item.payload {
         NotificationPayload::Call => {
-            return ("Telegram call".to_owned(), "Incoming call".to_owned());
+            return (
+                t!("notifications-call-title"),
+                t!("notifications-call-body"),
+            );
         }
         NotificationPayload::SecretChat => {
-            return (
-                "Telegram".to_owned(),
-                "You have a new secret message".to_owned(),
-            );
+            return ("Telegram".to_owned(), t!("notifications-secret-message"));
         }
         _ if item.group_kind == NotificationGroupKind::SecretChat => {
-            return (
-                "Telegram".to_owned(),
-                "You have a new secret message".to_owned(),
-            );
+            return ("Telegram".to_owned(), t!("notifications-secret-message"));
         }
         _ => {}
     }
     let chat = session.store.chat(item.chat_id);
     if !item.permits_preview(chat.as_ref().map(|chat| &chat.kind)) {
-        return ("Telegram".to_owned(), "You have a new message".to_owned());
+        return ("Telegram".to_owned(), t!("notifications-new-message"));
     }
 
     let title = chat
@@ -304,7 +302,7 @@ fn notification_text(session: &Session, item: &NotificationItem) -> (String, Str
             summary,
             ..
         } => (sender_name.clone(), summary.clone()),
-        _ => (String::new(), "You have a new message".to_owned()),
+        _ => (String::new(), t!("notifications-new-message")),
     };
     let names_sender = chat.as_ref().is_some_and(|chat| {
         matches!(
@@ -313,7 +311,11 @@ fn notification_text(session: &Session, item: &NotificationItem) -> (String, Str
         )
     });
     let body = if names_sender && !sender.trim().is_empty() {
-        format!("{}: {summary}", sender.trim())
+        t!(
+            "notifications-sender-body",
+            name = sender.trim(),
+            text = summary.as_str()
+        )
     } else {
         summary
     };

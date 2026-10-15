@@ -11,5 +11,9 @@ if ! command -v xvfb-run >/dev/null 2>&1; then
     exit 2
 fi
 
-exec xvfb-run -a dbus-run-session -- \
-    python3 scripts/check_atspi.py target/debug/lingram
+# English first (every name asserted), then Turkish (the same tree, nothing
+# a real builder names left in English).
+exec xvfb-run -a dbus-run-session -- sh -c '
+    python3 scripts/check_atspi.py target/debug/lingram &&
+    LINGRAM_LANGUAGE=tr python3 scripts/check_atspi.py target/debug/lingram
+'

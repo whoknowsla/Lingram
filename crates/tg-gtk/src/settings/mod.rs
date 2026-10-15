@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::Session;
+use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::focus;
@@ -146,10 +147,8 @@ pub fn build(
         .css_classes(["boxed-list"])
         .build();
     list.update_property(&[
-        gtk::accessible::Property::Label("Settings categories"),
-        gtk::accessible::Property::Description(
-            "Up and Down move between categories, Enter opens one, Escape goes back",
-        ),
+        gtk::accessible::Property::Label(&t!("settings-categories-label")),
+        gtk::accessible::Property::Description(&t!("settings-categories-description")),
     ]);
     // Left and Right otherwise reach the navigation split view behind the
     // tab and look like the row was activated.
@@ -172,9 +171,10 @@ pub fn build(
         .child(&clamped(&list_column))
         .vexpand(true)
         .build();
+    let settings_title = t!("settings-title");
     let root_page = adw::NavigationPage::builder()
-        .child(&page_shell(&scroller, "Settings"))
-        .title("Settings")
+        .child(&page_shell(&scroller, &settings_title))
+        .title(settings_title.as_str())
         .tag("categories")
         .build();
     view.add(&root_page);
@@ -228,7 +228,9 @@ pub fn build(
                 navigation.announcer.announce(Class::Info, &title);
             } else if was_inside {
                 focus::focus_list(&navigation.list);
-                navigation.announcer.announce(Class::Info, "Settings");
+                navigation
+                    .announcer
+                    .announce(Class::Info, &t!("settings-title"));
             }
         });
     }
@@ -356,8 +358,12 @@ impl Category {
             .child(&content)
             .build();
         row.update_property(&[
-            gtk::accessible::Property::Label(&format!("{}. {}", self.title, self.subtitle)),
-            gtk::accessible::Property::Description("Enter opens this category"),
+            gtk::accessible::Property::Label(&t!(
+                "settings-category-row",
+                title = self.title.as_str(),
+                subtitle = self.subtitle.as_str()
+            )),
+            gtk::accessible::Property::Description(&t!("settings-category-row-description")),
         ]);
         row
     }
@@ -558,17 +564,19 @@ impl DynamicRows {
 /// never accepted.
 pub(crate) fn run(
     ctx: &Rc<Ctx>,
-    success: &'static str,
+    success: String,
     task: impl std::future::Future<Output = tg_core::TdResult<()>> + 'static,
 ) {
     let ctx = Rc::clone(ctx);
     glib::spawn_future_local(async move {
         match task.await {
-            Ok(()) => ctx.announcer.announce(Class::Info, success),
+            Ok(()) => ctx.announcer.announce(Class::Info, &success),
             Err(e) => {
                 tracing::warn!(error = %e, "settings write failed");
-                ctx.announcer
-                    .announce(Class::Urgent, &format!("That did not work: {e}"));
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("common-error-detail", error = e.to_string()),
+                );
             }
         }
     });
@@ -586,7 +594,7 @@ pub(crate) fn run_and_reload(
     ctx: &Rc<Ctx>,
     category: &Category,
     landing: Option<gtk::Widget>,
-    success: &'static str,
+    success: String,
     task: impl std::future::Future<Output = tg_core::TdResult<()>> + 'static,
 ) {
     let ctx = Rc::clone(ctx);
@@ -597,13 +605,15 @@ pub(crate) fn run_and_reload(
                 if let Some(landing) = landing {
                     landing.grab_focus();
                 }
-                ctx.announcer.announce(Class::Info, success);
+                ctx.announcer.announce(Class::Info, &success);
                 category.loader()();
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings write failed");
-                ctx.announcer
-                    .announce(Class::Urgent, &format!("That did not work: {e}"));
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("common-error-detail", error = e.to_string()),
+                );
             }
         }
     });
@@ -627,7 +637,7 @@ pub(crate) async fn confirm_in(
     action: &str,
 ) -> bool {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
-    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("cancel", &t!("common-cancel"));
     dialog.add_response("go", action);
     dialog.set_response_appearance("go", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));
@@ -668,18 +678,20 @@ pub(crate) fn categories_fixture() -> gtk::ListBox {
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
         .build();
-    list.update_property(&[gtk::accessible::Property::Label("Settings categories")]);
+    list.update_property(&[gtk::accessible::Property::Label(&t!(
+        "settings-categories-label"
+    ))]);
     for row in [
         category(
             "account",
-            "Account",
-            "Your name, username, bio and phone number",
+            &t!("settings-account-title"),
+            &t!("settings-account-subtitle"),
         )
         .with_icon(&["avatar-default-symbolic"], 5),
         category(
             "appearance",
-            "Appearance",
-            "Theme, message text size, and where conversations open",
+            &t!("settings-appearance-title"),
+            &t!("settings-appearance-subtitle"),
         )
         .with_icon(
             &[
