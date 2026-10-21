@@ -2154,9 +2154,13 @@ file log verbosity 1, stderr not redirected).
     call window itself and, through the shell (`app::install_call_keys`), on
     the main window and split view's conversation window — the latter had no
     call keys at all before, so Ctrl+Shift+M and Ctrl+Shift+C now work there
-    too. The shell asks *every* account's coordinator in account order,
-    because a call rings on the account it was made to, not the one on
-    screen. The key is announced ("Accepting call", "Call declined")
+    too. The shell asks *every* account's coordinators — the private call's,
+    then the video chat's — in account order, because a call rings on the
+    account it was made to, not the one on screen. A video chat answers the
+    shell's Mute and Return to the call as well
+    (`group_calls::Coordinator::handle_shell_key`); until it did, the
+    video-chat window's Escape promised a way back that only a private call
+    kept, and Mute from the main window was silence. The key is announced ("Accepting call", "Call declined")
     wherever it is pressed: from another window, the call window's status
     line changing is not something the user can hear. Accepting also moves
     the call window's focus from the button being hidden to Mute, or focus
@@ -2462,7 +2466,11 @@ a control that already existed at one point and was bypassed at a sibling.
      (Mute, Answer) is then taken first. On the same widget GTK would run
      the newest controller first and stop at the first that handles the key
      (`gtk_widget_run_controllers`), so in split view a start-call key
-     sharing Mute's chord took it from an active call.
+     sharing Mute's chord took it from an active call. Show chats, Show
+     settings and both search keys are bound the same way; the search keys
+     had been on the conversation window itself, with the same fault, and
+     the tab keys had not been heard in split view's conversation window at
+     all.
 
      The submenu slides in over the menu, GTK's default. Nested popover
      submenus (`GTK_POPOVER_MENU_NESTED`) close the whole menu when the

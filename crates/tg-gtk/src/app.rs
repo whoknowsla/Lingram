@@ -326,10 +326,11 @@ fn install_account_actions(shell: &Rc<Shell>) {
     shell.window.add_action(&add);
 }
 
-/// The private-call keys — answer, decline, mute, back to the call — in one
-/// of Lingram's own windows.
+/// The call keys — answer, decline, mute, back to the call — in one of
+/// Lingram's own windows: a private call's all four, a video chat's mute and
+/// back to the call.
 ///
-/// Asked of every account's coordinator, not only the one on screen: a call
+/// Asked of every account's coordinators, not only the one on screen: a call
 /// rings on the account it was made to, and the user answers it from
 /// wherever they are. Captured at the window, so a ringing call's
 /// Ctrl+Shift+A is seen before the conversation's Attach below it.
@@ -347,17 +348,23 @@ fn install_call_keys(shell: &Rc<Shell>, window: &impl IsA<gtk::Widget>) {
         // Collected first, so nothing a call does runs with the surfaces
         // borrowed; in account order, so two accounts in calls at once
         // resolve the same way every time.
-        let mut coordinators: Vec<(u32, Rc<calls::Coordinator>)> = shell
-            .views
-            .borrow()
-            .iter()
-            .map(|(id, view)| (*id, Rc::clone(&view.call_coordinator)))
-            .collect();
-        coordinators.sort_by_key(|(id, _)| *id);
-        if coordinators
-            .iter()
-            .any(|(_, coordinator)| coordinator.handle_shell_key(&chord))
-        {
+        let mut coordinators: Vec<(u32, Rc<calls::Coordinator>, Rc<group_calls::Coordinator>)> =
+            shell
+                .views
+                .borrow()
+                .iter()
+                .map(|(id, view)| {
+                    (
+                        *id,
+                        Rc::clone(&view.call_coordinator),
+                        Rc::clone(&view.group_call_coordinator),
+                    )
+                })
+                .collect();
+        coordinators.sort_by_key(|(id, ..)| *id);
+        if coordinators.iter().any(|(_, private, group)| {
+            private.handle_shell_key(&chord) || group.handle_shell_key(&chord)
+        }) {
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
@@ -1246,24 +1253,26 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     outer.add_named(&tabbed, Some("main"));
     outer.insert_action_group("nav", Some(&navigation_actions));
 
+    // Bound on both hosts, like Search below: in split view the conversation
+    // is a window of its own, and the tabs it reaches are in the shell window.
+    // On the conversation widget rather than that window, so a call key
+    // sharing the chord is still taken first (`install_call_keys`).
     {
-        let controller = gtk::EventControllerKey::new();
-        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let conversation_root = chat_view.root.clone();
         let tabs = tabs.clone();
         let announcer_for_tabs = announcer.clone();
         let settings_list = settings_view.list();
         let chats_list = chats.list.clone();
+        let main_window = window.clone();
         let prefs = prefs.clone();
-        controller.connect_key_pressed(move |controller, key, _, state| {
-            let Some(chord) = crate::keymap::chord_of(controller, key, state) else {
-                return glib::Propagation::Proceed;
-            };
+        let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
             let tabs_keys = [Command::ShowChats, Command::ShowSettings];
-            let (name, spoken) = match prefs.keymap().command_among(&chord, &tabs_keys) {
+            let (name, spoken) = match prefs.keymap().command_among(chord, &tabs_keys) {
                 Some(Command::ShowChats) => ("chats", t!("app-tab-chats")),
                 Some(Command::ShowSettings) => ("settings", t!("app-tab-settings")),
                 _ => return glib::Propagation::Proceed,
             };
+            main_window.present();
             tabs.set_visible_child_name(name);
             announcer_for_tabs.announce(Class::Urgent, &spoken);
             // A tab is only useful once focus is inside it; the settings list
@@ -1275,7 +1284,18 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
             glib::Propagation::Stop
         });
-        outer.add_controller(controller);
+        for widget in [outer.clone().upcast::<gtk::Widget>(), conversation_root] {
+            let controller = gtk::EventControllerKey::new();
+            controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let handle = Rc::clone(&handle);
+            controller.connect_key_pressed(move |controller, key, _, state| {
+                match crate::keymap::chord_of(controller, key, state) {
+                    Some(chord) => handle(&chord),
+                    None => glib::Propagation::Proceed,
+                }
+            });
+            widget.add_controller(controller);
+        }
     }
 
     // -- Focus order -------------------------------------------------------
@@ -1628,8 +1648,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     //
     // Bound on both hosts: in split view the conversation is a window of its
     // own, and a controller on the shell surface never sees a key pressed
-    // there.
+    // there. On the conversation widget rather than that window, so a call
+    // key sharing the chord is still taken first (`install_call_keys`).
     {
+        let conversation_root = chat_view.root.clone();
         let entry = search.entry.clone();
         let chat_view = Rc::clone(&chat_view);
         let main_window = window.clone();
@@ -1650,10 +1672,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
             glib::Propagation::Proceed
         });
-        for widget in [
-            outer.clone().upcast::<gtk::Widget>(),
-            conversation_window.clone().upcast(),
-        ] {
+        for widget in [outer.clone().upcast::<gtk::Widget>(), conversation_root] {
             let controller = gtk::EventControllerKey::new();
             controller.set_propagation_phase(gtk::PropagationPhase::Capture);
             let handle = Rc::clone(&handle);

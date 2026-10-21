@@ -23,7 +23,7 @@ use adw::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::group_call::{self, MuteShortcut, ParticipantAction, SelfMuteState, VideoChatEntry};
 use tg_core::settings::DevicePreference;
-use tg_core::shortcuts::Command;
+use tg_core::shortcuts::{Chord, Command};
 use tg_core::types::{Chat, ChatId, GroupCallId, GroupCallParticipant, MessageSender};
 use tg_core::Session;
 use tg_i18n::t;
@@ -193,6 +193,32 @@ impl Coordinator {
     /// Whether this coordinator is holding a video chat right now.
     pub fn is_busy(&self) -> bool {
         self.inner.active.borrow().is_some()
+    }
+
+    /// The video chat's keys outside its own window: mute from any window,
+    /// and Return to the call window — the same two a private call answers
+    /// there (`calls::Coordinator::handle_shell_key`). Returns whether the key
+    /// was taken.
+    ///
+    /// The shell asks this from the main window and from split view's
+    /// conversation window, for every account. Without it, the video chat's
+    /// Escape would promise a way back that only a private call kept.
+    pub fn handle_shell_key(self: &Rc<Self>, chord: &Chord) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        let keymap = self.inner.prefs.keymap();
+        if keymap.matches(Command::MuteMicrophone, chord) {
+            self.toggle_mute();
+            return true;
+        }
+        if keymap.matches(Command::ReturnToCall, chord) {
+            if let Some(window) = self.inner.window.borrow().as_ref() {
+                window.window.present();
+                return true;
+            }
+        }
+        false
     }
 
     /// Reports the start and end of a video chat, running once immediately —
