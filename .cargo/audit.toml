@@ -1,0 +1,21 @@
+# cargo audit configuration. Read by `cargo audit` locally and in
+# .github/workflows/audit.yml, which runs it with --deny warnings.
+#
+# Only informational advisories with no fix available belong here, each with
+# the reason and the condition for taking it out again. A vulnerability is
+# never ignored: it is fixed in Cargo.lock.
+
+[advisories]
+ignore = [
+    # zvariant, zbus_names and zvariant_derive are unmaintained as separate
+    # crates since 2026-10-16: they were folded into zbus 6.0.0
+    # (https://github.com/z-galaxy/zbus/issues/2043). They reach Lingram only
+    # through zbus 5, which oo7 — the platform secret store behind the
+    # database key (tg-core/src/keystore.rs) — and its ashpd depend on. No
+    # oo7 release is on zbus 6 yet: not 0.6.0, not 0.7.0-beta, not its git
+    # main (checked 2026-10-21). Informational only; no code changed.
+    # Remove all three once an oo7 release on zbus 6 is adopted.
+    "RUSTSEC-2026-0370", # zvariant
+    "RUSTSEC-2026-0371", # zbus_names
+    "RUSTSEC-2026-0372", # zvariant_derive
+]

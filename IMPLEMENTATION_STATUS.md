@@ -2043,7 +2043,12 @@ file log verbosity 1, stderr not redirected).
     saved on `main`, and that job compiles the whole crate tree before the
     cache is saved, so one compromised build script could rewrite the
     `libtdjson.so` that ships in the tarball. `cargo audit --deny warnings`
-    gates the release and runs weekly against an unchanged lockfile.
+    gates the release and runs weekly against an unchanged lockfile. Its
+    only exceptions are in `.cargo/audit.toml`, each informational, with no
+    fix available, a reason and a condition for removal; a vulnerability is
+    fixed in `Cargo.lock`, never ignored. The first (2026-10-21, owner's
+    decision): zbus 5's zvariant, zbus_names and zvariant_derive,
+    unmaintained since zbus 6 absorbed them, until an oo7 release on zbus 6.
 
 91. **Nothing sent before `setTdlibParameters` may be awaited before it.**
     Until the parameters arrive TDLib answers only a few test requests;
