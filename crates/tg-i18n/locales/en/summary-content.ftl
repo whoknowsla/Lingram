@@ -54,7 +54,7 @@ content-reaction-chosen = { $emoji }: { $count ->
     [one] { $count } reaction
    *[other] { $count } reactions
 }, you reacted
-content-emoji-people = Emoji & People
+content-emoji-people = Smileys and people
 content-emoji-nature = Animals and nature
 content-emoji-food = Food and drink
 content-emoji-activity = Activity
@@ -111,21 +111,46 @@ content-media-music = Music
 content-media-voice-and-video = Voice and video messages
 content-media-files = Files
 content-media-links = Links
-# The same kinds as they stand inside the sentences below, after a number.
-content-media-kind-photos-and-videos = photos and videos
-content-media-kind-photos = photos
-content-media-kind-videos = videos
-content-media-kind-gifs = gifs
-content-media-kind-music = music
-content-media-kind-voice-and-video = voice and video messages
-content-media-kind-files = files
-content-media-kind-links = links
-# { $kind } is one of the content-media-kind messages above.
+# The same kinds as they stand inside the sentences below, after the number
+# $count (0 when there are none).
+content-media-kind-photos-and-videos = { $count ->
+    [one] photo or video
+   *[other] photos and videos
+}
+content-media-kind-photos = { $count ->
+    [one] photo
+   *[other] photos
+}
+content-media-kind-videos = { $count ->
+    [one] video
+   *[other] videos
+}
+content-media-kind-gifs = { $count ->
+    [one] gif
+   *[other] gifs
+}
+content-media-kind-music = { $count ->
+    [one] music file
+   *[other] music files
+}
+content-media-kind-voice-and-video = { $count ->
+    [one] voice or video message
+   *[other] voice and video messages
+}
+content-media-kind-files = { $count ->
+    [one] file
+   *[other] files
+}
+content-media-kind-links = { $count ->
+    [one] link
+   *[other] links
+}
+# { $kind } is one of the content-media-kind messages above, for no items.
 content-media-none = No { $kind } in this chat
-# Part of the list is loaded: { $shown } of { $total } items of { $kind }.
+# Part of the list is loaded: { $shown } of { $total } items of { $kind },
+# which agrees with { $total }.
 content-media-partial = { $shown } of { $total } { $kind }
-# The list holds a single item of { $kind }.
-content-media-single = 1 of the { $kind }
+# The whole list is loaded; { $kind } agrees with { $shown }.
 content-media-all = { $shown } { $kind }
 
 ## Members

@@ -10,7 +10,7 @@ chat-create-status-channel-ready = Ready to create the channel.
 chat-create-description = Description
 chat-create-description-help = Optional. Shown to anyone who opens the chat's information.
 chat-create-auto-delete = Auto-delete messages
-chat-create-auto-delete-help = How long after sending a message is deleted for everyone.
+chat-create-auto-delete-help = Messages are deleted for everyone this long after they are sent.
 chat-create-choose-members = Choose members…
 # The button that opens the member picker; it says how many are chosen.
 chat-create-members-chosen = { $count ->
@@ -47,7 +47,7 @@ chat-edit-slow-mode = Slow mode
 chat-edit-slow-mode-help = How long a member must wait between messages. Administrators are not affected.
 chat-edit-anti-spam = Aggressive anti-spam
 chat-edit-anti-spam-help = Lets Telegram delete more suspected spam automatically. It sometimes deletes ordinary messages, which Recent actions then lets you report.
-chat-edit-sign-messages = Sign Messages
+chat-edit-sign-messages = Sign messages
 chat-edit-sign-messages-help = Adds the name of the administrator who posted to each message.
 chat-edit-show-author = Show the author's profile
 chat-edit-show-author-help = Links each signature to the administrator's profile.
@@ -71,10 +71,19 @@ chat-edit-link-check-failed = The link could not be checked: { $error }
 chat-edit-link-not-checked = The link has not been checked yet.
 chat-edit-name-empty = Enter a name for this chat.
 chat-edit-saving = Saving…
-# Part of the changes were saved. { $saved } is the sentence saying how many
-# ("2 changes saved"); { $error } is the server's reason the next one failed.
-chat-edit-partial = { $saved }. The rest could not be saved: { $error }
-chat-edit-partial-stale = { $saved }. The rest could not be saved: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
+# A change failed after { $count } others were saved, which may be none;
+# { $error } is the server's reason it failed.
+chat-edit-partial = { $count ->
+    [0] Nothing was saved: { $error }
+    [one] { $count } change was saved, but the rest could not be: { $error }
+   *[other] { $count } changes were saved, but the rest could not be: { $error }
+}
+# The same, when the chat's settings could not be read again afterwards.
+chat-edit-partial-stale = { $count ->
+    [0] Nothing was saved: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
+    [one] { $count } change was saved, but the rest could not be: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
+   *[other] { $count } changes were saved, but the rest could not be: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
+}
 chat-edit-invite-failed = The invite link could not be created: { $error }
 chat-edit-no-invite = This chat has no invite link
 chat-edit-invite-copied = Invite link copied

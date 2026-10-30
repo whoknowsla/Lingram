@@ -186,6 +186,7 @@ payment-review-provider-unknown = Payment is processed by the payment provider.
 payment-review-trust = Only continue if you trust the seller.
 payment-pay-amount = Pay { $amount }
 payment-submitting = Submitting payment
+# $error is the reason Telegram gave for refusing the payment, as it gave it.
 payment-failed = Payment failed: { $error }
 payment-successful = Payment successful
 payment-not-completed = The payment was not completed

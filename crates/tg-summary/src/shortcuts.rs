@@ -87,6 +87,33 @@ pub fn chord_visible(chord: &Chord) -> String {
 
 /// A GDK key name as a person would say it.
 fn key_spoken(key: &str) -> String {
+    if let Some(name) = key_name(key) {
+        return name;
+    }
+    // Anything else is printed on the key as GDK names it: a letter or digit
+    // (shown in capitals, as on the keycap), F1 to F24, or a rarer key. A
+    // character GDK has no name for comes as its code point, which is said
+    // as the character itself.
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) => letter.to_uppercase().collect(),
+        _ => match unnamed_character(key) {
+            Some(letter) => letter.to_uppercase().collect(),
+            None => key.replace('_', " "),
+        },
+    }
+}
+
+/// The character behind GDK's name for a key that types one but has no
+/// keysym name of its own: `gdk_keyval_name` gives those as `U+0259`.
+fn unnamed_character(key: &str) -> Option<char> {
+    let code = u32::from_str_radix(key.strip_prefix("U+")?, 16).ok()?;
+    char::from_u32(code).filter(|letter| !letter.is_control())
+}
+
+/// The name of a key that has one in the language in force, or `None` for
+/// a key that is said as it is printed.
+fn key_name(key: &str) -> Option<String> {
     let named = match key {
         "Return" => t!("shortcuts-key-enter"),
         "Page_Up" => t!("shortcuts-key-page-up"),
@@ -99,6 +126,16 @@ fn key_spoken(key: &str) -> String {
         "Up" => t!("shortcuts-key-up"),
         "Down" => t!("shortcuts-key-down"),
         "Print" => t!("shortcuts-key-print"),
+        // No shortcut is ever put on these (`shortcuts::accepts`), but the
+        // keypad folds onto some of them, and a chord is named here whatever
+        // key it holds.
+        "space" => t!("shortcuts-key-space"),
+        "Tab" => t!("shortcuts-key-tab"),
+        "Insert" => t!("shortcuts-key-insert"),
+        "BackSpace" => t!("shortcuts-key-backspace"),
+        "Escape" => t!("shortcuts-key-escape"),
+        "Menu" => t!("shortcuts-key-menu"),
+        "Pause" => t!("shortcuts-key-pause"),
         "comma" => t!("shortcuts-key-comma"),
         "period" => t!("shortcuts-key-period"),
         "slash" => t!("shortcuts-key-slash"),
@@ -153,18 +190,9 @@ fn key_spoken(key: &str) -> String {
         "aring" => "Å".to_owned(),
         "ae" => "Æ".to_owned(),
         "oslash" => "Ø".to_owned(),
-        _ => String::new(),
+        _ => return None,
     };
-    if !named.is_empty() {
-        return named;
-    }
-    // Anything else is printed on the key as GDK names it: a letter or digit
-    // (shown in capitals, as on the keycap), F1 to F24, or a rarer key.
-    let mut chars = key.chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), None) => letter.to_uppercase().collect(),
-        _ => key.replace('_', " "),
-    }
+    Some(named)
 }
 
 /// The chord a command has, said, or `None` when it has none.
@@ -505,6 +533,34 @@ mod tests {
         assert_eq!(chord_spoken(&chord("<Control>KP_Add")), "Control Plus");
     }
 
+    /// Every key the chord normalises to is said by its name, never by
+    /// GDK's spelling of it, and in the language in force.
+    #[test]
+    fn keys_gdk_spells_its_own_way_are_named() {
+        assert_eq!(chord_spoken(&chord("<Control>KP_Space")), "Control Space");
+        assert_eq!(chord_spoken(&chord("<Control>KP_Insert")), "Control Insert");
+        assert_eq!(chord_spoken(&chord("<Shift>ISO_Left_Tab")), "Shift Tab");
+        assert_eq!(
+            chord_spoken(&chord("<Control>BackSpace")),
+            "Control Backspace"
+        );
+        assert_eq!(chord_spoken(&chord("<Alt>Escape")), "Alt Escape");
+        assert_eq!(chord_spoken(&chord("<Control>Menu")), "Control Menu");
+        assert_eq!(chord_visible(&chord("<Control>Pause")), "Ctrl+Pause");
+        // A character with no keysym name is said as the character.
+        assert_eq!(chord_spoken(&chord("<Alt>U+0259")), "Alt Ə");
+        assert_eq!(chord_spoken(&chord("<Alt>U+0007")), "Alt U+0007");
+        assert_eq!(
+            chord_spoken(&chord("<Control>Scroll_Lock")),
+            "Control Scroll Lock"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(chord_spoken(&chord("<Control>KP_Space")), "Kontrol Boşluk");
+            assert_eq!(chord_spoken(&chord("<Alt>Escape")), "Alt Esc");
+            assert_eq!(chord_spoken(&chord("<Control>Menu")), "Kontrol Menü");
+        });
+    }
+
     #[test]
     fn a_row_names_the_default_only_when_it_differs() {
         let defaults = Keymap::default();
@@ -549,6 +605,10 @@ mod tests {
         );
         let taking = shortcut_held(&keymap, Command::Reply, &chord("<Control>k"));
         assert!(taking.contains("shortcut for Search chats now"), "{taking}");
+        assert!(
+            taking.contains("which will be left without one"),
+            "{taking}"
+        );
         let sharing = shortcut_held(&keymap, Command::MuteMicrophone, &chord("<Control>k"));
         assert!(
             sharing.contains("Outside calls it stays the shortcut for Search chats"),
@@ -601,6 +661,18 @@ mod tests {
         );
         assert_eq!(video_chat_button_description(&changed), "");
         assert!(!call_refusal(CallRefusal::VideoChatHasNoCamera, &changed).contains("Alt"));
+    }
+
+    #[test]
+    fn taking_a_key_from_several_commands_is_said_in_the_plural() {
+        assert_eq!(
+            t!(
+                "shortcuts-held-takes",
+                commands = join_labels(&[Command::Reply, Command::Edit]),
+                count = 2
+            ),
+            "It is the shortcut for Reply and Edit now, which will all be left without one."
+        );
     }
 
     #[test]
@@ -679,8 +751,8 @@ mod tests {
         assert_eq!(
             history_key_description(&defaults),
             "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
-             channel post's comments, Space selects — or plays and pauses a voice message, \
-             Shift with Left and Right change the playback speed, Delete deletes, Control C \
+             channel post's comments, Space selects — or plays and pauses a voice message; \
+             Shift with Left or Right changes the playback speed, Delete deletes, Control C \
              copies, Control S saves media, Control R records a voice message, F5 retries a \
              failed send, Control Enter opens selectable message text, Enter opens media, a \
              poll, comments, or the quoted message, Control End jumps to the newest. The Menu \

@@ -232,7 +232,9 @@ core-poll-closed = This poll is closed
 core-poll-not-sent = Send the poll before voting
 core-poll-scheduled = Voting opens after the poll is sent
 core-poll-country = Voting is unavailable in your country
-core-poll-membership = Join the group before voting
+# TDLib's pollVoteRestrictionReasonMembershipRequired: the poll's chat, a group
+# or a channel, must have been joined at least a day ago.
+core-poll-membership = Only those who have been members of the chat for at least a day can vote
 core-poll-unavailable = Voting is unavailable
 
 ## Service messages. Each follows the name of whoever did it:

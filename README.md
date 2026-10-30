@@ -179,7 +179,7 @@ Tab from that focused message opens a separate Reactions list, where Up/Down
 reads each emoji, its count, and whether you reacted.
 
 The composer has an **Emoji picker** button immediately after **Attach**.
-Its eight categories follow Unigram: Emoji & People, Animals and nature, Food
+Its eight categories follow Unigram: Smileys and people, Animals and nature, Food
 and drink, Activity, Travel and places, Objects, Symbols, and Flags. Up/Down
 reads the current category as one bounded list, Enter inserts the focused
 emoji at the message caret, Ctrl+Shift+E opens the picker, Ctrl+Left/Right

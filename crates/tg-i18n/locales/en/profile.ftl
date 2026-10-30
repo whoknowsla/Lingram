@@ -127,7 +127,11 @@ report-reasons-page = { $count ->
     [one] { $name }, { $count } reason
    *[other] { $name }, { $count } reasons
 }
-report-comment-too-long = The comment is { $over } characters over the { $max } allowed.
+# $over is how many characters the comment has beyond the $max allowed.
+report-comment-too-long = { $over ->
+    [one] The comment is { $over } character over the { $max } allowed.
+   *[other] The comment is { $over } characters over the { $max } allowed.
+}
 # Said when the page changes: { $heading } is the dialog's heading (the
 # reason chosen so far), { $page } what the page asks for.
 report-page = { $heading }: { $page }

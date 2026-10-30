@@ -572,19 +572,21 @@ pub fn media_filter_label(filter: MediaFilter) -> String {
     }
 }
 
-/// The same kind as it stands inside a sentence, after a number: its own
-/// message rather than the label lowercased, which no language but English
-/// could rely on.
-fn media_kind_in_sentence(filter: MediaFilter) -> String {
+/// The same kind as it stands inside a sentence, after the number `count`:
+/// its own message rather than the label lowercased, which no language but
+/// English could rely on, and in the form that number takes.
+fn media_kind_in_sentence(filter: MediaFilter, count: i64) -> String {
     match filter {
-        MediaFilter::PhotoAndVideo => t!("content-media-kind-photos-and-videos"),
-        MediaFilter::Photo => t!("content-media-kind-photos"),
-        MediaFilter::Video => t!("content-media-kind-videos"),
-        MediaFilter::Animation => t!("content-media-kind-gifs"),
-        MediaFilter::Audio => t!("content-media-kind-music"),
-        MediaFilter::VoiceAndVideoNote => t!("content-media-kind-voice-and-video"),
-        MediaFilter::Document => t!("content-media-kind-files"),
-        MediaFilter::Url => t!("content-media-kind-links"),
+        MediaFilter::PhotoAndVideo => t!("content-media-kind-photos-and-videos", count = count),
+        MediaFilter::Photo => t!("content-media-kind-photos", count = count),
+        MediaFilter::Video => t!("content-media-kind-videos", count = count),
+        MediaFilter::Animation => t!("content-media-kind-gifs", count = count),
+        MediaFilter::Audio => t!("content-media-kind-music", count = count),
+        MediaFilter::VoiceAndVideoNote => {
+            t!("content-media-kind-voice-and-video", count = count)
+        }
+        MediaFilter::Document => t!("content-media-kind-files", count = count),
+        MediaFilter::Url => t!("content-media-kind-links", count = count),
     }
 }
 
@@ -594,8 +596,8 @@ fn media_kind_in_sentence(filter: MediaFilter) -> String {
 /// focus; it has to name the kind as well as the number, because the kind is
 /// what the user just changed.
 pub fn media_result_summary(filter: MediaFilter, shown: usize, total: i64) -> String {
-    let kind = media_kind_in_sentence(filter);
     if shown == 0 {
+        let kind = media_kind_in_sentence(filter, 0);
         return t!("content-media-none", kind = kind);
     }
     if total > shown as i64 {
@@ -603,12 +605,14 @@ pub fn media_result_summary(filter: MediaFilter, shown: usize, total: i64) -> St
             "content-media-partial",
             shown = shown,
             total = total,
-            kind = kind
+            kind = media_kind_in_sentence(filter, total)
         )
-    } else if shown == 1 {
-        t!("content-media-single", kind = kind)
     } else {
-        t!("content-media-all", shown = shown, kind = kind)
+        t!(
+            "content-media-all",
+            shown = shown,
+            kind = media_kind_in_sentence(filter, shown as i64)
+        )
     }
 }
 
@@ -3274,7 +3278,7 @@ mod tests {
     #[test]
     fn emoji_categories_match_unigrams_eight_named_groups() {
         assert_eq!(EMOJI_CATEGORIES.len(), 8);
-        assert_eq!(EMOJI_CATEGORIES[0].name(), "Emoji & People");
+        assert_eq!(EMOJI_CATEGORIES[0].name(), "Smileys and people");
         assert_eq!(EMOJI_CATEGORIES[7].name(), "Flags");
         assert!(EMOJI_CATEGORIES
             .iter()
@@ -3753,8 +3757,21 @@ mod tests {
         );
         assert_eq!(
             media_result_summary(MediaFilter::Audio, 0, 0),
-            "No music in this chat"
+            "No music files in this chat"
         );
+        // A list of one says so, not "1 of the photos".
+        assert_eq!(media_result_summary(MediaFilter::Photo, 1, 1), "1 photo");
+        assert_eq!(
+            media_result_summary(MediaFilter::VoiceAndVideoNote, 1, 0),
+            "1 voice or video message"
+        );
+        assert_eq!(
+            media_result_summary(MediaFilter::Video, 1, 7),
+            "1 of 7 videos"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(media_result_summary(MediaFilter::Photo, 1, 1), "1 fotoğraf");
+        });
     }
 
     #[test]
@@ -5874,14 +5891,26 @@ mod admin_turkish_tests {
             topic_list_summary(3, 10, false, true),
             "3 of 10 topics. This is as far as the list goes"
         );
+        // Each action names what it acted on: the sender, or the messages.
         assert_eq!(
             delete_extras_announcement(true, true, true),
-            "Also their other messages deleted, removed from the group and reported as spam"
+            "Also deleted their other messages, removed them from the group and reported the \
+             selected ones as spam"
         );
         assert_eq!(
             delete_extras_announcement(false, true, true),
-            "Also removed from the group and reported as spam"
+            "Also removed them from the group and reported the selected messages as spam"
         );
+        assert_eq!(
+            delete_extras_announcement(true, true, false),
+            "Also deleted their other messages and removed them from the group"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                delete_extras_announcement(false, false, true),
+                "Ayrıca seçilen mesajlar spam olarak şikâyet edildi"
+            );
+        });
     }
 
     #[test]

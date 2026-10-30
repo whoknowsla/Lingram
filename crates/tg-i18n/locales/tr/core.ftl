@@ -203,7 +203,7 @@ core-poll-closed = Bu anket kapandı
 core-poll-not-sent = Oy vermeden önce anketi gönderin
 core-poll-scheduled = Oylama, anket gönderildikten sonra açılır
 core-poll-country = Oylama ülkenizde kullanılamıyor
-core-poll-membership = Oy vermeden önce gruba katılın
+core-poll-membership = Yalnızca en az bir gündür sohbetin üyesi olanlar oy verebilir
 core-poll-unavailable = Oylama kullanılamıyor
 
 ## Hizmet mesajları; işi yapanın adından sonra gelir: "Ramazan gruba katıldı".

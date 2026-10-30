@@ -40,6 +40,13 @@ fn messages(code: &str, files: &[(&str, &str)]) -> Messages {
             match entry {
                 ast::Entry::Message(message) => {
                     let id = message.id.name.to_owned();
+                    // `tg_i18n::message` formats a message's value and
+                    // nothing else, so an attribute would never be shown,
+                    // and nothing here would check the variables it reads.
+                    assert!(
+                        message.attributes.is_empty(),
+                        "{code}/{name}: {id} has attributes, which Lingram never reads"
+                    );
                     let mut found = Parsed {
                         variables: BTreeSet::new(),
                         references: BTreeSet::new(),
@@ -111,22 +118,45 @@ fn walk_inline(inline: &ast::InlineExpression<&str>, found: &mut Parsed) {
             found.references.insert(id.name.to_owned());
         }
         ast::InlineExpression::FunctionReference { arguments, .. } => {
-            for argument in &arguments.positional {
-                walk_inline(argument, found);
-            }
-            for named in &arguments.named {
-                walk_inline(&named.value, found);
-            }
+            walk_arguments(arguments, found)
         }
+        // A term's own variables are the named arguments it is given, which
+        // Fluent only accepts as literals; but its positional arguments are
+        // resolved against the caller's variables like a function's are.
+        ast::InlineExpression::TermReference {
+            arguments: Some(arguments),
+            ..
+        } => walk_arguments(arguments, found),
         ast::InlineExpression::Placeable { expression } => walk_expression(expression, found),
-        _ => {}
+        ast::InlineExpression::TermReference {
+            arguments: None, ..
+        }
+        | ast::InlineExpression::StringLiteral { .. }
+        | ast::InlineExpression::NumberLiteral { .. } => {}
     }
+}
+
+fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed) {
+    for argument in &arguments.positional {
+        walk_inline(argument, found);
+    }
+    for named in &arguments.named {
+        walk_inline(&named.value, found);
+    }
+}
+
+/// English, which every other language is checked against. `sources()`
+/// lists it first; this says so rather than trusting it.
+fn english<'a>(catalogs: &'a [(&'static str, Messages)]) -> &'a Messages {
+    let (code, english) = &catalogs[0];
+    assert_eq!(*code, "en", "the first catalog must be English");
+    english
 }
 
 #[test]
 fn every_language_translates_every_english_message() {
     let catalogs = catalogs();
-    let (_, english) = &catalogs[0];
+    let english = english(&catalogs);
     for (code, messages) in &catalogs[1..] {
         let missing: Vec<&String> = english
             .keys()
@@ -191,19 +221,36 @@ struct Call {
     args: BTreeSet<String>,
 }
 
+/// Every `.rs` file in a `src` directory of a workspace crate: the code that
+/// ships. Tests, benches and examples are left out, and so is this file.
 fn workspace_sources() -> Vec<PathBuf> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    sources_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+/// The `.rs` files below `crates` that lie in a `src` directory.
+fn sources_under(crates: &Path) -> Vec<PathBuf> {
+    let crates = crates.to_path_buf();
     let mut found = Vec::new();
-    let mut stack = vec![crates];
+    let mut stack = vec![crates.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
+            let entry = entry.unwrap();
+            let path = entry.path();
             let name = path.file_name().unwrap().to_string_lossy();
-            if path.is_dir() {
+            // The entry's own type, not its target's: a link back up the
+            // tree would otherwise be walked for ever.
+            if entry.file_type().unwrap().is_dir() {
                 if name != "target" && !name.starts_with('.') {
                     stack.push(path);
                 }
-            } else if name.ends_with(".rs") && path.components().any(|c| c.as_os_str() == "src") {
+                continue;
+            }
+            // Only the part of the path below `crates/` decides: a checkout
+            // under `~/src/` would otherwise make every file a source file.
+            let in_src = path
+                .strip_prefix(&crates)
+                .is_ok_and(|below| below.components().any(|c| c.as_os_str() == "src"));
+            if name.ends_with(".rs") && in_src {
                 found.push(path);
             }
         }
@@ -212,20 +259,117 @@ fn workspace_sources() -> Vec<PathBuf> {
     found
 }
 
-/// Every `t!(…)` in `text`, comment lines aside.
-fn calls_in(path: &Path, text: &str) -> Vec<Call> {
-    // Blank out line comments so documentation examples are not calls.
-    let code: String = text
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("//") {
-                ""
-            } else {
-                line
+/// `text` with every comment, and the inside of every string and character
+/// literal, overwritten with spaces. Byte offsets and line breaks stay where
+/// they were, so a position in the mask is the same position in `text`;
+/// what is left is code, where a `t!(` really is a call.
+fn mask(text: &str) -> Vec<u8> {
+    let source = text.as_bytes();
+    let mut out = source.to_vec();
+    let blank = |out: &mut [u8], range: std::ops::Range<usize>| {
+        for byte in &mut out[range] {
+            if *byte != b'\n' {
+                *byte = b' ';
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        }
+    };
+    let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with(b"//") {
+            let end = rest
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(source.len(), |n| i + n);
+            blank(&mut out, i..end);
+            i = end;
+        } else if rest.starts_with(b"/*") {
+            // Block comments nest in Rust.
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < source.len() {
+                if source[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if source[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            blank(&mut out, i..j);
+            i = j;
+        } else if (i == 0 || !ident(source[i - 1]))
+            && [b"r\"".as_slice(), b"r#", b"br\"", b"br#", b"cr\"", b"cr#"]
+                .iter()
+                .any(|opening| rest.starts_with(opening))
+        {
+            // A raw string (plain, byte or C): no escapes, closed by a quote
+            // and as many hashes as opened it.
+            let open = i + rest.iter().position(|&byte| byte == b'r').unwrap() + 1;
+            let hashes = source[open..]
+                .iter()
+                .take_while(|&&byte| byte == b'#')
+                .count();
+            let quote = open + hashes;
+            if source.get(quote) != Some(&b'"') {
+                // `r#ident`, a raw identifier.
+                i = quote;
+                continue;
+            }
+            let mut closing = vec![b'"'];
+            closing.extend(std::iter::repeat_n(b'#', hashes));
+            let end = source[quote + 1..]
+                .windows(closing.len())
+                .position(|window| window == closing.as_slice())
+                .map_or(source.len(), |n| quote + 1 + n);
+            blank(&mut out, quote + 1..end);
+            i = end + closing.len();
+        } else if rest[0] == b'"' {
+            // An ordinary or byte string: `b` is left as it is.
+            let mut j = i + 1;
+            while j < source.len() && source[j] != b'"' {
+                j += if source[j] == b'\\' { 2 } else { 1 };
+            }
+            blank(&mut out, i + 1..j.min(source.len()));
+            i = j + 1;
+        } else if rest[0] == b'\'' {
+            // A character literal, or a lifetime or label, which has no
+            // closing quote: `'a'` and `'\n'` are characters, `'a` is not.
+            let close = if rest.get(1) == Some(&b'\\') {
+                // The escaped character itself may be a quote: `'\''`.
+                rest.iter()
+                    .skip(3)
+                    .position(|&byte| byte == b'\'')
+                    .map(|n| n + 3)
+            } else {
+                let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                (rest.get(1 + width) == Some(&b'\'')).then_some(1 + width)
+            };
+            match close {
+                Some(close) => {
+                    blank(&mut out, i + 1..i + close);
+                    i += close + 1;
+                }
+                None => i += 1,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Every `t!(…)` in `text`: calls in code, never in comments, documentation
+/// or strings.
+fn calls_in(path: &Path, text: &str) -> Vec<Call> {
+    let masked = mask(text);
+    let code = String::from_utf8(masked).expect("masking keeps the text UTF-8");
     let bytes = code.as_bytes();
     let mut calls = Vec::new();
     let mut from = 0;
@@ -240,43 +384,34 @@ fn calls_in(path: &Path, text: &str) -> Vec<Call> {
         }
         let line = code[..start].matches('\n').count() + 1;
         let at = format!("{}:{line}", path.display());
-        let rest = code[start + 3..].trim_start();
-        let Some(rest) = rest.strip_prefix('"') else {
-            panic!("{at}: t! takes a literal identifier");
-        };
-        let close = rest.find('"').unwrap();
-        let id = rest[..close].to_owned();
-        let args = arguments(&rest[close + 1..]);
+        let after = start + 3;
+        let open = after + (code[after..].len() - code[after..].trim_start().len());
+        match bytes.get(open) {
+            Some(b'"') => {}
+            // A macro passing on its own `$id`: the calls to that macro
+            // carry the literals.
+            Some(b'$') => continue,
+            _ => panic!("{at}: t! takes a literal identifier"),
+        }
+        // The mask keeps the quotes and blanks what is between them, so the
+        // closing quote is found in the mask and the identifier read from
+        // the original text.
+        let close = open + 1 + code[open + 1..].find('"').unwrap();
+        let id = text[open + 1..close].to_owned();
+        let args = arguments(&code[close + 1..]);
         calls.push(Call { at, id, args });
     }
     calls
 }
 
 /// The `name = value` pairs after the identifier, up to the closing paren.
+/// `rest` is masked: no bracket or comma inside a literal or comment is
+/// left to miscount.
 fn arguments(rest: &str) -> BTreeSet<String> {
     let mut depth = 0usize;
     let mut segments = vec![String::new()];
-    let mut chars = rest.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            segments.last_mut().unwrap().push(c);
-            match c {
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        segments.last_mut().unwrap().push(escaped);
-                    }
-                }
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
+    for c in rest.chars() {
         match c {
-            '"' => {
-                in_string = true;
-                segments.last_mut().unwrap().push(c);
-            }
             '(' | '[' | '{' => {
                 depth += 1;
                 segments.last_mut().unwrap().push(c);
@@ -339,8 +474,7 @@ fn every_call_names_an_english_message_and_gives_its_variables() {
 fn every_english_message_is_used() {
     let used: BTreeSet<String> = all_calls().into_iter().map(|call| call.id).collect();
     let catalogs = catalogs();
-    let unused: Vec<&String> = catalogs[0]
-        .1
+    let unused: Vec<&String> = english(&catalogs)
         .keys()
         .filter(|id| !used.contains(*id) && !INTERNAL.contains(&id.as_str()))
         .collect();
@@ -361,4 +495,78 @@ fn the_scanner_reads_names_and_skips_comments() {
         })
         .collect();
     assert_eq!(found, [("one", vec![]), ("two", vec!["count", "name"])]);
+}
+
+/// Where the checkout lives does not decide what is source: under a
+/// directory called `src` a test file is still a test file. A link back up
+/// the tree is not followed.
+#[cfg(unix)]
+#[test]
+fn only_crate_sources_are_scanned_wherever_the_checkout_is() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scan/src/checkout");
+    let _ = std::fs::remove_dir_all(&root);
+    let crates = root.join("crates");
+    for dir in ["a/src/nested", "a/tests", "a/benches", "a/examples"] {
+        std::fs::create_dir_all(crates.join(dir)).unwrap();
+    }
+    for file in [
+        "a/src/lib.rs",
+        "a/src/nested/mod.rs",
+        "a/tests/t.rs",
+        "a/benches/b.rs",
+        "a/examples/e.rs",
+        "a/build.rs",
+    ] {
+        std::fs::write(crates.join(file), "").unwrap();
+    }
+    std::os::unix::fs::symlink("..", crates.join("a/src/up")).unwrap();
+    let found: Vec<PathBuf> = sources_under(&crates)
+        .into_iter()
+        .map(|path| path.strip_prefix(&crates).unwrap().to_path_buf())
+        .collect();
+    assert_eq!(
+        found,
+        [
+            PathBuf::from("a/src/lib.rs"),
+            PathBuf::from("a/src/nested/mod.rs")
+        ]
+    );
+}
+
+/// A `t!(` that is not code is not a call: one in a comment or a string
+/// would hide an unused message, and one in a character literal or a
+/// string argument would cut the argument list short.
+#[test]
+fn the_scanner_finds_calls_only_in_code() {
+    let text = r####"let a = t!("one"); // t!("trailing-comment")
+/* t!("block") /* nested t!("nested") */ still t!("comment") */
+/** t!("block-doc") */
+let s = "t!(\"in-a-string\")";
+let r = r#"t!("in-a-raw-string")"#;
+let b = br"t!("; let e = cr#"t!("in-a-c-string")"#;
+let c = t!("two", sep = '"', open = '(', quote = '\'', next = 'ş');
+let d = t!("three", text = "a \" ( b", count = n);
+macro_rules! forward { ($id:literal) => { t!($id) }; }
+fn f<'a>(x: &'a str) -> String { t!("four", name = x) }
+"####;
+    let calls = calls_in(Path::new("x.rs"), text);
+    let found: Vec<(&str, Vec<&str>, &str)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.id.as_str(),
+                call.args.iter().map(String::as_str).collect(),
+                call.at.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("one", vec![], "x.rs:1"),
+            ("two", vec!["next", "open", "quote", "sep"], "x.rs:7"),
+            ("three", vec!["count", "text"], "x.rs:8"),
+            ("four", vec!["name"], "x.rs:10"),
+        ]
+    );
 }

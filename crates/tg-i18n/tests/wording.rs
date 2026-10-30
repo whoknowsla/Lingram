@@ -1,0 +1,65 @@
+//! Sentences whose words depend on a number they are given. The catalog
+//! tests prove each one formats; these prove the form agrees with the
+//! number, which is what a listener hears first when it does not.
+
+use tg_i18n::{t, with_language};
+
+#[test]
+fn one_result_is_singular() {
+    assert_eq!(
+        t!("search-messages-shown-of-total", shown = 1, total = 1),
+        "1 of 1 result"
+    );
+    assert_eq!(
+        t!("search-messages-shown-of-total", shown = 20, total = 135),
+        "20 of 135 results"
+    );
+    with_language("tr", || {
+        assert_eq!(
+            t!("search-messages-shown-of-total", shown = 1, total = 1),
+            "1 sonuçtan 1 tanesi"
+        );
+    });
+}
+
+#[test]
+fn one_character_over_is_singular() {
+    assert_eq!(
+        t!("report-comment-too-long", over = 1, max = 512),
+        "The comment is 1 character over the 512 allowed."
+    );
+    assert_eq!(
+        t!("report-comment-too-long", over = 30, max = 512),
+        "The comment is 30 characters over the 512 allowed."
+    );
+}
+
+/// A save that failed at its first write saved nothing, and says so rather
+/// than "Nothing was changed. The rest could not be saved".
+#[test]
+fn a_partial_save_counts_what_was_saved() {
+    assert_eq!(
+        t!("chat-edit-partial", count = 0, error = "USERNAME_OCCUPIED"),
+        "Nothing was saved: USERNAME_OCCUPIED"
+    );
+    assert_eq!(
+        t!("chat-edit-partial", count = 1, error = "FLOOD_WAIT"),
+        "1 change was saved, but the rest could not be: FLOOD_WAIT"
+    );
+    assert_eq!(
+        t!("chat-edit-partial", count = 3, error = "FLOOD_WAIT"),
+        "3 changes were saved, but the rest could not be: FLOOD_WAIT"
+    );
+    assert!(t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT")
+        .starts_with("Nothing was saved: TIMEOUT. The chat's current settings"));
+    with_language("tr", || {
+        assert_eq!(
+            t!("chat-edit-partial", count = 0, error = "TIMEOUT"),
+            "Hiçbir değişiklik kaydedilemedi: TIMEOUT"
+        );
+        assert_eq!(
+            t!("chat-edit-partial", count = 2, error = "TIMEOUT"),
+            "2 değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: TIMEOUT"
+        );
+    });
+}

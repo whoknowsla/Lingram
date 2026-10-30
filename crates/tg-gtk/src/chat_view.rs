@@ -7314,8 +7314,8 @@ mod tests {
 
     #[test]
     fn the_message_box_names_its_send_key() {
-        assert!(composer_key_description(true, false).starts_with("Enter sends, Shift+Enter"));
-        assert!(composer_key_description(false, true).starts_with("Ctrl+Enter sends a comment"));
+        assert!(composer_key_description(true, false).starts_with("Enter sends, Shift Enter"));
+        assert!(composer_key_description(false, true).starts_with("Control Enter sends a comment"));
         tg_i18n::with_language("tr", || {
             assert!(composer_key_description(true, false).starts_with("Enter gönderir"));
             assert!(composer_key_description(false, true).ends_with("Esc kanal gönderisine döner"));

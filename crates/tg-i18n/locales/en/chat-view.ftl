@@ -114,10 +114,10 @@ chat-view-composer = Message
 chat-view-composer-comment = Comment
 # The key help of the message box, for each choice of the send key, and in
 # a channel post's comments.
-chat-view-composer-keys-enter = Enter sends, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-ctrl-enter = Ctrl+Enter sends, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-comment-enter = Enter sends a comment, Shift+Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
-chat-view-composer-keys-comment-ctrl-enter = Ctrl+Enter sends a comment, Enter inserts a line break, Shift+Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-composer-keys-enter = Enter sends, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-ctrl-enter = Control Enter sends, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-comment-enter = Enter sends a comment, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-composer-keys-comment-ctrl-enter = Control Enter sends a comment, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
 chat-view-record-button = Record voice message
 # The record button while recording: pressing it sends.
 chat-view-record-button-stop = Stop and send voice message
@@ -240,8 +240,8 @@ chat-view-delete-extra-ban-failed = they were not removed: { $error }
 chat-view-delete-extra-report-failed = the spam report was not sent: { $error }
 # Nothing the moderator added went through; $failures are the clauses above.
 chat-view-delete-extras-none = None of the extras went through: { $failures }
-# $done says what did happen ("Also removed from the group"), $failures what
-# did not (the sentences above, joined).
+# $done says what did happen ("Also removed them from the group"), $failures
+# what did not (the lower-case clauses above, joined with "; ").
 chat-view-delete-extras-partial = { $done }. But { $failures }
 
 ## Reactions
@@ -298,7 +298,7 @@ chat-view-link-open-failed = Could not open the link: { $error }
 
 message-text-title = Message text
 message-text-protected-description = Read only and protected: it cannot be selected or copied. Use the arrow keys to read, and Escape to close.
-message-text-description = Read only. Use the arrow keys to read, Shift with the arrow keys to select, Ctrl+A to select all, Ctrl+C to copy, and Escape to close.
+message-text-description = Read only. Use the arrow keys to read, Shift with the arrow keys to select, Control A to select all, Control C to copy, and Escape to close.
 
 ## The emoji picker
 
@@ -337,7 +337,10 @@ search-messages-results-description = Use Up and Down, then Enter to jump to a m
 search-messages-searching = Searching…
 search-messages-loading-more = Loading more results…
 # $shown results are listed of the $total Telegram found.
-search-messages-shown-of-total = { $shown } of { $total } results
+search-messages-shown-of-total = { $total ->
+    [one] { $shown } of { $total } result
+   *[other] { $shown } of { $total } results
+}
 search-messages-failed = Message search failed
 search-messages-failed-error = Message search failed: { $error }
 # The last row of the results.

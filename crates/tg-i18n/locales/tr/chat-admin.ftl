@@ -10,7 +10,7 @@ chat-create-status-channel-ready = Kanal oluşturulmaya hazır.
 chat-create-description = Açıklama
 chat-create-description-help = İsteğe bağlı. Sohbetin bilgilerini açan herkese gösterilir.
 chat-create-auto-delete = Mesajları otomatik sil
-chat-create-auto-delete-help = Gönderilen bir mesajın ne kadar süre sonra herkes için silineceği.
+chat-create-auto-delete-help = Mesajlar, gönderildikten bu kadar süre sonra herkes için silinir.
 chat-create-choose-members = Üye seç…
 chat-create-members-chosen = { $count ->
     [0] Üyeler: kimse seçilmedi
@@ -68,8 +68,14 @@ chat-edit-link-check-failed = Bağlantı kontrol edilemedi: { $error }
 chat-edit-link-not-checked = Bağlantı henüz kontrol edilmedi.
 chat-edit-name-empty = Bu sohbet için bir ad girin.
 chat-edit-saving = Kaydediliyor…
-chat-edit-partial = { $saved }. Geri kalanı kaydedilemedi: { $error }
-chat-edit-partial-stale = { $saved }. Geri kalanı kaydedilemedi: { $error }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
+chat-edit-partial = { $count ->
+    [0] Hiçbir değişiklik kaydedilemedi: { $error }
+   *[other] { $count } değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: { $error }
+}
+chat-edit-partial-stale = { $count ->
+    [0] Hiçbir değişiklik kaydedilemedi: { $error }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
+   *[other] { $count } değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: { $error }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
+}
 chat-edit-invite-failed = Davet bağlantısı oluşturulamadı: { $error }
 chat-edit-no-invite = Bu sohbetin davet bağlantısı yok
 chat-edit-invite-copied = Davet bağlantısı kopyalandı

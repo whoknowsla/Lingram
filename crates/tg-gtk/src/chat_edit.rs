@@ -915,11 +915,12 @@ impl Editor {
                     // the state is re-read from the server before Save is
                     // offered again.
                     let reloaded = editor.reload_state().await;
-                    let saved = tg_summary::chat_edit_saved_announcement(applied);
+                    // The count, not a sentence about it: the catalog
+                    // words the case where the first write failed.
                     let message = if reloaded {
-                        t!("chat-edit-partial", saved = saved, error = error)
+                        t!("chat-edit-partial", count = applied, error = error)
                     } else {
-                        t!("chat-edit-partial-stale", saved = saved, error = error)
+                        t!("chat-edit-partial-stale", count = applied, error = error)
                     };
                     editor.report(&message);
                     editor.saving.set(false);

@@ -98,7 +98,6 @@ content-media-kind-files = dosya
 content-media-kind-links = bağlantı
 content-media-none = Bu sohbette { $kind } yok
 content-media-partial = { $total } { $kind } içinden { $shown } tanesi
-content-media-single = 1 { $kind }
 content-media-all = { $shown } { $kind }
 
 ## Üyeler

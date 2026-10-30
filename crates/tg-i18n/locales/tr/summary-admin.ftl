@@ -238,11 +238,11 @@ admin-delete-extra-report = Telegram'a spam olarak şikâyet et
 
 admin-delete-extras-swept = Ayrıca diğer mesajları silindi
 admin-delete-extras-banned = Ayrıca gruptan çıkarıldı
-admin-delete-extras-reported = Ayrıca spam olarak şikâyet edildi
+admin-delete-extras-reported = Ayrıca seçilen mesajlar spam olarak şikâyet edildi
 admin-delete-extras-swept-banned = Ayrıca gruptan çıkarıldı ve diğer mesajları silindi
-admin-delete-extras-swept-reported = Ayrıca diğer mesajları silindi ve spam olarak şikâyet edildi
-admin-delete-extras-banned-reported = Ayrıca gruptan çıkarıldı ve spam olarak şikâyet edildi
-admin-delete-extras-all = Ayrıca gruptan çıkarıldı, diğer mesajları silindi ve spam olarak şikâyet edildi
+admin-delete-extras-swept-reported = Ayrıca diğer mesajları silindi, seçilen mesajlar da spam olarak şikâyet edildi
+admin-delete-extras-banned-reported = Ayrıca gruptan çıkarıldı, seçilen mesajlar da spam olarak şikâyet edildi
+admin-delete-extras-all = Ayrıca gruptan çıkarıldı, diğer mesajları silindi, seçilen mesajlar da spam olarak şikâyet edildi
 
 ## Forum konuları.
 

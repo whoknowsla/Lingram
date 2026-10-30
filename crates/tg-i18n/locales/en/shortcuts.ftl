@@ -68,6 +68,13 @@ shortcuts-key-right = Right
 shortcuts-key-up = Up
 shortcuts-key-down = Down
 shortcuts-key-print = Print Screen
+shortcuts-key-space = Space
+shortcuts-key-tab = Tab
+shortcuts-key-insert = Insert
+shortcuts-key-backspace = Backspace
+shortcuts-key-escape = Escape
+shortcuts-key-menu = Menu
+shortcuts-key-pause = Pause
 shortcuts-key-comma = Comma
 shortcuts-key-period = Period
 shortcuts-key-slash = Slash
@@ -141,7 +148,10 @@ shortcuts-capture-prompt-modified = Waiting for a new shortcut for { $command }.
 # shortcuts-held-confirm.
 shortcuts-held = { $chord }.
 # $commands hold this key now and will lose it; $count is how many.
-shortcuts-held-takes = It is the shortcut for { $commands } now, which will be left without one.
+shortcuts-held-takes = { $count ->
+        [one] It is the shortcut for { $commands } now, which will be left without one.
+       *[other] It is the shortcut for { $commands } now, which will all be left without one.
+    }
 # A call command is being given a key an everyday command keeps outside calls.
 shortcuts-held-shared-outside-calls = Outside calls it stays the shortcut for { $commands }.
 # An everyday command is being given a key a call command uses during calls.
@@ -173,7 +183,7 @@ shortcuts-history-reply = { $chord } replies
 shortcuts-history-edit = { $chord } edits
 shortcuts-history-forward = { $chord } forwards
 shortcuts-history-open-comments = { $chord } opens a channel post's comments
-shortcuts-history-space = Space selects — or plays and pauses a voice message, Shift with Left and Right change the playback speed
+shortcuts-history-space = Space selects — or plays and pauses a voice message; Shift with Left or Right changes the playback speed
 shortcuts-history-delete = { $chord } deletes
 shortcuts-history-copy-text = { $chord } copies
 shortcuts-history-save-file = { $chord } saves media

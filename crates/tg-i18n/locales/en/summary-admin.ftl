@@ -154,12 +154,15 @@ admin-event-member-subscription-extended = { $subject }'s subscription was exten
 
 # { $title } is the chat's new name.
 admin-event-title-changed = { $actor } changed the title to { $title }
-# { $value } is the new description, as written.
+# The bare -changed is for a change whose old and new text are both
+# unknown, and has no { $value }; -set and -changed-to are given it, the new
+# description as written.
 admin-event-description-changed = { $actor } changed the description
 admin-event-description-set = { $actor } set the description to { $value }
 admin-event-description-removed = { $actor } removed the description
 admin-event-description-changed-to = { $actor } changed the description to { $value }
-# The chat's public link (its username); { $value } is the new one.
+# The chat's public link (its username), in the same three cases: only -set
+# and -changed-to are given { $value }, the new one.
 admin-event-link-changed = { $actor } changed the link
 admin-event-link-set = { $actor } set the link to { $value }
 admin-event-link-removed = { $actor } removed the link
@@ -242,14 +245,15 @@ admin-delete-extra-ban-many = Remove { $count } senders from the group
 admin-delete-extra-report = Report as spam to Telegram
 
 # Said after the delete, naming the moderator actions that succeeded besides
-# deleting the selected messages. "Their" is the sender, or senders.
-admin-delete-extras-swept = Also their other messages deleted
-admin-delete-extras-banned = Also removed from the group
-admin-delete-extras-reported = Also reported as spam
-admin-delete-extras-swept-banned = Also their other messages deleted and removed from the group
-admin-delete-extras-swept-reported = Also their other messages deleted and reported as spam
-admin-delete-extras-banned-reported = Also removed from the group and reported as spam
-admin-delete-extras-all = Also their other messages deleted, removed from the group and reported as spam
+# deleting the selected messages. "Their" and "them" are the sender, or
+# senders; what is reported as spam is the selected messages.
+admin-delete-extras-swept = Also deleted their other messages
+admin-delete-extras-banned = Also removed them from the group
+admin-delete-extras-reported = Also reported the selected messages as spam
+admin-delete-extras-swept-banned = Also deleted their other messages and removed them from the group
+admin-delete-extras-swept-reported = Also deleted their other messages and reported the selected ones as spam
+admin-delete-extras-banned-reported = Also removed them from the group and reported the selected messages as spam
+admin-delete-extras-all = Also deleted their other messages, removed them from the group and reported the selected ones as spam
 
 ## Forum topics.
 

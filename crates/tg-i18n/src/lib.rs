@@ -77,7 +77,12 @@ static CATALOGS: LazyLock<Vec<Catalog>> = LazyLock::new(|| {
 });
 
 fn load(code: &'static str, files: &[(&str, &str)]) -> Catalog {
-    let id: LanguageIdentifier = code.parse().unwrap_or_default();
+    // `build.rs` admits only bare language codes, which always parse. A
+    // code that did not would quietly get the root locale's plural and
+    // number rules, so it is a build mistake, not something to run with.
+    let id: LanguageIdentifier = code
+        .parse()
+        .unwrap_or_else(|error| panic!("catalog code {code:?} is not a language: {error}"));
     let mut bundle = FluentBundle::new_concurrent(vec![id]);
     // Fluent wraps every placeable in Unicode isolation marks by default.
     // They are invisible on screen but not to everything that reads the
@@ -149,8 +154,15 @@ pub fn current() -> &'static str {
 /// Runs `f` with `code` in force on this thread only, then restores what was
 /// there before. For tests, and for anything that must show a sentence in a
 /// language other than the running one.
+///
+/// A code that does not ship is a mistake in the caller: a debug build
+/// stops on it, because a test that misspelt its language would otherwise
+/// check the English sentences and pass. A release build reads English, as
+/// [`set_language`] leaves it.
 pub fn with_language<R>(code: &str, f: impl FnOnce() -> R) -> R {
-    let index = index_of(code).unwrap_or(0);
+    let index = index_of(code);
+    debug_assert!(index.is_some(), "with_language: no catalog for {code:?}");
+    let index = index.unwrap_or(0);
     let previous = OVERRIDE.with(|cell| cell.replace(Some(index)));
     struct Restore(Option<usize>);
     impl Drop for Restore {
@@ -188,7 +200,10 @@ pub fn languages() -> Vec<Language> {
 /// `g_get_language_names` lists them), then English.
 ///
 /// A system name matches on its language alone: `tr_TR.UTF-8`, `tr_CY` and
-/// `tr` all choose Turkish; `C` and `POSIX` match nothing.
+/// `tr` all choose Turkish; `C` and `POSIX` match nothing. That is enough
+/// because every catalog is named by a bare language code, which `build.rs`
+/// enforces: a regional catalog (`pt-BR`) would first need matching here
+/// that tries the region before the language.
 pub fn resolve<'a>(
     chosen: Option<&str>,
     system: impl IntoIterator<Item = &'a str>,
@@ -216,7 +231,7 @@ pub fn supported(name: &str) -> Option<&'static str> {
 /// "1,5" in Turkish. At most `max_fraction` digits after the separator, and
 /// none of the trailing zeros.
 pub fn decimal(value: f64, max_fraction: usize) -> String {
-    let text = format!("{value:.max_fraction$}");
+    let text = without_negative_zero(format!("{value:.max_fraction$}"));
     let text = if text.contains('.') {
         text.trim_end_matches('0').trim_end_matches('.')
     } else {
@@ -236,7 +251,7 @@ pub fn decimal(value: f64, max_fraction: usize) -> String {
 /// A decimal number with exactly `digits` digits after the active language's
 /// separator: `fixed(1.0, 1)` is "1.0" in English, "1,0" in Turkish.
 pub fn fixed(value: f64, digits: usize) -> String {
-    let text = format!("{value:.digits$}");
+    let text = without_negative_zero(format!("{value:.digits$}"));
     match text.split_once('.') {
         Some((whole, fraction)) => {
             format!(
@@ -248,50 +263,65 @@ pub fn fixed(value: f64, digits: usize) -> String {
     }
 }
 
+/// Rust writes a small negative number that rounds to nothing as `-0.00`,
+/// which a screen reader says as "minus zero". No one means that number.
+fn without_negative_zero(text: String) -> String {
+    match text.strip_prefix('-') {
+        Some(magnitude) if magnitude.bytes().all(|byte| matches!(byte, b'0' | b'.')) => {
+            magnitude.to_owned()
+        }
+        _ => text,
+    }
+}
+
 /// The sentence `id` in the active language, falling back to English. Use
 /// [`t!`] rather than calling this directly.
 pub fn message(id: &str, args: Option<&FluentArgs>) -> String {
     let catalogs = &*CATALOGS;
     let active = active_index();
-    if let Some(text) = format(&catalogs[active], id, args) {
-        return text;
-    }
-    let english = &catalogs[0];
     if active != 0 {
+        if let Some(text) = format(&catalogs[active], id, args) {
+            return text;
+        }
         tracing::debug!(
             id,
             language = catalogs[active].code,
             "message falls back to English"
         );
-        if let Some(text) = format(english, id, args) {
-            return text;
-        }
     }
-    // Even an imperfect English sentence beats the identifier.
-    english
-        .bundle
-        .get_message(id)
-        .and_then(|message| message.value())
-        .map(|pattern| {
-            let mut errors = Vec::new();
-            english
-                .bundle
-                .format_pattern(pattern, args, &mut errors)
-                .into_owned()
-        })
-        .unwrap_or_else(|| {
+    match render(&catalogs[0], id, args) {
+        Some((text, errors)) if errors.is_empty() => text,
+        // Even an imperfect English sentence beats the identifier, but the
+        // call that produced it is wrong and has to be findable. The errors
+        // name the variables and messages involved, never their values.
+        Some((text, errors)) => {
+            tracing::warn!(id, ?errors, "message formatted with errors");
+            text
+        }
+        None => {
             tracing::warn!(id, "no such message in any catalog");
             id.to_owned()
-        })
+        }
+    }
 }
 
-/// One catalog's sentence, or `None` if it lacks the message or formatting
-/// it reported an error (a variable it expected was not given).
-fn format(catalog: &Catalog, id: &str, args: Option<&FluentArgs>) -> Option<String> {
+/// One catalog's sentence with whatever went wrong formatting it (a
+/// variable it expected was not given), or `None` if it lacks the message.
+fn render(
+    catalog: &Catalog,
+    id: &str,
+    args: Option<&FluentArgs>,
+) -> Option<(String, Vec<fluent_bundle::FluentError>)> {
     let pattern = catalog.bundle.get_message(id)?.value()?;
     let mut errors = Vec::new();
     let text = catalog.bundle.format_pattern(pattern, args, &mut errors);
-    errors.is_empty().then(|| text.into_owned())
+    Some((text.into_owned(), errors))
+}
+
+/// One catalog's sentence, or `None` if it lacks the message or could not
+/// format it cleanly.
+fn format(catalog: &Catalog, id: &str, args: Option<&FluentArgs>) -> Option<String> {
+    render(catalog, id, args).and_then(|(text, errors)| errors.is_empty().then_some(text))
 }
 
 /// Every catalog's code and source files, for the catalog tests.
@@ -405,5 +435,80 @@ mod tests {
     fn placeables_carry_no_isolation_marks() {
         let text = t!("common-error-detail", error = "boom");
         assert!(!text.contains(['\u{2068}', '\u{2069}']), "{text:?}");
+    }
+
+    #[test]
+    fn a_number_rounded_to_nothing_has_no_sign() {
+        assert_eq!(decimal(-0.001, 2), "0");
+        assert_eq!(decimal(-0.0, 1), "0");
+        assert_eq!(fixed(-0.01, 1), "0.0");
+        assert_eq!(fixed(-0.4, 0), "0");
+        with_language("tr", || assert_eq!(fixed(-0.01, 1), "0,0"));
+        // A number that is still negative after rounding keeps its sign.
+        assert_eq!(decimal(-1.5, 2), "-1.5");
+        assert_eq!(decimal(-0.006, 2), "-0.01");
+        assert_eq!(fixed(-0.06, 1), "-0.1");
+    }
+
+    /// Every shipped catalog is named by a bare language code, which is all
+    /// [`supported`] matches and what chooses the plural rules.
+    #[test]
+    fn every_catalog_is_a_bare_language() {
+        for (code, _) in SOURCES {
+            let id: LanguageIdentifier = code.parse().unwrap();
+            assert_eq!(id.language.as_str(), *code);
+            assert!(id.region.is_none() && id.script.is_none(), "{code}");
+            assert_eq!(supported(code), Some(*code));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "no catalog")]
+    fn reading_a_language_that_does_not_ship_is_a_mistake() {
+        with_language("xx", || ());
+    }
+
+    /// Counts the warnings logged while it is the thread's subscriber.
+    struct Warnings(std::sync::Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn warnings_while<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let result = tracing::subscriber::with_default(Warnings(std::sync::Arc::clone(&count)), f);
+        (result, count.load(Ordering::Relaxed))
+    }
+
+    /// A call that leaves out a variable still reads as much English as
+    /// there is, and says so in the log, in English as in any other
+    /// language.
+    #[test]
+    fn a_sentence_missing_a_variable_is_read_and_logged() {
+        let (text, warned) = warnings_while(|| message("common-error-detail", None));
+        assert!(text.starts_with("That did not work: "), "{text}");
+        assert_eq!(warned, 1);
+        let (text, warned) =
+            warnings_while(|| with_language("tr", || message("common-error-detail", None)));
+        assert!(text.starts_with("That did not work: "), "{text}");
+        assert_eq!(warned, 1);
+        let (_, warned) = warnings_while(|| t!("common-error-detail", error = "boom"));
+        assert_eq!(warned, 0);
     }
 }

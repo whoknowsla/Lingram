@@ -3,6 +3,10 @@ name = "tg-summary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+# Internal to Lingram: its build script lies outside the package and its
+# workspace dependencies have no published versions.
+publish = false
 build = "../../build-support/dev-rpath.rs"
 
 [dependencies]
