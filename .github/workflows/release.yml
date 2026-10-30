@@ -8,15 +8,26 @@
 #   audit    RustSec over Cargo.lock (audit.yml, called).
 #   build    runs the gates and the release build. Read-only token; the
 #            credentials exist only in the environment of the one step that
-#            bakes them in.
+#            bakes them in (see below for what runs there).
 #   publish  the only job with `contents: write`. It compiles nothing, runs
 #            no project code and sees no secret: it uploads what `build` made.
 #
 # Credentials: TELEGRAM_API_ID / TELEGRAM_API_HASH come from repository
 # secrets and are baked into the release binary at compile time by the config
-# module (crates/tg-core/src/config.rs). They are never echoed. No credential
-# is committed to the repository, so a build without these secrets produces a
-# binary that asks for an `.env` rather than one carrying somebody else's.
+# module (crates/tg-core/src/config.rs, `option_env!`). They are never echoed.
+# No credential is committed to the repository, and a release without them
+# would ask every user for API credentials of their own, so a missing secret
+# fails the build instead.
+#
+# Every process the baking step starts inherits the secrets, so the whole
+# release build runs first without them: no dependency's build script ever
+# sees them. The second, secret-carrying `cargo build` recompiles only the
+# crates whose `option_env!` reads changed — tg-core and the workspace crates
+# above it — so what still runs with the secrets in its environment is
+# rustc, the procedural macros those crates expand, and the linker.
+#
+# Every cargo command resolves with `--locked`: the binary is built from the
+# Cargo.lock the audit job checked, never from a fresh resolution.
 #
 # Every action is pinned to a full commit SHA with its version in a trailing
 # comment; Dependabot (.github/dependabot.yml) keeps the pins current. A tag
@@ -32,6 +43,12 @@ on:
 
 permissions: {}
 
+# One run per tag at a time. A re-run or re-pushed tag waits rather than
+# racing the first to `gh release create`, and is never cancelled halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   # Stock tdlib/td commit this release links against (see
   # third_party layout in README). Bump deliberately.
@@ -40,6 +57,7 @@ env:
 jobs:
   tdlib:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -55,10 +73,13 @@ jobs:
       # after compiling the whole crate tree in the same job — a build script
       # that rewrote libtdjson.so before the cache was saved would ship inside
       # the release tarball. Releases are rare; the build time is the price.
+      # The clone is of the pinned commit alone, not the whole history.
       - name: Build TDLib
         run: |
-          git clone https://github.com/tdlib/td.git third_party/td/src
-          git -C third_party/td/src checkout "$TD_COMMIT"
+          git init -q third_party/td/src
+          git -C third_party/td/src fetch -q --depth 1 \
+            https://github.com/tdlib/td.git "$TD_COMMIT"
+          git -C third_party/td/src checkout -q --detach FETCH_HEAD
           cmake -S third_party/td/src -B third_party/td/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build third_party/td/build --target tdjson
@@ -85,6 +106,7 @@ jobs:
   build:
     needs: [tdlib, audit]
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
     outputs:
@@ -121,16 +143,24 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      # Everything compiled once with no secret in any environment.
+      - name: Release build (no credentials)
+        run: cargo build --locked --release -p tg-gtk
 
       - name: Release build (credentials from secrets)
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: cargo build --release -p tg-gtk
+        run: |
+          set -eu
+          test -n "$TELEGRAM_API_ID" || { echo '::error::TELEGRAM_API_ID secret is missing'; exit 1; }
+          test -n "$TELEGRAM_API_HASH" || { echo '::error::TELEGRAM_API_HASH secret is missing'; exit 1; }
+          cargo build --locked --release -p tg-gtk
 
       # A shipped search path must not leave the installation directory
       # (invariant 99): anything beyond `$ORIGIN` is a directory some other
@@ -151,7 +181,12 @@ jobs:
           mkdir -p "$staging"
           cp target/release/lingram "$staging/"
           cp -P third_party/td/tdlib-install/lib/libtdjson.so* "$staging/"
-          cp README.md LICENSE "$staging/" 2>/dev/null || cp README.md "$staging/"
+          cp README.md "$staging/"
+          if [ -f LICENSE ]; then
+            cp LICENSE "$staging/"
+          else
+            echo '::warning::no LICENSE file in the repository; the tarball ships without one'
+          fi
           tar czf "$staging.tar.gz" "$staging"
           echo "artifact=$staging.tar.gz" >> "$GITHUB_OUTPUT"
 
@@ -165,6 +200,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write # create the release and attach the tarball
     steps:

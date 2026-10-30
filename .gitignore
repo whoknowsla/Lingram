@@ -1,5 +1,9 @@
 /target
-/.env
+# Credentials, in any directory and under any suffix; only the empty
+# template is tracked.
+.env
+.env.*
+!.env.example
 /third_party/
 *.log
 /sessions/

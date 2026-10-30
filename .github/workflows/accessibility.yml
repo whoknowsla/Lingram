@@ -8,6 +8,12 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same pull request supersedes the run still going for
+# the old one; runs on main are each kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -17,6 +23,10 @@ env:
 jobs:
   atspi:
     runs-on: ubuntu-24.04
+    # Covers a cache miss, which compiles TDLib from source before the
+    # workspace; a hung build or AT-SPI walk fails here instead of at six
+    # hours.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,18 +41,25 @@ jobs:
             python3-gi gir1.2-atspi-2.0 at-spi2-core dbus-x11 xvfb \
             gperf cmake ninja-build zlib1g-dev libssl-dev
 
+      # The key names everything the cached library depends on: the TDLib
+      # commit, the runner image whose glibc and libssl it was linked
+      # against (keep it equal to `runs-on`), the architecture, and the
+      # build configuration below — bump `release-1` when that changes.
       - name: Cache TDLib
         id: tdlib-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/td/tdlib-install
-          key: tdlib-${{ env.TD_COMMIT }}-${{ runner.os }}
+          key: tdlib-${{ env.TD_COMMIT }}-ubuntu-24.04-${{ runner.arch }}-release-1
 
+      # Only the pinned commit, not the project's whole history.
       - name: Build TDLib
         if: steps.tdlib-cache.outputs.cache-hit != 'true'
         run: |
-          git clone https://github.com/tdlib/td.git third_party/td/src
-          git -C third_party/td/src checkout "$TD_COMMIT"
+          git init -q third_party/td/src
+          git -C third_party/td/src fetch -q --depth 1 \
+            https://github.com/tdlib/td.git "$TD_COMMIT"
+          git -C third_party/td/src checkout -q --detach FETCH_HEAD
           cmake -S third_party/td/src -B third_party/td/build-ci -G Ninja \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build third_party/td/build-ci --target tdjson

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -48,14 +49,18 @@ def status_text(node) -> str:
 
 def walk(root):
     pending = [root]
-    seen = set()
+    # PyGObject hashes a wrapper by the address of its GObject, and a freed
+    # object's address can go to the next accessible libatspi creates — a
+    # node the walk would then skip, subtree and all, as already seen. So
+    # every visited node is kept alive until the walk ends.
+    seen = {}
     while pending:
         node = pending.pop()
         try:
             identity = hash(node)
             if identity in seen:
                 continue
-            seen.add(identity)
+            seen[identity] = node
             yield node
             pending.extend(children(node))
         except Exception:
@@ -101,13 +106,21 @@ def settle(root, timeout: float = 10.0) -> None:
     time.sleep(1.0)
     deadline = time.monotonic() + timeout
     previous = -1
+    expanded = []
     while time.monotonic() < deadline:
         nodes = list(walk(root))
-        expanded = any(state(node, Atspi.StateType.EXPANDED) for node in nodes)
+        expanded = [node for node in nodes if state(node, Atspi.StateType.EXPANDED)]
         if not expanded and len(nodes) == previous:
             return
         previous = len(nodes)
         time.sleep(0.25)
+    # Checking a tree still in motion is what this function exists to
+    # prevent; failing on it would blame whatever assertion came first.
+    still_expanded = [f"{node.get_name()!r} ({node.get_role_name()})" for node in expanded]
+    raise AssertionError(
+        f"the fixture's AT-SPI tree did not settle within {timeout:.0f} s: "
+        f"last walk {previous} nodes, still expanded: {still_expanded}"
+    )
 
 
 def state(node, value) -> bool:
@@ -366,7 +379,11 @@ def assert_tree(root) -> None:
         description = by_name[name][0].get_description() or ""
         if "Space" not in description or "Escape" not in description:
             raise AssertionError(f"{name} does not expose player shortcuts")
-    speed_controls = [node for node in nodes if node.get_role_name() == "combo box"]
+    # By name: the Language chooser is a combo box too, so any combo box at
+    # all would pass whatever role the speed control had.
+    speed_controls = [
+        node for node in by_name.get("Playback speed", []) if node.get_role_name() == "combo box"
+    ]
     if not speed_controls:
         raise AssertionError("media playback speed is not exposed as a combo box")
 
@@ -399,31 +416,37 @@ def main() -> int:
     env["GTK_A11Y"] = "atspi"
     env["LINGRAM_ATSPI_FIXTURE"] = "1"
     language = env.setdefault("LINGRAM_LANGUAGE", "en")
-    fixture = subprocess.Popen(
-        [str(binary)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    try:
-        Atspi.init()
-        fixture_root = find_fixture()
-        settle(fixture_root)
-        if language == "en":
-            assert_tree(fixture_root)
-        else:
-            assert_translated(fixture_root, language)
-        return 0
-    finally:
-        fixture.terminate()
+    # A file, not a pipe: nothing reads a pipe until the fixture exits, and a
+    # fixture that logs more than the pipe holds would block in the write,
+    # main loop and AT-SPI replies with it, while the walk waited on it.
+    with tempfile.TemporaryFile(mode="w+") as log:
+        fixture = subprocess.Popen(
+            [str(binary)],
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            env=env,
+        )
         try:
-            _, stderr = fixture.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            fixture.kill()
-            _, stderr = fixture.communicate()
-        if fixture.returncode not in (0, -15) and stderr:
-            print(stderr, file=sys.stderr)
+            Atspi.init()
+            fixture_root = find_fixture()
+            settle(fixture_root)
+            if language == "en":
+                assert_tree(fixture_root)
+            else:
+                assert_translated(fixture_root, language)
+            return 0
+        finally:
+            fixture.terminate()
+            try:
+                fixture.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                fixture.kill()
+                fixture.wait()
+            if fixture.returncode not in (0, -15):
+                log.seek(0)
+                stderr = log.read()
+                if stderr:
+                    print(stderr, file=sys.stderr)
 
 
 if __name__ == "__main__":
