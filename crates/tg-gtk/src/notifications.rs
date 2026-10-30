@@ -5,8 +5,8 @@
 //! not collide across accounts.
 
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,15 +43,54 @@ pub fn is_stale(item: &NotificationItem) -> bool {
 // what it is documented to be: the activation of a notification this
 // application put on screen.
 //
+// Keyed by the desktop id, so a withdrawal removes exactly what it takes off
+// the screen: a set of targets could never be emptied, because `withdraw`
+// only knows the id. It grew for the life of the process, and a notification
+// read, dismissed or deleted long ago stayed activatable from the bus.
+//
 // Main-thread only, like everything else here.
 thread_local! {
-    static PUBLISHED: std::cell::RefCell<HashSet<(u32, i64, i64)>> =
-        std::cell::RefCell::new(HashSet::new());
+    static PUBLISHED: RefCell<Published> = RefCell::new(Published::default());
 }
 
-/// Whether `target` names a notification this process published.
-pub fn was_published(target: (u32, i64, i64)) -> bool {
-    PUBLISHED.with(|published| published.borrow().contains(&target))
+/// What `app.open-notification` carries: account, chat and message.
+type Target = (u32, i64, i64);
+
+/// The notifications on screen, by desktop id.
+#[derive(Default)]
+struct Published(HashMap<String, Target>);
+
+impl Published {
+    fn insert(&mut self, id: String, target: Target) {
+        self.0.insert(id, target);
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    fn contains(&self, target: Target) -> bool {
+        self.0.values().any(|published| *published == target)
+    }
+
+    /// Forgets every notification of `account_id`, returning their ids.
+    fn remove_account(&mut self, account_id: u32) -> Vec<String> {
+        let ids: Vec<String> = self
+            .0
+            .iter()
+            .filter(|(_, target)| target.0 == account_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.0.remove(id);
+        }
+        ids
+    }
+}
+
+/// Whether `target` names a notification this process has on screen.
+pub fn was_published(target: Target) -> bool {
+    PUBLISHED.with(|published| published.borrow().contains(target))
 }
 
 // Whether the body handed to GLib is read as markup.
@@ -68,10 +107,24 @@ pub fn was_published(target: (u32, i64, i64)) -> bool {
 // exactly when it will be parsed — the rule Telegram Desktop applies to the
 // same capability.
 //
-// `None` until the probe has answered. Until then the body goes out as
-// written, which is what every notification did before.
+// `None` until the probe has answered. A notification sent before then is
+// held in `WAITING` and published with the answer: sent as written it was
+// parsed as markup by exactly the servers this exists for, during the seconds
+// a D-Bus-activated server takes to reply — which is when TDLib delivers the
+// backlog after login.
 thread_local! {
     static BODY_FORMAT: Cell<Option<BodyFormat>> = const { Cell::new(None) };
+    /// Notifications waiting for the probe; `Some` while one is running.
+    static WAITING: RefCell<Option<Vec<Waiting>>> = const { RefCell::new(None) };
+}
+
+/// A notification built while the body format was still unknown.
+struct Waiting {
+    app: adw::Application,
+    id: String,
+    target: Target,
+    notification: gio::Notification,
+    body: String,
 }
 
 /// How whoever shows a notification will read its body.
@@ -113,11 +166,32 @@ const PROBE_TIMEOUT_MS: i32 = 5_000;
 /// as markup. GLib makes the same choice when the first notification is sent
 /// (`g_notification_backend_new_default`); this asks the session bus the
 /// same questions rather than guessing from the desktop's name.
+///
+/// Idempotent: a second call while the answer is known or on its way does
+/// nothing. When it arrives, every notification held for it goes out.
 pub fn probe_body_format() {
+    if BODY_FORMAT.with(Cell::get).is_some() {
+        return;
+    }
+    let started = WAITING.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        if waiting.is_some() {
+            return false;
+        }
+        *waiting = Some(Vec::new());
+        true
+    });
+    if !started {
+        return;
+    }
     glib::spawn_future_local(async {
         let format = detect_body_format().await;
         tracing::debug!(?format, "desktop notification body format");
         BODY_FORMAT.with(|cell| cell.set(Some(format)));
+        let held = WAITING.with(|waiting| waiting.borrow_mut().take().unwrap_or_default());
+        for waiting in held {
+            publish(waiting, format);
+        }
     });
 }
 
@@ -237,25 +311,78 @@ pub fn send(
 ) {
     let (title, body) = notification_text(session, item);
     let notification = gio::Notification::new(&title);
-    let format = BODY_FORMAT.with(Cell::get).unwrap_or(BodyFormat::Plain);
-    notification.set_body(Some(&rendered_body(&body, format)));
     if item.is_silent {
         notification.set_priority(gio::NotificationPriority::Low);
     }
-    notification.set_default_action_and_target_value(
-        "app.open-notification",
-        Some(&(account_id, item.chat_id, item.message_id()).to_variant()),
-    );
-    PUBLISHED.with(|published| {
-        published
-            .borrow_mut()
-            .insert((account_id, item.chat_id, item.message_id()))
-    });
-    app.send_notification(Some(&desktop_id(account_id, item.key)), &notification);
+    let target = (account_id, item.chat_id, item.message_id());
+    notification
+        .set_default_action_and_target_value("app.open-notification", Some(&target.to_variant()));
+    let waiting = Waiting {
+        app: app.clone(),
+        id: desktop_id(account_id, item.key),
+        target,
+        notification,
+        body,
+    };
+    match BODY_FORMAT.with(Cell::get) {
+        Some(format) => publish(waiting, format),
+        None => {
+            probe_body_format();
+            WAITING.with(|held| {
+                let mut held = held.borrow_mut();
+                let held = held.get_or_insert_with(Vec::new);
+                // A newer version of the same notification replaces the
+                // older one, as it would on screen.
+                held.retain(|earlier| earlier.id != waiting.id);
+                held.push(waiting);
+            });
+        }
+    }
+}
+
+/// Puts a notification on screen with its body rendered for `format`.
+fn publish(waiting: Waiting, format: BodyFormat) {
+    let Waiting {
+        app,
+        id,
+        target,
+        notification,
+        body,
+    } = waiting;
+    notification.set_body(Some(&rendered_body(&body, format)));
+    PUBLISHED.with(|published| published.borrow_mut().insert(id.clone(), target));
+    app.send_notification(Some(&id), &notification);
 }
 
 pub fn withdraw(app: &adw::Application, account_id: u32, key: NotificationKey) {
-    app.withdraw_notification(&desktop_id(account_id, key));
+    let id = desktop_id(account_id, key);
+    forget(&id);
+    app.withdraw_notification(&id);
+}
+
+/// Takes down every notification of an account that is going away, and
+/// forgets them: none of them can be acted on any more.
+pub fn withdraw_account(app: &adw::Application, account_id: u32) {
+    WAITING.with(|held| {
+        if let Some(held) = held.borrow_mut().as_mut() {
+            held.retain(|waiting| waiting.target.0 != account_id);
+        }
+    });
+    let ids = PUBLISHED.with(|published| published.borrow_mut().remove_account(account_id));
+    for id in ids {
+        app.withdraw_notification(&id);
+    }
+}
+
+/// Drops `id` from what may be activated, and from what is still waiting
+/// to be shown.
+fn forget(id: &str) {
+    PUBLISHED.with(|published| published.borrow_mut().remove(id));
+    WAITING.with(|held| {
+        if let Some(held) = held.borrow_mut().as_mut() {
+            held.retain(|waiting| waiting.id != id);
+        }
+    });
 }
 
 fn desktop_id(account_id: u32, key: NotificationKey) -> String {
@@ -334,6 +461,28 @@ mod tests {
             desktop_id(1, key),
             desktop_id(1, NotificationKey { group_id: 4, id: 3 })
         );
+    }
+
+    #[test]
+    fn a_withdrawn_notification_can_no_longer_be_activated() {
+        let mut published = Published::default();
+        let first = desktop_id(1, NotificationKey { group_id: 2, id: 3 });
+        let second = desktop_id(1, NotificationKey { group_id: 2, id: 4 });
+        let other = desktop_id(2, NotificationKey { group_id: 5, id: 6 });
+        published.insert(first.clone(), (1, 10, 100));
+        published.insert(second.clone(), (1, 10, 101));
+        published.insert(other.clone(), (2, 20, 200));
+        assert!(published.contains((1, 10, 100)));
+
+        published.remove(&first);
+        assert!(!published.contains((1, 10, 100)));
+        assert!(published.contains((1, 10, 101)));
+
+        // An account that goes takes its notifications with it, and only its.
+        assert_eq!(published.remove_account(1), vec![second]);
+        assert!(!published.contains((1, 10, 101)));
+        assert!(published.contains((2, 20, 200)));
+        assert!(published.0.len() == 1 && published.0.contains_key(&other));
     }
 
     #[test]

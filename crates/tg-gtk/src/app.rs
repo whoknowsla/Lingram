@@ -609,6 +609,7 @@ impl Shell {
                 true
             } else {
                 task.abort();
+                notifications::withdraw_account(&self.app, *id);
                 false
             }
         });
@@ -625,6 +626,8 @@ impl Shell {
         if let Some(task) = self.notification_tasks.borrow_mut().remove(&id) {
             task.abort();
         }
+        // Nothing will withdraw them now, and none of them can be opened.
+        notifications::withdraw_account(&self.app, id);
     }
 
     fn restart_notification_watcher(self: &Rc<Self>, id: u32) {
