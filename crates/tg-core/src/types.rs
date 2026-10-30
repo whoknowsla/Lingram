@@ -105,6 +105,10 @@ pub(crate) fn parse_string_list(v: &Value) -> Vec<String> {
 
 /// A TDLib `int64`, which arrives as a JSON string; a number is accepted too.
 /// Anything else, or text that is not a number, is 0.
+///
+/// TDLib's JSON interface encodes `int64` fields as strings. Reading one as a
+/// number silently yields zero, which for an id or an ordering key is not a
+/// wrong value but a broken one.
 pub(crate) fn parse_int64(v: &Value) -> i64 {
     match v {
         Value::Number(n) => n.as_i64().unwrap_or(0),
@@ -113,17 +117,33 @@ pub(crate) fn parse_int64(v: &Value) -> i64 {
     }
 }
 
+/// A TDLib `int32` (an id of a file, call, group call, secret chat or
+/// notification, a port, a layer). Absent, or outside the 32-bit range, is
+/// 0 — the "none" every one of these already uses — where `as i32` would
+/// have wrapped a malformed value round onto an id that looks real.
+pub(crate) fn parse_int32(v: &Value) -> i32 {
+    parse_int32_or(v, 0)
+}
+
+/// [`parse_int32`] with a default other than 0, for fields whose absence
+/// means something else.
+pub(crate) fn parse_int32_or(v: &Value, default: i32) -> i32 {
+    v.as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or(default)
+}
+
 // ---------------------------------------------------------------------------
 // Authorization
 // ---------------------------------------------------------------------------
 
-/// Mirror of TDLib's authorization state machine. The UI is a pure function
-/// of this state and never predicts transitions.
 /// Whether this account's TDLib database is encrypted at rest, and if not,
 /// why. Published per session; see [`crate::keystore`].
 pub use crate::keystore::Protection as StorageProtection;
 pub use crate::keystore::{DatabaseRefusal, DatabaseState};
 
+/// Mirror of TDLib's authorization state machine. The UI is a pure function
+/// of this state and never predicts transitions.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum AuthState {
     #[default]
@@ -363,7 +383,7 @@ impl NotificationItem {
         Self {
             key: NotificationKey {
                 group_id,
-                id: v["id"].as_i64().unwrap_or(0) as i32,
+                id: parse_int32(&v["id"]),
             },
             chat_id,
             date: v["date"].as_i64().unwrap_or(0),
@@ -503,7 +523,7 @@ impl ChatKind {
             },
             "chatTypeSecret" => ChatKind::Secret {
                 user_id: v["user_id"].as_i64().unwrap_or(0),
-                secret_chat_id: v["secret_chat_id"].as_i64().unwrap_or(0) as SecretChatId,
+                secret_chat_id: parse_int32(&v["secret_chat_id"]),
             },
             _ => ChatKind::Private {
                 user_id: v["user_id"].as_i64().unwrap_or(0),
@@ -511,13 +531,13 @@ impl ChatKind {
         }
     }
 
-    /// The person on the other side of a one-to-one chat. `None` for a group
-    /// or a channel, which have no single peer to name, block or call.
     /// Whether this chat is a broadcast channel rather than a group.
     pub fn is_channel(&self) -> bool {
         matches!(self, ChatKind::Supergroup { is_channel: true })
     }
 
+    /// The person on the other side of a one-to-one chat. `None` for a group
+    /// or a channel, which have no single peer to name, block or call.
     pub fn peer_user_id(&self) -> Option<UserId> {
         match self {
             ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => Some(*user_id),
@@ -575,14 +595,14 @@ pub struct SecretChat {
 impl SecretChat {
     pub fn parse(v: &Value) -> SecretChat {
         SecretChat {
-            id: v["id"].as_i64().unwrap_or(0) as SecretChatId,
+            id: parse_int32(&v["id"]),
             user_id: v["user_id"].as_i64().unwrap_or(0),
             state: SecretChatState::parse(&v["state"]),
             is_outbound: v["is_outbound"].as_bool().unwrap_or(false),
             // TDLib carries `bytes` fields base64-encoded over the JSON
             // interface, the same as a voice note's waveform.
             key_hash: parse_bytes(&v["key_hash"]),
-            layer: v["layer"].as_i64().unwrap_or(0) as i32,
+            layer: parse_int32(&v["layer"]),
         }
     }
 }
@@ -594,8 +614,13 @@ impl SecretChat {
 /// wholesale, so a field this client did not read back would be silently
 /// reset to false the first time anything else was changed.
 ///
-/// Absent permissions read as *allowed*: a missing object must never be the
-/// reason a user cannot write.
+/// An absent or malformed object reads as [`ChatPermissions::NONE`], never as
+/// `default()`'s everything-allowed (see [`ChatPermissions::parse`]): the
+/// edit surface writes what it read back through `setChatPermissions`, and
+/// reading "allowed" for a restriction it could not see would lift it. The
+/// schema makes `chat.permissions` and the other fields read here
+/// mandatory, so this is a malformed answer's reading, not a live one's.
+/// `default()` is for a chat with no restrictions at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatPermissions {
     pub can_send_basic_messages: bool,
@@ -1427,8 +1452,8 @@ impl CallProtocol {
         Self {
             udp_p2p: v["udp_p2p"].as_bool().unwrap_or(false),
             udp_reflector: v["udp_reflector"].as_bool().unwrap_or(false),
-            min_layer: v["min_layer"].as_i64().unwrap_or(65) as i32,
-            max_layer: v["max_layer"].as_i64().unwrap_or(92) as i32,
+            min_layer: parse_int32_or(&v["min_layer"], 65),
+            max_layer: parse_int32_or(&v["max_layer"], 92),
             library_versions: parse_string_list(&v["library_versions"]),
         }
     }
@@ -1445,7 +1470,7 @@ impl CallProtocol {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CallServerType {
     TelegramReflector {
         peer_tag: Vec<u8>,
@@ -1458,6 +1483,34 @@ pub enum CallServerType {
         supports_stun: bool,
     },
     Unsupported,
+}
+
+/// Hand-written so the reflector's peer tag and a TURN password cannot reach
+/// a log line through a derived `Debug` of a `Call`, its update or the
+/// store — the rule `ProxyKind` and `ApiCredentials` follow.
+impl std::fmt::Debug for CallServerType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallServerType::TelegramReflector { is_tcp, .. } => f
+                .debug_struct("TelegramReflector")
+                .field("peer_tag", &"<redacted>")
+                .field("is_tcp", is_tcp)
+                .finish(),
+            CallServerType::Webrtc {
+                username,
+                supports_turn,
+                supports_stun,
+                ..
+            } => f
+                .debug_struct("Webrtc")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .field("supports_turn", supports_turn)
+                .field("supports_stun", supports_stun)
+                .finish(),
+            CallServerType::Unsupported => f.write_str("Unsupported"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1488,7 +1541,7 @@ impl CallServer {
             id: parse_int64(&v["id"]),
             ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
             ipv6_address: v["ipv6_address"].as_str().unwrap_or("").to_owned(),
-            port: v["port"].as_i64().unwrap_or(0) as i32,
+            port: parse_int32(&v["port"]),
             kind,
         }
     }
@@ -1519,7 +1572,7 @@ impl CallDiscardReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CallState {
     Pending {
         is_created: bool,
@@ -1544,6 +1597,49 @@ pub enum CallState {
         message: String,
     },
     Unsupported(String),
+}
+
+/// Hand-written so the call's encryption key — and, through the servers,
+/// its relay credentials — cannot be printed by a `{:?}` of a `Call`. The
+/// emoji are what the user compares aloud, derived from the key; they are
+/// left out too, since a log is not where that comparison happens.
+impl std::fmt::Debug for CallState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallState::Pending {
+                is_created,
+                is_received,
+            } => f
+                .debug_struct("Pending")
+                .field("is_created", is_created)
+                .field("is_received", is_received)
+                .finish(),
+            CallState::ExchangingKeys => f.write_str("ExchangingKeys"),
+            CallState::Ready {
+                protocol,
+                servers,
+                allow_p2p,
+                ..
+            } => f
+                .debug_struct("Ready")
+                .field("protocol", protocol)
+                .field("servers", servers)
+                .field("encryption_key", &"<redacted>")
+                .field("emojis", &"<redacted>")
+                .field("allow_p2p", allow_p2p)
+                .finish_non_exhaustive(),
+            CallState::HangingUp => f.write_str("HangingUp"),
+            CallState::Discarded { reason } => {
+                f.debug_struct("Discarded").field("reason", reason).finish()
+            }
+            CallState::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            CallState::Unsupported(kind) => f.debug_tuple("Unsupported").field(kind).finish(),
+        }
+    }
 }
 
 impl CallState {
@@ -1596,7 +1692,7 @@ pub struct Call {
 impl Call {
     pub fn parse(v: &Value) -> Self {
         Self {
-            id: v["id"].as_i64().unwrap_or(0) as CallId,
+            id: parse_int32(&v["id"]),
             unique_id: parse_int64(&v["unique_id"]),
             user_id: v["user_id"].as_i64().unwrap_or(0),
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
@@ -1631,7 +1727,7 @@ pub struct VideoChat {
 
 impl VideoChat {
     pub fn parse(v: &Value) -> Option<Self> {
-        let group_call_id = v["group_call_id"].as_i64().unwrap_or(0) as GroupCallId;
+        let group_call_id: GroupCallId = parse_int32(&v["group_call_id"]);
         if group_call_id == 0 {
             return None;
         }
@@ -1687,7 +1783,7 @@ pub struct GroupCall {
 impl GroupCall {
     pub fn parse(v: &Value) -> Self {
         Self {
-            id: v["id"].as_i64().unwrap_or(0) as GroupCallId,
+            id: parse_int32(&v["id"]),
             title: spoken(&v["title"]),
             invite_link: v["invite_link"].as_str().unwrap_or("").to_owned(),
             scheduled_start_date: v["scheduled_start_date"].as_i64().unwrap_or(0),
@@ -1759,7 +1855,7 @@ impl GroupCallParticipant {
     pub fn parse(v: &Value) -> Option<Self> {
         Some(Self {
             participant_id: MessageSender::parse(&v["participant_id"])?,
-            audio_source_id: v["audio_source_id"].as_i64().unwrap_or(0) as i32,
+            audio_source_id: parse_int32(&v["audio_source_id"]),
             bio: spoken(&v["bio"]),
             is_current_user: v["is_current_user"].as_bool().unwrap_or(false),
             is_speaking: v["is_speaking"].as_bool().unwrap_or(false),
@@ -1771,7 +1867,7 @@ impl GroupCallParticipant {
             is_muted_for_all_users: v["is_muted_for_all_users"].as_bool().unwrap_or(false),
             is_muted_for_current_user: v["is_muted_for_current_user"].as_bool().unwrap_or(false),
             can_unmute_self: v["can_unmute_self"].as_bool().unwrap_or(false),
-            volume_level: v["volume_level"].as_i64().unwrap_or(10_000) as i32,
+            volume_level: parse_int32_or(&v["volume_level"], 10_000),
             order: v["order"].as_str().unwrap_or("").to_owned(),
         })
     }
@@ -2003,7 +2099,7 @@ pub struct ChatPhoto {
 impl FileRef {
     pub fn parse(v: &Value) -> FileRef {
         FileRef {
-            id: v["id"].as_i64().unwrap_or(0) as FileId,
+            id: parse_int32(&v["id"]),
             size: parse_int64(&v["size"]),
             expected_size: parse_int64(&v["expected_size"]),
             local_path: v["local"]["path"].as_str().unwrap_or("").to_owned(),
@@ -2104,7 +2200,7 @@ impl Poll {
                     .map(|ids| {
                         ids.iter()
                             .filter_map(Value::as_i64)
-                            .map(|id| id as i32)
+                            .filter_map(|id| i32::try_from(id).ok())
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -3741,6 +3837,55 @@ mod tests {
         ));
     }
 
+    /// A `{:?}` of a call — in a log line, a panic message — must not carry
+    /// its encryption key or its relays' credentials.
+    #[test]
+    fn a_call_formatted_for_a_log_carries_no_secrets() {
+        let call = Call::parse(&serde_json::json!({
+            "id": 17,
+            "state": {
+                "@type": "callStateReady",
+                "servers": [
+                    {
+                        "id": "8",
+                        "type": {
+                            "@type": "callServerTypeTelegramReflector",
+                            "peer_tag": "UEVFUlRBRw==",
+                        }
+                    },
+                    {
+                        "id": "9",
+                        "type": {
+                            "@type": "callServerTypeWebrtc",
+                            "username": "relay-user",
+                            "password": "TURNSECRET",
+                        }
+                    }
+                ],
+                "encryption_key": "S0VZQllURVM=",
+                "emojis": ["☎️"],
+            }
+        }));
+        let printed = format!("{call:?}");
+        for secret in ["TURNSECRET", "75, 69, 89", "80, 69, 69", "☎️"] {
+            assert!(!printed.contains(secret), "{secret} in {printed}");
+        }
+        assert!(printed.contains("relay-user"), "{printed}");
+    }
+
+    /// A value outside `int32` is malformed; wrapping it made a different
+    /// id that looked real.
+    #[test]
+    fn an_out_of_range_int32_reads_as_none_not_as_another_id() {
+        assert_eq!(parse_int32(&serde_json::json!(7)), 7);
+        assert_eq!(parse_int32(&serde_json::json!(-7)), -7);
+        assert_eq!(parse_int32(&serde_json::json!(4_294_967_303_i64)), 0);
+        assert_eq!(parse_int32(&serde_json::json!("7")), 0);
+        assert_eq!(parse_int32_or(&serde_json::Value::Null, 65), 65);
+        let call = Call::parse(&serde_json::json!({"id": 4_294_967_313_i64}));
+        assert_eq!(call.id, 0);
+    }
+
     #[test]
     fn users_keep_active_usernames_and_coarse_presence() {
         let user = User::parse(&serde_json::json!({
@@ -4301,9 +4446,6 @@ impl ChatEventAction {
     }
 }
 
-/// TDLib's JSON interface encodes `int64` fields as strings. Reading one as a
-/// number silently yields zero, which for an id or an ordering key is not a
-/// wrong value but a broken one.
 /// An invite link's own name, falling back to the link itself — an unnamed
 /// link is the common case and "revoked the invite link" with no way to tell
 /// which one is worse than a long URL.
