@@ -78,4 +78,5 @@ jobs:
       # because they need a display (`#[ignore]`); `process_globals::with_gtk`
       # runs them on one GTK thread, so they can run together.
       - name: Widget role tests on a display
-        run: xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets::
+        run: |
+          xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets::
