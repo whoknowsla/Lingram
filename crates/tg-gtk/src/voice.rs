@@ -219,7 +219,7 @@ impl Player {
         pipeline.set_property("uri", uri.as_str());
         pipeline.set_property("volume", self.inner.volume.get());
         self.inner.audio.apply_to_playbin(&pipeline);
-        *self.inner.token.borrow_mut() = Some(token.to_owned());
+        let rate = playable_rate(rate);
         self.inner.rate.set(rate);
         self.inner
             .rate_pending
@@ -230,9 +230,13 @@ impl Player {
             tracing::warn!("voice note pipeline refused to start");
             let _ = pipeline.set_state(gst::State::Null);
             self.inner.watch.borrow_mut().take();
+            self.inner.rate_pending.set(false);
             self.report_failure(t!("voice-could-not-play"));
             return false;
         }
+        // Only now: a caller reading `token()` takes it to mean this message
+        // is loaded, which a pipeline that refused to start is not.
+        *self.inner.token.borrow_mut() = Some(token.to_owned());
         *self.inner.pipeline.borrow_mut() = Some(pipeline);
         self.set_state(PlayerState::Playing);
         true
@@ -260,7 +264,7 @@ impl Player {
     /// pipeline knows its position is refused — so an early one is simply
     /// stored and applied by the next call that succeeds.
     pub fn set_rate(&self, rate: f64) {
-        self.inner.rate.set(rate);
+        self.inner.rate.set(playable_rate(rate));
         self.inner.rate_pending.set(false);
         if !self.apply_rate() {
             self.inner.rate_pending.set(true);
@@ -310,7 +314,9 @@ impl Player {
         let Some(position) = self.position() else {
             return;
         };
-        let target = (position + seconds).max(0.0);
+        let Some(target) = seek_target(position, seconds, self.duration()) else {
+            return;
+        };
         let pipeline = self.inner.pipeline.borrow().clone();
         let Some(pipeline) = pipeline else {
             return;
@@ -319,7 +325,7 @@ impl Player {
             self.inner.rate.get(),
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
             gst::SeekType::Set,
-            gst::ClockTime::from_nseconds((target * 1_000_000_000.0) as u64),
+            target,
             gst::SeekType::None,
             gst::ClockTime::NONE,
         );
@@ -351,12 +357,22 @@ impl Player {
 
     /// Watches for the two things that only ever arrive late: the decoder
     /// giving up, and the stream ending.
+    ///
+    /// The watch holds the player weakly. It is owned by the player's own
+    /// `watch` guard, so a strong handle here was a cycle: an owner that let
+    /// go of the last `Player` without calling `stop` left the watch
+    /// installed and the message playing, with nothing left that could stop
+    /// it. Now the player goes, and its `Drop` takes the stream with it.
     fn watch_bus(&self, pipeline: &gst::Element) {
         let Some(bus) = pipeline.bus() else {
             return;
         };
-        let player = self.clone();
+        let weak = Rc::downgrade(&self.inner);
         let watch = bus.add_watch_local(move |_, message| {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let player = Player { inner };
             match message.view() {
                 gst::MessageView::Eos(_) => {
                     player.stop();
@@ -414,10 +430,54 @@ impl Player {
     }
 }
 
+impl Drop for PlayerInner {
+    fn drop(&mut self) {
+        // The same teardown as `stop`, for an owner that never called it: a
+        // pipeline left playing would go on speaking with nothing to stop it.
+        self.watch.get_mut().take();
+        if let Some(pipeline) = self.pipeline.get_mut().take() {
+            let _ = pipeline.set_state(gst::State::Null);
+        }
+    }
+}
+
 fn retry_pending_rate(pending: &Cell<bool>, apply: impl FnOnce() -> bool) {
     if pending.replace(false) && !apply() {
         pending.set(true);
     }
+}
+
+/// A rate GStreamer will take in a seek. Zero, a negative rate or NaN is
+/// refused by every seek, and a refused rate is retried on every later
+/// `AsyncDone` — so it is replaced here, before it is stored, by the nearest
+/// end of the ladder the keyboard steps through, or 1× when it is no number.
+fn playable_rate(rate: f64) -> f64 {
+    let (slowest, fastest) = (
+        tg_core::settings::PLAYBACK_SPEEDS[0],
+        tg_core::settings::PLAYBACK_SPEEDS[tg_core::settings::PLAYBACK_SPEEDS.len() - 1],
+    );
+    if rate.is_finite() && rate > 0.0 {
+        rate.clamp(slowest, fastest)
+    } else {
+        1.0
+    }
+}
+
+/// Where a relative seek lands, or `None` when it cannot be expressed.
+///
+/// A non-finite target is no position at all — cast straight to nanoseconds
+/// it silently became the start — and a huge one saturated to `u64::MAX`,
+/// which is `GST_CLOCK_TIME_NONE`. So the target is checked, kept inside the
+/// stream when its length is known, and converted by the checked constructor.
+fn seek_target(position: f64, seconds: f64, duration: Option<f64>) -> Option<gst::ClockTime> {
+    let target = position + seconds;
+    if !target.is_finite() {
+        return None;
+    }
+    let end = duration
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .unwrap_or(f64::MAX);
+    gst::ClockTime::try_from_seconds_f64(target.clamp(0.0, end)).ok()
 }
 
 fn build_playbin() -> Option<gst::Element> {
@@ -476,6 +536,24 @@ pub struct Recorder {
     /// Held for the life of the recording; see `finish` for why it is
     /// dropped before the end-of-stream is awaited.
     watch: Option<gst::bus::BusWatchGuard>,
+    /// Set once `finish` has handed the file over. Until then a recorder
+    /// that goes away — an early return, a closed chat, a panic — takes its
+    /// file with it (see `Drop`).
+    kept: bool,
+}
+
+impl Drop for Recorder {
+    /// A recording of the user's voice is only ever kept on purpose. Without
+    /// this a dropped recorder left its pipeline in `Playing`: GStreamer
+    /// disposes it with a warning and leaks the elements, so the microphone
+    /// could stay open, still writing a file nobody would send or delete.
+    fn drop(&mut self) {
+        self.watch.take();
+        let _ = self.pipeline.set_state(gst::State::Null);
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Recorder {
@@ -543,18 +621,25 @@ impl Recorder {
             .ok()
         });
 
-        pipeline.set_state(gst::State::Playing).map_err(|e| {
-            tracing::warn!(error = %e, "recorder refused to start");
-            t!("voice-microphone-failed")
-        })?;
-
-        Ok(Recorder {
+        // Built before it is started, so a start that fails part-way — with
+        // some elements already past `Ready` and `filesink` having opened the
+        // file — is torn down and its file removed by `Drop`.
+        let recorder = Recorder {
             pipeline,
             path,
             started: std::time::Instant::now(),
             levels,
             watch,
-        })
+            kept: false,
+        };
+        recorder
+            .pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| {
+                tracing::warn!(error = %e, "recorder refused to start");
+                t!("voice-microphone-failed")
+            })?;
+        Ok(recorder)
     }
 
     /// Finishes the file cleanly. Ogg needs its end-of-stream written before
@@ -566,17 +651,33 @@ impl Recorder {
     /// watched or polled, and a watch swallows the very message this is
     /// waiting for. With the watch gone the wait is milliseconds; the timeout
     /// only exists so a wedged encoder cannot freeze the window.
+    ///
+    /// Only an acknowledged end-of-stream is a recording. An error, or no
+    /// answer within the timeout, means the Ogg stream was never closed: the
+    /// file is truncated, other clients will not play it, and it is thrown
+    /// away rather than sent.
     pub fn finish(mut self) -> Result<Recording, String> {
         let duration = self.started.elapsed().as_secs_f64();
         self.watch.take();
         self.pipeline.send_event(gst::event::Eos::new());
-        if let Some(bus) = self.pipeline.bus() {
-            let _ = bus.timed_pop_filtered(
+        let ended = self.pipeline.bus().and_then(|bus| {
+            bus.timed_pop_filtered(
                 gst::ClockTime::from_seconds(2),
                 &[gst::MessageType::Eos, gst::MessageType::Error],
-            );
-        }
+            )
+        });
         let _ = self.pipeline.set_state(gst::State::Null);
+        match ended.as_ref().map(|message| message.view()) {
+            Some(gst::MessageView::Eos(_)) => {}
+            Some(gst::MessageView::Error(error)) => {
+                tracing::warn!(error = %error.error(), "the recording could not be finished");
+                return Err(t!("voice-recording-incomplete"));
+            }
+            _ => {
+                tracing::warn!("the recording's end of stream was not acknowledged in time");
+                return Err(t!("voice-recording-incomplete"));
+            }
+        }
 
         let waveform = tg_core::waveform::pack(&self.levels.borrow());
         // GStreamer's `filesink` has no mode property, so the recording is
@@ -587,22 +688,23 @@ impl Recorder {
         }
         let path = self.path.to_string_lossy().into_owned();
         match std::fs::metadata(&self.path) {
-            Ok(meta) if meta.len() > 0 => Ok(Recording {
-                path,
-                duration: duration.round().max(1.0) as i64,
-                waveform,
-            }),
-            _ => {
-                let _ = std::fs::remove_file(&self.path);
-                Err(t!("voice-nothing-recorded"))
+            Ok(meta) if meta.len() > 0 => {
+                self.kept = true;
+                Ok(Recording {
+                    path,
+                    duration: duration.round().max(1.0) as i64,
+                    waveform,
+                })
             }
+            // `Drop` removes the empty file.
+            _ => Err(t!("voice-nothing-recorded")),
         }
     }
 
-    /// Throws the recording away, file and all.
+    /// Throws the recording away, file and all — which is what dropping an
+    /// unfinished recorder does.
     pub fn cancel(self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-        let _ = std::fs::remove_file(&self.path);
+        drop(self);
     }
 }
 
@@ -688,12 +790,24 @@ fn build_encoder(location: &str) -> Result<gst::Bin, String> {
 }
 
 /// Converts the loudest channel's peak (dBFS, ≤ 0) into 0.0..=1.0.
+///
+/// `level` posts one value per channel as a `GValueArray`
+/// (`G_TYPE_VALUE_ARRAY`), not a `GstValueList`: reading it as a list failed
+/// on every message, and every recording went out with a flat waveform.
+/// `GstValueArray` is accepted as well, the type GStreamer has been moving
+/// such fields to.
 fn peak_of(structure: &gst::StructureRef) -> Option<f64> {
-    let peaks = structure.get::<gst::List>("peak").ok()?;
-    let loudest = peaks
-        .iter()
-        .filter_map(|value| value.get::<f64>().ok())
-        .fold(f64::NEG_INFINITY, f64::max);
+    fn loudest_of<'a>(values: impl Iterator<Item = &'a glib::Value>) -> f64 {
+        values
+            .filter_map(|value| value.get::<f64>().ok())
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+    let loudest = if let Ok(peaks) = structure.get::<&glib::ValueArray>("peak") {
+        loudest_of(peaks.iter())
+    } else {
+        let peaks = structure.get::<gst::Array>("peak").ok()?;
+        loudest_of(peaks.as_slice().iter().map(std::ops::Deref::deref))
+    };
     if !loudest.is_finite() {
         return None;
     }
@@ -887,6 +1001,85 @@ mod tests {
         let written = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         std::fs::remove_file(&path).ok();
         assert!(written > 0, "the recording is empty");
+    }
+
+    /// The waveform comes from the `level` element's own messages, read the
+    /// way `peak_of` reads them. A test tone has a peak well above silence,
+    /// so a reading of `None` here is a field that was never parsed — which
+    /// is what sent every recording out with a flat waveform.
+    #[test]
+    fn a_real_level_message_yields_a_peak() {
+        assert!(ensure_gstreamer(), "GStreamer is required for this test");
+        let source = gst::ElementFactory::make("audiotestsrc")
+            .property("num-buffers", 20i32)
+            .build()
+            .expect("audiotestsrc is installed");
+        let level = gst::ElementFactory::make("level")
+            .property("interval", 1_000_000_000u64 / LEVEL_HZ)
+            .build()
+            .expect("level is installed");
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .expect("fakesink is installed");
+        let pipeline = gst::Pipeline::new();
+        pipeline
+            .add_many([&source, &level, &sink])
+            .expect("elements are added");
+        gst::Element::link_many([&source, &level, &sink]).expect("the chain links");
+
+        let bus = pipeline.bus().expect("pipeline bus");
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("the chain starts");
+        let mut peak = None;
+        while let Some(message) = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(10),
+            &[
+                gst::MessageType::Element,
+                gst::MessageType::Eos,
+                gst::MessageType::Error,
+            ],
+        ) {
+            match message.view() {
+                gst::MessageView::Element(element) => {
+                    if let Some(structure) = element.structure().filter(|s| s.name() == "level") {
+                        peak = peak_of(structure);
+                        break;
+                    }
+                }
+                gst::MessageView::Error(error) => panic!("the tone failed: {}", error.error()),
+                _ => break,
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        let peak = peak.expect("a level message carries a readable peak");
+        assert!(peak > 0.0, "a test tone read as silence: {peak}");
+    }
+
+    #[test]
+    fn unplayable_rates_are_replaced_before_they_reach_a_seek() {
+        assert_eq!(playable_rate(1.5), 1.5);
+        assert_eq!(playable_rate(0.0), 1.0);
+        assert_eq!(playable_rate(-2.0), 1.0);
+        assert_eq!(playable_rate(f64::NAN), 1.0);
+        assert_eq!(playable_rate(f64::INFINITY), 1.0);
+        assert_eq!(playable_rate(0.01), 0.25);
+        assert_eq!(playable_rate(9.0), 2.0);
+    }
+
+    #[test]
+    fn a_seek_target_stays_inside_the_stream() {
+        let seconds = |target: Option<gst::ClockTime>| target.map(gst::ClockTime::seconds);
+        assert_eq!(seconds(seek_target(10.0, 5.0, Some(60.0))), Some(15));
+        assert_eq!(seconds(seek_target(3.0, -5.0, Some(60.0))), Some(0));
+        assert_eq!(seconds(seek_target(58.0, 300.0, Some(60.0))), Some(60));
+        assert_eq!(seek_target(f64::NAN, 5.0, Some(60.0)), None);
+        assert_eq!(seek_target(10.0, f64::INFINITY, None), None);
+        // A target past what a clock time can hold, with no known length to
+        // clamp it to, is no seek at all — it used to saturate into
+        // `CLOCK_TIME_NONE`.
+        assert_eq!(seek_target(0.0, 1e300, None), None);
     }
 
     #[test]

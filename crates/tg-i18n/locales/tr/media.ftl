@@ -148,6 +148,7 @@ voice-recording-folder-failed = Kayıt klasörü hazırlanamadı: { $error }
 voice-no-recorder = Bu sistemde çalışan bir ses kaydedici yok
 voice-microphone-failed = Mikrofon başlatılamadı
 voice-nothing-recorded = Hiçbir şey kaydedilmedi
+voice-recording-incomplete = Kayıt tamamlanamadı, bu yüzden gönderilmedi
 
 ## Ses cihazları.
 

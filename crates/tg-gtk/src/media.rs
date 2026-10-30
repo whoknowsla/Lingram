@@ -260,16 +260,21 @@ pub fn open_profile_photo(
         generation: Cell::new(0),
         downloading: Cell::new(false),
         full_ready: Cell::new(false),
+        full_refused: Cell::new(false),
         file_task: RefCell::new(None),
     });
 
     show_profile_photo_preview(&state);
     if !state.full_ready.get() {
+        // The small picture is still worth having when the full one was
+        // refused: it is the only one this viewer can show.
         start_profile_thumbnail_download(&state);
-        start_profile_full_download(&state, 16);
-        state
-            .announcer
-            .announce(Class::Info, &t!("media-profile-picture-opened"));
+        if !state.full_refused.get() {
+            start_profile_full_download(&state, 16);
+            state
+                .announcer
+                .announce(Class::Info, &t!("media-profile-picture-opened"));
+        }
     }
 
     {
@@ -313,17 +318,23 @@ struct ProfilePhotoViewer {
     generation: Cell<u64>,
     downloading: Cell<bool>,
     full_ready: Cell<bool>,
+    /// The full-size picture is on disk and too large to decode here.
+    /// Downloading it again would only refuse it again — and say so twice.
+    full_refused: Cell<bool>,
     file_task: RefCell<Option<glib::JoinHandle<()>>>,
 }
 
 fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
     if let Some(path) = ready_existing_path(&state.big) {
-        show_profile_photo_file(state, path, true);
-        return;
+        if show_profile_photo_file(state, path, true) {
+            return;
+        }
+        state.full_refused.set(true);
     }
     if let Some(path) = ready_existing_path(&state.small) {
-        show_profile_photo_file(state, path, false);
-        return;
+        if show_profile_photo_file(state, path, false) || state.full_refused.get() {
+            return;
+        }
     }
     if !state.minithumbnail.is_empty() && tg_core::image::within_limits(&state.minithumbnail) {
         let bytes = glib::Bytes::from_owned(state.minithumbnail.clone());
@@ -335,9 +346,13 @@ fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
             return;
         }
     }
-    state
-        .status
-        .set_label(&t!("media-profile-picture-downloading"));
+    // A refused full picture is not downloaded again, so "downloading" would
+    // be false; the status keeps saying why nothing is shown.
+    if !state.full_refused.get() {
+        state
+            .status
+            .set_label(&t!("media-profile-picture-downloading"));
+    }
 }
 
 fn start_profile_thumbnail_download(state: &Rc<ProfilePhotoViewer>) {
@@ -367,7 +382,11 @@ fn start_profile_thumbnail_download(state: &Rc<ProfilePhotoViewer>) {
 }
 
 fn start_profile_full_download(state: &Rc<ProfilePhotoViewer>, priority: i64) {
-    if state.big.id == 0 || state.full_ready.get() || state.downloading.replace(true) {
+    if state.big.id == 0
+        || state.full_ready.get()
+        || state.full_refused.get()
+        || state.downloading.replace(true)
+    {
         return;
     }
     let generation = state.generation.get() + 1;
@@ -454,11 +473,17 @@ fn update_profile_download_progress(state: &Rc<ProfilePhotoViewer>, file: &FileR
 }
 
 fn finish_profile_full_download(state: &Rc<ProfilePhotoViewer>, path: &str) {
-    show_profile_photo_file(state, path, true);
+    let shown = show_profile_photo_file(state, path, true);
     state.downloading.set(false);
     state.progress.set_visible(false);
     state.action.set_visible(false);
     abort_profile_file_task(state);
+    if !shown {
+        // Already said, and nothing more can be done here: a second download
+        // would bring back the same picture.
+        state.full_refused.set(true);
+        return;
+    }
     state
         .announcer
         .announce(Class::Info, &t!("media-profile-picture-ready"));
@@ -498,12 +523,14 @@ fn cancel_profile_full_download(state: &Rc<ProfilePhotoViewer>) {
         .announce(Class::Info, &t!("media-profile-picture-cancelled"));
 }
 
-fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: bool) {
+/// Shows the picture at `path`, or refuses it — saying so — when it is too
+/// large to decode here. Returns whether it is now on screen.
+fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: bool) -> bool {
     if !picture_within_limits(path) {
         let too_large = t!("media-profile-picture-too-large");
         state.status.set_label(&too_large);
         state.announcer.announce(Class::Urgent, &too_large);
-        return;
+        return false;
     }
     state.picture.set_filename(Some(path));
     state.full_ready.set(full);
@@ -519,6 +546,7 @@ fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: boo
     } else {
         t!("media-profile-picture-small-status")
     });
+    true
 }
 
 fn ready_existing_path(file: &FileRef) -> Option<&str> {
@@ -548,49 +576,58 @@ pub fn open_externally(parent: Option<&gtk::Window>, path: &str, announcer: &Ann
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_owned());
-    match tg_core::launch::file_risk(&name).or_else(|| resolved_type_risk(path)) {
-        None => launch_file(path, announcer),
-        Some(risk) => {
-            let Some(parent) = parent.cloned() else {
-                announcer.announce(Class::Urgent, &tg_summary::open_risky_file_refusal(&name));
-                return;
-            };
-            let path = path.to_owned();
-            let announcer = announcer.clone();
-            glib::spawn_future_local(async move {
-                let dialog = adw::AlertDialog::new(
-                    Some(&tg_summary::open_risky_file_question(&name, risk)),
-                    Some(&tg_summary::open_risky_file_detail(risk)),
-                );
-                dialog.add_responses(&[
-                    ("cancel", t!("common-cancel").as_str()),
-                    ("open", t!("common-open").as_str()),
-                ]);
-                // Cancel is the default and the close response: the user got
-                // here expecting a document to be read to them.
-                dialog.set_default_response(Some("cancel"));
-                dialog.set_close_response("cancel");
-                dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
-                if dialog.choose_future(Some(&parent)).await == "open" {
-                    launch_file(&path, &announcer);
-                } else {
-                    announcer.announce(Class::Info, &t!("media-not-opened"));
-                }
-            });
+    let parent = parent.cloned();
+    let path = path.to_owned();
+    let announcer = announcer.clone();
+    glib::spawn_future_local(async move {
+        let risk = match tg_core::launch::file_risk(&name) {
+            Some(risk) => Some(risk),
+            None => resolved_type_risk(&path).await,
+        };
+        let Some(risk) = risk else {
+            launch_file(&path, &announcer);
+            return;
+        };
+        let Some(parent) = parent else {
+            announcer.announce(Class::Urgent, &tg_summary::open_risky_file_refusal(&name));
+            return;
+        };
+        let dialog = adw::AlertDialog::new(
+            Some(&tg_summary::open_risky_file_question(&name, risk)),
+            Some(&tg_summary::open_risky_file_detail(risk)),
+        );
+        dialog.add_responses(&[
+            ("cancel", t!("common-cancel").as_str()),
+            ("open", t!("common-open").as_str()),
+        ]);
+        // Cancel is the default and the close response: the user got here
+        // expecting a document to be read to them.
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
+        if dialog.choose_future(Some(&parent)).await == "open" {
+            launch_file(&path, &announcer);
+        } else {
+            announcer.announce(Class::Info, &t!("media-not-opened"));
         }
-    }
+    });
 }
 
 /// The risk of the content type the desktop will resolve for `path` — the
 /// same query `launch_default_for_uri` makes, which sniffs the bytes when the
 /// name does not settle it. A file whose type cannot be read is treated as a
 /// local web page: asking is the safe answer to "we could not tell".
-fn resolved_type_risk(path: &str) -> Option<tg_core::launch::FileRisk> {
-    let info = gio::File::for_path(path).query_info(
-        gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
-        gio::FileQueryInfoFlags::NONE,
-        gio::Cancellable::NONE,
-    );
+///
+/// Asked asynchronously: the sniff reads the file, and on a slow disk that
+/// read would otherwise hold up the main loop and every announcement on it.
+async fn resolved_type_risk(path: &str) -> Option<tg_core::launch::FileRisk> {
+    let info = gio::File::for_path(path)
+        .query_info_future(
+            gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+        )
+        .await;
     let Some(resolved) = info.ok().and_then(|info| info.content_type()) else {
         return Some(tg_core::launch::FileRisk::LocalWebPage);
     };
@@ -657,7 +694,15 @@ pub fn save(
             announcer.announce(Class::Urgent, &t!("media-location-not-writable"));
             return;
         };
-        match std::fs::copy(&source, &destination) {
+        // On a worker thread: a video can be gigabytes, and a copy on the main
+        // loop freezes the window and every announcement until it is done.
+        let copied = {
+            let destination = destination.clone();
+            gio::spawn_blocking(move || std::fs::copy(&source, &destination))
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("the copy was interrupted")))
+        };
+        match copied {
             // The whole path, not the basename. A sighted user reads the
             // folder off the dialog they just confirmed; here the
             // announcement is the only account of where the file went, and
@@ -1122,8 +1167,18 @@ impl VideoPlayer {
         *self.inner.backend.borrow_mut() = Some(VideoBackend::Gstreamer(media.clone()));
         self.apply_volume();
         self.show_display(picture.upcast());
-        media.play();
-        self.inner.core.audio.route_foreign_streams();
+        // Playback starts once the streams already open have been listed, so
+        // the one this opens can be told from them and moved to the speaker.
+        let weak = Rc::downgrade(&self.inner);
+        self.inner.core.audio.route_foreign_streams(move || {
+            // The window may have closed, or the player moved on, meanwhile.
+            if weak
+                .upgrade()
+                .is_some_and(|inner| inner.core.is_current(generation))
+            {
+                media.play();
+            }
+        });
     }
 
     fn fallback_from_mpv(&self, error: String) {
@@ -1485,6 +1540,10 @@ impl AudioPlayer {
     }
 
     fn stop(&self) {
+        // First, as the video player does: a failure the backend reports
+        // after the window has closed must not start the GStreamer fallback,
+        // or hand the file to the system player, for nobody.
+        self.next_generation();
         if let Some(backend) = self.inner.backend.borrow_mut().take() {
             match backend {
                 AudioBackend::Mpv(player) => player.stop(),
@@ -2036,8 +2095,13 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     let announcer = announcer.clone();
     let window = window.clone();
     button.connect_clicked(move |_| {
-        open_externally(Some(&window), &path, &announcer);
+        // A risky file is confirmed in a dialog, and that dialog cannot hang
+        // off the player that is closing here: it would be refused or
+        // dismissed as Cancel before the user heard the question. The window
+        // behind the player stays.
+        let host = window.transient_for().unwrap_or_else(|| window.clone());
         window.close();
+        open_externally(Some(&host), &path, &announcer);
     });
     button
 }

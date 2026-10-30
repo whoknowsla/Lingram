@@ -37,12 +37,17 @@ use crate::prefs::Prefs;
 /// long "well after" is depends on how long the decoder takes.
 const ROUTING_ATTEMPTS: [u64; 4] = [150, 400, 900, 1800];
 
+/// How long playback waits for the list of streams this process already
+/// has. The video starts once it is in, so a sound server slow to answer
+/// must not hold the picture up for longer than this.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// How long to let the system's device list stop moving before reading it.
 /// Long enough to cover a card switching profile, short enough that plugging
 /// in a headset still feels immediate.
 const DEVICE_SETTLE: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Input,
     Output,
@@ -69,6 +74,11 @@ pub struct AudioDevice {
     /// (the PulseAudio provider's `is-default`, the answer `pactl
     /// get-default-sink` gives).
     is_default: bool,
+    /// The GStreamer element the device creates (`pulsesink`, `alsasrc`…),
+    /// read once from the element `describe` already had to build. It decides
+    /// which backend a device belongs to and how libmpv names it, and asking
+    /// again meant instantiating a whole element per device per question.
+    factory: Option<String>,
     /// Kept rather than rebuilt from the id: the device knows which element
     /// to instantiate and how to configure it, and asking it is the only way
     /// that stays correct when a machine has no sound server at all.
@@ -203,7 +213,7 @@ impl Audio {
         let device = devices
             .iter()
             .find(|device| device.direction == Direction::Output && device.id == preference.id)?;
-        mpv_device_name(element_factory(device).as_deref(), &device.id)
+        mpv_device_name(device.factory.as_deref(), &device.id)
     }
 
     fn element(&self, direction: Direction) -> Option<gst::Element> {
@@ -246,19 +256,46 @@ impl Audio {
     /// move the stream afterwards is the only mechanism left, and it is the
     /// same one a user would reach for in their own mixer.
     ///
-    /// A no-op when the user follows the system default, or when there is no
-    /// PulseAudio-compatible server to ask.
-    pub fn route_foreign_streams(&self) {
-        let sink = self.preference(Direction::Output);
-        if sink.follows_system() {
+    /// `start` is what opens the stream — `GtkMediaFile::play` — and it runs
+    /// here, once this process's existing streams have been listed. Only a
+    /// stream missing from that list is moved: the others are pipelines the
+    /// app already pointed at the device itself, and a call the user may have
+    /// routed somewhere else in its own window. Moving "every stream this
+    /// process owns" took that call with it, and a cue or voice message that
+    /// happened to be playing counted as the stream found, which ended the
+    /// search before GTK had opened the one it was for.
+    ///
+    /// Every attempt runs, because nothing in the listing says which new
+    /// stream is GTK's; a stream already moved is not moved again. The
+    /// preference is read at each attempt, so a speaker chosen while the
+    /// search runs is the one the stream goes to.
+    ///
+    /// When the user follows the system default, or there is no
+    /// PulseAudio-compatible server to ask, `start` runs and nothing moves.
+    pub fn route_foreign_streams(&self, start: impl FnOnce() + 'static) {
+        if self.preference(Direction::Output).follows_system() {
+            start();
             return;
         }
+        let audio = self.clone();
         glib::spawn_future_local(async move {
+            let before = glib::future_with_timeout(SNAPSHOT_TIMEOUT, own_streams())
+                .await
+                .ok()
+                .flatten();
+            start();
+            // No listing: without one there is no telling the new stream from
+            // the call, and a server that cannot list will not move either.
+            let Some(mut known) = before else {
+                return;
+            };
             for delay in ROUTING_ATTEMPTS {
                 glib::timeout_future(Duration::from_millis(delay)).await;
-                if move_own_streams(&sink.id).await {
+                let sink = audio.preference(Direction::Output);
+                if sink.follows_system() {
                     return;
                 }
+                move_new_streams(&sink.id, &mut known).await;
             }
         });
     }
@@ -290,7 +327,7 @@ impl Audio {
                 || held
                     .iter()
                     .zip(&devices)
-                    .any(|(before, after)| before.id != after.id);
+                    .any(|(before, after)| !before.same_listing(after));
             *held = devices;
             // A new default changes what "System default" means to a call
             // that follows it, even when no device came or went.
@@ -394,6 +431,17 @@ impl AudioDevice {
             id: self.id.clone(),
         }
     }
+
+    /// Whether the two describe the same entry as anything reading the list
+    /// sees it. A device that keeps its id but is renamed, or is reported in
+    /// the other direction or by another element, is a change Settings has to
+    /// show — comparing ids alone left it showing the old name.
+    fn same_listing(&self, other: &AudioDevice) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.direction == other.direction
+            && self.factory == other.factory
+    }
 }
 
 fn start_monitor() -> Option<gst::DeviceMonitor> {
@@ -442,6 +490,7 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
         .properties()
         .and_then(|properties| properties.get::<bool>("is-default").ok())
         .unwrap_or(false);
+    let factory = element.factory().map(|factory| factory.name().to_string());
     Some(AudioDevice {
         id,
         name: if name.is_empty() {
@@ -451,6 +500,7 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
         },
         direction,
         is_default,
+        factory,
         device,
     })
 }
@@ -476,22 +526,28 @@ fn preferred_backend(devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
     let mut pulse = Vec::new();
     let mut alsa = Vec::new();
     for device in devices {
-        match element_factory(&device).as_deref() {
+        match device.factory.as_deref() {
             Some("pulsesrc") | Some("pulsesink") => pulse.push(device),
             Some("alsasrc") | Some("alsasink") => alsa.push(device),
             _ => {}
         }
     }
     let mut chosen = if pulse.is_empty() { alsa } else { pulse };
+    keep_first_of_each(&mut chosen, |device| (device.direction, device.id.clone()));
     chosen.sort_by_cached_key(|device| device.name.to_lowercase());
-    chosen.dedup_by(|a, b| a.id == b.id);
     chosen
 }
 
-fn element_factory(device: &AudioDevice) -> Option<String> {
-    let element = device.device.create_element(None).ok()?;
-    let factory = element.factory()?;
-    Some(factory.name().to_string())
+/// Drops every entry after the first with the same key, wherever it sits.
+///
+/// Done before the list is sorted by name, not after: the same id reported
+/// under two names does not sort next to itself, so removing neighbours left
+/// it listed twice — and `element()` and `mpv_output` only ever find the
+/// first. The direction is part of the key because a sink and a source may
+/// share an id, and each is a device of its own.
+fn keep_first_of_each<T>(devices: &mut Vec<T>, key: impl Fn(&T) -> (Direction, String)) {
+    let mut seen = std::collections::HashSet::new();
+    devices.retain(|device| seen.insert(key(device)));
 }
 
 fn mpv_device_name(factory: Option<&str>, id: &str) -> Option<String> {
@@ -502,23 +558,37 @@ fn mpv_device_name(factory: Option<&str>, id: &str) -> Option<String> {
     }
 }
 
-/// Asks the sound server to move every playback stream this process owns onto
-/// `sink`. Returns true once at least one stream was moved, which is the
-/// signal to stop looking.
-async fn move_own_streams(sink: &str) -> bool {
-    let Some(json) = pactl(&["-f", "json", "list", "sink-inputs"]).await else {
-        return false;
+/// The sink-input indexes this process owns right now, or `None` when the
+/// sound server could not be asked.
+async fn own_streams() -> Option<Vec<u64>> {
+    let json = pactl(&["-f", "json", "list", "sink-inputs"]).await?;
+    Some(own_stream_indexes(&json, &std::process::id().to_string()))
+}
+
+/// Asks the sound server to move this process's streams that are not in
+/// `known` onto `sink`. A stream that moves joins `known`, so a later attempt
+/// leaves it alone; one the server refused is tried again next time.
+async fn move_new_streams(sink: &str, known: &mut Vec<u64>) {
+    let Some(streams) = own_streams().await else {
+        return;
     };
-    let mut moved = false;
-    for index in own_stream_indexes(&json, &std::process::id().to_string()) {
+    for index in new_streams(&streams, known) {
         if pactl(&["move-sink-input", &index.to_string(), sink])
             .await
             .is_some()
         {
-            moved = true;
+            known.push(index);
         }
     }
-    moved
+}
+
+/// The entries of `streams` that `known` does not hold.
+fn new_streams(streams: &[u64], known: &[u64]) -> Vec<u64> {
+    streams
+        .iter()
+        .copied()
+        .filter(|index| !known.contains(index))
+        .collect()
 }
 
 /// The sink-input indexes belonging to this process, out of `pactl -f json
@@ -592,6 +662,38 @@ mod tests {
     fn unreadable_stream_listings_move_nothing() {
         assert!(own_stream_indexes("not json", "77").is_empty());
         assert!(own_stream_indexes("[]", "77").is_empty());
+    }
+
+    #[test]
+    fn only_streams_opened_after_the_listing_are_moved() {
+        // 106 was already playing — a voice message, or a call routed in its
+        // own window — when the video asked for its stream to be moved.
+        let before = own_stream_indexes(SINK_INPUTS, "77");
+        assert_eq!(new_streams(&[106, 108, 131], &[106]), vec![108, 131]);
+        assert!(new_streams(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn a_device_listed_twice_is_kept_once_per_direction() {
+        // Sorted by name the two "hw:1,0" sinks are not neighbours, which is
+        // what let the same device through twice.
+        let mut devices = vec![
+            (Direction::Output, "hw:1,0", "Zebra speakers"),
+            (Direction::Output, "hw:2,0", "Headset"),
+            (Direction::Output, "hw:1,0", "Analog output"),
+            (Direction::Input, "hw:1,0", "Analog input"),
+        ];
+        keep_first_of_each(&mut devices, |(direction, id, _)| {
+            (*direction, (*id).to_owned())
+        });
+        assert_eq!(
+            devices,
+            vec![
+                (Direction::Output, "hw:1,0", "Zebra speakers"),
+                (Direction::Output, "hw:2,0", "Headset"),
+                (Direction::Input, "hw:1,0", "Analog input"),
+            ]
+        );
     }
 
     #[test]

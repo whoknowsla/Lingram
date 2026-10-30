@@ -148,6 +148,8 @@ voice-recording-folder-failed = Could not prepare the recording folder: { $error
 voice-no-recorder = This system has no working audio recorder
 voice-microphone-failed = The microphone could not be started
 voice-nothing-recorded = Nothing was recorded
+# The recorder never confirmed the end of the file, so it would not play.
+voice-recording-incomplete = The recording could not be finished, so it was not sent
 
 ## Audio devices.
 

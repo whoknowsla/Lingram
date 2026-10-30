@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -41,6 +42,43 @@ pub enum CallEffect {
     Failed,
 }
 
+/// Every embedded sound, so each one's data URI is encoded once.
+#[derive(Debug, Clone, Copy)]
+enum Cue {
+    Sent,
+    Received,
+    VoipIncoming,
+    VoipRingback,
+    VoipConnecting,
+    VoipBusy,
+    VoipEnd,
+    VoipFailed,
+}
+
+impl Cue {
+    const COUNT: usize = 8;
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Cue::Sent => SENT,
+            Cue::Received => RECEIVED,
+            Cue::VoipIncoming => VOIP_INCOMING,
+            Cue::VoipRingback => VOIP_RINGBACK,
+            Cue::VoipConnecting => VOIP_CONNECTING,
+            Cue::VoipBusy => VOIP_BUSY,
+            Cue::VoipEnd => VOIP_END,
+            Cue::VoipFailed => VOIP_FAILED,
+        }
+    }
+
+    /// The cue as a `data:` URI. The audio never changes, so it is encoded
+    /// the first time it is played rather than every time.
+    fn uri(self) -> &'static str {
+        static URIS: [OnceLock<String>; Cue::COUNT] = [const { OnceLock::new() }; Cue::COUNT];
+        URIS[self as usize].get_or_init(|| sound_data_uri(self.bytes()))
+    }
+}
+
 /// Plays short cues, keeping the stream alive until it finishes.
 #[derive(Clone)]
 pub struct Sounds {
@@ -61,104 +99,33 @@ impl Drop for SoundStream {
     }
 }
 
-impl Sounds {
-    pub fn new(prefs: &crate::prefs::Prefs, audio: &crate::audio::Audio) -> Self {
-        let enabled = Rc::new(std::cell::Cell::new(true));
-        let follower = Rc::clone(&enabled);
-        prefs.connect_changed(move |settings| follower.set(settings.sound_cues));
-        Sounds {
-            playing: Rc::new(RefCell::new(None)),
-            enabled,
-            audio: audio.clone(),
-        }
-    }
-
-    pub fn play(&self, effect: Effect) {
-        if !self.enabled.get() {
-            return;
-        }
-        let bytes = match effect {
-            Effect::Sent => SENT,
-            Effect::Received => RECEIVED,
-        };
-        let Some(pipeline) = crate::voice::build_stable_playbin() else {
-            return;
+impl SoundStream {
+    /// Builds a cue's pipeline and starts it, or says why not.
+    ///
+    /// The guard exists before anything can fail, so every way out — a bus
+    /// that could not be watched, a start refused part-way through, with
+    /// some elements already in `Ready` or `Paused` — puts the pipeline back
+    /// to `Null` before it is dropped. GStreamer otherwise disposes it with a
+    /// critical warning and the decoder and sink it held leak.
+    ///
+    /// `repetitions` is how many times the cue plays: `None` until stopped.
+    fn start(audio: &crate::audio::Audio, cue: Cue, repetitions: Option<u32>) -> Option<Self> {
+        let pipeline = crate::voice::build_stable_playbin()?;
+        let mut stream = SoundStream {
+            pipeline: pipeline.clone(),
+            watch: None,
         };
         // GStreamer's core data-URI source lets the cues remain embedded in
         // the binary without routing them through GtkMediaFile/playbin3.
-        let uri = sound_data_uri(bytes);
-        pipeline.set_property("uri", uri.as_str());
-        self.audio.apply_to_playbin(&pipeline);
+        pipeline.set_property("uri", cue.uri());
+        audio.apply_to_playbin(&pipeline);
         if let Ok(fakesink) = gst::ElementFactory::make("fakesink").build() {
             pipeline.set_property("video-sink", &fakesink);
         }
-
-        let watch = pipeline.bus().map(|bus| {
+        if let Some(bus) = pipeline.bus() {
+            let remaining = Rc::new(std::cell::Cell::new(repetitions));
             let pipeline = pipeline.clone();
-            bus.add_watch_local(move |_, message| match message.view() {
-                gst::MessageView::Eos(_) => {
-                    let _ = pipeline.set_state(gst::State::Null);
-                    glib::ControlFlow::Break
-                }
-                gst::MessageView::Error(error) => {
-                    tracing::warn!(error = %error.error(), "sound cue playback failed");
-                    let _ = pipeline.set_state(gst::State::Null);
-                    glib::ControlFlow::Break
-                }
-                _ => glib::ControlFlow::Continue,
-            })
-        });
-        let Ok(watch) = watch.transpose() else {
-            return;
-        };
-        if pipeline.set_state(gst::State::Playing).is_err() {
-            tracing::warn!("sound cue pipeline refused to start");
-            return;
-        }
-        *self.playing.borrow_mut() = Some(SoundStream { pipeline, watch });
-    }
-}
-
-/// The private-call sound channel. It is separate from message cues so an
-/// incoming ringtone cannot be cut off by an unrelated sent-message sound.
-#[derive(Clone)]
-pub struct CallSounds {
-    playing: Rc<RefCell<Option<SoundStream>>>,
-    audio: crate::audio::Audio,
-}
-
-impl CallSounds {
-    pub fn new(audio: &crate::audio::Audio) -> Self {
-        CallSounds {
-            playing: Rc::new(RefCell::new(None)),
-            audio: audio.clone(),
-        }
-    }
-
-    pub fn play(&self, effect: CallEffect) {
-        let (bytes, repetitions) = match effect {
-            CallEffect::Incoming => (VOIP_INCOMING, None),
-            CallEffect::Ringback => (VOIP_RINGBACK, None),
-            CallEffect::Connecting => (VOIP_CONNECTING, Some(1)),
-            CallEffect::Busy => (VOIP_BUSY, Some(4)),
-            CallEffect::End => (VOIP_END, Some(1)),
-            CallEffect::Failed => (VOIP_FAILED, Some(1)),
-        };
-        self.stop();
-        let Some(pipeline) = crate::voice::build_stable_playbin() else {
-            return;
-        };
-        let uri = sound_data_uri(bytes);
-        pipeline.set_property("uri", uri.as_str());
-        self.audio.apply_to_playbin(&pipeline);
-        if let Ok(fakesink) = gst::ElementFactory::make("fakesink").build() {
-            pipeline.set_property("video-sink", &fakesink);
-        }
-        let remaining = Rc::new(std::cell::Cell::new(repetitions));
-        let watch = pipeline.bus().map(|bus| {
-            let pipeline = pipeline.clone();
-            let remaining = Rc::clone(&remaining);
-            bus.add_watch_local(move |_, message| match message.view() {
+            let watch = bus.add_watch_local(move |_, message| match message.view() {
                 gst::MessageView::Eos(_) => {
                     let repeat = match remaining.get() {
                         None => true,
@@ -183,21 +150,77 @@ impl CallSounds {
                     }
                 }
                 gst::MessageView::Error(error) => {
-                    tracing::warn!(error = %error.error(), "call sound playback failed");
+                    tracing::warn!(error = %error.error(), ?cue, "sound cue playback failed");
                     let _ = pipeline.set_state(gst::State::Null);
                     glib::ControlFlow::Break
                 }
                 _ => glib::ControlFlow::Continue,
-            })
-        });
-        let Ok(watch) = watch.transpose() else {
-            return;
-        };
-        if pipeline.set_state(gst::State::Playing).is_err() {
-            tracing::warn!("call sound pipeline refused to start");
+            });
+            stream.watch = Some(watch.ok()?);
+        }
+        if stream.pipeline.set_state(gst::State::Playing).is_err() {
+            tracing::warn!(?cue, "sound cue pipeline refused to start");
+            return None;
+        }
+        Some(stream)
+    }
+}
+
+impl Sounds {
+    pub fn new(prefs: &crate::prefs::Prefs, audio: &crate::audio::Audio) -> Self {
+        let enabled = Rc::new(std::cell::Cell::new(true));
+        let follower = Rc::clone(&enabled);
+        prefs.connect_changed(move |settings| follower.set(settings.sound_cues));
+        Sounds {
+            playing: Rc::new(RefCell::new(None)),
+            enabled,
+            audio: audio.clone(),
+        }
+    }
+
+    pub fn play(&self, effect: Effect) {
+        if !self.enabled.get() {
             return;
         }
-        *self.playing.borrow_mut() = Some(SoundStream { pipeline, watch });
+        let cue = match effect {
+            Effect::Sent => Cue::Sent,
+            Effect::Received => Cue::Received,
+        };
+        if let Some(stream) = SoundStream::start(&self.audio, cue, Some(1)) {
+            *self.playing.borrow_mut() = Some(stream);
+        }
+    }
+}
+
+/// The private-call sound channel. It is separate from message cues so an
+/// incoming ringtone cannot be cut off by an unrelated sent-message sound.
+#[derive(Clone)]
+pub struct CallSounds {
+    playing: Rc<RefCell<Option<SoundStream>>>,
+    audio: crate::audio::Audio,
+}
+
+impl CallSounds {
+    pub fn new(audio: &crate::audio::Audio) -> Self {
+        CallSounds {
+            playing: Rc::new(RefCell::new(None)),
+            audio: audio.clone(),
+        }
+    }
+
+    pub fn play(&self, effect: CallEffect) {
+        let (cue, repetitions) = match effect {
+            CallEffect::Incoming => (Cue::VoipIncoming, None),
+            CallEffect::Ringback => (Cue::VoipRingback, None),
+            CallEffect::Connecting => (Cue::VoipConnecting, Some(1)),
+            CallEffect::Busy => (Cue::VoipBusy, Some(4)),
+            CallEffect::End => (Cue::VoipEnd, Some(1)),
+            CallEffect::Failed => (Cue::VoipFailed, Some(1)),
+        };
+        self.stop();
+        if let Some(stream) = SoundStream::start(&self.audio, cue, repetitions) {
+            *self.playing.borrow_mut() = Some(stream);
+        }
     }
 
     pub fn stop(&self) {
@@ -216,20 +239,33 @@ fn sound_data_uri(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const ALL: [Cue; Cue::COUNT] = [
+        Cue::Sent,
+        Cue::Received,
+        Cue::VoipIncoming,
+        Cue::VoipRingback,
+        Cue::VoipConnecting,
+        Cue::VoipBusy,
+        Cue::VoipEnd,
+        Cue::VoipFailed,
+    ];
+
+    #[test]
+    fn each_cue_keeps_its_own_cached_uri() {
+        for cue in ALL {
+            assert_eq!(cue.uri(), sound_data_uri(cue.bytes()), "{cue:?}");
+            // The same allocation the second time: encoded once.
+            assert!(std::ptr::eq(cue.uri(), cue.uri()));
+        }
+        assert_ne!(Cue::Sent.uri(), Cue::Received.uri());
+    }
+
     #[test]
     fn all_embedded_cues_decode_with_the_stable_backend() {
-        for (name, bytes) in [
-            ("sent", SENT),
-            ("received", RECEIVED),
-            ("incoming", VOIP_INCOMING),
-            ("ringback", VOIP_RINGBACK),
-            ("connecting", VOIP_CONNECTING),
-            ("busy", VOIP_BUSY),
-            ("end", VOIP_END),
-            ("failed", VOIP_FAILED),
-        ] {
+        for cue in ALL {
+            let name = format!("{cue:?}");
             let pipeline = crate::voice::build_stable_playbin().expect("playbin is installed");
-            pipeline.set_property("uri", sound_data_uri(bytes));
+            pipeline.set_property("uri", cue.uri());
             let sink = gst::ElementFactory::make("fakesink")
                 .build()
                 .expect("fakesink is installed");

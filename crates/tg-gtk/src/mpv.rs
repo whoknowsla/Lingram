@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
@@ -39,7 +39,9 @@ const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
-const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
+/// `GL_FRAMEBUFFER_BINDING`: which framebuffer object draws go to.
+const GL_FRAMEBUFFER_BINDING: c_uint = 0x8CA6;
 
 #[repr(C)]
 struct MpvHandle {
@@ -112,6 +114,7 @@ type RenderContextRender =
 type RenderContextReportSwap = unsafe extern "C" fn(*mut MpvRenderContext);
 type RenderContextFree = unsafe extern "C" fn(*mut MpvRenderContext);
 type EpoxyGetProcAddress = unsafe extern "C" fn(*const u8) -> *mut c_void;
+type GlGetIntegerv = unsafe extern "C" fn(c_uint, *mut c_int);
 
 /// The resolved libmpv/libepoxy entry points. Function pointers only: the
 /// `dlopen` handles are deliberately not kept, because the table is never
@@ -135,6 +138,9 @@ struct Api {
     render_context_free: RenderContextFree,
     epoxy_egl_get_proc_address: EpoxyGetProcAddress,
     epoxy_glx_get_proc_address: EpoxyGetProcAddress,
+    /// libepoxy's own dispatching `glGetIntegerv` — the one GTK calls — which
+    /// resolves against whichever context is current, EGL or GLX.
+    epoxy_gl_get_integerv: GlGetIntegerv,
 }
 
 impl Api {
@@ -199,6 +205,7 @@ impl Api {
                         epoxy_handle,
                         b"epoxy_glXGetProcAddressARB\0",
                     )?,
+                    epoxy_gl_get_integerv: pointer_symbol(epoxy_handle, b"epoxy_glGetIntegerv\0")?,
                 };
                 let version = (api.client_api_version)();
                 if !compatible_api_version(version) {
@@ -252,12 +259,20 @@ impl Api {
 /// back to GStreamer and nothing would say why. libmpv reads the locale only
 /// when a handle is created, so that is where this belongs.
 ///
-/// The common case is a read: `setlocale(cat, NULL)` only queries, and the
-/// write happens solely when something really has changed it back, which keeps
-/// this off the thread-safety hazard that `setlocale` otherwise is. Only
-/// `LC_NUMERIC` moves: dates, collation and messages keep the user's locale,
-/// and Rust's own formatting is locale-independent, so nothing this client
-/// renders changes.
+/// **The write is a known, accepted race.** `setlocale` is not thread-safe
+/// against other threads reading the locale at the same moment — glibc marks
+/// it `MT-Unsafe const:locale`, and TDLib, GStreamer and libmpv threads may be
+/// in `strtod` or `printf` here. Checking first does not remove that; it makes
+/// the write rare. The common case is a read (`setlocale(cat, NULL)` only
+/// queries), and the write happens only when something has really moved
+/// `LC_NUMERIC` away from "C" — in practice once, after `gtk::init` adopted the
+/// environment, and on the first player of the session. Writing once at
+/// start-up instead is what invariant 41 records as broken: `gtk::init` runs
+/// after anything that early and puts the locale back. The alternative to
+/// accepting the race is no libmpv at all, since `mpv_create` refuses
+/// without it. Only `LC_NUMERIC` moves: dates, collation and messages keep the
+/// user's locale, and Rust's own formatting is locale-independent, so nothing
+/// this client renders changes.
 fn force_c_numeric_locale() {
     // SAFETY: a null value queries the current locale rather than setting one,
     // and the returned pointer is owned by libc and only read here.
@@ -288,7 +303,6 @@ struct PlayerInner {
     handle: NonNull<MpvHandle>,
     render: RefCell<Option<NonNull<MpvRenderContext>>>,
     render_pending: Box<AtomicBool>,
-    pending_video_path: RefCell<Option<String>>,
     state: Cell<PlayerState>,
     state_handlers: RefCell<Vec<StateHandler>>,
     finished_handlers: RefCell<Vec<EventHandler>>,
@@ -366,7 +380,6 @@ impl Player {
                 handle,
                 render: RefCell::new(None),
                 render_pending: Box::new(AtomicBool::new(false)),
-                pending_video_path: RefCell::new(None),
                 state: Cell::new(PlayerState::Idle),
                 state_handlers: RefCell::new(Vec::new()),
                 finished_handlers: RefCell::new(Vec::new()),
@@ -411,8 +424,15 @@ impl Player {
     /// Builds the non-focusable video leaf. Loading is deferred until realize,
     /// after the render context exists, so libmpv never creates a foreign
     /// window of its own.
+    ///
+    /// The path stays with the widget rather than being consumed by the first
+    /// realize. Unrealizing frees the render context — the GL context goes
+    /// with the widget's surface — and freeing it while a file plays makes the
+    /// core drop the video track and mark the file failed (`render.h`,
+    /// "video will be disabled forcefully"). A later realize therefore loads
+    /// the file again, from where playback was, instead of failing the player
+    /// for want of a path the first realize had used up.
     pub fn video_widget(&self, path: &str) -> gtk::GLArea {
-        *self.inner.pending_video_path.borrow_mut() = Some(path.to_owned());
         let area = gtk::GLArea::builder()
             .auto_render(false)
             .focusable(false)
@@ -422,6 +442,8 @@ impl Player {
         area.set_accessible_role(gtk::AccessibleRole::Presentation);
 
         let player = self.clone();
+        let path = path.to_owned();
+        let loaded = Cell::new(false);
         area.connect_realize(move |area| {
             area.make_current();
             if let Some(error) = area.error() {
@@ -432,10 +454,13 @@ impl Player {
                 player.fail(error);
                 return;
             }
-            let Some(path) = player.inner.pending_video_path.borrow_mut().take() else {
-                player.fail("No video was selected".to_owned());
-                return;
-            };
+            if loaded.replace(true) {
+                // `start` is the file's starting point for the next load;
+                // pause is a player property and survives the reload.
+                if let Some(position) = player.position() {
+                    let _ = player.set_property("start", &position.to_string());
+                }
+            }
             if let Err(error) = player.load(&path) {
                 player.fail(error);
             }
@@ -723,13 +748,33 @@ impl Player {
         Ok(())
     }
 
+    /// Draws the current frame into the framebuffer GTK bound for this
+    /// `render` emission.
+    ///
+    /// That framebuffer is GTK's own object, not 0: `GtkGLArea` renders into a
+    /// texture it attaches to a framebuffer of its own and binds before it
+    /// emits `render` (`gtk_gl_area_attach_buffers`), so it is asked for here
+    /// rather than assumed. Framebuffer 0 is the surface's default one, which
+    /// GTK never shows for this widget.
+    ///
+    /// And it draws every time it is asked, paused or not. GTK emits `render`
+    /// whenever it needs the area repainted — a resize, a newly allocated
+    /// texture — and hands over a texture from its pool whose contents are
+    /// whatever was last in it. libmpv redraws its last frame when no new one
+    /// is queued (`mpv_render_context_render`), so a paused video still shows
+    /// the frame it stopped on.
     fn render(&self, area: &gtk::GLArea) -> Result<(), String> {
         let Some(render) = *self.inner.render.borrow() else {
             return Ok(());
         };
+        let mut bound: c_int = 0;
+        // SAFETY: GTK makes the area's context current before `render` is
+        // emitted, which is the only place this runs; `bound` is a valid
+        // `GLint` for the single value `GL_FRAMEBUFFER_BINDING` writes.
+        unsafe { (self.inner.api.epoxy_gl_get_integerv)(GL_FRAMEBUFFER_BINDING, &mut bound) };
         let scale = area.scale_factor().max(1);
         let mut fbo = MpvOpenGlFbo {
-            fbo: 0,
+            fbo: bound,
             width: area.width().max(1) * scale,
             height: area.height().max(1) * scale,
             internal_format: 0,
@@ -750,10 +795,10 @@ impl Player {
             },
         ];
         unsafe {
-            let updates = (self.inner.api.render_context_update)(render.as_ptr());
-            if updates & MPV_RENDER_UPDATE_FRAME == 0 && self.state() == PlayerState::Paused {
-                return Ok(());
-            }
+            // Acknowledges the update callback, as `render.h` asks of the
+            // render thread. Its flags say whether a *new* frame is queued,
+            // which no longer decides whether to draw (see above).
+            (self.inner.api.render_context_update)(render.as_ptr());
             let result =
                 (self.inner.api.render_context_render)(render.as_ptr(), params.as_mut_ptr());
             if result < 0 {
@@ -780,26 +825,40 @@ impl Player {
 
 impl Drop for PlayerInner {
     fn drop(&mut self) {
-        // Deliberately *not* freeing the render context here.
+        // The ordinary path frees the render context before this runs:
+        // `connect_unrealize` makes the area's context current and calls
+        // `free_render_context()`, and that handler holds a strong `Player`,
+        // so the last reference cannot go while the area is realized.
         //
-        // `render_gl.h` requires the GL context to be current when
-        // `mpv_render_context_free` runs, and this drop has no idea which
-        // context is. The ordinary path honours it — `connect_unrealize`
-        // calls `make_current()` and then `free_render_context()` — and it is
-        // the path that actually runs, because that handler holds a strong
-        // `Player`. Reaching here with a live render context therefore means
-        // either the widget was destroyed without emitting `unrealize` or
-        // `make_current()` failed, and in both cases calling into the GL
-        // renderer with the wrong context current is a crash inside the
-        // driver rather than the leak it replaces.
-        //
-        // `terminate_destroy` below is safe regardless: it is the plain
-        // client API, and it releases the render context's own reference.
-        if self.render.get_mut().take().is_some() {
+        // A render context still here means the widget went without emitting
+        // `unrealize`, and then neither way out is safe. `render_gl.h` wants
+        // the GL context current for `mpv_render_context_free`, and this drop
+        // does not know which one that is — freeing it off-context is a crash
+        // inside the driver. And `render.h` says the render context must be
+        // freed *before* the core is destroyed: `mpv_terminate_destroy` with
+        // one alive is undefined behaviour (the core waits on a video output
+        // that cannot be torn down). So both are left behind, deliberately,
+        // after the two things that are safe without GL: the update callback
+        // is cleared, because it points at `render_pending`, which is freed
+        // with this struct; and playback is stopped, so a core nobody can
+        // reach does not go on making sound.
+        if let Some(render) = self.render.get_mut().take() {
             tracing::warn!(
-                "a libmpv render context outlived its GL area; leaving it to \
-                 mpv_terminate_destroy rather than freeing it off-context"
+                "a libmpv render context outlived its GL area; leaving it and \
+                 its player allocated rather than freeing either unsafely"
             );
+            let stop = [c"stop".as_ptr(), ptr::null()];
+            // SAFETY: plain client-API calls on live handles; neither touches
+            // GL. The command array is NUL-terminated as `mpv_command` needs.
+            unsafe {
+                (self.api.render_context_set_update_callback)(
+                    render.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                );
+                (self.api.command)(self.handle.as_ptr(), stop.as_ptr());
+            }
+            return;
         }
         unsafe { (self.api.terminate_destroy)(self.handle.as_ptr()) };
     }
@@ -1092,8 +1151,57 @@ mod tests {
             player.inner.render.borrow().is_some(),
             "libmpv OpenGL context was not created"
         );
+
+        // And the picture GTK shows is the image. The area draws into a
+        // framebuffer of GTK's own, not 0, and only a render that targets it
+        // reaches the screen; a render GTK asks for must draw even when no new
+        // frame is queued. `queue_render` before each look makes GTK ask.
+        let expected = [0x80_u8, 0x40, 0x20]; // B, G, R of the test image
+        let close_to = |pixel: &[u8]| {
+            pixel
+                .iter()
+                .zip(expected)
+                .all(|(got, want)| got.abs_diff(want) <= 12)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(900);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            while glib::MainContext::default().iteration(false) {}
+            area.queue_render();
+            seen = centre_pixel(&area).unwrap_or_default();
+            if seen.len() == 4 && close_to(&seen[..3]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         window.close();
         while glib::MainContext::default().iteration(false) {}
         let _ = std::fs::remove_file(image);
+        assert!(
+            seen.len() == 4 && close_to(&seen[..3]),
+            "the GL area shows {seen:02x?}, not the image's {expected:02x?}"
+        );
+    }
+
+    /// The centre pixel of what `widget` shows, as GTK composites it
+    /// (B, G, R, A), rendered by the widget's own renderer.
+    fn centre_pixel(widget: &impl IsA<gtk::Widget>) -> Option<Vec<u8>> {
+        let widget = widget.as_ref();
+        let (width, height) = (widget.width(), widget.height());
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // Through the parent, as GTK draws it: that re-runs the area's
+        // snapshot, and with it the `render` that `queue_render` asked for.
+        let snapshot = gtk::Snapshot::new();
+        widget.parent()?.snapshot_child(widget, &snapshot);
+        let node = snapshot.to_node()?;
+        let renderer = widget.native()?.renderer()?;
+        let texture = renderer.render_texture(&node, None);
+        let stride = texture.width() as usize * 4;
+        let mut data = vec![0_u8; stride * texture.height() as usize];
+        texture.download(&mut data, stride);
+        let offset = (texture.height() as usize / 2) * stride + (texture.width() as usize / 2) * 4;
+        Some(data[offset..offset + 4].to_vec())
     }
 }
