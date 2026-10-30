@@ -32,7 +32,7 @@ use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::session::ForumTopicOffset;
 use tg_core::topics::{self, TopicAction, TopicContext};
 use tg_core::types::{ChatId, ChatMemberStatus, ForumTopic, ForumTopicId};
-use tg_core::Session;
+use tg_core::{Session, TdError};
 use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
@@ -228,17 +228,35 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         },
     );
 
+    // Weak, in every handler on a widget the controller owns: a strong one
+    // would be a cycle neither could leave. `Topics` holds the controller,
+    // and the event task already holds it weakly for the same reason.
     list.connect_row_activated({
-        let controller = Rc::clone(&controller);
-        move |_, row| Controller::activate(&controller, row.index().max(0) as usize)
+        let controller = Rc::downgrade(&controller);
+        move |_, row| {
+            let (Some(controller), Ok(index)) =
+                (controller.upgrade(), usize::try_from(row.index()))
+            else {
+                return;
+            };
+            Controller::activate(&controller, index);
+        }
     });
     search.connect_search_changed({
-        let controller = Rc::clone(&controller);
-        move |_| Controller::reload(&controller)
+        let controller = Rc::downgrade(&controller);
+        move |_| {
+            if let Some(controller) = controller.upgrade() {
+                Controller::reload(&controller);
+            }
+        }
     });
     new_button.connect_clicked({
-        let controller = Rc::clone(&controller);
-        move |_| Controller::present_editor(&controller, None)
+        let controller = Rc::downgrade(&controller);
+        move |_| {
+            if let Some(controller) = controller.upgrade() {
+                Controller::present_editor(&controller, None);
+            }
+        }
     });
     wire_keys(&controller);
 
@@ -348,14 +366,26 @@ impl Controller {
     /// follows.
     async fn refresh_topic(controller: &Rc<Controller>, topic_id: ForumTopicId) {
         let chat_id = controller.chat_id.get();
-        let Ok(topic) = controller.session.forum_topic(chat_id, topic_id).await else {
-            // A topic that can no longer be read has usually been deleted.
-            Self::remove_topic(controller, topic_id);
-            return;
-        };
+        let result = controller.session.forum_topic(chat_id, topic_id).await;
+        // The reader may have moved to another forum while this was out, and
+        // topic ids repeat between forums — General's is the same in all of
+        // them. Nothing below may touch a list that is not this forum's.
         if controller.chat_id.get() != chat_id {
             return;
         }
+        let topic = match result {
+            Ok(topic) => topic,
+            Err(error) if topic_is_gone(&error) => {
+                Self::remove_topic(controller, topic_id);
+                return;
+            }
+            // A timeout, a lost connection or a flood wait says nothing
+            // about the topic; its row stays as it was.
+            Err(error) => {
+                tracing::warn!(%error, "re-reading a forum topic failed");
+                return;
+            }
+        };
         if !topics::is_listed(&topic, controller.manages_topics()) {
             Self::remove_topic(controller, topic_id);
             return;
@@ -372,10 +402,25 @@ impl Controller {
                 }
                 controller.rows.borrow_mut()[index] = Some(topic);
             }
-            // A topic created while the list is open. Reloading is the honest
-            // answer: its place in the order is TDLib's to decide, and
-            // guessing it would put a new topic in the wrong place.
-            None => Self::reload(controller),
+            // A topic the list does not hold. New, or lifted to the top by a
+            // new message, it lands among the rows drawn, and reloading is
+            // the honest answer: its place is TDLib's to decide, and guessing
+            // it would put the topic in the wrong place. Past the last row
+            // while pages remain, it belongs to a page not yet loaded and
+            // arrives with it — reloading for every message there would
+            // throw away the pages the reader had loaded.
+            None => {
+                let more_to_load =
+                    !controller.exhausted.get() || controller.rows.borrow().len() >= MAX_ROWS;
+                let reload = {
+                    let rows = controller.rows.borrow();
+                    let last = rows.iter().rev().find_map(Option::as_ref);
+                    topics::update_needs_reload(&topic, last, more_to_load)
+                };
+                if reload {
+                    Self::reload(controller);
+                }
+            }
         }
     }
 
@@ -449,7 +494,13 @@ impl Controller {
             controller.loading.set(false);
             if controller.generation.get() != generation || controller.chat_id.get() != chat_id {
                 if controller.pending.replace(false) {
+                    // The load that replaces this one carries the place to
+                    // return to.
                     Self::load(&controller);
+                } else {
+                    // Nothing follows to carry it; kept, it would wait for
+                    // some unrelated load and pull focus then.
+                    controller.resume.replace(None);
                 }
                 return;
             }
@@ -458,11 +509,23 @@ impl Controller {
                 Ok(page) => page,
                 Err(error) => {
                     tracing::warn!(%error, "loading forum topics failed");
+                    // The place to return to belonged to this load. Kept,
+                    // the next one — a search typed into the entry — would
+                    // pull focus into the list mid-word, and `reload` would
+                    // stop recording where the reader is.
+                    let resume = controller.resume.replace(None);
                     controller.status.set_label(&t!("topics-load-failed"));
                     controller.announcer.announce(
                         Class::Urgent,
                         &t!("topics-load-failed-detail", error = error.to_string()),
                     );
+                    // "Load more" failing leaves its row, and focus on it. A
+                    // reload or an opening took every row, the reader's with
+                    // it: the list itself keeps the keyboard in this surface,
+                    // where Escape still leads back.
+                    if matches!(resume, Some(Resume::First | Resume::Topic { .. })) {
+                        focus::focus_list(&controller.list);
+                    }
                     return;
                 }
             };
@@ -698,9 +761,11 @@ impl Controller {
     /// server answers with `updateForumTopic`, which the subscription turns
     /// into a re-read of exactly that row.
     fn apply(controller: &Rc<Controller>, action: TopicAction, topic: ForumTopic) {
+        // The forum the menu was opened in, read now rather than when the
+        // task first runs.
+        let chat_id = controller.chat_id.get();
         let controller = Rc::clone(controller);
         glib::spawn_future_local(async move {
-            let chat_id = controller.chat_id.get();
             let id = topic.info.id;
             let session = &controller.session;
             let result = match action {
@@ -758,6 +823,13 @@ impl Controller {
         // in it.
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
+        // The forum the question is about, fixed before it is asked. While
+        // it is up the surface can close (topics turned off elsewhere) or
+        // another forum can open; read afterwards, the id would be 0, or the
+        // same topic id would name a topic there — General's is the same in
+        // every forum. The answer is about this forum's topic, and its
+        // outcome is said whichever list is on screen by then.
+        let chat_id = controller.chat_id.get();
         let controller = Rc::clone(controller);
         glib::spawn_future_local(async move {
             controller.dialog_open.set(true);
@@ -766,7 +838,6 @@ impl Controller {
             if answer != "delete" {
                 return;
             }
-            let chat_id = controller.chat_id.get();
             match controller
                 .session
                 .delete_forum_topic(chat_id, topic.info.id)
@@ -781,8 +852,10 @@ impl Controller {
                         ),
                     );
                     // TDLib publishes no update for a topic that is gone.
-                    Self::remove_topic(&controller, topic.info.id);
-                    focus::focus_list(&controller.list);
+                    if controller.chat_id.get() == chat_id {
+                        Self::remove_topic(&controller, topic.info.id);
+                        focus::focus_list(&controller.list);
+                    }
                 }
                 Err(error) => controller.announcer.announce(
                     Class::Urgent,
@@ -916,13 +989,16 @@ impl Controller {
             move |_| validate()
         });
 
-        cancel.connect_clicked({
-            let window = window.clone();
-            move |_| window.close()
-        });
+        crate::widgets::close_on_click(&cancel, &window);
+        // The forum this dialog creates in or renames in, fixed now: the
+        // surface may close or move to another forum while it is up, and the
+        // write still belongs to the forum it was asked in.
+        let chat_id = controller.chat_id.get();
         save.connect_clicked({
             let controller = Rc::clone(controller);
-            let window = window.clone();
+            // Weak: the button is inside this window, and a strong reference
+            // would be a cycle that kept the window after it closed.
+            let window = window.downgrade();
             let name = name.clone();
             let status = status.clone();
             let colors = colors.clone();
@@ -947,7 +1023,6 @@ impl Controller {
                 let save = save.clone();
                 let existing = existing.clone();
                 glib::spawn_future_local(async move {
-                    let chat_id = controller.chat_id.get();
                     let result = match &existing {
                         Some(topic) => controller
                             .session
@@ -972,6 +1047,11 @@ impl Controller {
                     };
                     match result {
                         Ok(created) => {
+                            // Closed before it is said, so the announcement
+                            // comes from the window the user is back in.
+                            if let Some(window) = window.upgrade() {
+                                window.close();
+                            }
                             controller.announcer.announce(
                                 Class::Info,
                                 &if created.is_some() {
@@ -980,6 +1060,11 @@ impl Controller {
                                     t!("topics-renamed", name = text.as_str())
                                 },
                             );
+                            // The list is redrawn only if it still shows the
+                            // forum this was saved in.
+                            if controller.chat_id.get() != chat_id {
+                                return;
+                            }
                             // Focus follows the topic just saved: the dialog
                             // was opened from the list, and the reload is
                             // about to replace the row it came from.
@@ -998,7 +1083,6 @@ impl Controller {
                                     .unwrap_or(0);
                                 *controller.resume.borrow_mut() = Some(Resume::Topic { id, index });
                             }
-                            window.close();
                             Self::reload(&controller);
                         }
                         Err(error) => {
@@ -1032,8 +1116,12 @@ fn wire_keys(controller: &Rc<Controller>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let controller = Rc::clone(controller);
+        // Weak: these controllers live on the list the controller owns.
+        let controller = Rc::downgrade(controller);
         move |_, key, _, state| {
+            let Some(controller) = controller.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             if menu::is_context_menu_key(key, state) {
                 Controller::open_menu(&controller, None);
                 return glib::Propagation::Stop;
@@ -1053,8 +1141,11 @@ fn wire_keys(controller: &Rc<Controller>) {
     let click = gtk::GestureClick::new();
     click.set_button(gtk::gdk::BUTTON_SECONDARY);
     click.connect_pressed({
-        let controller = Rc::clone(controller);
+        let controller = Rc::downgrade(controller);
         move |_, _, x, y| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
             if let Some(row) = controller.list.row_at_y(y as i32) {
                 row.grab_focus();
                 controller.list.select_row(Some(&row));
@@ -1070,4 +1161,46 @@ fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
         label.set_label(narration);
     }
     row.update_property(&[gtk::accessible::Property::Label(narration)]);
+}
+
+/// Whether re-reading a topic failed because the topic is gone.
+///
+/// TDLib answers `getForumTopic` for a deleted topic with an empty result,
+/// which reaches a client as 404 (`ForumTopicManager::on_get_forum_topic`
+/// sets a null value, `Td::send_result` turns that into "Not Found"); the
+/// server's own words for an id that names nothing are `TOPIC_ID_INVALID`
+/// and `TOPIC_DELETED`. Anything else — a timeout, a lost connection, a
+/// flood wait — says nothing about the topic.
+fn topic_is_gone(error: &TdError) -> bool {
+    match error {
+        TdError::Api { code: 404, .. } => true,
+        TdError::Api { message, .. } => {
+            message.contains("TOPIC_ID_INVALID") || message.contains("TOPIC_DELETED")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(code: i32, message: &str) -> TdError {
+        TdError::Api {
+            code,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_a_missing_topic_removes_its_row() {
+        assert!(topic_is_gone(&api(404, "Not Found")));
+        assert!(topic_is_gone(&api(400, "TOPIC_ID_INVALID")));
+        assert!(topic_is_gone(&api(400, "TOPIC_DELETED")));
+
+        assert!(!topic_is_gone(&api(420, "FLOOD_WAIT_30")));
+        assert!(!topic_is_gone(&api(500, "Request timeout")));
+        assert!(!topic_is_gone(&api(400, "CHANNEL_PRIVATE")));
+        assert!(!topic_is_gone(&TdError::ClientClosed));
+    }
 }

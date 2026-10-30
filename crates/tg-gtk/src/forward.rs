@@ -179,8 +179,27 @@ pub fn present(
                         .forward_messages(chat_id, from_chat_id, ids, send_copy, false)
                         .await
                     {
-                        Ok(()) => {
+                        Ok(sent) if sent == count => {
                             announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
+                        }
+                        // TDLib refuses single messages with a null in the
+                        // answer, not with an error: say what really went.
+                        Ok(sent) => {
+                            tracing::warn!(
+                                to_chat_id = chat_id,
+                                from_chat_id,
+                                count,
+                                sent,
+                                "some messages could not be forwarded"
+                            );
+                            announcer.announce(
+                                Class::Urgent,
+                                &if sent == 0 {
+                                    t!("forward-none", count = count)
+                                } else {
+                                    t!("forward-partial", sent = sent, count = count)
+                                },
+                            )
                         }
                         Err(error) => {
                             // The announcement carries the reason; the log

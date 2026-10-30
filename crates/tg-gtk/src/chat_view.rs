@@ -4784,25 +4784,37 @@ fn submit_composer(inner: &Rc<Inner>) {
                 #[strong]
                 inner,
                 async move {
-                    if let Err(e) = inner
+                    if let Err(failure) = inner
                         .session
                         .send_formatted_text(chat_id, topic, reply_to, &formatted)
                         .await
                     {
+                        let error = failure.error.to_string();
                         inner.announcer.announce(
                             Class::Urgent,
-                            &t!("chat-view-send-failed-error", error = e.to_string()),
+                            &if failure.sent_parts == 0 {
+                                t!("chat-view-send-failed-error", error = error)
+                            } else {
+                                t!(
+                                    "chat-view-send-failed-partly",
+                                    sent = failure.sent_parts,
+                                    parts = failure.parts,
+                                    error = error
+                                )
+                            },
                         );
-                        // Restore the text so nothing is lost.
+                        // Put back what did not go, so nothing is lost and
+                        // nothing already in the chat is sent twice.
+                        let unsent = failure.unsent;
                         inner.programmatic_edit.set(true);
                         let buffer = inner.composer_view.buffer();
-                        buffer.set_text(&formatted.text);
-                        apply_named_mentions_from_formatted(&buffer, &formatted);
+                        buffer.set_text(&unsent.text);
+                        apply_named_mentions_from_formatted(&buffer, &unsent);
                         inner.programmatic_edit.set(false);
                         inner
                             .composer
                             .borrow_mut()
-                            .set_formatted_text_from_user(formatted.clone());
+                            .set_formatted_text_from_user(unsent);
                     }
                 }
             ));

@@ -103,6 +103,11 @@ forward-without-author = Gönderenin adını göstermeden ilet
 forward-done = { $count } mesaj şuraya iletildi: { $title }
 forward-done-unnamed = { $count } mesaj sohbete iletildi
 forward-failed = İletilemedi: { $error }
+forward-partial = { $count } mesajdan yalnızca { $sent } tanesi iletildi; geri kalanı iletilemedi
+forward-none = { $count ->
+    [one] Mesaj iletilemedi
+   *[other] { $count } mesajın hiçbiri iletilemedi
+}
 
 ## Fotoğraf ya da dosya eklemek
 

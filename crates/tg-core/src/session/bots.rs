@@ -337,6 +337,11 @@ impl Session {
     /// Forwards messages to another chat. TDLib preserves album grouping and
     /// re-orders by id itself, so the caller only sorts for determinism
     /// (`subsystem-message-operations.md`).
+    ///
+    /// Returns how many were forwarded. TDLib answers a message it could not
+    /// forward with `null` in its place rather than with an error, so the
+    /// request succeeding says nothing about each message; the caller says
+    /// what really happened.
     pub async fn forward_messages(
         &self,
         to_chat_id: ChatId,
@@ -344,9 +349,10 @@ impl Session {
         mut message_ids: Vec<MessageId>,
         send_copy: bool,
         remove_caption: bool,
-    ) -> TdResult<()> {
+    ) -> TdResult<usize> {
         message_ids.sort_unstable();
-        self.handle
+        let response = self
+            .handle
             .send_raw(json!({
                 "@type": "forwardMessages",
                 "chat_id": to_chat_id,
@@ -355,8 +361,8 @@ impl Session {
                 "send_copy": send_copy,
                 "remove_caption": remove_caption,
             }))
-            .await
-            .map(drop)
+            .await?;
+        Ok(forwarded_count(&response))
     }
 
     /// Public `t.me` link for a message, available only where
@@ -404,5 +410,32 @@ impl Session {
             }))
             .await
             .map(drop)
+    }
+}
+
+/// How many messages a `forwardMessages` answer holds: the ones TDLib could
+/// not forward are `null`.
+fn forwarded_count(response: &Value) -> usize {
+    response["messages"].as_array().map_or(0, |messages| {
+        messages.iter().filter(|m| m.is_object()).count()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_tdlib_could_not_forward_is_not_counted() {
+        let answer = serde_json::json!({
+            "@type": "messages",
+            "total_count": 3,
+            "messages": [{"@type": "message", "id": 1}, null, {"@type": "message", "id": 3}],
+        });
+        assert_eq!(forwarded_count(&answer), 2);
+        assert_eq!(
+            forwarded_count(&serde_json::json!({"@type": "messages"})),
+            0
+        );
     }
 }

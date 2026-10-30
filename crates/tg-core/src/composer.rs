@@ -305,6 +305,17 @@ pub fn split_formatted_text(text: &FormattedText, limit: usize) -> Vec<Formatted
     parts
 }
 
+/// `text` from UTF-16 offset `start` to its end, entities clipped and moved
+/// with it: what is left of a message once its first `start` units are sent.
+pub fn formatted_text_from(text: &FormattedText, start: usize) -> FormattedText {
+    let units: Vec<u16> = text.text.encode_utf16().collect();
+    let start = start.min(units.len());
+    FormattedText {
+        text: String::from_utf16_lossy(&units[start..]),
+        entities: clip_entities(&text.entities, start as i64, units.len() as i64),
+    }
+}
+
 fn clip_entities(entities: &serde_json::Value, start: i64, end: i64) -> serde_json::Value {
     let Some(list) = entities.as_array() else {
         return serde_json::Value::Array(vec![]);
@@ -335,6 +346,34 @@ fn clip_entities(entities: &serde_json::Value, start: i64, end: i64) -> serde_js
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left after the parts that went is the rest of the text, the
+    /// same split the sender made, entities moved with it.
+    #[test]
+    fn the_unsent_rest_continues_where_the_sent_parts_stop() {
+        let text = FormattedText {
+            text: "aaaa bbbb cccc".to_owned(),
+            entities: serde_json::json!([
+                {"@type": "textEntity", "offset": 10, "length": 4,
+                 "type": {"@type": "textEntityTypeBold"}}
+            ]),
+        };
+        let parts = split_formatted_text(&text, 5);
+        let first: usize = parts[0].text.encode_utf16().count();
+        let rest = formatted_text_from(&text, first);
+        let joined: String = parts[1..].iter().map(|part| part.text.as_str()).collect();
+        assert_eq!(rest.text, joined);
+        assert_eq!(rest.entities[0]["offset"], 10 - first as i64);
+        assert_eq!(rest.entities[0]["length"], 4);
+        assert_eq!(
+            formatted_text_from(&text, 0),
+            FormattedText {
+                text: text.text.clone(),
+                entities: text.entities.clone(),
+            }
+        );
+        assert!(formatted_text_from(&text, 99).text.is_empty());
+    }
 
     #[test]
     fn draft_flush_skips_unchanged() {

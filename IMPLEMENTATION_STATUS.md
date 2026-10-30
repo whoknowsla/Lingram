@@ -2245,11 +2245,16 @@ a control that already existed at one point and was bypassed at a sibling.
     `$ORIGIN/../..` entries meant for `target/debug` were linked into the
     release binary, and whoever could write to the install directory's
     grandparent — a shared `/tmp` — ran code in Lingram before `main`,
-    through `DT_NEEDED` and the bare-soname `dlopen`s. The config now holds
-    only `$ORIGIN`; `build-support/dev-rpath.rs`, the build script of the
-    three crates that link TDLib, adds the build tree as an *absolute* path
-    in non-release profiles; and the release workflow refuses a binary whose
-    `RUNPATH` is anything but `$ORIGIN`.
+    through `DT_NEEDED` and the bare-soname `dlopen`s. `build-support/dev-rpath.rs`,
+    the build script of the three crates that link TDLib, now emits `$ORIGIN`
+    in every Linux profile — `.cargo/config.toml` is gone, because a
+    `target.<cfg>.rustflags` entry is silently dropped whenever `RUSTFLAGS`,
+    `CARGO_ENCODED_RUSTFLAGS` or `build.rustflags` is set — and adds the build
+    tree, canonical and absolute, only to unoptimized dev builds
+    (`PROFILE=debug` and `OPT_LEVEL=0`; a profile meant to ship inherits from
+    `release`). `TDJSON_LIB_DIR` is validated (`build-support/tdjson.rs`), and
+    the release workflow refuses a binary whose `RUNPATH` is anything but
+    `$ORIGIN`.
 
 100. **Markdown is the composer's convention, not the transport's.** (#2.)
      `Session::send_text` — a bot's reply-keyboard label, a bot command —
@@ -2652,6 +2657,151 @@ a control that already existed at one point and was bypassed at a sibling.
        sliced (Turkish `I`/`İ`; a month name cut at three bytes). In Turkish
        a name never takes a case ending, because the ending follows vowels
        the catalog cannot know: "{ $name } adlı kişiyi engelle".
+
+126. **The 2026-10-30 review: what every answer from TDLib is allowed to
+     mean.** The owner's review (`ocr_findings.txt`, 474 findings) was
+     verified finding by finding and fixed; the false ones were left with the
+     evidence. The rules below are what the fixes now hold.
+     - **Requests are ordered, bounded and owned.** `Session::spawn_send`
+       hands the request to TDLib on the caller's thread, so fire-and-forget
+       requests arrive in call order. Every wait for the reducer to apply an
+       update TDLib already sent (`wait_for_store`, `wait_for_chat`) is
+       bounded at 10 s, runs on the tg-core runtime and is cancelled with its
+       caller. A pending td-client request belongs to its client:
+       `unregister_client` or that client's `authorizationStateClosed`
+       releases it as `ClientClosed`, and once `shutdown_global` begins
+       nothing reaches `td_send`. Amends 32: an engine's `Drop` raises a stop
+       flag before joining, so the join waits for one step plus `ntg_stop`.
+     - **An answer missing what it must carry is an error, not a default.**
+       A link, an id, a join payload, an invite URL, a member status, a
+       report option id: absent, empty or out of range is `TdError::Decode`
+       (or, for a report, an unknown answer), never `0`, `""` or an ordinary
+       member. `forwardMessages` refuses single messages with `null` in their
+       place, so the count forwarded is what is announced. A long message
+       refused part-way returns what did not go (`SendFailure::unsent`), and
+       only that is put back in the message box.
+     - **Events that only say "re-read" are coalesced.** `FileUpdated` and
+       `CallSignalingData` keep at most one unread event per file or call id
+       per subscriber (`events::Subscription`); signaling is drained with
+       `call_signals_after` from the consumer's own cursor. Chat folders come
+       only from `updateChatFolders` (`Store::chat_folders`): TDLib has no
+       request that lists them. `NotificationsSynchronized` carries its
+       snapshot.
+     - **An account's directory and slot.** The directory is made `0700`
+       (narrowed if wider, refused if someone else owns it) before every
+       `setTdlibParameters`. `Registry::remove` retires the directory before
+       dropping the record, `Registry::add` refuses a slot whose directory
+       cannot be created, and ids are counted in `u64` and never recycled.
+       While an account's client is being let go of (`AccountManager::closing`)
+       no client starts for it, and a slot whose client never confirmed
+       closing is not retired this run. Store and cache locks recover from
+       poisoning.
+
+127. **A setting is read before it is drawn, and written one change at a
+     time.** Every read-modify-write of a notification scope, a privacy
+     setting or an auto-download network, and the page's own read of it, goes
+     through one queue per setting (`settings::Serial`); a read queued before
+     a flip does not redraw over it (`Generation`), and a failed write
+     redraws from the server or the recorded value, never from a guessed
+     opposite. A server-backed control is insensitive until read and says
+     "Could not be read" otherwise; a server value missing from its list is
+     offered as itself, never drawn as a neighbour (extends 113). Privacy
+     rules are written back in the server's order, and `settings.json` is
+     read field by field, an unreadable file moved aside before defaults are
+     used. A dialog allows one write in flight, guarded by a flag rather than
+     insensitive buttons so focus stays put, and closes before it announces
+     its outcome: `Announcer::target` never picks a hidden window.
+
+128. **Rights, as TDLib itself reads them.**
+     - `can_manage_chat` has no check box but is carried through an edit,
+       written as TDLib derives it (true with any other right), and an
+       administrator holding nothing else is not demoted by a save that
+       changed nothing; Dismiss is the way to demote one. A promotion is
+       capped by the actor's rights when it is written, not only where the
+       editor starts (70).
+     - A kept restriction expiry that has run out, or is within TDLib's
+       30-second "forever" window, is neither offered nor written back. A
+       removed member is not offered Restrict, whose write would lift the
+       ban. Restricted-and-left (`is_member: false`) is outside the chat,
+       like `Left`, for the composer, the discussion exception and Join.
+     - Auto-delete follows `can_change_info_and_settings`: a group's
+       chat-wide `can_change_info` grants it to members and administrators.
+       An administrator may create topics wherever members may.
+     - A public link follows TDLib's `is_valid_username` (a letter first, no
+       trailing or doubled underscore), and a malformed one never plans the
+       irreversible basic-group upgrade.
+     - Deleting a supergroup or channel is `leaveChat` alone: TDLib refuses
+       `deleteChatHistory` once the account has left. A basic group is left,
+       then its history removed.
+
+129. **A menu offers only what would be done.** Retry needs
+     `messageSendingStateFailed.can_retry`; the chat list's Call submenu
+     hides a video-chat entry the call keys would answer as busy; Block and
+     Start secret chat wait for the account's own id and the peer's kind; a
+     sent report is final (no Back, no reshaped request) and resumes from a
+     parked walk only on the page that asked for messages. A forum topic
+     update for a row not in the list reloads only when
+     `topics::update_needs_reload` places it among the loaded rows, and a
+     re-read removes a row only on 404, `TOPIC_ID_INVALID` or
+     `TOPIC_DELETED`, after checking it is still the same forum (amends the
+     topic-list rule of 73).
+
+130. **History, composer and spoken text** (amend 77, 81, 82).
+     - A scope that names its newest message never latches `newest_loaded` on
+       empty pages; `HistoryLoader` applies only the answer of its
+       `in_flight` request. Cancelling an edit puts the draft back.
+       Completion accepted inside a word replaces its rest only when the
+       completion contains it; a stale query completes nothing; nobody with
+       neither a name nor a username is offered.
+     - Save names trim leading dots and whitespace together, and truncation
+       shortens the stem, keeping an extension of up to 16 characters.
+     - `sanitize_spoken` also removes U+00AD, U+180E, U+2060–206F,
+       U+FFF9–FFFB and tag characters outside a U+1F3F4 flag sequence;
+       U+2028/2029 become a newline; the zero-width joiner is kept only
+       between pictographs.
+     - Spoken text names keys as `tg_summary::chord_spoken` does ("Control
+       Enter", "Shift Tab"); "Ctrl+…" is only for text shown on screen.
+       Catalog directories are bare ISO 639 codes, enforced by `build.rs`.
+     - Duplicate poll answers are compared as they are heard (case, invisible
+       characters, runs of spaces); invisible-only text is blank.
+
+131. **Untrusted bytes and launches** (amends the image gate of 110 and 81).
+     A GIF is measured by its largest frame, walked to its trailer inside the
+     probe; animation frames (GIF, WebP `ANMF`) count together against
+     `MAX_PIXELS`; a TIFF with a duplicate or unread-type width or height
+     tag fails closed; a zero dimension is refused. `launch::web_url`
+     returns the trimmed address, which is what is launched; `host:port`
+     with no scheme is `https`; a name ending in dots or spaces does not
+     hide its extension. The SmartGlocal card body is serialized from
+     borrowed strings into one preallocated, zeroized buffer; a price whose
+     parts overflow refuses the form; only the order fields the invoice asks
+     for are sent.
+
+132. **Calls and players.** A presentation opened by `ntg_init_presentation`
+     that never reaches the wire is closed (NTgCalls refuses the next share
+     while one exists). `need_rejoin` while joined rejoins in place with a
+     new engine. Each outgoing private-call attempt is numbered, and
+     `createCall` answers act only on their own attempt. A camera read-back
+     that still shows the old state while a toggle is in flight is a device
+     push sent before it, and leaves the request alone. The `GLArea` render
+     draws into `GL_FRAMEBUFFER_BINDING`, never 0, on every render; a libmpv
+     render context alive at drop leaks the core rather than calling
+     `mpv_terminate_destroy`. `GtkMediaFile` routing moves only this
+     process's sink-inputs that appeared after the pre-play listing. The
+     notification allow-list is keyed by desktop id, and notifications wait
+     for the body-format probe.
+
+133. **Shell lifetime, keys and pacing.** A surface-scoped `Prefs` listener
+     uses `connect_changed_until` and is disconnected with the surface.
+     Display tests run through `process_globals::with_gtk`, on one GTK
+     thread. `wire_escape` stands aside while focus is inside a popover (62).
+     The announcer holds the latest `Connection` transition and corrects it
+     at the window's end, throttles `NewBelow` and coalesces `Incoming`
+     bursts into one utterance. Two-step recovery with an empty new password
+     asks first, Cancel the default. GTK's Control slash and backslash
+     (select and unselect all) stay a text field's; Control Shift A, which
+     GTK also binds to unselect-all, is deliberately left to Attach and
+     Answer.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 

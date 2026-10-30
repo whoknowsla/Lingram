@@ -238,12 +238,36 @@ pub fn topic_menu(context: &TopicContext) -> Vec<MenuEntry<TopicAction>> {
 /// the same reason: a stable order is what makes arrowing through a list
 /// mean anything.
 pub fn sort(topics: &mut [ForumTopic]) {
-    topics.sort_by(|a, b| {
-        b.is_pinned
-            .cmp(&a.is_pinned)
-            .then(b.order.cmp(&a.order))
-            .then(b.info.id.cmp(&a.info.id))
-    });
+    topics.sort_by(order);
+}
+
+/// The list's order between two topics: `Less` when `a` is drawn first.
+pub fn order(a: &ForumTopic, b: &ForumTopic) -> std::cmp::Ordering {
+    b.is_pinned
+        .cmp(&a.is_pinned)
+        .then(b.order.cmp(&a.order))
+        .then(b.info.id.cmp(&a.info.id))
+}
+
+/// Whether an update to a topic the list has not loaded asks for a reload.
+///
+/// A new topic, or an old one whose new message lifts it to the top, lands
+/// among the rows already drawn, and only TDLib may say where — so those
+/// reload. One that sorts after the last loaded row while pages remain
+/// belongs to a page not yet fetched, and comes with it; reloading for it
+/// would throw away every page the reader had loaded and send them back to
+/// the first. `more_to_load` is true while pages remain, and also when the
+/// list stopped at its row cap, whose rest it will never draw. The position
+/// is TDLib's own `order`, never a guess.
+pub fn update_needs_reload(
+    topic: &ForumTopic,
+    last_loaded: Option<&ForumTopic>,
+    more_to_load: bool,
+) -> bool {
+    match last_loaded {
+        Some(last) if more_to_load => order(topic, last) == std::cmp::Ordering::Less,
+        _ => true,
+    }
 }
 
 /// Whether a topic has anything unread at all.
@@ -409,6 +433,33 @@ mod tests {
             },
             true
         ));
+    }
+
+    #[test]
+    fn an_update_past_the_loaded_pages_waits_for_its_page() {
+        let last = topic(40, 100, false);
+        // Sorts after the last row while more pages remain: not this page's.
+        assert!(!update_needs_reload(
+            &topic(7, 50, false),
+            Some(&last),
+            true
+        ));
+        // A new message lifted it above the last row: it is drawn now.
+        assert!(update_needs_reload(
+            &topic(7, 500, false),
+            Some(&last),
+            true
+        ));
+        // Pinned sorts first whatever its order says.
+        assert!(update_needs_reload(&topic(7, 1, true), Some(&last), true));
+        // Every page is loaded: a topic the list lacks is a new one.
+        assert!(update_needs_reload(
+            &topic(7, 50, false),
+            Some(&last),
+            false
+        ));
+        // Nothing loaded yet: the reload is the first page.
+        assert!(update_needs_reload(&topic(7, 50, false), None, true));
     }
 
     #[test]

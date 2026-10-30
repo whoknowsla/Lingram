@@ -161,6 +161,7 @@ mod files;
 mod history;
 mod messaging;
 mod moderation;
+pub use messaging::SendFailure;
 pub use moderation::{ChatAdministrator, OwnershipTransferReadiness};
 pub use topics::ForumTopicOffset;
 mod report;
@@ -740,6 +741,7 @@ fn attachment_request(
 
 /// One `sendMessage` per `limit`-sized part of `formatted`, sent as it is —
 /// whether markdown was parsed is the caller's decision, not this one's.
+#[cfg(test)]
 fn text_message_requests(
     chat_id: ChatId,
     topic: Option<MessageTopic>,
@@ -748,24 +750,32 @@ fn text_message_requests(
     limit: usize,
 ) -> Vec<Value> {
     crate::composer::split_formatted_text(formatted, limit)
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(index, part)| {
-            let first = index == 0;
-            // Only the first part carries the reply header: the rest are
-            // continuations of the same message, not replies of their own.
-            attachment_request(
-                chat_id,
-                topic,
-                reply_to.filter(|_| first),
-                json!({
-                    "@type": "inputMessageText",
-                    "text": part.to_json(),
-                    "clear_draft": first,
-                }),
-            )
-        })
+        .map(|(index, part)| text_message_request(chat_id, topic, reply_to, part, index == 0))
         .collect()
+}
+
+/// One part of a text message. Only the first part carries the reply header
+/// and clears the draft: the rest are continuations of the same message, not
+/// replies of their own.
+fn text_message_request(
+    chat_id: ChatId,
+    topic: Option<MessageTopic>,
+    reply_to: Option<MessageId>,
+    part: &FormattedText,
+    first: bool,
+) -> Value {
+    attachment_request(
+        chat_id,
+        topic,
+        reply_to.filter(|_| first),
+        json!({
+            "@type": "inputMessageText",
+            "text": part.to_json(),
+            "clear_draft": first,
+        }),
+    )
 }
 
 fn voice_note_request(

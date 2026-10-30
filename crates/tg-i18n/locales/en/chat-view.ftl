@@ -86,6 +86,8 @@ chat-view-linked-message-failed = The linked message could not be loaded
 chat-view-linked-message-gone = The linked message is no longer available
 chat-view-send-failed = Message not sent
 chat-view-send-failed-error = Message not sent: { $error }
+# A long message goes out in parts; $sent of $parts went before the refusal.
+chat-view-send-failed-partly = Only { $sent } of { $parts } parts of the message were sent: { $error }. The rest is back in the message box.
 # Said while the user reads older messages and new ones arrive.
 chat-view-new-below = { $count ->
     [one] 1 new message below

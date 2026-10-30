@@ -132,6 +132,12 @@ forward-done-unnamed = { $count ->
    *[other] Forwarded { $count } messages to the chat
 }
 forward-failed = Could not forward: { $error }
+# Some messages were refused one by one; $sent of $count went.
+forward-partial = Forwarded only { $sent } of { $count } messages; the rest could not be forwarded
+forward-none = { $count ->
+    [one] The message could not be forwarded
+   *[other] None of the { $count } messages could be forwarded
+}
 
 ## Attaching a photo or a file
 

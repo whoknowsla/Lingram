@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// A composed message TDLib refused, and what of it is not in the chat.
+#[derive(Debug)]
+pub struct SendFailure {
+    pub error: TdError,
+    /// Parts already in the chat when the refusal came; 0 when nothing went.
+    pub sent_parts: usize,
+    /// How many parts the message was split into.
+    pub parts: usize,
+    /// What did not go, entities included.
+    pub unsent: FormattedText,
+}
+
 impl Session {
     /// Sends text this user did not write — a bot's reply-keyboard label, a
     /// bot command — exactly as it is. Markdown is the *composer's* input
@@ -16,6 +28,7 @@ impl Session {
     ) -> TdResult<()> {
         self.send_text_parts(chat_id, topic, reply_to, &FormattedText::plain(text))
             .await
+            .map_err(|failure| failure.error)
     }
 
     /// Sends what the user composed: parses markdown via TDLib `execute`
@@ -26,19 +39,30 @@ impl Session {
     ///
     /// **A long message can be sent in part.** The parts go out one after
     /// another and the first refusal stops the rest, so when a later part
-    /// fails the earlier ones are already in the chat — and the error is
-    /// the same one a failure of the first part returns. Resending the whole
-    /// text after an error can therefore repeat what was delivered; the
-    /// partial send is logged with how many parts went out.
+    /// fails the earlier ones are already in the chat. The failure says so:
+    /// [`SendFailure::unsent`] is what did not go, and only that is worth
+    /// putting back in the message box — resending the whole text would
+    /// repeat what was delivered. When nothing went, it is `text` exactly as
+    /// composed, markdown and all.
     pub async fn send_formatted_text(
         &self,
         chat_id: ChatId,
         topic: Option<MessageTopic>,
         reply_to: Option<MessageId>,
         text: &FormattedText,
-    ) -> TdResult<()> {
+    ) -> Result<(), SendFailure> {
         self.send_text_parts(chat_id, topic, reply_to, &parse_markdown(text))
             .await
+            .map_err(|failure| {
+                if failure.sent_parts == 0 {
+                    SendFailure {
+                        unsent: text.clone(),
+                        ..failure
+                    }
+                } else {
+                    failure
+                }
+            })
     }
 
     async fn send_text_parts(
@@ -47,17 +71,29 @@ impl Session {
         topic: Option<MessageTopic>,
         reply_to: Option<MessageId>,
         formatted: &FormattedText,
-    ) -> TdResult<()> {
+    ) -> Result<(), SendFailure> {
         let limit = self.store.message_text_length_max();
-        let requests = text_message_requests(chat_id, topic, reply_to, formatted, limit);
-        let parts = requests.len();
-        for (sent, request) in requests.into_iter().enumerate() {
+        let parts = crate::composer::split_formatted_text(formatted, limit);
+        let mut sent_units = 0;
+        for (sent, part) in parts.iter().enumerate() {
+            let request = text_message_request(chat_id, topic, reply_to, part, sent == 0);
             if let Err(error) = self.handle.send_raw(request).await {
                 if sent > 0 {
-                    tracing::warn!(sent, parts, %error, "a long message was sent only in part");
+                    tracing::warn!(
+                        sent,
+                        parts = parts.len(),
+                        %error,
+                        "a long message was sent only in part"
+                    );
                 }
-                return Err(error);
+                return Err(SendFailure {
+                    error,
+                    sent_parts: sent,
+                    parts: parts.len(),
+                    unsent: crate::composer::formatted_text_from(formatted, sent_units),
+                });
             }
+            sent_units += part.text.encode_utf16().count();
         }
         Ok(())
     }
