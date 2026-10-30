@@ -1119,7 +1119,24 @@ impl VideoPlayer {
         });
     }
 
+    /// Lists the sound streams already open before the media file exists:
+    /// GTK's pipeline prerolls — and so opens its stream — as soon as the
+    /// file is set, not at `play()`, and a stream already open when the list
+    /// is taken is never moved to the chosen speaker.
     fn finish_start_gstreamer(&self, generation: u64) {
+        let weak = Rc::downgrade(&self.inner);
+        self.inner.core.audio.route_foreign_streams(move || {
+            // The window may have closed, or the player moved on, meanwhile.
+            if let Some(inner) = weak
+                .upgrade()
+                .filter(|inner| inner.core.is_current(generation))
+            {
+                VideoPlayer { inner }.open_gstreamer(generation);
+            }
+        });
+    }
+
+    fn open_gstreamer(&self, generation: u64) {
         let media = gtk::MediaFile::for_filename(&self.inner.core.path);
         let picture = gtk::Picture::for_paintable(&media);
         picture.set_can_shrink(true);
@@ -1167,18 +1184,7 @@ impl VideoPlayer {
         *self.inner.backend.borrow_mut() = Some(VideoBackend::Gstreamer(media.clone()));
         self.apply_volume();
         self.show_display(picture.upcast());
-        // Playback starts once the streams already open have been listed, so
-        // the one this opens can be told from them and moved to the speaker.
-        let weak = Rc::downgrade(&self.inner);
-        self.inner.core.audio.route_foreign_streams(move || {
-            // The window may have closed, or the player moved on, meanwhile.
-            if weak
-                .upgrade()
-                .is_some_and(|inner| inner.core.is_current(generation))
-            {
-                media.play();
-            }
-        });
+        media.play();
     }
 
     fn fallback_from_mpv(&self, error: String) {

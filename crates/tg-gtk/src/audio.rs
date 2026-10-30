@@ -256,8 +256,10 @@ impl Audio {
     /// move the stream afterwards is the only mechanism left, and it is the
     /// same one a user would reach for in their own mixer.
     ///
-    /// `start` is what opens the stream — `GtkMediaFile::play` — and it runs
-    /// here, once this process's existing streams have been listed. Only a
+    /// `start` is what opens the stream — making the `GtkMediaFile`, whose
+    /// pipeline prerolls the moment its file is set, before any `play()` —
+    /// and it runs here, once this process's existing streams have been
+    /// listed. Only a
     /// stream missing from that list is moved: the others are pipelines the
     /// app already pointed at the device itself, and a call the user may have
     /// routed somewhere else in its own window. Moving "every stream this
