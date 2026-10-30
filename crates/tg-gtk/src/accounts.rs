@@ -194,11 +194,11 @@ impl AccountManager {
         true
     }
 
-    /// Adds an empty account slot and returns its id, or `None` at the cap.
-    pub fn add(self: &Rc<Self>) -> Option<u32> {
+    /// Adds an empty account slot and returns its id, or why there is none.
+    pub fn add(self: &Rc<Self>) -> Result<u32, tg_core::accounts::AddError> {
         let record = self.registry.borrow_mut().add()?;
         self.notify_list();
-        Some(record.id)
+        Ok(record.id)
     }
 
     /// Forgets an account: closes its client, retires its database, and
@@ -214,11 +214,14 @@ impl AccountManager {
     ///    what a live client is still writing. An unconfirmed close keeps the
     ///    account; the next launch finds an intact database and reconciles.
     /// 2. Retire the directory, which renames it out of the numeric namespace
-    ///    before deleting it. A delete that fails after the record is gone
-    ///    leaves a database [`tg_core::accounts::reconcile`] *adopts* on the
-    ///    next launch, which is how a removed account came back signed in.
-    /// 3. Only then drop the record and tell the shell, which is holding a
-    ///    live surface built on the session just closed.
+    ///    before deleting it, and only then drop the record — both inside
+    ///    [`tg_core::accounts::Registry::remove`], which keeps the record
+    ///    when the directory could not be moved. A record dropped while its
+    ///    database stays put is a database [`tg_core::accounts::reconcile`]
+    ///    *adopts* on the next launch, which is how a removed account came
+    ///    back signed in.
+    /// 3. Only then tell the shell, which is holding a live surface built on
+    ///    the session just closed.
     pub async fn remove(self: Rc<Self>, id: u32) -> Option<u32> {
         if self.registry.borrow().len() <= 1 {
             return None;
@@ -242,8 +245,8 @@ impl AccountManager {
             None
         } else {
             let directory = self.registry.borrow().directory_for(id);
-            let retired = self.registry.borrow().retire_directory(id);
-            match retired {
+            let removed = self.registry.borrow_mut().remove(id);
+            match removed {
                 Err(e) => {
                     tracing::warn!(
                         account = id, error = %e,
@@ -251,10 +254,11 @@ impl AccountManager {
                     );
                     None
                 }
-                Ok(()) => {
+                Ok(None) => None,
+                Ok(Some(active)) => {
                     // The database is gone, so its key protects nothing.
                     tg_core::keystore::forget(&directory).await;
-                    self.registry.borrow_mut().remove(id)
+                    Some(active)
                 }
             }
         };

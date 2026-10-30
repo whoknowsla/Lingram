@@ -39,7 +39,9 @@ impl Session {
         if title.is_empty() {
             return Err(TdError::Decode("a chat needs a name".into()));
         }
-        let mut events = self.subscribe(EventFilter::ChatList);
+        // Trimmed once, so a group and a channel keep the same text.
+        let description = description.trim();
+        let events = self.subscribe(EventFilter::ChatList);
         let (chat_id, failed_to_add) = match kind {
             NewChatKind::Group => {
                 let response = self
@@ -69,7 +71,7 @@ impl Session {
                         "title": title,
                         "is_forum": false,
                         "is_channel": true,
-                        "description": description.trim(),
+                        "description": description,
                         "message_auto_delete_time": message_auto_delete_time,
                         "for_import": false,
                     }))
@@ -77,12 +79,12 @@ impl Session {
                 (response["id"].as_i64().unwrap_or(0), Vec::new())
             }
         };
-        self.wait_for_chat(chat_id, &mut events).await?;
+        self.wait_for_chat(chat_id, events).await?;
         // A basic group holds a description too, but `createNewBasicGroupChat`
         // takes no room for one. Its failure is reported alongside the chat
         // rather than instead of it: the group exists either way.
         let mut description_error = None;
-        if kind == NewChatKind::Group && !description.trim().is_empty() {
+        if kind == NewChatKind::Group && !description.is_empty() {
             if let Err(error) = self.set_chat_description(chat_id, description).await {
                 description_error = Some(error.to_string());
             }
@@ -240,7 +242,7 @@ impl Session {
     /// The old chat stops existing as far as the chat list is concerned, so
     /// the caller must use the returned id from here on.
     pub async fn upgrade_to_supergroup(&self, chat_id: ChatId) -> TdResult<ChatId> {
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self
             .handle
             .send_raw(json!({
@@ -249,7 +251,7 @@ impl Session {
             }))
             .await?;
         let upgraded = response["id"].as_i64().unwrap_or(0);
-        self.wait_for_chat(upgraded, &mut events).await?;
+        self.wait_for_chat(upgraded, events).await?;
         Ok(upgraded)
     }
 
@@ -341,9 +343,34 @@ impl Session {
     /// called. `replacePrimaryChatInviteLink` is the request that fills that
     /// slot; `createChatInviteLink` would instead add another, ordinary link
     /// each time the editor was opened, and leave the primary one still
-    /// missing. The caller only reaches this when there is no primary link,
-    /// so nothing existing is being replaced.
+    /// missing.
+    ///
+    /// But "replace" is what it does: it revokes the link in the slot. The
+    /// caller's "there is none" comes from when the editor opened, and
+    /// another device may have made one since that people are already
+    /// using, so the full info is read again first and an existing link is
+    /// returned as it is. Only an empty slot is filled.
     pub async fn primary_invite_link(&self, chat_id: ChatId) -> TdResult<String> {
+        let chat = self.get_chat(chat_id).await?;
+        let full = match chat.kind {
+            ChatKind::BasicGroup => json!({
+                "@type": "getBasicGroupFullInfo",
+                "basic_group_id": chat.basic_group_id,
+            }),
+            ChatKind::Supergroup { .. } => json!({
+                "@type": "getSupergroupFullInfo",
+                "supergroup_id": chat.supergroup_id,
+            }),
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => {
+                return Err(TdError::Decode(
+                    "only a group or a channel has an invite link".into(),
+                ))
+            }
+        };
+        let existing = invite_link(&self.handle.send_raw(full).await?);
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
         let response = self
             .handle
             .send_raw(json!({
@@ -351,7 +378,7 @@ impl Session {
                 "chat_id": chat_id,
             }))
             .await?;
-        Ok(response["invite_link"].as_str().unwrap_or("").to_owned())
+        required_text(&response, "invite_link", "replacePrimaryChatInviteLink")
     }
 
     /// Deletes a group or channel for everyone. Unigram's Delete Group /

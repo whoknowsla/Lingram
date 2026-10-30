@@ -92,6 +92,9 @@ pub enum SemanticEvent {
         chat_id: ChatId,
         topic_id: ForumTopicId,
     },
+    /// The account's chat folders changed (`updateChatFolders`). Consumers
+    /// re-read the list from `Store`.
+    ChatFoldersChanged,
 }
 
 impl SemanticEvent {
@@ -107,7 +110,8 @@ impl SemanticEvent {
             | SemanticEvent::GroupCallUpdated { .. }
             | SemanticEvent::GroupCallParticipantsChanged { .. }
             | SemanticEvent::NotificationChanged { .. }
-            | SemanticEvent::NotificationsSynchronized { .. } => None,
+            | SemanticEvent::NotificationsSynchronized { .. }
+            | SemanticEvent::ChatFoldersChanged => None,
         }
     }
 }
@@ -129,6 +133,8 @@ pub enum EventFilter {
     Notifications,
     /// One forum's topic list.
     Topics(ChatId),
+    /// The account's chat folder list.
+    ChatFolders,
     /// Everything (tests, logging).
     All,
 }
@@ -182,6 +188,7 @@ impl EventFilter {
                         | SemanticEvent::NotificationsSynchronized { .. }
                 )
             }
+            EventFilter::ChatFolders => matches!(event, SemanticEvent::ChatFoldersChanged),
         }
     }
 }

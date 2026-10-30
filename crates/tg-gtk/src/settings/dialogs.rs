@@ -427,6 +427,9 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
                 1 => ProxyKind::Http {
                     username: username.text().to_string(),
                     password: password.text().to_string(),
+                    // This dialog does not offer the choice: a proxy that
+                    // tunnels TCP through `CONNECT`, as before.
+                    http_only: false,
                 },
                 2 => ProxyKind::Mtproto {
                     secret: secret.text().to_string(),

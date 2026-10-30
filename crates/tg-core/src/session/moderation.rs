@@ -50,7 +50,12 @@ impl Session {
                 "member_id": member_id.to_json(),
             }))
             .await?;
-        Ok(ChatMemberStatus::parse(&raw["status"]))
+        // `ChatMemberStatus::parse` reads anything it does not know as an
+        // ordinary member. Here that would open an editor on rights and a
+        // `can_be_edited` the server never sent — the stale-row mistake this
+        // read exists to prevent — so an unknown status is an error.
+        known_member_status(&raw["status"])
+            .ok_or_else(|| TdError::Decode("getChatMember returned no known status".into()))
     }
 
     /// Adds one person to a group or channel.
@@ -275,21 +280,44 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getChatAdministrators", "chat_id": chat_id}))
             .await?;
-        Ok(raw["administrators"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| ChatAdministrator {
-                        user_id: item["user_id"].as_i64().unwrap_or(0),
-                        custom_title: item["custom_title"].as_str().unwrap_or("").to_owned(),
-                        is_owner: item["is_owner"].as_bool().unwrap_or(false),
-                        can_be_edited: item["can_be_edited"].as_bool().unwrap_or(false),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        parse_chat_administrators(&raw)
     }
+}
+
+/// A member status TDLib actually sent, or `None` for a missing or unknown
+/// one.
+fn known_member_status(status: &Value) -> Option<ChatMemberStatus> {
+    matches!(
+        status["@type"].as_str()?,
+        "chatMemberStatusCreator"
+            | "chatMemberStatusAdministrator"
+            | "chatMemberStatusMember"
+            | "chatMemberStatusRestricted"
+            | "chatMemberStatusLeft"
+            | "chatMemberStatusBanned"
+    )
+    .then(|| ChatMemberStatus::parse(status))
+}
+
+/// `chatAdministrators`. An answer without the list is an error, not a chat
+/// with no administrators, and an entry without a user is left out rather
+/// than listed as user 0.
+fn parse_chat_administrators(raw: &Value) -> TdResult<Vec<ChatAdministrator>> {
+    let items = raw["administrators"].as_array().ok_or_else(|| {
+        TdError::Decode("getChatAdministrators returned no administrators".into())
+    })?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let user_id = item["user_id"].as_i64().filter(|id| *id != 0)?;
+            Some(ChatAdministrator {
+                user_id,
+                custom_title: item["custom_title"].as_str().unwrap_or("").to_owned(),
+                is_owner: item["is_owner"].as_bool().unwrap_or(false),
+                can_be_edited: item["can_be_edited"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect())
 }
 
 /// TDLib's `CanTransferOwnershipResult`.
@@ -314,4 +342,50 @@ pub struct ChatAdministrator {
     pub custom_title: String,
     pub is_owner: bool,
     pub can_be_edited: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_status_tdlib_sent_is_read_as_one() {
+        assert_eq!(
+            known_member_status(&json!({"@type": "chatMemberStatusMember"})),
+            Some(ChatMemberStatus::Member)
+        );
+        assert_eq!(
+            known_member_status(&json!({"@type": "chatMemberStatusLeft"})),
+            Some(ChatMemberStatus::Left)
+        );
+        // `parse` would call both of these an ordinary member.
+        assert_eq!(known_member_status(&Value::Null), None);
+        assert_eq!(
+            known_member_status(&json!({"@type": "chatMemberStatusSomethingNew"})),
+            None
+        );
+    }
+
+    #[test]
+    fn administrators_without_a_user_are_left_out_and_a_missing_list_is_an_error() {
+        let admins = parse_chat_administrators(&json!({
+            "@type": "chatAdministrators",
+            "administrators": [
+                {"@type": "chatAdministrator", "user_id": 7, "custom_title": "Mod",
+                 "is_owner": false, "can_be_edited": true},
+                {"@type": "chatAdministrator", "custom_title": "Ghost"},
+            ],
+        }))
+        .expect("a list");
+        assert_eq!(
+            admins,
+            [ChatAdministrator {
+                user_id: 7,
+                custom_title: "Mod".to_owned(),
+                is_owner: false,
+                can_be_edited: true,
+            }]
+        );
+        assert!(parse_chat_administrators(&json!({"@type": "error"})).is_err());
+    }
 }

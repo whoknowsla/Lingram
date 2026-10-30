@@ -7,6 +7,7 @@
 //!
 //! This crate's own preferences live in `settings.rs` instead.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde_json::Value;
@@ -195,19 +196,13 @@ impl PrivacyRule {
         }
     }
 
-    /// Reads the leading rule, which is the one that decides the broad
-    /// answer; exceptions follow it in TDLib's list.
+    /// The broad answer of a `userPrivacySettingRules` list: its first
+    /// catch-all, wherever in the list that is. A list usually *starts* with
+    /// exceptions, so the leading rule is not the answer — reading it was
+    /// how "always allow Alice, everybody else my contacts" came out as
+    /// Nobody.
     pub fn parse(rules: &Value) -> PrivacyRule {
-        let first = rules["rules"]
-            .as_array()
-            .and_then(|list| list.first())
-            .and_then(|rule| rule["@type"].as_str())
-            .unwrap_or("");
-        match first {
-            "userPrivacySettingRuleAllowAll" => PrivacyRule::Everybody,
-            "userPrivacySettingRuleAllowContacts" => PrivacyRule::Contacts,
-            _ => PrivacyRule::Nobody,
-        }
+        PrivacyRules::parse(rules).base
     }
 
     pub fn to_json(self) -> Value {
@@ -231,13 +226,15 @@ impl PrivacyRule {
 /// `setUserPrivacySettingRules` would then delete them — server-side, on every
 /// device — while announcing that the exceptions were updated.
 pub fn exception_candidates(contacts: &[UserId], current: &[UserId]) -> Vec<UserId> {
-    let mut candidates = Vec::with_capacity(contacts.len() + current.len());
-    for &id in contacts.iter().chain(current) {
-        if !candidates.contains(&id) {
-            candidates.push(id);
-        }
-    }
-    candidates
+    // A set beside the list: contact and exception lists run to thousands,
+    // and a `contains` per entry made this quadratic on the way to a dialog.
+    let mut seen = HashSet::with_capacity(contacts.len() + current.len());
+    contacts
+        .iter()
+        .chain(current)
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
 }
 
 /// The exception list to write after an edit: what was ticked, plus anyone on
@@ -248,22 +245,21 @@ pub fn apply_exception_edit(
     offered: &[UserId],
     ticked: &[UserId],
 ) -> Vec<UserId> {
-    let mut written: Vec<UserId> = Vec::with_capacity(current.len() + ticked.len());
-    for &id in ticked
+    let offered: HashSet<UserId> = offered.iter().copied().collect();
+    let mut seen = HashSet::with_capacity(current.len() + ticked.len());
+    ticked
         .iter()
         .chain(current.iter().filter(|id| !offered.contains(id)))
-    {
-        if !written.contains(&id) {
-            written.push(id);
-        }
-    }
-    written
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
 }
 
 /// A privacy setting in full: the broad answer plus the per-person
 /// exceptions layered over it.
 ///
-/// TDLib evaluates the rule list in order, so the exceptions must be written
+/// TDLib evaluates the rule list in order and the first rule that matches
+/// decides (`userPrivacySettingRules`), so the exceptions must be written
 /// *before* the catch-all — writing them the other way round would make the
 /// catch-all swallow every exception. That ordering is the whole reason this
 /// type exists rather than a bare `Vec<Value>`.
@@ -274,8 +270,8 @@ pub struct PrivacyRules {
     pub allowed_users: Vec<UserId>,
     /// People who may never see it, whatever `base` says.
     pub restricted_users: Vec<UserId>,
-    /// Every rule of the last response this client does not model, kept in
-    /// the order TDLib sent them.
+    /// The server's rules before the catch-all, in the server's order, with
+    /// the two lists above standing in for their own rules.
     ///
     /// `setUserPrivacySettingRules` replaces the whole vector, and the schema
     /// has eleven rule kinds against the five with an Everybody/Contacts/
@@ -288,97 +284,123 @@ pub struct PrivacyRules {
     /// announced when that happens, because from this client's point of view
     /// the write succeeded.
     ///
+    /// Keeping them is not enough; they keep their *place*. The first match
+    /// decides, so `[RestrictChatMembers{X}, AllowUsers{u}, …]` restricts a
+    /// `u` who is in X, and writing the allow list first would let that `u`
+    /// in after an edit that only changed the broad answer.
+    ///
     /// This is the same round-trip [`ScopeSettings`] does, and the same rule
     /// `ChatPermissions` and `ChatMemberStatus` follow: read the object back,
     /// change the fields you mean, write all of it.
-    pub carried: Vec<Value>,
+    layout: Vec<RuleSlot>,
+    /// Rules after the first catch-all. TDLib never reaches them, so they
+    /// are written back after it, verbatim: a write neither drops them nor —
+    /// by moving them in front of the catch-all — brings them to life.
+    unreachable: Vec<Value>,
+}
+
+/// One position in [`PrivacyRules`]' rule order.
+#[derive(Debug, Clone, PartialEq)]
+enum RuleSlot {
+    /// Where the server's always-allow list stood.
+    AllowUsers,
+    /// Where the server's never-allow list stood.
+    RestrictUsers,
+    /// A rule kind this client does not model, exactly as it arrived.
+    Carried(Value),
 }
 
 impl PrivacyRules {
-    /// Rule kinds this client edits and therefore rewrites from its own
-    /// fields. Everything else in the response is carried through untouched.
-    const MODELLED: [&'static str; 5] = [
-        "userPrivacySettingRuleAllowUsers",
-        "userPrivacySettingRuleRestrictUsers",
-        "userPrivacySettingRuleAllowAll",
-        "userPrivacySettingRuleAllowContacts",
-        "userPrivacySettingRuleRestrictAll",
-    ];
-
     pub fn parse(v: &Value) -> PrivacyRules {
         let mut rules = PrivacyRules::default();
         let Some(list) = v["rules"].as_array() else {
+            rules.base = PrivacyRule::Nobody;
             return rules;
         };
-        let mut base_seen = false;
+        let mut base = None;
         for rule in list {
+            if base.is_some() {
+                // The first catch-all decides the broad answer; anything
+                // after it is unreachable for TDLib too.
+                if rule.is_object() {
+                    rules.unreachable.push(rule.clone());
+                }
+                continue;
+            }
             let ids = |key: &str| -> Vec<UserId> {
                 rule[key]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_i64).collect())
                     .unwrap_or_default()
             };
-            let kind = rule["@type"].as_str().unwrap_or("");
-            match kind {
+            match rule["@type"].as_str().unwrap_or("") {
                 "userPrivacySettingRuleAllowUsers" => {
                     rules.allowed_users.extend(ids("user_ids"));
+                    rules.place(RuleSlot::AllowUsers);
                 }
                 "userPrivacySettingRuleRestrictUsers" => {
                     rules.restricted_users.extend(ids("user_ids"));
+                    rules.place(RuleSlot::RestrictUsers);
                 }
-                // The first catch-all decides the broad answer; anything
-                // after it is unreachable for TDLib too.
-                "userPrivacySettingRuleAllowAll" if !base_seen => {
-                    rules.base = PrivacyRule::Everybody;
-                    base_seen = true;
-                }
-                "userPrivacySettingRuleAllowContacts" if !base_seen => {
-                    rules.base = PrivacyRule::Contacts;
-                    base_seen = true;
-                }
-                "userPrivacySettingRuleRestrictAll" if !base_seen => {
-                    rules.base = PrivacyRule::Nobody;
-                    base_seen = true;
-                }
+                "userPrivacySettingRuleAllowAll" => base = Some(PrivacyRule::Everybody),
+                "userPrivacySettingRuleAllowContacts" => base = Some(PrivacyRule::Contacts),
+                "userPrivacySettingRuleRestrictAll" => base = Some(PrivacyRule::Nobody),
                 // A rule kind with no control here. It still has to be
                 // written back, so it is kept exactly as it arrived.
-                _ if !PrivacyRules::MODELLED.contains(&kind) && rule.is_object() => {
-                    rules.carried.push(rule.clone());
-                }
+                _ if rule.is_object() => rules.layout.push(RuleSlot::Carried(rule.clone())),
                 _ => {}
             }
         }
-        if !base_seen {
-            rules.base = PrivacyRule::Nobody;
-        }
+        // No catch-all: nothing else matches, and TDLib does not allow what
+        // no rule allows.
+        rules.base = base.unwrap_or(PrivacyRule::Nobody);
         rules
     }
 
-    /// Rebuilds the whole rule vector: this client's exceptions, then every
-    /// rule it does not model in the order the server sent them, then the
-    /// broad answer.
+    /// Records where a modelled list stood. A list split over two rules is
+    /// written back as one, at the first one's place.
+    fn place(&mut self, slot: RuleSlot) {
+        if !self.layout.contains(&slot) {
+            self.layout.push(slot);
+        }
+    }
+
+    /// Rebuilds the whole rule vector in the server's order: every rule
+    /// before the catch-all where it stood — this client's two lists in
+    /// their own places — then the broad answer, then whatever followed it.
     ///
-    /// TDLib evaluates in order and stops at the first match, so the
-    /// catch-all is last or it swallows everything — that ordering is the
-    /// reason this type exists rather than a bare `Vec<Value>`. The carried
-    /// rules sit between: they are exceptions too, and must reach TDLib
-    /// before the answer they are exceptions to.
+    /// A list the server did not have goes first. That is where Telegram's
+    /// own clients write it, and it is what the user just asked for: "always"
+    /// or "never" for that person, whatever any broader rule says.
     pub fn to_json(&self) -> Value {
-        let mut list = Vec::with_capacity(3 + self.carried.len());
-        if !self.allowed_users.is_empty() {
-            list.push(serde_json::json!({
+        let allow = (!self.allowed_users.is_empty()).then(|| {
+            serde_json::json!({
                 "@type": "userPrivacySettingRuleAllowUsers",
                 "user_ids": self.allowed_users,
-            }));
-        }
-        if !self.restricted_users.is_empty() {
-            list.push(serde_json::json!({
+            })
+        });
+        let restrict = (!self.restricted_users.is_empty()).then(|| {
+            serde_json::json!({
                 "@type": "userPrivacySettingRuleRestrictUsers",
                 "user_ids": self.restricted_users,
-            }));
+            })
+        });
+        let mut list = Vec::with_capacity(3 + self.layout.len() + self.unreachable.len());
+        if !self.layout.contains(&RuleSlot::AllowUsers) {
+            list.extend(allow.clone());
         }
-        list.extend(self.carried.iter().cloned());
+        if !self.layout.contains(&RuleSlot::RestrictUsers) {
+            list.extend(restrict.clone());
+        }
+        for slot in &self.layout {
+            match slot {
+                RuleSlot::AllowUsers => list.extend(allow.clone()),
+                RuleSlot::RestrictUsers => list.extend(restrict.clone()),
+                RuleSlot::Carried(rule) => list.push(rule.clone()),
+            }
+        }
         list.push(self.base.to_json()["rules"][0].clone());
+        list.extend(self.unreachable.iter().cloned());
         serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
     }
 
@@ -449,9 +471,25 @@ pub struct ProxyEntry {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProxyKind {
-    Socks5 { username: String, password: String },
-    Http { username: String, password: String },
-    Mtproto { secret: String },
+    Socks5 {
+        username: String,
+        password: String,
+    },
+    Http {
+        username: String,
+        password: String,
+        /// The proxy handles plain HTTP requests only, not `CONNECT`
+        /// tunnels. Read back and written back, so it is never quietly
+        /// turned off.
+        http_only: bool,
+    },
+    Mtproto {
+        secret: String,
+    },
+    /// A proxy type this version does not know, as TDLib sent it. Read as
+    /// SOCKS5 it was named wrongly and, written back, would have been
+    /// rewritten as a different kind of proxy.
+    Other(Value),
 }
 
 /// Hand-written so a proxy password or an MTProto secret cannot reach a log
@@ -468,25 +506,37 @@ impl fmt::Debug for ProxyKind {
                 .field("username", username)
                 .field("password", &"<redacted>")
                 .finish(),
-            ProxyKind::Http { username, .. } => f
+            ProxyKind::Http {
+                username,
+                http_only,
+                ..
+            } => f
                 .debug_struct("Http")
                 .field("username", username)
                 .field("password", &"<redacted>")
+                .field("http_only", http_only)
                 .finish(),
             ProxyKind::Mtproto { .. } => f
                 .debug_struct("Mtproto")
                 .field("secret", &"<redacted>")
+                .finish(),
+            // Its fields are unknown, so any of them may be a secret.
+            ProxyKind::Other(raw) => f
+                .debug_tuple("Other")
+                .field(&raw["@type"].as_str().unwrap_or(""))
                 .finish(),
         }
     }
 }
 
 impl ProxyKind {
-    pub fn label(&self) -> &'static str {
+    /// The protocol's name, for the proxy's row.
+    pub fn label(&self) -> String {
         match self {
-            ProxyKind::Socks5 { .. } => "SOCKS5",
-            ProxyKind::Http { .. } => "HTTP",
-            ProxyKind::Mtproto { .. } => "MTProto",
+            ProxyKind::Socks5 { .. } => "SOCKS5".to_owned(),
+            ProxyKind::Http { .. } => "HTTP".to_owned(),
+            ProxyKind::Mtproto { .. } => "MTProto".to_owned(),
+            ProxyKind::Other(_) => t!("core-proxy-kind-unknown"),
         }
     }
 
@@ -495,30 +545,37 @@ impl ProxyKind {
             ProxyKind::Socks5 { username, password } => serde_json::json!({
                 "@type": "proxyTypeSocks5", "username": username, "password": password,
             }),
-            ProxyKind::Http { username, password } => serde_json::json!({
+            ProxyKind::Http {
+                username,
+                password,
+                http_only,
+            } => serde_json::json!({
                 "@type": "proxyTypeHttp", "username": username, "password": password,
-                "http_only": false,
+                "http_only": http_only,
             }),
             ProxyKind::Mtproto { secret } => serde_json::json!({
                 "@type": "proxyTypeMtproto", "secret": secret,
             }),
+            ProxyKind::Other(raw) => raw.clone(),
         }
     }
 
     fn parse(v: &Value) -> ProxyKind {
         let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
         match v["@type"].as_str().unwrap_or("") {
+            "proxyTypeSocks5" => ProxyKind::Socks5 {
+                username: text("username"),
+                password: text("password"),
+            },
             "proxyTypeHttp" => ProxyKind::Http {
                 username: text("username"),
                 password: text("password"),
+                http_only: v["http_only"].as_bool().unwrap_or(false),
             },
             "proxyTypeMtproto" => ProxyKind::Mtproto {
                 secret: text("secret"),
             },
-            _ => ProxyKind::Socks5 {
-                username: text("username"),
-                password: text("password"),
-            },
+            _ => ProxyKind::Other(v.clone()),
         }
     }
 }
@@ -649,14 +706,20 @@ impl Default for AutoDownload {
 }
 
 impl AutoDownload {
+    /// A field the answer lacks takes [`AutoDownload::default`]'s value,
+    /// not zero: `to_json` writes every field back, and "off, nothing larger
+    /// than zero bytes" is a choice the user never made.
     pub fn parse(v: &Value) -> AutoDownload {
+        let fallback = AutoDownload::default();
+        let flag = |name: &str, default: bool| v[name].as_bool().unwrap_or(default);
+        let size = |name: &str, default: i64| v[name].as_i64().unwrap_or(default);
         AutoDownload {
-            enabled: v["is_auto_download_enabled"].as_bool().unwrap_or(false),
-            max_photo_size: v["max_photo_file_size"].as_i64().unwrap_or(0),
-            max_video_size: v["max_video_file_size"].as_i64().unwrap_or(0),
-            max_other_size: v["max_other_file_size"].as_i64().unwrap_or(0),
-            preload_large_videos: v["preload_large_videos"].as_bool().unwrap_or(false),
-            preload_next_audio: v["preload_next_audio"].as_bool().unwrap_or(false),
+            enabled: flag("is_auto_download_enabled", fallback.enabled),
+            max_photo_size: size("max_photo_file_size", fallback.max_photo_size),
+            max_video_size: size("max_video_file_size", fallback.max_video_size),
+            max_other_size: size("max_other_file_size", fallback.max_other_size),
+            preload_large_videos: flag("preload_large_videos", fallback.preload_large_videos),
+            preload_next_audio: flag("preload_next_audio", fallback.preload_next_audio),
             raw: v.clone(),
         }
     }
@@ -937,7 +1000,7 @@ mod tests {
             base: PrivacyRule::Contacts,
             allowed_users: vec![7],
             restricted_users: vec![9, 11],
-            carried: Vec::new(),
+            ..PrivacyRules::default()
         };
         let json = rules.to_json();
         let types: Vec<&str> = json["rules"]
@@ -954,7 +1017,20 @@ mod tests {
                 "userPrivacySettingRuleAllowContacts",
             ]
         );
-        assert_eq!(PrivacyRules::parse(&json), rules);
+        let read_back = PrivacyRules::parse(&json);
+        assert_eq!(
+            (
+                read_back.base,
+                &read_back.allowed_users,
+                &read_back.restricted_users
+            ),
+            (rules.base, &rules.allowed_users, &rules.restricted_users)
+        );
+        assert_eq!(
+            read_back.to_json(),
+            json,
+            "a second round trip moved something"
+        );
         assert_eq!(
             rules.describe(),
             "My contacts, 1 always allowed, 2 never allowed"
@@ -980,34 +1056,111 @@ mod tests {
         let mut rules = PrivacyRules::parse(&response);
         assert_eq!(rules.base, PrivacyRule::Contacts);
         assert_eq!(rules.allowed_users, vec![7]);
-        assert_eq!(rules.carried.len(), 2);
 
         // The user changes only the broad answer, as the settings page does.
         rules.base = PrivacyRule::Nobody;
         let written = rules.to_json();
-        let types: Vec<&str> = written["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["@type"].as_str().unwrap())
-            .collect();
         assert_eq!(
-            types,
+            rule_types(&written),
             vec![
-                "userPrivacySettingRuleAllowUsers",
                 "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleAllowUsers",
                 "userPrivacySettingRuleRestrictBots",
                 "userPrivacySettingRuleRestrictAll",
             ],
-            "a carried rule must reach TDLib before the catch-all it excepts"
+            "every rule keeps its place before the catch-all it excepts"
         );
         // Carried verbatim, payload and all.
         assert_eq!(
-            written["rules"][1]["chat_ids"],
+            written["rules"][0]["chat_ids"],
             serde_json::json!([-100, -200])
         );
         // And a second round trip is stable.
         assert_eq!(PrivacyRules::parse(&written), rules);
+    }
+
+    fn rule_types(rules: &Value) -> Vec<&str> {
+        rules["rules"]
+            .as_array()
+            .expect("a rule list")
+            .iter()
+            .map(|r| r["@type"].as_str().expect("a rule type"))
+            .collect()
+    }
+
+    /// TDLib stops at the first match. A member of chat X who is also on the
+    /// allow list below the restriction is *restricted*; writing the allow
+    /// list first — as the page did whatever the server's order — let them
+    /// in after an edit that only touched the broad answer.
+    #[test]
+    fn an_exception_keeps_its_place_relative_to_the_rules_around_it() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleRestrictChatMembers", "chat_ids": [-100]},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [7]},
+                {"@type": "userPrivacySettingRuleAllowChatMembers", "chat_ids": [-300]},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [9]},
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        rules.base = PrivacyRule::Everybody;
+        rules.allowed_users.push(8);
+        let written = rules.to_json();
+        assert_eq!(
+            rule_types(&written),
+            vec![
+                "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleAllowChatMembers",
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
+        assert_eq!(written["rules"][1]["user_ids"], serde_json::json!([7, 8]));
+    }
+
+    /// Rules after the first catch-all never matched. Collecting them into
+    /// the lists — and so writing them *before* the catch-all — started
+    /// enforcing exceptions the server had never applied.
+    #[test]
+    fn rules_after_the_catch_all_stay_after_it() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [5]},
+                {"@type": "userPrivacySettingRuleAllowAll"},
+            ]
+        });
+        let rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.base, PrivacyRule::Contacts);
+        assert!(
+            rules.restricted_users.is_empty(),
+            "a dead rule was read as live"
+        );
+        assert_eq!(rules.to_json()["rules"], response["rules"]);
+    }
+
+    /// A list the server did not have goes in front, where the person the
+    /// user just named is decided before any broader rule.
+    #[test]
+    fn a_new_exception_list_goes_first() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowChatMembers", "chat_ids": [-300]},
+                {"@type": "userPrivacySettingRuleAllowAll"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        rules.restricted_users = vec![4];
+        assert_eq!(
+            rule_types(&rules.to_json()),
+            vec![
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowChatMembers",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
     }
 
     #[test]
@@ -1039,6 +1192,43 @@ mod tests {
             }
         );
         assert_eq!(proxy.kind.to_json()["@type"], "proxyTypeSocks5");
+    }
+
+    /// An HTTP-only proxy stays HTTP-only, and a type this version does not
+    /// know is neither named nor written back as SOCKS5.
+    #[test]
+    fn proxy_types_are_kept_as_the_server_sent_them() {
+        let http = ProxyKind::parse(&serde_json::json!({
+            "@type": "proxyTypeHttp", "username": "", "password": "", "http_only": true,
+        }));
+        assert_eq!(http.to_json()["http_only"], serde_json::json!(true));
+
+        let future = serde_json::json!({"@type": "proxyTypeQuic", "token": "s3cret"});
+        let kind = ProxyKind::parse(&future);
+        assert_eq!(kind.to_json(), future);
+        assert_eq!(kind.label(), "unknown type");
+        assert!(!format!("{kind:?}").contains("s3cret"));
+        assert!(matches!(
+            ProxyKind::parse(&serde_json::json!({})),
+            ProxyKind::Other(_)
+        ));
+    }
+
+    /// Writing back a partial answer must not invent "off, zero bytes".
+    #[test]
+    fn auto_download_fields_the_answer_lacks_keep_their_defaults() {
+        let partial = AutoDownload::parse(&serde_json::json!({"max_photo_file_size": 1000}));
+        let defaults = AutoDownload::default();
+        assert_eq!(partial.max_photo_size, 1000);
+        assert_eq!(partial.enabled, defaults.enabled);
+        assert_eq!(partial.max_video_size, defaults.max_video_size);
+        assert_eq!(partial.max_other_size, defaults.max_other_size);
+    }
+
+    #[test]
+    fn exception_lists_stay_in_order_without_duplicates() {
+        assert_eq!(exception_candidates(&[3, 1, 3], &[1, 4, 4]), vec![3, 1, 4]);
+        assert_eq!(apply_exception_edit(&[5, 6], &[6], &[2, 2, 5]), vec![2, 5]);
     }
 
     #[test]
@@ -1099,6 +1289,14 @@ mod tests {
             "rules": [{"@type": "userPrivacySettingRuleAllowPremiumUsers"}]
         });
         assert_eq!(PrivacyRule::parse(&exotic), PrivacyRule::Nobody);
+        // The answer is the catch-all, not whatever happens to lead the list.
+        let excepted = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [3]},
+                {"@type": "userPrivacySettingRuleAllowAll"},
+            ]
+        });
+        assert_eq!(PrivacyRule::parse(&excepted), PrivacyRule::Everybody);
     }
 
     #[test]
@@ -1145,7 +1343,7 @@ mod tests {
             base: PrivacyRule::Contacts,
             allowed_users: vec![7],
             restricted_users: vec![9, 11],
-            carried: Vec::new(),
+            ..PrivacyRules::default()
         };
         let password = PasswordState {
             has_password: true,

@@ -1,5 +1,6 @@
-//! Chat list loading, and the chat/message searches that feed the
-//! search surfaces.
+//! Chat list loading and the chat-list row operations (pin, mute, archive,
+//! mark read, delete, Saved Messages), the chat/message searches that feed
+//! the search surfaces, profiles and member lists.
 
 use super::*;
 
@@ -42,6 +43,8 @@ impl Session {
     /// happens to be: this needs a timer, the GTK main loop awaits session
     /// futures directly, and `tokio::time` panics off a Tokio runtime.
     /// `Session::close` is bounded the same way and for the same reason.
+    /// Unlike `close`, the wait belongs to its caller: a picker closed while
+    /// it is still waiting cancels it.
     async fn await_chat_lists(
         &self,
         mut events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
@@ -53,7 +56,7 @@ impl Session {
         const DEADLINE: Duration = Duration::from_millis(2000);
 
         let store = Arc::clone(&self.store);
-        let task = crate::session::runtime().spawn(async move {
+        let task = RuntimeTask::spawn(async move {
             let settled = || {
                 lists.iter().all(|list| {
                     store.with_chat_list(*list, |idx| idx.have_full || idx.len() >= target)
@@ -114,6 +117,7 @@ impl Session {
         self.await_chat_lists(events, LISTS.to_vec(), SCAN).await;
 
         let mut recent_ids: Vec<UserId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for list in [ChatListKey::Main, ChatListKey::Archive] {
             for chat_id in self.store.with_chat_list(list, |idx| idx.range(0, SCAN)) {
                 let user_id = match self.store.with_chat(chat_id, |chat| chat.kind) {
@@ -121,17 +125,12 @@ impl Session {
                     | Some(ChatKind::Secret { user_id, .. }) => user_id,
                     _ => continue,
                 };
-                if user_id != 0 && !recent_ids.contains(&user_id) {
+                if user_id != 0 && seen.insert(user_id) {
                     recent_ids.push(user_id);
                 }
             }
         }
-        let mut recent = Vec::with_capacity(recent_ids.len());
-        for user_id in recent_ids {
-            if let Ok(user) = self.fetch_user(user_id).await {
-                recent.push(user);
-            }
-        }
+        let recent = self.fetch_users(recent_ids, "member candidate").await;
 
         let (contacts, error) = match self.contacts().await {
             Ok(contacts) => (contacts, None),
@@ -218,13 +217,13 @@ impl Session {
         // TDLib promises `updateNewChat` before returning the chat, but the
         // reducer consumes that update on another task. Subscribe first and
         // do not hand GTK an id until the Store can actually open it.
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let v = self
             .handle
             .send_raw(json!({"@type": "searchPublicChat", "username": username}))
             .await?;
         let chat = Chat::parse(&v);
-        self.wait_for_chat(chat.id, &mut events).await?;
+        self.wait_for_chat(chat.id, events).await?;
         Ok(chat)
     }
 
@@ -248,10 +247,10 @@ impl Session {
     /// Resolves a public/private message permalink and waits until its chat
     /// can be opened from the Store.
     pub async fn resolve_message_link(&self, url: &str) -> TdResult<MessageLinkTarget> {
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self.handle.send_raw(message_link_info_request(url)).await?;
         let target = MessageLinkTarget::parse(&response);
-        self.wait_for_chat(target.chat_id, &mut events).await?;
+        self.wait_for_chat(target.chat_id, events).await?;
         Ok(target)
     }
 
@@ -272,11 +271,11 @@ impl Session {
     /// Sends a join request and, when it joined, waits for the reducer to
     /// hold the chat before handing its id back.
     async fn join_and_wait(&self, request: Value) -> TdResult<ChatJoin> {
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self.handle.send_raw(request).await?;
         let result = ChatJoin::parse(&response);
         if let ChatJoin::Joined(chat_id) = result {
-            self.wait_for_chat(chat_id, &mut events).await?;
+            self.wait_for_chat(chat_id, events).await?;
         }
         Ok(result)
     }
@@ -289,7 +288,7 @@ impl Session {
                 "cannot create a private chat without a user".into(),
             ));
         }
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self
             .handle
             .send_raw(create_private_chat_request(user_id))
@@ -300,26 +299,147 @@ impl Session {
             .ok_or_else(|| {
                 TdError::Decode("createPrivateChat returned no chat identifier".into())
             })?;
-        self.wait_for_chat(chat_id, &mut events).await?;
+        self.wait_for_chat(chat_id, events).await?;
         Ok(chat_id)
     }
 
+    /// Waits until the reducer holds `chat_id`, so the id can be opened.
+    /// `events` is a [`EventFilter::ChatList`] subscription taken before the
+    /// request that returned the id. Bounded like every such wait
+    /// ([`Session::wait_for_store`]): a chat whose `updateNewChat` never
+    /// reaches the store is an error, not a window that never opens.
     pub(super) async fn wait_for_chat(
         &self,
         chat_id: ChatId,
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
     ) -> TdResult<()> {
         if chat_id == 0 {
             return Err(TdError::Decode("TDLib returned no chat identifier".into()));
         }
-        while self.store.chat(chat_id).is_none() {
-            match events.recv().await {
-                Some(event) if event.chat_id() == Some(chat_id) => {}
-                Some(_) => continue,
-                None => return Err(TdError::ClientClosed),
-            }
+        self.wait_for_store(events, &format!("chat {chat_id}"), move |store| {
+            store.with_chat(chat_id, |_| ()).is_some()
+        })
+        .await
+    }
+
+    // -- Chat-list operations ------------------------------------------
+
+    pub async fn move_chat_to_list(&self, chat_id: ChatId, list: ChatListKey) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "addChatToList",
+                "chat_id": chat_id,
+                "chat_list": list.to_json(),
+            }))
+            .await
+            .map(drop)
+    }
+
+    pub async fn set_chat_pinned(
+        &self,
+        chat_id: ChatId,
+        list: ChatListKey,
+        pinned: bool,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "toggleChatIsPinned",
+                "chat_list": list.to_json(),
+                "chat_id": chat_id,
+                "is_pinned": pinned,
+            }))
+            .await
+            .map(drop)
+    }
+
+    /// Preserves every per-chat notification flag while changing only the
+    /// mute duration, as Unigram's notification service does.
+    ///
+    /// `setChatNotificationSettings` replaces the whole object and TDLib has
+    /// no request that changes one field, so this reads the current object
+    /// and writes it back. A flag another device changes between the two
+    /// requests is overwritten; the read is fresh from TDLib rather than the
+    /// store's copy to keep that window as small as it can be.
+    pub async fn set_chat_muted(&self, chat_id: ChatId, muted: bool) -> TdResult<()> {
+        let chat = self
+            .handle
+            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
+            .await?;
+        let mut settings = chat["notification_settings"].clone();
+        if !settings.is_object() {
+            return Err(TdError::Decode(
+                "getChat returned no notification settings".into(),
+            ));
+        }
+        settings["use_default_mute_for"] = Value::Bool(false);
+        // Unigram uses this long-but-valid duration for "mute indefinitely".
+        settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
+        self.handle
+            .send_raw(json!({
+                "@type": "setChatNotificationSettings",
+                "chat_id": chat_id,
+                "notification_settings": settings,
+            }))
+            .await
+            .map(drop)
+    }
+
+    /// Unigram's chat-list mark command: real unread counters are cleared
+    /// with their dedicated requests; otherwise the manual unread flag is
+    /// toggled.
+    ///
+    /// The counters are independent, so their requests go out together and
+    /// one refusal does not leave the others uncleared; the first failure is
+    /// what is reported.
+    pub async fn toggle_chat_read(&self, chat: &Chat) -> TdResult<()> {
+        let has_counters = chat.unread_count > 0
+            || chat.unread_mention_count > 0
+            || chat.unread_reaction_count > 0;
+        if !has_counters {
+            return self
+                .handle
+                .send_raw(json!({
+                    "@type": "toggleChatIsMarkedAsUnread",
+                    "chat_id": chat.id,
+                    "is_marked_as_unread": !chat.is_marked_as_unread,
+                }))
+                .await
+                .map(drop);
+        }
+        self.send_all(chat_read_requests(chat)).await
+    }
+
+    /// Delete/leave semantics ported from Unigram's `DeleteChat`: groups and
+    /// channels are left; private chats remove their history; secret chats
+    /// use TDLib's dedicated deletion. [`delete_chat_requests`] says which
+    /// requests each shape takes.
+    ///
+    /// `revoke` is the "Also delete for {name}" choice and only reaches
+    /// TDLib on a private chat — the only shape where
+    /// `permissions::delete_offers_revoke` lets it be asked. Leaving a group
+    /// is not a revoke, and `deleteChat` has no such flag.
+    pub async fn delete_chat(&self, chat: &Chat, revoke: bool) -> TdResult<()> {
+        let still_member = self.store.member_status(chat).is_none_or(holds_membership);
+        // In order, stopping at the first refusal: a basic group's history is
+        // only removed once leaving it has worked. Should that second step
+        // fail, the group is no longer a member's, so a retry goes straight
+        // to it.
+        for request in delete_chat_requests(chat, still_member, revoke) {
+            self.handle.send_raw(request).await?;
         }
         Ok(())
+    }
+
+    /// Returns the private chat with the signed-in user: Telegram's Saved
+    /// Messages. Subscribe before requesting it because TDLib guarantees
+    /// `updateNewChat` before the response, and the reducer must apply that
+    /// update before GTK is allowed to open the returned identifier.
+    pub async fn saved_messages_chat_id(&self) -> TdResult<ChatId> {
+        let me = self.get_me().await?;
+        if me.id == 0 {
+            return Err(TdError::Decode("getMe returned no user identifier".into()));
+        }
+        self.private_chat_id(me.id).await
     }
 
     /// Loads the server-owned information behind the clickable conversation
@@ -350,7 +470,14 @@ impl Session {
                         .send_raw(json!({"@type": "getUserFullInfo", "user_id": user_id})),
                 );
                 let raw_user = raw_user?;
-                let full = full?;
+                // The bio is all the full info adds here. A person whose full
+                // info cannot be read — deleted, or out of this account's
+                // reach — still has the profile `getUser` describes, the way
+                // a missing secret-chat state below still opens one.
+                let full = full.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "getUserFullInfo failed; the profile opens without a bio");
+                    Value::Null
+                });
                 let user = User::parse(&raw_user);
                 // The store already carries this from `updateSecretChat`; ask
                 // TDLib only if the profile is opened before that landed.
@@ -361,6 +488,9 @@ impl Session {
                             .handle
                             .send_raw(json!({"@type": "getSecretChat", "secret_chat_id": id}))
                             .await
+                            .inspect_err(|error| {
+                                tracing::warn!(%error, "getSecretChat failed; the profile opens without its state");
+                            })
                             .ok()
                             .map(|raw| SecretChat::parse(&raw)),
                     },
@@ -532,8 +662,9 @@ impl Session {
     /// The members of a group or channel.
     ///
     /// A basic group hands its whole membership over inside
-    /// `basicGroupFullInfo`, so `offset` and `limit` do not apply and the
-    /// page is always complete. A supergroup or channel is paged through
+    /// `basicGroupFullInfo`, so its first page is always the complete one;
+    /// `filter` and `offset` are applied to it here ([`basic_group_page`]),
+    /// since TDLib has no request that filters a basic group. A supergroup or channel is paged through
     /// `getSupergroupMembers`, which TDLib refuses unless
     /// `supergroupFullInfo.can_get_members` — `profile::profile_tabs`
     /// consults the same flag so this is not reached where it would fail.
@@ -555,7 +686,11 @@ impl Session {
                         "basic_group_id": chat.basic_group_id,
                     }))
                     .await?;
-                let members = full["members"].as_array().cloned().unwrap_or_default();
+                let members = basic_group_page(
+                    full["members"].as_array().cloned().unwrap_or_default(),
+                    filter,
+                    offset,
+                );
                 let total = members.len() as i64;
                 (members, total, false)
             }
@@ -591,6 +726,21 @@ impl Session {
             ChatKind::Private { .. } | ChatKind::Secret { .. } => (Vec::new(), 0, false),
         };
 
+        // Every person on the page at once, rather than a round trip each.
+        let user_ids: Vec<UserId> = raw_members
+            .iter()
+            .filter_map(|raw| match MessageSender::parse(&raw["member_id"]) {
+                Some(MessageSender::User(user_id)) => Some(user_id),
+                _ => None,
+            })
+            .collect();
+        let mut users: std::collections::HashMap<UserId, User> = self
+            .fetch_users(user_ids, "chat member")
+            .await
+            .into_iter()
+            .map(|user| (user.id, user))
+            .collect();
+
         let mut members = Vec::with_capacity(raw_members.len());
         for raw in &raw_members {
             let status = ChatMemberStatus::parse(&raw["status"]);
@@ -598,7 +748,7 @@ impl Session {
             let tag = raw["tag"].as_str().unwrap_or("").to_owned();
             let entry = match MessageSender::parse(&raw["member_id"]) {
                 Some(MessageSender::User(user_id)) => {
-                    let user = self.fetch_user(user_id).await.ok();
+                    let user = users.remove(&user_id);
                     ChatMemberEntry {
                         user_id,
                         member_id: MessageSender::User(user_id),
@@ -644,5 +794,239 @@ impl Session {
             members,
             has_more,
         })
+    }
+}
+
+/// One page of a basic group's members, which TDLib hands over whole.
+///
+/// The membership arrives in one piece, so any page after the first is
+/// empty — paging past it must not repeat it. The filters are answered from
+/// each member's status: administrators are the owner and the admins, and
+/// the restricted and removed lists are empty because a basic group's full
+/// info lists only the people who are in it.
+fn basic_group_page(
+    members: Vec<Value>,
+    filter: crate::moderation::MemberFilter,
+    offset: i64,
+) -> Vec<Value> {
+    use crate::moderation::MemberFilter;
+    if offset > 0 {
+        return Vec::new();
+    }
+    match filter {
+        MemberFilter::Recent => members,
+        MemberFilter::Administrators => members
+            .into_iter()
+            .filter(|member| {
+                matches!(
+                    ChatMemberStatus::parse(&member["status"]),
+                    ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. }
+                )
+            })
+            .collect(),
+        MemberFilter::Restricted | MemberFilter::Banned => Vec::new(),
+    }
+}
+
+/// The requests that clear a chat's real unread counters, one per counter
+/// that is set.
+fn chat_read_requests(chat: &Chat) -> Vec<Value> {
+    let mut requests = Vec::new();
+    if chat.unread_count > 0 {
+        if let Some(last) = &chat.last_message {
+            requests.push(json!({
+                "@type": "viewMessages",
+                "chat_id": chat.id,
+                "message_ids": [last.id],
+                "source": {"@type": "messageSourceChatList"},
+                "force_read": true,
+            }));
+        }
+    }
+    if chat.unread_mention_count > 0 {
+        requests.push(json!({"@type": "readAllChatMentions", "chat_id": chat.id}));
+    }
+    if chat.unread_reaction_count > 0 {
+        requests.push(json!({"@type": "readAllChatReactions", "chat_id": chat.id}));
+    }
+    requests
+}
+
+/// Whether a group standing still holds a place in the group.
+fn holds_membership(status: ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => false,
+        ChatMemberStatus::Creator { is_member, .. }
+        | ChatMemberStatus::Restricted { is_member, .. } => is_member,
+        ChatMemberStatus::Administrator { .. } | ChatMemberStatus::Member => true,
+    }
+}
+
+/// What deleting a chat from this account's list sends, in order.
+///
+/// - A **supergroup or channel** is left, and that is all. TDLib takes a
+///   chat the user is not a member of out of every list by itself
+///   (`DialogManager::is_dialog_removed_from_dialog_list`), and refuses
+///   `deleteChatHistory` there once the user has left: deleting "for self"
+///   needs a member of a private, non-forum supergroup
+///   (`MessagesManager::can_delete_dialog`). Sending it anyway turned every
+///   successful leave into "could not delete the chat".
+/// - A **basic group** stays listed after leaving, so its history is removed
+///   with it — and on its own when the user has already left, so a group
+///   that is no longer theirs can still be cleared away.
+/// - A **secret chat** has `deleteChat`; a **private chat** removes its
+///   history, for both sides when `revoke` asks.
+fn delete_chat_requests(chat: &Chat, still_member: bool, revoke: bool) -> Vec<Value> {
+    let leave = json!({"@type": "leaveChat", "chat_id": chat.id});
+    let remove_history = |revoke: bool| {
+        json!({
+            "@type": "deleteChatHistory",
+            "chat_id": chat.id,
+            "remove_from_chat_list": true,
+            "revoke": revoke,
+        })
+    };
+    match chat.kind {
+        ChatKind::Supergroup { .. } => vec![leave],
+        ChatKind::BasicGroup if still_member => vec![leave, remove_history(false)],
+        ChatKind::BasicGroup => vec![remove_history(false)],
+        ChatKind::Secret { .. } => vec![json!({"@type": "deleteChat", "chat_id": chat.id})],
+        ChatKind::Private { .. } => vec![remove_history(revoke)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(fields: Value) -> Chat {
+        let mut raw = json!({"@type": "chat", "id": 42});
+        for (key, value) in fields.as_object().expect("fields") {
+            raw[key] = value.clone();
+        }
+        Chat::parse(&raw)
+    }
+
+    fn types(requests: &[Value]) -> Vec<&str> {
+        requests
+            .iter()
+            .map(|request| request["@type"].as_str().unwrap_or(""))
+            .collect()
+    }
+
+    #[test]
+    fn leaving_a_supergroup_or_channel_sends_no_history_removal() {
+        for is_channel in [false, true] {
+            let group = chat(json!({"type": {
+                "@type": "chatTypeSupergroup", "supergroup_id": 7, "is_channel": is_channel,
+            }}));
+            let requests = delete_chat_requests(&group, true, false);
+            assert_eq!(types(&requests), ["leaveChat"]);
+        }
+    }
+
+    #[test]
+    fn a_basic_group_is_left_then_cleared_and_only_cleared_once_left() {
+        let group = chat(json!({"type": {"@type": "chatTypeBasicGroup", "basic_group_id": 7}}));
+        let requests = delete_chat_requests(&group, true, true);
+        assert_eq!(types(&requests), ["leaveChat", "deleteChatHistory"]);
+        // Leaving a group is never a revoke.
+        assert_eq!(requests[1]["revoke"], json!(false));
+        assert_eq!(requests[1]["remove_from_chat_list"], json!(true));
+
+        let requests = delete_chat_requests(&group, false, false);
+        assert_eq!(types(&requests), ["deleteChatHistory"]);
+    }
+
+    #[test]
+    fn one_to_one_chats_keep_their_own_deletion() {
+        let private = chat(json!({"type": {"@type": "chatTypePrivate", "user_id": 5}}));
+        let requests = delete_chat_requests(&private, true, true);
+        assert_eq!(types(&requests), ["deleteChatHistory"]);
+        assert_eq!(requests[0]["revoke"], json!(true));
+
+        let secret = chat(json!({"type": {
+            "@type": "chatTypeSecret", "secret_chat_id": 3, "user_id": 5,
+        }}));
+        assert_eq!(
+            types(&delete_chat_requests(&secret, true, false)),
+            ["deleteChat"]
+        );
+    }
+
+    #[test]
+    fn membership_follows_the_standing() {
+        assert!(holds_membership(ChatMemberStatus::Member));
+        assert!(holds_membership(ChatMemberStatus::OWNER));
+        assert!(!holds_membership(ChatMemberStatus::Left));
+        assert!(!holds_membership(ChatMemberStatus::Banned {
+            banned_until_date: 0
+        }));
+        assert!(!holds_membership(ChatMemberStatus::Creator {
+            is_anonymous: false,
+            is_member: false,
+        }));
+    }
+
+    #[test]
+    fn a_basic_group_page_honours_the_filter_and_the_offset() {
+        use crate::moderation::MemberFilter;
+        let member = |user_id: i64, status: &str| {
+            json!({
+                "member_id": {"@type": "messageSenderUser", "user_id": user_id},
+                "status": {"@type": status},
+            })
+        };
+        let members = vec![
+            member(1, "chatMemberStatusCreator"),
+            member(2, "chatMemberStatusMember"),
+            member(3, "chatMemberStatusAdministrator"),
+        ];
+        let ids = |page: Vec<Value>| -> Vec<i64> {
+            page.iter()
+                .map(|m| m["member_id"]["user_id"].as_i64().unwrap_or(0))
+                .collect()
+        };
+        assert_eq!(
+            ids(basic_group_page(members.clone(), MemberFilter::Recent, 0)),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            ids(basic_group_page(
+                members.clone(),
+                MemberFilter::Administrators,
+                0
+            )),
+            [1, 3]
+        );
+        assert!(basic_group_page(members.clone(), MemberFilter::Banned, 0).is_empty());
+        assert!(basic_group_page(members.clone(), MemberFilter::Restricted, 0).is_empty());
+        // The whole membership was the first page; a second repeats nothing.
+        assert!(basic_group_page(members, MemberFilter::Recent, 3).is_empty());
+    }
+
+    #[test]
+    fn every_set_counter_gets_its_own_read_request() {
+        let busy = chat(json!({
+            "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "unread_count": 3,
+            "unread_mention_count": 1,
+            "unread_reaction_count": 2,
+            "last_message": {"@type": "message", "id": 900, "chat_id": 42},
+        }));
+        let requests = chat_read_requests(&busy);
+        assert_eq!(
+            types(&requests),
+            [
+                "viewMessages",
+                "readAllChatMentions",
+                "readAllChatReactions"
+            ]
+        );
+        assert_eq!(requests[0]["message_ids"], json!([900]));
+        assert_eq!(requests[0]["force_read"], json!(true));
+
+        let quiet = chat(json!({"type": {"@type": "chatTypePrivate", "user_id": 5}}));
+        assert!(chat_read_requests(&quiet).is_empty());
     }
 }

@@ -23,6 +23,13 @@ impl Session {
     /// `message_text_length_max`, and sends one `sendMessage` per part; the
     /// first part carries the reply header. No optimistic UI: TDLib emits the
     /// pending message via `updateNewMessage`.
+    ///
+    /// **A long message can be sent in part.** The parts go out one after
+    /// another and the first refusal stops the rest, so when a later part
+    /// fails the earlier ones are already in the chat — and the error is
+    /// the same one a failure of the first part returns. Resending the whole
+    /// text after an error can therefore repeat what was delivered; the
+    /// partial send is logged with how many parts went out.
     pub async fn send_formatted_text(
         &self,
         chat_id: ChatId,
@@ -42,8 +49,15 @@ impl Session {
         formatted: &FormattedText,
     ) -> TdResult<()> {
         let limit = self.store.message_text_length_max();
-        for request in text_message_requests(chat_id, topic, reply_to, formatted, limit) {
-            self.handle.send_raw(request).await?;
+        let requests = text_message_requests(chat_id, topic, reply_to, formatted, limit);
+        let parts = requests.len();
+        for (sent, request) in requests.into_iter().enumerate() {
+            if let Err(error) = self.handle.send_raw(request).await {
+                if sent > 0 {
+                    tracing::warn!(sent, parts, %error, "a long message was sent only in part");
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -177,6 +191,10 @@ impl Session {
     }
 
     /// Drafts are entirely TDLib/server state (`subsystem-drafts.md`).
+    ///
+    /// Fire-and-forget, and still in order: [`Session::spawn_send`] hands
+    /// each request to TDLib before returning, so a cleared draft can never
+    /// arrive ahead of the draft it replaces.
     pub fn set_draft(&self, chat_id: ChatId, topic: Option<MessageTopic>, draft: Option<Draft>) {
         let draft_json = match draft {
             Some(d) => d.to_json(),

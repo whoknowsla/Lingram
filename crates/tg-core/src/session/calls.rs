@@ -19,7 +19,7 @@ impl Session {
                 "is_video": is_video,
             }))
             .await?;
-        Ok(response["id"].as_i64().unwrap_or(0) as CallId)
+        required_id(&response, "createCall")
     }
 
     // ----------------------------------------------------------------
@@ -43,7 +43,7 @@ impl Session {
                 "is_rtmp_stream": false,
             }))
             .await?;
-        Ok(response["id"].as_i64().unwrap_or(0) as GroupCallId)
+        required_id(&response, "createVideoChat")
     }
 
     pub async fn get_group_call(&self, group_call_id: GroupCallId) -> TdResult<GroupCall> {
@@ -83,7 +83,9 @@ impl Session {
                 "invite_hash": "",
             }))
             .await?;
-        Ok(response["text"].as_str().unwrap_or("").to_owned())
+        // An empty answer is no answer: the engine would fail on it far from
+        // here, with nothing tying the failure back to this request.
+        required_text(&response, "text", "joinVideoChat")
     }
 
     /// Announces a screen share to the server and returns its answer.
@@ -108,7 +110,7 @@ impl Session {
                 "payload": payload,
             }))
             .await?;
-        Ok(response["text"].as_str().unwrap_or("").to_owned())
+        required_text(&response, "text", "startGroupCallScreenSharing")
     }
 
     pub async fn end_group_call_screen_sharing(&self, group_call_id: GroupCallId) -> TdResult<()> {
@@ -233,7 +235,7 @@ impl Session {
                 "can_self_unmute": can_self_unmute,
             }))
             .await?;
-        Ok(response["url"].as_str().unwrap_or("").to_owned())
+        required_text(&response, "url", "getVideoChatInviteLink")
     }
 
     pub async fn accept_call(&self, call_id: CallId, protocol: &CallProtocol) -> TdResult<()> {
@@ -277,157 +279,5 @@ impl Session {
             }))
             .await
             .map(drop)
-    }
-
-    pub async fn move_chat_to_list(&self, chat_id: ChatId, list: ChatListKey) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "addChatToList",
-                "chat_id": chat_id,
-                "chat_list": list.to_json(),
-            }))
-            .await
-            .map(drop)
-    }
-
-    pub async fn set_chat_pinned(
-        &self,
-        chat_id: ChatId,
-        list: ChatListKey,
-        pinned: bool,
-    ) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "toggleChatIsPinned",
-                "chat_list": list.to_json(),
-                "chat_id": chat_id,
-                "is_pinned": pinned,
-            }))
-            .await
-            .map(drop)
-    }
-
-    /// Preserves every per-chat notification flag while changing only the
-    /// mute duration, as Unigram's notification service does.
-    pub async fn set_chat_muted(&self, chat_id: ChatId, muted: bool) -> TdResult<()> {
-        let chat = self
-            .handle
-            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
-            .await?;
-        let mut settings = chat["notification_settings"].clone();
-        if !settings.is_object() {
-            return Err(TdError::Decode(
-                "getChat returned no notification settings".into(),
-            ));
-        }
-        settings["use_default_mute_for"] = Value::Bool(false);
-        // Unigram uses this long-but-valid duration for "mute indefinitely".
-        settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
-        self.handle
-            .send_raw(json!({
-                "@type": "setChatNotificationSettings",
-                "chat_id": chat_id,
-                "notification_settings": settings,
-            }))
-            .await
-            .map(drop)
-    }
-
-    /// Unigram's chat-list mark command: real unread counters are cleared
-    /// with their dedicated requests; otherwise the manual unread flag is
-    /// toggled.
-    pub async fn toggle_chat_read(&self, chat: &Chat) -> TdResult<()> {
-        let has_counters = chat.unread_count > 0
-            || chat.unread_mention_count > 0
-            || chat.unread_reaction_count > 0;
-        if !has_counters {
-            return self
-                .handle
-                .send_raw(json!({
-                    "@type": "toggleChatIsMarkedAsUnread",
-                    "chat_id": chat.id,
-                    "is_marked_as_unread": !chat.is_marked_as_unread,
-                }))
-                .await
-                .map(drop);
-        }
-        if chat.unread_count > 0 {
-            if let Some(last) = &chat.last_message {
-                self.handle
-                    .send_raw(json!({
-                        "@type": "viewMessages",
-                        "chat_id": chat.id,
-                        "message_ids": [last.id],
-                        "source": {"@type": "messageSourceChatList"},
-                        "force_read": true,
-                    }))
-                    .await?;
-            }
-        }
-        if chat.unread_mention_count > 0 {
-            self.handle
-                .send_raw(json!({"@type": "readAllChatMentions", "chat_id": chat.id}))
-                .await?;
-        }
-        if chat.unread_reaction_count > 0 {
-            self.handle
-                .send_raw(json!({"@type": "readAllChatReactions", "chat_id": chat.id}))
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Delete/leave semantics ported from Unigram's `DeleteChat`: group and
-    /// channel rows leave membership before removing history; private chats
-    /// remove their history; secret chats use TDLib's dedicated deletion.
-    ///
-    /// `revoke` is the "Also delete for {name}" choice and only reaches
-    /// TDLib on a private chat — the only shape where
-    /// `permissions::delete_offers_revoke` lets it be asked. Leaving a group
-    /// is not a revoke, and `deleteChat` has no such flag.
-    pub async fn delete_chat(&self, chat: &Chat, revoke: bool) -> TdResult<()> {
-        match chat.kind {
-            ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
-                self.handle
-                    .send_raw(json!({"@type": "leaveChat", "chat_id": chat.id}))
-                    .await?;
-                self.handle
-                    .send_raw(json!({
-                        "@type": "deleteChatHistory",
-                        "chat_id": chat.id,
-                        "remove_from_chat_list": true,
-                        "revoke": false,
-                    }))
-                    .await
-                    .map(drop)
-            }
-            ChatKind::Secret { .. } => self
-                .handle
-                .send_raw(json!({"@type": "deleteChat", "chat_id": chat.id}))
-                .await
-                .map(drop),
-            ChatKind::Private { .. } => self
-                .handle
-                .send_raw(json!({
-                    "@type": "deleteChatHistory",
-                    "chat_id": chat.id,
-                    "remove_from_chat_list": true,
-                    "revoke": revoke,
-                }))
-                .await
-                .map(drop),
-        }
-    }
-
-    /// Returns the private chat with the signed-in user: Telegram's Saved
-    /// Messages. Subscribe before requesting it because TDLib guarantees
-    /// `updateNewChat` before the response, and the reducer must apply that
-    /// update before GTK is allowed to open the returned identifier.
-    pub async fn saved_messages_chat_id(&self) -> TdResult<ChatId> {
-        let me = self.get_me().await?;
-        if me.id == 0 {
-            return Err(TdError::Decode("getMe returned no user identifier".into()));
-        }
-        self.private_chat_id(me.id).await
     }
 }

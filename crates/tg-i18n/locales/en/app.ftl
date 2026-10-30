@@ -55,6 +55,10 @@ app-connection-ready = Connected
 
 accounts-gone = the account no longer exists
 accounts-not-closed = TDLib did not confirm it closed
+# Completes "The account could not be added: …" below.
+accounts-numbers-used-up = every account number has been used
+# Adding an account failed; $reason says why. Nothing was added.
+accounts-not-added = The account could not be added: { $reason }. Nothing was changed
 
 ## The chat list
 

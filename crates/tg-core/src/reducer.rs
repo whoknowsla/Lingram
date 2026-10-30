@@ -153,6 +153,15 @@ impl Reducer {
                 let name = update["name"].as_str().unwrap_or("");
                 self.writer.set_option(name, &update["value"]);
             }
+            // TDLib's whole folder list, sent at start-up and after every
+            // change; there is no request that returns it.
+            "updateChatFolders" => {
+                self.writer.set_chat_folders(crate::types::parse_list(
+                    &update["chat_folders"],
+                    crate::account::ChatFolder::parse,
+                ));
+                self.hub.publish(SemanticEvent::ChatFoldersChanged);
+            }
             "updateNewChat" => {
                 let chat = Chat::parse(&update["chat"]);
                 let chat_id = chat.id;

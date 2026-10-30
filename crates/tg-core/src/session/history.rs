@@ -11,7 +11,7 @@ impl Session {
         source_chat_id: ChatId,
         source_message_id: MessageId,
     ) -> TdResult<MessageThreadInfo> {
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self
             .handle
             .send_raw(json!({
@@ -22,7 +22,7 @@ impl Session {
             .await?;
         let info = MessageThreadInfo::parse(&response)
             .ok_or_else(|| TdError::Decode("getMessageThread returned no thread".into()))?;
-        self.wait_for_chat(info.chat_id, &mut events).await?;
+        self.wait_for_chat(info.chat_id, events).await?;
         {
             let mut cache = self.messages.lock().expect("message cache lock");
             for message in &info.messages {
@@ -124,10 +124,20 @@ impl Session {
         // TDLib includes Premium-only entries so clients can advertise them.
         // Lingram has no promotional purchase surface, therefore this picker
         // shows only reactions the signed-in account can actually send.
+        // When the account's own standing cannot be read, Premium-only
+        // reactions stay out: offering one the account may not send ends in
+        // a refusal, while leaving it out costs nothing that cannot be
+        // retried. The log says why a Premium account saw a short list.
         if reactions.iter().any(|reaction| reaction.needs_premium) {
             let premium = match self.store.user(self.store.my_id()) {
                 Some(me) => me.is_premium,
-                None => self.get_me().await.is_ok_and(|me| me.is_premium),
+                None => match self.get_me().await {
+                    Ok(me) => me.is_premium,
+                    Err(error) => {
+                        tracing::warn!(%error, "own Premium standing unknown; Premium reactions left out");
+                        false
+                    }
+                },
             };
             if !premium {
                 reactions.retain(|reaction| !reaction.needs_premium);
@@ -139,10 +149,16 @@ impl Session {
             .filter_map(|reaction| reaction.reaction_type.custom_emoji_id())
             .collect();
         if !custom_ids.is_empty() {
+            // Without the stickers the reactions keep their generic fallback
+            // label; logged, because those are reactions a reader cannot
+            // tell apart.
             let labels = self
                 .custom_emoji_labels(custom_ids)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "custom reaction names could not be read");
+                    std::collections::HashMap::new()
+                });
             for reaction in &mut reactions {
                 if let Some(id) = reaction.reaction_type.custom_emoji_id() {
                     if let Some(label) = labels.get(&id).filter(|label| !label.is_empty()) {

@@ -43,14 +43,7 @@ impl Session {
                 "limit": limit.clamp(1, 100),
             }))
             .await?;
-        let topics: Vec<ForumTopic> = parse_list(&raw["topics"], ForumTopic::parse);
-        Ok(ForumTopicPage {
-            total_count: raw["total_count"].as_i64().unwrap_or(topics.len() as i64),
-            topics,
-            next_offset_date: raw["next_offset_date"].as_i64().unwrap_or(0),
-            next_offset_message_id: raw["next_offset_message_id"].as_i64().unwrap_or(0),
-            next_offset_topic_id: raw["next_offset_forum_topic_id"].as_i64().unwrap_or(0),
-        })
+        parse_forum_topic_page(&raw)
     }
 
     /// One topic, read back from the server. Used before an editor opens, for
@@ -96,10 +89,14 @@ impl Session {
 
     /// Renames a topic, and optionally changes its custom emoji.
     ///
-    /// `edit_icon_custom_emoji` is a separate flag rather than an
-    /// `Option<i64>` because TDLib treats "do not touch the icon" and "remove
-    /// the icon" as different requests, and collapsing them would clear an
-    /// icon every time somebody renamed a topic.
+    /// `icon_custom_emoji_id` carries TDLib's three answers:
+    ///
+    /// - `None` leaves the icon alone (`edit_icon_custom_emoji: false`);
+    /// - `Some(0)` removes it — TDLib's own convention, "pass 0 to remove";
+    /// - `Some(id)` sets that custom emoji.
+    ///
+    /// "Leave alone" and "remove" have to stay different requests: collapsing
+    /// them would clear an icon every time somebody renamed a topic.
     pub async fn edit_forum_topic(
         &self,
         chat_id: ChatId,
@@ -179,6 +176,12 @@ impl Session {
     ///
     /// `use_default_mute_for` is what makes "unmute" mean *follow the chat*
     /// rather than *override it to zero*.
+    ///
+    /// A topic read back without its settings is an error: writing a
+    /// stand-in object is exactly the trap above. The read and the write are
+    /// two requests, and TDLib has no single-field one, so a setting another
+    /// device changes between them is overwritten; the read is made right
+    /// before the write to keep that window small.
     pub async fn set_forum_topic_muted(
         &self,
         chat_id: ChatId,
@@ -195,7 +198,9 @@ impl Session {
             .await?;
         let mut settings = topic["notification_settings"].clone();
         if !settings.is_object() {
-            settings = json!({"@type": "chatNotificationSettings"});
+            return Err(TdError::Decode(
+                "getForumTopic returned no notification settings".into(),
+            ));
         }
         settings["@type"] = json!("chatNotificationSettings");
         settings["use_default_mute_for"] = json!(!muted);
@@ -230,40 +235,24 @@ impl Session {
     /// Marks a topic read. `viewMessages` reports what is on screen, but a
     /// topic list has no messages on screen — this is the request Telegram
     /// uses for "mark as read" from a row.
+    ///
+    /// `up_to_message_id` is the topic's last message; 0 means it has none,
+    /// so there are no messages to mark and only the other counters are
+    /// cleared. Every request is sent whatever the others answer, and the
+    /// first refusal is the result: an error therefore means the topic may
+    /// be read in part, never that nothing was tried.
     pub async fn read_forum_topic(
         &self,
         chat_id: ChatId,
         topic_id: ForumTopicId,
         up_to_message_id: MessageId,
     ) -> TdResult<()> {
-        if up_to_message_id != 0 {
-            self.handle
-                .send_raw(json!({
-                    "@type": "viewMessages",
-                    "chat_id": chat_id,
-                    "message_ids": [up_to_message_id],
-                    "source": {"@type": "messageSourceForumTopicHistory"},
-                    "force_read": true,
-                }))
-                .await?;
-        }
-        // All three kinds of unread, because `topics::is_unread` counts all
-        // three: clearing only the messages would announce success and leave
-        // the row still unread.
-        for request in [
-            "readAllForumTopicMentions",
-            "readAllForumTopicReactions",
-            "readAllForumTopicPollVotes",
-        ] {
-            self.handle
-                .send_raw(json!({
-                    "@type": request,
-                    "chat_id": chat_id,
-                    "forum_topic_id": topic_id,
-                }))
-                .await?;
-        }
-        Ok(())
+        self.send_all(read_forum_topic_requests(
+            chat_id,
+            topic_id,
+            up_to_message_id,
+        ))
+        .await
     }
 
     /// Turns a supergroup into a forum, or back. Creator-only in practice;
@@ -303,5 +292,154 @@ impl Session {
             group.as_ref().is_some_and(|group| group.has_forum_tabs),
             chat.view_as_topics,
         )
+    }
+}
+
+/// `forumTopics`, with its cursor checked.
+///
+/// TDLib takes the next cursor from the page's last topic
+/// (`ForumTopicManager::on_get_forum_topics`), so a page with topics always
+/// carries a topic id to continue from — and an all-zero cursor is the
+/// *first* page. A page with topics but no cursor is therefore refused
+/// rather than handed on, where "Load more" would start the list again. (The
+/// message id may be 0: a topic need not have a last message.) The end of
+/// the list is an empty page.
+fn parse_forum_topic_page(raw: &Value) -> TdResult<ForumTopicPage> {
+    let topics: Vec<ForumTopic> = parse_list(&raw["topics"], ForumTopic::parse);
+    let next_offset_date = raw["next_offset_date"].as_i64();
+    let next_offset_message_id = raw["next_offset_message_id"].as_i64();
+    let next_offset_topic_id = raw["next_offset_forum_topic_id"].as_i64();
+    let cursor = match (
+        next_offset_date,
+        next_offset_message_id,
+        next_offset_topic_id,
+    ) {
+        (Some(date), Some(message_id), Some(topic_id)) if topics.is_empty() || topic_id != 0 => {
+            (date, message_id, topic_id)
+        }
+        _ if topics.is_empty() => (0, 0, 0),
+        _ => {
+            return Err(TdError::Decode(
+                "getForumTopics returned topics without a cursor to the next page".into(),
+            ))
+        }
+    };
+    Ok(ForumTopicPage {
+        total_count: raw["total_count"].as_i64().unwrap_or(topics.len() as i64),
+        topics,
+        next_offset_date: cursor.0,
+        next_offset_message_id: cursor.1,
+        next_offset_topic_id: cursor.2,
+    })
+}
+
+/// What marking a topic read sends: its messages up to the last one, when
+/// there is one, and every other kind of unread `topics::is_unread` counts
+/// — clearing only the messages would announce success and leave the row
+/// unread.
+fn read_forum_topic_requests(
+    chat_id: ChatId,
+    topic_id: ForumTopicId,
+    up_to_message_id: MessageId,
+) -> Vec<Value> {
+    let mut requests = Vec::new();
+    if up_to_message_id != 0 {
+        requests.push(json!({
+            "@type": "viewMessages",
+            "chat_id": chat_id,
+            "message_ids": [up_to_message_id],
+            "source": {"@type": "messageSourceForumTopicHistory"},
+            "force_read": true,
+        }));
+    }
+    for request in [
+        "readAllForumTopicMentions",
+        "readAllForumTopicReactions",
+        "readAllForumTopicPollVotes",
+    ] {
+        requests.push(json!({
+            "@type": request,
+            "chat_id": chat_id,
+            "forum_topic_id": topic_id,
+        }));
+    }
+    requests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topic(id: i64) -> Value {
+        json!({
+            "@type": "forumTopic",
+            "info": {"@type": "forumTopicInfo", "forum_topic_id": id, "name": "Topic"},
+        })
+    }
+
+    #[test]
+    fn a_page_continues_from_tdlibs_cursor() {
+        let page = parse_forum_topic_page(&json!({
+            "@type": "forumTopics",
+            "total_count": 40,
+            "topics": [topic(3), topic(9)],
+            "next_offset_date": 1_700_000_000,
+            "next_offset_message_id": 0,
+            "next_offset_forum_topic_id": 9,
+        }))
+        .expect("a page");
+        assert_eq!(page.topics.len(), 2);
+        assert_eq!(
+            (
+                page.next_offset_date,
+                page.next_offset_message_id,
+                page.next_offset_topic_id
+            ),
+            (1_700_000_000, 0, 9)
+        );
+    }
+
+    #[test]
+    fn topics_without_a_cursor_never_restart_the_list() {
+        let missing = json!({"@type": "forumTopics", "total_count": 40, "topics": [topic(3)]});
+        assert!(parse_forum_topic_page(&missing).is_err());
+        let zero = json!({
+            "@type": "forumTopics", "total_count": 40, "topics": [topic(3)],
+            "next_offset_date": 0, "next_offset_message_id": 0, "next_offset_forum_topic_id": 0,
+        });
+        assert!(parse_forum_topic_page(&zero).is_err());
+        // The end of the list is an empty page, cursor or not.
+        let end = json!({"@type": "forumTopics", "total_count": 40, "topics": []});
+        assert!(parse_forum_topic_page(&end)
+            .expect("the end")
+            .topics
+            .is_empty());
+    }
+
+    #[test]
+    fn reading_a_topic_clears_every_counter_and_messages_only_when_there_are_some() {
+        let types = |requests: Vec<Value>| -> Vec<String> {
+            requests
+                .iter()
+                .map(|r| r["@type"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        assert_eq!(
+            types(read_forum_topic_requests(1, 2, 300)),
+            [
+                "viewMessages",
+                "readAllForumTopicMentions",
+                "readAllForumTopicReactions",
+                "readAllForumTopicPollVotes",
+            ]
+        );
+        assert_eq!(
+            types(read_forum_topic_requests(1, 2, 0)),
+            [
+                "readAllForumTopicMentions",
+                "readAllForumTopicReactions",
+                "readAllForumTopicPollVotes",
+            ]
+        );
     }
 }

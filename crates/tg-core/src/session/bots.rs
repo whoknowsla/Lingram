@@ -11,13 +11,18 @@ impl Session {
     /// A group can have several, and TDLib groups the lists by bot, so each
     /// command is tagged with the username that disambiguates it — which is
     /// also what has to be typed for the right bot to receive it.
+    ///
+    /// Both the chat and its bot may be opened before their updates reach
+    /// the store — a chat reached from a link is the common case — so each
+    /// falls back to TDLib rather than reading a miss as "not a bot". A
+    /// secret chat never has one: Telegram does not create secret chats with
+    /// bots.
     pub async fn bot_commands(&self, chat_id: ChatId) -> TdResult<Vec<BotCommand>> {
-        let Some(chat) = self.store.chat(chat_id) else {
-            return Ok(Vec::new());
-        };
+        let chat = self.chat_or_fetch(chat_id).await?;
         match chat.kind {
-            ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => {
-                if self.store.user(user_id).map(|u| u.kind) != Some(UserKind::Bot) {
+            ChatKind::Secret { .. } => Ok(Vec::new()),
+            ChatKind::Private { user_id } => {
+                if self.fetch_user(user_id).await?.kind != UserKind::Bot {
                     return Ok(Vec::new());
                 }
                 let full = self
@@ -66,6 +71,9 @@ impl Session {
         let mut users = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
+        // A failed lookup leaves a suggestion out, never the whole list — but
+        // it is logged, so a broken connection does not just look like nobody
+        // to mention. The lookups run together: this answers a keystroke.
         if !matches!(chat.kind, ChatKind::Secret { .. }) {
             let top = self
                 .handle
@@ -75,19 +83,26 @@ impl Session {
                     "limit": 10,
                 }))
                 .await;
-            if let Ok(top) = top {
-                if let Some(chat_ids) = top["chat_ids"].as_array() {
-                    for id in chat_ids.iter().filter_map(Value::as_i64) {
-                        let Ok(guest_chat) = self.chat_or_fetch(id).await else {
-                            continue;
-                        };
-                        let user_id = match guest_chat.kind {
-                            ChatKind::Private { user_id } => user_id,
-                            _ => continue,
-                        };
-                        let Some(candidate) = self.mention_candidate(user_id).await else {
-                            continue;
-                        };
+            match top {
+                Ok(top) => {
+                    let chat_ids: Vec<ChatId> = top["chat_ids"]
+                        .as_array()
+                        .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+                        .unwrap_or_default();
+                    let guest_chats =
+                        join_all(chat_ids.into_iter().map(|id| self.chat_or_fetch(id))).await;
+                    let mut bot_ids = Vec::new();
+                    for guest_chat in guest_chats {
+                        match guest_chat.map(|chat| chat.kind) {
+                            Ok(ChatKind::Private { user_id }) => bot_ids.push(user_id),
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "a recent guest bot's chat could not be read");
+                            }
+                        }
+                    }
+                    for user in self.fetch_users(bot_ids, "guest bot").await {
+                        let candidate = MentionCandidate::from(&user);
                         if candidate.is_bot
                             && candidate.matches_query(query)
                             && seen.insert(candidate.user_id)
@@ -96,6 +111,7 @@ impl Session {
                         }
                     }
                 }
+                Err(error) => tracing::warn!(%error, "recent guest bots could not be read"),
             }
         }
 
@@ -118,6 +134,7 @@ impl Session {
                 .await?;
             if let Some(members) = response["members"].as_array() {
                 let my_id = self.store.my_id();
+                let mut member_ids = Vec::new();
                 for member in members {
                     let sender = &member["member_id"];
                     if sender["@type"] != "messageSenderUser" {
@@ -127,47 +144,51 @@ impl Session {
                     if user_id == 0 || user_id == my_id || !seen.insert(user_id) {
                         continue;
                     }
-                    if let Some(candidate) = self.mention_candidate(user_id).await {
-                        users.push(candidate);
-                    }
+                    member_ids.push(user_id);
                 }
+                users.extend(
+                    self.fetch_users(member_ids, "mentionable member")
+                        .await
+                        .iter()
+                        .map(MentionCandidate::from),
+                );
             }
         }
         Ok(users)
     }
 
-    async fn mention_candidate(&self, user_id: UserId) -> Option<MentionCandidate> {
-        let user = self.fetch_user(user_id).await.ok()?;
-        Some(MentionCandidate::from(&user))
-    }
-
     /// Flattens TDLib's per-bot command lists, resolving each bot's username
     /// so `/kick@moderator` can be typed for the right one.
+    ///
+    /// The bots are looked up together, from the store first. The username is
+    /// the bot's first active one, the name `primary_username` reads too, so
+    /// a bot whose only name is a collectible one still gets its qualifier.
     async fn group_bot_commands(&self, lists: &Value) -> TdResult<Vec<BotCommand>> {
         let Some(lists) = lists.as_array() else {
             return Ok(Vec::new());
         };
+        let entries: Vec<(UserId, &Value)> = lists
+            .iter()
+            .filter_map(|entry| {
+                let bot_user_id = entry["bot_user_id"].as_i64().unwrap_or(0);
+                (bot_user_id != 0).then_some((bot_user_id, &entry["commands"]))
+            })
+            .collect();
+        let bots = join_all(entries.iter().map(|(id, _)| self.fetch_user(*id))).await;
         let mut commands = Vec::new();
-        for entry in lists {
-            let bot_user_id = entry["bot_user_id"].as_i64().unwrap_or(0);
-            if bot_user_id == 0 {
-                continue;
-            }
-            // A bot without a resolvable username still gets its commands
-            // listed; the completion simply omits the qualifier, which is
-            // correct whenever it is the only bot offering that name.
-            let username = self
-                .handle
-                .send_raw(json!({"@type": "getUser", "user_id": bot_user_id}))
-                .await
-                .ok()
-                .and_then(|user| {
-                    user["usernames"]["editable_username"]
-                        .as_str()
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
-            commands.extend(parse_bot_commands(&entry["commands"], &username));
+        for ((_, list), bot) in entries.into_iter().zip(bots) {
+            // A bot whose username cannot be resolved still gets its commands
+            // listed, without the qualifier: correct whenever it is the only
+            // bot offering that name, and logged because with several bots in
+            // the group it may not be.
+            let username = match bot {
+                Ok(bot) => bot.first_username(),
+                Err(error) => {
+                    tracing::warn!(%error, "a bot's username could not be read; its commands are listed unqualified");
+                    String::new()
+                }
+            };
+            commands.extend(parse_bot_commands(list, &username));
         }
         Ok(commands)
     }
@@ -348,7 +369,8 @@ impl Session {
                 "in_message_thread": false,
             }))
             .await?;
-        Ok(v["link"].as_str().unwrap_or("").to_owned())
+        // Never an empty "link copied".
+        required_text(&v, "link", "getMessageLink")
     }
 
     pub async fn pin_message(

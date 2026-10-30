@@ -123,6 +123,7 @@ core-password-on-no-email = Açık, kurtarma e-postası yok
 
 core-proxy-summary = { $server }:{ $port }, { $kind }
 core-proxy-summary-in-use = { $server }:{ $port }, { $kind }, kullanımda
+core-proxy-kind-unknown = bilinmeyen tür
 
 core-network-wifi = Wi-Fi
 core-network-mobile = Mobil veri

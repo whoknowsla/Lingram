@@ -45,6 +45,10 @@ app-connection-ready = Bağlandı
 
 accounts-gone = hesap artık yok
 accounts-not-closed = TDLib kapandığını doğrulamadı
+# Aşağıdaki "Hesap eklenemedi: …" cümlesini tamamlar.
+accounts-numbers-used-up = tüm hesap numaraları kullanıldı
+# Hesap eklenemedi; $reason nedenini söyler. Hiçbir şey eklenmedi.
+accounts-not-added = Hesap eklenemedi: { $reason }. Hiçbir şey değiştirilmedi
 
 ## Sohbet listesi
 

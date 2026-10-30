@@ -28,6 +28,14 @@ zeroize = "1"
 # system updates, not when Lingram is next rebuilt. Only payment tokenization
 # makes HTTPS requests of its own; everything else goes through TDLib.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+# The database key's path: the Secret Service client, with RustCrypto rather
+# than OpenSSL and zbus on Tokio (`keystore.rs` explains why that matters),
+# the encoding TDLib's `bytes` fields take, and the operating system's
+# CSPRNG the key comes from. Declared here so a second crate that needs one
+# shares this choice instead of unifying into a different one.
+oo7 = { version = "0.6", default-features = false, features = ["native_crypto", "tokio"] }
+base64 = "0.22"
+getrandom = "0.3"
 
 [profile.release]
 lto = "thin"

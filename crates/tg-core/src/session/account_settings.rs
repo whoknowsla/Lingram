@@ -15,19 +15,17 @@ impl Session {
         Ok(User::parse(&v))
     }
 
-    /// Bio and username live on `userFullInfo`/`usernames`, not on `user`.
+    /// The bio lives on `userFullInfo`; the username this account edits is
+    /// `usernames.editable_username` on the `user` that `getMe` returns.
     pub async fn get_my_profile(&self) -> TdResult<(User, String, String)> {
-        let me = self.get_me().await?;
+        let raw_me = self.handle.send_raw(json!({"@type": "getMe"})).await?;
+        let me = User::parse(&raw_me);
         let full = self
             .handle
             .send_raw(json!({"@type": "getUserFullInfo", "user_id": me.id}))
             .await?;
         let bio = full["bio"]["text"].as_str().unwrap_or("").to_owned();
-        let raw_user = self
-            .handle
-            .send_raw(json!({"@type": "getUser", "user_id": me.id}))
-            .await?;
-        let username = raw_user["usernames"]["editable_username"]
+        let username = raw_me["usernames"]["editable_username"]
             .as_str()
             .unwrap_or("")
             .to_owned();
@@ -115,6 +113,10 @@ impl Session {
     }
 
     /// Contacts, for building privacy exception lists.
+    ///
+    /// Fetched together, from the store first. A contact that cannot be read
+    /// is left out of the list, and that is logged: an exception list built
+    /// from a short contact set must not be short without a trace.
     pub async fn contacts(&self) -> TdResult<Vec<User>> {
         let v = self
             .handle
@@ -124,13 +126,7 @@ impl Session {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default();
-        let mut users = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(user) = self.fetch_user(id).await {
-                users.push(user);
-            }
-        }
-        Ok(users)
+        Ok(self.fetch_users(ids, "contact").await)
     }
 
     // -- Two-step verification -------------------------------------------
@@ -214,23 +210,25 @@ impl Session {
 
     // -- Chat folders ----------------------------------------------------
 
+    /// The account's folders, as TDLib last reported them.
+    ///
+    /// TDLib has no request that lists them — `getChatFolder` reads one by
+    /// id — and pushes the whole list as `updateChatFolders` instead, at
+    /// start-up and after every change from any device. The reducer mirrors
+    /// that, so this is a store read; before the first update it is an
+    /// error, not an empty list that would claim there are no folders.
     pub async fn chat_folders(&self) -> TdResult<Vec<ChatFolder>> {
-        let v = self
-            .handle
-            .send_raw(json!({"@type": "getChatFolders"}))
-            .await?;
-        // TDLib answers with the folder list on `chat_folders`; older builds
-        // put it straight in the array.
-        let list = if v["chat_folders"].is_array() {
-            &v["chat_folders"]
-        } else {
-            &v
-        };
-        Ok(parse_list(list, ChatFolder::parse))
+        self.store
+            .chat_folders()
+            .ok_or_else(|| TdError::Decode("TDLib has not sent the chat folders yet".into()))
     }
 
+    /// Creates a folder, returning once the store lists it, so a settings
+    /// page that reloads straight after shows it.
     pub async fn create_chat_folder(&self, title: &str, chat_ids: Vec<ChatId>) -> TdResult<()> {
-        self.handle
+        let events = self.subscribe(EventFilter::ChatFolders);
+        let created = self
+            .handle
             .send_raw(json!({
                 "@type": "createChatFolder",
                 "folder": {
@@ -256,19 +254,35 @@ impl Session {
                     "include_channels": false,
                 },
             }))
-            .await
-            .map(drop)
+            .await?;
+        let folder_id = ChatFolder::parse(&created).id;
+        if folder_id == 0 {
+            return Err(TdError::Decode("createChatFolder returned no id".into()));
+        }
+        self.wait_for_store(events, "the new chat folder", move |store| {
+            store
+                .chat_folders()
+                .is_some_and(|folders| folders.iter().any(|folder| folder.id == folder_id))
+        })
+        .await
     }
 
+    /// Deletes a folder, returning once the store no longer lists it.
     pub async fn delete_chat_folder(&self, folder_id: i64) -> TdResult<()> {
+        let events = self.subscribe(EventFilter::ChatFolders);
         self.handle
             .send_raw(json!({
                 "@type": "deleteChatFolder",
                 "chat_folder_id": folder_id,
                 "leave_chat_ids": [],
             }))
-            .await
-            .map(drop)
+            .await?;
+        self.wait_for_store(events, "the chat folder removal", move |store| {
+            store
+                .chat_folders()
+                .is_some_and(|folders| folders.iter().all(|folder| folder.id != folder_id))
+        })
+        .await
     }
 
     // -- Auto-download ---------------------------------------------------
@@ -323,12 +337,17 @@ impl Session {
             .map(drop)
     }
 
+    /// The auto-delete time new chats start with, in seconds; 0 is off.
+    ///
+    /// TDLib's own request for it, `getDefaultMessageAutoDeleteTime`. There
+    /// is no option of that name: asking `getOption` for one answers
+    /// `optionValueEmpty`, which used to read as "off" whatever was set.
     pub async fn default_auto_delete_time(&self) -> TdResult<i64> {
         let v = self
             .handle
-            .send_raw(json!({"@type": "getOption", "name": "message_auto_delete_time"}))
+            .send_raw(json!({"@type": "getDefaultMessageAutoDeleteTime"}))
             .await?;
-        Ok(v["value"].as_i64().unwrap_or(0))
+        parse_auto_delete_time(&v)
     }
 
     pub async fn set_default_auto_delete_time(&self, seconds: i64) -> TdResult<()> {
@@ -398,20 +417,30 @@ impl Session {
             .map(drop)
     }
 
+    /// Everyone on the main block list. TDLib hands it over at most 100 at a
+    /// time, so this keeps asking until it has `total_count` of them — the
+    /// people past the first hundred have to be listed to be unblocked.
     pub async fn blocked_senders(&self) -> TdResult<Vec<BlockedSender>> {
-        let v = self
-            .handle
-            .send_raw(json!({
-                "@type": "getBlockedMessageSenders",
-                "block_list": {"@type": "blockListMain"},
-                "offset": 0,
-                "limit": 100,
-            }))
-            .await?;
-        Ok(v["senders"]
-            .as_array()
-            .map(|list| list.iter().filter_map(BlockedSender::parse).collect())
-            .unwrap_or_default())
+        let mut senders = Vec::new();
+        let mut offset = 0;
+        loop {
+            let v = self
+                .handle
+                .send_raw(json!({
+                    "@type": "getBlockedMessageSenders",
+                    "block_list": {"@type": "blockListMain"},
+                    "offset": offset,
+                    "limit": BLOCKED_PAGE,
+                }))
+                .await?;
+            let page = BlockedPage::parse(&v);
+            offset += page.received;
+            let more = page.more_after(offset);
+            senders.extend(page.senders);
+            if !more {
+                return Ok(senders);
+            }
+        }
     }
 
     /// Puts a sender on the main block list, or takes them off it —
@@ -480,5 +509,86 @@ impl Session {
             .send_raw(json!({"@type": "resetNetworkStatistics"}))
             .await
             .map(drop)
+    }
+}
+
+/// `messageAutoDeleteTime.time`. A missing value is an error rather than
+/// "off": showing "off" while chats are being created with a timer is the
+/// one wrong answer this screen can give.
+fn parse_auto_delete_time(v: &Value) -> TdResult<i64> {
+    v["time"]
+        .as_i64()
+        .filter(|seconds| *seconds >= 0)
+        .ok_or_else(|| TdError::Decode("getDefaultMessageAutoDeleteTime returned no time".into()))
+}
+
+/// `getBlockedMessageSenders`' largest page.
+const BLOCKED_PAGE: i64 = 100;
+
+/// One page of the block list.
+struct BlockedPage {
+    senders: Vec<BlockedSender>,
+    /// Entries TDLib returned, recognised or not: the next offset counts
+    /// them all.
+    received: i64,
+    total_count: i64,
+}
+
+impl BlockedPage {
+    fn parse(v: &Value) -> BlockedPage {
+        let raw = v["senders"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        BlockedPage {
+            senders: raw.iter().filter_map(BlockedSender::parse).collect(),
+            received: raw.len() as i64,
+            total_count: v["total_count"].as_i64().unwrap_or(0),
+        }
+    }
+
+    /// Whether another page is worth asking for once `offset` entries are in.
+    /// An empty page ends it whatever the count says, so a total that drifts
+    /// while the list is read cannot keep this asking forever.
+    fn more_after(&self, offset: i64) -> bool {
+        self.received > 0 && offset < self.total_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_auto_delete_time_is_read_from_its_own_answer() {
+        let week = json!({"@type": "messageAutoDeleteTime", "time": 604_800});
+        assert_eq!(parse_auto_delete_time(&week).ok(), Some(604_800));
+        let off = json!({"@type": "messageAutoDeleteTime", "time": 0});
+        assert_eq!(parse_auto_delete_time(&off).ok(), Some(0));
+        // The shape `getOption` answers for an option that does not exist:
+        // never mistaken for "off".
+        assert!(parse_auto_delete_time(&json!({"@type": "optionValueEmpty"})).is_err());
+    }
+
+    #[test]
+    fn the_block_list_is_read_past_its_first_page() {
+        let sender = |id: i64| json!({"@type": "messageSenderUser", "user_id": id});
+        let first = BlockedPage::parse(&json!({
+            "@type": "messageSenders",
+            "total_count": 102,
+            "senders": (1..=100).map(sender).collect::<Vec<_>>(),
+        }));
+        assert_eq!(first.senders.len(), 100);
+        assert!(first.more_after(100));
+
+        let last = BlockedPage::parse(&json!({
+            "@type": "messageSenders",
+            "total_count": 102,
+            "senders": [sender(101), sender(102)],
+        }));
+        assert!(!last.more_after(102));
+
+        // A count that promises more than ever arrives cannot loop.
+        let empty = BlockedPage::parse(&json!({
+            "@type": "messageSenders", "total_count": 500, "senders": [],
+        }));
+        assert!(!empty.more_after(102));
     }
 }

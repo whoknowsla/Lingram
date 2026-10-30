@@ -3,6 +3,10 @@ name = "tg-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+# Internal: path dependencies without versions, and a build script outside the
+# package that `cargo package` cannot include.
+publish = false
 build = "../../build-support/dev-rpath.rs"
 
 [dependencies]
@@ -16,6 +20,6 @@ thiserror.workspace = true
 zeroize.workspace = true
 reqwest.workspace = true
 libc.workspace = true
-oo7 = { version = "0.6", default-features = false, features = ["native_crypto", "tokio"] }
-base64 = "0.22"
-getrandom = "0.3"
+oo7.workspace = true
+base64.workspace = true
+getrandom.workspace = true

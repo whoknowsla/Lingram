@@ -98,6 +98,20 @@ pub fn closed_is_sign_out(context: ClientClosed) -> bool {
     context.logged_out
 }
 
+/// Why [`Registry::add`] gave no new slot.
+#[derive(Debug)]
+pub enum AddError {
+    /// [`MAX_ACCOUNTS`] are already there.
+    Full,
+    /// Every account number has been handed out once. Numbers are never
+    /// recycled, so there is no next one; a directory with an absurd number
+    /// in the data directory is the only realistic way here.
+    NumbersUsedUp,
+    /// The new slot's database directory could not be created. Its number is
+    /// spent; nothing else changed.
+    Directory(std::io::Error),
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     #[serde(default)]
@@ -107,8 +121,11 @@ struct Persisted {
     /// The next id to hand out, persisted so removing an account cannot make
     /// its number available again. Absent in files written before this
     /// existed, where it is recovered from the surviving ids.
+    ///
+    /// Wider than an id, so "one past `u32::MAX`" is a value rather than an
+    /// overflow: it is the state in which [`Registry::add`] refuses.
     #[serde(default)]
-    next_id: u32,
+    next_id: u64,
 }
 
 /// The registry, backed by `accounts.json` in the data directory.
@@ -117,7 +134,7 @@ pub struct Registry {
     data_dir: PathBuf,
     accounts: Vec<AccountRecord>,
     active: u32,
-    next_id: u32,
+    next_id: u64,
 }
 
 impl Registry {
@@ -191,43 +208,61 @@ impl Registry {
         Registry::directory(&self.data_dir, id)
     }
 
-    /// Appends an empty account slot. `None` when the cap is reached, so the
-    /// caller does not have to re-check.
+    /// Appends an empty account slot, or says why there is none.
     ///
     /// The database directory is created here rather than left to the TDLib
     /// client, because [`reconcile`] drops a record with no directory: a slot
     /// added and not yet signed in to would otherwise vanish if the app
-    /// stopped before its client started.
-    pub fn add(&mut self) -> Option<AccountRecord> {
+    /// stopped before its client started. A directory that cannot be created
+    /// is therefore a slot that cannot be added — returning it anyway handed
+    /// the shell an account the next launch silently forgot. Its number is
+    /// spent all the same, so a number is still never handed out twice.
+    pub fn add(&mut self) -> Result<AccountRecord, AddError> {
         if !self.can_add() {
-            return None;
+            return Err(AddError::Full);
         }
-        let record = AccountRecord::new(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
+        let Ok(id) = u32::try_from(self.next_id) else {
+            return Err(AddError::NumbersUsedUp);
+        };
+        self.next_id += 1;
         // Owner-only: this directory becomes one person's whole message
         // database, contact cache and secret-chat key material.
-        if let Err(e) = crate::private_files::create_dir_all(&self.directory_for(record.id)) {
-            tracing::warn!(error = %e, account = record.id, "could not create account directory");
+        if let Err(e) = crate::private_files::create_dir_all(&self.directory_for(id)) {
+            tracing::warn!(error = %e, account = id, "could not create account directory");
+            self.save();
+            return Err(AddError::Directory(e));
         }
+        let record = AccountRecord::new(id);
         self.accounts.push(record.clone());
         self.save();
-        Some(record)
+        Ok(record)
     }
 
-    /// Forgets an account and returns the id that should become active. The
-    /// caller owns closing that account's TDLib client *before* calling
-    /// [`Registry::delete_directory`], because TDLib holds the database open.
+    /// Forgets an account and retires its database, and returns the id that
+    /// should become active. The caller owns closing that account's TDLib
+    /// client — and seeing it confirm the close — *before* calling this,
+    /// because TDLib holds the database open.
     ///
-    /// The last account is never removed: signing out of it leaves an empty
-    /// slot to sign back in to, exactly as a single-account install behaves.
-    pub fn remove(&mut self, id: u32) -> Option<u32> {
+    /// The directory goes first and the record only after it. Dropping the
+    /// record first left nothing to keep when the retirement then failed:
+    /// the database stayed in the numeric namespace, [`reconcile`] adopted it
+    /// on the next launch, and the account the user removed came back. So an
+    /// `Err` here means nothing changed — the account, its record and its
+    /// database are all still there.
+    ///
+    /// `Ok(None)` is an id this registry does not know, or the last account,
+    /// which is never removed: signing out of it leaves an empty slot to sign
+    /// back in to, exactly as a single-account install behaves. Neither
+    /// touches the disk.
+    pub fn remove(&mut self, id: u32) -> std::io::Result<Option<u32>> {
         if self.accounts.len() <= 1 || !self.accounts.iter().any(|a| a.id == id) {
-            return None;
+            return Ok(None);
         }
+        self.retire_directory(id)?;
         self.accounts.retain(|a| a.id != id);
         self.active = resolve_active(&self.accounts, self.active);
         self.save();
-        Some(self.active)
+        Ok(Some(self.active))
     }
 
     /// Puts an account's database beyond reach and then deletes it. Only safe
@@ -244,7 +279,8 @@ impl Registry {
     /// afterwards nothing can adopt what is left.
     ///
     /// `Err` means the account is still reachable and its record must be
-    /// kept. A failure of the delete *after* a successful rename is not an
+    /// kept, which is why [`Registry::remove`] calls this before it forgets
+    /// anything. A failure of the delete *after* a successful rename is not an
     /// error by that definition — the data is orphaned, logged, and cleaned
     /// up by the next call.
     pub fn retire_directory(&self, id: u32) -> std::io::Result<()> {
@@ -281,12 +317,36 @@ impl Registry {
     /// The new name is outside the numeric namespace, so nothing adopts it,
     /// and does not start with `removed-`, so [`Registry::sweep_retired`]
     /// never deletes it: `3.set-aside`, then `3.set-aside-2` and so on.
+    ///
+    /// The free name is checked and then taken in two steps, so something
+    /// can claim it in between. `rename` refuses a destination that is a
+    /// non-empty directory, and a refusal for that reason moves on to the
+    /// next name instead of failing the whole set-aside. (An *empty*
+    /// directory at that name is replaced, which loses nothing.)
     pub fn set_aside_directory(&self, id: u32) -> std::io::Result<PathBuf> {
         let path = self.directory_for(id);
-        let name = set_aside_name(id, |name| self.data_dir.join(name).exists());
-        let kept = self.data_dir.join(name);
-        std::fs::rename(&path, &kept)?;
-        Ok(kept)
+        // A missing database is not something to set aside: refused before
+        // any name is chosen.
+        std::fs::symlink_metadata(&path)?;
+        let mut claimed = std::collections::HashSet::new();
+        loop {
+            let name = set_aside_name(id, |name| {
+                claimed.contains(name) || self.data_dir.join(name).exists()
+            });
+            let kept = self.data_dir.join(&name);
+            match std::fs::rename(&path, &kept) {
+                Ok(()) => return Ok(kept),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    claimed.insert(name);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Removes anything a previous [`Registry::retire_directory`] could not
@@ -379,8 +439,6 @@ fn session_directories(data_dir: &Path) -> Vec<u32> {
     ids
 }
 
-/// Brings the persisted list in line with what is on disk.
-///
 /// The first free name for a set-aside database of account `id`.
 fn set_aside_name(id: u32, taken: impl Fn(&str) -> bool) -> String {
     let first = format!("{id}.set-aside");
@@ -393,17 +451,24 @@ fn set_aside_name(id: u32, taken: impl Fn(&str) -> bool) -> String {
         .expect("an unbounded range has a free name")
 }
 
+/// Brings the persisted list in line with what is on disk.
+///
 /// Records without a directory are dropped (the database is gone; the record
 /// is a label for nothing). Directories without a record are adopted as
 /// unauthorized accounts rather than deleted — see the module note. An
 /// installation with neither always yields exactly one empty slot, so the
 /// rest of the app never has to reason about "no accounts at all".
+///
+/// A number that appears twice — a hand-edited or damaged file — keeps its
+/// first record. Every lookup by id assumes ids are unique, and the list is
+/// in no particular order, so duplicates need not be next to each other.
 pub fn reconcile(persisted: Vec<AccountRecord>, directories: &[u32]) -> Vec<AccountRecord> {
+    let mut seen = std::collections::HashSet::new();
     let mut accounts: Vec<AccountRecord> = persisted
         .into_iter()
         .filter(|record| directories.contains(&record.id))
+        .filter(|record| seen.insert(record.id))
         .collect();
-    accounts.dedup_by_key(|record| record.id);
 
     for &id in directories {
         if !accounts.iter().any(|record| record.id == id) {
@@ -428,8 +493,15 @@ pub fn reconcile(persisted: Vec<AccountRecord>, directories: &[u32]) -> Vec<Acco
 ///
 /// `persisted` is 0 in a registry written before the counter existed; the
 /// surviving ids are the best evidence available there.
-fn next_id(persisted: u32, accounts: &[AccountRecord]) -> u32 {
-    let from_accounts = accounts.iter().map(|a| a.id).max().map_or(0, |max| max + 1);
+///
+/// Computed in `u64`: any numeric directory is adopted, so `4294967295` is a
+/// possible id, and one past it has to be a number rather than a wrap to 0.
+fn next_id(persisted: u64, accounts: &[AccountRecord]) -> u64 {
+    let from_accounts = accounts
+        .iter()
+        .map(|a| u64::from(a.id) + 1)
+        .max()
+        .unwrap_or(0);
     persisted.max(from_accounts)
 }
 
@@ -557,8 +629,7 @@ mod tests {
             let first = registry.accounts()[0].id;
             let second = registry.add().expect("second slot").id;
             assert_ne!(first, second);
-            registry.remove(second);
-            registry.retire_directory(second).expect("retire");
+            registry.remove(second).expect("retire");
             let third = registry.add().expect("third slot").id;
             assert_ne!(third, second, "a removed id came back");
         }
@@ -628,6 +699,94 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Whether this process can be refused a write by a directory's mode.
+    /// Root is not, so the tests that need a refusal skip themselves there.
+    fn permissions_bind() -> bool {
+        // SAFETY: `geteuid` is always successful and touches no memory.
+        unsafe { libc::geteuid() != 0 }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// The reported bug: the record went first, so a retirement that then
+    /// failed had nothing left to keep — the database stayed in the numeric
+    /// namespace and the next launch adopted it back.
+    #[test]
+    fn a_removal_that_cannot_retire_the_database_changes_nothing() {
+        if !permissions_bind() {
+            return;
+        }
+        let dir = temp_dir("remove-refused");
+        let mut registry = Registry::load(&dir);
+        let added = registry.add().expect("slot").id;
+        set_mode(&dir, 0o500);
+        let removed = registry.remove(added);
+        set_mode(&dir, 0o700);
+        assert!(removed.is_err(), "the rename could not have happened");
+        assert!(
+            registry.get(added).is_some(),
+            "the record was dropped anyway"
+        );
+        assert!(registry.directory_for(added).is_dir());
+        assert!(Registry::load(&dir).get(added).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A slot whose directory could not be made would be dropped by the next
+    /// `reconcile`, so it is refused rather than returned — and its number
+    /// stays spent.
+    #[test]
+    fn a_slot_without_a_directory_is_not_added() {
+        if !permissions_bind() {
+            return;
+        }
+        let dir = temp_dir("add-refused");
+        let mut registry = Registry::load(&dir);
+        set_mode(&dir, 0o500);
+        let refused = registry.add();
+        set_mode(&dir, 0o700);
+        assert!(matches!(refused, Err(AddError::Directory(_))));
+        assert_eq!(registry.len(), 1);
+        let next = registry.add().expect("slot").id;
+        assert_eq!(next, 2, "the refused slot's number was handed out again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Any numeric directory is adopted, the highest possible one included;
+    /// one past it must neither overflow nor wrap round to an id in use.
+    #[test]
+    fn the_last_account_number_is_not_followed_by_a_used_one() {
+        assert_eq!(next_id(0, &[record(u32::MAX, 0)]), u64::from(u32::MAX) + 1);
+        let dir = temp_dir("exhausted");
+        std::fs::create_dir_all(dir.join(u32::MAX.to_string())).expect("account dir");
+        let mut registry = Registry::load(&dir);
+        assert!(registry.get(u32::MAX).is_some());
+        assert!(matches!(registry.add(), Err(AddError::NumbersUsedUp)));
+        assert!(matches!(registry.add(), Err(AddError::NumbersUsedUp)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_duplicated_number_keeps_only_its_first_record() {
+        let accounts = reconcile(vec![record(0, 1), record(1, 2), record(0, 3)], &[0, 1]);
+        assert_eq!(accounts, vec![record(0, 1), record(1, 2)]);
+    }
+
+    #[test]
+    fn setting_aside_a_missing_database_is_an_error_and_creates_nothing() {
+        let dir = temp_dir("set-aside-missing");
+        let registry = Registry::load(&dir);
+        let refused = registry
+            .set_aside_directory(7)
+            .expect_err("nothing to set aside");
+        assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.join("7.set-aside").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn an_active_id_that_no_longer_exists_falls_back_to_the_first() {
         assert_eq!(resolve_active(&[record(1, 1), record(2, 2)], 5), 1);
@@ -666,11 +825,11 @@ mod tests {
         let dir = temp_dir("cap");
         let mut registry = Registry::load(&dir);
         for expected in 1..MAX_ACCOUNTS as u32 {
-            assert_eq!(registry.add().map(|a| a.id), Some(expected));
+            assert_eq!(registry.add().ok().map(|a| a.id), Some(expected));
         }
         assert_eq!(registry.len(), MAX_ACCOUNTS);
         assert!(!registry.can_add());
-        assert_eq!(registry.add(), None);
+        assert!(matches!(registry.add(), Err(AddError::Full)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -693,9 +852,9 @@ mod tests {
     fn removing_the_active_account_hands_activity_to_another() {
         let dir = temp_dir("remove");
         let mut registry = Registry::load(&dir);
-        registry.add();
+        registry.add().expect("second slot");
         assert!(registry.set_active(1));
-        assert_eq!(registry.remove(1), Some(0));
+        assert_eq!(registry.remove(1).expect("retired"), Some(0));
         assert_eq!(registry.active(), 0);
         assert_eq!(registry.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
@@ -708,7 +867,7 @@ mod tests {
         let dir = temp_dir("last");
         let mut registry = Registry::load(&dir);
         registry.set_identity(0, 7, "Grace", "");
-        assert_eq!(registry.remove(0), None);
+        assert!(matches!(registry.remove(0), Ok(None)));
         registry.clear_identity(0);
         assert!(!registry.get(0).expect("slot").is_authorized());
         std::fs::remove_dir_all(&dir).ok();

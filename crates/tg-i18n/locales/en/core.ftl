@@ -142,6 +142,8 @@ core-password-on-no-email = On, no recovery email
 # (SOCKS5, HTTP, MTProto).
 core-proxy-summary = { $server }:{ $port }, { $kind }
 core-proxy-summary-in-use = { $server }:{ $port }, { $kind }, in use
+# $kind for a proxy protocol this version does not know.
+core-proxy-kind-unknown = unknown type
 
 core-network-wifi = Wi-Fi
 core-network-mobile = Mobile data

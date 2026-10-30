@@ -112,6 +112,10 @@ pub struct Store {
     pub(crate) notification_groups: RwLock<HashMap<i32, (ChatId, NotificationGroupKind)>>,
     pub(crate) notifications: RwLock<HashMap<NotificationKey, NotificationItem>>,
     pub(crate) notifications_synchronized: AtomicBool,
+    /// The account's chat folders, in TDLib's order, from the latest
+    /// `updateChatFolders` — TDLib's only source for the whole list. `None`
+    /// until the first one arrives.
+    pub(crate) chat_folders: RwLock<Option<Vec<crate::account::ChatFolder>>>,
 }
 
 impl Store {
@@ -373,6 +377,11 @@ impl Store {
 
     pub fn options(&self) -> Options {
         self.options.read().expect("options lock").clone()
+    }
+
+    /// The chat folders TDLib last reported; `None` before it has.
+    pub fn chat_folders(&self) -> Option<Vec<crate::account::ChatFolder>> {
+        self.chat_folders.read().expect("chat folders lock").clone()
     }
 
     pub fn my_id(&self) -> UserId {
@@ -700,6 +709,10 @@ impl StoreWriter {
             .store(true, Ordering::Release);
     }
 
+    pub(crate) fn set_chat_folders(&self, folders: Vec<crate::account::ChatFolder>) {
+        *self.store.chat_folders.write().expect("chat folders lock") = Some(folders);
+    }
+
     pub(crate) fn set_option(&self, name: &str, value: &serde_json::Value) {
         let mut options = self.store.options.write().expect("options lock");
         let as_i64 = || crate::types::parse_int64(&value["value"]);
@@ -771,12 +784,32 @@ impl StoreWriter {
             .write()
             .expect("call signal sequence lock") = 0;
         *self.store.options.write().expect("options lock") = Options::default();
+        *self.store.chat_folders.write().expect("chat folders lock") = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_folders_are_unknown_until_reported_and_forgotten_on_clear() {
+        let writer = StoreWriter {
+            store: std::sync::Arc::new(Store::default()),
+        };
+        assert_eq!(writer.store.chat_folders(), None);
+        writer.set_chat_folders(Vec::new());
+        // Reported and empty is an answer, unlike unknown.
+        assert_eq!(writer.store.chat_folders(), Some(Vec::new()));
+        let work = crate::account::ChatFolder {
+            id: 2,
+            title: "Work".to_owned(),
+        };
+        writer.set_chat_folders(vec![work.clone()]);
+        assert_eq!(writer.store.chat_folders(), Some(vec![work]));
+        writer.clear();
+        assert_eq!(writer.store.chat_folders(), None);
+    }
 
     #[test]
     fn index_orders_descending_with_id_tiebreak() {

@@ -2,8 +2,11 @@
 //! operation API. The GTK layer talks only to this facade; it never sees raw
 //! TDLib updates (ADR-2).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use serde_json::{json, Value};
 use td_client::{TdError, TdHandle, TdResult, TdRuntime};
@@ -34,6 +37,12 @@ struct RuntimeOwner {
 }
 
 static CORE_RUNTIME: OnceLock<RuntimeOwner> = OnceLock::new();
+
+/// Set once [`shutdown_runtime`] has stopped the runtime. The `OnceLock`
+/// still hands out the old handle after that, and anything spawned on it is
+/// dropped without running — so a late caller is at least named in the log
+/// instead of losing its request without a trace.
+static RUNTIME_STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn runtime_owner() -> &'static RuntimeOwner {
     CORE_RUNTIME.get_or_init(|| {
@@ -70,6 +79,9 @@ fn runtime_owner() -> &'static RuntimeOwner {
 /// futures directly (they are runtime-agnostic); anything needing timers or
 /// detached spawning runs here.
 pub fn runtime() -> &'static tokio::runtime::Handle {
+    if RUNTIME_STOPPED.load(Ordering::Acquire) {
+        tracing::warn!("the tg-core runtime was used after shutdown; that work will not run");
+    }
     &runtime_owner().handle
 }
 
@@ -79,6 +91,7 @@ pub fn shutdown_runtime() {
     let Some(owner) = CORE_RUNTIME.get() else {
         return;
     };
+    RUNTIME_STOPPED.store(true, Ordering::Release);
     if let Some(shutdown) = owner
         .shutdown
         .lock()
@@ -195,7 +208,17 @@ impl Session {
             messages: Arc::clone(&messages),
             logged_out: Arc::clone(&logged_out),
         };
-        runtime().spawn(reducer::run(reducer, updates));
+        let reducer = runtime().spawn(reducer::run(reducer, updates));
+        // The reducer is the only thing that moves this account's state
+        // forward. If it dies, its watch senders go with it — the shell's
+        // watchers see the channels close — but nothing would ever say why.
+        runtime().spawn(async move {
+            if let Err(error) = reducer.await {
+                if error.is_panic() {
+                    tracing::error!(%error, "the update reducer stopped; this account receives no more updates");
+                }
+            }
+        });
 
         let session = Arc::new(Session {
             store,
@@ -283,6 +306,30 @@ impl Session {
         Ok(User::parse(&raw))
     }
 
+    /// Several users, in the order asked for, the store misses fetched
+    /// together. One that cannot be fetched is left out and named in the log
+    /// with `purpose` — a short list with no trace of why is how a broken
+    /// connection would otherwise look.
+    async fn fetch_users(&self, ids: Vec<UserId>, purpose: &str) -> Vec<User> {
+        let fetched = join_all(ids.into_iter().map(|id| self.fetch_user(id))).await;
+        let mut users = Vec::with_capacity(fetched.len());
+        let mut skipped = 0usize;
+        let mut first_error = None;
+        for user in fetched {
+            match user {
+                Ok(user) => users.push(user),
+                Err(error) => {
+                    skipped += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            tracing::warn!(skipped, %error, "{purpose}: some users could not be fetched and were left out");
+        }
+        users
+    }
+
     /// One chat, from the store when it is there and from TDLib when it is
     /// not. A chat the user reached by id — a link, a notification, a
     /// mention — may be opened before any list holds it.
@@ -326,15 +373,205 @@ impl Session {
     }
 
     /// Fire-and-forget request from any thread.
+    ///
+    /// The request is handed to TDLib here, on the caller's thread, and only
+    /// the wait for its answer runs on the tg-core runtime. Spawning the whole
+    /// send instead let two calls reach TDLib in either order: a quick
+    /// `closeChat` then `openChat` of the same chat could arrive reversed and
+    /// leave TDLib treating the chat on screen as closed, and a cleared draft
+    /// could lose to the older draft it replaced.
     fn spawn_send(&self, request: Value) {
-        let handle = self.handle.clone();
-        runtime().spawn(async move {
-            let ty = request["@type"].as_str().unwrap_or("?").to_owned();
-            if let Err(e) = handle.send_raw(request).await {
-                tracing::debug!(request = %ty, error = %e, "background request failed");
-            }
-        });
+        let _runtime = runtime().enter();
+        self.handle.send_detached(request);
     }
+
+    /// Sends requests that do not depend on one another all at once, and
+    /// waits for every answer: one refusal does not stop the others from
+    /// being sent. The result is the first error in request order, if any.
+    async fn send_all(&self, requests: Vec<Value>) -> TdResult<()> {
+        let answers = join_all(requests.into_iter().map(|request| {
+            let ty = request["@type"].as_str().unwrap_or("?").to_owned();
+            async move {
+                let answer = self.handle.send_raw(request).await;
+                if let Err(error) = &answer {
+                    tracing::warn!(request = %ty, %error, "request failed");
+                }
+                answer
+            }
+        }))
+        .await;
+        answers
+            .into_iter()
+            .find_map(Result::err)
+            .map_or(Ok(()), Err)
+    }
+
+    /// Waits until the reducer has applied what TDLib already promised —
+    /// `ready` holding for the store — re-checking it each time `events`
+    /// delivers something.
+    ///
+    /// `events` must have been subscribed *before* the request whose effect
+    /// is awaited, or the update can be applied in the gap and never seen.
+    /// The wait is bounded: TDLib sends the update ahead of its answer, so
+    /// past [`STORE_CATCH_UP`] the update is not coming, and a caller left
+    /// waiting would be a window that never opens. It runs on the tg-core
+    /// runtime (the GTK main loop awaits these futures directly, and
+    /// `tokio::time` panics off a Tokio runtime), and is cancelled with the
+    /// future that awaits it.
+    async fn wait_for_store(
+        &self,
+        events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        what: &str,
+        ready: impl Fn(&Store) -> bool + Send + Sync + 'static,
+    ) -> TdResult<()> {
+        if ready(&self.store) {
+            return Ok(());
+        }
+        let task = RuntimeTask::spawn(store_catch_up(
+            Arc::clone(&self.store),
+            events,
+            STORE_CATCH_UP,
+            ready,
+        ));
+        match task.await {
+            Ok(StoreWait::Ready) => Ok(()),
+            Ok(StoreWait::Closed) => Err(TdError::ClientClosed),
+            Ok(StoreWait::TimedOut) => Err(TdError::Decode(format!(
+                "{what} did not arrive from TDLib in time"
+            ))),
+            Err(error) => Err(TdError::Decode(format!(
+                "waiting for {what} failed: {error}"
+            ))),
+        }
+    }
+}
+
+/// How long [`Session::wait_for_store`] gives the reducer to apply an update
+/// TDLib sent ahead of its answer. Normally a matter of milliseconds; this
+/// leaves room for a reducer still working through a reconnect's backlog.
+const STORE_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The body of [`Session::wait_for_store`]; needs a Tokio timer.
+async fn store_catch_up(
+    store: Arc<Store>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+    limit: std::time::Duration,
+    ready: impl Fn(&Store) -> bool,
+) -> StoreWait {
+    let applied = tokio::time::timeout(limit, async {
+        while !ready(&store) {
+            if events.recv().await.is_none() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    match applied {
+        Ok(true) => StoreWait::Ready,
+        Ok(false) => StoreWait::Closed,
+        // One last look: the update may have landed with the timer.
+        Err(_) if ready(&store) => StoreWait::Ready,
+        Err(_) => StoreWait::TimedOut,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StoreWait {
+    Ready,
+    Closed,
+    TimedOut,
+}
+
+/// Work on the tg-core runtime owned by the future that awaits it: dropping
+/// that future — a picker closed mid-wait — cancels the work rather than
+/// leaving it to run out its timer holding a subscription and the store.
+struct RuntimeTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T: Send + 'static> RuntimeTask<T> {
+    fn spawn(work: impl Future<Output = T> + Send + 'static) -> Self {
+        RuntimeTask(runtime().spawn(work))
+    }
+}
+
+impl<T> Future for RuntimeTask<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for RuntimeTask<T> {
+    fn drop(&mut self) {
+        // A no-op for work that already finished.
+        self.0.abort();
+    }
+}
+
+/// Awaits every future together and returns their outputs in order.
+///
+/// TDLib answers concurrent requests independently, so N lookups cost about
+/// one round trip rather than N. It only polls, so it is runtime-agnostic
+/// like every other session future: the GTK main loop can await it.
+async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut pending: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = std::iter::repeat_with(|| None)
+        .take(pending.len())
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut finished = true;
+        for (slot, output) in pending.iter_mut().zip(outputs.iter_mut()) {
+            let Some(future) = slot else {
+                continue;
+            };
+            match future.as_mut().poll(cx) {
+                Poll::Ready(value) => {
+                    *output = Some(value);
+                    // Dropped now rather than polled again.
+                    *slot = None;
+                }
+                Poll::Pending => finished = false,
+            }
+        }
+        if finished {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    outputs
+        .into_iter()
+        .map(|output| output.expect("every future has completed"))
+        .collect()
+}
+
+/// A string TDLib's answer has to carry for the request to have meant
+/// anything — a join payload, a link. TDLib serializes every field, so a
+/// missing one means the answer was not the object asked for; handing on an
+/// empty string instead only moves the failure somewhere it cannot be
+/// traced to this request.
+fn required_text(response: &Value, field: &str, request: &str) -> TdResult<String> {
+    response[field]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| TdError::Decode(format!("{request} returned no {field}")))
+}
+
+/// The `int32` identifier a `callId`/`groupCallId`-shaped answer carries.
+/// A made-up 0 would be a call this client then tracks and acts on.
+fn required_id(response: &Value, request: &str) -> TdResult<i32> {
+    response["id"]
+        .as_i64()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| TdError::Decode(format!("{request} returned no id")))
+        .and_then(|id| {
+            i32::try_from(id)
+                .map_err(|_| TdError::Decode(format!("{request} returned an id out of range")))
+        })
 }
 
 fn parse_messages(response: &Value) -> Vec<Message> {
@@ -776,6 +1013,135 @@ pub fn describe_auth_error(error: &TdError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Completes after `polls` pending polls, waking itself each time, so
+    /// futures finish in an order other than the one they were given in.
+    struct After {
+        polls: u32,
+        value: u32,
+    }
+
+    impl Future for After {
+        type Output = u32;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+            if self.polls == 0 {
+                return Poll::Ready(self.value);
+            }
+            self.polls -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn join_all_keeps_the_given_order_whatever_finishes_first() {
+        let outputs = join_all([
+            After { polls: 3, value: 1 },
+            After { polls: 0, value: 2 },
+            After { polls: 1, value: 3 },
+        ])
+        .await;
+        assert_eq!(outputs, [1, 2, 3]);
+        assert!(join_all(Vec::<After>::new()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn join_all_runs_its_futures_together() {
+        // Each half waits for the other: awaited one at a time this would
+        // never finish.
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = Box::pin(async move {
+            first_tx.send(()).expect("receiver alive");
+            second_rx.await.is_ok()
+        }) as Pin<Box<dyn Future<Output = bool> + Send>>;
+        let second = Box::pin(async move {
+            let heard = first_rx.await.is_ok();
+            second_tx.send(()).expect("receiver alive");
+            heard
+        }) as Pin<Box<dyn Future<Output = bool> + Send>>;
+        let outputs =
+            tokio::time::timeout(std::time::Duration::from_secs(5), join_all([first, second]))
+                .await
+                .expect("the two halves never met");
+        assert_eq!(outputs, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_store_wait_ends_when_the_update_lands() {
+        let writer = StoreWriter {
+            store: Arc::new(Store::default()),
+        };
+        let hub = EventHub::default();
+        let events = hub.subscribe(EventFilter::ChatList);
+        let waiting = tokio::spawn(store_catch_up(
+            Arc::clone(&writer.store),
+            events,
+            std::time::Duration::from_secs(5),
+            |store| store.with_chat(42, |_| ()).is_some(),
+        ));
+        tokio::task::yield_now().await;
+        writer.upsert_chat(Chat::parse(&json!({
+            "@type": "chat",
+            "id": 42,
+            "type": {"@type": "chatTypePrivate", "user_id": 5},
+        })));
+        hub.publish(SemanticEvent::ChatUpdated { chat_id: 42 });
+        assert_eq!(waiting.await.expect("wait task"), StoreWait::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_store_wait_is_bounded_and_notices_a_closed_hub() {
+        let store = Arc::new(Store::default());
+        let hub = EventHub::default();
+        let never = |store: &Store| store.with_chat(42, |_| ()).is_some();
+
+        let events = hub.subscribe(EventFilter::ChatList);
+        let waited = store_catch_up(
+            Arc::clone(&store),
+            events,
+            std::time::Duration::from_millis(20),
+            never,
+        )
+        .await;
+        assert_eq!(waited, StoreWait::TimedOut);
+
+        let events = hub.subscribe(EventFilter::ChatList);
+        drop(hub);
+        let waited = store_catch_up(store, events, std::time::Duration::from_secs(5), never).await;
+        assert_eq!(waited, StoreWait::Closed);
+    }
+
+    #[test]
+    fn answers_without_their_payload_are_errors_not_empty_values() {
+        let joined = json!({"@type": "text", "text": "{\"transport\":{}}"});
+        assert_eq!(
+            required_text(&joined, "text", "joinVideoChat")
+                .ok()
+                .as_deref(),
+            Some("{\"transport\":{}}")
+        );
+        assert!(required_text(
+            &json!({"@type": "text", "text": ""}),
+            "text",
+            "joinVideoChat"
+        )
+        .is_err());
+        assert!(required_text(&json!({"@type": "messageLink"}), "link", "getMessageLink").is_err());
+
+        assert_eq!(
+            required_id(&json!({"@type": "callId", "id": 17}), "createCall").ok(),
+            Some(17)
+        );
+        assert!(required_id(&json!({"@type": "callId"}), "createCall").is_err());
+        assert!(required_id(&json!({"@type": "callId", "id": 0}), "createCall").is_err());
+        assert!(required_id(
+            &json!({"@type": "groupCallId", "id": i64::from(i32::MAX) + 1}),
+            "createVideoChat"
+        )
+        .is_err());
+    }
 
     #[test]
     fn bot_commands_are_cleaned_before_they_are_spoken() {

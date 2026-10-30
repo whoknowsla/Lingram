@@ -19,7 +19,7 @@ impl Session {
                 "cannot create a secret chat without a user".into(),
             ));
         }
-        let mut events = self.subscribe(EventFilter::ChatList);
+        let events = self.subscribe(EventFilter::ChatList);
         let response = self
             .handle
             .send_raw(json!({"@type": "createNewSecretChat", "user_id": user_id}))
@@ -30,7 +30,7 @@ impl Session {
             .ok_or_else(|| {
                 TdError::Decode("createNewSecretChat returned no chat identifier".into())
             })?;
-        self.wait_for_chat(chat_id, &mut events).await?;
+        self.wait_for_chat(chat_id, events).await?;
         Ok(chat_id)
     }
 
@@ -46,9 +46,36 @@ impl Session {
             .send_raw(json!({
                 "@type": "setChatMessageAutoDeleteTime",
                 "chat_id": chat_id,
-                "message_auto_delete_time": seconds,
+                "message_auto_delete_time": auto_delete_seconds(seconds)?,
             }))
             .await
             .map(drop)
+    }
+}
+
+/// `message_auto_delete_time` is a non-negative `int32`. Anything else is
+/// refused here, with a reason, rather than by the server as an opaque
+/// parse error.
+fn auto_delete_seconds(seconds: i64) -> TdResult<i32> {
+    i32::try_from(seconds)
+        .ok()
+        .filter(|seconds| *seconds >= 0)
+        .ok_or_else(|| {
+            TdError::Decode(format!(
+                "an auto-delete time of {seconds} seconds is out of range"
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_auto_delete_time_must_fit_tdlibs_field() {
+        assert_eq!(auto_delete_seconds(0).ok(), Some(0));
+        assert_eq!(auto_delete_seconds(86_400).ok(), Some(86_400));
+        assert!(auto_delete_seconds(-1).is_err());
+        assert!(auto_delete_seconds(i64::from(i32::MAX) + 1).is_err());
     }
 }

@@ -480,14 +480,22 @@ impl Shell {
     }
 
     fn add_account(self: &Rc<Self>) {
-        let Some(id) = self.accounts.add() else {
-            self.announcer.announce(
-                Class::Urgent,
-                &tg_summary::accounts_full_message(MAX_ACCOUNTS),
-            );
-            return;
+        use tg_core::accounts::AddError;
+        let refusal = match self.accounts.add() {
+            Ok(id) => {
+                self.switch(id);
+                return;
+            }
+            Err(AddError::Full) => tg_summary::accounts_full_message(MAX_ACCOUNTS),
+            Err(AddError::NumbersUsedUp) => t!(
+                "accounts-not-added",
+                reason = t!("accounts-numbers-used-up")
+            ),
+            Err(AddError::Directory(error)) => {
+                t!("accounts-not-added", reason = error.to_string())
+            }
         };
-        self.switch(id);
+        self.announcer.announce(Class::Urgent, &refusal);
     }
 
     /// Abandons an account being added and returns to `fallback`.
