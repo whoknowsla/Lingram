@@ -195,6 +195,8 @@ payment-submitting = Submitting payment
 payment-failed = Payment failed: { $error }
 payment-successful = Payment successful
 payment-not-completed = The payment was not completed
+# The invoice's price and shipping add up to more than can be represented.
+payment-total-invalid = The total of this invoice cannot be worked out, so it cannot be paid
 payment-verification-not-web = The payment provider asked to open something that is not a web page; it was not opened and the payment was not completed
 # $error is the desktop's own reason.
 payment-verification-failed = Could not open payment verification: { $error }

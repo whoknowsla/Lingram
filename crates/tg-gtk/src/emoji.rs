@@ -152,6 +152,14 @@ impl Picker {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, state| {
+                // The category DropDown's list is a popover of its own,
+                // parented inside `content`, so its keys pass through this
+                // capture handler first. They are the combobox's: Escape
+                // closes that list rather than the picker, and the arrows
+                // move within it.
+                if picker.category_list_has_focus() {
+                    return glib::Propagation::Proceed;
+                }
                 let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
                 let delta = match key {
                     gtk::gdk::Key::Left | gtk::gdk::Key::KP_Left if ctrl => -1,
@@ -194,6 +202,10 @@ impl Picker {
         picker
     }
 
+    /// Opens the picker, or closes it when it is already open. The closing
+    /// half is the shortcut's: a click on the Emoji button while the picker is
+    /// up never gets here, because the press that lands outside an autohide
+    /// popover is consumed in dismissing it (`gdk_surface_handle_event`).
     pub fn present(self: &Rc<Self>) {
         if self.popover.is_visible() {
             self.close_and_restore_focus();
@@ -201,10 +213,28 @@ impl Picker {
         }
         (self.set_open)(true);
         self.popover.popup();
-        let picker = Rc::clone(self);
+        let picker = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
-            focus::focus_list(&picker.list);
+            // Closed again before this ran: focus must not move into a list
+            // nobody can see.
+            if let Some(picker) = picker.upgrade().filter(|p| p.popover.is_visible()) {
+                focus::focus_list(&picker.list);
+            }
         });
+    }
+
+    /// Whether keyboard focus is in the category DropDown's own popup list,
+    /// as opposed to anywhere else in the picker.
+    fn category_list_has_focus(&self) -> bool {
+        let Some(focus) = self.popover.root().and_then(|root| root.focus()) else {
+            return false;
+        };
+        // The nearest popover around the focus is the picker itself unless
+        // focus is inside a popover nested within it.
+        focus
+            .ancestor(gtk::Popover::static_type())
+            .is_some_and(|popover| popover != *self.popover.upcast_ref::<gtk::Widget>())
+            && focus.is_ancestor(&self.category)
     }
 
     pub fn close(&self) {
@@ -222,8 +252,10 @@ impl Picker {
         let message_box = (self.message_box)();
         match emoji_picker_return(message_box.is_some()) {
             PickerReturn::MessageBox => {
-                if let Some(widget) = message_box {
-                    widget.grab_focus();
+                // A message box that exists but cannot take focus right now
+                // would leave focus nowhere; the button is still there.
+                if !message_box.is_some_and(|widget| widget.grab_focus()) {
+                    self.anchor.grab_focus();
                 }
             }
             PickerReturn::Anchor => {
@@ -275,5 +307,16 @@ impl Picker {
                 &tg_summary::emoji_category_announcement(self.current.get()),
             );
         }
+    }
+}
+
+impl Drop for Picker {
+    /// The popover was parented with `set_parent`, which nothing undoes by
+    /// itself: left attached, the anchor is finalized with a child still on it
+    /// (a GTK warning, and the popover leaks with it), or outlives the picker
+    /// with a popover whose handlers all point at nothing. The picker holds
+    /// the anchor, so this always runs while the anchor is still alive.
+    fn drop(&mut self) {
+        self.popover.unparent();
     }
 }

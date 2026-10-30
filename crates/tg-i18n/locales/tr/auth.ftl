@@ -162,6 +162,7 @@ payment-submitting = Ödeme gönderiliyor
 payment-failed = Ödeme başarısız oldu: { $error }
 payment-successful = Ödeme başarılı
 payment-not-completed = Ödeme tamamlanmadı
+payment-total-invalid = Bu faturanın toplam tutarı hesaplanamıyor, bu yüzden ödenemez
 payment-verification-not-web = Ödeme sağlayıcısı web sayfası olmayan bir şeyi açmak istedi; bu açılmadı ve ödeme tamamlanmadı
 payment-verification-failed = Ödeme doğrulaması açılamadı: { $error }
 payment-verification-opened = Ödeme doğrulaması web tarayıcınızda açıldı

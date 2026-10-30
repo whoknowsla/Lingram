@@ -145,6 +145,12 @@ async fn regular_checkout(
             Err(message) if message.is_empty() => return Ok(()),
             Err(message) => return Err(message),
         };
+    // Checked, not saturated: a capped total would be reviewed as a sum the
+    // server will not charge. Worked out before any card is asked for.
+    let total = invoice
+        .subtotal()
+        .checked_add(shipping_amount)
+        .ok_or_else(|| t!("payment-total-invalid"))?;
 
     let Some((card, allow_save)) = collect_card(ctx, &provider, regular.can_save_credentials).await
     else {
@@ -158,7 +164,6 @@ async fn regular_checkout(
         .map_err(|_| t!("payment-provider-task-stopped"))?
         .map_err(|error| error.to_string())?;
 
-    let total = invoice.subtotal().saturating_add(shipping_amount);
     if !review_regular_payment(ctx, form, &regular, &tokenized, total).await {
         return Ok(());
     }
@@ -253,9 +258,15 @@ async fn accept_terms(ctx: &Rc<Ctx>, invoice: &Invoice) -> bool {
         .title(t!("payment-terms-accept"))
         .active(false)
         .build();
+    // Weak, like every handler in these dialogs: the row is inside the dialog,
+    // and a strong dialog here is a cycle that outlives the checkout.
     accepted.connect_active_notify({
-        let dialog = dialog.clone();
-        move |row| dialog.set_response_enabled("continue", row.is_active())
+        let dialog = dialog.downgrade();
+        move |row| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.set_response_enabled("continue", row.is_active());
+            }
+        }
     });
     let group = form_group(&t!("payment-terms-group"));
     group.append(&accepted);
@@ -294,7 +305,9 @@ async fn collect_order(
     let street1 = entry(&t!("payment-order-street1"), invoice.need_shipping_address);
     let street2 = entry(&t!("payment-order-street2"), invoice.need_shipping_address);
     let postal = entry(&t!("payment-order-postal"), invoice.need_shipping_address);
-    if let Some(saved) = saved {
+    // Only what this invoice asks for is filled in. A saved phone number in a
+    // row nobody sees is a phone number nobody agreed to hand over.
+    if let Some(saved) = saved.map(|saved| requested_order_info(saved, invoice)) {
         name.set_text(&saved.name);
         phone.set_text(&saved.phone_number);
         email.set_text(&saved.email_address);
@@ -326,38 +339,48 @@ async fn collect_order(
     content.append(&problem);
     dialog.set_extra_child(Some(&form_scroller(&content)));
 
-    let need_shipping_address = invoice.need_shipping_address;
+    // The rows are read weakly: this closure is reached from their own
+    // `changed` handlers, and the rows are owned by the dialog. The strong
+    // references are this function's own, held until the dialog answers.
     let order = {
-        let name = name.clone();
-        let phone = phone.clone();
-        let email = email.clone();
-        let country = country.clone();
-        let state = state.clone();
-        let city = city.clone();
-        let street1 = street1.clone();
-        let street2 = street2.clone();
-        let postal = postal.clone();
-        move || OrderInfo {
-            name: name.text().to_string(),
-            phone_number: phone.text().to_string(),
-            email_address: email.text().to_string(),
-            shipping_address: need_shipping_address.then(|| Address {
-                country_code: country.text().trim().to_ascii_uppercase(),
-                state: state.text().to_string(),
-                city: city.text().to_string(),
-                street_line1: street1.text().to_string(),
-                street_line2: street2.text().to_string(),
-                postal_code: postal.text().to_string(),
-            }),
+        let rows = [
+            &name, &phone, &email, &country, &state, &city, &street1, &street2, &postal,
+        ]
+        .map(|row| row.downgrade());
+        let invoice = (*invoice).clone();
+        move || {
+            let [name, phone, email, country, state, city, street1, street2, postal] =
+                rows.each_ref().map(|row| {
+                    row.upgrade()
+                        .map(|row| row.text().to_string())
+                        .unwrap_or_default()
+                });
+            let entered = OrderInfo {
+                name,
+                phone_number: phone,
+                email_address: email,
+                shipping_address: Some(Address {
+                    country_code: country.trim().to_ascii_uppercase(),
+                    state,
+                    city,
+                    street_line1: street1,
+                    street_line2: street2,
+                    postal_code: postal,
+                }),
+            };
+            requested_order_info(&entered, &invoice)
         }
     };
     let order: Rc<dyn Fn() -> OrderInfo> = Rc::new(order);
     let revalidate: Rc<dyn Fn()> = {
-        let dialog = dialog.clone();
-        let problem = problem.clone();
+        let dialog = dialog.downgrade();
+        let problem = problem.downgrade();
         let order = Rc::clone(&order);
         let invoice = (*invoice).clone();
         Rc::new(move || {
+            let (Some(dialog), Some(problem)) = (dialog.upgrade(), problem.upgrade()) else {
+                return;
+            };
             let order = order();
             let message = order_problem(&order, &invoice).unwrap_or_default();
             problem.set_label(&message);
@@ -385,6 +408,32 @@ async fn collect_order(
         .await
         .map_err(|error| t!("payment-order-refused", error = error.to_string()))?;
     choose_shipping(ctx, invoice, validated).await
+}
+
+/// `order` with every field the invoice did not ask for left out.
+///
+/// `validateOrderInfo` sends whatever it is given to the seller's bot. The
+/// rows for fields the invoice does not need are hidden, but a saved order
+/// filled them anyway, so a seller asking only for an address also received
+/// the saved name, phone number and e-mail. This is the one place the form's
+/// contents become the request, and it is cut to the request here.
+fn requested_order_info(order: &OrderInfo, invoice: &Invoice) -> OrderInfo {
+    let wanted = |needed: bool, value: &str| {
+        if needed {
+            value.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    OrderInfo {
+        name: wanted(invoice.need_name, &order.name),
+        phone_number: wanted(invoice.need_phone_number, &order.phone_number),
+        email_address: wanted(invoice.need_email_address, &order.email_address),
+        shipping_address: order
+            .shipping_address
+            .clone()
+            .filter(|_| invoice.need_shipping_address),
+    }
 }
 
 fn entry(title: &str, visible: bool) -> adw::EntryRow {
@@ -508,8 +557,14 @@ async fn collect_card(
         provider,
         can_save,
         Rc::new({
-            let dialog = dialog.clone();
-            move |valid| dialog.set_response_enabled("continue", valid)
+            // Weak: this is called from the card fields' own handlers, and
+            // they are inside the dialog.
+            let dialog = dialog.downgrade();
+            move |valid| {
+                if let Some(dialog) = dialog.upgrade() {
+                    dialog.set_response_enabled("continue", valid);
+                }
+            }
         }),
     );
     dialog.set_extra_child(Some(&form_scroller(&form.content)));
@@ -535,12 +590,35 @@ struct CardForm {
     save: adw::SwitchRow,
 }
 
+/// A field's text copied straight into a buffer that is wiped when dropped.
+///
+/// `EditableExt::text` hands back a `GString` — a second heap copy of the
+/// card number or security code, freed without being cleared — and the
+/// `String` made from it is a third. Reading GTK's own buffer here leaves one
+/// copy, and that one is zeroized.
+fn secret_text(editable: &impl IsA<gtk::Editable>) -> Zeroizing<String> {
+    use gtk::glib::translate::ToGlibPtr;
+    // SAFETY: `gtk_editable_get_text` returns the editable's own NUL-terminated
+    // UTF-8 buffer, valid until the text next changes — which cannot happen
+    // before this returns, on the main thread that owns the widget.
+    let text = unsafe {
+        let raw = gtk::ffi::gtk_editable_get_text(editable.as_ref().to_glib_none().0);
+        if raw.is_null() {
+            return Zeroizing::new(String::new());
+        }
+        std::ffi::CStr::from_ptr(raw)
+    };
+    Zeroizing::new(text.to_str().unwrap_or_default().to_owned())
+}
+
 impl CardForm {
+    /// The one place the card fields are read, for validation as the user
+    /// types and for the card that is finally tokenized.
     fn read(&self) -> CardInput {
         CardInput {
-            number: Zeroizing::new(self.number.text().to_string()),
+            number: secret_text(&self.number),
             expiry: self.expiry.text().to_string(),
-            security_code: Zeroizing::new(self.security_code.text().to_string()),
+            security_code: secret_text(&self.security_code),
             cardholder_name: self.cardholder.text().to_string(),
             country_code: self.country.text().to_string(),
             postal_code: self.postal.text().to_string(),
@@ -561,7 +639,7 @@ fn build_card_form(
     provider: &PaymentProvider,
     can_save: bool,
     on_valid: Rc<dyn Fn(bool)>,
-) -> CardForm {
+) -> Rc<CardForm> {
     let (need_name, need_country, need_postal) = match provider {
         PaymentProvider::Stripe {
             need_country,
@@ -622,58 +700,7 @@ fn build_card_form(
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
     content.append(&group);
     content.append(&problem);
-    let read_card: Rc<dyn Fn() -> CardInput> = Rc::new({
-        let number = number.clone();
-        let expiry = expiry.clone();
-        let security_code = security_code.clone();
-        let cardholder = cardholder.clone();
-        let country = country.clone();
-        let postal = postal.clone();
-        move || CardInput {
-            number: Zeroizing::new(number.text().to_string()),
-            expiry: expiry.text().to_string(),
-            security_code: Zeroizing::new(security_code.text().to_string()),
-            cardholder_name: cardholder.text().to_string(),
-            country_code: country.text().to_string(),
-            postal_code: postal.text().to_string(),
-        }
-    });
-    let revalidate: Rc<dyn Fn()> = {
-        let problem = problem.clone();
-        let read_card = Rc::clone(&read_card);
-        let provider = provider.clone();
-        let on_valid = Rc::clone(&on_valid);
-        Rc::new(move || {
-            let message = payment::validate_card(read_card(), &provider)
-                .err()
-                .map(|problem| problem.message())
-                .unwrap_or_default();
-            problem.set_label(&message);
-            problem.set_visible(!message.is_empty());
-            on_valid(message.is_empty());
-        })
-    };
-    number.connect_changed({
-        let revalidate = Rc::clone(&revalidate);
-        move |_| revalidate()
-    });
-    expiry.connect_changed({
-        let revalidate = Rc::clone(&revalidate);
-        move |_| revalidate()
-    });
-    security_code.connect_changed({
-        let revalidate = Rc::clone(&revalidate);
-        move |_| revalidate()
-    });
-    for row in [&cardholder, &country, &postal] {
-        row.connect_changed({
-            let revalidate = Rc::clone(&revalidate);
-            move |_| revalidate()
-        });
-    }
-    revalidate();
-
-    CardForm {
+    let form = Rc::new(CardForm {
         content,
         number,
         expiry,
@@ -682,7 +709,44 @@ fn build_card_form(
         country,
         postal,
         save,
+    });
+    // The fields' own handlers reach the form weakly: it owns them, and a
+    // strong handle back would keep the whole card form — the security-code
+    // field included — alive after the checkout had closed.
+    let revalidate: Rc<dyn Fn()> = {
+        let form = Rc::downgrade(&form);
+        let problem = problem.downgrade();
+        let provider = provider.clone();
+        let on_valid = Rc::clone(&on_valid);
+        Rc::new(move || {
+            let (Some(form), Some(problem)) = (form.upgrade(), problem.upgrade()) else {
+                return;
+            };
+            let message = payment::validate_card(form.read(), &provider)
+                .err()
+                .map(|problem| problem.message())
+                .unwrap_or_default();
+            problem.set_label(&message);
+            problem.set_visible(!message.is_empty());
+            on_valid(message.is_empty());
+        })
+    };
+    let editables: [&gtk::Editable; 6] = [
+        form.number.upcast_ref(),
+        form.expiry.upcast_ref(),
+        form.security_code.upcast_ref(),
+        form.cardholder.upcast_ref(),
+        form.country.upcast_ref(),
+        form.postal.upcast_ref(),
+    ];
+    for editable in editables {
+        editable.connect_changed({
+            let revalidate = Rc::clone(&revalidate);
+            move |_| revalidate()
+        });
     }
+    revalidate();
+    form
 }
 
 fn form_scroller(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -717,6 +781,7 @@ pub(crate) fn accessibility_fixture() -> gtk::Widget {
         Rc::new(|_| {}),
     )
     .content
+    .clone()
     .upcast()
 }
 
@@ -861,6 +926,55 @@ mod tests {
                 "Tutar: 50 Telegram Yıldızı."
             );
         });
+    }
+
+    fn invoice_needing(name: bool, phone: bool, email: bool, address: bool) -> Invoice {
+        Invoice {
+            currency: "USD".into(),
+            price_parts: Vec::new(),
+            subscription_period: 0,
+            max_tip_amount: 0,
+            suggested_tip_amounts: Vec::new(),
+            recurring_terms_url: String::new(),
+            terms_url: String::new(),
+            is_test: false,
+            need_name: name,
+            need_phone_number: phone,
+            need_email_address: email,
+            need_shipping_address: address,
+            is_flexible: false,
+        }
+    }
+
+    #[test]
+    fn a_seller_receives_only_the_fields_its_invoice_asks_for() {
+        let saved = OrderInfo {
+            name: "Ayşe".into(),
+            phone_number: "+90 555 000 00 00".into(),
+            email_address: "ayse@example.com".into(),
+            shipping_address: Some(Address {
+                country_code: "TR".into(),
+                city: "İzmir".into(),
+                street_line1: "Kordon 1".into(),
+                postal_code: "35000".into(),
+                ..Address::default()
+            }),
+        };
+        // An address-only invoice: the saved phone and e-mail stay here.
+        let sent = requested_order_info(&saved, &invoice_needing(false, false, false, true));
+        assert_eq!(
+            sent,
+            OrderInfo {
+                shipping_address: saved.shipping_address.clone(),
+                ..OrderInfo::default()
+            }
+        );
+        // And the other way round: no address goes to a seller that asked
+        // for a phone number.
+        let sent = requested_order_info(&saved, &invoice_needing(false, true, false, false));
+        assert_eq!(sent.phone_number, saved.phone_number);
+        assert!(sent.name.is_empty() && sent.email_address.is_empty());
+        assert_eq!(sent.shipping_address, None);
     }
 
     #[test]

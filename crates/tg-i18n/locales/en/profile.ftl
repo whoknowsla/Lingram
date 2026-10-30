@@ -81,6 +81,10 @@ poll-selected = Selected { $answer }
 poll-unselected = Unselected { $answer }
 poll-vote-submitted = Vote submitted
 poll-vote-failed = Vote failed: { $error }
+# The vote button once every choice of a multiple-answer poll is cleared.
+poll-retract-vote = Retract vote
+poll-vote-retracted = Vote retracted
+poll-retract-failed = The vote could not be retracted: { $error }
 poll-kind-quiz = Quiz
 poll-kind-anonymous = Anonymous poll
 poll-kind-public = Public poll

@@ -4,7 +4,7 @@
 //! and Tab leaves for Vote/Close. Rows are constructed with truthful radio or
 //! checkbox roles because GTK accessible roles cannot change at runtime.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -76,6 +76,9 @@ pub fn present(
             .collect::<BTreeSet<_>>(),
     ));
     let initial = selected.borrow().clone();
+    // Set while `setPollAnswer` is in flight, so a changed selection cannot
+    // re-enable the button and send a second, conflicting answer.
+    let submitting = Rc::new(Cell::new(false));
     for (index, _) in poll.options.iter().enumerate() {
         let row = if can_vote {
             gtk::ListBoxRow::builder()
@@ -127,11 +130,36 @@ pub fn present(
     content.append(&buttons);
     window.set_child(Some(&content));
 
+    // What the button offers follows the selection: nothing while it is the
+    // answer already on the server, and "Retract vote" — said, not implied —
+    // when every choice of a multiple-answer poll has been cleared, because
+    // that is what an empty answer does.
+    let refresh_vote: Rc<dyn Fn()> = Rc::new(clone!(
+        #[strong]
+        vote,
+        #[strong]
+        selected,
+        #[strong]
+        submitting,
+        move || {
+            let action = vote_action(&selected.borrow(), &initial);
+            let label = if action == Some(VoteAction::Retract) {
+                t!("poll-retract-vote")
+            } else {
+                t!("poll-vote")
+            };
+            if vote.label().as_deref() != Some(label.as_str()) {
+                vote.set_label(&label);
+            }
+            vote.set_sensitive(!submitting.get() && action.is_some());
+        }
+    ));
+
     list.connect_row_activated(clone!(
         #[strong]
         selected,
         #[strong]
-        vote,
+        refresh_vote,
         #[strong]
         announcer,
         #[strong]
@@ -141,23 +169,26 @@ pub fn present(
                 return;
             }
             let index = row.index();
-            let mut chosen = selected.borrow_mut();
-            if poll.allows_multiple_answers {
-                if !chosen.remove(&index) {
+            let now_chosen = {
+                let mut chosen = selected.borrow_mut();
+                if poll.allows_multiple_answers {
+                    if !chosen.remove(&index) {
+                        chosen.insert(index);
+                    }
+                } else {
+                    chosen.clear();
                     chosen.insert(index);
                 }
-            } else {
-                chosen.clear();
-                chosen.insert(index);
-            }
-            refresh_checked_rows(&list, &chosen);
-            vote.set_sensitive(*chosen != initial);
+                refresh_checked_rows(&list, &chosen);
+                chosen.contains(&index)
+            };
+            refresh_vote();
             let label = poll
                 .options
                 .get(index as usize)
                 .map(|option| option.text.clone())
                 .unwrap_or_else(|| t!("poll-answer-fallback"));
-            let announcement = if chosen.contains(&index) {
+            let announcement = if now_chosen {
                 t!("poll-selected", answer = label)
             } else {
                 t!("poll-unselected", answer = label)
@@ -172,31 +203,54 @@ pub fn present(
         #[strong]
         selected,
         #[strong]
+        submitting,
+        #[strong]
+        refresh_vote,
+        #[strong]
         announcer,
         #[strong]
         window,
         move |button| {
+            if submitting.replace(true) {
+                return;
+            }
             let option_ids: Vec<i32> = selected.borrow().iter().copied().collect();
+            let retracting = option_ids.is_empty();
             button.set_sensitive(false);
             let button = button.clone();
             let session = session.clone();
+            let submitting = Rc::clone(&submitting);
+            let refresh_vote = Rc::clone(&refresh_vote);
             let announcer = announcer.clone();
             let window = window.clone();
             glib::spawn_future_local(async move {
-                match session
+                let result = session
                     .set_poll_answer(chat_id, message_id, &option_ids)
-                    .await
-                {
+                    .await;
+                submitting.set(false);
+                match result {
                     Ok(()) => {
-                        announcer.announce(Class::Info, &t!("poll-vote-submitted"));
+                        announcer.announce(
+                            Class::Info,
+                            &if retracting {
+                                t!("poll-vote-retracted")
+                            } else {
+                                t!("poll-vote-submitted")
+                            },
+                        );
                         window.close();
                     }
                     Err(error) => {
+                        let error = error.to_string();
                         announcer.announce(
                             Class::Urgent,
-                            &t!("poll-vote-failed", error = error.to_string()),
+                            &if retracting {
+                                t!("poll-retract-failed", error = error)
+                            } else {
+                                t!("poll-vote-failed", error = error)
+                            },
                         );
-                        button.set_sensitive(true);
+                        refresh_vote();
                         button.grab_focus();
                     }
                 }
@@ -240,6 +294,27 @@ pub fn present(
     focus::wire_escape(&window);
     window.present();
     focus::focus_list(&list);
+}
+
+/// What pressing the vote button would send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoteAction {
+    /// The chosen answers.
+    Vote,
+    /// No answers at all, which `setPollAnswer` takes as withdrawing the vote.
+    Retract,
+}
+
+/// The vote button's action for `chosen`, or `None` while `chosen` is the
+/// answer the server already has — sending that again would change nothing.
+fn vote_action(chosen: &BTreeSet<i32>, initial: &BTreeSet<i32>) -> Option<VoteAction> {
+    if chosen == initial {
+        None
+    } else if chosen.is_empty() {
+        Some(VoteAction::Retract)
+    } else {
+        Some(VoteAction::Vote)
+    }
 }
 
 fn poll_status(poll: &Poll, can_vote: bool) -> String {
@@ -342,6 +417,29 @@ mod tests {
                 poll_status(&closed, false),
                 "Anonim anket, 1 oy, Kesin sonuçlar"
             );
+        });
+    }
+
+    #[test]
+    fn clearing_every_choice_is_offered_as_retracting_the_vote() {
+        let set = |items: &[i32]| items.iter().copied().collect::<BTreeSet<_>>();
+        // Unchanged: nothing to send.
+        assert_eq!(vote_action(&set(&[0, 2]), &set(&[0, 2])), None);
+        assert_eq!(vote_action(&set(&[]), &set(&[])), None);
+        // A different answer is a vote.
+        assert_eq!(
+            vote_action(&set(&[1]), &set(&[0, 2])),
+            Some(VoteAction::Vote)
+        );
+        assert_eq!(vote_action(&set(&[1]), &set(&[])), Some(VoteAction::Vote));
+        // An empty one withdraws the vote, and has to say so.
+        assert_eq!(
+            vote_action(&set(&[]), &set(&[0])),
+            Some(VoteAction::Retract)
+        );
+        assert_eq!(t!("poll-retract-vote"), "Retract vote");
+        tg_i18n::with_language("tr", || {
+            assert_eq!(t!("poll-retract-vote"), "Oyu geri çek");
         });
     }
 

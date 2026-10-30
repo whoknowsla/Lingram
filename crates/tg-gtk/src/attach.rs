@@ -249,10 +249,16 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
 
     // TDLib counts a caption in UTF-16 code units and rejects an over-long
     // one after the dialog has closed, which is unattributable by ear.
+    //
+    // Weak: the entry is inside the dialog, so a strong dialog here would be
+    // a cycle that kept both alive after closing (as in `create_poll`).
     caption.connect_changed({
-        let dialog = dialog.clone();
-        let too_long = too_long.clone();
+        let dialog = dialog.downgrade();
+        let too_long = too_long.downgrade();
         move |entry| {
+            let (Some(dialog), Some(too_long)) = (dialog.upgrade(), too_long.upgrade()) else {
+                return;
+            };
             let length: usize = entry.text().encode_utf16().count();
             let over = length > caption_limit;
             if over {
@@ -352,29 +358,43 @@ fn create_poll(ctx: Rc<Ctx>) {
     form.append(&problem_label);
     dialog.set_extra_child(Some(&form));
 
+    // Every handler below lives on a widget inside the dialog, so each one
+    // holds the form *weakly*. A strong dialog, row or row list in any of them
+    // is a cycle through the widget tree that nothing breaks: the dialog,
+    // every row and every closure stayed alive after it closed, one more set
+    // each time a poll was composed. The strong references are the future's
+    // below, and they go when the dialog has answered.
     let read_draft = {
-        let question = question.clone();
-        let answer_rows = Rc::clone(&answer_rows);
-        let anonymous = anonymous.clone();
-        let multiple = multiple.clone();
-        move || PollDraft {
-            question: question.text().to_string(),
-            options: answer_rows
-                .borrow()
-                .iter()
-                .map(|row| row.text().to_string())
-                .collect(),
-            anonymous: anonymous.is_active(),
-            multiple_answers: multiple.is_active(),
+        let question = question.downgrade();
+        let answer_rows = Rc::downgrade(&answer_rows);
+        let anonymous = anonymous.downgrade();
+        let multiple = multiple.downgrade();
+        move || {
+            Some(PollDraft {
+                question: question.upgrade()?.text().to_string(),
+                options: answer_rows
+                    .upgrade()?
+                    .borrow()
+                    .iter()
+                    .map(|row| row.text().to_string())
+                    .collect(),
+                anonymous: anonymous.upgrade()?.is_active(),
+                multiple_answers: multiple.upgrade()?.is_active(),
+            })
         }
     };
 
     let revalidate: Rc<dyn Fn()> = {
-        let dialog = dialog.clone();
-        let problem_label = problem_label.clone();
+        let dialog = dialog.downgrade();
+        let problem_label = problem_label.downgrade();
         let read_draft = read_draft.clone();
         Rc::new(move || {
-            let text = match read_draft().validate(max_options) {
+            let (Some(dialog), Some(problem_label), Some(draft)) =
+                (dialog.upgrade(), problem_label.upgrade(), read_draft())
+            else {
+                return;
+            };
+            let text = match draft.validate(max_options) {
                 Ok(()) => String::new(),
                 Err(problem) => tg_summary::poll_problem_message(problem).to_owned(),
             };
@@ -387,14 +407,20 @@ fn create_poll(ctx: Rc<Ctx>) {
     };
 
     // `add_answer_row` needs to call itself when the last row is filled, so
-    // it goes through a cell rather than capturing itself.
+    // it goes through a cell rather than capturing itself — weakly, or the
+    // cell would hold the closure that holds the cell.
     let add_answer_row: SelfReferentialAction = Rc::new(RefCell::new(None));
     {
-        let answers_group = answers_group.clone();
-        let answer_rows = Rc::clone(&answer_rows);
+        let answers_group = answers_group.downgrade();
+        let answer_rows = Rc::downgrade(&answer_rows);
         let revalidate = Rc::clone(&revalidate);
-        let add_again = Rc::clone(&add_answer_row);
+        let add_again = Rc::downgrade(&add_answer_row);
         let adder: Rc<dyn Fn()> = Rc::new(move || {
+            let (Some(answers_group), Some(answer_rows)) =
+                (answers_group.upgrade(), answer_rows.upgrade())
+            else {
+                return;
+            };
             let index = answer_rows.borrow().len();
             if index >= max_options {
                 return;
@@ -405,15 +431,21 @@ fn create_poll(ctx: Rc<Ctx>) {
             row.set_max_width_chars(MAX_OPTION_CHARS as i32);
             row.connect_changed({
                 let revalidate = Rc::clone(&revalidate);
-                let add_again = Rc::clone(&add_again);
-                let answer_rows = Rc::clone(&answer_rows);
+                let add_again = add_again.clone();
+                let answer_rows = Rc::downgrade(&answer_rows);
                 move |row| {
                     // Typing into the last row reveals the next empty one, so
                     // the number of answers grows by typing rather than by
                     // finding a button.
-                    let is_last = answer_rows.borrow().last().is_some_and(|last| last == row);
+                    let is_last = answer_rows
+                        .upgrade()
+                        .is_some_and(|rows| rows.borrow().last().is_some_and(|last| last == row));
                     if is_last && !row.text().trim().is_empty() {
-                        if let Some(add) = add_again.borrow().clone() {
+                        // Taken out of the cell first: `add` borrows the row
+                        // list, and a borrow of the cell held across the call
+                        // would make any re-entry a `BorrowMutError`.
+                        let add = add_again.upgrade().and_then(|cell| cell.borrow().clone());
+                        if let Some(add) = add {
                             add();
                         }
                     }
@@ -445,13 +477,18 @@ fn create_poll(ctx: Rc<Ctx>) {
 
     (ctx.set_modal)(true);
     glib::spawn_future_local(async move {
+        // The form's owners for as long as the dialog is up; see above.
+        let _form = (add_answer_row, answer_rows);
         let response = dialog.choose_future(Some(&ctx.window)).await;
         (ctx.set_modal)(false);
         (ctx.restore_focus)();
         if response != "create" {
             return;
         }
-        let draft = read_draft();
+        // The dialog this future holds keeps every field alive until here.
+        let Some(draft) = read_draft() else {
+            return;
+        };
         if let Err(problem) = draft.validate(max_options) {
             ctx.announcer
                 .announce(Class::Urgent, &tg_summary::poll_problem_message(problem));
