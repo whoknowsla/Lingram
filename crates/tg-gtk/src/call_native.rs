@@ -597,6 +597,13 @@ enum GroupCommand {
     /// The server's answer, as returned by `startGroupCallScreenSharing`.
     ConnectPresentation(String),
     StopPresentation,
+    /// Closes a presentation connection that never went on the wire — the
+    /// server refused it, or the answer belongs to an attempt that is over.
+    /// Quiet, because nothing was shared; but not optional: NTgCalls keeps
+    /// the connection `ntg_init_presentation` opened, and refuses the next
+    /// share with "Screen sharing already initialized" while it exists
+    /// (`GroupCall::initPresentation`).
+    AbandonPresentation,
     Stop,
 }
 
@@ -608,6 +615,8 @@ pub struct GroupEngine {
     /// Resolved at spawn, so the surface can leave the control out entirely
     /// rather than offering a button that will only report a failure.
     can_share_screen: bool,
+    /// Raised by `Drop`; see [`Stopping`].
+    stopping: Stopping,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -622,12 +631,21 @@ impl GroupEngine {
             events: events_tx.clone(),
             frames: Arc::new(Mutex::new(LatestFrames::default())),
         });
+        let stopping = Stopping::default();
+        let worker_stopping = stopping.clone();
         let worker = std::thread::Builder::new()
             .name("lingram-group-call".into())
             .spawn(move || {
                 let callback = CallbackGuard::new(callback);
                 let result = unsafe {
-                    run_group_engine(&api, &config, commands_rx, &events_tx, callback.as_ptr())
+                    run_group_engine(
+                        &api,
+                        &config,
+                        commands_rx,
+                        &events_tx,
+                        callback.as_ptr(),
+                        &worker_stopping,
+                    )
                 };
                 if let Err(error) = result {
                     let _ = events_tx.send(NativeEvent::Error(error));
@@ -639,6 +657,7 @@ impl GroupEngine {
             commands: commands_tx,
             events: events_rx,
             can_share_screen,
+            stopping,
             worker: Some(worker),
         })
     }
@@ -676,6 +695,12 @@ impl GroupEngine {
         let _ = self.commands.send(GroupCommand::StopPresentation);
     }
 
+    /// Closes the presentation connection a share that never started left
+    /// behind. See [`GroupCommand::AbandonPresentation`].
+    pub fn abandon_presentation(&self) {
+        let _ = self.commands.send(GroupCommand::AbandonPresentation);
+    }
+
     /// Whether this build can share a screen at all. False only against a
     /// library that does not export the presentation entry points.
     pub fn can_share_screen(&self) -> bool {
@@ -689,6 +714,7 @@ impl GroupEngine {
 
 impl Drop for GroupEngine {
     fn drop(&mut self) {
+        self.stopping.raise();
         let _ = self.commands.send(GroupCommand::Stop);
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
@@ -698,12 +724,37 @@ impl Drop for GroupEngine {
     }
 }
 
+/// Tells an engine's worker that the engine is being dropped.
+///
+/// `Drop` runs on the GTK main thread and joins the worker — it must, so the
+/// native instance and its callbacks are gone before anything they use is
+/// (invariant 32). The worker only reads `Stop` after everything queued in
+/// front of it, though, and each queued step — a device push, a mute, a
+/// presentation — may wait up to `ASYNC_TIMEOUT` on a struggling engine, as
+/// may every setup step before the command loop. Raised first, this flag
+/// makes the worker skip whatever is left of both and go straight to
+/// teardown, so the window waits for the one step already in flight and the
+/// stop, not for the whole backlog.
+#[derive(Clone, Default)]
+struct Stopping(Arc<std::sync::atomic::AtomicBool>);
+
+impl Stopping {
+    fn raise(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn raised(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 unsafe fn run_group_engine(
     api: &Api,
     config: &GroupEngineConfig,
     commands: mpsc::Receiver<GroupCommand>,
     events: &mpsc::Sender<NativeEvent>,
     callback: *mut CallbackContext,
+    stopping: &Stopping,
 ) -> Result<(), String> {
     let ptr = (api.init)();
     if ptr == 0 {
@@ -720,11 +771,22 @@ unsafe fn run_group_engine(
     let payload = create_group_call(api, ptr, key)?;
     let audio_source_id =
         join_payload_source(&payload).ok_or_else(|| t!("call-native-join-without-source"))?;
+    // An engine dropped during setup goes no further: `InstanceGuard`
+    // destroys the half-built instance, as it does when a setup step fails.
+    if stopping.raised() {
+        return Ok(());
+    }
     // Sources have to be attached after the connection exists — NTgCalls
     // refuses a description for a call it does not have yet — and the
     // playback pass is what makes it accept incoming audio at all.
     set_group_sources(api, ptr, key, config, NTG_STREAM_CAPTURE)?;
+    if stopping.raised() {
+        return Ok(());
+    }
     set_group_sources(api, ptr, key, config, NTG_STREAM_PLAYBACK)?;
+    if stopping.raised() {
+        return Ok(());
+    }
     if config.muted {
         wait_async(|future| (api.mute)(ptr, key, future))?;
     }
@@ -740,6 +802,10 @@ unsafe fn run_group_engine(
     // dropping whichever half it did not name.
     let mut current = config.clone();
     while let Ok(command) = commands.recv() {
+        // Whatever is still queued behind a drop is for a call that is over.
+        if stopping.raised() {
+            break;
+        }
         match command {
             GroupCommand::Connect(response) => {
                 let response = c_string(&response)?;
@@ -771,30 +837,60 @@ unsafe fn run_group_engine(
                     });
                 }
                 Err(message) => {
+                    // The payload may have failed after the connection was
+                    // opened — no payload string, no source in it — and a
+                    // connection left behind refuses every later share. One
+                    // that is on the wire is not this attempt's to close.
+                    if !current.sharing {
+                        close_presentation(api, ptr, key);
+                    }
                     report_control(events, Control::StartScreenShare, Err(message));
                 }
             },
             GroupCommand::ConnectPresentation(response) => {
-                current.sharing = true;
-                let result = c_string(&response).and_then(|response| {
+                let connected = c_string(&response).and_then(|response| {
                     wait_async(|future| {
                         (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), true, future)
                     })
-                    // The capturer only starts once the screen is in the
-                    // capture description, so a failure here is a share that
-                    // is negotiated and blank.
-                    .and_then(|()| set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE))
+                });
+                // The capturer only starts once the screen is in the capture
+                // description, so a failure past the connection is a share
+                // that is negotiated and blank.
+                let described = connected.is_ok();
+                let result = connected.and_then(|()| {
+                    current.sharing = true;
+                    set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
                 });
                 match result {
                     Ok(()) => {
                         let _ = events.send(NativeEvent::PresentationStarted);
                     }
                     Err(message) => {
+                        // Taken down here rather than left to the surface: the
+                        // surface ends the share on the server, but only the
+                        // engine can close the connection, and a negotiated,
+                        // blank presentation is what the server would go on
+                        // showing. The screen comes back out of the capture
+                        // description too, in case the refused one applied in
+                        // part.
                         current.sharing = false;
+                        close_presentation(api, ptr, key);
+                        if described {
+                            if let Err(error) =
+                                set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
+                            {
+                                tracing::warn!(%error, "screen could not be taken out of the capture");
+                            }
+                        }
                         report_control(events, Control::StartScreenShare, Err(message));
                     }
                 }
             }
+            GroupCommand::AbandonPresentation if !current.sharing => {
+                close_presentation(api, ptr, key);
+            }
+            // A share is on the wire: whatever asked for this is stale.
+            GroupCommand::AbandonPresentation => {}
             GroupCommand::StopPresentation => {
                 // Cleared first and unconditionally: tgcalls' `stop_presentation`
                 // does the same, because leaving the flag set on a failed stop
@@ -817,6 +913,20 @@ unsafe fn run_group_engine(
     }
     let _ = wait_async(|future| (api.stop)(ptr, key, future));
     Ok(())
+}
+
+/// Closes the presentation connection, if there is one, saying nothing.
+///
+/// For a share that never reached the screen: there is nothing to announce,
+/// and `ntg_stop_presentation` refuses ("Presentation not initialized") when
+/// no connection was opened, which here only means there was nothing to do.
+unsafe fn close_presentation(api: &Api, ptr: usize, key: i64) {
+    let Some(stop) = api.stop_presentation else {
+        return;
+    };
+    if let Err(error) = wait_async(|future| stop(ptr, key, future)) {
+        tracing::debug!(%error, "no screen-sharing connection to close");
+    }
 }
 
 /// Produces the presentation's join payload and the synchronization source
@@ -947,6 +1057,8 @@ pub struct Engine {
     commands: mpsc::Sender<Command>,
     events: mpsc::Receiver<NativeEvent>,
     frames: Arc<Mutex<LatestFrames>>,
+    /// Raised by `Drop`; see [`Stopping`].
+    stopping: Stopping,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -959,12 +1071,21 @@ impl Engine {
             events: events_tx.clone(),
             frames: Arc::clone(&frames),
         });
+        let stopping = Stopping::default();
+        let worker_stopping = stopping.clone();
         let worker = std::thread::Builder::new()
             .name("lingram-call".into())
             .spawn(move || {
                 let callback = CallbackGuard::new(callback);
                 let result = unsafe {
-                    run_engine(&api, &config, commands_rx, &events_tx, callback.as_ptr())
+                    run_engine(
+                        &api,
+                        &config,
+                        commands_rx,
+                        &events_tx,
+                        callback.as_ptr(),
+                        &worker_stopping,
+                    )
                 };
                 if let Err(error) = result {
                     let _ = events_tx.send(NativeEvent::Error(error));
@@ -976,6 +1097,7 @@ impl Engine {
             commands: commands_tx,
             events: events_rx,
             frames,
+            stopping,
             worker: Some(worker),
         })
     }
@@ -1010,13 +1132,21 @@ impl Engine {
     }
 
     pub fn take_frames(&self) -> (Option<VideoFrame>, Option<VideoFrame>) {
-        let mut frames = self.frames.lock().expect("call frames lock");
+        // Poisoning is adopted here as it is in `frame_callback`, and for the
+        // same reason: each slot holds one whole frame, so a panic elsewhere
+        // cannot have left one half-written — and panicking the main thread
+        // over it would take the call window down with it.
+        let mut frames = self
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (frames.local.take(), frames.remote.take())
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stopping.raise();
         let _ = self.commands.send(Command::Stop);
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
@@ -1077,6 +1207,7 @@ unsafe fn run_engine(
     commands: mpsc::Receiver<Command>,
     events: &EventSink,
     callback: *mut CallbackContext,
+    stopping: &Stopping,
 ) -> Result<(), String> {
     let ptr = (api.init)();
     if ptr == 0 {
@@ -1097,9 +1228,20 @@ unsafe fn run_engine(
         callback.cast(),
     ))?;
 
+    // Between setup steps, an engine that is being dropped goes no further;
+    // `InstanceGuard` destroys what was built, as when a step fails.
     wait_async(|future| (api.create_p2p)(ptr, config.user_id, future))?;
+    if stopping.raised() {
+        return Ok(());
+    }
     set_sources(api, ptr, config.user_id, config, NTG_STREAM_CAPTURE)?;
+    if stopping.raised() {
+        return Ok(());
+    }
     set_sources(api, ptr, config.user_id, config, NTG_STREAM_PLAYBACK)?;
+    if stopping.raised() {
+        return Ok(());
+    }
     wait_async(|future| {
         (api.skip_exchange)(
             ptr,
@@ -1110,12 +1252,19 @@ unsafe fn run_engine(
             future,
         )
     })?;
+    if stopping.raised() {
+        return Ok(());
+    }
     connect(api, ptr, config)?;
 
     // Past this point the call is up, and nothing here ends it: a control that
     // fails is reported and the conversation continues. Only the setup above
     // and the connection-state callback can finish a call.
     while let Ok(command) = commands.recv() {
+        // Whatever is still queued behind a drop is for a call that is over.
+        if stopping.raised() {
+            break;
+        }
         match command {
             Command::Signal(mut data) => {
                 // A late or malformed packet from the other side must not tear

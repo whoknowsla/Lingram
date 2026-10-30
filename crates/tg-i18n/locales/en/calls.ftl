@@ -116,6 +116,8 @@ group-call-no-connection-details = The video chat returned no connection details
 # $error is Telegram's own description of the failure.
 group-call-join-refused = The video chat refused the join: { $error }
 group-call-joined = Joined the video chat
+# The server dropped this client from the call; it is joining again by itself.
+group-call-rejoining = The connection to the video chat was lost. Joining again
 group-call-connection-failed = The video chat connection failed
 # $error is the media engine's description of the failure.
 group-call-media-failed = Video chat media failed: { $error }

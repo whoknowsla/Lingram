@@ -116,6 +116,7 @@ group-call-no-connection-details = Görüntülü sohbet bağlantı bilgisi gönd
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
 group-call-join-refused = Görüntülü sohbete katılım reddedildi: { $error }
 group-call-joined = Görüntülü sohbete katıldınız
+group-call-rejoining = Görüntülü sohbetle bağlantı koptu. Yeniden katılınıyor
 group-call-connection-failed = Görüntülü sohbet bağlantısı başarısız oldu
 # $error medya motorunun hataya dair açıklamasıdır.
 group-call-media-failed = Görüntülü sohbetin ses ve görüntüsünde hata oluştu: { $error }

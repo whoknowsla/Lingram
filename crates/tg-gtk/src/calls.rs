@@ -46,16 +46,47 @@ struct Inner {
     /// Mirror of `active.is_some()`, kept so a change can be reported once
     /// rather than on every update that touches the call.
     busy: BusyBroadcast,
-    /// Outgoing requests canceled before `createCall` returned an id.
-    canceled_outgoing: RefCell<std::collections::HashSet<UserId>>,
+    /// Numbers each outgoing attempt (`ActiveCall::attempt`), so the answer
+    /// to its `createCall` acts on that attempt and nothing else: by the time
+    /// it arrives the user may have hung up, or be calling someone — or the
+    /// same person — again.
+    outgoing_attempts: Cell<u64>,
+    /// Calls this client created for an attempt that was over by the time
+    /// they existed, and is taking back. Their updates must never be taken
+    /// for the call in hand; the entry goes with their terminal update.
+    abandoned_calls: RefCell<std::collections::HashSet<CallId>>,
+    /// Whether a video frame is being converted for the local and remote
+    /// picture, in that order. A frame that arrives meanwhile is skipped.
+    converting: [Cell<bool>; 2],
     window: RefCell<Option<CallWindow>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// Whether the native-engine drain timer is currently installed.
     polling: Cell<bool>,
 }
 
+/// What the answer to an outgoing attempt's `createCall` arrives to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// The attempt is the call in hand and still wanted.
+    Current,
+    /// The attempt is in hand, but the user hung up before it had a call.
+    Canceled,
+    /// Something else is in hand, or nothing is.
+    Over,
+}
+
+/// Which picture a video frame is for.
+#[derive(Debug, Clone, Copy)]
+enum VideoSlot {
+    Local = 0,
+    Remote = 1,
+}
+
 struct ActiveCall {
     id: CallId,
+    /// The outgoing attempt this call was started as here, or 0 for a call
+    /// TDLib brought (an incoming one).
+    attempt: u64,
     user_id: UserId,
     is_outgoing: bool,
     is_video: bool,
@@ -102,6 +133,7 @@ impl ActiveCall {
         let settings = prefs.get();
         Self {
             id: 0,
+            attempt: 0,
             user_id,
             is_outgoing: true,
             is_video,
@@ -147,7 +179,9 @@ impl Coordinator {
                 sounds: CallSounds::new(audio),
                 active: RefCell::new(None),
                 busy: BusyBroadcast::default(),
-                canceled_outgoing: RefCell::new(std::collections::HashSet::new()),
+                outgoing_attempts: Cell::new(0),
+                abandoned_calls: RefCell::new(std::collections::HashSet::new()),
+                converting: [Cell::new(false), Cell::new(false)],
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
@@ -168,7 +202,9 @@ impl Coordinator {
         let active = self.inner.active.borrow_mut().take();
         drop(active);
         self.notify_busy();
-        if let Some(window) = self.inner.window.borrow_mut().take() {
+        // Out of the cell before closing: close-request comes back in here.
+        let window = self.inner.window.borrow_mut().take();
+        if let Some(window) = window {
             window.window.close();
         }
     }
@@ -317,9 +353,12 @@ impl Coordinator {
                 return;
             }
         };
-        self.inner.canceled_outgoing.borrow_mut().remove(&user_id);
-        *self.inner.active.borrow_mut() =
-            Some(ActiveCall::pending(user_id, is_video, &self.inner.prefs));
+        let attempt = self.inner.outgoing_attempts.get() + 1;
+        self.inner.outgoing_attempts.set(attempt);
+        *self.inner.active.borrow_mut() = Some(ActiveCall {
+            attempt,
+            ..ActiveCall::pending(user_id, is_video, &self.inner.prefs)
+        });
         self.poll_native();
         self.notify_busy();
         self.ensure_window(user_id, is_video);
@@ -333,39 +372,110 @@ impl Coordinator {
         let weak = Rc::downgrade(self);
         let session = Arc::clone(&self.inner.session);
         glib::spawn_future_local(async move {
-            match session.create_call(user_id, &protocol, is_video).await {
-                Ok(call_id) if call_id != 0 => {
-                    if let Some(coordinator) = weak.upgrade() {
-                        let canceled = coordinator
-                            .inner
-                            .canceled_outgoing
-                            .borrow()
-                            .contains(&user_id);
-                        if canceled {
+            let result = session.create_call(user_id, &protocol, is_video).await;
+            match weak.upgrade() {
+                Some(coordinator) => coordinator.outgoing_created(attempt, is_video, result),
+                // Nobody is left to hold the call: take it back rather than
+                // leave the other person's phone ringing.
+                None => {
+                    if let Ok(call_id) = result {
+                        if call_id != 0 {
                             let _ = session.discard_call(call_id, false, 0, is_video).await;
-                            coordinator.close();
-                            return;
-                        }
-                        if let Some(active) = coordinator.inner.active.borrow_mut().as_mut() {
-                            if active.user_id == user_id && active.id == 0 {
-                                active.id = call_id;
-                            }
-                        }
-                        if let Some(call) = coordinator.inner.session.store.call(call_id) {
-                            coordinator.apply_call(call);
                         }
                     }
                 }
-                Ok(_) => {
-                    if let Some(coordinator) = weak.upgrade() {
-                        coordinator.fail(&t!("calls-no-call-identifier"));
+            }
+        });
+    }
+
+    /// Where the outgoing attempt `attempt` stands now.
+    fn attempt(&self, attempt: u64) -> Attempt {
+        match self.inner.active.borrow().as_ref() {
+            Some(active) if attempt != 0 && active.attempt == attempt => {
+                if !active.terminal {
+                    Attempt::Current
+                } else if active.id == 0 {
+                    Attempt::Canceled
+                } else {
+                    // Ended with a call of its own, which its own updates
+                    // are closing.
+                    Attempt::Over
+                }
+            }
+            _ => Attempt::Over,
+        }
+    }
+
+    /// `createCall` answered for the outgoing attempt `attempt`.
+    ///
+    /// Only that attempt may take the answer. Checked by its number rather
+    /// than by who was called: the user may have hung up and called the same
+    /// person again meanwhile, and the old attempt's call must not become the
+    /// new one — nor may a canceled attempt's answer close whatever call is in
+    /// hand by now.
+    fn outgoing_created(
+        self: &Rc<Self>,
+        attempt: u64,
+        is_video: bool,
+        result: tg_core::TdResult<CallId>,
+    ) {
+        let state = self.attempt(attempt);
+        match result {
+            Ok(call_id) if call_id != 0 => match state {
+                Attempt::Current => {
+                    // The server's word on which call is this attempt's,
+                    // over anything an update may have suggested first.
+                    if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                        active.id = call_id;
+                    }
+                    if let Some(call) = self.inner.session.store.call(call_id) {
+                        self.apply_call(call);
                     }
                 }
-                Err(error) => {
-                    if let Some(coordinator) = weak.upgrade() {
-                        coordinator.fail(&t!("calls-start-failed", error = error.to_string()));
+                Attempt::Canceled => {
+                    self.abandon_call(call_id, is_video);
+                    self.close();
+                }
+                Attempt::Over => {
+                    // Not when it is the call in hand (an attempt that ended
+                    // with this call is being closed by its own updates), is
+                    // already being taken back, or has already ended.
+                    let held = self
+                        .inner
+                        .active
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.id == call_id);
+                    let taken_back = self.inner.abandoned_calls.borrow().contains(&call_id);
+                    let ended = self
+                        .inner
+                        .session
+                        .store
+                        .call(call_id)
+                        .is_some_and(|call| call.state.is_terminal());
+                    if !held && !taken_back && !ended {
+                        self.abandon_call(call_id, is_video);
                     }
                 }
+            },
+            // No call was made. A canceled attempt has nothing left to wait
+            // for: closing it here is what keeps it from holding the window,
+            // the polling timer and the "in a call" state for good.
+            _ if state == Attempt::Canceled => self.close(),
+            _ if state == Attempt::Over => {}
+            Ok(_) => self.fail(&t!("calls-no-call-identifier")),
+            Err(error) => self.fail(&t!("calls-start-failed", error = error.to_string())),
+        }
+    }
+
+    /// Hangs up a call this client created for nobody, and keeps its
+    /// updates away from the call in hand until it is gone.
+    fn abandon_call(&self, call_id: CallId, is_video: bool) {
+        self.inner.abandoned_calls.borrow_mut().insert(call_id);
+        let session = Arc::clone(&self.inner.session);
+        glib::spawn_future_local(async move {
+            if let Err(error) = session.discard_call(call_id, false, 0, is_video).await {
+                tracing::warn!(error = %error, "abandoned call could not be discarded");
             }
         });
     }
@@ -486,27 +596,12 @@ impl Coordinator {
     }
 
     fn apply_call(self: &Rc<Self>, call: Call) {
-        let canceled_before_creation = call.is_outgoing
-            && self
-                .inner
-                .canceled_outgoing
-                .borrow()
-                .contains(&call.user_id);
-        if canceled_before_creation {
+        // A call created for an attempt that was over is being taken back,
+        // and is never the call in hand.
+        if self.inner.abandoned_calls.borrow().contains(&call.id) {
             if call.state.is_terminal() {
-                self.inner
-                    .canceled_outgoing
-                    .borrow_mut()
-                    .remove(&call.user_id);
-                return;
+                self.inner.abandoned_calls.borrow_mut().remove(&call.id);
             }
-            let session = Arc::clone(&self.inner.session);
-            let call_id = call.id;
-            let is_video = call.is_video;
-            glib::spawn_future_local(async move {
-                let _ = session.discard_call(call_id, false, 0, is_video).await;
-            });
-            self.close();
             return;
         }
         let active_identity = self
@@ -514,9 +609,10 @@ impl Coordinator {
             .active
             .borrow()
             .as_ref()
-            .map(|active| (active.id, active.user_id));
-        if let Some((active_id, active_user)) = active_identity {
-            let is_pending_outgoing = active_id == 0 && active_user == call.user_id;
+            .map(|active| (active.id, active.user_id, active.terminal));
+        if let Some((active_id, active_user, terminal)) = active_identity {
+            let is_pending_outgoing =
+                active_id == 0 && active_user == call.user_id && call.is_outgoing;
             if active_id != call.id && !is_pending_outgoing {
                 if !call.is_outgoing && !call.state.is_terminal() {
                     // Unigram declines a second incoming call as busy.
@@ -525,6 +621,22 @@ impl Coordinator {
                         let _ = session.discard_call(call.id, true, 0, call.is_video).await;
                     });
                 }
+                return;
+            }
+            if terminal {
+                if is_pending_outgoing {
+                    // The user hung up before `createCall` answered, and this
+                    // is the call it made.
+                    if !call.state.is_terminal() {
+                        self.abandon_call(call.id, call.is_video);
+                    }
+                    self.close();
+                }
+                // Otherwise its outcome has been said and its media dropped,
+                // and the window is about to close. A late `Ready` would start
+                // a new engine — microphone and camera — for a call being torn
+                // down; a late `Discarded` would cover the failure that was
+                // just reported with "call ended".
                 return;
             }
         } else if call.state.is_terminal() {
@@ -741,9 +853,12 @@ impl Coordinator {
                     self.set_status(&connected);
                     self.inner.announcer.announce(Class::Info, &connected);
                 }
+                // Hung up first, then failed: `discard` stops the sounds and
+                // says "ending", which done second cut off the failure sound
+                // and replaced the reason on screen.
                 NativeEvent::Connection(ConnectionState::Failed) => {
-                    self.fail(&t!("calls-connection-failed"));
                     self.discard(true);
+                    self.fail(&t!("calls-connection-failed"));
                 }
                 NativeEvent::Connection(ConnectionState::Closed) => {
                     self.set_status(&t!("calls-ended"));
@@ -801,19 +916,74 @@ impl Coordinator {
                 | NativeEvent::PresentationPayload { .. }
                 | NativeEvent::PresentationStarted => {}
                 NativeEvent::Error(error) => {
-                    self.fail(&t!("calls-media-failed", error = error.to_string()));
                     self.discard(true);
+                    self.fail(&t!("calls-media-failed", error = error.to_string()));
                 }
             }
         }
-        if let Some(window) = self.inner.window.borrow().as_ref() {
-            if let Some(frame) = frames.0 {
-                set_picture_frame(&window.local_video, frame);
-            }
-            if let Some(frame) = frames.1 {
-                set_picture_frame(&window.remote_video, frame);
-            }
+        if let Some(frame) = frames.0 {
+            self.show_frame(VideoSlot::Local, frame);
         }
+        if let Some(frame) = frames.1 {
+            self.show_frame(VideoSlot::Remote, frame);
+        }
+    }
+
+    /// Puts a video frame on its picture.
+    ///
+    /// The YUV-to-RGBA conversion is per pixel — millions of operations for
+    /// a 720p frame — and this runs up to thirty times a second for each of
+    /// two streams. On the main loop that is the window, and the screen
+    /// reader's speech with it, stuttering; so it runs on a worker, and a
+    /// frame that arrives while the last one is still being converted is
+    /// skipped, as the engine already skips frames nobody collected.
+    fn show_frame(self: &Rc<Self>, slot: VideoSlot, frame: VideoFrame) {
+        if self.inner.window.borrow().is_none() {
+            return;
+        }
+        let Some(call_id) = self.inner.active.borrow().as_ref().map(|active| active.id) else {
+            return;
+        };
+        if self.inner.converting[slot as usize].replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let converted = gio::spawn_blocking(move || i420_to_rgba(&frame))
+                .await
+                .ok()
+                .flatten();
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            coordinator.inner.converting[slot as usize].set(false);
+            let Some((width, height, rgba)) = converted else {
+                return;
+            };
+            // A frame of a call that ended while it was converted is not
+            // painted into the next one's window.
+            let same_call = coordinator
+                .inner
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.id == call_id);
+            if !same_call {
+                return;
+            }
+            let picture = coordinator
+                .inner
+                .window
+                .borrow()
+                .as_ref()
+                .map(|window| match slot {
+                    VideoSlot::Local => window.local_video.clone(),
+                    VideoSlot::Remote => window.remote_video.clone(),
+                });
+            if let Some(picture) = picture {
+                set_picture_rgba(&picture, width, height, rgba);
+            }
+        });
     }
 
     /// The other person muted, unmuted, or changed their camera.
@@ -1008,12 +1178,11 @@ impl Coordinator {
         };
         self.inner.sounds.stop();
         if call_id == 0 {
+            // No call to hang up yet. Marked so whichever comes first — the
+            // `createCall` answer or the new call's update — takes it back
+            // and closes (`outgoing_created`, `apply_call`).
             if let Some(active) = self.inner.active.borrow_mut().as_mut() {
                 active.terminal = true;
-                self.inner
-                    .canceled_outgoing
-                    .borrow_mut()
-                    .insert(active.user_id);
             }
             self.set_status(&t!("calls-canceling"));
             return;
@@ -1232,9 +1401,46 @@ impl Coordinator {
         self.inner.sounds.stop();
         self.inner.active.borrow_mut().take();
         self.notify_busy();
-        if let Some(window) = self.inner.window.borrow_mut().take() {
+        // Out of the cell before closing: close-request comes back in here.
+        let window = self.inner.window.borrow_mut().take();
+        if let Some(window) = window {
             window.window.close();
         }
+    }
+
+    /// The user closed the window of a call that is over or being canceled.
+    /// Everything `close` would drop is dropped, without closing the window
+    /// again from inside its own close-request.
+    ///
+    /// Except the attempt itself while it is being canceled before
+    /// `createCall` has answered: until then nothing knows which call it
+    /// made, and only the attempt in hand can recognise that call when it
+    /// appears and hang it up. It goes, with the window already gone, when
+    /// the answer or the call arrives (`outgoing_created`, `apply_call`).
+    fn release_window(&self, closing: &adw::ApplicationWindow) {
+        let ours = self
+            .inner
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|window| window.window == *closing);
+        if !ours {
+            return;
+        }
+        let window = self.inner.window.borrow_mut().take();
+        drop(window);
+        let canceling = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.terminal && active.id == 0);
+        if canceling {
+            return;
+        }
+        self.inner.sounds.stop();
+        self.inner.active.borrow_mut().take();
+        self.notify_busy();
     }
 
     fn set_status(&self, status: &str) {
@@ -1546,18 +1752,22 @@ impl CallWindow {
         });
         window.connect_close_request({
             let coordinator = coordinator.clone();
-            move |_| {
+            move |window| {
                 if let Some(coordinator) = coordinator.upgrade() {
-                    if coordinator
+                    let live = coordinator
                         .inner
                         .active
                         .borrow()
                         .as_ref()
-                        .is_some_and(|active| !active.terminal)
-                    {
+                        .is_some_and(|active| !active.terminal);
+                    if live {
                         coordinator.discard(false);
                         return glib::Propagation::Stop;
                     }
+                    // Over, or being canceled: the window may go now, and the
+                    // call goes with it rather than staying "in a call" with
+                    // no window to come back to.
+                    coordinator.release_window(window);
                 }
                 glib::Propagation::Proceed
             }
@@ -1965,10 +2175,7 @@ pub(crate) fn device_choice(
     }
 }
 
-fn set_picture_frame(picture: &gtk::Picture, frame: VideoFrame) {
-    let Some((width, height, rgba)) = i420_to_rgba(&frame) else {
-        return;
-    };
+fn set_picture_rgba(picture: &gtk::Picture, width: u16, height: u16, rgba: Vec<u8>) {
     let bytes = glib::Bytes::from_owned(rgba);
     let texture = gtk::gdk::MemoryTexture::new(
         width as i32,

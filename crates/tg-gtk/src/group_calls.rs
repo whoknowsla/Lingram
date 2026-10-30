@@ -4,13 +4,14 @@
 //! time, the engine's join payload exchanged through TDLib rather than
 //! signaled directly, an administrator's mute forced onto the local
 //! microphone, and a call that TDLib says needs rejoining treated as not
-//! joined. What is deliberately absent is everything a screen-reader user
-//! cannot use and this client cannot honestly provide: incoming video (there
-//! is no grid to look at), RTMP streams, recording, and the local-only "mute
-//! for me" and per-participant volume, which the loaded media engine gives no
-//! way to apply — see `IMPLEMENTATION_STATUS.md`. Sharing this user's *own*
-//! screen is here, because it points outward: it shows a sighted participant
-//! what the user cannot describe.
+//! joined — and joined again, in place. What is deliberately absent is
+//! everything a screen-reader user cannot use and this client cannot
+//! honestly provide: incoming video (there is no grid to look at), RTMP
+//! streams, recording, and the local-only "mute for me" and per-participant
+//! volume, which the loaded media engine gives no way to apply — see
+//! `IMPLEMENTATION_STATUS.md`. Sharing this user's *own* screen is here,
+//! because it points outward: it shows a sighted participant what the user
+//! cannot describe.
 //!
 //! The decisions live in `tg_core::group_call`; this file is the surface.
 
@@ -241,7 +242,10 @@ impl Coordinator {
         let active = self.inner.active.borrow_mut().take();
         drop(active);
         self.notify_busy();
-        if let Some(window) = self.inner.window.borrow_mut().take() {
+        // Taken out before closing: `close` emits close-request, which comes
+        // back into this coordinator, and must not find `window` borrowed.
+        let window = self.inner.window.borrow_mut().take();
+        if let Some(window) = window {
             window.window.close();
         }
     }
@@ -750,11 +754,85 @@ impl Coordinator {
             .borrow()
             .as_ref()
             .is_some_and(|active| active.joined);
-        if joined_here && !call.is_joined && !call.need_rejoin {
+        if joined_here && call.need_rejoin {
+            self.rejoin();
+            return;
+        }
+        if joined_here && !call.is_joined {
             self.finish(GroupCallEnd::Left);
             return;
         }
         self.refresh_window();
+    }
+
+    /// The server dropped this client from the call — `need_rejoin`, TDLib's
+    /// "kicked from the call because of network loss" — while the engine and
+    /// the window went on as if nothing had happened, so the user sat in a
+    /// call that was no longer carrying them.
+    ///
+    /// Unigram joins again in place (`VoipGroupCall.Update` → `Rejoin`), and
+    /// so does this: a fresh join behind the same window, with the
+    /// microphone as the user left it. The engine is replaced rather than
+    /// asked for a second offer, because NTgCalls refuses another connection
+    /// on the same instance (`GroupCall::init`: "Connection already made").
+    /// `joined` goes back to false, so the updates that keep arriving until the
+    /// new join lands do not start another. A screen share does not survive
+    /// it — the presentation went with the old connection — and is said to
+    /// have ended.
+    fn rejoin(self: &Rc<Self>) {
+        let native = match &self.inner.native {
+            Ok(native) => native.clone(),
+            Err(error) => {
+                let error = error.clone();
+                self.fail(&error);
+                return;
+            }
+        };
+        let details = self.inner.active.borrow_mut().as_mut().map(|active| {
+            (
+                active.chat_id,
+                active.muted,
+                active.microphone.clone(),
+                active.speaker.clone(),
+                active.sharing,
+                // Out first: it holds the devices the new engine opens.
+                active.engine.take(),
+            )
+        });
+        let Some((chat_id, muted, microphone, speaker, was_sharing, old_engine)) = details else {
+            return;
+        };
+        drop(old_engine);
+        let inventory = native.devices();
+        let applied_microphone = inventory.resolve(DeviceKind::Microphone, &microphone);
+        let applied_speaker = inventory.resolve(DeviceKind::Speaker, &speaker);
+        let engine = match native.start_group(chat_id, &microphone, &speaker, muted) {
+            Ok(engine) => engine,
+            Err(error) => {
+                self.fail(&t!("group-call-start-failed", error = error.to_string()));
+                return;
+            }
+        };
+        let join_generation = self.inner.join_generation.get() + 1;
+        self.inner.join_generation.set(join_generation);
+        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+            active.joined = false;
+            active.connected = false;
+            active.sharing = false;
+            active.share_pending = false;
+            active.share_generation += 1;
+            active.join_generation = join_generation;
+            active.force_retried = false;
+            active.applied_microphone = applied_microphone;
+            active.applied_speaker = applied_speaker;
+            active.engine = Some(engine);
+        }
+        if was_sharing {
+            self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
+        }
+        self.announce(&t!("group-call-rejoining"), Class::Urgent);
+        self.set_status_now(true);
+        self.refresh_controls();
     }
 
     fn apply_participants(self: &Rc<Self>, group_call_id: GroupCallId) {
@@ -923,9 +1001,42 @@ impl Coordinator {
             {
                 if let Some(coordinator) = weak.upgrade() {
                     coordinator.report(&t!("group-call-mute-refused", error = error.to_string()));
+                    if !muted {
+                        coordinator.mute_after_refused_unmute(group_call_id);
+                    }
                 }
             }
         });
+    }
+
+    /// The server refused an unmute the engine had already carried out.
+    ///
+    /// The microphone is live and the room is told it is not — the one way
+    /// round this must never be left. The engine is asked to mute again, and
+    /// its answer goes back through [`Coordinator::apply_mute_state`], which
+    /// says so and tells the server, so the microphone, the button and the
+    /// server agree again. A refused *mute* is left alone: the microphone is
+    /// already quiet, and undoing it would open it.
+    fn mute_after_refused_unmute(self: &Rc<Self>, group_call_id: GroupCallId) {
+        let engine_asked = {
+            let active = self.inner.active.borrow();
+            match active.as_ref() {
+                // Unmuted still, in the call the refusal was for.
+                Some(active) if active.group_call_id == group_call_id && !active.muted => {
+                    match active.engine.as_ref() {
+                        Some(engine) => {
+                            engine.set_muted(true);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => return,
+            }
+        };
+        if !engine_asked {
+            self.apply_mute_state(true);
+        }
     }
 
     fn toggle_hand(self: &Rc<Self>, participant_id: MessageSender, raised: bool) {
@@ -1038,7 +1149,12 @@ impl Coordinator {
             let result = session.end_group_call(group_call_id).await;
             if let Some(coordinator) = weak.upgrade() {
                 match result {
-                    Ok(()) => coordinator.finish(GroupCallEnd::EndedForEveryone),
+                    // Only the call that was ended: the user may have left
+                    // and joined another while this was on its way.
+                    Ok(()) if coordinator.is_in(group_call_id) => {
+                        coordinator.finish(GroupCallEnd::EndedForEveryone)
+                    }
+                    Ok(()) => {}
                     Err(error) => {
                         coordinator.report(&t!("group-call-end-failed", error = error.to_string()))
                     }
@@ -1107,7 +1223,9 @@ impl Coordinator {
             &tg_summary::group_call_ended_announcement(reason),
             Class::Urgent,
         );
-        if let Some(window) = self.inner.window.borrow_mut().take() {
+        // Out of the cell first, as in `shutdown`: closing re-enters here.
+        let window = self.inner.window.borrow_mut().take();
+        if let Some(window) = window {
             window.window.close();
         }
     }
@@ -1409,12 +1527,14 @@ impl Coordinator {
 
     /// Trades the engine's presentation offer for the server's answer.
     fn start_screen_sharing(self: &Rc<Self>, payload: String, audio_source_id: i32) {
-        let Some((group_call_id, generation)) = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| (active.group_call_id, active.share_generation))
+        let Some((group_call_id, generation, join_generation)) =
+            self.inner.active.borrow().as_ref().map(|active| {
+                (
+                    active.group_call_id,
+                    active.share_generation,
+                    active.join_generation,
+                )
+            })
         else {
             return;
         };
@@ -1455,12 +1575,12 @@ impl Coordinator {
                     // This call is gone, or has been left and rejoined. The
                     // server accepted a presentation nothing will now produce.
                     if !sent {
-                        coordinator.cancel_screen_share();
+                        coordinator.share_attempt_over(group_call_id, generation, join_generation);
                         coordinator.end_screen_sharing_for(group_call_id);
                     }
                 }
                 Err(error) => {
-                    coordinator.cancel_screen_share();
+                    coordinator.share_attempt_over(group_call_id, generation, join_generation);
                     coordinator.announce(
                         &t!("group-call-screen-refused", error = error.to_string()),
                         Class::Urgent,
@@ -1468,6 +1588,42 @@ impl Coordinator {
                 }
             }
         });
+    }
+
+    /// A share attempt that will never reach the wire: the server refused it,
+    /// or its answer arrived for an attempt that is over.
+    ///
+    /// Its pending state is cleared only while it is still the attempt in
+    /// hand — a stale answer must not cancel a newer share, possibly in
+    /// another call. And the presentation connection it opened is closed on
+    /// the engine that opened it: `ntg_init_presentation` already ran, and
+    /// NTgCalls refuses the next share on that engine while the connection
+    /// exists. Not when a newer share is now using that engine.
+    fn share_attempt_over(
+        self: &Rc<Self>,
+        group_call_id: GroupCallId,
+        share_generation: u64,
+        join_generation: u64,
+    ) {
+        {
+            let mut active = self.inner.active.borrow_mut();
+            let Some(active) = active.as_mut().filter(|active| {
+                active.group_call_id == group_call_id && active.join_generation == join_generation
+            }) else {
+                return;
+            };
+            if active.share_generation == share_generation {
+                active.share_pending = false;
+                active.sharing = false;
+                active.share_generation += 1;
+            }
+            if !active.sharing && !active.share_pending {
+                if let Some(engine) = active.engine.as_ref() {
+                    engine.abandon_presentation();
+                }
+            }
+        }
+        self.refresh_controls();
     }
 
     /// A share that never got on the wire. Puts the button back where it was.
@@ -1555,7 +1711,6 @@ impl Coordinator {
             })
             .collect();
         let weak = Rc::downgrade(self);
-        let hand_raised = participant.is_hand_raised;
         crate::menu::present(
             row,
             anchor,
@@ -1569,7 +1724,7 @@ impl Coordinator {
                     "mute-for-all" => coordinator.mute_participant(participant_id, true),
                     "allow-to-unmute" => coordinator.mute_participant(participant_id, false),
                     "raise-hand" => coordinator.toggle_hand(participant_id, true),
-                    "lower-hand" => coordinator.toggle_hand(participant_id, !hand_raised),
+                    "lower-hand" => coordinator.toggle_hand(participant_id, false),
                     _ => {}
                 }
             },
