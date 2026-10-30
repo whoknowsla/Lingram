@@ -86,6 +86,13 @@ pub fn list_focus_widget(list: &gtk::ListBox) -> gtk::Widget {
         .unwrap_or_else(|| list.clone().upcast())
 }
 
+/// Whether the user is in `window`. Active alone is not enough: GTK can leave
+/// a window it has just hidden active until the focus-out arrives, and a
+/// hidden window is nowhere the user can be.
+pub fn user_is_in(window: &gtk::Window) -> bool {
+    window.is_visible() && window.is_active()
+}
+
 /// True when the window's focus is one of `widgets` or a descendant of one.
 pub fn is_within(window: &gtk::Window, widgets: &[gtk::Widget]) -> bool {
     let mut node = gtk::prelude::GtkWindowExt::focus(window);

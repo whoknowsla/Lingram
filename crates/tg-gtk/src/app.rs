@@ -449,14 +449,15 @@ impl Shell {
     }
 
     /// Whether the user is in this application's shell or in a split-view
-    /// conversation window — either is "here".
+    /// conversation window — either is "here". A closed conversation's
+    /// window is only hidden, and may still say it is active.
     fn any_window_active(&self) -> bool {
-        self.window.is_active()
+        focus::user_is_in(self.window.upcast_ref())
             || self
                 .views
                 .borrow()
                 .values()
-                .any(|view| view.conversation_window.is_active())
+                .any(|view| focus::user_is_in(view.conversation_window.upcast_ref()))
     }
 
     /// Mirrors window activation onto TDLib's `online`. Asked of every window
@@ -1938,7 +1939,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     {
         let chat_view = Rc::clone(&chat_view);
         let shell = Rc::downgrade(shell);
-        conversation_window.connect_is_active_notify(move |_| {
+        let sync = Rc::new(move || {
             chat_view.window_activity_changed();
             // Leaving Lingram from here deactivates no other window, so this
             // is the only signal that the user has gone.
@@ -1946,6 +1947,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 shell.sync_online();
             }
         });
+        let on_active = Rc::clone(&sync);
+        conversation_window.connect_is_active_notify(move |_| on_active());
+        // Closing the conversation hides this window, which may go on saying
+        // it is active until a focus-out that need never come.
+        conversation_window.connect_visible_notify(move |_| sync());
     }
 
     // The preference itself. `connect_changed` runs once immediately, which

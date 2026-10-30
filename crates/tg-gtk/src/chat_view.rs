@@ -4541,7 +4541,7 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 /// user moved into the conversation must not mark the account away or stop
 /// messages being read.
 fn window_activity_changed(inner: &Rc<Inner>) {
-    let active = inner.window.is_active() || view_window(inner).is_active();
+    let active = focus::user_is_in(&inner.window) || view_window_is_active(inner);
     inner.session.set_online(active);
     if active {
         schedule_read_scan(inner);
@@ -4574,7 +4574,7 @@ fn view_window(inner: &Inner) -> gtk::Window {
 }
 
 fn view_window_is_active(inner: &Inner) -> bool {
-    view_window(inner).is_active()
+    focus::user_is_in(&view_window(inner))
 }
 
 fn escape_context(inner: &Rc<Inner>) -> EscapeContext {

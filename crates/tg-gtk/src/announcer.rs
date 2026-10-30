@@ -226,7 +226,7 @@ impl Announcer {
             .find(|root| {
                 root.root()
                     .and_downcast::<gtk::Window>()
-                    .is_some_and(|window| window.is_visible() && window.is_active())
+                    .is_some_and(|window| crate::focus::user_is_in(&window))
             })
             .unwrap_or_else(|| self.widget.clone())
     }
