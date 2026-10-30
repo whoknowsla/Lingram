@@ -492,7 +492,7 @@ pub fn build(
         #[strong(rename_to = code_error)]
         code_page.error,
         move || {
-            let text = code_entry.text().trim().to_owned();
+            let text = Zeroizing::new(code_entry.text().trim().to_owned());
             if text.is_empty() {
                 return;
             }
@@ -502,7 +502,7 @@ pub fn build(
             let announcer = announcer.clone();
             entry.set_sensitive(false);
             glib::spawn_future_local(async move {
-                let result = session.submit_code(&text).await;
+                let result = session.submit_code(text).await;
                 entry.set_sensitive(true);
                 match result {
                     Ok(()) => error_label.set_label(""),
@@ -604,7 +604,7 @@ pub fn build(
         #[strong(rename_to = error_label)]
         email_code_page.error,
         move || {
-            let text = email_code_entry.text().trim().to_owned();
+            let text = Zeroizing::new(email_code_entry.text().trim().to_owned());
             if text.is_empty() {
                 return;
             }
@@ -614,7 +614,7 @@ pub fn build(
             let announcer = announcer.clone();
             let error_label = error_label.clone();
             glib::spawn_future_local(async move {
-                let result = session.submit_email_code(&text).await;
+                let result = session.submit_email_code(text).await;
                 entry.set_sensitive(true);
                 if let Err(error) = result {
                     report_error(&error, &error_label, &announcer);

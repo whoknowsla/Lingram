@@ -8,6 +8,7 @@ use glib::clone;
 use tg_i18n::t;
 
 use super::{category, on_open, run, Ctx};
+use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -112,7 +113,20 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 )
                 .await
                 {
-                    ctx.session.logout();
+                    // Success needs no word here: the account's own sign-out
+                    // handling takes the surface away. A refusal does, since
+                    // the session is still live on the server — unless the
+                    // client already reported logging out, when the request
+                    // only lost a race with a sign-out that is happening.
+                    if let Err(error) = ctx.session.logout().await {
+                        if !ctx.session.logged_out() {
+                            tracing::warn!(%error, "sign-out failed");
+                            ctx.announcer.announce(
+                                Class::Urgent,
+                                &t!("common-error-detail", error = error.to_string()),
+                            );
+                        }
+                    }
                 }
             });
         }

@@ -13,9 +13,12 @@ impl Session {
             .map(drop)
     }
 
-    pub async fn submit_code(&self, code: &str) -> TdResult<()> {
+    /// A login code finishes signing in on its own wherever there is no
+    /// two-step password, so it is handled like one: `Zeroizing` from the
+    /// field to the request, and sent through the wiped buffer.
+    pub async fn submit_code(&self, code: Zeroizing<String>) -> TdResult<()> {
         self.handle
-            .send_raw(json!({"@type": "checkAuthenticationCode", "code": code}))
+            .send_secret(json!({"@type": "checkAuthenticationCode", "code": &*code}))
             .await
             .map(drop)
     }
@@ -40,13 +43,14 @@ impl Session {
             .map(drop)
     }
 
-    pub async fn submit_email_code(&self, code: &str) -> TdResult<()> {
+    /// The same as [`Session::submit_code`], for a code sent by email.
+    pub async fn submit_email_code(&self, code: Zeroizing<String>) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
+            .send_secret(json!({
                 "@type": "checkAuthenticationEmailCode",
                 "code": {
                     "@type": "emailAddressAuthenticationCode",
-                    "code": code,
+                    "code": &*code,
                 },
             }))
             .await
@@ -119,8 +123,15 @@ impl Session {
             .map(drop)
     }
 
-    pub fn logout(&self) {
-        self.spawn_send(json!({"@type": "logOut"}));
+    /// Signs this account out. TDLib answers once the server has confirmed
+    /// (`AuthManager::on_log_out_result`), so a refusal — no connection to
+    /// confirm it over, a sign-out already under way — reaches the caller,
+    /// which has to say so: the session is still live on the server.
+    pub async fn logout(&self) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "logOut"}))
+            .await
+            .map(drop)
     }
 
     /// Shuts the TDLib client down and waits for it to let go of the
@@ -156,6 +167,10 @@ impl Session {
         let handle = self.handle.clone();
         let mut auth = self.auth_rx.clone();
         let task = runtime().spawn(async move {
+            // However this task ends — finished, or dropped mid-wait by a
+            // runtime that is stopping — the client's update route goes with
+            // it, rather than staying registered for a client nobody reads.
+            let _unregister = UnregisterOnDrop(handle.client_id());
             let mut confirmed = true;
             if *auth.borrow_and_update() != AuthState::Closed {
                 let closed = async {
@@ -180,7 +195,6 @@ impl Session {
                     }
                 };
             }
-            TdRuntime::global().unregister_client(handle.client_id());
             confirmed
         });
         async move {
@@ -213,5 +227,14 @@ impl Session {
             "notification_group_id": key.group_id,
             "notification_id": key.id,
         }));
+    }
+}
+
+/// Drops a client's update route when it goes out of scope.
+struct UnregisterOnDrop(i32);
+
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        TdRuntime::global().unregister_client(self.0);
     }
 }
