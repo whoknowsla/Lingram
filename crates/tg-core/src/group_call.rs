@@ -77,8 +77,10 @@ pub fn can_manage_video_chats(kind: &ChatKind, status: Option<ChatMemberStatus>)
 ///
 /// `call` is the store's copy of the call `chat.video_chat` names, which may
 /// legitimately be missing until `getGroupCall` answers — an unfetched call is
-/// still a joinable one, so it is reported as [`VideoChatEntry::Join`] with an
-/// unknown participant count rather than hidden.
+/// still a joinable one, so it is reported as [`VideoChatEntry::Join`] rather
+/// than hidden. Its count is then `0`, which
+/// `tg_summary::video_chat_entry_label` renders with no count at all ("Join
+/// video chat"), never as "0 participants".
 pub fn entry(
     kind: &ChatKind,
     status: Option<ChatMemberStatus>,
@@ -152,11 +154,9 @@ pub enum SelfMuteState {
 /// authoritative only about whether unmuting is *allowed*.
 pub fn self_mute_state(me: Option<&GroupCallParticipant>, local_muted: bool) -> SelfMuteState {
     match me {
-        Some(participant) if participant.is_muted_for_all_users && !participant.can_unmute_self => {
-            SelfMuteState::MutedByAdmin {
-                hand_raised: participant.is_hand_raised,
-            }
-        }
+        Some(participant) if must_force_mute(participant) => SelfMuteState::MutedByAdmin {
+            hand_raised: participant.is_hand_raised,
+        },
         _ if local_muted => SelfMuteState::Muted,
         _ => SelfMuteState::Unmuted,
     }
@@ -168,9 +168,14 @@ pub fn self_mute_state(me: Option<&GroupCallParticipant>, local_muted: bool) -> 
 /// only changes server state, so a client that does not act on it keeps
 /// transmitting after being muted.
 pub fn must_force_mute(participant: &GroupCallParticipant) -> bool {
-    participant.is_current_user
-        && participant.is_muted_for_all_users
-        && !participant.can_unmute_self
+    participant.is_current_user && silenced_by_admin(participant)
+}
+
+/// Unigram's `is_muted_for_all_users && !can_unmute_self`: an administrator's
+/// mute this participant cannot lift. The one copy of the condition, so the
+/// button, the engine and the menu cannot disagree about it.
+fn silenced_by_admin(participant: &GroupCallParticipant) -> bool {
+    participant.is_muted_for_all_users && !participant.can_unmute_self
 }
 
 /// What the screen-sharing control offers, or that there is none.
@@ -247,7 +252,7 @@ pub fn participant_actions(
 ) -> Vec<ParticipantAction> {
     let mut actions = Vec::new();
     if participant.is_current_user {
-        if participant.is_muted_for_all_users && !participant.can_unmute_self {
+        if must_force_mute(participant) {
             actions.push(if participant.is_hand_raised {
                 ParticipantAction::LowerHand
             } else {
@@ -282,7 +287,10 @@ pub enum MuteShortcut {
     MuteForAll,
     AllowToUnmute,
     /// The cursor is on your own row, so the shortcut means your own
-    /// microphone — the same thing the mute button does.
+    /// microphone — the same thing the mute button does, which the caller
+    /// resolves through [`must_force_mute`] / [`self_mute_state`]: under an
+    /// administrator's mute it raises or lowers the hand, as the menu's
+    /// `RaiseHand`/`LowerHand` do, because TDLib refuses the unmute.
     ToggleSelf,
     /// Nothing this user may do to this participant.
     Unavailable,
@@ -643,6 +651,12 @@ mod tests {
         me.can_unmute_self = true;
         assert_eq!(self_mute_state(Some(&me), true), SelfMuteState::Muted);
         assert!(!must_force_mute(&me));
+
+        // Someone else's administrator mute says nothing about this button.
+        let mut other = participant(2, "2");
+        other.is_muted_for_all_users = true;
+        other.can_unmute_self = false;
+        assert_eq!(self_mute_state(Some(&other), false), SelfMuteState::Unmuted);
     }
 
     #[test]

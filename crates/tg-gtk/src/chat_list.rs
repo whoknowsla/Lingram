@@ -11,7 +11,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use glib::clone;
 use tg_core::actions::{chat_menu, ChatAction, ChatContext, MenuEntry};
-use tg_core::call::{call_choices, CallMedia, CallOffer};
+use tg_core::call::{call_choices, CallMedia, CallOffer, RunningCall};
 use tg_core::events::{ChatListChangeKind, EventFilter, SemanticEvent};
 use tg_core::localtime::now_unix;
 use tg_core::shortcuts::Keymap;
@@ -78,10 +78,10 @@ impl ChatList {
     }
 
     /// While this application is in a call the submenu offers no call with a
-    /// person, as the conversation header offers none
-    /// (`tg_core::call::call_choices`).
-    pub fn set_call_in_progress(&self, in_progress: bool) {
-        self.controller.call_in_progress.set(in_progress);
+    /// person, as the conversation header offers none, and no video chat the
+    /// keys would refuse as a second call (`tg_core::call::call_choices`).
+    pub fn set_running_call(&self, running: Option<RunningCall>) {
+        self.controller.running_call.set(running);
     }
 
     /// The chat whose row has keyboard focus, if focus is on one.
@@ -121,7 +121,7 @@ struct Controller {
     on_open: RefCell<Option<ChatHandler>>,
     on_modal: RefCell<Option<ModalHandler>>,
     on_call: RefCell<Option<CallHandler>>,
-    call_in_progress: Cell<bool>,
+    running_call: Cell<Option<RunningCall>>,
 }
 
 impl Controller {
@@ -178,7 +178,7 @@ pub fn build(
         on_open: RefCell::new(None),
         on_modal: RefCell::new(None),
         on_call: RefCell::new(None),
-        call_in_progress: Cell::new(false),
+        running_call: Cell::new(None),
     });
 
     list.connect_row_activated(clone!(
@@ -308,7 +308,7 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             chat.can_be_reported,
             chat.is_saved_messages(controller.session.store.my_id()),
         ),
-        calls: call_choices(&offer, controller.call_in_progress.get()),
+        calls: call_choices(&offer, controller.running_call.get()),
     };
     let video_chat_label = match &offer {
         CallOffer::VideoChat(entry) => tg_summary::video_chat_entry_label(entry, now_unix()),

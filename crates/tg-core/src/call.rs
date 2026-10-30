@@ -204,18 +204,25 @@ impl CallChoices {
     }
 }
 
-/// The Call submenu for an offer. A person's call is removed while this
-/// application is in a call, exactly as the header's buttons are; a video
-/// chat's entry stays, because it is also the way back into one.
-pub fn call_choices(offer: &CallOffer, call_in_progress: bool) -> CallChoices {
+/// The Call submenu for an offer, given the call this application is
+/// already in. A person's call is removed while any call runs, exactly as the
+/// header's buttons are. A video chat's entry stays only where
+/// [`call_shortcut`] would act on it rather than answer
+/// [`CallShortcut::Busy`]: the way back into the video chat already joined,
+/// and a scheduled one's entry. Starting or joining another video chat
+/// during a call is refused, so the menu does not offer it.
+pub fn call_choices(offer: &CallOffer, running: Option<RunningCall>) -> CallChoices {
     match offer {
-        CallOffer::Person { .. } if !call_in_progress => CallChoices {
+        CallOffer::Person { .. } if running.is_none() => CallChoices {
             voice: true,
             video: true,
             video_chat: false,
         },
         CallOffer::VideoChat(_) => CallChoices {
-            video_chat: true,
+            video_chat: !matches!(
+                call_shortcut(CallMedia::Voice, Some(offer), running),
+                CallShortcut::Busy(_)
+            ),
             ..CallChoices::default()
         },
         _ => CallChoices::default(),
@@ -347,10 +354,21 @@ impl CameraState {
     /// The engine's answer. Returns whether what the user was last told is
     /// no longer true — an answer that only repeats it (every device push
     /// carries the camera) stays quiet.
+    ///
+    /// With no toggle in flight the request follows the engine, so the next
+    /// toggle starts from what is really happening. With one in flight, an
+    /// answer that still shows the old state is a device push sent before
+    /// the toggle (the engine answers in order) and leaves the request alone:
+    /// otherwise the next push would quietly undo what the user asked for. An
+    /// engine that really kept the old state says so with `ControlFailed`
+    /// first, and [`CameraState::refused`] has already put the request back.
     pub fn applied(&mut self, enabled: bool) -> bool {
         let changed = self.confirmed != enabled;
+        let in_flight = self.requested != self.confirmed;
         self.confirmed = enabled;
-        self.requested = enabled;
+        if !in_flight {
+            self.requested = enabled;
+        }
         changed
     }
 
@@ -492,7 +510,7 @@ mod tests {
         );
         assert_eq!(offer, CallOffer::Person { user_id: THEM });
         assert_eq!(
-            call_choices(&offer, false),
+            call_choices(&offer, None),
             CallChoices {
                 voice: true,
                 video: true,
@@ -500,7 +518,8 @@ mod tests {
             }
         );
         // The header's rule: no second call is offered during one.
-        assert!(!call_choices(&offer, true).any());
+        assert!(!call_choices(&offer, Some(RunningCall::Private)).any());
+        assert!(!call_choices(&offer, Some(RunningCall::VideoChat { group_call_id: 5 })).any());
     }
 
     /// The menu and the keys offer a person exactly when the header does.
@@ -552,7 +571,7 @@ mod tests {
         for (kind, other, refusal) in cases {
             let offer = call_offer(&kind, ME, other, VideoChatEntry::None);
             assert_eq!(offer, CallOffer::Unavailable(refusal), "{kind:?}");
-            assert!(!call_choices(&offer, false).any());
+            assert!(!call_choices(&offer, None).any());
             for media in [CallMedia::Voice, CallMedia::Video] {
                 assert_eq!(
                     call_shortcut(media, Some(&offer), None),
@@ -563,27 +582,64 @@ mod tests {
     }
 
     /// A video chat's entry is also the way back into it, so it stays while
-    /// a call is running.
+    /// that call is running; an entry the keys would refuse as busy does not.
     #[test]
-    fn a_group_offers_its_video_chat_entry_even_during_a_call() {
+    fn a_group_offers_its_video_chat_entry_only_where_it_would_act() {
         let groups = [
             ChatKind::BasicGroup,
             ChatKind::Supergroup { is_channel: false },
             ChatKind::Supergroup { is_channel: true },
         ];
+        let entry_only = CallChoices {
+            voice: false,
+            video: false,
+            video_chat: true,
+        };
+        let this_call = RunningCall::VideoChat { group_call_id: 5 };
+        let other_call = RunningCall::VideoChat { group_call_id: 6 };
         for kind in groups {
             let offer = call_offer(&kind, ME, None, join());
             assert_eq!(offer, CallOffer::VideoChat(join()));
-            for busy in [false, true] {
-                assert_eq!(
-                    call_choices(&offer, busy),
-                    CallChoices {
-                        voice: false,
-                        video: false,
-                        video_chat: true
-                    }
-                );
+            assert_eq!(call_choices(&offer, None), entry_only);
+            // Joining the video chat already running is going back into it.
+            assert_eq!(call_choices(&offer, Some(this_call)), entry_only);
+            // Joining another one is a second call, which is refused.
+            for running in [RunningCall::Private, other_call] {
+                assert!(!call_choices(&offer, Some(running)).any(), "{running:?}");
             }
+            // Return and a scheduled chat's entry never start a second call.
+            for entry in [
+                VideoChatEntry::Return { group_call_id: 5 },
+                VideoChatEntry::Scheduled {
+                    group_call_id: 5,
+                    start_date: 1,
+                    can_start: false,
+                    notification_enabled: false,
+                },
+            ] {
+                let offer = CallOffer::VideoChat(entry);
+                for running in [None, Some(RunningCall::Private), Some(other_call)] {
+                    assert_eq!(call_choices(&offer, running), entry_only);
+                }
+            }
+        }
+    }
+
+    /// The menu offers a group's entry exactly when the keys act on it.
+    #[test]
+    fn the_menu_and_the_keys_agree_on_a_video_chat_during_a_call() {
+        let offer = CallOffer::VideoChat(join());
+        for running in [
+            None,
+            Some(RunningCall::Private),
+            Some(RunningCall::VideoChat { group_call_id: 5 }),
+            Some(RunningCall::VideoChat { group_call_id: 6 }),
+        ] {
+            let acts = !matches!(
+                call_shortcut(CallMedia::Voice, Some(&offer), running),
+                CallShortcut::Busy(_)
+            );
+            assert_eq!(call_choices(&offer, running).video_chat, acts);
         }
     }
 
@@ -726,11 +782,37 @@ mod tests {
 
     #[test]
     fn an_engine_that_kept_the_camera_off_puts_the_request_back() {
+        // The engine reports a description it did not apply as
+        // `ControlFailed` before its read-back.
         let mut camera = CameraState::new(false);
         camera.toggle();
+        camera.refused();
         assert!(!camera.applied(false));
         assert!(!camera.requested());
         // The next toggle asks to turn it on again, not off.
+        assert!(camera.toggle());
+    }
+
+    #[test]
+    fn a_device_push_answered_during_a_toggle_does_not_cancel_it() {
+        let mut camera = CameraState::new(false);
+        assert!(camera.toggle());
+        // A hotplug push sent before the toggle is answered first, with the
+        // camera it carried: still off.
+        assert!(!camera.applied(false));
+        // The next description still asks for the camera.
+        assert!(camera.requested());
+        // The toggle's own answer is the change the user is told about.
+        assert!(camera.applied(true));
+        assert!(camera.requested());
+    }
+
+    #[test]
+    fn with_nothing_in_flight_the_request_follows_the_engine() {
+        let mut camera = CameraState::new(true);
+        // The camera went away on its own.
+        assert!(camera.applied(false));
+        assert!(!camera.requested());
         assert!(camera.toggle());
     }
 

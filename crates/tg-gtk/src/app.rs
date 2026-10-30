@@ -813,13 +813,19 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             let chat_view = Rc::downgrade(&chat_view);
             let chats = Rc::downgrade(&chats);
             move || {
-                let busy = private.upgrade().is_some_and(|c| c.is_busy())
-                    || group.upgrade().is_some_and(|c| c.is_busy());
+                let running = if private.upgrade().is_some_and(|c| c.is_busy()) {
+                    Some(RunningCall::Private)
+                } else {
+                    group
+                        .upgrade()
+                        .and_then(|c| c.active_call_id())
+                        .map(|group_call_id| RunningCall::VideoChat { group_call_id })
+                };
                 if let Some(chat_view) = chat_view.upgrade() {
-                    chat_view.set_call_in_progress(busy);
+                    chat_view.set_call_in_progress(running.is_some());
                 }
                 if let Some(chats) = chats.upgrade() {
-                    chats.set_call_in_progress(busy);
+                    chats.set_running_call(running);
                 }
             }
         });
