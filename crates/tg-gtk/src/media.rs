@@ -727,7 +727,7 @@ fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Wind
             // A popup owns Escape while it is up: this controller captures at
             // the window, so without the check the first Escape out of the
             // speed list would close the whole player instead of the list.
-            if focus_is_inside_popover(&closable) {
+            if crate::focus::focus_is_inside_popover(&closable) {
                 return glib::Propagation::Proceed;
             }
             closable.close();
@@ -1850,21 +1850,6 @@ fn focus_is_within(widget: &impl IsA<gtk::Widget>) -> bool {
         return false;
     };
     focus == *widget || focus.is_ancestor(widget)
-}
-
-/// True when the keyboard is inside a popup rather than the window proper.
-/// A `GtkPopover` is parented to the widget it hangs off, so it is inside
-/// this window's tree and a capture-phase controller here sees its keys
-/// first; Escape in particular belongs to the popup while it is up.
-fn focus_is_inside_popover(window: &gtk::Window) -> bool {
-    let mut node = gtk::prelude::RootExt::focus(window);
-    while let Some(widget) = node {
-        if widget.is::<gtk::Popover>() {
-            return true;
-        }
-        node = widget.parent();
-    }
-    false
 }
 
 /// `Navigation`, not `Info`: holding an arrow key must speak every step. The

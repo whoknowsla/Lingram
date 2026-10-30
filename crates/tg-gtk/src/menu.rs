@@ -142,6 +142,20 @@ fn build_model(
                 }
             }
             MenuLine::Item(item) => {
+                // GIO refuses a name with a dot or a space in it, and the
+                // binding then has no action to give back; a repeated id
+                // would quietly replace the first row's action with the
+                // second's. Either is a caller's mistake, made once in code.
+                if !gio::Action::name_is_valid(&item.id) {
+                    debug_assert!(false, "menu item id {:?} is not an action name", item.id);
+                    tracing::error!(id = %item.id, "menu item skipped: its id is not an action name");
+                    continue;
+                }
+                debug_assert!(
+                    group.lookup_action(&item.id).is_none(),
+                    "menu item id {:?} is used twice in one menu",
+                    item.id
+                );
                 let action = gio::SimpleAction::new(&item.id, None);
                 let id = item.id.clone();
                 let handler = Rc::clone(on_activate);
@@ -176,24 +190,39 @@ fn build_model(
 /// worked closes one level per Escape, and Left from any of a submenu's
 /// items returns to its parent. Captured, so the popover's own Escape (close
 /// everything) never sees a key that has gone back a level.
+///
+/// "Left" is the arrow that points back: in a right-to-left layout GTK opens
+/// a submenu with Left and leaves it with Right, so the two trade places.
 fn wire_submenu_return(popover: &gtk::PopoverMenu) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let menu = popover.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
+        let Some(menu) = menu.upgrade() else {
+            return gtk::glib::Propagation::Proceed;
+        };
         let modifiers = gtk::gdk::ModifierType::CONTROL_MASK
             | gtk::gdk::ModifierType::ALT_MASK
             | gtk::gdk::ModifierType::SHIFT_MASK;
-        let back = matches!(
-            key,
-            gtk::gdk::Key::Left | gtk::gdk::Key::KP_Left | gtk::gdk::Key::Escape
-        ) && !state.intersects(modifiers);
-        match menu.upgrade() {
-            Some(menu) if back && return_from_submenu(&menu) => gtk::glib::Propagation::Stop,
-            _ => gtk::glib::Propagation::Proceed,
+        let back = is_back_key(key, menu.direction()) && !state.intersects(modifiers);
+        if back && return_from_submenu(&menu) {
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
         }
     });
     popover.add_controller(keys);
+}
+
+/// Escape, or the arrow pointing back the way a submenu slid in.
+fn is_back_key(key: gtk::gdk::Key, direction: gtk::TextDirection) -> bool {
+    use gtk::gdk::Key;
+    let back_arrow = if direction == gtk::TextDirection::Rtl {
+        matches!(key, Key::Right | Key::KP_Right)
+    } else {
+        matches!(key, Key::Left | Key::KP_Left)
+    };
+    back_arrow || key == Key::Escape
 }
 
 /// Goes back one level when a submenu is on screen, and says whether one
@@ -225,6 +254,13 @@ fn return_from_submenu(popover: &gtk::PopoverMenu) -> bool {
     let Some(title) = page.first_child() else {
         return false;
     };
+    // `GtkModelButton` is private to GTK, so the title row is reached by its
+    // place in the tree. A GTK that builds the page differently must leave
+    // the key to GTK, not panic in `emit_by_name` on a widget with no
+    // `clicked` to emit.
+    if glib::subclass::signal::SignalId::lookup("clicked", title.type_()).is_none() {
+        return false;
+    }
     title.emit_by_name::<()>("clicked", &[]);
     true
 }
@@ -264,8 +300,6 @@ pub fn keep_focus_in_button_menu(button: &gtk::MenuButton) {
     }
 }
 
-/// True for the two key combinations that mean "open the context menu" —
-/// the Menu (application) key and Shift+F10, matching Windows.
 /// Wires a list's two ways of asking for a context menu.
 ///
 /// The key controller captures, because `gtk::ListBox` binds the menu key at
@@ -305,9 +339,25 @@ pub fn wire_list_context_menu(list: &gtk::ListBox, open: impl Fn(Option<(f64, f6
     list.add_controller(click);
 }
 
+/// True for the two key combinations that mean "open the context menu" —
+/// the Menu (application) key and Shift+F10, matching Windows — and for
+/// nothing else: Ctrl+Shift+F10 or Ctrl+Menu belong to whoever binds them,
+/// and the capturing controller would otherwise swallow them. Caps Lock is
+/// not a modifier here.
 pub fn is_context_menu_key(key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-    matches!(key, gtk::gdk::Key::Menu)
-        || (key == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK))
+    use gtk::gdk::ModifierType;
+    let held = state
+        & (ModifierType::CONTROL_MASK
+            | ModifierType::ALT_MASK
+            | ModifierType::SHIFT_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::HYPER_MASK
+            | ModifierType::META_MASK);
+    match key {
+        gtk::gdk::Key::Menu => held.is_empty(),
+        gtk::gdk::Key::F10 => held == ModifierType::SHIFT_MASK,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -356,10 +406,10 @@ mod tests {
     #[test]
     #[ignore = "requires a display"]
     fn a_menu_keeps_its_scroller_out_of_the_focus_chain() {
-        // `gtk::init` takes the default main context, which is one per
-        // process.
-        let _globals = crate::process_globals::lock();
-        gtk::init().expect("GTK display");
+        crate::process_globals::with_gtk(a_menu_keeps_its_scroller_out_of_the_focus_chain_on_gtk);
+    }
+
+    fn a_menu_keeps_its_scroller_out_of_the_focus_chain_on_gtk() {
         let window = gtk::Window::new();
         let list = gtk::ListBox::new();
         let row = gtk::ListBoxRow::new();
@@ -419,8 +469,10 @@ mod tests {
     #[test]
     #[ignore = "requires a display"]
     fn leaving_a_submenu_goes_back_one_level() {
-        let _globals = crate::process_globals::lock();
-        gtk::init().expect("GTK display");
+        crate::process_globals::with_gtk(leaving_a_submenu_goes_back_one_level_on_gtk);
+    }
+
+    fn leaving_a_submenu_goes_back_one_level_on_gtk() {
         let window = gtk::Window::new();
         let list = gtk::ListBox::new();
         let row = gtk::ListBoxRow::new();
@@ -480,5 +532,38 @@ mod tests {
         assert!(focused().starts_with("Call"), "{}", focused());
         assert!(popover.is_visible(), "going back must not close the menu");
         popover.popdown();
+    }
+
+    #[test]
+    fn only_menu_and_shift_f10_open_a_context_menu() {
+        use gtk::gdk::{Key, ModifierType};
+        let none = ModifierType::empty();
+        assert!(is_context_menu_key(Key::Menu, none));
+        assert!(is_context_menu_key(Key::F10, ModifierType::SHIFT_MASK));
+        // Caps Lock is a state, not a modifier.
+        assert!(is_context_menu_key(Key::Menu, ModifierType::LOCK_MASK));
+        assert!(!is_context_menu_key(Key::F10, none));
+        assert!(!is_context_menu_key(
+            Key::F10,
+            ModifierType::SHIFT_MASK | ModifierType::CONTROL_MASK
+        ));
+        assert!(!is_context_menu_key(
+            Key::F10,
+            ModifierType::SHIFT_MASK | ModifierType::ALT_MASK
+        ));
+        assert!(!is_context_menu_key(Key::Menu, ModifierType::CONTROL_MASK));
+        assert!(!is_context_menu_key(Key::Menu, ModifierType::SHIFT_MASK));
+    }
+
+    #[test]
+    fn the_back_arrow_follows_the_text_direction() {
+        use gtk::gdk::Key;
+        use gtk::TextDirection;
+        assert!(is_back_key(Key::Left, TextDirection::Ltr));
+        assert!(!is_back_key(Key::Right, TextDirection::Ltr));
+        assert!(is_back_key(Key::Right, TextDirection::Rtl));
+        assert!(!is_back_key(Key::Left, TextDirection::Rtl));
+        assert!(is_back_key(Key::Escape, TextDirection::Rtl));
+        assert!(is_back_key(Key::KP_Left, TextDirection::Ltr));
     }
 }

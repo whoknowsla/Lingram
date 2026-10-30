@@ -98,8 +98,16 @@ pub enum SemanticEvent {
     /// re-read it from `Store`; a removed key intentionally has no value.
     NotificationChanged { key: NotificationKey, removed: bool },
     /// TDLib replaced the active-notification snapshot during startup or
-    /// reconnect. Consumers suppress the replay and withdraw only these ids.
-    NotificationsSynchronized { removed: Vec<NotificationKey> },
+    /// reconnect. Consumers suppress the replay and withdraw only `removed`.
+    ///
+    /// `active` is the snapshot itself, as the reducer wrote it. A consumer
+    /// re-reading the store instead would find notifications added after the
+    /// snapshot as well — their own `NotificationChanged` still queued behind
+    /// this event — and suppress them as replay.
+    NotificationsSynchronized {
+        removed: Vec<NotificationKey>,
+        active: Vec<NotificationKey>,
+    },
     /// A forum topic of this chat was created, renamed, closed, pinned, read
     /// or removed. Ids only, like every other event here: the topic list
     /// re-reads the store.
@@ -368,6 +376,7 @@ mod tests {
         hub.publish(SemanticEvent::CallUpdated { call_id: 3 });
         hub.publish(SemanticEvent::NotificationsSynchronized {
             removed: vec![NotificationKey { group_id: 1, id: 2 }],
+            active: vec![NotificationKey { group_id: 1, id: 3 }],
         });
 
         assert!(matches!(

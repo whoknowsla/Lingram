@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use adw::prelude::{AlertDialogExt as _, AlertDialogExtManual as _};
 use glib::clone;
 use gtk::prelude::*;
 use qrcode::{Color, QrCode};
@@ -41,6 +42,15 @@ struct Page {
     root: gtk::Box,
     heading: gtk::Label,
     error: gtk::Label,
+}
+
+/// Whether an answer that has just arrived still belongs where it was asked:
+/// TDLib still at the password step, and the user still on `page`.
+fn still_on(session: &Session, stack: &gtk::Stack, page: &str) -> bool {
+    matches!(
+        *session.auth_state().borrow(),
+        AuthState::WaitPassword { .. }
+    ) && stack.visible_child_name().as_deref() == Some(page)
 }
 
 fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page, gtk::Button) {
@@ -88,6 +98,25 @@ fn report_error(error: &TdError, error_label: &gtk::Label, announcer: &Announcer
     let text = describe_auth_error(error);
     error_label.set_label(&text);
     announcer.announce(Class::Urgent, &text);
+}
+
+/// Asks before a recovery with no new password, which TDLib takes as turning
+/// two-step verification off (`recoverAuthenticationPassword`, "may be empty
+/// to remove the password"). The field says so, but an Enter in the hint
+/// field is one key away from it; Cancel is the default.
+async fn confirm_password_removal(parent: &impl IsA<gtk::Widget>) -> bool {
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("auth-remove-password-question")),
+        Some(&t!("auth-remove-password-body")),
+    );
+    dialog.add_responses(&[
+        ("cancel", t!("common-cancel").as_str()),
+        ("remove", t!("auth-remove-password").as_str()),
+    ]);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    dialog.choose_future(Some(parent)).await == "remove"
 }
 
 /// `set_aside` starts this account over with an empty database, keeping the
@@ -391,7 +420,9 @@ pub fn build(
     // -- Submit wiring ----------------------------------------------------
     // Each submit disables the input, sends, and either re-enables with an
     // inline+announced error (focus preserved) or lets the next auth state
-    // switch the page.
+    // switch the page. A disabled input is a request in flight: the page's
+    // button stays pressable, and pressing it again must not send the same
+    // request twice.
     qr_choice_button.connect_clicked(clone!(
         #[strong]
         session,
@@ -443,6 +474,9 @@ pub fn build(
         #[strong]
         editing_number,
         move || {
+            if !phone_entry.is_sensitive() {
+                return;
+            }
             let text = phone_entry.text().trim().to_owned();
             if text.is_empty() {
                 return;
@@ -492,6 +526,9 @@ pub fn build(
         #[strong(rename_to = code_error)]
         code_page.error,
         move || {
+            if !code_entry.is_sensitive() {
+                return;
+            }
             let text = Zeroizing::new(code_entry.text().trim().to_owned());
             if text.is_empty() {
                 return;
@@ -562,6 +599,9 @@ pub fn build(
         #[strong(rename_to = error_label)]
         email_page.error,
         move || {
+            if !email_entry.is_sensitive() {
+                return;
+            }
             let text = email_entry.text().trim().to_owned();
             if text.is_empty() {
                 return;
@@ -604,6 +644,9 @@ pub fn build(
         #[strong(rename_to = error_label)]
         email_code_page.error,
         move || {
+            if !email_code_entry.is_sensitive() {
+                return;
+            }
             let text = Zeroizing::new(email_code_entry.text().trim().to_owned());
             if text.is_empty() {
                 return;
@@ -671,6 +714,9 @@ pub fn build(
         #[strong(rename_to = password_error)]
         password_page.error,
         move || {
+            if !password_entry.is_sensitive() {
+                return;
+            }
             let text = Zeroizing::new(password_entry.text().to_string());
             if text.is_empty() {
                 return;
@@ -735,9 +781,18 @@ pub fn build(
                 match result {
                     Ok(()) => {
                         error_label.set_label("");
+                        // The answer can come after the user has moved on —
+                        // to the phone page to change the number — or TDLib
+                        // has; the recovery page is only for the password
+                        // step it was asked from.
+                        if !still_on(&session, &stack, "password") {
+                            return;
+                        }
                         recovery_step.set(1);
                         stack.set_visible_child_name("recovery-code");
-                        entry.grab_focus();
+                        if stack.is_mapped() {
+                            entry.grab_focus();
+                        }
                     }
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
@@ -766,6 +821,9 @@ pub fn build(
         #[strong(rename_to = error_label)]
         recovery_code_page.error,
         move || {
+            if !recovery_code_entry.is_sensitive() {
+                return;
+            }
             let code = Zeroizing::new(recovery_code_entry.text().trim().to_owned());
             if code.is_empty() {
                 return;
@@ -787,10 +845,15 @@ pub fn build(
                     Ok(()) => {
                         error_label.set_label("");
                         entry.set_text("");
+                        if !still_on(&session, &stack, "recovery-code") {
+                            return;
+                        }
                         *recovery_code.borrow_mut() = retained;
                         recovery_step.set(2);
                         stack.set_visible_child_name("reset-password");
-                        new_password_entry.grab_focus();
+                        if stack.is_mapped() {
+                            new_password_entry.grab_focus();
+                        }
                     }
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
@@ -855,6 +918,9 @@ pub fn build(
         #[strong(rename_to = error_label)]
         reset_page.error,
         move || {
+            if !new_password_entry.is_sensitive() {
+                return;
+            }
             let code = Zeroizing::new(recovery_code.borrow().to_string());
             if code.is_empty() {
                 return;
@@ -869,6 +935,12 @@ pub fn build(
             let hint_entry = new_hint_entry.clone();
             let error_label = error_label.clone();
             glib::spawn_future_local(async move {
+                if password.is_empty() && !confirm_password_removal(&password_entry).await {
+                    password_entry.set_sensitive(true);
+                    hint_entry.set_sensitive(true);
+                    password_entry.grab_focus();
+                    return;
+                }
                 let result = session.recover_password(code, password, &hint).await;
                 password_entry.set_sensitive(true);
                 hint_entry.set_sensitive(true);
@@ -909,18 +981,29 @@ pub fn build(
         #[strong(rename_to = reg_error)]
         reg_page.error,
         move || {
+            if !first_entry.is_sensitive() {
+                return;
+            }
             let first = first_entry.text().trim().to_owned();
             let last = last_entry.text().trim().to_owned();
             if first.is_empty() {
                 first_entry.grab_focus();
                 return;
             }
+            first_entry.set_sensitive(false);
+            last_entry.set_sensitive(false);
             let session = session.clone();
             let error_label = reg_error.clone();
             let announcer = announcer.clone();
+            let first_entry = first_entry.clone();
+            let last_entry = last_entry.clone();
             glib::spawn_future_local(async move {
-                if let Err(e) = session.register(&first, &last).await {
+                let result = session.register(&first, &last).await;
+                first_entry.set_sensitive(true);
+                last_entry.set_sensitive(true);
+                if let Err(e) = result {
                     report_error(&e, &error_label, &announcer);
+                    first_entry.grab_focus();
                 }
             });
         }
@@ -991,6 +1074,14 @@ pub fn build(
     let phone_entry_for_route = phone_entry.clone();
     let route: Rc<dyn Fn(&AuthState)> = Rc::new(move |state| {
         keep_button_for_route.set_visible(false);
+        // Password recovery belongs to the password step it was started
+        // from. Anything else — signed in, or back at the phone number for
+        // another account — ends it, or the next password step would open on
+        // a recovery code page for a recovery nobody asked for.
+        if !matches!(state, AuthState::WaitPassword { .. }) {
+            recovery_step.set(0);
+            *recovery_code.borrow_mut() = Zeroizing::new(String::new());
+        }
         if state.can_change_phone_number() {
             // The number this sign-in is for, so a typo is heard before the
             // code is waited for: TDLib's copy where it gives one, otherwise
@@ -1125,10 +1216,7 @@ pub fn build(
                 wait_label_watch.set_label(&t!("auth-connecting"));
                 stack_for_watch.set_visible_child_name("wait");
             }
-            AuthState::Ready => {
-                recovery_step.set(0);
-                *recovery_code.borrow_mut() = Zeroizing::new(String::new());
-            }
+            AuthState::Ready => {}
         }
     });
     {

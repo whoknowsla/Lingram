@@ -686,8 +686,10 @@ impl Reducer {
             .filter(|key| !current.contains(key))
             .collect();
         self.writer.finish_notification_sync();
-        self.hub
-            .publish(SemanticEvent::NotificationsSynchronized { removed });
+        self.hub.publish(SemanticEvent::NotificationsSynchronized {
+            removed,
+            active: current.into_iter().collect(),
+        });
     }
 
     fn apply_notification_group(&self, update: &Value) {

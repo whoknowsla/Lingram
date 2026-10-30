@@ -5,14 +5,25 @@
 //! key. Changing a preference writes it to disk and notifies the listeners, so
 //! settings take effect immediately instead of at the next start.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use tg_core::settings::AppSettings;
 use tg_core::shortcuts::Keymap;
 
 type Listener = Rc<dyn Fn(&AppSettings)>;
+
+/// Names a listener registered with [`Prefs::connect_changed_until`], for
+/// [`Prefs::disconnect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerId(u64);
+
+/// How long [`Prefs::record`] waits for the next step of a held key before it
+/// writes. Long enough to cover key repeat, short enough that a quit soon
+/// after is still caught by [`Prefs::flush`] rather than racing it.
+const RECORD_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct Prefs {
@@ -20,17 +31,37 @@ pub struct Prefs {
 }
 
 struct Inner {
-    dir: PathBuf,
+    /// Where the settings file lives; `None` for preferences held only in
+    /// memory, which are never written anywhere.
+    dir: Option<PathBuf>,
     settings: RefCell<AppSettings>,
     /// The shortcuts in force, rebuilt only when the user changes one: every
     /// key handler asks for it on every key press.
     keymap: RefCell<Rc<Keymap>>,
-    listeners: RefCell<Vec<Listener>>,
+    listeners: RefCell<Vec<(ListenerId, Listener)>>,
+    next_listener: Cell<u64>,
+    /// Counts notifications, so one that a listener starts from inside
+    /// another can stop the outer one going on with older values.
+    generation: Cell<u64>,
+    /// A [`Prefs::record`]ed change that is not on disk yet: the timer that
+    /// will write it.
+    pending_save: RefCell<Option<glib::SourceId>>,
 }
 
 impl Prefs {
     pub fn load(dir: PathBuf) -> Prefs {
         let settings = AppSettings::load(&dir);
+        Prefs::with(Some(dir), settings)
+    }
+
+    /// Defaults that live and die with this value and never touch the disk —
+    /// for the accessibility fixture, which must start from the same
+    /// preferences on every run and must not leave any behind.
+    pub fn in_memory() -> Prefs {
+        Prefs::with(None, AppSettings::default())
+    }
+
+    fn with(dir: Option<PathBuf>, settings: AppSettings) -> Prefs {
         let keymap = Rc::new(Keymap::new(&settings.shortcuts));
         Prefs {
             inner: Rc::new(Inner {
@@ -38,13 +69,21 @@ impl Prefs {
                 settings: RefCell::new(settings),
                 keymap: RefCell::new(keymap),
                 listeners: RefCell::new(Vec::new()),
+                next_listener: Cell::new(0),
+                generation: Cell::new(0),
+                pending_save: RefCell::new(None),
             }),
         }
     }
 
     /// Where these preferences are stored, for Settings > About to say.
+    /// Empty for preferences held only in memory.
     pub fn file(&self) -> PathBuf {
-        AppSettings::path(&self.inner.dir)
+        self.inner
+            .dir
+            .as_deref()
+            .map(AppSettings::path)
+            .unwrap_or_default()
     }
 
     pub fn get(&self) -> AppSettings {
@@ -61,14 +100,17 @@ impl Prefs {
 
     /// Applies an edit, persists it, and notifies listeners — but only when
     /// something actually changed, so a listener cannot loop through a write.
+    ///
+    /// `edit` works on a copy, so it may read these preferences; it must not
+    /// change them through another call, which its own result would undo.
     pub fn update(&self, edit: impl FnOnce(&mut AppSettings)) {
-        let (updated, saved) = self.apply(edit);
-        if let Err(e) = saved {
+        let Some(updated) = self.edit(edit) else {
+            return;
+        };
+        if let Err(e) = self.save() {
             tracing::warn!(error = %e, "could not save settings");
         }
-        if let Some(updated) = updated {
-            self.notify(&updated);
-        }
+        self.notify(&updated);
     }
 
     /// [`Prefs::update`] for a preference whose whole effect is what is
@@ -81,27 +123,15 @@ impl Prefs {
     /// all, and the user was told it was not kept.
     pub fn update_and_save(&self, edit: impl FnOnce(&mut AppSettings)) -> std::io::Result<()> {
         let before = self.get();
-        let (updated, saved) = self.apply(edit);
-        if saved.is_err() {
-            let mut settings = self.inner.settings.borrow_mut();
-            if settings.shortcuts != before.shortcuts {
-                *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&before.shortcuts));
-            }
-            *settings = before;
-            return saved;
+        let Some(updated) = self.edit(edit) else {
+            return Ok(());
+        };
+        if let Err(error) = self.save() {
+            self.replace(before);
+            return Err(error);
         }
-        if let Some(updated) = updated {
-            self.notify(&updated);
-        }
-        saved
-    }
-
-    fn notify(&self, updated: &AppSettings) {
-        // Clone the list before calling out: a listener may add another.
-        let listeners = self.inner.listeners.borrow().clone();
-        for listener in listeners {
-            listener(updated);
-        }
+        self.notify(&updated);
+        Ok(())
     }
 
     /// Persists an edit without notifying anyone.
@@ -113,40 +143,155 @@ impl Prefs {
     /// the colour scheme, rewriting an accessible description — and none of
     /// them reads the volume. Broadcasting would restyle the window on every
     /// five per cent while the user is listening to something.
+    ///
+    /// The value is in force at once, for the next [`Prefs::get`]; the write
+    /// waits until the key has been still for [`RECORD_DELAY`], because a
+    /// synchronous, `fsync`ed save on the main thread for every key repeat is
+    /// a stutter on a slow disk. [`Prefs::flush`] writes a waiting one at once.
     pub fn record(&self, edit: impl FnOnce(&mut AppSettings)) {
-        if let (_, Err(e)) = self.apply(edit) {
+        if self.edit(edit).is_none() || self.inner.pending_save.borrow().is_some() {
+            return;
+        }
+        let inner: Weak<Inner> = Rc::downgrade(&self.inner);
+        let timer = glib::timeout_add_local_once(RECORD_DELAY, move || {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            inner.pending_save.borrow_mut().take();
+            if let Err(e) = inner.save() {
+                tracing::warn!(error = %e, "could not save settings");
+            }
+        });
+        *self.inner.pending_save.borrow_mut() = Some(timer);
+    }
+
+    /// Writes a [`Prefs::record`]ed change that is still waiting, now — for
+    /// the application's shutdown, after which no timer runs.
+    pub fn flush(&self) {
+        let Some(timer) = self.inner.pending_save.borrow_mut().take() else {
+            return;
+        };
+        timer.remove();
+        if let Err(e) = self.inner.save() {
             tracing::warn!(error = %e, "could not save settings");
         }
     }
 
-    /// Edits and saves, returning the new settings when something changed,
-    /// and whether they were saved.
-    fn apply(
-        &self,
-        edit: impl FnOnce(&mut AppSettings),
-    ) -> (Option<AppSettings>, std::io::Result<()>) {
-        let updated = {
-            let mut settings = self.inner.settings.borrow_mut();
-            let before = settings.clone();
-            edit(&mut settings);
-            if *settings == before {
-                return (None, Ok(()));
+    /// Runs `edit` on a copy and, when it changed something, puts the copy in
+    /// force. Answers the new settings, or `None` when nothing changed.
+    ///
+    /// No borrow is held while `edit` runs, so an edit that reads these
+    /// preferences reads them rather than panicking on a `RefCell`.
+    fn edit(&self, edit: impl FnOnce(&mut AppSettings)) -> Option<AppSettings> {
+        let before = self.get();
+        let mut edited = before.clone();
+        edit(&mut edited);
+        debug_assert!(
+            self.get() == before,
+            "a preference edit changed the preferences it was editing"
+        );
+        if edited == before {
+            return None;
+        }
+        self.replace(edited.clone());
+        Some(edited)
+    }
+
+    /// Puts `settings` in force, rebuilding the keymap when the shortcuts
+    /// differ.
+    fn replace(&self, settings: AppSettings) {
+        let mut current = self.inner.settings.borrow_mut();
+        if current.shortcuts != settings.shortcuts {
+            *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&settings.shortcuts));
+        }
+        *current = settings;
+    }
+
+    /// Writes everything in force, a waiting [`Prefs::record`]ed change
+    /// included — so its timer has nothing left to do.
+    fn save(&self) -> std::io::Result<()> {
+        if let Some(timer) = self.inner.pending_save.borrow_mut().take() {
+            timer.remove();
+        }
+        self.inner.save()
+    }
+
+    fn notify(&self, updated: &AppSettings) {
+        let generation = self.inner.generation.get() + 1;
+        self.inner.generation.set(generation);
+        // Clone the list before calling out: a listener may add another.
+        let listeners = self.inner.listeners.borrow().clone();
+        for (id, listener) in listeners {
+            // A listener that changed a preference itself has started a newer
+            // notification, which has already given every listener the newer
+            // values; the rest of this one would hand them older ones.
+            if self.inner.generation.get() != generation {
+                return;
             }
-            if settings.shortcuts != before.shortcuts {
-                *self.inner.keymap.borrow_mut() = Rc::new(Keymap::new(&settings.shortcuts));
+            // One an earlier listener disconnected is gone already.
+            if !self
+                .inner
+                .listeners
+                .borrow()
+                .iter()
+                .any(|(live, _)| *live == id)
+            {
+                continue;
             }
-            settings.clone()
-        };
-        let saved = updated.save(&self.inner.dir);
-        (Some(updated), saved)
+            listener(updated);
+        }
     }
 
     /// Registers a listener and runs it once with the current values, so
     /// callers have a single code path for "apply this preference".
+    ///
+    /// The listener lives as long as the preferences do — the whole process —
+    /// so it holds what it updates weakly, or uses
+    /// [`Prefs::connect_changed_until`].
     pub fn connect_changed(&self, listener: impl Fn(&AppSettings) + 'static) {
+        self.connect_changed_until(listener);
+    }
+
+    /// [`Prefs::connect_changed`] for a listener that has to stop before the
+    /// preferences do: one that drives a surface which can be thrown away,
+    /// and must not go on acting on it afterwards.
+    pub fn connect_changed_until(&self, listener: impl Fn(&AppSettings) + 'static) -> ListenerId {
         let listener: Listener = Rc::new(listener);
         listener(&self.get());
-        self.inner.listeners.borrow_mut().push(listener);
+        let id = ListenerId(self.inner.next_listener.get());
+        self.inner.next_listener.set(id.0 + 1);
+        self.inner.listeners.borrow_mut().push((id, listener));
+        id
+    }
+
+    /// Stops a listener; it is not called again, not even by a notification
+    /// already under way.
+    pub fn disconnect(&self, id: ListenerId) {
+        self.inner
+            .listeners
+            .borrow_mut()
+            .retain(|(listener, _)| *listener != id);
+    }
+}
+
+impl Inner {
+    fn save(&self) -> std::io::Result<()> {
+        match &self.dir {
+            Some(dir) => self.settings.borrow().save(dir),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Inner {
+    /// The last chance for a [`Prefs::record`]ed change nobody flushed.
+    fn drop(&mut self) {
+        if let Some(timer) = self.pending_save.get_mut().take() {
+            timer.remove();
+            if let Err(e) = self.save() {
+                tracing::warn!(error = %e, "could not save settings");
+            }
+        }
     }
 }
 
@@ -177,5 +322,76 @@ mod tests {
         assert_eq!(*heard.borrow(), [None]);
 
         std::fs::remove_file(&blocker).ok();
+    }
+
+    /// The first listener turns split view back off whenever it is turned
+    /// on. The listener after it must end on what is actually in force, not
+    /// on the value the outer notification started with.
+    #[test]
+    fn a_listener_that_changes_a_preference_leaves_nobody_on_old_values() {
+        let prefs = Prefs::in_memory();
+        let first_seen = Rc::new(Cell::new(None));
+        let second_seen = Rc::new(Cell::new(None));
+        {
+            let prefs_for_listener = prefs.clone();
+            let first_seen = Rc::clone(&first_seen);
+            prefs.connect_changed(move |settings| {
+                first_seen.set(Some(settings.split_view));
+                if settings.split_view {
+                    prefs_for_listener.update(|settings| settings.split_view = false);
+                }
+            });
+        }
+        {
+            let second_seen = Rc::clone(&second_seen);
+            prefs.connect_changed(move |settings| second_seen.set(Some(settings.split_view)));
+        }
+
+        prefs.update(|settings| settings.split_view = true);
+
+        assert!(!prefs.get().split_view);
+        assert_eq!(first_seen.get(), Some(false));
+        assert_eq!(second_seen.get(), Some(false));
+    }
+
+    /// An edit that reads the preferences it is editing must not panic on a
+    /// borrow that `update` is still holding.
+    #[test]
+    fn an_edit_may_read_the_preferences() {
+        let prefs = Prefs::in_memory();
+        let reader = prefs.clone();
+        prefs.update(|settings| settings.split_view = !reader.get().split_view);
+        assert!(prefs.get().split_view);
+    }
+
+    /// A disconnected listener hears nothing more, the rest still do.
+    #[test]
+    fn a_disconnected_listener_hears_no_more() {
+        let prefs = Prefs::in_memory();
+        let gone = Rc::new(Cell::new(0));
+        let kept = Rc::new(Cell::new(0));
+        let id = prefs.connect_changed_until({
+            let gone = Rc::clone(&gone);
+            move |_| gone.set(gone.get() + 1)
+        });
+        prefs.connect_changed({
+            let kept = Rc::clone(&kept);
+            move |_| kept.set(kept.get() + 1)
+        });
+        prefs.disconnect(id);
+        prefs.update(|settings| settings.split_view = true);
+        assert_eq!((gone.get(), kept.get()), (1, 2));
+    }
+
+    /// Preferences held in memory are in force like any others and leave no
+    /// file behind.
+    #[test]
+    fn in_memory_preferences_are_never_written() {
+        let prefs = Prefs::in_memory();
+        assert_eq!(prefs.file(), PathBuf::new());
+        assert!(prefs
+            .update_and_save(|settings| settings.split_view = true)
+            .is_ok());
+        assert!(prefs.get().split_view);
     }
 }

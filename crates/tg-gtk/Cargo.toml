@@ -3,6 +3,9 @@ name = "tg-gtk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# An application, not a library: its build script lives outside the crate and
+# its workspace dependencies carry no versions, so it cannot be packaged.
+publish = false
 build = "../../build-support/dev-rpath.rs"
 
 [[bin]]
@@ -20,6 +23,9 @@ glib = "0.22"
 # GtkMediaFile exposes; GTK already runs on GStreamer, so this is the same
 # stack rather than a second one.
 gstreamer = { version = "0.25", features = ["v1_20"] }
+# Not for voice messages: `Discoverer` finds missing decoder plugins before a
+# video or song falls back to GtkMediaFile (`media.rs`, `probe_gstreamer`), and
+# `MissingPluginMessage` names them structurally (`voice.rs`).
 gstreamer-pbutils = { version = "0.25", features = ["v1_20"] }
 tokio.workspace = true
 tracing.workspace = true

@@ -1,12 +1,13 @@
 //! Announcer: the single gateway for screen-reader announcements
 //! (`rust-architecture.md` "Accessibility as architecture"). Implements the
 //! politeness + anti-chattiness policy matrix from
-//! `accessibility-observations.md §6`: every class has a coalescing window
-//! and a rate limit; duplicates within the window are dropped.
+//! `accessibility-observations.md §6`: every class has a window inside which
+//! it is paced — repeats dropped, a count throttled, a burst of messages or a
+//! flapping connection held and said once when the window ends.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
@@ -17,11 +18,20 @@ use crate::prefs::Prefs;
 /// Announcement class → minimum interval between announcements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
-    /// Connection transitions: 10 s hysteresis.
+    /// Connection transitions: 10 s hysteresis. A transition inside the
+    /// window is held, the latest replacing any earlier one, and said when it
+    /// ends unless the connection is back where it was last said to be — so
+    /// a quick "Disconnected", "Connected" flap is corrected, not left
+    /// standing.
     Connection,
-    /// "N new messages below" while reading history: ≥ 5 s.
+    /// "N new messages below" while reading history: throttled, ≥ 5 s apart.
+    /// The count only grows, so the next one says everything the dropped
+    /// ones would have.
     NewBelow,
-    /// Incoming message in the open chat at bottom: coalesced 2 s.
+    /// Incoming message in the open chat at bottom: coalesced 2 s. The first
+    /// is said at once; the ones that follow inside the window are held and
+    /// said together when it ends — separate announcements in a burst cut
+    /// each other off, and none of them is dropped.
     Incoming,
     /// Send failure / message deleted: assertive, immediate.
     Urgent,
@@ -46,7 +56,32 @@ pub enum Class {
     Navigation,
 }
 
+/// What a class does with an announcement that arrives inside its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    /// Said anyway.
+    Immediate,
+    /// Dropped when it repeats the last one word for word, said otherwise.
+    Dedupe,
+    /// Dropped.
+    Throttle,
+    /// Held for the end of the window, replacing anything held before it.
+    HoldLatest,
+    /// Held for the end of the window, after anything held before it.
+    HoldAll,
+}
+
 impl Class {
+    fn pacing(self) -> Pacing {
+        match self {
+            Class::Urgent | Class::Navigation => Pacing::Immediate,
+            Class::Info | Class::Chatter => Pacing::Dedupe,
+            Class::NewBelow => Pacing::Throttle,
+            Class::Connection => Pacing::HoldLatest,
+            Class::Incoming => Pacing::HoldAll,
+        }
+    }
+
     fn min_interval(self) -> Duration {
         match self {
             Class::Connection => Duration::from_secs(10),
@@ -88,7 +123,10 @@ fn tier(verbosity: Verbosity) -> u8 {
 }
 
 struct State {
+    /// When each class last spoke, and what it said.
     last: HashMap<Class, (Instant, String)>,
+    /// What a class's window is holding back, and the timer that says it.
+    held: HashMap<Class, (String, glib::SourceId)>,
 }
 
 /// Cheap to clone; announce through any realized widget.
@@ -96,11 +134,32 @@ struct State {
 pub struct Announcer {
     widget: gtk::Widget,
     /// Other toplevels this application puts on screen — split view's
-    /// conversation window. Shared by every clone, because which one is
-    /// active is a fact about the application, not about one announcer.
-    roots: Rc<RefCell<Vec<gtk::Widget>>>,
+    /// conversation window, a call window. Shared by every clone, because
+    /// which one is active is a fact about the application, not about one
+    /// announcer. Held weakly: being able to speak from a window is no reason
+    /// for it to stay alive.
+    roots: Rc<RefCell<Vec<glib::WeakRef<gtk::Widget>>>>,
     state: Rc<RefCell<State>>,
     verbosity: Rc<Cell<Verbosity>>,
+}
+
+/// An [`Announcer`] a timer can hold without keeping the window alive.
+struct WeakAnnouncer {
+    widget: glib::WeakRef<gtk::Widget>,
+    roots: Weak<RefCell<Vec<glib::WeakRef<gtk::Widget>>>>,
+    state: Weak<RefCell<State>>,
+    verbosity: Weak<Cell<Verbosity>>,
+}
+
+impl WeakAnnouncer {
+    fn upgrade(&self) -> Option<Announcer> {
+        Some(Announcer {
+            widget: self.widget.upgrade()?,
+            roots: self.roots.upgrade()?,
+            state: self.state.upgrade()?,
+            verbosity: self.verbosity.upgrade()?,
+        })
+    }
 }
 
 impl Announcer {
@@ -110,8 +169,18 @@ impl Announcer {
             roots: Rc::new(RefCell::new(Vec::new())),
             state: Rc::new(RefCell::new(State {
                 last: HashMap::new(),
+                held: HashMap::new(),
             })),
             verbosity: Rc::new(Cell::new(Verbosity::default())),
+        }
+    }
+
+    fn downgrade(&self) -> WeakAnnouncer {
+        WeakAnnouncer {
+            widget: self.widget.downgrade(),
+            roots: Rc::downgrade(&self.roots),
+            state: Rc::downgrade(&self.state),
+            verbosity: Rc::downgrade(&self.verbosity),
         }
     }
 
@@ -124,27 +193,33 @@ impl Announcer {
     /// window is an announcement in the wrong window.
     pub fn add_root(&self, widget: &impl IsA<gtk::Widget>) {
         let widget: gtk::Widget = widget.clone().upcast();
-        self.roots.borrow_mut().push(widget.clone());
+        self.roots.borrow_mut().push(widget.downgrade());
         // A call window is built and destroyed once per call; without this the
         // list would grow one dead entry per call for the life of the process.
-        let roots = Rc::clone(&self.roots);
+        let roots = Rc::downgrade(&self.roots);
         widget.connect_destroy(move |widget| {
-            roots.borrow_mut().retain(|root| root != widget);
+            if let Some(roots) = roots.upgrade() {
+                roots
+                    .borrow_mut()
+                    .retain(|root| root.upgrade().is_some_and(|root| root != *widget));
+            }
         });
     }
 
     /// The node to emit from: the active extra toplevel, or the shell window
-    /// it was built with.
+    /// it was built with. Roots that have gone are let go of here, so one
+    /// that was hidden for good rather than destroyed does not linger.
     fn target(&self) -> gtk::Widget {
-        self.roots
-            .borrow()
+        let mut roots = self.roots.borrow_mut();
+        roots.retain(|root| root.upgrade().is_some());
+        roots
             .iter()
+            .filter_map(glib::WeakRef::upgrade)
             .find(|root| {
                 root.root()
                     .and_downcast::<gtk::Window>()
                     .is_some_and(|window| window.is_active())
             })
-            .cloned()
             .unwrap_or_else(|| self.widget.clone())
     }
 
@@ -154,27 +229,107 @@ impl Announcer {
         prefs.connect_changed(move |settings| verbosity.set(settings.verbosity));
     }
 
-    /// Announces unless the verbosity tier, the class's rate limit, or the
-    /// duplicate filter applies.
+    /// Announces unless the verbosity tier or the class's pacing applies;
+    /// a class that holds what arrives inside its window says it when the
+    /// window ends.
     pub fn announce(&self, class: Class, message: &str) {
-        if tier(class.min_verbosity()) > tier(self.verbosity.get()) {
+        if !self.speaks(class) {
             return;
         }
         let now = Instant::now();
-        {
+        let message = {
             let mut state = self.state.borrow_mut();
-            if let Some((at, text)) = state.last.get(&class) {
-                let repeat = text == message;
-                if now.duration_since(*at) < class.min_interval() && repeat {
-                    return;
-                }
-                if class == Class::Connection && now.duration_since(*at) < class.min_interval() {
-                    // Hysteresis applies even to different transition texts.
+            // Time left in the window the class's last announcement opened.
+            let inside = state.last.get(&class).and_then(|(at, text)| {
+                let left = class.min_interval().checked_sub(now.duration_since(*at))?;
+                (!left.is_zero()).then(|| (left, text == message))
+            });
+            match (class.pacing(), inside) {
+                (_, None) | (Pacing::Immediate, _) | (Pacing::Dedupe, Some((_, false))) => {}
+                (Pacing::Dedupe | Pacing::Throttle, Some(_)) => return,
+                (Pacing::HoldLatest | Pacing::HoldAll, Some((left, _))) => {
+                    self.hold(&mut state, class, message, left);
                     return;
                 }
             }
-            state.last.insert(class, (now, message.to_owned()));
+            // A window can end before its timer has had the main loop. What it
+            // held goes out with this one: a newer connection state replaces
+            // the older, messages are all still owed.
+            let message = match state.held.remove(&class) {
+                Some((held, timer)) => {
+                    timer.remove();
+                    if class.pacing() == Pacing::HoldAll {
+                        format!("{held}\n{message}")
+                    } else {
+                        message.to_owned()
+                    }
+                }
+                None => message.to_owned(),
+            };
+            state.last.insert(class, (now, message.clone()));
+            message
+        };
+        self.emit(class, &message);
+    }
+
+    /// Drops whatever a class is holding for the end of its window, unsaid —
+    /// for a change that has made it untrue, or someone else's business.
+    pub fn withdraw(&self, class: Class) {
+        if let Some((_, timer)) = self.state.borrow_mut().held.remove(&class) {
+            timer.remove();
         }
+    }
+
+    fn speaks(&self, class: Class) -> bool {
+        tier(class.min_verbosity()) <= tier(self.verbosity.get())
+    }
+
+    /// Keeps `message` for when the window ends, `left` from now.
+    fn hold(&self, state: &mut State, class: Class, message: &str, left: Duration) {
+        if let Some((held, _)) = state.held.get_mut(&class) {
+            if class.pacing() == Pacing::HoldAll {
+                held.push('\n');
+                held.push_str(message);
+            } else {
+                message.clone_into(held);
+            }
+            return;
+        }
+        let announcer = self.downgrade();
+        let timer = glib::timeout_add_local_once(left, move || {
+            if let Some(announcer) = announcer.upgrade() {
+                announcer.release(class);
+            }
+        });
+        state.held.insert(class, (message.to_owned(), timer));
+    }
+
+    /// The end of a class's window: says what it held, which opens the next
+    /// window.
+    fn release(&self, class: Class) {
+        let said = {
+            let mut state = self.state.borrow_mut();
+            // The timer that called this has fired; its id is spent.
+            let Some((held, _)) = state.held.remove(&class) else {
+                return;
+            };
+            // A connection back where it was last said to be has nothing to
+            // correct.
+            let unchanged = class == Class::Connection
+                && state
+                    .last
+                    .get(&class)
+                    .is_some_and(|(_, last)| *last == held);
+            if unchanged || !self.speaks(class) {
+                return;
+            }
+            state.last.insert(class, (Instant::now(), held.clone()));
+            held
+        };
+        self.emit(class, &said);
+    }
+
+    fn emit(&self, class: Class, message: &str) {
         self.target().announce(message, class.priority());
         // The class and the length, never the text: announcements carry
         // names, previews and message content, and a desktop launch sends

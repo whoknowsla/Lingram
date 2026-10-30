@@ -56,6 +56,12 @@ struct SessionUi {
     /// toplevel: a surface that is discarded or an application that is
     /// stopping has to take it with it, or it outlives its own widgets.
     conversation_window: adw::Window,
+    /// The split-view preference's listener, which moves this surface's
+    /// conversation between hosts. Disconnected when the surface is
+    /// discarded: the preferences outlive every surface, and a discarded one
+    /// must not be reparented into its destroyed window or reopen a chat on
+    /// its closed session.
+    host_listener: crate::prefs::ListenerId,
 }
 
 impl SessionUi {
@@ -90,7 +96,9 @@ struct Shell {
     /// the same realized accessibility tree twice. Only the visible child is
     /// mapped and exposed as the active account.
     content: gtk::Stack,
-    views: RefCell<HashMap<u32, Rc<SessionUi>>>,
+    /// Shared with the shutdown listener, which has to stop every surface's
+    /// calls and flush its draft even when the shell died with its window.
+    views: Rc<RefCell<HashMap<u32, Rc<SessionUi>>>>,
     showing: Cell<Option<u32>>,
     notification_tasks: RefCell<HashMap<u32, glib::JoinHandle<()>>>,
 }
@@ -121,7 +129,7 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
         audio,
         accounts: Rc::clone(accounts),
         content,
-        views: RefCell::new(HashMap::new()),
+        views: Rc::new(RefCell::new(HashMap::new())),
         showing: Cell::new(None),
         notification_tasks: RefCell::new(HashMap::new()),
     });
@@ -213,13 +221,17 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
         // alive, and the shell dies with the window. Do not weaken this one.
         let shell = Rc::clone(&shell);
         window.connect_close_request(move |_| {
-            if let Some(view) = shell.showing.get().and_then(|id| shell.view(id)) {
+            let views: Vec<Rc<SessionUi>> = shell.views.borrow().values().cloned().collect();
+            // Every account's draft, not only the one on screen: a surface in
+            // the background keeps the conversation it was left on, composer
+            // text included.
+            for view in &views {
                 view.chat_view.flush();
             }
             // A split-view conversation window is transient for this one but
             // outlives it on its own; closing the shell has to take it too, or
             // a conversation is left on screen with nothing behind it.
-            for view in shell.views.borrow().values() {
+            for view in &views {
                 view.close_conversation_window();
             }
             shell.accounts.set_online(false);
@@ -227,20 +239,31 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
         });
     }
     {
-        let accounts = Rc::clone(accounts);
-        window.connect_is_active_notify(move |w| accounts.set_online(w.is_active()));
+        let shell = Rc::downgrade(&shell);
+        window.connect_is_active_notify(move |_| {
+            if let Some(shell) = shell.upgrade() {
+                shell.sync_online();
+            }
+        });
     }
 
     // Native media must stop before TDLib, and TDLib must stop before its
     // process-wide C++ destructors. Register the complete order here, where
     // the shell and every per-account call coordinator are both available.
+    //
+    // The surfaces are held here strongly, the shell only weakly. The shell
+    // dies with its window, which is closed before the application stops —
+    // and a surface's call and draft still have to be stopped and written
+    // then, so they cannot be reached through the shell.
     {
+        let views = Rc::clone(&shell.views);
         let shell = Rc::downgrade(&shell);
         accounts.connect_shutdown(move || {
+            let surfaces: Vec<Rc<SessionUi>> = views.borrow().values().cloned().collect();
+            for view in surfaces {
+                view.shutdown();
+            }
             if let Some(shell) = shell.upgrade() {
-                for view in shell.views.borrow().values() {
-                    view.shutdown();
-                }
                 for (_, task) in shell.notification_tasks.borrow_mut().drain() {
                     task.abort();
                 }
@@ -415,10 +438,33 @@ impl Shell {
     }
 
     fn discard_view(&self, id: u32) {
-        if let Some(view) = self.views.borrow_mut().remove(&id) {
+        // Out of the map before anything is done to it: closing its window
+        // can run handlers that read the surfaces back.
+        let view = self.views.borrow_mut().remove(&id);
+        if let Some(view) = view {
+            self.prefs.disconnect(view.host_listener);
             view.close_conversation_window();
             self.content.remove(&view.root);
         }
+    }
+
+    /// Whether the user is in this application's shell or in a split-view
+    /// conversation window — either is "here".
+    fn any_window_active(&self) -> bool {
+        self.window.is_active()
+            || self
+                .views
+                .borrow()
+                .values()
+                .any(|view| view.conversation_window.is_active())
+    }
+
+    /// Mirrors window activation onto TDLib's `online`. Asked of every window
+    /// at once: moving from the shell into the conversation window (or back)
+    /// deactivates one before or after it activates the other, and either
+    /// order must leave the account online.
+    fn sync_online(&self) {
+        self.accounts.set_online(self.any_window_active());
     }
 
     /// Parents an account's surface into the window, building it on first
@@ -451,7 +497,12 @@ impl Shell {
 
         self.content.set_visible_child(&view.root);
         self.showing.set(Some(id));
-        self.accounts.set_online(self.window.is_active());
+        if previous != Some(id) {
+            // A connection change held back for the account just left is no
+            // longer this user's business (`Class::Connection`).
+            self.announcer.withdraw(Class::Connection);
+        }
+        self.sync_online();
         self.refresh_menus();
 
         // Returning to a surface that is already signed in has no state
@@ -498,7 +549,9 @@ impl Shell {
         self.announcer.announce(Class::Urgent, &refusal);
     }
 
-    /// Abandons an account being added and returns to `fallback`.
+    /// Abandons an account being added and returns to `fallback` — the
+    /// account its Cancel button names — or, when that one has gone since
+    /// the button was built, to whichever account is left.
     fn cancel_account(self: &Rc<Self>, id: u32, fallback: u32) {
         let shell = Rc::clone(self);
         glib::spawn_future_local(async move {
@@ -506,12 +559,28 @@ impl Shell {
             // what makes `show` treat the return as a switch and say where the
             // user landed.
             shell.discard_view(id);
+            // Made active before the removal, so the removal's own handler
+            // (`connect_account_removed`) lands on it and nothing switches
+            // twice.
+            let destination = shell
+                .accounts
+                .ids()
+                .into_iter()
+                .filter(|other| *other != id)
+                .find(|other| *other == fallback)
+                .or_else(|| shell.accounts.ids().into_iter().find(|other| *other != id));
+            if let Some(destination) = destination {
+                shell.accounts.set_active(destination);
+            }
             let next = Rc::clone(&shell.accounts)
                 .remove(id)
                 .await
-                .unwrap_or(fallback);
-            shell.accounts.set_active(next);
-            shell.show(next);
+                .unwrap_or_else(|| destination.unwrap_or(id));
+            // A slot that could not be let go of is still registered, and a
+            // destination removed meanwhile is not: show only what is there.
+            if shell.accounts.set_active(next) {
+                shell.show(next);
+            }
         });
     }
 
@@ -590,16 +659,18 @@ impl Shell {
                     tg_core::events::SemanticEvent::NotificationChanged { key, removed } => {
                         (key, removed)
                     }
-                    tg_core::events::SemanticEvent::NotificationsSynchronized { removed } => {
+                    tg_core::events::SemanticEvent::NotificationsSynchronized {
+                        removed,
+                        active,
+                    } => {
                         for key in removed {
                             notifications::withdraw(&shell.app, id, key);
                         }
-                        seen = session
-                            .store
-                            .notifications()
-                            .into_iter()
-                            .map(|item| item.key)
-                            .collect();
+                        // Exactly the snapshot TDLib replayed, not the store
+                        // as it reads now: a notification added since is in
+                        // the store already, its own event queued behind this
+                        // one, and taking it as seen would drop it unshown.
+                        seen = active.into_iter().collect();
                         synchronized = true;
                         continue;
                     }
@@ -646,11 +717,13 @@ impl Shell {
         if *session.connection_state().borrow() != ConnectionState::Ready {
             return true;
         }
-        self.window.is_active()
-            && self.showing.get() == Some(account_id)
-            && self
-                .view(account_id)
-                .is_some_and(|view| view.chat_view.current_chat_id() == item.chat_id)
+        // In split view the chat being read is in its own window, and the
+        // shell window is not the active one while the user types there.
+        self.showing.get() == Some(account_id)
+            && self.view(account_id).is_some_and(|view| {
+                (self.window.is_active() || view.conversation_window.is_active())
+                    && view.chat_view.current_chat_id() == item.chat_id
+            })
     }
 }
 
@@ -1065,9 +1138,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         // a conversation does.
         let chats_list = chats.list.clone();
         let split_weak = split_weak.clone();
-        let topics_for_close = Rc::clone(&topics);
+        // Weak: the list keeps this callback, so a strong one is a cycle.
+        let topics_for_close = Rc::downgrade(&topics);
         topics.connect_close(move || {
-            topics_for_close.close();
+            if let Some(topics) = topics_for_close.upgrade() {
+                topics.close();
+            }
             if let Some(split) = split_weak.upgrade() {
                 split.set_show_content(false);
                 split.set_content(None::<&adw::NavigationPage>);
@@ -1080,10 +1156,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         chats.connect_open(move |chat_id| open(chat_id));
     }
     {
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         chats.connect_deleted(move |chat_id| {
-            if chat_view.current_chat_id() == chat_id {
-                chat_view.close();
+            if let Some(chat_view) = chat_view.upgrade() {
+                if chat_view.current_chat_id() == chat_id {
+                    chat_view.close();
+                }
             }
         });
     }
@@ -1092,8 +1170,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         // context. A chat-row confirmation is presented into the same window,
         // so it has to hold that context while it is up or Escape would close
         // the conversation behind the dialog.
-        let chat_view = Rc::clone(&chat_view);
-        chats.connect_modal(move |open| chat_view.set_dialog_open(open));
+        let chat_view = Rc::downgrade(&chat_view);
+        chats.connect_modal(move |open| {
+            if let Some(chat_view) = chat_view.upgrade() {
+                chat_view.set_dialog_open(open);
+            }
+        });
     }
     {
         let open = Rc::clone(&open_conversation);
@@ -1772,15 +1854,21 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let conversation_window = conversation_window.clone();
         let main_window = window.clone();
         let host = Rc::clone(&host);
-        let topics_for_return = Rc::clone(&topics);
+        // Weak, both: the conversation keeps this callback, and the topic
+        // list leads back to the conversation through its open callback.
+        let topics_for_return = Rc::downgrade(&topics);
         let topics_page_for_return = topics_page.clone();
-        let returning_to_topics = Rc::clone(&chat_view);
+        let returning_to_topics = Rc::downgrade(&chat_view);
         chat_view.connect_close(move || {
             // A conversation opened from a topic list unwinds to that list,
             // not to the chat list: one Escape, one rung.
-            if returning_to_topics.current_forum_topic_id().is_some()
-                && topics_for_return.current_chat_id() != 0
-            {
+            let in_topic = returning_to_topics
+                .upgrade()
+                .is_some_and(|chat_view| chat_view.current_forum_topic_id().is_some());
+            let topics = topics_for_return
+                .upgrade()
+                .filter(|topics| in_topic && topics.current_chat_id() != 0);
+            if let Some(topics_for_return) = topics {
                 if let Some(split) = split.upgrade() {
                     split.set_content(Some(&topics_page_for_return));
                     split.set_show_content(true);
@@ -1843,11 +1931,13 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // conversation is not the user going away.
     {
         let chat_view = Rc::clone(&chat_view);
-        let accounts = Rc::clone(&shell.accounts);
-        conversation_window.connect_is_active_notify(move |conversation| {
+        let shell = Rc::downgrade(shell);
+        conversation_window.connect_is_active_notify(move |_| {
             chat_view.window_activity_changed();
-            if conversation.is_active() {
-                accounts.set_online(true);
+            // Leaving Lingram from here deactivates no other window, so this
+            // is the only signal that the user has gone.
+            if let Some(shell) = shell.upgrade() {
+                shell.sync_online();
             }
         });
     }
@@ -1856,7 +1946,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // is what puts the conversation in its window at start-up: the widgets
     // are built inline, so `host` starts there and the first run relocates
     // them if the preference says so.
-    {
+    let host_listener = {
         let host = Rc::clone(&host);
         let place = Rc::clone(&place_conversation);
         let open = Rc::clone(&open_conversation);
@@ -1864,7 +1954,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let announcer = announcer.clone();
         // The first run is the initial placement, not a change the user made.
         let announce_change = Cell::new(false);
-        prefs.connect_changed(move |settings| {
+        prefs.connect_changed_until(move |settings| {
             let announce = announce_change.replace(true);
             let wanted = ConversationHost::from_preference(settings.split_view);
             let Some(relocation) = tg_core::interaction::relocate_conversation(
@@ -1891,8 +1981,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     t!("app-split-view-off")
                 },
             );
-        });
-    }
+        })
+    };
 
     let mut auth_rx = session.auth_state();
     let announcer_for_auth = announcer.clone();
@@ -1973,6 +2063,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         open_chat: open_conversation,
         focus_auth: Rc::clone(&auth_view.focus),
         conversation_window,
+        host_listener,
     }
 }
 

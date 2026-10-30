@@ -17,8 +17,11 @@ use gtk::glib;
 /// and `run` fires after `delay` unless another call restarts it first.
 ///
 /// `timer` names the field the pending id lives in, which is cleared before
-/// `run` is called. The owner is held weakly, so a surface that has closed
-/// takes its timer with it.
+/// `run` is called. The owner is held weakly, so once it is dropped the timer
+/// still fires but does nothing — dropping a `glib::SourceId` does not
+/// remove its source. Until then `run`, and whatever it captures, stays
+/// alive; an owner that needs that released promptly removes the pending
+/// source itself when it closes.
 pub fn debounce<T: 'static>(
     owner: &Rc<T>,
     timer: fn(&T) -> &RefCell<Option<glib::SourceId>>,

@@ -73,3 +73,9 @@ jobs:
 
       - name: Check AT-SPI tree
         run: scripts/check-atspi.sh
+
+      # The row helpers' role and activation rules, which `cargo test` skips
+      # because they need a display (`#[ignore]`); `process_globals::with_gtk`
+      # runs them on one GTK thread, so they can run together.
+      - name: Widget role tests on a display
+        run: xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets::

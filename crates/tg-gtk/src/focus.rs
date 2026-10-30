@@ -12,6 +12,11 @@ use gtk::prelude::*;
 /// Makes `widget` behave as one tab stop. `next`/`previous` are resolved when
 /// the key is pressed, so callers can point at widgets whose relevance
 /// changes at runtime (for example the composer only once a chat is open).
+///
+/// Ctrl+Tab and Ctrl+Shift+Tab hop too: in GTK they are the same move out of
+/// a widget that keeps plain Tab for itself, and handing them to the default
+/// chain would walk a list's rows one by one. Tab held with Alt, Super, Hyper
+/// or Meta is not a focus move at all, and is left alone.
 pub fn make_single_tab_stop(
     widget: &impl IsA<gtk::Widget>,
     next: impl Fn() -> Option<gtk::Widget> + 'static,
@@ -20,8 +25,15 @@ pub fn make_single_tab_stop(
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     controller.connect_key_pressed(move |_, key, _, state| {
-        use gtk::gdk::Key;
-        let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+        use gtk::gdk::{Key, ModifierType};
+        let foreign = ModifierType::ALT_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::HYPER_MASK
+            | ModifierType::META_MASK;
+        if state.intersects(foreign) {
+            return glib::Propagation::Proceed;
+        }
+        let shift = state.contains(ModifierType::SHIFT_MASK);
         let target = match key {
             // Shift+Tab arrives as ISO_Left_Tab on X11.
             Key::ISO_Left_Tab => previous(),
@@ -35,18 +47,19 @@ pub fn make_single_tab_stop(
             _ => return glib::Propagation::Proceed,
         };
         match target {
-            Some(widget) => {
-                // Containers (a view switcher, say) are not focusable
-                // themselves; fall through to their first focusable child so
-                // they can still be a stop in the cycle.
-                if !widget.grab_focus() {
-                    widget.child_focus(gtk::DirectionType::TabForward);
-                }
+            // Containers (a view switcher, say) are not focusable themselves;
+            // fall through to their first focusable child so they can still
+            // be a stop in the cycle.
+            Some(widget)
+                if widget.grab_focus() || widget.child_focus(gtk::DirectionType::TabForward) =>
+            {
                 glib::Propagation::Stop
             }
-            // No neighbour declared: leave GTK's default behavior alone
-            // rather than trapping focus inside the list.
-            None => glib::Propagation::Proceed,
+            // No neighbour declared, or one that cannot take focus right now
+            // (hidden, insensitive, nothing focusable inside): leave the key
+            // to GTK's own chain rather than swallowing it and leaving focus
+            // stuck where it was.
+            _ => glib::Propagation::Proceed,
         }
     });
     widget.as_ref().add_controller(controller);
@@ -106,6 +119,11 @@ pub fn ignore_horizontal_arrows(widget: &impl IsA<gtk::Widget>) {
 
 /// Escape closes the window, in the capture phase so it never reaches the
 /// chat surface's own Escape ladder behind it.
+///
+/// Except while focus is inside a popover — a drop-down's list, a menu: a
+/// popover is parented into this window's tree, so this controller sees its
+/// keys first, and the first Escape there belongs to the popup (invariant
+/// 62), not to the whole window behind it.
 pub fn wire_escape(window: &gtk::Window) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -115,7 +133,7 @@ pub fn wire_escape(window: &gtk::Window) {
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
+            if key == gtk::gdk::Key::Escape && !focus_is_inside_popover(&window) {
                 window.close();
                 glib::Propagation::Stop
             } else {
@@ -124,4 +142,20 @@ pub fn wire_escape(window: &gtk::Window) {
         }
     ));
     window.add_controller(keys);
+}
+
+/// True when the window's focus is inside a popover.
+///
+/// A `GtkPopover` is parented to the widget it hangs off, so it is inside
+/// its window's tree and a capture-phase controller there sees its keys
+/// first; Escape in particular belongs to the popup while it is up.
+pub fn focus_is_inside_popover(window: &gtk::Window) -> bool {
+    let mut node = gtk::prelude::GtkWindowExt::focus(window);
+    while let Some(widget) = node {
+        if widget.is::<gtk::Popover>() {
+            return true;
+        }
+        node = widget.parent();
+    }
+    false
 }

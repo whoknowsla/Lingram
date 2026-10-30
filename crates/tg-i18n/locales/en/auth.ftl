@@ -67,6 +67,11 @@ auth-new-password-label = New two-step password, leave empty to remove it
 auth-new-password-hint = New password hint
 auth-new-password-heading = Choose a new password
 auth-recover-account = Recover account
+# Asked when the new two-step password was left empty, which TDLib takes as
+# removing two-step verification.
+auth-remove-password-question = Remove two-step verification?
+auth-remove-password-body = No new password was typed. Recovering the account without one turns two-step verification off, and signing in will then need only the code Telegram sends.
+auth-remove-password = Remove password
 
 ## Sign-in: a new account
 

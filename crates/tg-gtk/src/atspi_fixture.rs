@@ -8,7 +8,6 @@ use adw::prelude::*;
 
 use gtk::gio;
 
-use tg_core::localtime::now_unix;
 use tg_core::types::{Chat, ChatKind, FormattedText, Message, MessageContent, SendingState};
 
 use crate::{focus, media, payment, style};
@@ -63,12 +62,19 @@ fn build(app: &adw::Application) {
     // been used — which means a fixture that never opens it cannot catch the
     // stray "collapsed" that state produces. After this the popover exists
     // and is closed, which is the state the button spends its life in.
+    //
+    // The window's description says when that is: the check waits for it
+    // rather than for a guess at how long the round trip takes.
     {
         let navigation = navigation.clone();
+        let window = window.clone();
         glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
             navigation.popup();
             glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
                 navigation.popdown();
+                window
+                    .upcast_ref::<gtk::Widget>()
+                    .update_property(&[gtk::accessible::Property::Description(FIXTURE_SETTLED)]);
             });
         });
     }
@@ -87,30 +93,31 @@ fn build(app: &adw::Application) {
             "Use Up and Down to move between chats. Tab leaves the list",
         ),
     ]);
-    // The visual half comes from the real chat-list row builder, so the
-    // avatar, badges and icons it adds are checked to stay out of the tree.
-    let now = now_unix();
+    // Both halves come from the real chat-list row builders: the name is the
+    // narration the list speaks, and the avatar, badges and icons it adds are
+    // checked to stay out of the tree. One fixed instant for every relative
+    // time, at local noon so the clock reads the same in every time zone.
+    let now = tg_core::localtime::midday_of(FIXTURE_DAY);
     let alice = fixture_chat(
         5,
         ChatKind::Private { user_id: 5 },
         "Alice",
         "Hello from the accessibility fixture",
         2,
+        now,
     );
     let alice_facts = tg_summary::ChatRowFacts {
         is_online: true,
         ..Default::default()
     };
-    chats.append(&chat_row(
-        "Alice, Online, Hello from the accessibility fixture, 2 unread",
-        &crate::chat_list::row_content(&alice, &alice_facts, now),
-    ));
+    chats.append(&chat_row(&alice, &alice_facts, now));
     let mut group = fixture_chat(
         -1_000_000_000_042,
         ChatKind::Supergroup { is_channel: false },
         "Study Group",
         "See you at six",
         0,
+        now,
     );
     group.supergroup_id = 42;
     group.is_muted = true;
@@ -119,10 +126,7 @@ fn build(app: &adw::Application) {
         last_sender_name: "Grace".to_owned(),
         ..Default::default()
     };
-    chats.append(&chat_row(
-        "Study Group, 12 members, 3 online",
-        &crate::chat_list::row_content(&group, &group_facts, now),
-    ));
+    chats.append(&chat_row(&group, &group_facts, now));
     sidebar.append(&navigation);
     sidebar.append(&search);
     sidebar.append(&chats);
@@ -275,11 +279,11 @@ fn build(app: &adw::Application) {
 
     // Settings > Keyboard shortcuts from the real builder: the category list
     // on one view and the message-history page on another, so both kinds of
-    // row are in the tree at once. The preferences come from a directory
-    // that is only ever read, so the fixture sees the defaults and writes
-    // nothing.
+    // row are in the tree at once. The preferences are held in memory only:
+    // every run starts from the defaults, and a binding changed through these
+    // views is never written anywhere for the next run to find.
     let shortcuts_env = crate::settings::ShortcutsEnv {
-        prefs: crate::prefs::Prefs::load(std::env::temp_dir().join("lingram-atspi-fixture")),
+        prefs: crate::prefs::Prefs::in_memory(),
         announcer: crate::announcer::Announcer::new(&window),
         window: window.clone().upcast(),
     };
@@ -345,16 +349,27 @@ fn build(app: &adw::Application) {
     search.grab_focus();
 }
 
-/// A chat-list row as the real list builds it: the narration as its one
-/// accessible name, and the real row's picture as its child.
-fn chat_row(name: &str, content: &gtk::Box) -> gtk::ListBoxRow {
+/// The day every relative time in the fixture is measured on: any fixed day
+/// will do, so the narration is the same on every run.
+const FIXTURE_DAY: i64 = 20_000;
+
+/// The window's description once the start-up menu round trip is over; the
+/// AT-SPI check waits for it (`scripts/check_atspi.py`, `settle`).
+const FIXTURE_SETTLED: &str = "Fixture settled";
+
+/// A chat-list row as the real list builds it: the narration the list speaks
+/// as its one accessible name, and the real row's picture as its child.
+fn chat_row(chat: &Chat, facts: &tg_summary::ChatRowFacts, now: i64) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
-    row.update_property(&[gtk::accessible::Property::Label(name)]);
-    row.set_child(Some(content));
+    row.update_property(&[gtk::accessible::Property::Label(
+        &tg_summary::chat_row_label(chat, facts, now),
+    )]);
+    row.set_child(Some(&crate::chat_list::row_content(chat, facts, now)));
     row
 }
 
-fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64) -> Chat {
+/// A chat whose last message arrived ten minutes before `now`.
+fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64, now: i64) -> Chat {
     Chat {
         id,
         kind,
@@ -369,7 +384,7 @@ fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64) -
             chat_id: id,
             sender_user_id: Some(7),
             sender_chat_id: None,
-            date: now_unix() - 600,
+            date: now - 600,
             edit_date: 0,
             is_outgoing: false,
             is_channel_post: false,

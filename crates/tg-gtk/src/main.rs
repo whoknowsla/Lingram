@@ -103,8 +103,17 @@ fn main() -> glib::ExitCode {
     choose_language(AppSettings::load(&base).language.as_deref());
 
     // TDLib file log configured before any client exists (Unigram order);
-    // verbosity 1 = errors only, no payloads or credentials.
-    tg_core::td_init_logging(base.join("tdlib.log").to_string_lossy().as_ref(), 1);
+    // verbosity 1 = errors only, no payloads or credentials. TDLib takes the
+    // path as text, and a lossy copy of a path that is not UTF-8 names some
+    // other file outside the private directory, so there is no log instead.
+    let log_path = base.join("tdlib.log");
+    match log_path.to_str() {
+        Some(path) => tg_core::td_init_logging(path, 1),
+        None => eprintln!(
+            "lingram: TDLib keeps no log: the data directory {} is not valid UTF-8",
+            base.display()
+        ),
+    }
 
     // Accounts are discovered from disk here, but their TDLib clients are
     // only created once the GTK main context is running: each session installs
@@ -115,6 +124,10 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
     let shutdown_accounts = Rc::clone(&accounts);
     let prefs_dir = base_for_prefs;
+    // Filled on the first activation, for shutdown to write down a preference
+    // that is still waiting to be saved (`Prefs::record`).
+    let loaded_prefs: Rc<std::cell::RefCell<Option<prefs::Prefs>>> = Rc::default();
+    let shutdown_prefs = Rc::clone(&loaded_prefs);
     app.connect_activate(move |app| {
         // A second launch of an already-running Lingram activates the primary
         // instance instead of starting its own. Building another window there
@@ -130,10 +143,14 @@ fn main() -> glib::ExitCode {
         // Preferences are per-process, loaded once the GTK main context
         // exists so listeners can touch widgets.
         let prefs = prefs::Prefs::load(prefs_dir.clone());
+        *loaded_prefs.borrow_mut() = Some(prefs.clone());
         accounts.start();
         app::build_window(app, &accounts, &prefs);
     });
     app.connect_shutdown(move |_| {
+        if let Some(prefs) = shutdown_prefs.borrow().as_ref() {
+            prefs.flush();
+        }
         // Each shell stops native media first; the manager then closes every
         // TDLib client before the receive and Tokio worker threads are joined.
         shutdown_accounts.shutdown();

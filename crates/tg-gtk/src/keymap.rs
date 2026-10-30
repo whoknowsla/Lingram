@@ -10,28 +10,37 @@ use gtk::prelude::*;
 use tg_core::shortcuts::Chord;
 
 /// The chord a key press is — or `None` for one held with Super, Hyper or
-/// Meta, which no shortcut can have.
+/// Meta, which no shortcut can have, and for a modifier pressed on its own.
 ///
 /// Read from the event through `gdk_key_event_get_match`, which is what GTK's
 /// own accelerators use: it folds a letter to lower case with Shift carried
 /// as a modifier, and drops a modifier the layout consumed, so the same
 /// physical chord reads the same way when it is captured in Settings and
-/// when it is pressed later.
+/// when it is pressed later. GDK has no match for a lone modifier, and that
+/// is no chord: falling back to the raw key value and state there would be
+/// the one path that keeps a consumed modifier (Shift+1 as `exclam` *with*
+/// Shift), so it is not taken. Only a handler run without a key event at all
+/// — which a key controller's never is — gets the values it was handed.
 pub(crate) fn chord_of(
     controller: &impl IsA<gtk::EventController>,
     key: gdk::Key,
     state: gdk::ModifierType,
 ) -> Option<Chord> {
-    let matched = controller
+    match controller
         .current_event()
         .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
-        .and_then(|event| event.match_());
-    let (key, state) = matched.unwrap_or((key, state));
-    chord_from(key, state)
+    {
+        Some(event) => event
+            .match_()
+            .and_then(|(key, state)| chord_from(key, state)),
+        None => chord_from(key, state),
+    }
 }
 
 /// The chord for a key value and modifier state, as a handler without the
-/// event would see them.
+/// event would see them. The values are taken as they stand: a caller that
+/// has a key event goes through [`chord_of`], which has GDK drop the
+/// modifiers the layout consumed first.
 pub(crate) fn chord_from(key: gdk::Key, state: gdk::ModifierType) -> Option<Chord> {
     let window_manager = gdk::ModifierType::SUPER_MASK
         | gdk::ModifierType::HYPER_MASK

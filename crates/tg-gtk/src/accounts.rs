@@ -29,8 +29,14 @@ pub struct AccountManager {
     sessions: RefCell<HashMap<u32, Arc<Session>>>,
     /// Accounts whose client this type is deliberately closing. Their
     /// `AuthState::Closed` is expected and must not be mistaken for the user
-    /// signing out.
+    /// signing out — and while an id is here no client is started for it,
+    /// because the directory is about to be renamed or deleted under it.
     closing: RefCell<HashSet<u32>>,
+    /// Accounts whose client was asked to close and never confirmed it. That
+    /// client may still be writing its database for as long as this process
+    /// runs, so its directory is never retired or set aside before the next
+    /// launch, whatever a later client says.
+    unconfirmed: RefCell<HashSet<u32>>,
     started: Cell<bool>,
     shutting_down: Cell<bool>,
     // `Rc` rather than `Box` so a notification can clone the list, drop the
@@ -60,6 +66,7 @@ impl AccountManager {
             data_dir,
             sessions: RefCell::new(HashMap::new()),
             closing: RefCell::new(HashSet::new()),
+            unconfirmed: RefCell::new(HashSet::new()),
             started: Cell::new(false),
             shutting_down: Cell::new(false),
             list_changed: RefCell::new(Vec::new()),
@@ -96,9 +103,8 @@ impl AccountManager {
         for listener in listeners {
             listener();
         }
-        if !self.started.replace(false) {
-            return;
-        }
+        // Whatever clients exist, however they came to: `session` starts one
+        // on first use whether or not `start` ran.
         let closes: Vec<_> = self
             .sessions
             .borrow()
@@ -157,13 +163,18 @@ impl AccountManager {
     }
 
     /// The live session for an account, started on first use. Returns `None`
-    /// only for an id that is not registered, so a stale menu entry cannot
-    /// resurrect a removed account.
+    /// for an id that is not registered, so a stale menu entry cannot
+    /// resurrect a removed account; for one whose client is being let go of,
+    /// so nothing opens its directory while it is renamed or deleted; and
+    /// once the application is stopping.
     pub fn session(self: &Rc<Self>, id: u32) -> Option<Arc<Session>> {
         // A stale menu entry must not resurrect a removed account.
         self.registry.borrow().get(id)?;
         if let Some(session) = self.sessions.borrow().get(&id) {
             return Some(Arc::clone(session));
+        }
+        if self.closing.borrow().contains(&id) || self.shutting_down.get() {
+            return None;
         }
         let directory = self.registry.borrow().directory_for(id);
         let session = Session::start(&self.credentials, directory);
@@ -223,17 +234,21 @@ impl AccountManager {
     /// 3. Only then tell the shell, which is holding a live surface built on
     ///    the session just closed.
     pub async fn remove(self: Rc<Self>, id: u32) -> Option<u32> {
-        if self.registry.borrow().len() <= 1 {
-            return None;
+        match self.removal(id).await {
+            Removal::Removed(active) => Some(active),
+            Removal::LastAccount | Removal::Busy | Removal::Kept => None,
         }
-        self.closing.borrow_mut().insert(id);
-        let session = self.sessions.borrow_mut().remove(&id);
-        let closed = match session {
-            Some(session) => session.close().await,
-            // No client was ever created for this slot, so nothing holds the
-            // database open.
-            None => true,
-        };
+    }
+
+    /// [`AccountManager::remove`], saying why an account was not let go of.
+    async fn removal(self: Rc<Self>, id: u32) -> Removal {
+        if self.registry.borrow().len() <= 1 {
+            return Removal::LastAccount;
+        }
+        if !self.claim(id) {
+            return Removal::Busy;
+        }
+        let closed = self.close_client(id).await;
         // Each registry borrow is taken and released around the awaits
         // below: this manager runs on the GTK main thread and a listener
         // reading the registry back would otherwise find it already borrowed.
@@ -263,14 +278,40 @@ impl AccountManager {
             }
         };
         self.closing.borrow_mut().remove(&id);
-        if outcome.is_some() {
-            // The shell still has this account's chat list, conversation and
-            // composer parented and visible, built on the `Arc<Session>` that
-            // was just closed, over a database that no longer exists.
-            self.notify_account_removed(id);
-            self.notify_list();
+        let Some(active) = outcome else {
+            return Removal::Kept;
+        };
+        // The shell still has this account's chat list, conversation and
+        // composer parented and visible, built on the `Arc<Session>` that was
+        // just closed, over a database that no longer exists.
+        self.notify_account_removed(id);
+        self.notify_list();
+        Removal::Removed(active)
+    }
+
+    /// Claims a slot for letting go of its client. False when another removal
+    /// already holds it: two of them would each close the client, and the
+    /// one that found it already gone would take the database as released
+    /// and retire it under the other's still-closing client.
+    fn claim(&self, id: u32) -> bool {
+        self.closing.borrow_mut().insert(id)
+    }
+
+    /// Takes a claimed slot's client out and closes it. Answers whether its
+    /// directory may now be renamed or deleted: only when TDLib confirmed the
+    /// close, and never for a slot whose earlier client did not.
+    async fn close_client(&self, id: u32) -> bool {
+        let session = self.sessions.borrow_mut().remove(&id);
+        let confirmed = match session {
+            Some(session) => session.close().await,
+            // No client was ever created for this slot, so nothing holds the
+            // database open.
+            None => true,
+        };
+        if !confirmed {
+            self.unconfirmed.borrow_mut().insert(id);
         }
-        outcome
+        confirmed && !self.unconfirmed.borrow().contains(&id)
     }
 
     /// Starts an account over with an empty database, keeping the old one
@@ -282,21 +323,32 @@ impl AccountManager {
     /// live TDLib still holds is how a database is damaged. Whatever happens
     /// the slot gets a client again — over the empty folder once the old one
     /// has moved, over the old one when it could not be — so the sign-in
-    /// screen never sits on a closed session.
+    /// screen never sits on a closed session. A client over a folder whose
+    /// old client never confirmed it closed cannot share that database:
+    /// TDLib locks the binlog per process and makes the new one wait for the
+    /// lock, then refuse the database (`Binlog::open`), which the database
+    /// page shows with Try again.
     pub async fn set_aside_database(self: Rc<Self>, id: u32) -> Result<PathBuf, String> {
         if self.registry.borrow().get(id).is_none() {
             return Err(tg_i18n::t!("accounts-gone"));
         }
-        self.closing.borrow_mut().insert(id);
-        let session = self.sessions.borrow_mut().remove(&id);
-        let closed = match session {
-            Some(session) => session.close().await,
-            None => true,
-        };
+        if !self.claim(id) {
+            // Another removal is closing this client and will rebuild the
+            // surface itself; nothing was touched here.
+            return Err(tg_i18n::t!("accounts-not-closed"));
+        }
+        let closed = self.close_client(id).await;
         let outcome = if closed {
             let kept = self.registry.borrow().set_aside_directory(id);
-            kept.map_err(|e| e.to_string())
+            kept.map_err(|error| {
+                tracing::warn!(account = id, %error, "could not set the account database aside");
+                error.to_string()
+            })
         } else {
+            tracing::warn!(
+                account = id,
+                "TDLib did not confirm it closed; the database stays where it is"
+            );
             Err(tg_i18n::t!("accounts-not-closed"))
         };
         self.closing.borrow_mut().remove(&id);
@@ -367,7 +419,9 @@ impl AccountManager {
     }
 
     /// Registers UI/native cleanup which must run before account clients are
-    /// closed. Weak captures are expected so the manager does not own shells.
+    /// closed. Weak captures are expected so the manager does not own shells;
+    /// what has to be stopped even after its shell is gone — a surface's call
+    /// and draft — is the exception, held for exactly that.
     pub fn connect_shutdown(&self, f: impl Fn() + 'static) {
         self.shutdown.borrow_mut().push(Rc::new(f));
     }
@@ -510,58 +564,83 @@ impl AccountManager {
     /// device, because the sign-out was announced as having deleted them.
     fn handle_signed_out(self: &Rc<Self>, id: u32) {
         let record = self.record(id);
-        if self.registry.borrow().len() > 1 {
-            // The session stays in the map so `remove` can retire its client
-            // properly: it is already closed, so `close` only drops the update
-            // route, but leaving that route registered leaks it for the life
-            // of the process.
-            let manager = Rc::clone(self);
-            glib::spawn_future_local(async move {
-                if Rc::clone(&manager).remove(id).await.is_none() {
-                    if let Some(record) = record {
-                        manager.notify_files_kept(record);
-                    }
-                }
-            });
-            return;
-        }
-        // The last slot is emptied the way `remove` empties a retired one.
-        // A log-out destroys TDLib's *database* and only that — db.sqlite
-        // and td.binlog — while `files_directory` is empty, so every download
-        // lives in the same directory; and the database key would be what the
-        // next sign-in on this slot inherits.
-        let spent = self.sessions.borrow_mut().remove(&id);
-        self.registry.borrow_mut().clear_identity(id);
+        // The session stays in the map so `remove` can retire its client
+        // properly: it is already closed, so `close` only drops the update
+        // route, but leaving that route registered leaks it for the life of
+        // the process.
         let manager = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let closed = match spent {
-                Some(spent) => spent.close().await,
-                None => true,
-            };
-            let directory = manager.registry.borrow().directory_for(id);
-            // Deleting under a client that has not confirmed it closed is the
-            // hazard `remove` refuses; the files are kept and that is said.
-            let retired = if closed {
-                let retired = manager.registry.borrow().retire_directory(id);
-                retired.map_err(|e| e.to_string())
-            } else {
-                Err("TDLib did not confirm it closed".to_owned())
-            };
-            match retired {
-                Ok(()) => tg_core::keystore::forget(&directory).await,
-                Err(error) => {
-                    tracing::warn!(
-                        account = id, %error,
-                        "the signed-out account's files could not be removed"
-                    );
+            // Which path applies is decided by `remove` itself, at the moment
+            // it runs: another account removed in between can leave this one
+            // the last, and the last one keeps its slot.
+            match Rc::clone(&manager).removal(id).await {
+                // Already gone, or being let go of by whoever holds the slot
+                // and will say how that went.
+                Removal::Removed(_) | Removal::Busy => {}
+                Removal::Kept => {
                     if let Some(record) = record {
                         manager.notify_files_kept(record);
                     }
                 }
+                Removal::LastAccount => manager.empty_last_slot(id, record).await,
             }
-            manager.start_fresh_client(id);
         });
     }
+
+    /// The last slot is emptied the way `remove` empties a retired one, and
+    /// keeps a client so its sign-in screen works again. A log-out destroys
+    /// TDLib's *database* and only that — db.sqlite and td.binlog — while
+    /// `files_directory` is empty, so every download lives in the same
+    /// directory; and the database key would be what the next sign-in on this
+    /// slot inherits.
+    async fn empty_last_slot(self: Rc<Self>, id: u32, record: Option<AccountRecord>) {
+        if !self.claim(id) {
+            return;
+        }
+        self.registry.borrow_mut().clear_identity(id);
+        let closed = self.close_client(id).await;
+        let directory = self.registry.borrow().directory_for(id);
+        // Deleting under a client that has not confirmed it closed is the
+        // hazard `remove` refuses; the files are kept and that is said.
+        let retired = if closed {
+            let retired = self.registry.borrow().retire_directory(id);
+            retired.map_err(|e| e.to_string())
+        } else {
+            Err("TDLib did not confirm it closed".to_owned())
+        };
+        match retired {
+            Ok(()) => tg_core::keystore::forget(&directory).await,
+            Err(error) => {
+                tracing::warn!(
+                    account = id, %error,
+                    "the signed-out account's files could not be removed"
+                );
+                if let Some(record) = record {
+                    self.notify_files_kept(record);
+                }
+            }
+        }
+        self.closing.borrow_mut().remove(&id);
+        // Over the old folder too when it could not be retired: a client that
+        // never confirmed it closed still holds its binlog's lock, and TDLib
+        // makes the new one wait for it (`Binlog::open`, 100 tries) and then
+        // refuse the database rather than share it — which the sign-in screen
+        // shows, with Try again.
+        self.start_fresh_client(id);
+    }
+}
+
+/// How a [`AccountManager::remove`] ended.
+enum Removal {
+    /// Forgotten, with this account active now.
+    Removed(u32),
+    /// The only account; removing it would leave no slot.
+    LastAccount,
+    /// Another removal of the same account is already under way.
+    Busy,
+    /// Its client did not confirm it closed or its database could not be
+    /// retired, so the account and its files are kept.
+    Kept,
 }
 
 impl std::fmt::Debug for AccountManager {

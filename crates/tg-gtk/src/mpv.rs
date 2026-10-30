@@ -1066,10 +1066,12 @@ mod tests {
     #[test]
     #[ignore = "requires a display and the optional libmpv runtime"]
     fn installed_libmpv_creates_a_gtk_opengl_renderer() {
-        // `gtk::init` takes the default main context, and this player holds
-        // libmpv open. Both are single per process.
-        let _globals = crate::process_globals::lock();
-        gtk::init().expect("GTK display");
+        // GTK belongs to one thread per process, and this player holds libmpv
+        // open; `with_gtk` runs the body there with the lock held.
+        crate::process_globals::with_gtk(installed_libmpv_creates_a_gtk_opengl_renderer_on_gtk);
+    }
+
+    fn installed_libmpv_creates_a_gtk_opengl_renderer_on_gtk() {
         let image =
             std::env::temp_dir().join(format!("lingram-libmpv-render-{}.ppm", std::process::id()));
         std::fs::write(&image, b"P6\n1 1\n255\n\x20\x40\x80").expect("test image");

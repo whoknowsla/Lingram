@@ -17,6 +17,9 @@ from gi.repository import Atspi  # noqa: E402
 
 
 WINDOW_NAME = "Lingram Accessibility Fixture"
+# The fixture window's description once its start-up menu round trip is over
+# (`FIXTURE_SETTLED`, atspi_fixture.rs).
+SETTLED_DESCRIPTION = "Fixture settled"
 
 
 def children(node):
@@ -96,15 +99,20 @@ def find_fixture(timeout: float = 15.0):
 def settle(root, timeout: float = 10.0) -> None:
     """Waits for the fixture's start-up menu round trip to finish.
 
-    The fixture opens and dismisses the navigation menu once, 400 ms and
-    600 ms after it starts (`atspi_fixture.rs`), so the menu's states exist
-    to be checked. A walk that lands while the popover is open counts its
-    items as well and fails the node bound — the check passed or failed on
-    timing alone. Settled means: past the dismissal, nothing expanded, and
-    two walks a moment apart agree.
+    The fixture opens and dismisses the navigation menu once after it starts
+    (`atspi_fixture.rs`), so the menu's states exist to be checked, and says
+    so in its window's description when the menu is shut. A walk that lands
+    before then sees a button with no expandable state yet, or the popover's
+    items as well, and passes or fails on timing alone. Settled means: the
+    fixture said so, nothing is expanded, and two walks a moment apart agree.
     """
-    time.sleep(1.0)
     deadline = time.monotonic() + timeout
+    while (root.get_description() or "") != SETTLED_DESCRIPTION:
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                "the fixture never finished its start-up menu round trip"
+            )
+        time.sleep(0.1)
     previous = -1
     expanded = []
     while time.monotonic() < deadline:
@@ -297,9 +305,11 @@ def assert_tree(root) -> None:
 
     # Each complete row narration must be one node. A duplicate means a
     # decorative visual label leaked out of Presentation and Orca will repeat.
+    # The two chat rows are named by the real narration (`chat_row_label`),
+    # measured from a fixed local noon, so they read the same everywhere.
     row_names = [
-        "Alice, Online, Hello from the accessibility fixture, 2 unread",
-        "Study Group, 12 members, 3 online",
+        "Alice, Online, 2 new messages, Hello from the accessibility fixture, at 11:50",
+        "Group, Study Group, Marked unread, Notifications muted, From Grace: See you at six, at 11:50",
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
@@ -319,8 +329,8 @@ def assert_tree(root) -> None:
     # of it may surface as a node under the row: not a label repeating the
     # text, not an image, not an empty panel for Orca's flat review to land on.
     decorated_rows = [
-        "Alice, Online, Hello from the accessibility fixture, 2 unread",
-        "Study Group, 12 members, 3 online",
+        "Alice, Online, 2 new messages, Hello from the accessibility fixture, at 11:50",
+        "Group, Study Group, Marked unread, Notifications muted, From Grace: See you at six, at 11:50",
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",

@@ -57,6 +57,9 @@ auth-new-password-label = Yeni iki adımlı doğrulama şifresi; şifreyi kaldı
 auth-new-password-hint = Yeni şifre ipucu
 auth-new-password-heading = Yeni bir şifre belirleyin
 auth-recover-account = Hesabı kurtar
+auth-remove-password-question = İki adımlı doğrulama kaldırılsın mı?
+auth-remove-password-body = Yeni bir şifre yazılmadı. Hesabı şifresiz kurtarmak iki adımlı doğrulamayı kapatır; bundan sonra oturum açmak için Telegram'ın gönderdiği kod yeterli olur.
+auth-remove-password = Şifreyi kaldır
 
 ## Giriş: yeni hesap
 

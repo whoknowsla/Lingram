@@ -66,13 +66,22 @@ pub fn append_labelled_row(
 ///
 /// `role` is fixed at construction because GTK cannot change one afterwards,
 /// and it is a promise about the keyboard: a `Button` or `Link` row answers
-/// Enter. `None` leaves the row with a list item's own role.
+/// Enter, so it must be `activatable` — `row-activated` never fires on a row
+/// that is not. `None` leaves the row with a list item's own role.
 pub fn append_compact_row(
     list: &gtk::ListBox,
     text: &str,
     role: Option<gtk::AccessibleRole>,
     activatable: bool,
 ) -> gtk::ListBoxRow {
+    debug_assert!(
+        activatable
+            || !matches!(
+                role,
+                Some(gtk::AccessibleRole::Button | gtk::AccessibleRole::Link)
+            ),
+        "a row that says it is a button or a link has to answer Enter"
+    );
     let visual = gtk::Label::builder()
         .label(text)
         .halign(gtk::Align::Start)
@@ -100,13 +109,12 @@ pub fn append_compact_row(
 /// is heard once and gone, while a `Status` node stays on the page and can be
 /// read again by a user who missed it or came back to the window later.
 pub fn status_label(text: impl Into<gtk::glib::GString>) -> gtk::Label {
-    let label = gtk::Label::builder()
+    gtk::Label::builder()
         .label(text)
         .wrap(true)
         .xalign(0.0)
-        .build();
-    label.set_accessible_role(gtk::AccessibleRole::Status);
-    label
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build()
 }
 
 /// The content box of a window built by hand rather than from libadwaita's
@@ -145,6 +153,13 @@ pub fn close_on_click(button: &gtk::Button, window: &gtk::Window) {
 mod tests {
     use super::*;
 
+    /// The one child every row here has, which must be decoration.
+    fn inner_label(row: &gtk::ListBoxRow) -> gtk::Label {
+        row.child()
+            .and_downcast::<gtk::Label>()
+            .expect("the row's child is its visible label")
+    }
+
     /// `GtkListBoxRow` is activatable by default, and every list built here
     /// that answers Enter relies on it: `row-activated` does not fire on a
     /// row that is not. A helper that quietly passed `false` would leave a
@@ -153,13 +168,44 @@ mod tests {
     #[test]
     #[ignore = "requires a display"]
     fn a_narration_row_still_answers_enter() {
-        let _globals = crate::process_globals::lock();
-        gtk::init().expect("GTK display");
-        let list = gtk::ListBox::new();
-        assert!(append_narration_row(&list, "Grace, member").is_activatable());
-        assert!(append_labelled_row(&list, "Grace", "Grace, member", true).is_activatable());
-        assert!(!append_labelled_row(&list, "Joined", "Joined in May", false).is_activatable());
-        assert!(append_compact_row(&list, "Open", None, true).is_activatable());
-        assert!(!append_compact_row(&list, "3 reactions", None, false).is_activatable());
+        crate::process_globals::with_gtk(|| {
+            let list = gtk::ListBox::new();
+            assert!(append_narration_row(&list, "Grace, member").is_activatable());
+            assert!(append_labelled_row(&list, "Grace", "Grace, member", true).is_activatable());
+            assert!(!append_labelled_row(&list, "Joined", "Joined in May", false).is_activatable());
+            assert!(append_compact_row(&list, "Open", None, true).is_activatable());
+            assert!(!append_compact_row(&list, "3 reactions", None, false).is_activatable());
+        });
+    }
+
+    /// What these helpers exist for: the row is the one node, with the role
+    /// it was asked for, and the label inside it is Presentation so the
+    /// screen reader does not read the text a second time. A status label is
+    /// a Status node, so it can be found and read again.
+    #[test]
+    #[ignore = "requires a display"]
+    fn rows_are_one_node_with_their_role_and_status_is_a_status() {
+        crate::process_globals::with_gtk(|| {
+            let list = gtk::ListBox::new();
+            let narration = append_narration_row(&list, "Grace, member");
+            let labelled = append_labelled_row(&list, "Grace", "Grace, member", true);
+            let plain = append_compact_row(&list, "3 reactions", None, false);
+            let button = append_compact_row(&list, "Open", Some(gtk::AccessibleRole::Button), true);
+            let link = append_compact_row(&list, "Site", Some(gtk::AccessibleRole::Link), true);
+            for row in [&narration, &labelled, &plain, &button, &link] {
+                assert_eq!(
+                    inner_label(row).accessible_role(),
+                    gtk::AccessibleRole::Presentation
+                );
+            }
+            assert_eq!(narration.accessible_role(), gtk::AccessibleRole::ListItem);
+            assert_eq!(plain.accessible_role(), gtk::AccessibleRole::ListItem);
+            assert_eq!(button.accessible_role(), gtk::AccessibleRole::Button);
+            assert_eq!(link.accessible_role(), gtk::AccessibleRole::Link);
+            assert_eq!(
+                status_label("Saved").accessible_role(),
+                gtk::AccessibleRole::Status
+            );
+        });
     }
 }
