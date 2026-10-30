@@ -176,13 +176,7 @@ impl Session {
         enable: bool,
     ) -> TdResult<()> {
         self.handle
-            .send_raw(json!({
-                "@type": "addProxy",
-                "server": server,
-                "port": port,
-                "type": kind.to_json(),
-                "enable": enable,
-            }))
+            .send_raw(add_proxy_request(server, port, kind, enable))
             .await
             .map(drop)
     }
@@ -552,6 +546,24 @@ impl BlockedPage {
     }
 }
 
+/// `addProxy`: the address and type travel inside one `proxy` object
+/// (`addProxy proxy:proxy enable:Bool comment:string`). Sent as loose
+/// fields, TDLib reads no `proxy` at all and refuses every proxy with
+/// "Proxy must be non-empty".
+fn add_proxy_request(server: &str, port: i64, kind: &ProxyKind, enable: bool) -> Value {
+    json!({
+        "@type": "addProxy",
+        "proxy": {
+            "@type": "proxy",
+            "server": server,
+            "port": port,
+            "type": kind.to_json(),
+        },
+        "enable": enable,
+        "comment": "",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +602,25 @@ mod tests {
             "@type": "messageSenders", "total_count": 500, "senders": [],
         }));
         assert!(!empty.more_after(102));
+    }
+
+    #[test]
+    fn a_new_proxy_is_sent_as_one_proxy_object() {
+        let kind = ProxyKind::Mtproto {
+            secret: "dd00".to_owned(),
+        };
+        let request = add_proxy_request("proxy.example", 443, &kind, true);
+        assert_eq!(request["@type"], "addProxy");
+        assert_eq!(request["enable"], true);
+        assert_eq!(
+            request["proxy"],
+            json!({
+                "@type": "proxy",
+                "server": "proxy.example",
+                "port": 443,
+                "type": {"@type": "proxyTypeMtproto", "secret": "dd00"},
+            })
+        );
+        assert!(request.get("server").is_none());
     }
 }

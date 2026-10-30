@@ -2,8 +2,18 @@
 //! TDLib payloads. Consumers re-read the `Store`; a controller that
 //! (re)subscribes performs a snapshot rebuild first, then applies events, so
 //! gaps cannot occur (subscribe-then-snapshot ordering).
+//!
+//! Delivery is lossless and unbounded, and the two high-rate streams are
+//! coalesced per subscriber (`rust-architecture.md`, "Backpressure"): while a
+//! [`SemanticEvent::FileUpdated`] for a file — or a
+//! [`SemanticEvent::CallSignalingData`] for a call — is still waiting in a
+//! subscriber's queue, another one for the same id is not queued behind it.
+//! Both only say "re-read the store", and the one already waiting will.
+//! Without that a consumer that falls behind a download's progress ticks
+//! queues every one of them.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::mpsc;
 
@@ -72,6 +82,11 @@ pub enum SemanticEvent {
     /// A one-to-one call changed state. Consumers re-read it from `Store`.
     CallUpdated { call_id: CallId },
     /// A signaling packet was appended to the bounded store queue.
+    ///
+    /// Coalesced per subscriber: `sequence` is the first packet since the
+    /// subscriber last received one of these for the call, and there may be
+    /// more after it. Read them all with `Store::call_signals_after` from
+    /// the last sequence handled.
     CallSignalingData { call_id: CallId, sequence: u64 },
     /// A group call (video chat) changed. The reducer also publishes
     /// `ChatUpdated` for the chat that owns it, so headers and rows refresh
@@ -127,7 +142,9 @@ pub enum EventFilter {
     Chats(ChatId, ChatId),
     /// One TDLib file currently displayed or downloaded.
     File(FileId),
-    /// All one-to-one call state and signaling invalidations.
+    /// Every call invalidation: one-to-one call state and signaling, and
+    /// group-call (video chat) state and participant changes. A one-to-one
+    /// call controller wakes for group-call changes too and ignores them.
     Calls,
     /// Desktop notification additions, replacements, and removals.
     Notifications,
@@ -193,9 +210,85 @@ impl EventFilter {
     }
 }
 
+/// What a coalesced event is keyed by: at most one event per key waits in
+/// any one subscriber's queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Coalesced {
+    File(FileId),
+    CallSignals(CallId),
+}
+
+impl Coalesced {
+    fn of(event: &SemanticEvent) -> Option<Coalesced> {
+        match event {
+            SemanticEvent::FileUpdated { file_id } => Some(Coalesced::File(*file_id)),
+            SemanticEvent::CallSignalingData { call_id, .. } => {
+                Some(Coalesced::CallSignals(*call_id))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The coalesced keys sitting in one subscriber's queue. Shared by the hub,
+/// which adds a key as it queues the event, and the [`Subscription`], which
+/// removes it as the event is taken — under the one lock, so an event is
+/// skipped only while one for the same key is still unread.
+type Pending = Arc<Mutex<HashSet<Coalesced>>>;
+
+fn lock_pending(pending: &Pending) -> std::sync::MutexGuard<'_, HashSet<Coalesced>> {
+    // A set of keys cannot be left half-updated in a way that matters.
+    pending.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Subscriber {
     filter: EventFilter,
     tx: mpsc::UnboundedSender<SemanticEvent>,
+    pending: Pending,
+}
+
+/// One subscription's events, in publication order. Dropping it
+/// unsubscribes.
+///
+/// The receiving half of an unbounded channel plus the bookkeeping that
+/// coalesces the high-rate events (see the module note): taking an event
+/// out is what lets the next one with its key be queued, so it must happen
+/// here and nowhere else.
+pub struct Subscription {
+    rx: mpsc::UnboundedReceiver<SemanticEvent>,
+    pending: Pending,
+}
+
+impl Subscription {
+    /// The next event, or `None` once the hub is gone. Cancel-safe, like
+    /// the channel's own `recv`.
+    pub async fn recv(&mut self) -> Option<SemanticEvent> {
+        let event = self.rx.recv().await?;
+        self.taken(&event);
+        Some(event)
+    }
+
+    /// The next event if one is waiting.
+    pub fn try_recv(&mut self) -> Result<SemanticEvent, mpsc::error::TryRecvError> {
+        let event = self.rx.try_recv()?;
+        self.taken(&event);
+        Ok(event)
+    }
+
+    /// Releases the event's key before the consumer re-reads the store, so
+    /// a write that lands after this is announced again while one that
+    /// landed before it is already in what the consumer is about to read.
+    fn taken(&self, event: &SemanticEvent) {
+        if let Some(key) = Coalesced::of(event) {
+            lock_pending(&self.pending).remove(&key);
+        }
+    }
+}
+
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscription").finish_non_exhaustive()
+    }
 }
 
 /// Registry of live subscriptions. Dropping a receiver unsubscribes
@@ -206,23 +299,41 @@ pub struct EventHub {
 }
 
 impl EventHub {
-    pub fn subscribe(&self, filter: EventFilter) -> mpsc::UnboundedReceiver<SemanticEvent> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    /// Neither method can leave the list half-changed — a push, or a
+    /// `retain` whose predicate does not panic — so a poisoned lock is
+    /// recovered rather than turned into a panic on the reducer's path,
+    /// which would end delivery for every subscriber at once.
+    fn subscribers(&self) -> std::sync::MutexGuard<'_, Vec<Subscriber>> {
         self.subscribers
             .lock()
-            .expect("subscribers lock")
-            .push(Subscriber { filter, tx });
-        rx
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn subscribe(&self, filter: EventFilter) -> Subscription {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending = Pending::default();
+        self.subscribers().push(Subscriber {
+            filter,
+            tx,
+            pending: Arc::clone(&pending),
+        });
+        Subscription { rx, pending }
     }
 
     pub fn publish(&self, event: SemanticEvent) {
-        let mut subs = self.subscribers.lock().expect("subscribers lock");
+        let key = Coalesced::of(&event);
+        let mut subs = self.subscribers();
         subs.retain(|s| {
-            if s.filter.matches(&event) {
-                s.tx.send(event.clone()).is_ok()
-            } else {
-                !s.tx.is_closed()
+            if !s.filter.matches(&event) {
+                return !s.tx.is_closed();
             }
+            if let Some(key) = key {
+                if !lock_pending(&s.pending).insert(key) {
+                    // One for this key is still unread; it covers this.
+                    return !s.tx.is_closed();
+                }
+            }
+            s.tx.send(event.clone()).is_ok()
         });
     }
 }
@@ -280,6 +391,63 @@ mod tests {
             notification_rx.try_recv().unwrap(),
             SemanticEvent::NotificationsSynchronized { .. }
         ));
+    }
+
+    /// A consumer that falls behind a download's progress ticks holds one
+    /// of them, not every one; taking it lets the next one through.
+    #[test]
+    fn repeated_file_and_signaling_events_wait_once_per_subscriber() {
+        let hub = EventHub::default();
+        let mut file_rx = hub.subscribe(EventFilter::File(12));
+        let mut call_rx = hub.subscribe(EventFilter::Calls);
+        for sequence in 1..=100 {
+            hub.publish(SemanticEvent::FileUpdated { file_id: 12 });
+            hub.publish(SemanticEvent::CallSignalingData {
+                call_id: 3,
+                sequence,
+            });
+        }
+        assert_eq!(
+            file_rx.try_recv().unwrap(),
+            SemanticEvent::FileUpdated { file_id: 12 }
+        );
+        assert!(file_rx.try_recv().is_err(), "a duplicate was queued");
+        assert_eq!(
+            call_rx.try_recv().unwrap(),
+            SemanticEvent::CallSignalingData {
+                call_id: 3,
+                sequence: 1
+            }
+        );
+        assert!(call_rx.try_recv().is_err());
+
+        // Taken, so the next change is announced again.
+        hub.publish(SemanticEvent::FileUpdated { file_id: 12 });
+        assert!(file_rx.try_recv().is_ok());
+    }
+
+    /// Coalescing is per key and per subscriber: another call's packets and
+    /// another subscriber's queue are their own, and nothing else merges.
+    #[test]
+    fn coalescing_never_merges_different_keys_or_other_events() {
+        let hub = EventHub::default();
+        let mut first = hub.subscribe(EventFilter::Calls);
+        let mut second = hub.subscribe(EventFilter::Calls);
+        for call_id in [3, 4, 3] {
+            hub.publish(SemanticEvent::CallSignalingData {
+                call_id,
+                sequence: 1,
+            });
+        }
+        hub.publish(SemanticEvent::CallUpdated { call_id: 3 });
+        hub.publish(SemanticEvent::CallUpdated { call_id: 3 });
+        for rx in [&mut first, &mut second] {
+            let mut received = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                received.push(event);
+            }
+            assert_eq!(received.len(), 4, "{received:?}");
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ impl Session {
     /// it is still waiting cancels it.
     async fn await_chat_lists(
         &self,
-        mut events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        mut events: crate::events::Subscription,
         lists: Vec<ChatListKey>,
         target: usize,
     ) {
@@ -311,7 +311,7 @@ impl Session {
     pub(super) async fn wait_for_chat(
         &self,
         chat_id: ChatId,
-        events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        events: crate::events::Subscription,
     ) -> TdResult<()> {
         if chat_id == 0 {
             return Err(TdError::Decode("TDLib returned no chat identifier".into()));

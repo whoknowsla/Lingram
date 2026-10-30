@@ -12,15 +12,23 @@ use td_client::TdHandle;
 use tokio::sync::{mpsc, watch};
 
 use crate::events::{ChatListChangeKind, EventHub, HistoryChange, SemanticEvent};
+use crate::store::RecoverMutex;
 use crate::store::StoreWriter;
 use crate::types::*;
 
 /// Bounded per-chat cache of messages seen in live updates, so event
 /// consumers can re-read payloads from the store instead of round-tripping
 /// to TDLib (ADR-2 "payload = re-read the store").
+///
+/// A best-effort mirror behind a `Mutex` that every reader takes through
+/// [`RecoverMutex::lock_unpoisoned`]: a panic in an edit closure ends the
+/// reducer either way, and must not also end every later reader of a cache.
 #[derive(Default)]
 pub struct MessageCache {
     by_id: HashMap<(ChatId, MessageId), Message>,
+    /// Insertion order for eviction: exactly the keys of `by_id`, each
+    /// once. A key left behind by a removal came round to the front later
+    /// and evicted the *re-inserted* message under it, long before its time.
     order: VecDeque<(ChatId, MessageId)>,
 }
 
@@ -40,7 +48,20 @@ impl MessageCache {
     }
 
     fn remove(&mut self, chat_id: ChatId, message_id: MessageId) {
-        self.by_id.remove(&(chat_id, message_id));
+        self.remove_all(chat_id, &[message_id]);
+    }
+
+    /// Drops messages and their places in the eviction order, in one pass
+    /// over the order however many ids there are.
+    fn remove_all(&mut self, chat_id: ChatId, message_ids: &[MessageId]) {
+        let before = self.by_id.len();
+        for id in message_ids {
+            self.by_id.remove(&(chat_id, *id));
+        }
+        if self.by_id.len() != before {
+            let by_id = &self.by_id;
+            self.order.retain(|key| by_id.contains_key(key));
+        }
     }
 
     pub fn get(&self, chat_id: ChatId, message_id: MessageId) -> Option<Message> {
@@ -137,7 +158,7 @@ impl Reducer {
             "updateActiveNotifications" => self.apply_active_notifications(update),
             "updateNotificationGroup" => self.apply_notification_group(update),
             "updateNotification" => {
-                let group_id = update["notification_group_id"].as_i64().unwrap_or(0) as i32;
+                let group_id = parse_int32(&update["notification_group_id"]);
                 if let Some((chat_id, kind)) = self.writer.notification_group(group_id) {
                     let item =
                         NotificationItem::parse(group_id, chat_id, kind, &update["notification"]);
@@ -194,20 +215,23 @@ impl Reducer {
             "updateChatPosition" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let position = ChatPosition::parse(&update["position"]);
-                self.writer.with_chat_mut(chat_id, |c| {
+                // A chat the store does not hold gets no list position: a
+                // consumer told it moved would re-read nothing.
+                if self.writer.with_chat_mut(chat_id, |c| {
                     merge_positions(c, std::slice::from_ref(&position));
-                });
-                self.apply_positions(chat_id, std::slice::from_ref(&position));
+                }) {
+                    self.apply_positions(chat_id, std::slice::from_ref(&position));
+                }
             }
             "updateChatLastMessage" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let last = crate::types::object_field(update, "last_message").map(Message::parse);
                 let positions = crate::types::parse_positions(&update["positions"]);
-                self.writer.with_chat_mut(chat_id, |c| {
+                if self.writer.with_chat_mut(chat_id, |c| {
                     c.last_message = last;
                     merge_positions(c, &positions);
-                });
-                if !self.apply_positions(chat_id, &positions) {
+                }) && !self.apply_positions(chat_id, &positions)
+                {
                     self.publish_row_updated(chat_id);
                 }
             }
@@ -215,15 +239,16 @@ impl Reducer {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let draft = crate::types::object_field(update, "draft_message").map(Draft::parse);
                 let positions = crate::types::parse_positions(&update["positions"]);
-                self.writer.with_chat_mut(chat_id, |c| {
+                if self.writer.with_chat_mut(chat_id, |c| {
                     c.draft = draft;
                     merge_positions(c, &positions);
-                });
-                if !self.apply_positions(chat_id, &positions) {
-                    self.publish_row_updated(chat_id);
+                }) {
+                    if !self.apply_positions(chat_id, &positions) {
+                        self.publish_row_updated(chat_id);
+                    }
+                    // Open-chat composer may need to apply the remote draft.
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
-                // Open-chat composer may need to apply the remote draft.
-                self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
             }
             "updateChatReadInbox" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -259,29 +284,39 @@ impl Reducer {
             "updateChatUnreadMentionCount" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let count = update["unread_mention_count"].as_i64().unwrap_or(0);
-                self.writer
-                    .with_chat_mut(chat_id, |c| c.unread_mention_count = count);
-                self.publish_row_updated(chat_id);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.unread_mention_count = count)
+                {
+                    self.publish_row_updated(chat_id);
+                }
             }
             "updateChatUnreadReactionCount" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let count = update["unread_reaction_count"].as_i64().unwrap_or(0);
-                self.writer
-                    .with_chat_mut(chat_id, |c| c.unread_reaction_count = count);
-                self.publish_row_updated(chat_id);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.unread_reaction_count = count)
+                {
+                    self.publish_row_updated(chat_id);
+                }
             }
             "updateChatNotificationSettings" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let muted = crate::types::parse_is_muted(update);
-                self.writer.with_chat_mut(chat_id, |c| c.is_muted = muted);
-                self.publish_row_updated(chat_id);
+                if self.writer.with_chat_mut(chat_id, |c| c.is_muted = muted) {
+                    self.publish_row_updated(chat_id);
+                }
             }
             "updateChatIsMarkedAsUnread" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let marked = update["is_marked_as_unread"].as_bool().unwrap_or(false);
-                self.writer
-                    .with_chat_mut(chat_id, |c| c.is_marked_as_unread = marked);
-                self.publish_row_updated(chat_id);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.is_marked_as_unread = marked)
+                {
+                    self.publish_row_updated(chat_id);
+                }
             }
             "updateChatPermissions" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -437,11 +472,7 @@ impl Reducer {
             }
             "updatePoll" => {
                 let poll = Poll::parse(&update["poll"]);
-                let changed = self
-                    .messages
-                    .lock()
-                    .expect("message cache lock")
-                    .update_poll(&poll);
+                let changed = self.messages.lock_unpoisoned().update_poll(&poll);
                 for (chat_id, message_id) in changed {
                     self.hub.publish(SemanticEvent::HistoryChanged {
                         chat_id,
@@ -476,8 +507,7 @@ impl Reducer {
                 }
             }
             "updateGroupCallParticipant" => {
-                let group_call_id =
-                    update["group_call_id"].as_i64().unwrap_or(0) as crate::types::GroupCallId;
+                let group_call_id: GroupCallId = parse_int32(&update["group_call_id"]);
                 if let Some(participant) = GroupCallParticipant::parse(&update["participant"]) {
                     self.writer
                         .apply_group_call_participant(group_call_id, participant);
@@ -496,7 +526,7 @@ impl Reducer {
                 }
             }
             "updateNewCallSignalingData" => {
-                let call_id = update["call_id"].as_i64().unwrap_or(0) as CallId;
+                let call_id: CallId = parse_int32(&update["call_id"]);
                 let data = crate::types::parse_bytes(&update["data"]);
                 let sequence = self.writer.push_call_signal(call_id, data);
                 self.hub
@@ -595,12 +625,7 @@ impl Reducer {
                 if from_cache {
                     return;
                 }
-                {
-                    let mut cache = self.messages.lock().expect("message cache lock");
-                    for id in &ids {
-                        cache.remove(chat_id, *id);
-                    }
-                }
+                self.messages.lock_unpoisoned().remove_all(chat_id, &ids);
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
                     change: HistoryChange::Deleted(ids),
@@ -619,8 +644,7 @@ impl Reducer {
     /// re-reads the store either way (ADR-2).
     fn edit_cached(&self, chat_id: ChatId, message_id: MessageId, edit: impl FnOnce(&mut Message)) {
         self.messages
-            .lock()
-            .expect("message cache lock")
+            .lock_unpoisoned()
             .update(chat_id, message_id, edit);
         self.hub.publish(SemanticEvent::HistoryChanged {
             chat_id,
@@ -630,16 +654,13 @@ impl Reducer {
 
     /// Replaces a message the server has given a new id, under one lock.
     fn replace_cached(&self, chat_id: ChatId, old_id: MessageId, message: Message) {
-        let mut cache = self.messages.lock().expect("message cache lock");
+        let mut cache = self.messages.lock_unpoisoned();
         cache.remove(chat_id, old_id);
         cache.insert(message);
     }
 
     fn cache_message(&self, message: Message) {
-        self.messages
-            .lock()
-            .expect("message cache lock")
-            .insert(message);
+        self.messages.lock_unpoisoned().insert(message);
     }
 
     fn apply_active_notifications(&self, update: &Value) {
@@ -647,7 +668,7 @@ impl Reducer {
         let mut current = HashSet::new();
         if let Some(groups) = update["groups"].as_array() {
             for group in groups {
-                let group_id = group["id"].as_i64().unwrap_or(0) as i32;
+                let group_id = parse_int32(&group["id"]);
                 let chat_id = group["chat_id"].as_i64().unwrap_or(0);
                 let kind = NotificationGroupKind::parse(&group["type"]);
                 self.writer.set_notification_group(group_id, chat_id, kind);
@@ -670,7 +691,7 @@ impl Reducer {
     }
 
     fn apply_notification_group(&self, update: &Value) {
-        let group_id = update["notification_group_id"].as_i64().unwrap_or(0) as i32;
+        let group_id = parse_int32(&update["notification_group_id"]);
         let chat_id = update["chat_id"].as_i64().unwrap_or(0);
         let kind = NotificationGroupKind::parse(&update["type"]);
         self.writer.set_notification_group(group_id, chat_id, kind);
@@ -679,7 +700,7 @@ impl Reducer {
             for id in ids {
                 let key = NotificationKey {
                     group_id,
-                    id: id.as_i64().unwrap_or(0) as i32,
+                    id: parse_int32(id),
                 };
                 self.writer.remove_notification(key);
                 self.hub
@@ -729,11 +750,11 @@ impl Reducer {
         }
     }
 
+    /// Tells the private and secret chats with this person that they
+    /// changed. One lookup, not a scan of every chat: this runs for every
+    /// `updateUserStatus`, one of TDLib's busiest streams.
     fn publish_user_chat_updated(&self, user_id: UserId) {
-        for chat_id in self
-            .writer
-            .chats_matching(|chat| chat.kind.peer_user_id() == Some(user_id))
-        {
+        for chat_id in self.writer.store.chats_with_peer(user_id) {
             self.publish_row_updated(chat_id);
             self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
         }
@@ -830,8 +851,11 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
             Ok(pending) => break pending,
             Err(refusal) => {
                 tracing::warn!(?refusal, "the message database could not be opened");
+                // Listening starts before the refusal is published, so a
+                // "Try again" made the moment the screen says why is heard.
+                let retry = std::pin::pin!(bootstrap.retry.notified());
                 let _ = bootstrap.database_tx.send(DatabaseState::Refused(refusal));
-                if !retry_requested(&bootstrap).await {
+                if !retry_requested(&bootstrap, retry).await {
                     return;
                 }
             }
@@ -936,17 +960,35 @@ async fn open_database(
     }
 }
 
+/// The user's "Try again" after a refused open, as the session rings it.
+///
+/// `notify_waiters`, which wakes the waiting [`retry_requested`] and stores
+/// nothing. `notify_one` stored a permit whenever nobody was waiting — the
+/// second click of a double click, or a click while an open was still in
+/// flight — and the *next* refusal consumed it at once and retried with
+/// nobody asking. Only a click made while a refusal stands answers it.
+pub(crate) fn request_database_retry(retry: &tokio::sync::Notify) {
+    retry.notify_waiters();
+}
+
 /// Waits for the user to ask for another attempt at opening the database.
 /// `false` once the client has closed instead — the account was set aside,
 /// or the application is quitting.
-async fn retry_requested(bootstrap: &BootstrapConfig) -> bool {
+///
+/// `retry` is created before the refusal is published, so a press the
+/// moment the refusal is on screen is not missed: a `Notified` receives
+/// [`request_database_retry`] from the moment it exists.
+async fn retry_requested(
+    bootstrap: &BootstrapConfig,
+    mut retry: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> bool {
     let mut auth = bootstrap.auth_rx.clone();
     loop {
         if *auth.borrow_and_update() == AuthState::Closed {
             return false;
         }
         tokio::select! {
-            _ = bootstrap.retry.notified() => return true,
+            _ = retry.as_mut() => return true,
             changed = auth.changed() => {
                 if changed.is_err() {
                     return false;
@@ -1143,6 +1185,97 @@ mod tests {
         let (auth_tx, auth_rx) = watch::channel(AuthState::WaitPhoneNumber);
         drop(auth_tx);
         assert!(!authorized(auth_rx).await);
+    }
+
+    /// A message dropped and cached again — a re-delivered update, a retried
+    /// send — keeps one place in the eviction order. Its old place used to
+    /// stay behind and, reaching the front, evict the new copy early.
+    #[test]
+    fn a_message_cached_again_is_evicted_in_its_own_turn() {
+        let mut cache = MessageCache::default();
+        cache.insert(test_message(1, 0, 7, false));
+        cache.remove(1, 1);
+        cache.insert(test_message(1, 0, 7, false));
+        for id in 2..=MESSAGE_CACHE_CAP as MessageId {
+            cache.insert(test_message(id, 0, 7, false));
+        }
+        assert!(
+            cache.get(1, 1).is_some(),
+            "evicted by the place it held before"
+        );
+        assert_eq!(cache.order.len(), cache.by_id.len());
+
+        // Now it is the oldest, and the next one in takes its place.
+        cache.insert(test_message(
+            MESSAGE_CACHE_CAP as MessageId + 1,
+            0,
+            7,
+            false,
+        ));
+        assert!(cache.get(1, 1).is_none());
+        assert!(cache.get(1, 2).is_some());
+
+        cache.remove_all(1, &[2, 3, 4]);
+        assert_eq!(cache.order.len(), cache.by_id.len());
+        assert!(cache.get(1, 3).is_none());
+    }
+
+    fn bootstrap(auth_rx: watch::Receiver<AuthState>) -> BootstrapConfig {
+        BootstrapConfig {
+            api_id: 1,
+            api_hash: "test".to_owned(),
+            database_directory: String::new(),
+            use_test_dc: true,
+            protection_tx: watch::channel(StorageProtection::Unknown).0,
+            database_tx: watch::channel(DatabaseState::Opening).0,
+            retry: Arc::default(),
+            auth_rx,
+        }
+    }
+
+    /// The double click on "Try again": the first press answers the
+    /// refusal, and the second — which finds nobody waiting — must not be
+    /// kept to answer the next refusal before the user has heard it.
+    #[tokio::test]
+    async fn a_press_with_nobody_waiting_is_not_kept_for_the_next_refusal() {
+        let (_auth_tx, auth_rx) = watch::channel(AuthState::WaitTdlibParameters);
+        let bootstrap = bootstrap(auth_rx);
+
+        let first = std::pin::pin!(bootstrap.retry.notified());
+        let mut waiting = std::pin::pin!(retry_requested(&bootstrap, first));
+        // Polled once, so it is parked on the press the way the reducer is.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), waiting.as_mut())
+                .await
+                .is_err(),
+            "it retried before anyone pressed"
+        );
+        request_database_retry(&bootstrap.retry);
+        request_database_retry(&bootstrap.retry);
+        assert!(waiting.await, "the press was not heard");
+
+        let second = std::pin::pin!(bootstrap.retry.notified());
+        let stale = tokio::time::timeout(
+            Duration::from_millis(100),
+            retry_requested(&bootstrap, second),
+        )
+        .await;
+        assert!(stale.is_err(), "a press from before the refusal retried it");
+    }
+
+    /// A press the moment the refusal is published is heard: the wait is
+    /// registered before the screen can say why.
+    #[tokio::test]
+    async fn a_press_right_after_the_refusal_is_heard() {
+        let (_auth_tx, auth_rx) = watch::channel(AuthState::WaitTdlibParameters);
+        let bootstrap = bootstrap(auth_rx);
+        let retry = std::pin::pin!(bootstrap.retry.notified());
+        request_database_retry(&bootstrap.retry);
+        assert!(
+            tokio::time::timeout(PATIENCE, retry_requested(&bootstrap, retry))
+                .await
+                .expect("the press was lost")
+        );
     }
 
     /// Joins the process-global receive thread and removes the test database

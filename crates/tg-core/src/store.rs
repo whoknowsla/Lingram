@@ -4,9 +4,125 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::types::*;
+
+/// Lock access that outlives a panic somewhere else.
+///
+/// A panic while a lock is held poisons it, and `.expect` on every later
+/// access then turns that one panic into a panic on every thread that reads
+/// the store — the GTK main loop included, where it ends the whole
+/// application, every other account with it. The panic itself still ends
+/// whatever it happened in (the reducer task, typically); what this keeps is
+/// everything that merely *reads* this session's mirror. Every value behind
+/// these locks is a plain map of owned clones, so a write cut short leaves a
+/// stale entry, never a broken one.
+pub(crate) trait RecoverRwLock<T> {
+    fn read_unpoisoned(&self) -> RwLockReadGuard<'_, T>;
+    fn write_unpoisoned(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T> RecoverRwLock<T> for RwLock<T> {
+    fn read_unpoisoned(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_unpoisoned(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// [`RecoverRwLock`] for a `Mutex`, for the best-effort mirrors beside the
+/// store (the reducer's message cache).
+pub(crate) trait RecoverMutex<T> {
+    fn lock_unpoisoned(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> RecoverMutex<T> for Mutex<T> {
+    fn lock_unpoisoned(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The ids an update names a chat by, other than the chat's own: the person
+/// on the other side, the secret chat, the video chat. Zero is TDLib's
+/// "none" and is never indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkKeys {
+    peer: Option<UserId>,
+    secret_chat: Option<SecretChatId>,
+    group_call: Option<GroupCallId>,
+}
+
+impl LinkKeys {
+    fn of(chat: &Chat) -> LinkKeys {
+        LinkKeys {
+            peer: chat.kind.peer_user_id().filter(|id| *id != 0),
+            secret_chat: chat.kind.secret_chat_id().filter(|id| *id != 0),
+            group_call: chat
+                .video_chat
+                .map(|video_chat| video_chat.group_call_id)
+                .filter(|id| *id != 0),
+        }
+    }
+}
+
+/// Reverse lookups from what an update names to the chats it concerns.
+///
+/// `updateUserStatus` — one of TDLib's busiest streams — `updateUser`,
+/// `updateSecretChat` and `updateGroupCall` name a user, a secret chat or a
+/// call, while every consumer keys off the chat. Answering that by scanning
+/// every chat ran once per update on the reducer, the one task applying the
+/// whole stream. Kept beside `chats` and changed under its write lock, so
+/// the two never disagree for the reducer that reads both.
+#[derive(Default)]
+pub(crate) struct ChatLinks {
+    /// Private and secret chats with each person.
+    by_peer: HashMap<UserId, Vec<ChatId>>,
+    by_secret_chat: HashMap<SecretChatId, ChatId>,
+    by_group_call: HashMap<GroupCallId, ChatId>,
+}
+
+impl ChatLinks {
+    fn relink(&mut self, chat_id: ChatId, old: Option<LinkKeys>, new: LinkKeys) {
+        if old == Some(new) {
+            return;
+        }
+        if let Some(old) = old {
+            if let Some(peer) = old.peer {
+                if let Some(chats) = self.by_peer.get_mut(&peer) {
+                    chats.retain(|id| *id != chat_id);
+                    if chats.is_empty() {
+                        self.by_peer.remove(&peer);
+                    }
+                }
+            }
+            if let Some(secret) = old.secret_chat {
+                if self.by_secret_chat.get(&secret) == Some(&chat_id) {
+                    self.by_secret_chat.remove(&secret);
+                }
+            }
+            if let Some(call) = old.group_call {
+                if self.by_group_call.get(&call) == Some(&chat_id) {
+                    self.by_group_call.remove(&call);
+                }
+            }
+        }
+        if let Some(peer) = new.peer {
+            let chats = self.by_peer.entry(peer).or_default();
+            if !chats.contains(&chat_id) {
+                chats.push(chat_id);
+            }
+        }
+        if let Some(secret) = new.secret_chat {
+            self.by_secret_chat.insert(secret, chat_id);
+        }
+        if let Some(call) = new.group_call {
+            self.by_group_call.insert(call, chat_id);
+        }
+    }
+}
 
 /// Ordered chat-list mirror: descending `(order, chat_id)`
 /// (`shared-architecture.md §4`). `BTreeSet<(i64, i64)>` iterated in reverse
@@ -84,6 +200,8 @@ pub struct Options {
 #[derive(Default)]
 pub struct Store {
     pub(crate) chats: RwLock<HashMap<ChatId, Chat>>,
+    /// Reverse lookups into `chats`; written only under its write lock.
+    pub(crate) links: RwLock<ChatLinks>,
     pub(crate) users: RwLock<HashMap<UserId, User>>,
     /// Groups and channels, kept for the member status that decides who may
     /// post (`permissions::send_rights`).
@@ -120,7 +238,7 @@ pub struct Store {
 
 impl Store {
     pub fn chat(&self, id: ChatId) -> Option<Chat> {
-        self.chats.read().expect("chats lock").get(&id).cloned()
+        self.chats.read_unpoisoned().get(&id).cloned()
     }
 
     /// Reads a chat without copying it. `Chat` owns its title, photo, draft
@@ -129,7 +247,7 @@ impl Store {
     /// pipeline. The closure runs under the read lock, so it must not block
     /// and must not read the store again.
     pub fn with_chat<R>(&self, id: ChatId, f: impl FnOnce(&Chat) -> R) -> Option<R> {
-        self.chats.read().expect("chats lock").get(&id).map(f)
+        self.chats.read_unpoisoned().get(&id).map(f)
     }
 
     /// Every chat list the chat currently holds a position in.
@@ -139,11 +257,11 @@ impl Store {
     }
 
     pub fn file(&self, id: FileId) -> Option<FileRef> {
-        self.files.read().expect("files lock").get(&id).cloned()
+        self.files.read_unpoisoned().get(&id).cloned()
     }
 
     pub fn user(&self, id: UserId) -> Option<User> {
-        self.users.read().expect("users lock").get(&id).cloned()
+        self.users.read_unpoisoned().get(&id).cloned()
     }
 
     /// Reads a user without copying it — the borrowing counterpart of
@@ -151,60 +269,57 @@ impl Store {
     /// name or a flag. The closure runs under the read lock, so it must not
     /// block and must not read the store again.
     pub fn with_user<R>(&self, id: UserId, f: impl FnOnce(&User) -> R) -> Option<R> {
-        self.users.read().expect("users lock").get(&id).map(f)
+        self.users.read_unpoisoned().get(&id).map(f)
     }
 
     pub fn secret_chat(&self, id: SecretChatId) -> Option<SecretChat> {
-        self.secret_chats
-            .read()
-            .expect("secret chats lock")
-            .get(&id)
-            .cloned()
+        self.secret_chats.read_unpoisoned().get(&id).cloned()
     }
 
     /// The chat carrying a given secret chat. `updateSecretChat` names only
     /// the secret chat id, but every consumer keys off the chat id, so the
     /// reducer resolves it here before publishing.
     pub fn chat_id_for_secret_chat(&self, secret_chat_id: SecretChatId) -> Option<ChatId> {
-        self.chats
-            .read()
-            .expect("chats lock")
-            .values()
-            .find(|chat| chat.kind.secret_chat_id() == Some(secret_chat_id))
-            .map(|chat| chat.id)
+        self.links
+            .read_unpoisoned()
+            .by_secret_chat
+            .get(&secret_chat_id)
+            .copied()
+    }
+
+    /// The private chat and every secret chat with one person — the chats
+    /// whose row and header name them.
+    pub fn chats_with_peer(&self, user_id: UserId) -> Vec<ChatId> {
+        self.links
+            .read_unpoisoned()
+            .by_peer
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn call(&self, id: CallId) -> Option<Call> {
-        self.calls.read().expect("calls lock").get(&id).cloned()
+        self.calls.read_unpoisoned().get(&id).cloned()
     }
 
     pub fn group_call(&self, id: GroupCallId) -> Option<GroupCall> {
-        self.group_calls
-            .read()
-            .expect("group calls lock")
-            .get(&id)
-            .cloned()
+        self.group_calls.read_unpoisoned().get(&id).cloned()
     }
 
     /// The chat a group call belongs to. `updateGroupCall` names only the
     /// call, but the surface keys off the chat, so the reducer resolves it
     /// here before publishing — the same rule secret chats follow.
     pub fn chat_id_for_group_call(&self, group_call_id: GroupCallId) -> Option<ChatId> {
-        self.chats
-            .read()
-            .expect("chats lock")
-            .values()
-            .find(|chat| {
-                chat.video_chat
-                    .is_some_and(|video_chat| video_chat.group_call_id == group_call_id)
-            })
-            .map(|chat| chat.id)
+        self.links
+            .read_unpoisoned()
+            .by_group_call
+            .get(&group_call_id)
+            .copied()
     }
 
     pub fn group_call_participants(&self, id: GroupCallId) -> Vec<GroupCallParticipant> {
         self.group_call_participants
-            .read()
-            .expect("group call participants lock")
+            .read_unpoisoned()
             .get(&id)
             .cloned()
             .unwrap_or_default()
@@ -213,8 +328,7 @@ impl Store {
     /// This user's own record in a call, which decides the mute button.
     pub fn group_call_self(&self, id: GroupCallId) -> Option<GroupCallParticipant> {
         self.group_call_participants
-            .read()
-            .expect("group call participants lock")
+            .read_unpoisoned()
             .get(&id)?
             .iter()
             .find(|participant| participant.is_current_user)
@@ -222,26 +336,16 @@ impl Store {
     }
 
     pub fn calls(&self) -> Vec<Call> {
-        self.calls
-            .read()
-            .expect("calls lock")
-            .values()
-            .cloned()
-            .collect()
+        self.calls.read_unpoisoned().values().cloned().collect()
     }
 
     pub fn notification(&self, key: NotificationKey) -> Option<NotificationItem> {
-        self.notifications
-            .read()
-            .expect("notifications lock")
-            .get(&key)
-            .cloned()
+        self.notifications.read_unpoisoned().get(&key).cloned()
     }
 
     pub fn notifications(&self) -> Vec<NotificationItem> {
         self.notifications
-            .read()
-            .expect("notifications lock")
+            .read_unpoisoned()
             .values()
             .cloned()
             .collect()
@@ -253,8 +357,7 @@ impl Store {
 
     pub fn call_signals_after(&self, id: CallId, sequence: u64) -> Vec<CallSignal> {
         self.call_signals
-            .read()
-            .expect("call signals lock")
+            .read_unpoisoned()
             .get(&id)
             .map(|signals| {
                 signals
@@ -267,25 +370,16 @@ impl Store {
     }
 
     pub fn supergroup(&self, id: i64) -> Option<Supergroup> {
-        self.supergroups
-            .read()
-            .expect("supergroups lock")
-            .get(&id)
-            .cloned()
+        self.supergroups.read_unpoisoned().get(&id).cloned()
     }
 
     pub fn basic_group(&self, id: i64) -> Option<BasicGroup> {
-        self.basic_groups
-            .read()
-            .expect("basic groups lock")
-            .get(&id)
-            .cloned()
+        self.basic_groups.read_unpoisoned().get(&id).cloned()
     }
 
     pub fn chat_actions(&self, chat_id: ChatId) -> Vec<ChatAction> {
         self.chat_actions
-            .read()
-            .expect("chat actions lock")
+            .read_unpoisoned()
             .get(&chat_id)
             .cloned()
             .unwrap_or_default()
@@ -376,16 +470,16 @@ impl Store {
     }
 
     pub fn options(&self) -> Options {
-        self.options.read().expect("options lock").clone()
+        self.options.read_unpoisoned().clone()
     }
 
     /// The chat folders TDLib last reported; `None` before it has.
     pub fn chat_folders(&self) -> Option<Vec<crate::account::ChatFolder>> {
-        self.chat_folders.read().expect("chat folders lock").clone()
+        self.chat_folders.read_unpoisoned().clone()
     }
 
     pub fn my_id(&self) -> UserId {
-        self.options.read().expect("options lock").my_id
+        self.options.read_unpoisoned().my_id
     }
 
     /// Max message length in UTF-16 code units; TDLib default 4096 until the
@@ -412,7 +506,7 @@ impl Store {
     /// A TDLib limit, or the documented default until `updateOption` brings
     /// the real one. An option this client has not been told is 0.
     fn positive_option(&self, pick: fn(&Options) -> i64, default: usize) -> usize {
-        let value = pick(&self.options.read().expect("options lock"));
+        let value = pick(&self.options.read_unpoisoned());
         if value > 0 {
             value as usize
         } else {
@@ -420,8 +514,10 @@ impl Store {
         }
     }
 
+    /// Reads one chat list's index. The closure runs under the read lock, so
+    /// it must not block and must not read the store again.
     pub fn with_chat_list<R>(&self, key: ChatListKey, f: impl FnOnce(&ChatListIndex) -> R) -> R {
-        let lists = self.chat_lists.read().expect("chat_lists lock");
+        let lists = self.chat_lists.read_unpoisoned();
         static EMPTY: std::sync::OnceLock<ChatListIndex> = std::sync::OnceLock::new();
         match lists.get(&key) {
             Some(index) => f(index),
@@ -455,11 +551,11 @@ pub struct StoreWriter {
 
 impl StoreWriter {
     pub(crate) fn upsert_chat(&self, chat: Chat) {
-        self.store
-            .chats
-            .write()
-            .expect("chats lock")
-            .insert(chat.id, chat);
+        let id = chat.id;
+        let new = LinkKeys::of(&chat);
+        let mut chats = self.store.chats.write_unpoisoned();
+        let old = chats.insert(id, chat).map(|old| LinkKeys::of(&old));
+        self.store.links.write_unpoisoned().relink(id, old, new);
     }
 
     pub(crate) fn with_chat_mut(&self, id: ChatId, f: impl FnOnce(&mut Chat)) -> bool {
@@ -469,21 +565,24 @@ impl StoreWriter {
     /// Mutates a chat and returns whatever the closure reports. Lets a caller
     /// compare the previous value against the new one inside the single write
     /// lock, instead of cloning the whole chat first just to read two fields.
+    ///
+    /// The closure may change what the chat is linked by (its video chat,
+    /// say), so the reverse lookups are brought along before the lock goes.
     pub(crate) fn update_chat<R>(&self, id: ChatId, f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
+        let mut chats = self.store.chats.write_unpoisoned();
+        let chat = chats.get_mut(&id)?;
+        let before = LinkKeys::of(chat);
+        let result = f(chat);
+        let after = LinkKeys::of(chat);
         self.store
-            .chats
-            .write()
-            .expect("chats lock")
-            .get_mut(&id)
-            .map(f)
+            .links
+            .write_unpoisoned()
+            .relink(id, Some(before), after);
+        Some(result)
     }
 
     pub(crate) fn upsert_user(&self, user: User) {
-        self.store
-            .users
-            .write()
-            .expect("users lock")
-            .insert(user.id, user);
+        self.store.users.write_unpoisoned().insert(user.id, user);
     }
 
     /// Returns whether a *known* group's member status changed. The first
@@ -491,7 +590,7 @@ impl StoreWriter {
     /// and the alternative — a chat scan per group at start-up — is
     /// quadratic in the size of the account.
     pub(crate) fn upsert_supergroup(&self, group: Supergroup) -> bool {
-        let mut groups = self.store.supergroups.write().expect("supergroups lock");
+        let mut groups = self.store.supergroups.write_unpoisoned();
         let changed = groups
             .get(&group.id)
             .is_some_and(|previous| previous != &group);
@@ -503,14 +602,14 @@ impl StoreWriter {
     /// counts: the chat row and the conversation header render the secret
     /// chat's state, so they have to be told about it once it exists.
     pub(crate) fn upsert_secret_chat(&self, secret: SecretChat) -> bool {
-        let mut chats = self.store.secret_chats.write().expect("secret chats lock");
+        let mut chats = self.store.secret_chats.write_unpoisoned();
         let changed = chats.get(&secret.id) != Some(&secret);
         chats.insert(secret.id, secret);
         changed
     }
 
     pub(crate) fn upsert_basic_group(&self, group: BasicGroup) -> bool {
-        let mut groups = self.store.basic_groups.write().expect("basic groups lock");
+        let mut groups = self.store.basic_groups.write_unpoisoned();
         let changed = groups
             .get(&group.id)
             .is_some_and(|previous| previous != &group);
@@ -519,11 +618,13 @@ impl StoreWriter {
     }
 
     /// Chats matching a predicate, for the rare fan-out from a group change.
+    /// The predicate runs under the chats read lock, so it must not block
+    /// and must not read the store again: std's `RwLock` is not reentrant,
+    /// and a second read queued behind a waiting writer deadlocks.
     pub(crate) fn chats_matching(&self, f: impl Fn(&Chat) -> bool) -> Vec<ChatId> {
         self.store
             .chats
-            .read()
-            .expect("chats lock")
+            .read_unpoisoned()
             .values()
             .filter(|chat| f(chat))
             .map(|chat| chat.id)
@@ -531,7 +632,7 @@ impl StoreWriter {
     }
 
     pub(crate) fn with_user_mut(&self, id: UserId, f: impl FnOnce(&mut User)) {
-        if let Some(user) = self.store.users.write().expect("users lock").get_mut(&id) {
+        if let Some(user) = self.store.users.write_unpoisoned().get_mut(&id) {
             f(user);
         }
     }
@@ -543,7 +644,7 @@ impl StoreWriter {
         sender: MessageSender,
         action: Option<ChatActionKind>,
     ) {
-        let mut by_chat = self.store.chat_actions.write().expect("chat actions lock");
+        let mut by_chat = self.store.chat_actions.write_unpoisoned();
         let actions = by_chat.entry(chat_id).or_default();
         if let Some(index) = actions.iter().position(|entry| entry.sender == sender) {
             match action {
@@ -562,7 +663,7 @@ impl StoreWriter {
 
     /// Applies one chat position; returns whether the ordered index changed.
     pub(crate) fn set_position(&self, chat_id: ChatId, position: &ChatPosition) -> bool {
-        let mut lists = self.store.chat_lists.write().expect("chat_lists lock");
+        let mut lists = self.store.chat_lists.write_unpoisoned();
         lists
             .entry(position.list)
             .or_default()
@@ -570,26 +671,17 @@ impl StoreWriter {
     }
 
     pub(crate) fn upsert_file(&self, file: FileRef) {
-        self.store
-            .files
-            .write()
-            .expect("files lock")
-            .insert(file.id, file);
+        self.store.files.write_unpoisoned().insert(file.id, file);
     }
 
     pub(crate) fn upsert_call(&self, call: Call) {
-        self.store
-            .calls
-            .write()
-            .expect("calls lock")
-            .insert(call.id, call);
+        self.store.calls.write_unpoisoned().insert(call.id, call);
     }
 
     pub(crate) fn upsert_group_call(&self, call: GroupCall) {
         self.store
             .group_calls
-            .write()
-            .expect("group calls lock")
+            .write_unpoisoned()
             .insert(call.id, call);
     }
 
@@ -601,11 +693,7 @@ impl StoreWriter {
         group_call_id: GroupCallId,
         participant: GroupCallParticipant,
     ) -> Vec<GroupCallParticipant> {
-        let mut all = self
-            .store
-            .group_call_participants
-            .write()
-            .expect("group call participants lock");
+        let mut all = self.store.group_call_participants.write_unpoisoned();
         let existing = all.entry(group_call_id).or_default();
         *existing = crate::group_call::merge_participant(existing, participant);
         existing.clone()
@@ -621,23 +709,18 @@ impl StoreWriter {
         crate::group_call::sort_participants(&mut participants);
         self.store
             .group_call_participants
-            .write()
-            .expect("group call participants lock")
+            .write_unpoisoned()
             .insert(group_call_id, participants);
     }
 
     pub(crate) fn push_call_signal(&self, call_id: CallId, data: Vec<u8>) -> u64 {
         const CAP: usize = 256;
         let sequence = {
-            let mut next = self
-                .store
-                .next_call_signal_sequence
-                .write()
-                .expect("call signal sequence lock");
+            let mut next = self.store.next_call_signal_sequence.write_unpoisoned();
             *next = next.saturating_add(1);
             *next
         };
-        let mut all = self.store.call_signals.write().expect("call signals lock");
+        let mut all = self.store.call_signals.write_unpoisoned();
         let signals = all.entry(call_id).or_default();
         signals.push_back(CallSignal { sequence, data });
         while signals.len() > CAP {
@@ -654,8 +737,7 @@ impl StoreWriter {
     ) {
         self.store
             .notification_groups
-            .write()
-            .expect("notification groups lock")
+            .write_unpoisoned()
             .insert(group_id, (chat_id, kind));
     }
 
@@ -665,8 +747,7 @@ impl StoreWriter {
     ) -> Option<(ChatId, NotificationGroupKind)> {
         self.store
             .notification_groups
-            .read()
-            .expect("notification groups lock")
+            .read_unpoisoned()
             .get(&group_id)
             .copied()
     }
@@ -674,30 +755,29 @@ impl StoreWriter {
     pub(crate) fn upsert_notification(&self, item: NotificationItem) {
         self.store
             .notifications
-            .write()
-            .expect("notifications lock")
+            .write_unpoisoned()
             .insert(item.key, item);
     }
 
     pub(crate) fn remove_notification(&self, key: NotificationKey) {
-        self.store
-            .notifications
-            .write()
-            .expect("notifications lock")
-            .remove(&key);
+        self.store.notifications.write_unpoisoned().remove(&key);
     }
 
+    /// Empties the notification mirror for a new `updateActiveNotifications`
+    /// snapshot and returns what was in it.
+    ///
+    /// Both maps are cleared under both locks, so no reader sees groups gone
+    /// and their notifications still there. And the mirror stops claiming to
+    /// be synchronized until [`StoreWriter::finish_notification_sync`] says
+    /// the new snapshot is in: an empty mirror mid-resync is not a complete
+    /// one.
     pub(crate) fn reset_notifications(&self) -> Vec<NotificationKey> {
+        let mut groups = self.store.notification_groups.write_unpoisoned();
+        let mut notifications = self.store.notifications.write_unpoisoned();
         self.store
-            .notification_groups
-            .write()
-            .expect("notification groups lock")
-            .clear();
-        let mut notifications = self
-            .store
-            .notifications
-            .write()
-            .expect("notifications lock");
+            .notifications_synchronized
+            .store(false, Ordering::Release);
+        groups.clear();
         let keys = notifications.keys().copied().collect();
         notifications.clear();
         keys
@@ -710,11 +790,11 @@ impl StoreWriter {
     }
 
     pub(crate) fn set_chat_folders(&self, folders: Vec<crate::account::ChatFolder>) {
-        *self.store.chat_folders.write().expect("chat folders lock") = Some(folders);
+        *self.store.chat_folders.write_unpoisoned() = Some(folders);
     }
 
     pub(crate) fn set_option(&self, name: &str, value: &serde_json::Value) {
-        let mut options = self.store.options.write().expect("options lock");
+        let mut options = self.store.options.write_unpoisoned();
         let as_i64 = || crate::types::parse_int64(&value["value"]);
         match name {
             "my_id" => options.my_id = as_i64(),
@@ -725,66 +805,37 @@ impl StoreWriter {
         }
     }
 
+    /// Forgets everything the session mirrored, for a client that closed.
+    ///
+    /// Every map goes, the secret chats with their key hashes included —
+    /// leaving those would answer `secret_chat` and the send rights of a
+    /// reused id with the previous session's state. The signaling sequence
+    /// is the one thing kept: it only ever counts up, so a cursor a call
+    /// consumer saved before this can never skip the packets after it.
     pub(crate) fn clear(&self) {
-        self.store.chats.write().expect("chats lock").clear();
-        self.store.users.write().expect("users lock").clear();
-        self.store
-            .supergroups
-            .write()
-            .expect("supergroups lock")
-            .clear();
-        self.store
-            .basic_groups
-            .write()
-            .expect("basic groups lock")
-            .clear();
-        self.store
-            .chat_actions
-            .write()
-            .expect("chat actions lock")
-            .clear();
-        self.store
-            .chat_lists
-            .write()
-            .expect("chat_lists lock")
-            .clear();
-        self.store.files.write().expect("files lock").clear();
-        self.store.calls.write().expect("calls lock").clear();
-        self.store
-            .group_calls
-            .write()
-            .expect("group calls lock")
-            .clear();
+        self.store.chats.write_unpoisoned().clear();
+        *self.store.links.write_unpoisoned() = ChatLinks::default();
+        self.store.secret_chats.write_unpoisoned().clear();
+        self.store.users.write_unpoisoned().clear();
+        self.store.supergroups.write_unpoisoned().clear();
+        self.store.basic_groups.write_unpoisoned().clear();
+        self.store.chat_actions.write_unpoisoned().clear();
+        self.store.chat_lists.write_unpoisoned().clear();
+        self.store.files.write_unpoisoned().clear();
+        self.store.calls.write_unpoisoned().clear();
+        self.store.group_calls.write_unpoisoned().clear();
         self.store
             .group_call_participants
-            .write()
-            .expect("group call participants lock")
+            .write_unpoisoned()
             .clear();
-        self.store
-            .call_signals
-            .write()
-            .expect("call signals lock")
-            .clear();
-        self.store
-            .notification_groups
-            .write()
-            .expect("notification groups lock")
-            .clear();
-        self.store
-            .notifications
-            .write()
-            .expect("notifications lock")
-            .clear();
+        self.store.call_signals.write_unpoisoned().clear();
+        self.store.notification_groups.write_unpoisoned().clear();
+        self.store.notifications.write_unpoisoned().clear();
         self.store
             .notifications_synchronized
             .store(false, Ordering::Release);
-        *self
-            .store
-            .next_call_signal_sequence
-            .write()
-            .expect("call signal sequence lock") = 0;
-        *self.store.options.write().expect("options lock") = Options::default();
-        *self.store.chat_folders.write().expect("chat folders lock") = None;
+        *self.store.options.write_unpoisoned() = Options::default();
+        *self.store.chat_folders.write_unpoisoned() = None;
     }
 }
 
@@ -936,6 +987,134 @@ mod tests {
         writer.set_chat_action(7, alice, None);
         writer.set_chat_action(7, bob, None);
         assert!(store.chat_actions(7).is_empty());
+    }
+
+    fn writer() -> (std::sync::Arc<Store>, StoreWriter) {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        (store, writer)
+    }
+
+    fn secret(id: SecretChatId) -> SecretChat {
+        SecretChat::parse(&serde_json::json!({
+            "id": id,
+            "user_id": 3,
+            "state": {"@type": "secretChatStateReady"},
+            "key_hash": "AQID",
+            "layer": 144,
+        }))
+    }
+
+    /// A closed session's secret chats — state and key hash — must not
+    /// answer for a reused id afterwards.
+    #[test]
+    fn clearing_forgets_secret_chats() {
+        let (store, writer) = writer();
+        writer.upsert_secret_chat(secret(5));
+        assert!(store.secret_chat(5).is_some());
+        writer.clear();
+        assert!(store.secret_chat(5).is_none());
+    }
+
+    /// A call consumer's cursor is a sequence number; restarting the count
+    /// would hide every packet until it passed the old cursor again.
+    #[test]
+    fn the_signaling_sequence_keeps_counting_across_a_clear() {
+        let (store, writer) = writer();
+        let before = writer.push_call_signal(7, vec![1]);
+        writer.clear();
+        let after = writer.push_call_signal(7, vec![2]);
+        assert!(after > before);
+        assert_eq!(store.call_signals_after(7, before).len(), 1);
+    }
+
+    #[test]
+    fn a_notification_resync_is_not_synchronized_until_it_finishes() {
+        let (store, writer) = writer();
+        writer.finish_notification_sync();
+        writer.set_notification_group(1, 7, NotificationGroupKind::Messages);
+        assert!(store.notifications_synchronized());
+        writer.reset_notifications();
+        assert!(
+            !store.notifications_synchronized(),
+            "an empty mirror mid-resync read as complete"
+        );
+        assert!(writer.notification_group(1).is_none());
+        writer.finish_notification_sync();
+        assert!(store.notifications_synchronized());
+    }
+
+    fn private_chat(id: ChatId, user_id: UserId) -> Chat {
+        Chat::parse(&serde_json::json!({
+            "id": id,
+            "type": {"@type": "chatTypePrivate", "user_id": user_id},
+            "title": "Alice",
+        }))
+    }
+
+    fn secret_chat(id: ChatId, user_id: UserId, secret_chat_id: SecretChatId) -> Chat {
+        Chat::parse(&serde_json::json!({
+            "id": id,
+            "type": {
+                "@type": "chatTypeSecret",
+                "user_id": user_id,
+                "secret_chat_id": secret_chat_id,
+            },
+            "title": "Alice",
+        }))
+    }
+
+    /// The lookups the reducer makes per update, answered without a scan —
+    /// and kept right as chats arrive, change and go.
+    #[test]
+    fn reverse_lookups_follow_every_chat_write() {
+        let (store, writer) = writer();
+        writer.upsert_chat(private_chat(3, 3));
+        writer.upsert_chat(secret_chat(-40, 3, 9));
+        let mut peers = store.chats_with_peer(3);
+        peers.sort_unstable();
+        assert_eq!(peers, vec![-40, 3]);
+        assert_eq!(store.chat_id_for_secret_chat(9), Some(-40));
+        assert!(store.chats_with_peer(4).is_empty());
+
+        // A video chat starts, then moves to another call.
+        let call = |id: GroupCallId| {
+            VideoChat::parse(&serde_json::json!({"group_call_id": id, "has_participants": true}))
+        };
+        assert!(writer.with_chat_mut(3, |chat| chat.video_chat = call(21)));
+        assert_eq!(store.chat_id_for_group_call(21), Some(3));
+        assert!(writer.with_chat_mut(3, |chat| chat.video_chat = call(22)));
+        assert_eq!(store.chat_id_for_group_call(21), None);
+        assert_eq!(store.chat_id_for_group_call(22), Some(3));
+
+        // A chat replaced wholesale by one about someone else.
+        writer.upsert_chat(private_chat(-40, 5));
+        assert_eq!(store.chats_with_peer(3), vec![3]);
+        assert_eq!(store.chats_with_peer(5), vec![-40]);
+        assert_eq!(store.chat_id_for_secret_chat(9), None);
+
+        writer.clear();
+        assert!(store.chats_with_peer(3).is_empty());
+        assert_eq!(store.chat_id_for_group_call(22), None);
+    }
+
+    /// One reader's panic, or the reducer's, must not become a panic in
+    /// every later reader.
+    #[test]
+    fn a_poisoned_lock_is_still_readable() {
+        let (store, writer) = writer();
+        writer.upsert_chat(private_chat(3, 3));
+        let poisoner = std::sync::Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.chats.write().expect("unpoisoned yet");
+            panic!("a reducer closure panicked");
+        })
+        .join();
+        assert!(store.chats.is_poisoned());
+        assert_eq!(store.chat(3).map(|chat| chat.id), Some(3));
+        assert!(writer.with_chat_mut(3, |chat| chat.title = "Bob".into()));
     }
 
     #[test]

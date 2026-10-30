@@ -682,9 +682,11 @@ pub fn delete_extras(
 
 /// Telegram's own slow-mode choices, in seconds. `0` is off.
 ///
-/// These are the six the server accepts; a value the user cannot type is a
-/// value the server cannot refuse, which is why this is a fixed list rather
-/// than a number field.
+/// Off and the six delays Telegram's apps offer. `setChatSlowModeDelay` also
+/// takes 5 seconds, which no app offers; a chat another client set to it
+/// still shows it, through [`slow_mode_options`]. A value the user cannot
+/// type is a value the server cannot refuse, which is why this is a fixed
+/// list rather than a number field.
 pub const SLOW_MODE_DELAYS: [i64; 7] = [0, 10, 30, 60, 300, 900, 3600];
 
 /// The index of the chat's current slow mode in [`SLOW_MODE_DELAYS`],

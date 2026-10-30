@@ -24,7 +24,7 @@ impl Session {
             .ok_or_else(|| TdError::Decode("getMessageThread returned no thread".into()))?;
         self.wait_for_chat(info.chat_id, events).await?;
         {
-            let mut cache = self.messages.lock().expect("message cache lock");
+            let mut cache = self.messages.lock_unpoisoned();
             for message in &info.messages {
                 cache.insert(message.clone());
             }
@@ -44,7 +44,7 @@ impl Session {
         let response = self.handle.send_raw(request).await?;
         let messages = parse_messages(&response);
         {
-            let mut cache = self.messages.lock().expect("message cache lock");
+            let mut cache = self.messages.lock_unpoisoned();
             for message in &messages {
                 cache.insert(message.clone());
             }
@@ -62,10 +62,7 @@ impl Session {
             }))
             .await?;
         let message = Message::parse(&v);
-        self.messages
-            .lock()
-            .expect("message cache lock")
-            .insert(message.clone());
+        self.messages.lock_unpoisoned().insert(message.clone());
         Ok(message)
     }
 

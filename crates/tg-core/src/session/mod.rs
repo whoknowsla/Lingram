@@ -21,13 +21,13 @@ use crate::account::{
 };
 use crate::commands::BotCommand;
 use crate::config::ApiCredentials;
-use crate::events::{EventFilter, EventHub, SemanticEvent};
+use crate::events::{EventFilter, EventHub};
 use crate::links::{ChatInvite, ChatJoin, MessageLinkTarget, TelegramLink};
 use crate::loader::HistoryRequest;
 use crate::mentions::MentionCandidate;
 use crate::payment;
 use crate::reducer::{self, BootstrapConfig, MessageCache, Reducer};
-use crate::store::{Store, StoreWriter};
+use crate::store::{RecoverMutex, Store, StoreWriter};
 use crate::types::*;
 
 struct RuntimeOwner {
@@ -272,23 +272,17 @@ impl Session {
     /// has been unlocked, say. Does nothing unless the open was refused.
     pub fn retry_database_open(&self) {
         if matches!(*self.database_rx.borrow(), DatabaseState::Refused(_)) {
-            self.database_retry.notify_one();
+            reducer::request_database_retry(&self.database_retry);
         }
     }
 
-    pub fn subscribe(
-        &self,
-        filter: EventFilter,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<SemanticEvent> {
+    pub fn subscribe(&self, filter: EventFilter) -> crate::events::Subscription {
         self.hub.subscribe(filter)
     }
 
     /// Live-update message payload cache (ADR-2 store re-read).
     pub fn cached_message(&self, chat_id: ChatId, message_id: MessageId) -> Option<Message> {
-        self.messages
-            .lock()
-            .expect("message cache lock")
-            .get(chat_id, message_id)
+        self.messages.lock_unpoisoned().get(chat_id, message_id)
     }
 
     /// One user, from the store when it is there and from TDLib when it is
@@ -420,7 +414,7 @@ impl Session {
     /// future that awaits it.
     async fn wait_for_store(
         &self,
-        events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+        events: crate::events::Subscription,
         what: &str,
         ready: impl Fn(&Store) -> bool + Send + Sync + 'static,
     ) -> TdResult<()> {
@@ -454,7 +448,7 @@ const STORE_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
 /// The body of [`Session::wait_for_store`]; needs a Tokio timer.
 async fn store_catch_up(
     store: Arc<Store>,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<SemanticEvent>,
+    mut events: crate::events::Subscription,
     limit: std::time::Duration,
     ready: impl Fn(&Store) -> bool,
 ) -> StoreWait {
@@ -1013,6 +1007,7 @@ pub fn describe_auth_error(error: &TdError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::SemanticEvent;
 
     /// Completes after `polls` pending polls, waking itself each time, so
     /// futures finish in an order other than the one they were given in.
