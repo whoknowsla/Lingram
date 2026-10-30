@@ -802,11 +802,12 @@ impl Controller {
             .into_iter()
             .filter(|id| self.session.store.with_chat(*id, |_| ()).is_some())
             .collect();
-        let focused = self
-            .list
-            .focus_child()
-            .and_downcast::<gtk::ListBoxRow>()
-            .map(|row| row_chat_id(&row));
+        let focused_row = self.list.focus_child().and_downcast::<gtk::ListBoxRow>();
+        let focused = focused_row.as_ref().map(row_chat_id);
+        // Where the keyboard was, for when the store no longer lists that
+        // chat: its Removed event may still be queued behind this one, and
+        // finds no row left to move focus from.
+        let focused_index = focused_row.and_then(|row| usize::try_from(row.index()).ok());
         if let Some(focused) = focused {
             let still_listed = self
                 .session
@@ -859,6 +860,11 @@ impl Controller {
             let index = self.order.borrow().iter().position(|&id| id == selected);
             if let Some(row) = index.and_then(|index| self.list.row_at_index(index as i32)) {
                 self.list.select_row(Some(&row));
+            }
+        }
+        if let (Some(focused), Some(index)) = (focused, focused_index) {
+            if !self.order.borrow().contains(&focused) {
+                self.focus_row_near(index);
             }
         }
         self.notify_populated();
