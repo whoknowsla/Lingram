@@ -14,11 +14,12 @@ use tg_i18n::t;
 use super::{action_row, category, Category, Ctx};
 use crate::announcer::Class;
 
-/// How long the text size has to stay put before it is applied and saved.
+/// How long the text size has to stay put before it is applied.
 ///
 /// Every step of the spin row — and a held arrow key or a held + button is
 /// a step per repeat — used to write `settings.json` and re-run every
-/// preference listener, the CSS reload among them, on the main thread.
+/// preference listener, the CSS reload among them, on the main thread. The
+/// value itself is recorded at once, so a quit inside this wait keeps it.
 const TEXT_SIZE_SETTLE: Duration = Duration::from_millis(300);
 
 /// The text size waiting for the spin row to settle.
@@ -98,12 +99,13 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         ctx,
         move |spin| {
             let value = spin.value();
+            ctx.prefs.record(|settings| settings.font_scale = value);
             let ctx = Rc::clone(&ctx);
             crate::timers::debounce(
                 &pending,
                 |pending| &pending.timer,
                 TEXT_SIZE_SETTLE,
-                move |_| ctx.prefs.update(|settings| settings.font_scale = value),
+                move |_| ctx.prefs.notify_in_force(),
             );
         }
     ));

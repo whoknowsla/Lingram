@@ -165,6 +165,14 @@ impl Prefs {
         *self.inner.pending_save.borrow_mut() = Some(timer);
     }
 
+    /// Hands every listener what is in force, for a [`Prefs::record`]ed
+    /// change whose effect was held back on purpose: the text size is kept
+    /// from its first step, so a quit before the spin row settles still
+    /// finds it on disk, but restyling the window waits until it has.
+    pub fn notify_in_force(&self) {
+        self.notify(&self.get());
+    }
+
     /// Writes a [`Prefs::record`]ed change that is still waiting, now — for
     /// the application's shutdown, after which no timer runs.
     pub fn flush(&self) {
@@ -393,5 +401,35 @@ mod tests {
             .update_and_save(|settings| settings.split_view = true)
             .is_ok());
         assert!(prefs.get().split_view);
+    }
+
+    /// The text size's path: a recorded change is in force and, once
+    /// flushed at shutdown, on disk, but no listener hears it until it is
+    /// handed on.
+    #[test]
+    fn a_recorded_change_is_kept_by_flush_and_heard_only_when_handed_on() {
+        let _globals = crate::process_globals::lock();
+        let dir = std::env::temp_dir().join(format!("lingram-prefs-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let prefs = Prefs::load(dir.clone());
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        prefs.connect_changed({
+            let heard = Rc::clone(&heard);
+            move |settings| heard.borrow_mut().push(settings.font_scale)
+        });
+        let before = prefs.get().font_scale;
+        let chosen = before + 0.25;
+
+        prefs.record(|settings| settings.font_scale = chosen);
+        assert_eq!(prefs.get().font_scale, chosen);
+        assert_eq!(*heard.borrow(), [before]);
+
+        prefs.flush();
+        assert_eq!(AppSettings::load(&dir).font_scale, chosen);
+
+        prefs.notify_in_force();
+        assert_eq!(*heard.borrow(), [before, chosen]);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
