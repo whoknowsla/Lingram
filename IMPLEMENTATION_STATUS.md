@@ -817,10 +817,12 @@ file log verbosity 1, stderr not redirected).
     not read a `PULSE_SINK` environment variable (checked against the
     installed library, not assumed). So after that fallback starts, the app
     asks the sound server — through `pactl`, already used to read the system
-    default — to move the sink-inputs belonging to *this process* onto the
-    chosen device, retrying a few times because the stream appears well after
-    playback starts. Streams belonging to any other process are never touched:
-    moving them could reroute the screen reader itself. Where no
+    default — to move the GStreamer sink-inputs belonging to *this process*
+    onto the chosen device, retrying a few times because the stream appears
+    well after playback starts. Streams belonging to any other process are
+    never touched: moving them could reroute the screen reader itself. Nor
+    are a call's, which come from NTgCalls' own sound-server client and play
+    where the call window sent them. Where no
     PulseAudio-compatible server exists the GStreamer fallback keeps following
     the system default.
 
@@ -2793,7 +2795,8 @@ a control that already existed at one point and was bypassed at a sibling.
      draws into `GL_FRAMEBUFFER_BINDING`, never 0, on every render; a libmpv
      render context alive at drop leaks the core rather than calling
      `mpv_terminate_destroy`. `GtkMediaFile` routing moves only this
-     process's sink-inputs that appeared after the pre-play listing. The
+     process's GStreamer sink-inputs (client named after the application,
+     never a call's) that appeared after the pre-play listing. The
      notification allow-list is keyed by desktop id, and notifications wait
      for the body-format probe.
 

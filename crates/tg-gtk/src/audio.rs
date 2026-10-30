@@ -259,16 +259,19 @@ impl Audio {
     /// `start` is what opens the stream — making the `GtkMediaFile`, whose
     /// pipeline prerolls the moment its file is set, before any `play()` —
     /// and it runs here, once this process's existing streams have been
-    /// listed. Only a
-    /// stream missing from that list is moved: the others are pipelines the
-    /// app already pointed at the device itself, and a call the user may have
-    /// routed somewhere else in its own window. Moving "every stream this
-    /// process owns" took that call with it, and a cue or voice message that
-    /// happened to be playing counted as the stream found, which ended the
-    /// search before GTK had opened the one it was for.
+    /// listed. Only a GStreamer stream missing from that list is moved: the
+    /// others are pipelines the app already pointed at the device itself. A
+    /// call is never a candidate, before or after: its streams belong to
+    /// NTgCalls' own sound-server client, and the user may have routed it
+    /// somewhere else in its own window. Moving "every stream this process
+    /// owns" took that call with it, and a cue or voice message that happened
+    /// to be playing counted as the stream found, which ended the search
+    /// before GTK had opened the one it was for.
     ///
-    /// Every attempt runs, because nothing in the listing says which new
-    /// stream is GTK's; a stream already moved is not moved again. The
+    /// Every attempt runs, because a cue or voice message starting meanwhile
+    /// is a GStreamer stream too and nothing in the listing tells it from
+    /// GTK's; it already plays on the chosen speaker, so moving it there
+    /// changes nothing. A stream already moved is not moved again. The
     /// preference is read at each attempt, so a speaker chosen while the
     /// search runs is the one the stream goes to.
     ///
@@ -281,7 +284,7 @@ impl Audio {
         }
         let audio = self.clone();
         glib::spawn_future_local(async move {
-            let before = glib::future_with_timeout(SNAPSHOT_TIMEOUT, own_streams())
+            let before = glib::future_with_timeout(SNAPSHOT_TIMEOUT, gstreamer_streams())
                 .await
                 .ok()
                 .flatten();
@@ -560,18 +563,23 @@ fn mpv_device_name(factory: Option<&str>, id: &str) -> Option<String> {
     }
 }
 
-/// The sink-input indexes this process owns right now, or `None` when the
-/// sound server could not be asked.
-async fn own_streams() -> Option<Vec<u64>> {
+/// The sink-input indexes GStreamer has open in this process right now, or
+/// `None` when the sound server could not be asked.
+async fn gstreamer_streams() -> Option<Vec<u64>> {
     let json = pactl(&["-f", "json", "list", "sink-inputs"]).await?;
-    Some(own_stream_indexes(&json, &std::process::id().to_string()))
+    let client = glib::application_name();
+    Some(gstreamer_stream_indexes(
+        &json,
+        &std::process::id().to_string(),
+        client.as_deref(),
+    ))
 }
 
-/// Asks the sound server to move this process's streams that are not in
-/// `known` onto `sink`. A stream that moves joins `known`, so a later attempt
-/// leaves it alone; one the server refused is tried again next time.
+/// Asks the sound server to move this process's GStreamer streams that are
+/// not in `known` onto `sink`. A stream that moves joins `known`, so a later
+/// attempt leaves it alone; one the server refused is tried again next time.
 async fn move_new_streams(sink: &str, known: &mut Vec<u64>) {
-    let Some(streams) = own_streams().await else {
+    let Some(streams) = gstreamer_streams().await else {
         return;
     };
     for index in new_streams(&streams, known) {
@@ -593,10 +601,14 @@ fn new_streams(streams: &[u64], known: &[u64]) -> Vec<u64> {
         .collect()
 }
 
-/// The sink-input indexes belonging to this process, out of `pactl -f json
-/// list sink-inputs`. Everything else on the machine is somebody else's audio
-/// and must not be touched.
-fn own_stream_indexes(json: &str, pid: &str) -> Vec<u64> {
+/// The sink-input indexes GStreamer opened in this process, out of `pactl -f
+/// json list sink-inputs`. Everything else on the machine is somebody else's
+/// audio and must not be touched. Within the process, `pulsesink` connects as
+/// a client named after `client`, the application name, or after the binary
+/// when there is none (`gst_pulse_client_name`, observed against the
+/// installed plugin); a call's streams come from NTgCalls' own client and
+/// carry its name instead.
+fn gstreamer_stream_indexes(json: &str, pid: &str, client: Option<&str>) -> Vec<u64> {
     let Ok(streams) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
@@ -605,11 +617,14 @@ fn own_stream_indexes(json: &str, pid: &str) -> Vec<u64> {
         .into_iter()
         .flatten()
         .filter(|stream| {
-            stream
-                .get("properties")
-                .and_then(|properties| properties.get("application.process.id"))
-                .and_then(serde_json::Value::as_str)
-                == Some(pid)
+            let Some(properties) = stream.get("properties") else {
+                return false;
+            };
+            let property = |key| properties.get(key).and_then(serde_json::Value::as_str);
+            property("application.process.id") == Some(pid)
+                && property("application.name").is_some_and(|name| {
+                    Some(name) == client.or(property("application.process.binary"))
+                })
         })
         .filter_map(|stream| stream.get("index").and_then(serde_json::Value::as_u64))
         .collect()
@@ -648,29 +663,41 @@ mod tests {
         {"index": 53, "properties": {"application.process.id": "3061",
             "application.name": "speech-dispatcher"}},
         {"index": 106, "properties": {"application.process.id": "77",
-            "application.name": "lingram"}},
+            "application.name": "lingram", "application.process.binary": "lingram"}},
         {"index": 107, "properties": {"application.name": "no pid at all"}},
-        {"index": 108, "properties": {"application.process.id": "77"}}
+        {"index": 108, "properties": {"application.process.id": "77",
+            "application.name": "WEBRTC VoiceEngine",
+            "application.process.binary": "lingram"}},
+        {"index": 109, "properties": {"application.process.id": "77"}}
     ]"#;
 
     #[test]
-    fn only_this_process_streams_are_moved() {
+    fn only_this_process_gstreamer_streams_are_moved() {
         // Moving another application's stream would reroute the screen
-        // reader itself, which is the one sound the user cannot lose.
-        assert_eq!(own_stream_indexes(SINK_INPUTS, "77"), vec![106, 108]);
+        // reader itself, which is the one sound the user cannot lose; and
+        // 108 is a call, which plays where its own window sent it.
+        assert_eq!(
+            gstreamer_stream_indexes(SINK_INPUTS, "77", Some("lingram")),
+            vec![106]
+        );
+    }
+
+    #[test]
+    fn without_an_application_name_gstreamer_goes_by_the_binary() {
+        assert_eq!(gstreamer_stream_indexes(SINK_INPUTS, "77", None), vec![106]);
     }
 
     #[test]
     fn unreadable_stream_listings_move_nothing() {
-        assert!(own_stream_indexes("not json", "77").is_empty());
-        assert!(own_stream_indexes("[]", "77").is_empty());
+        assert!(gstreamer_stream_indexes("not json", "77", Some("lingram")).is_empty());
+        assert!(gstreamer_stream_indexes("[]", "77", Some("lingram")).is_empty());
     }
 
     #[test]
     fn only_streams_opened_after_the_listing_are_moved() {
-        // 106 was already playing — a voice message, or a call routed in its
-        // own window — when the video asked for its stream to be moved.
-        let before = own_stream_indexes(SINK_INPUTS, "77");
+        // 106 was already playing — a voice message — when the video asked
+        // for its stream to be moved.
+        let before = gstreamer_stream_indexes(SINK_INPUTS, "77", Some("lingram"));
         assert_eq!(new_streams(&[106, 108, 131], &[106]), vec![108, 131]);
         assert!(new_streams(&before, &before).is_empty());
     }
