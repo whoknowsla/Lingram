@@ -777,37 +777,88 @@ impl Controller {
         self.fill();
     }
 
-    /// Draws the store's next chats into the window until it holds
-    /// `rendered_cap` rows or the store has no more.
+    /// Makes the rows exactly the store's first `rendered_cap` chats, in the
+    /// store's order — the one rule every list event ends on.
     ///
-    /// The rows mirror the store's first chats, so the next one to draw is
-    /// the one at the store position just past them. A chat already drawn is
-    /// skipped rather than drawn twice: during a burst of reorderings the
-    /// store is already final while the rows are still catching up, and that
-    /// chat's own event will put it where it belongs.
+    /// The store is written before its events are published, so by the time
+    /// a burst of moves reaches the list the store is already final while the
+    /// rows are still catching up. Moving one row per event against that
+    /// final store can leave the rows skipping a chat or out of order (a
+    /// move computed while another chat was still missing lands one place
+    /// off). Comparing the whole window with the store's prefix after each
+    /// event cannot drift: whatever the handler did, the rows end as the
+    /// store says.
+    ///
+    /// The row the keyboard is on is never taken from under the user (the
+    /// rule `trim_to_cap` keeps): if its chat is still in the list but past
+    /// the window, it stays as the last row.
     fn fill(&self) {
         let cap = self.rendered_cap.get();
-        let rendered = self.order.borrow().len();
-        if rendered >= cap {
-            return;
-        }
-        let ids = self
+        let list = self.current_list.get();
+        let mut desired: Vec<ChatId> = self
             .session
             .store
-            .with_chat_list(self.current_list.get(), |idx| {
-                idx.range(rendered, cap - rendered)
-            });
-        for id in ids {
-            if self.order.borrow().len() >= cap {
-                break;
+            .with_chat_list(list, |idx| idx.range(0, cap))
+            .into_iter()
+            .filter(|id| self.session.store.with_chat(*id, |_| ()).is_some())
+            .collect();
+        let focused = self
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .map(|row| row_chat_id(&row));
+        if let Some(focused) = focused {
+            let still_listed = self
+                .session
+                .store
+                .with_chat_list(list, |idx| idx.position_of(focused))
+                .is_some();
+            if still_listed && !desired.contains(&focused) {
+                desired.push(focused);
             }
-            if self.order.borrow().contains(&id) {
-                continue;
+        }
+        let ops = window_ops(&self.order.borrow(), &desired);
+        if ops.is_empty() {
+            self.notify_populated();
+            return;
+        }
+        let selected = self.list.selected_row().map(|row| row_chat_id(&row));
+        for op in ops {
+            match op {
+                WindowOp::Place { id, from, to } => {
+                    let Some(chat) = self.session.store.chat(id) else {
+                        continue;
+                    };
+                    let had_focus = from.and_then(|from| {
+                        let row = self.list.row_at_index(from as i32)?;
+                        let focused = row.has_focus();
+                        self.order.borrow_mut().remove(from);
+                        self.list.remove(&row);
+                        Some(focused)
+                    });
+                    let row = self.make_row(&chat);
+                    self.order.borrow_mut().insert(to, id);
+                    self.list.insert(&row, to as i32);
+                    if had_focus == Some(true) {
+                        row.grab_focus();
+                    }
+                }
+                WindowOp::Truncate(len) => {
+                    while self.order.borrow().len() > len {
+                        let last = self.order.borrow().len() - 1;
+                        self.order.borrow_mut().pop();
+                        if let Some(row) = self.list.row_at_index(last as i32) {
+                            self.list.remove(&row);
+                        }
+                    }
+                }
             }
-            if let Some(chat) = self.session.store.chat(id) {
-                let row = self.make_row(&chat);
-                self.list.append(&row);
-                self.order.borrow_mut().push(id);
+        }
+        // Selection follows the chat, not the index.
+        if let Some(selected) = selected {
+            let index = self.order.borrow().iter().position(|&id| id == selected);
+            if let Some(row) = index.and_then(|index| self.list.row_at_index(index as i32)) {
+                self.list.select_row(Some(&row));
             }
         }
         self.notify_populated();
@@ -825,7 +876,12 @@ impl Controller {
                 }
                 match kind {
                     ChatListChangeKind::Removed => self.remove_row(chat_id),
-                    ChatListChangeKind::Moved => self.move_row(chat_id),
+                    ChatListChangeKind::Moved => {
+                        self.move_row(chat_id);
+                        // The move is placed against a store already
+                        // final for the whole burst; this settles the rest.
+                        self.fill();
+                    }
                     ChatListChangeKind::Updated => self.refresh_row(chat_id),
                 }
             }
@@ -1204,4 +1260,92 @@ fn one_line(text: &str) -> String {
         .take(MAX_CHARS)
         .collect();
     flat.trim().to_owned()
+}
+
+/// One step that turns the drawn rows into the window the store describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOp {
+    /// Put chat `id` at `to`, taking its row out of `from` first if it is
+    /// already drawn (a new row either way: rows are re-made, never moved).
+    Place {
+        id: ChatId,
+        from: Option<usize>,
+        to: usize,
+    },
+    /// Drop every row from this length on.
+    Truncate(usize),
+}
+
+/// The steps from `current` to `desired`, position by position: each place
+/// either already holds its chat or gets it, from further down or new. Rows
+/// already right cost nothing, so a burst that settled on the first event
+/// does no widget work on the rest.
+fn window_ops(current: &[ChatId], desired: &[ChatId]) -> Vec<WindowOp> {
+    let mut order = current.to_vec();
+    let mut ops = Vec::new();
+    for (to, &id) in desired.iter().enumerate() {
+        if order.get(to) == Some(&id) {
+            continue;
+        }
+        let from = order.iter().position(|&drawn| drawn == id);
+        if let Some(from) = from {
+            order.remove(from);
+        }
+        order.insert(to, id);
+        ops.push(WindowOp::Place { id, from, to });
+    }
+    if order.len() > desired.len() {
+        ops.push(WindowOp::Truncate(desired.len()));
+    }
+    ops
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn apply(current: &[ChatId], ops: &[WindowOp]) -> Vec<ChatId> {
+        let mut order = current.to_vec();
+        for op in ops {
+            match *op {
+                WindowOp::Place { id, from, to } => {
+                    if let Some(from) = from {
+                        assert_eq!(order.remove(from), id);
+                    }
+                    order.insert(to, id);
+                }
+                WindowOp::Truncate(len) => order.truncate(len),
+            }
+        }
+        order
+    }
+
+    /// The review's case: rows that are not yet the store's prefix, moved
+    /// one event at a time against a final store, ended `[F, A, C]` where
+    /// the store says `[F, C, A]`. Settling against the whole prefix ends
+    /// where the store does, whatever the rows held.
+    #[test]
+    fn the_window_ends_as_the_store_says_from_any_rows() {
+        let (a, b, c, d, e, f, g) = (1, 2, 3, 4, 5, 6, 7);
+        let desired = [f, c, a, d, e, g, b];
+        for current in [
+            vec![a, b, c],
+            vec![f, a, c],
+            vec![],
+            vec![b, g, e, d, a, c, f],
+            vec![9, a, 8, c],
+        ] {
+            let ops = window_ops(&current, &desired);
+            assert_eq!(apply(&current, &ops), desired, "{current:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_already_right_costs_nothing() {
+        assert!(window_ops(&[1, 2, 3], &[1, 2, 3]).is_empty());
+        assert_eq!(
+            window_ops(&[1, 2, 3, 4], &[1, 2]),
+            vec![WindowOp::Truncate(2)]
+        );
+    }
 }
