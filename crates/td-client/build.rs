@@ -1,30 +1,19 @@
-use std::path::PathBuf;
+//! Links `libtdjson`: from the build tree when there is one there
+//! (`build-support/tdjson.rs` says where it looks), otherwise from the
+//! linker's default search path.
 
-/// Locates libtdjson. Search order:
-/// 1. `TDJSON_LIB_DIR` env var (CI / custom builds)
-/// 2. `<workspace>/third_party/td/tdlib-install/lib` (local dev default)
-/// 3. system linker paths (no extra search path emitted)
+#[path = "../../build-support/tdjson.rs"]
+mod tdjson;
+
 fn main() {
-    println!("cargo:rerun-if-env-changed=TDJSON_LIB_DIR");
-
-    let candidates: Vec<PathBuf> = {
-        let mut v = Vec::new();
-        if let Ok(dir) = std::env::var("TDJSON_LIB_DIR") {
-            v.push(PathBuf::from(dir));
-        }
-        let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        if let Some(ws) = manifest.parent().and_then(|p| p.parent()) {
-            v.push(ws.join("third_party/td/tdlib-install/lib"));
-        }
-        v
-    };
-
-    for dir in &candidates {
-        if dir.join("libtdjson.so").exists() || dir.join("libtdjson.dylib").exists() {
-            println!("cargo:rustc-link-search=native={}", dir.display());
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
-            break;
-        }
+    if let Some(dir) = tdjson::library_dir(true) {
+        println!("cargo:rustc-link-search=native={dir}");
+        // An absolute build-tree path, and acceptable only because of where
+        // it lands: a `rustc-link-arg` reaches this package's own test and
+        // example binaries, never the binary of a crate that depends on it,
+        // so nothing that ships carries it. Lingram's binaries get their
+        // search path from `build-support/dev-rpath.rs`.
+        tdjson::emit_rpath(&dir);
     }
     println!("cargo:rustc-link-lib=dylib=tdjson");
 }

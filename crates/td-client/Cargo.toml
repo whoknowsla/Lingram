@@ -3,6 +3,9 @@ name = "td-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Lingram's tdjson runtime: one receive thread, @extra correlation"
+publish = false
 
 [dependencies]
 serde.workspace = true

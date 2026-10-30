@@ -12,8 +12,9 @@ mod ffi;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -59,11 +60,61 @@ pub trait TdFunction: Serialize {
     type Output: DeserializeOwned;
 }
 
+/// Where the answer to one request goes.
+enum Reply {
+    /// To the caller awaiting it.
+    Awaited(oneshot::Sender<Value>),
+    /// Nowhere: nobody waits, and a failure is logged under this `@type`.
+    Detached(String),
+}
+
+/// A request TDLib has not answered yet.
+struct Pending {
+    /// The client it went to, so that client's end can release it.
+    client_id: i32,
+    reply: Reply,
+}
+
+/// The client identifier of a handle made after shutdown. TDLib numbers its
+/// clients from 1, so this one names no TDLib instance.
+const NO_CLIENT: i32 = 0;
+
 struct RuntimeInner {
     next_extra: AtomicU64,
+    /// Whether requests and new clients are still taken. Every `td_send` of
+    /// a request and every new update route happens under a read lock, and
+    /// shutdown clears this under the write lock: after that nothing new
+    /// reaches TDLib, and nothing begun before it is still on its way.
+    accepting: RwLock<bool>,
     stopping: AtomicBool,
-    responses: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    responses: Mutex<HashMap<u64, Pending>>,
     sessions: Mutex<HashMap<i32, mpsc::UnboundedSender<Value>>>,
+}
+
+impl RuntimeInner {
+    fn new() -> Self {
+        RuntimeInner {
+            next_extra: AtomicU64::new(1),
+            accepting: RwLock::new(true),
+            stopping: AtomicBool::new(false),
+            responses: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Forgets a client: its update route, and every request still waiting
+    /// on it, whose callers then see [`TdError::ClientClosed`] rather than
+    /// wait for an answer that is not coming.
+    fn forget_client(&self, client_id: i32) {
+        self.sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .remove(&client_id);
+        self.responses
+            .lock()
+            .expect("responses lock poisoned")
+            .retain(|_, pending| pending.client_id != client_id);
+    }
 }
 
 /// Process-global tdjson runtime owning the receive thread.
@@ -76,14 +127,10 @@ static RUNTIME: OnceLock<TdRuntime> = OnceLock::new();
 
 impl TdRuntime {
     /// Returns the global runtime, spawning the receive thread on first use.
+    /// After [`TdRuntime::shutdown_global`] it is the same runtime, stopped.
     pub fn global() -> &'static TdRuntime {
         RUNTIME.get_or_init(|| {
-            let inner = Arc::new(RuntimeInner {
-                next_extra: AtomicU64::new(1),
-                stopping: AtomicBool::new(false),
-                responses: Mutex::new(HashMap::new()),
-                sessions: Mutex::new(HashMap::new()),
-            });
+            let inner = Arc::new(RuntimeInner::new());
             let thread_inner = Arc::clone(&inner);
             let receive_thread = std::thread::Builder::new()
                 .name("td-receive".into())
@@ -99,14 +146,30 @@ impl TdRuntime {
     /// Creates a new TDLib client id and registers its update channel.
     /// TDLib will emit `updateAuthorizationState: authorizationStateWaitTdlibParameters`
     /// once the first request is sent.
+    ///
+    /// Once shutdown has begun there is no TDLib instance to be had: the
+    /// handle's requests fail with [`TdError::ClientClosed`] and its update
+    /// channel is already closed.
     pub fn create_client(&self) -> (TdHandle, mpsc::UnboundedReceiver<Value>) {
-        let client_id = unsafe { ffi::td_create_client_id() };
         let (tx, rx) = mpsc::unbounded_channel();
-        self.inner
-            .sessions
-            .lock()
-            .expect("sessions lock poisoned")
-            .insert(client_id, tx);
+        let accepting = self
+            .inner
+            .accepting
+            .read()
+            .expect("accepting lock poisoned");
+        let client_id = if *accepting {
+            // SAFETY: no arguments; it only reserves an identifier.
+            let client_id = unsafe { ffi::td_create_client_id() };
+            self.inner
+                .sessions
+                .lock()
+                .expect("sessions lock poisoned")
+                .insert(client_id, tx);
+            client_id
+        } else {
+            NO_CLIENT
+        };
+        drop(accepting);
         (
             TdHandle {
                 client_id,
@@ -116,14 +179,10 @@ impl TdRuntime {
         )
     }
 
-    /// Drops the update route for a closed client. Pending responses for the
-    /// client resolve as `ClientClosed` when their senders drop.
+    /// Drops the update route for a closed client, and every request still
+    /// waiting on it: their callers see [`TdError::ClientClosed`].
     pub fn unregister_client(&self, client_id: i32) {
-        self.inner
-            .sessions
-            .lock()
-            .expect("sessions lock poisoned")
-            .remove(&client_id);
+        self.inner.forget_client(client_id);
     }
 
     /// Stops the process-global receive loop and joins its OS thread.
@@ -134,6 +193,10 @@ impl TdRuntime {
     /// Leaving this thread alive while C/C++ process destructors dismantle
     /// TDLib races those destructors against `td_receive` and TDLib's own
     /// scheduler teardown.
+    ///
+    /// For the same reason the runtime does not start again. From the moment
+    /// this begins, no request reaches TDLib and none is left waiting: each
+    /// fails with [`TdError::ClientClosed`]. A second call does nothing.
     pub fn shutdown_global() {
         let Some(runtime) = RUNTIME.get() else {
             return;
@@ -149,6 +212,14 @@ impl TdRuntime {
         let Some(receive_thread) = receive_thread.take() else {
             return;
         };
+
+        // Before the snapshot: a client created by another thread from here
+        // on gets no route, so none can miss its close request below.
+        *self
+            .inner
+            .accepting
+            .write()
+            .expect("accepting lock poisoned") = false;
 
         let clients: Vec<i32> = self
             .inner
@@ -222,41 +293,61 @@ impl TdHandle {
 
     /// Sends a raw JSON request and awaits the correlated response.
     /// The `@extra` field is managed here; callers must not set it.
-    pub async fn send_raw(&self, request: Value) -> TdResult<Value> {
-        let response = self.dispatch(request);
-        into_result(response.await.map_err(|_| TdError::ClientClosed)?)
-    }
-
-    /// Stamps a request with its `@extra` and records where the answer for it
-    /// is to be delivered (ADR-1 correlation).
-    fn register(&self, request: &mut Value) -> (u64, oneshot::Receiver<Value>) {
-        let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
-        let obj = request
-            .as_object_mut()
-            .expect("TDLib request must be a JSON object");
-        obj.insert("@extra".into(), Value::from(extra));
-
+    pub async fn send_raw(&self, mut request: Value) -> TdResult<Value> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .responses
-            .lock()
-            .expect("responses lock poisoned")
-            .insert(extra, tx);
-        (extra, rx)
+        self.dispatch(&mut request, Reply::Awaited(tx), |request| {
+            self.send_plain(request)
+        });
+        answer(rx).await
     }
 
-    /// Hands a request to TDLib now and returns where its answer will land.
-    fn dispatch(&self, mut request: Value) -> oneshot::Receiver<Value> {
-        let (extra, rx) = self.register(&mut request);
+    /// Stamps a request with its `@extra`, records where the answer for it
+    /// is to be delivered (ADR-1 correlation) and has `send` put it on the
+    /// wire. Once shutdown has begun it does neither: `reply` drops unsent,
+    /// so an awaiting caller sees [`TdError::ClientClosed`] at once.
+    fn dispatch(&self, request: &mut Value, reply: Reply, send: impl FnOnce(&Value)) {
+        let accepting = self
+            .inner
+            .accepting
+            .read()
+            .expect("accepting lock poisoned");
+        if !*accepting {
+            tracing::debug!(
+                request = request["@type"].as_str().unwrap_or("?"),
+                "TDLib request refused: the runtime has shut down"
+            );
+            return;
+        }
+        let extra = self.inner.next_extra.fetch_add(1, Ordering::Relaxed);
+        request
+            .as_object_mut()
+            .expect("TDLib request must be a JSON object")
+            .insert("@extra".into(), Value::from(extra));
         tracing::trace!(
             request = request["@type"].as_str().unwrap_or("?"),
             extra,
             "td_send"
         );
-        let payload = CString::new(serde_json::to_vec(&request).expect("serializable request"))
+        self.inner
+            .responses
+            .lock()
+            .expect("responses lock poisoned")
+            .insert(
+                extra,
+                Pending {
+                    client_id: self.client_id,
+                    reply,
+                },
+            );
+        send(request);
+    }
+
+    fn send_plain(&self, request: &Value) {
+        let payload = CString::new(serde_json::to_vec(request).expect("serializable request"))
             .expect("TDLib JSON contains no NUL bytes");
+        // SAFETY: a NUL-terminated JSON object, alive for the whole call, to
+        // a client identifier TDLib issued.
         unsafe { ffi::td_send(self.client_id, payload.as_ptr()) };
-        rx
     }
 
     /// [`TdHandle::send_raw`] for a request carrying a password, a recovery
@@ -272,33 +363,30 @@ impl TdHandle {
     /// site is correct as far as it goes, and it stops here, at the
     /// serialization boundary.
     ///
-    /// So: the buffer is `Zeroizing`, the terminator is appended to it rather
-    /// than copied into a second allocation by `CString`, and the request is
-    /// taken **by value** so every string inside it can be wiped before it
-    /// drops. TDLib parses the payload during `td_send`, so it does not have
-    /// to outlive the call.
-    pub async fn send_secret(&self, mut request: Value) -> TdResult<Value> {
-        let (extra, rx) = self.register(&mut request);
-
-        // Only the type, as everywhere else - never the payload.
-        tracing::trace!(
-            request = request["@type"].as_str().unwrap_or("?"),
-            extra,
-            "td_send (secret)"
-        );
-        let mut payload =
-            Zeroizing::new(serde_json::to_vec(&request).expect("serializable request"));
+    /// So: the payload lives in one wiped buffer ([`secret_payload`]), the
+    /// terminator is appended to it rather than copied into a second
+    /// allocation by `CString`, and the request is taken **by value** so
+    /// every string inside it can be wiped before it drops. TDLib parses the
+    /// payload during `td_send`, so it does not have to outlive the call.
+    ///
+    /// All of that happens before this returns, not when the future is first
+    /// polled: a future dropped unpolled — the losing arm of a `select!` —
+    /// would otherwise drop the request unwiped. Only the wait for the
+    /// answer is left to the future.
+    pub fn send_secret(
+        &self,
+        mut request: Value,
+    ) -> impl Future<Output = TdResult<Value>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        self.dispatch(&mut request, Reply::Awaited(tx), |request| {
+            let payload = secret_payload(request);
+            // SAFETY: a NUL-terminated JSON object, alive for the whole
+            // call, to a client identifier TDLib issued.
+            unsafe { ffi::td_send(self.client_id, payload.as_ptr().cast()) };
+        });
         zeroize_strings(&mut request);
         drop(request);
-        // `serde_json` escapes an embedded NUL as an escape sequence rather
-        // than a raw byte, so these bytes contain none and the one pushed
-        // here is the only terminator.
-        payload.push(0);
-        unsafe { ffi::td_send(self.client_id, payload.as_ptr().cast()) };
-        drop(payload);
-
-        let response = rx.await.map_err(|_| TdError::ClientClosed)?;
-        into_result(response)
+        answer(rx)
     }
 
     /// Typed send: serializes `f`, decodes the response as `F::Output`.
@@ -309,24 +397,63 @@ impl TdHandle {
     }
 
     /// Fire-and-forget send for functions whose response is irrelevant
-    /// (e.g. `setOption` during bootstrap). Errors surface only in the log.
+    /// (e.g. `setOption` during bootstrap). Errors surface only in the log,
+    /// written by the receive thread when the answer arrives, so this needs
+    /// no async runtime on the calling thread.
     ///
-    /// The request reaches TDLib before this returns; only the wait for its
-    /// answer is spawned. So detached requests keep their place in line with
-    /// every send that follows them, which bootstrap relies on: its options
-    /// must arrive before `setTdlibParameters`, yet cannot be awaited there.
-    pub fn send_detached(&self, request: Value) {
-        let ty = request["@type"].as_str().unwrap_or("?").to_owned();
-        let response = self.dispatch(request);
-        tokio::spawn(async move {
-            let result = response
-                .await
-                .map_err(|_| TdError::ClientClosed)
-                .and_then(into_result);
-            if let Err(e) = result {
-                tracing::warn!(request = %ty, error = %e, "detached TDLib request failed");
-            }
+    /// The request reaches TDLib before this returns. So detached requests
+    /// keep their place in line with every send that follows them, which
+    /// bootstrap relies on: its options must arrive before
+    /// `setTdlibParameters`, yet cannot be awaited there.
+    pub fn send_detached(&self, mut request: Value) {
+        let request_type = request["@type"].as_str().unwrap_or("?").to_owned();
+        self.dispatch(&mut request, Reply::Detached(request_type), |request| {
+            self.send_plain(request)
         });
+    }
+}
+
+/// The answer a dispatched request's `reply` receives.
+async fn answer(reply: oneshot::Receiver<Value>) -> TdResult<Value> {
+    into_result(reply.await.map_err(|_| TdError::ClientClosed)?)
+}
+
+/// Serializes a request carrying a secret into a NUL-terminated buffer that
+/// is wiped when it drops — the only buffer the bytes ever occupy.
+///
+/// `serde_json::to_vec` grows its buffer by reallocation, and every move
+/// leaves the bytes written so far behind in freed memory. So the length is
+/// measured first, by a serialization that keeps nothing, and the buffer is
+/// allocated once at its final size, terminator included.
+fn secret_payload(request: &Value) -> Zeroizing<Vec<u8>> {
+    let mut length = ByteCount(0);
+    serde_json::to_writer(&mut length, request).expect("serializable request");
+    let mut payload = Zeroizing::new(Vec::with_capacity(length.0 + 1));
+    let allocation = payload.as_ptr();
+    serde_json::to_writer(&mut *payload, request).expect("serializable request");
+    // `serde_json` escapes an embedded NUL as an escape sequence rather
+    // than a raw byte, so these bytes contain none and the one pushed here
+    // is the only terminator.
+    payload.push(0);
+    debug_assert_eq!(
+        payload.as_ptr(),
+        allocation,
+        "a secret's serialization outgrew its buffer"
+    );
+    payload
+}
+
+/// A writer that keeps nothing but the number of bytes written to it.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -349,10 +476,13 @@ fn zeroize_strings(value: &mut Value) {
 pub fn execute(request: &Value) -> TdResult<Value> {
     let payload = CString::new(serde_json::to_vec(request).expect("serializable request"))
         .expect("TDLib JSON contains no NUL bytes");
+    // SAFETY: a NUL-terminated JSON object, alive for the whole call.
     let result = unsafe { ffi::td_execute(payload.as_ptr()) };
     if result.is_null() {
         return Err(TdError::Decode("td_execute returned null".into()));
     }
+    // SAFETY: non-null, NUL-terminated, and valid until this thread's next
+    // td_execute or td_receive; parsed before either can happen.
     let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
     let value: Value = serde_json::from_slice(bytes).map_err(|e| TdError::Decode(e.to_string()))?;
     into_result(value)
@@ -392,6 +522,7 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
     while !inner.stopping.load(Ordering::Acquire) {
         // A short timeout gives orderly process shutdown a bounded join
         // latency. There is still only one process-wide caller.
+        // SAFETY: this thread is the only one that calls td_receive.
         let raw = unsafe { ffi::td_receive(0.5) };
         if raw.is_null() {
             continue;
@@ -401,6 +532,7 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
         // everything it keeps before the loop comes round again. Decoding
         // from the borrowed bytes avoids copying every update — including a
         // history page of a hundred messages — into an owned String first.
+        // SAFETY: non-null and NUL-terminated, per td_json_client.h.
         let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
         let value: Value = match serde_json::from_slice(bytes) {
             Ok(v) => v,
@@ -409,48 +541,92 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
                 continue;
             }
         };
+        deliver(&inner, value);
+    }
+}
 
-        if let Some(extra) = value["@extra"].as_u64() {
-            let sender = inner
+/// Where one message from `td_receive` goes.
+#[derive(Debug, PartialEq)]
+enum Route {
+    /// The answer to the request stamped with this `@extra`.
+    Response(u64),
+    /// An update for this client.
+    Update(i32),
+    /// Neither: an `@extra` this crate never wrote, or no client identifier
+    /// that fits TDLib's `int`. Guessing one would hand the message to
+    /// whichever client happened to match.
+    Unroutable,
+}
+
+fn route(value: &Value) -> Route {
+    // Only answers carry `@extra`, so one present is never an update.
+    if let Some(extra) = value.get("@extra") {
+        return extra.as_u64().map_or(Route::Unroutable, Route::Response);
+    }
+    value
+        .get("@client_id")
+        .and_then(Value::as_i64)
+        .and_then(|client_id| i32::try_from(client_id).ok())
+        .map_or(Route::Unroutable, Route::Update)
+}
+
+fn deliver(inner: &RuntimeInner, mut value: Value) {
+    match route(&value) {
+        Route::Response(extra) => {
+            let pending = inner
                 .responses
                 .lock()
                 .expect("responses lock poisoned")
                 .remove(&extra);
-            if let Some(tx) = sender {
-                let mut response = value;
-                if let Some(object) = response.as_object_mut() {
-                    object.remove("@extra");
+            // None: its client was forgotten, or shutdown let it go.
+            let Some(pending) = pending else {
+                return;
+            };
+            match pending.reply {
+                Reply::Awaited(tx) => {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("@extra");
+                    }
+                    // The caller may have stopped waiting; nothing to do.
+                    let _ = tx.send(value);
                 }
-                let _ = tx.send(response);
-            }
-            continue;
-        }
-
-        let client_id = value["@client_id"].as_i64().unwrap_or(-1) as i32;
-        let authorization_closed = value["@type"] == "updateAuthorizationState"
-            && value["authorization_state"]["@type"] == "authorizationStateClosed";
-        let route = {
-            let sessions = inner.sessions.lock().expect("sessions lock poisoned");
-            sessions.get(&client_id).cloned()
-        };
-        match route {
-            Some(tx) => {
-                // Receiver dropped => session shutting down; drop the update.
-                let _ = tx.send(value);
-            }
-            None => {
-                tracing::trace!(client_id, "update for unregistered client dropped");
+                Reply::Detached(request) => {
+                    if let Err(error) = into_result(value) {
+                        tracing::warn!(%request, %error, "detached TDLib request failed");
+                    }
+                }
             }
         }
-        if authorization_closed {
-            // Deliver the final update first so Session::close can observe
-            // it. Removing the route then lets the reducer finish and also
-            // makes shutdown independent of a surviving Session handle.
-            inner
-                .sessions
-                .lock()
-                .expect("sessions lock poisoned")
-                .remove(&client_id);
+        Route::Update(client_id) => {
+            let authorization_closed = value["@type"] == "updateAuthorizationState"
+                && value["authorization_state"]["@type"] == "authorizationStateClosed";
+            let route = {
+                let sessions = inner.sessions.lock().expect("sessions lock poisoned");
+                sessions.get(&client_id).cloned()
+            };
+            match route {
+                Some(tx) => {
+                    // Receiver dropped => session shutting down; drop the update.
+                    let _ = tx.send(value);
+                }
+                None => {
+                    tracing::trace!(client_id, "update for unregistered client dropped");
+                }
+            }
+            if authorization_closed {
+                // Deliver the final update first so Session::close can
+                // observe it. Forgetting the client then lets the reducer
+                // finish, makes shutdown independent of a surviving Session
+                // handle, and releases any request TDLib will now never
+                // answer: this is the client's last message.
+                inner.forget_client(client_id);
+            }
+        }
+        Route::Unroutable => {
+            tracing::warn!(
+                object = value["@type"].as_str().unwrap_or("?"),
+                "TDLib message with no usable @extra or @client_id dropped"
+            );
         }
     }
 }
@@ -458,6 +634,8 @@ fn receive_loop(inner: Arc<RuntimeInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use tokio::sync::oneshot::error::TryRecvError;
 
     #[test]
     fn flood_wait_parsing() {
@@ -478,5 +656,149 @@ mod tests {
         let v = serde_json::json!({"@type": "error", "code": 404, "message": "Not Found"});
         let err = into_result(v).unwrap_err();
         assert!(err.is_not_found());
+    }
+
+    /// A runtime with no receive thread, so nothing here reaches TDLib.
+    fn detached_runtime() -> TdRuntime {
+        TdRuntime {
+            inner: Arc::new(RuntimeInner::new()),
+            receive_thread: Mutex::new(None),
+        }
+    }
+
+    fn waiting(runtime: &TdRuntime, extra: u64, client_id: i32) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        runtime.inner.responses.lock().unwrap().insert(
+            extra,
+            Pending {
+                client_id,
+                reply: Reply::Awaited(tx),
+            },
+        );
+        rx
+    }
+
+    #[test]
+    fn messages_are_routed_by_what_they_carry() {
+        assert_eq!(
+            route(&json!({"@type": "ok", "@extra": 5, "@client_id": 1})),
+            Route::Response(5)
+        );
+        assert_eq!(
+            route(&json!({"@type": "updateOption", "@client_id": 3})),
+            Route::Update(3)
+        );
+        // `as i32` once made client 2^32 + 1 into client 1.
+        assert_eq!(
+            route(&json!({"@type": "updateOption", "@client_id": 4_294_967_297_i64})),
+            Route::Unroutable
+        );
+        assert_eq!(route(&json!({"@type": "updateOption"})), Route::Unroutable);
+        // An answer to something this crate did not send is still an
+        // answer, not an update for client 1.
+        assert_eq!(
+            route(&json!({"@type": "ok", "@extra": "elsewhere", "@client_id": 1})),
+            Route::Unroutable
+        );
+    }
+
+    #[test]
+    fn an_answer_reaches_its_caller_without_the_extra() {
+        let runtime = detached_runtime();
+        let mut answer = waiting(&runtime, 9, 1);
+        deliver(
+            &runtime.inner,
+            json!({"@type": "ok", "@extra": 9, "@client_id": 1}),
+        );
+        let value = answer.try_recv().expect("delivered");
+        assert_eq!(value["@type"], "ok");
+        assert!(value.get("@extra").is_none());
+    }
+
+    #[test]
+    fn a_closing_client_takes_its_waiting_requests_with_it() {
+        let runtime = detached_runtime();
+        let (route_tx, mut updates) = mpsc::unbounded_channel();
+        runtime.inner.sessions.lock().unwrap().insert(7, route_tx);
+        let mut orphaned = waiting(&runtime, 1, 7);
+        let mut unrelated = waiting(&runtime, 2, 8);
+
+        deliver(
+            &runtime.inner,
+            json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": {"@type": "authorizationStateClosed"},
+                "@client_id": 7,
+            }),
+        );
+
+        // The final update still reaches the session, and is its last.
+        let last = updates.try_recv().expect("the closed state is delivered");
+        assert_eq!(last["@type"], "updateAuthorizationState");
+        assert!(updates.try_recv().is_err());
+        // The request it will never answer resolves now, not at shutdown.
+        assert!(matches!(orphaned.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(unrelated.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn unregistering_a_client_releases_its_waiting_requests() {
+        let runtime = detached_runtime();
+        let mut orphaned = waiting(&runtime, 1, 7);
+        let mut unrelated = waiting(&runtime, 2, 8);
+
+        runtime.unregister_client(7);
+
+        assert!(matches!(orphaned.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(unrelated.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn nothing_reaches_tdlib_once_shutdown_has_begun() {
+        let runtime = detached_runtime();
+        *runtime.inner.accepting.write().unwrap() = false;
+
+        let (handle, mut updates) = runtime.create_client();
+        assert_eq!(handle.client_id(), NO_CLIENT);
+        assert!(matches!(
+            updates.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let plain = executor.block_on(handle.send_raw(json!({
+            "@type": "getOption",
+            "name": "version",
+        })));
+        assert!(matches!(plain, Err(TdError::ClientClosed)));
+        let secret = executor.block_on(handle.send_secret(json!({
+            "@type": "checkAuthenticationPassword",
+            "password": "hunter2",
+        })));
+        assert!(matches!(secret, Err(TdError::ClientClosed)));
+        handle.send_detached(json!({"@type": "setOption", "name": "x"}));
+
+        assert!(runtime.inner.responses.lock().unwrap().is_empty());
+        assert!(runtime.inner.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_serialized_into_one_allocation_of_its_final_size() {
+        let request = json!({
+            "@type": "checkAuthenticationPassword",
+            "password": "correct horse battery staple ".repeat(400),
+            "@extra": 7,
+        });
+        let payload = secret_payload(&request);
+
+        // No spare room means the buffer was never grown, so no earlier,
+        // smaller copy of the password was freed along the way.
+        assert_eq!(payload.capacity(), payload.len());
+        let (terminator, json) = payload.split_last().expect("not empty");
+        assert_eq!(*terminator, 0);
+        assert!(!json.contains(&0));
+        assert_eq!(serde_json::from_slice::<Value>(json).unwrap(), request);
     }
 }
