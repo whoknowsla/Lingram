@@ -80,6 +80,13 @@ pub fn send_rights(
             (rights.can_post_messages, rights.can_post_messages)
         }
         ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => (true, true),
+        // Restricted and then gone: not in the chat at all, exactly like
+        // `Left` (the discussion exception is `discussion_member_status`'s).
+        // The expiry needs no clock here: TDLib re-sends the status when a
+        // restriction runs out (`on_channel_unban_timeout`).
+        ChatMemberStatus::Restricted {
+            is_member: false, ..
+        } => (false, false),
         ChatMemberStatus::Restricted { permissions, .. } => (
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
@@ -91,7 +98,11 @@ pub fn send_rights(
         None
     } else {
         Some(match status {
-            ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => SendRestriction::NotMember,
+            ChatMemberStatus::Left
+            | ChatMemberStatus::Banned { .. }
+            | ChatMemberStatus::Restricted {
+                is_member: false, ..
+            } => SendRestriction::NotMember,
             _ if is_channel => SendRestriction::ChannelReadOnly,
             ChatMemberStatus::Restricted { .. } => SendRestriction::Restricted,
             _ => SendRestriction::GroupMuted,
@@ -110,16 +121,41 @@ pub fn send_rights(
 /// Unigram's thread-only membership exception: a public discussion group can
 /// allow comments without joining it. TDLib signals that with a left member
 /// status plus `join_to_send_messages == false`; treating that as an ordinary
-/// left chat would hide a composer that the server accepts.
+/// left chat would hide a composer that the server accepts. Someone
+/// restricted there and then gone is the same, still held to their own
+/// restriction.
 pub fn discussion_member_status(
     status: ChatMemberStatus,
     join_to_send_messages: bool,
 ) -> ChatMemberStatus {
-    if status == ChatMemberStatus::Left && !join_to_send_messages {
-        ChatMemberStatus::Member
-    } else {
-        status
+    if join_to_send_messages {
+        return status;
     }
+    match status {
+        ChatMemberStatus::Left => ChatMemberStatus::Member,
+        ChatMemberStatus::Restricted {
+            is_member: false,
+            restricted_until_date,
+            permissions,
+        } => ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date,
+            permissions,
+        },
+        other => other,
+    }
+}
+
+/// Not in the chat: left it, or restricted and then left.
+fn is_outside(status: ChatMemberStatus) -> bool {
+    matches!(
+        status,
+        ChatMemberStatus::Left
+            | ChatMemberStatus::Restricted {
+                is_member: false,
+                ..
+            }
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +171,7 @@ pub fn discussion_join(
     join_to_send_messages: bool,
     join_by_request: bool,
 ) -> Option<DiscussionJoin> {
-    (status == ChatMemberStatus::Left && join_to_send_messages).then_some(if join_by_request {
+    (is_outside(status) && join_to_send_messages).then_some(if join_by_request {
         DiscussionJoin::Request
     } else {
         DiscussionJoin::Join
@@ -189,7 +225,7 @@ pub fn attach_rights(
         // A creator, or an administrator of anything the post right did not
         // already exclude, is not bound by the chat-wide permissions.
         ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
-            ChatPermissions::default()
+            ChatPermissions::ALL
         }
         ChatMemberStatus::Restricted { permissions, .. } => permissions,
         _ => permissions,
@@ -240,24 +276,44 @@ pub fn delete_offers_revoke(
 /// in a group or channel only someone who may change its info. TDLib would
 /// refuse the rest, and a control that is always refused is worse than no
 /// control for a user who cannot see it grey out.
+///
+/// "May change its info" is TDLib's own answer
+/// (`set_dialog_message_ttl` asks `can_change_info_and_settings` of the
+/// account's effective permissions): in a group the chat-wide
+/// `permissions.can_change_info` grants it to ordinary members, and to
+/// administrators too; a restricted member holds it only where both their
+/// own permissions and the chat's do. A channel's members never do.
+/// `status` is `None` while the group is not in the store yet, read as an
+/// ordinary membership, as [`send_rights`] reads it.
 pub fn can_change_auto_delete(
     kind: &ChatKind,
+    permissions: ChatPermissions,
     status: Option<ChatMemberStatus>,
     is_saved_messages: bool,
 ) -> bool {
+    let in_group = !kind.is_channel();
     match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => !is_saved_messages,
-        // "Someone who may change its info", as the doc above says and as
-        // Unigram's flyout gate does — not merely someone with a badge. An
-        // administrator without `can_change_info` is refused by the server,
-        // and this project's own rule is that a control which is always
-        // refused must not exist: a user who cannot see it grey out gets a
-        // tab stop, a dialog and an error instead of an answer.
-        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => match status {
-            Some(ChatMemberStatus::Creator { .. }) => true,
-            Some(ChatMemberStatus::Administrator { rights, .. }) => rights.can_change_info,
-            _ => false,
-        },
+        // Not merely someone with a badge: an administrator without
+        // `can_change_info` is refused by the server, and this project's own
+        // rule is that a control which is always refused must not exist.
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
+            match status.unwrap_or(ChatMemberStatus::Member) {
+                ChatMemberStatus::Creator { .. } => true,
+                ChatMemberStatus::Administrator { rights, .. } => {
+                    rights.can_change_info || (in_group && permissions.can_change_info)
+                }
+                ChatMemberStatus::Member => in_group && permissions.can_change_info,
+                ChatMemberStatus::Restricted {
+                    is_member: true,
+                    permissions: own,
+                    ..
+                } => in_group && own.can_change_info && permissions.can_change_info,
+                ChatMemberStatus::Restricted { .. }
+                | ChatMemberStatus::Left
+                | ChatMemberStatus::Banned { .. } => false,
+            }
+        }
     }
 }
 
@@ -293,24 +349,37 @@ mod tests {
 
     #[test]
     fn auto_delete_is_everyones_in_a_private_chat_and_an_admins_in_a_group() {
-        assert!(can_change_auto_delete(&private(), None, false));
+        assert!(can_change_auto_delete(
+            &private(),
+            ChatPermissions::NONE,
+            None,
+            false
+        ));
         // Saved Messages: there is no one else for a timer to apply to.
-        assert!(!can_change_auto_delete(&private(), None, true));
+        assert!(!can_change_auto_delete(
+            &private(),
+            ChatPermissions::NONE,
+            None,
+            true
+        ));
         assert!(can_change_auto_delete(
             &ChatKind::Secret {
                 user_id: 7,
                 secret_chat_id: 1
             },
+            ChatPermissions::NONE,
             None,
             false
         ));
         assert!(!can_change_auto_delete(
             &GROUP,
+            ChatPermissions::NONE,
             Some(ChatMemberStatus::Member),
             false
         ));
         assert!(can_change_auto_delete(
             &GROUP,
+            ChatPermissions::NONE,
             Some(ChatMemberStatus::OWNER),
             false
         ));
@@ -319,6 +388,7 @@ mod tests {
         // worse than no control for a user who cannot see it grey out.
         assert!(!can_change_auto_delete(
             &CHANNEL,
+            ChatPermissions::NONE,
             Some(ChatMemberStatus::administrator(
                 ChatAdministratorRights::default()
             )),
@@ -326,13 +396,98 @@ mod tests {
         ));
         assert!(can_change_auto_delete(
             &CHANNEL,
+            ChatPermissions::NONE,
             Some(ChatMemberStatus::administrator(ChatAdministratorRights {
                 can_change_info: true,
                 ..ChatAdministratorRights::default()
             })),
             false
         ));
-        assert!(!can_change_auto_delete(&ChatKind::BasicGroup, None, false));
+        assert!(!can_change_auto_delete(
+            &ChatKind::BasicGroup,
+            ChatPermissions::NONE,
+            None,
+            false
+        ));
+    }
+
+    /// In a group the chat-wide permission lets ordinary members change the
+    /// timer, as TDLib's own check does; never in a channel.
+    #[test]
+    fn a_group_may_let_every_member_change_the_timer() {
+        let mut open = ChatPermissions::NONE;
+        open.can_change_info = true;
+        assert!(can_change_auto_delete(
+            &GROUP,
+            open,
+            Some(ChatMemberStatus::Member),
+            false
+        ));
+        assert!(can_change_auto_delete(
+            &ChatKind::BasicGroup,
+            open,
+            None,
+            false
+        ));
+        assert!(can_change_auto_delete(
+            &GROUP,
+            open,
+            Some(ChatMemberStatus::administrator(
+                ChatAdministratorRights::default()
+            )),
+            false
+        ));
+        assert!(!can_change_auto_delete(
+            &CHANNEL,
+            open,
+            Some(ChatMemberStatus::Member),
+            false
+        ));
+        let restricted = |own: ChatPermissions| ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: own,
+        };
+        assert!(can_change_auto_delete(
+            &GROUP,
+            open,
+            Some(restricted(open)),
+            false
+        ));
+        assert!(!can_change_auto_delete(
+            &GROUP,
+            open,
+            Some(restricted(ChatPermissions::NONE)),
+            false
+        ));
+        assert!(!can_change_auto_delete(
+            &GROUP,
+            open,
+            Some(ChatMemberStatus::Left),
+            false
+        ));
+    }
+
+    /// Restricted and then gone is not a member: no composer, and a
+    /// discussion's comment exception treats them as it treats anyone who
+    /// left.
+    #[test]
+    fn a_restricted_non_member_is_outside_the_chat() {
+        let gone = ChatMemberStatus::Restricted {
+            is_member: false,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::default(),
+        };
+        let rights = send_rights(&GROUP, ChatPermissions::default(), Some(gone));
+        assert!(!rights.text);
+        assert_eq!(rights.restriction, Some(SendRestriction::NotMember));
+        assert_eq!(
+            discussion_join(gone, true, false),
+            Some(DiscussionJoin::Join)
+        );
+        let commenting = discussion_member_status(gone, false);
+        assert!(send_rights(&GROUP, ChatPermissions::default(), Some(commenting)).text);
+        assert_eq!(discussion_member_status(gone, true), gone);
     }
 
     #[test]

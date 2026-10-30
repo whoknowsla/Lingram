@@ -62,8 +62,11 @@ pub enum UsernameProblem {
     Empty,
     TooShort,
     TooLong,
-    StartsWithDigit,
     InvalidCharacter,
+    /// The first character is a digit or an underscore.
+    NotStartingWithLetter,
+    EndsWithUnderscore,
+    DoubleUnderscore,
 }
 
 /// Client-side link validation, run before TDLib is asked.
@@ -71,7 +74,11 @@ pub enum UsernameProblem {
 /// This is Unigram's `IsValidUsername` plus the ordering of `UpdateIsValid`:
 /// the server call (`checkChatUsername`) costs a round trip and answers a
 /// different question — whether the link is *free* — so it is only worth
-/// making once the text could be a link at all.
+/// making once the text could be a link at all. The shape rules are TDLib's
+/// own `is_valid_username` (td/telegram/misc.cpp): a letter first, then
+/// letters, digits and single underscores, never an underscore last. A name
+/// that passes here and fails there would only be refused after a basic
+/// group had already been upgraded for it.
 pub fn username_problem(username: &str) -> Option<UsernameProblem> {
     if username.is_empty() {
         return Some(UsernameProblem::Empty);
@@ -83,16 +90,20 @@ pub fn username_problem(username: &str) -> Option<UsernameProblem> {
     if length > USERNAME_MAX_LENGTH {
         return Some(UsernameProblem::TooLong);
     }
-    let mut characters = username.chars();
-    let first = characters.next().expect("length checked");
-    if first.is_ascii_digit() {
-        return Some(UsernameProblem::StartsWithDigit);
-    }
     if !username
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Some(UsernameProblem::InvalidCharacter);
+    }
+    if !username.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Some(UsernameProblem::NotStartingWithLetter);
+    }
+    if username.ends_with('_') {
+        return Some(UsernameProblem::EndsWithUnderscore);
+    }
+    if username.contains("__") {
+        return Some(UsernameProblem::DoubleUnderscore);
     }
     None
 }
@@ -112,6 +123,9 @@ pub enum UsernameAvailability {
     /// fine; the account is the problem, so it must not be reported as a
     /// malformed link the user could fix by typing something else.
     PublicGroupsUnavailable,
+    /// An answer this client does not know. Not called invalid: that would
+    /// tell the user to fix a link that may be fine.
+    Unrecognised,
 }
 
 impl UsernameAvailability {
@@ -124,7 +138,8 @@ impl UsernameAvailability {
             "checkChatUsernameResultPublicGroupsUnavailable" => {
                 UsernameAvailability::PublicGroupsUnavailable
             }
-            _ => UsernameAvailability::Invalid,
+            "checkChatUsernameResultUsernameInvalid" => UsernameAvailability::Invalid,
+            _ => UsernameAvailability::Unrecognised,
         }
     }
 
@@ -307,6 +322,7 @@ impl EditSections {
             || self.sign_messages
             || self.invite_link
             || self.delete
+            || self.topics
     }
 }
 
@@ -554,20 +570,27 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
     let sections = edit_sections(state);
     let mut changes = Vec::new();
 
+    // Both sides trimmed: a server value with a trailing newline, left as
+    // it was, is not a change the user made.
     let title = draft.title.trim();
-    if sections.name && !title.is_empty() && title != state.title {
+    if sections.name && !title.is_empty() && title != state.title.trim() {
         changes.push(ChatEditChange::Title(title.to_owned()));
     }
     let description = draft.description.trim();
-    if sections.name && description != state.description {
+    if sections.name && description != state.description.trim() {
         changes.push(ChatEditChange::Description(description.to_owned()));
     }
     if sections.permissions && draft.permissions != state.permissions {
         changes.push(ChatEditChange::Permissions(draft.permissions));
     }
 
+    // A malformed link is never written, and above all never upgrades a
+    // basic group for a write that is bound to be refused; the surface says
+    // what is wrong with it before saving. Clearing the link is always fine.
     let username = draft.username.trim().to_owned();
-    let wants_username = sections.chat_type && username != state.username;
+    let wants_username = sections.chat_type
+        && username != state.username
+        && (username.is_empty() || username_problem(&username).is_none());
     let wants_history =
         sections.history && draft.is_all_history_available != state.is_all_history_available;
 
@@ -587,14 +610,16 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
     if wants_username && (!state.is_basic_group() || upgrading) {
         changes.push(ChatEditChange::Username(username));
     }
+    // TDLib refuses a signature author without the signature, so the pair is
+    // normalised first and compared as it would be written.
+    let show_message_sender = draft.show_message_sender && draft.sign_messages;
     if sections.sign_messages
         && (draft.sign_messages != state.sign_messages
-            || draft.show_message_sender != state.show_message_sender)
+            || show_message_sender != state.show_message_sender)
     {
         changes.push(ChatEditChange::SignMessages {
             sign_messages: draft.sign_messages,
-            // TDLib refuses a signature author without the signature.
-            show_message_sender: draft.show_message_sender && draft.sign_messages,
+            show_message_sender,
         });
     }
     if sections.chat_type && draft.has_protected_content != state.has_protected_content {
@@ -665,7 +690,7 @@ mod tests {
         );
         assert_eq!(
             username_problem("1abcd"),
-            Some(UsernameProblem::StartsWithDigit)
+            Some(UsernameProblem::NotStartingWithLetter)
         );
         assert_eq!(
             username_problem("ab-cd"),
@@ -673,6 +698,75 @@ mod tests {
         );
         assert_eq!(username_problem("lingram_test"), None);
         assert_eq!(username_problem("a1_bcd"), None);
+    }
+
+    /// TDLib's `is_valid_username` refuses these too; passing them here
+    /// would only have them refused after the save had started.
+    #[test]
+    fn username_shape_matches_tdlib() {
+        assert_eq!(
+            username_problem("_abcde"),
+            Some(UsernameProblem::NotStartingWithLetter)
+        );
+        assert_eq!(
+            username_problem("abcde_"),
+            Some(UsernameProblem::EndsWithUnderscore)
+        );
+        assert_eq!(
+            username_problem("ab__cde"),
+            Some(UsernameProblem::DoubleUnderscore)
+        );
+        assert_eq!(
+            username_problem("éabcde"),
+            Some(UsernameProblem::InvalidCharacter)
+        );
+    }
+
+    #[test]
+    fn an_unknown_availability_answer_is_not_called_invalid() {
+        assert_eq!(
+            UsernameAvailability::parse("checkChatUsernameResultUsernameInvalid"),
+            UsernameAvailability::Invalid
+        );
+        assert_eq!(
+            UsernameAvailability::parse("checkChatUsernameResultSomethingNew"),
+            UsernameAvailability::Unrecognised
+        );
+        assert!(!UsernameAvailability::Unrecognised.is_available());
+    }
+
+    /// A malformed link must not upgrade a basic group: the upgrade cannot
+    /// be undone, and the link write after it would be refused.
+    #[test]
+    fn a_malformed_link_plans_no_upgrade_and_no_write() {
+        let mut state = supergroup(false);
+        state.kind = ChatKind::BasicGroup;
+        state.is_all_history_available = false;
+        for username in ["ab", "a-b-c-d", "1abcd", "abcde_"] {
+            let mut draft = ChatEditDraft::from_state(&state);
+            draft.username = username.into();
+            assert!(plan(&state, &draft).is_empty(), "{username}");
+        }
+    }
+
+    /// Server values with surrounding whitespace, left untouched, are not
+    /// rewritten (a no-op `setChatTitle` is still a service message).
+    #[test]
+    fn untouched_whitespace_from_the_server_is_not_a_change() {
+        let mut state = supergroup(false);
+        state.title = "Team ".into();
+        state.description = "About us\n".into();
+        assert!(plan(&state, &ChatEditDraft::from_state(&state)).is_empty());
+    }
+
+    /// Without the signature the author line is off whatever the draft says,
+    /// so changing only that switch writes nothing.
+    #[test]
+    fn the_author_switch_alone_changes_nothing_without_the_signature() {
+        let state = supergroup(true);
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.show_message_sender = true;
+        assert!(plan(&state, &draft).is_empty());
     }
 
     /// A member with no rights sees no editing surface at all, and a

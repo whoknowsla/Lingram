@@ -408,8 +408,10 @@ chats-permission-change-info = Change Chat Info
 chats-username-empty = Enter a link.
 chats-username-too-short = Links must have at least 5 characters.
 chats-username-too-long = A link cannot be longer than 32 characters.
-chats-username-starts-with-digit = A link cannot start with a number.
 chats-username-invalid-character = A link may only contain letters, numbers and underscores.
+chats-username-starts-with-letter = A link must start with a letter.
+chats-username-ends-with-underscore = A link cannot end with an underscore.
+chats-username-double-underscore = A link cannot have two underscores in a row.
 # $username is the link the user typed.
 chats-username-available = { $username } is available.
 chats-username-occupied = This link is already taken.
@@ -417,6 +419,7 @@ chats-username-invalid = This link is invalid.
 chats-username-too-many-public = You already have as many public groups and channels as this account allows.
 chats-username-purchasable = This link is not free; it can only be bought, which Lingram does not do.
 chats-username-public-groups-unavailable = This account cannot be a member of public groups, so it cannot give this chat a public link. The link itself is fine.
+chats-username-unrecognised = Telegram gave an answer Lingram does not understand, so it cannot say whether this link can be used.
 # $names is a list of the chat's other public links.
 chats-other-usernames-warning = This chat also stays reachable at { $names }, which Lingram cannot remove, so it will not become private.
 chats-delete-channel = Delete Channel

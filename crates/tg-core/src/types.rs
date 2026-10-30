@@ -622,24 +622,7 @@ pub struct ChatPermissions {
 
 impl Default for ChatPermissions {
     fn default() -> Self {
-        ChatPermissions {
-            can_send_basic_messages: true,
-            can_send_audios: true,
-            can_send_documents: true,
-            can_send_photos: true,
-            can_send_videos: true,
-            can_send_video_notes: true,
-            can_send_voice_notes: true,
-            can_send_polls: true,
-            can_send_other_messages: true,
-            can_add_link_previews: true,
-            can_react_to_messages: true,
-            can_edit_tag: true,
-            can_change_info: true,
-            can_invite_users: true,
-            can_pin_messages: true,
-            can_create_topics: true,
-        }
+        ChatPermissions::ALL
     }
 }
 
@@ -700,6 +683,27 @@ impl ChatPermissions {
             "can_create_topics": self.can_create_topics,
         })
     }
+
+    /// Every permission granted: what a creator or administrator holds
+    /// whatever the chat's own defaults say, and the `Default`.
+    pub const ALL: ChatPermissions = ChatPermissions {
+        can_send_basic_messages: true,
+        can_send_audios: true,
+        can_send_documents: true,
+        can_send_photos: true,
+        can_send_videos: true,
+        can_send_video_notes: true,
+        can_send_voice_notes: true,
+        can_send_polls: true,
+        can_send_other_messages: true,
+        can_add_link_previews: true,
+        can_react_to_messages: true,
+        can_edit_tag: true,
+        can_change_info: true,
+        can_invite_users: true,
+        can_pin_messages: true,
+        can_create_topics: true,
+    };
 
     pub const NONE: ChatPermissions = ChatPermissions {
         can_send_basic_messages: false,

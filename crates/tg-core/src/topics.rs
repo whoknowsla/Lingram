@@ -58,11 +58,15 @@ pub fn shows_topics(
 /// TDLib gates creation on the `can_manage_topics` administrator right, and
 /// on the chat's `can_create_topics` default permission for ordinary members
 /// — which is why the chat permission is a parameter rather than an
-/// assumption.
+/// assumption. An administrator is never held below the members: TDLib adds
+/// the chat's default `can_create_topics` to an administrator's own rights
+/// (`DialogParticipantStatus::apply_restrictions`), so promoting someone must
+/// not take away a Create they had as a member.
 pub fn can_create_topic(status: ChatMemberStatus, members_can_create_topics: bool) -> bool {
     match status {
-        ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
-            status.rights().can_manage_topics
+        ChatMemberStatus::Creator { .. } => true,
+        ChatMemberStatus::Administrator { rights, .. } => {
+            rights.can_manage_topics || members_can_create_topics
         }
         // A restricted member carries their *own* permissions — that is what
         // restricting them means — so the chat's default says nothing about
@@ -418,10 +422,17 @@ mod tests {
     #[test]
     fn creating_a_topic_follows_the_right_or_the_chats_own_permission() {
         assert!(can_create_topic(manager(), false));
-        assert!(!can_create_topic(
+        // An administrator without the right is still held to no less than
+        // the members are.
+        assert!(can_create_topic(
             ChatMemberStatus::administrator(ChatAdministratorRights::default()),
             true
         ));
+        assert!(!can_create_topic(
+            ChatMemberStatus::administrator(ChatAdministratorRights::default()),
+            false
+        ));
+        assert!(can_create_topic(ChatMemberStatus::OWNER, false));
         assert!(can_create_topic(ChatMemberStatus::Member, true));
         assert!(!can_create_topic(ChatMemberStatus::Member, false));
     }

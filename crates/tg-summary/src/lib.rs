@@ -2934,8 +2934,10 @@ pub fn username_problem_message(problem: UsernameProblem) -> String {
         UsernameProblem::Empty => t!("chats-username-empty"),
         UsernameProblem::TooShort => t!("chats-username-too-short"),
         UsernameProblem::TooLong => t!("chats-username-too-long"),
-        UsernameProblem::StartsWithDigit => t!("chats-username-starts-with-digit"),
         UsernameProblem::InvalidCharacter => t!("chats-username-invalid-character"),
+        UsernameProblem::NotStartingWithLetter => t!("chats-username-starts-with-letter"),
+        UsernameProblem::EndsWithUnderscore => t!("chats-username-ends-with-underscore"),
+        UsernameProblem::DoubleUnderscore => t!("chats-username-double-underscore"),
     }
 }
 
@@ -2951,6 +2953,7 @@ pub fn username_availability_message(result: UsernameAvailability, username: &st
         UsernameAvailability::PublicGroupsUnavailable => {
             t!("chats-username-public-groups-unavailable")
         }
+        UsernameAvailability::Unrecognised => t!("chats-username-unrecognised"),
     }
 }
 

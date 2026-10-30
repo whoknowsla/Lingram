@@ -137,9 +137,12 @@ pub fn can_promote(context: &MemberContext) -> bool {
 ///
 /// Never in a channel: `chatMemberStatusRestricted` is documented as "not
 /// supported in basic groups and channels", so the entry is absent rather
-/// than present and refused.
+/// than present and refused. Never on someone removed either: a restriction
+/// is written as `Restricted { is_member: false }` (or `Left`), which would
+/// quietly lift the ban — putting them back is Reinstate's job, and says so.
 pub fn can_restrict(context: &MemberContext) -> bool {
     if context.member_status.is_creator()
+        || matches!(context.member_status, ChatMemberStatus::Banned { .. })
         || context.member_is_locked()
         || context.is_self()
         || !context.is_user()
@@ -397,19 +400,33 @@ fn intersect(
     // Anonymity says how somebody appears rather than what they may do, and
     // it is not one of the rights TDLib checks against the caller's own.
     kept.is_anonymous = held.is_anonymous;
+    // `can_manage_chat` has no check box (TDLib derives it from any other
+    // right), but it is still a right this administrator holds, and the
+    // status is written back whole: dropping it here would revoke it.
+    kept.can_manage_chat = held.can_manage_chat && actor.can_manage_chat;
     kept
 }
 
 /// The status to write for a promotion, with every inapplicable right forced
-/// to `false` and an empty set turned into a demotion.
+/// to `false`, every right `actor` does not hold left out, and an empty set
+/// turned into a demotion.
 ///
-/// Both halves are Unigram's: the per-chat masking is its `channel && …` /
-/// `!channel && …` write, and the demotion is its `hasNoRights`.
+/// The masking and the demotion are Unigram's: its `channel && …` /
+/// `!channel && …` write, and its `hasNoRights`. Two things are not:
+///
+/// - The draft is capped by the actor's own rights here as well as where it
+///   starts, because TDLib rejects the whole request for one right too many.
+/// - `can_manage_chat`, which no check box shows, is written as TDLib derives
+///   it — true whenever any other right is — and an administrator who holds
+///   nothing *but* it (the minimal administrator bots create) is left as they
+///   are when nothing was ticked. Saving an untouched editor demoted them;
+///   the editor's Dismiss is how one is demoted on purpose.
 pub fn promotion_status(
     kind: &ChatKind,
     is_forum: bool,
     current: ChatMemberStatus,
     chosen: ChatAdministratorRights,
+    actor: ChatAdministratorRights,
 ) -> ChatMemberStatus {
     let applicable = applicable_rights(kind, is_forum);
 
@@ -430,13 +447,32 @@ pub fn promotion_status(
 
     let mut rights = ChatAdministratorRights::default();
     for right in &applicable {
-        right.set(&mut rights, right.get(&chosen));
+        // Anonymity is not checked against the caller's own rights.
+        let allowed = *right == AdminRight::IsAnonymous || right.get(&actor);
+        right.set(&mut rights, allowed && right.get(&chosen));
     }
-    if !rights.any() {
-        return ChatMemberStatus::Member;
+    if rights.any() {
+        rights.can_manage_chat = true;
+        return ChatMemberStatus::administrator(rights);
     }
-    ChatMemberStatus::administrator(rights)
+    match current {
+        ChatMemberStatus::Administrator { rights: held, .. }
+            if held.can_manage_chat
+                && actor.can_manage_chat
+                && applicable.iter().all(|right| !right.get(&held)) =>
+        {
+            ChatMemberStatus::administrator(ChatAdministratorRights {
+                can_manage_chat: true,
+                ..ChatAdministratorRights::default()
+            })
+        }
+        _ => ChatMemberStatus::Member,
+    }
 }
+
+/// TDLib's `restricted_until_date`: "restricted for … less than 30 seconds
+/// from the current time" is restricted forever.
+const SHORTEST_RESTRICTION: i64 = 30;
 
 /// How long a restriction or a ban lasts. Unigram's list verbatim
 /// (`SupergroupEditRestrictedViewModel`), minus its custom-date entry — a
@@ -467,10 +503,12 @@ impl RestrictionDuration {
 
     /// The entries the chooser offers. `existing_until` is the restriction's
     /// current expiry, 0 for none or for a new restriction; a temporary one
-    /// gets a leading "leave unchanged" entry, which is then the default.
-    pub fn options(existing_until: i64) -> Vec<RestrictionDuration> {
+    /// still running at `now` gets a leading "leave unchanged" entry, which
+    /// is then the default. One that has run out, or is within TDLib's
+    /// 30-second window of doing so, has nothing left to keep.
+    pub fn options(existing_until: i64, now: i64) -> Vec<RestrictionDuration> {
         let mut options = Vec::with_capacity(6);
-        if existing_until > 0 {
+        if existing_until > now + SHORTEST_RESTRICTION {
             options.push(RestrictionDuration::Unchanged);
         }
         options.extend(RestrictionDuration::NEW);
@@ -480,9 +518,14 @@ impl RestrictionDuration {
     /// The Unix time TDLib wants, from a clock reading. Zero means forever,
     /// which is what the schema asks for and what Telegram shows as "never
     /// expires".
+    ///
+    /// TDLib also reads any date less than 30 seconds away as forever, so a
+    /// kept expiry that has run out by the time Save is pressed is moved to
+    /// the nearest one TDLib still takes as temporary — "unchanged" must
+    /// never become permanent.
     pub fn until(self, now: i64, existing_until: i64) -> i64 {
         match self {
-            RestrictionDuration::Unchanged => existing_until,
+            RestrictionDuration::Unchanged => existing_until.max(now + SHORTEST_RESTRICTION + 1),
             RestrictionDuration::Hour => now + 60 * 60,
             RestrictionDuration::Day => now + 60 * 60 * 24,
             RestrictionDuration::Week => now + 60 * 60 * 24 * 7,
@@ -939,6 +982,10 @@ mod tests {
         )));
         assert!(entries.contains(&MemberAction::Reinstate));
         assert!(!entries.contains(&MemberAction::Remove));
+        // Restricting them would write a status that lifts the ban.
+        assert!(!entries
+            .iter()
+            .any(|action| matches!(action, MemberAction::Restrict { .. })));
     }
 
     #[test]
@@ -982,7 +1029,13 @@ mod tests {
     #[test]
     fn an_inapplicable_right_is_written_false_not_carried_over() {
         // A full set, as if the draft came from a channel.
-        let status = promotion_status(&GROUP, false, ChatMemberStatus::Member, all_rights());
+        let status = promotion_status(
+            &GROUP,
+            false,
+            ChatMemberStatus::Member,
+            all_rights(),
+            all_rights(),
+        );
         let ChatMemberStatus::Administrator { rights, .. } = status else {
             panic!("expected an administrator");
         };
@@ -992,6 +1045,59 @@ mod tests {
         assert!(!rights.can_manage_topics);
     }
 
+    /// `can_manage_chat` has no check box and TDLib implies it from any
+    /// other right; it must survive an edit, and a minimal administrator
+    /// holding only it is not demoted by a save that changed nothing.
+    #[test]
+    fn managing_the_chat_is_carried_and_a_minimal_administrator_is_kept() {
+        let minimal = ChatAdministratorRights {
+            can_manage_chat: true,
+            ..ChatAdministratorRights::default()
+        };
+        let current = ChatMemberStatus::administrator(minimal);
+        let initial = initial_promotion_rights(&GROUP, false, current, all_rights());
+        assert!(initial.can_manage_chat);
+        assert_eq!(
+            promotion_status(&GROUP, false, current, initial, all_rights()),
+            current
+        );
+
+        // Any other right carries it, as TDLib derives it.
+        let status = promotion_status(
+            &GROUP,
+            false,
+            ChatMemberStatus::Member,
+            ChatAdministratorRights {
+                can_invite_users: true,
+                ..ChatAdministratorRights::default()
+            },
+            all_rights(),
+        );
+        let ChatMemberStatus::Administrator { rights, .. } = status else {
+            panic!("expected an administrator");
+        };
+        assert!(rights.can_manage_chat);
+    }
+
+    /// TDLib rejects the whole promotion for one right the actor lacks, so
+    /// such a right is never written whatever the draft says.
+    #[test]
+    fn a_promotion_never_grants_more_than_the_actor_holds() {
+        let actor = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_invite_users: true,
+            ..ChatAdministratorRights::default()
+        };
+        let status = promotion_status(&GROUP, false, ChatMemberStatus::Member, all_rights(), actor);
+        let ChatMemberStatus::Administrator { rights, .. } = status else {
+            panic!("expected an administrator");
+        };
+        assert!(rights.can_invite_users);
+        assert!(!rights.can_delete_messages);
+        assert!(!rights.can_restrict_members);
+        assert!(!rights.can_promote_members);
+    }
+
     #[test]
     fn an_administrator_left_holding_nothing_is_demoted() {
         let status = promotion_status(
@@ -999,6 +1105,7 @@ mod tests {
             false,
             ChatMemberStatus::administrator(all_rights()),
             ChatAdministratorRights::default(),
+            all_rights(),
         );
         assert_eq!(status, ChatMemberStatus::Member);
     }
@@ -1017,6 +1124,7 @@ mod tests {
                 is_anonymous: true,
                 ..ChatAdministratorRights::default()
             },
+            all_rights(),
         );
         assert_eq!(
             status,
@@ -1034,6 +1142,7 @@ mod tests {
                 is_anonymous: true,
                 ..ChatAdministratorRights::default()
             },
+            all_rights(),
         );
         assert_eq!(status, owner);
     }
@@ -1195,11 +1304,26 @@ mod tests {
 
         // A temporary restriction gets a "leave unchanged" entry first, so
         // reopening the editor and saving does not turn it into forever.
-        let options = RestrictionDuration::options(5_000);
+        let options = RestrictionDuration::options(5_000, 1_000);
         assert_eq!(options.first(), Some(&RestrictionDuration::Unchanged));
-        assert_eq!(RestrictionDuration::Unchanged.until(9_000, 5_000), 5_000);
+        assert_eq!(RestrictionDuration::Unchanged.until(1_000, 5_000), 5_000);
         // A new restriction has nothing to keep.
-        assert!(!RestrictionDuration::options(0).contains(&RestrictionDuration::Unchanged));
+        assert!(!RestrictionDuration::options(0, 1_000).contains(&RestrictionDuration::Unchanged));
+    }
+
+    /// TDLib reads an expiry under 30 seconds away as forever, so a
+    /// restriction that has run out has nothing to keep, and "unchanged"
+    /// pressed late never writes one.
+    #[test]
+    fn an_expired_restriction_is_never_kept_as_a_permanent_one() {
+        assert!(
+            !RestrictionDuration::options(5_000, 9_000).contains(&RestrictionDuration::Unchanged)
+        );
+        assert!(
+            !RestrictionDuration::options(5_000, 4_980).contains(&RestrictionDuration::Unchanged)
+        );
+        let until = RestrictionDuration::Unchanged.until(9_000, 5_000);
+        assert!(until > 9_000 + 30, "{until}");
     }
 
     #[test]

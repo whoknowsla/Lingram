@@ -333,8 +333,13 @@ fn build_admin_editor(
         let facts = facts.clone();
         move |save| {
             let chosen = *draft.borrow();
-            let new_status =
-                moderation::promotion_status(&facts.kind, facts.is_forum, status, chosen);
+            let new_status = moderation::promotion_status(
+                &facts.kind,
+                facts.is_forum,
+                status,
+                chosen,
+                facts.my_status.rights(),
+            );
             apply(new_status, true, save.clone());
         }
     });
@@ -632,7 +637,7 @@ fn build_restriction_editor(
     // pressing Save would silently make it permanent: every other entry is a
     // fresh deadline measured from now.
     let existing_until = moderation::restriction_until(status);
-    let durations = RestrictionDuration::options(existing_until);
+    let durations = RestrictionDuration::options(existing_until, now_unix());
     let duration_label = gtk::Label::builder()
         .label(t!("member-edit-until"))
         .xalign(0.0)

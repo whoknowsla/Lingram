@@ -336,6 +336,7 @@ impl Session {
         // Needs the member status, which the profile itself does not carry.
         let can_set_auto_delete = crate::permissions::can_change_auto_delete(
             &chat.kind,
+            chat.permissions,
             self.store.member_status(&chat),
             is_saved_messages,
         );
