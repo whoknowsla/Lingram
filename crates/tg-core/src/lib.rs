@@ -50,4 +50,6 @@ pub mod types;
 pub mod waveform;
 
 pub use session::{describe_auth_error, runtime, shutdown, Session};
-pub use td_client::{init_logging as td_init_logging, TdError, TdResult};
+pub use td_client::{
+    disable_logging as td_disable_logging, init_logging as td_init_logging, TdError, TdResult,
+};

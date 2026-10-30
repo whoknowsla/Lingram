@@ -507,6 +507,21 @@ pub fn init_logging(log_path: &str, verbosity: i32) {
     }));
 }
 
+/// Turns TDLib's own log off: no stream and verbosity 0. For when there is
+/// no safe file to log to. Doing nothing is not the same: TDLib's default is
+/// stderr at verbosity 5, which writes whole requests, answers and updates —
+/// message text and phone numbers — wherever stderr goes.
+pub fn disable_logging() {
+    let _ = execute(&serde_json::json!({
+        "@type": "setLogStream",
+        "log_stream": { "@type": "logStreamEmpty" },
+    }));
+    let _ = execute(&serde_json::json!({
+        "@type": "setLogVerbosityLevel",
+        "new_verbosity_level": 0,
+    }));
+}
+
 fn into_result(value: Value) -> TdResult<Value> {
     if value["@type"] == "error" {
         Err(TdError::Api {
@@ -636,6 +651,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::sync::oneshot::error::TryRecvError;
+
+    /// Left alone, TDLib logs whole requests to stderr; turned off, it keeps
+    /// no stream and says nothing.
+    #[test]
+    fn a_disabled_log_has_no_stream_and_no_verbosity() {
+        disable_logging();
+        let stream = execute(&json!({"@type": "getLogStream"})).expect("log stream");
+        assert_eq!(stream["@type"], "logStreamEmpty");
+        let level = execute(&json!({"@type": "getLogVerbosityLevel"})).expect("verbosity");
+        assert_eq!(level["verbosity_level"], 0);
+    }
 
     #[test]
     fn flood_wait_parsing() {

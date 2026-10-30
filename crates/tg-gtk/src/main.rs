@@ -105,14 +105,19 @@ fn main() -> glib::ExitCode {
     // TDLib file log configured before any client exists (Unigram order);
     // verbosity 1 = errors only, no payloads or credentials. TDLib takes the
     // path as text, and a lossy copy of a path that is not UTF-8 names some
-    // other file outside the private directory, so there is no log instead.
+    // other file outside the private directory, so there is no log instead —
+    // turned off explicitly, because TDLib left alone logs everything to
+    // stderr.
     let log_path = base.join("tdlib.log");
     match log_path.to_str() {
         Some(path) => tg_core::td_init_logging(path, 1),
-        None => eprintln!(
-            "lingram: TDLib keeps no log: the data directory {} is not valid UTF-8",
-            base.display()
-        ),
+        None => {
+            tg_core::td_disable_logging();
+            eprintln!(
+                "lingram: TDLib keeps no log: the data directory {} is not valid UTF-8",
+                base.display()
+            );
+        }
     }
 
     // Accounts are discovered from disk here, but their TDLib clients are
