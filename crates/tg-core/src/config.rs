@@ -170,38 +170,54 @@ fn home() -> Result<PathBuf, ConfigError> {
 ///
 /// A file owned by somebody else, or writable by their group, is their choice
 /// of `api_id` — which attributes this user's traffic to an application they
-/// did not pick. Refusing is silent by design at `debug` level: most
-/// candidates simply do not exist.
+/// did not pick. The check and the read are of the same open file
+/// ([`crate::private_files::read_private`]), so the file cannot be swapped
+/// between them.
+///
+/// A candidate that does not exist is passed over in silence: most of them
+/// do not. One that exists and is refused or cannot be read is logged at
+/// `warn`, with the reason — it is probably the one the user meant, and the
+/// "credentials not found" that follows would otherwise be the only clue.
 fn read_trusted(path: &Path) -> Option<String> {
-    match crate::private_files::is_privately_owned(path) {
-        Ok(true) => {}
-        Ok(false) => {
+    match crate::private_files::read_private(path) {
+        Ok(Some(content)) => Some(content),
+        Ok(None) => {
             tracing::warn!(
                 path = %path.display(),
-                "ignoring a .env this user does not exclusively own"
+                "ignoring a .env that is not a regular file this user exclusively owns"
             );
-            return None;
+            None
         }
-        Err(_) => return None,
-    }
-    match std::fs::read_to_string(path) {
-        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            tracing::debug!(path = %path.display(), error = %e, "unreadable .env");
+            tracing::warn!(path = %path.display(), error = %e, "could not read a .env");
             None
         }
     }
 }
 
 /// Pulls the two keys out of `.env` text, or `None` when either is blank.
+///
+/// Reads the shapes `.env` files are commonly written in, because each of
+/// them otherwise failed far from the mistake — a quoted id as "not a
+/// number", a quoted hash as TDLib refusing the application: an `export `
+/// prefix, spaces around `=`, a value in matching single or double quotes
+/// (taken literally), and a ` # comment` after an unquoted value.
 fn parse_env_file(content: &str) -> Option<(String, String)> {
     let (mut id, mut hash) = (None, None);
     for line in content.lines() {
         let line = line.trim();
-        if let Some(v) = line.strip_prefix("TELEGRAM_API_ID=") {
-            id = Some(v.trim().to_owned());
-        } else if let Some(v) = line.strip_prefix("TELEGRAM_API_HASH=") {
-            hash = Some(v.trim().to_owned());
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim_end() {
+            "TELEGRAM_API_ID" => id = Some(env_value(value)),
+            "TELEGRAM_API_HASH" => hash = Some(env_value(value)),
+            _ => {}
         }
     }
     match (id, hash) {
@@ -210,14 +226,34 @@ fn parse_env_file(content: &str) -> Option<(String, String)> {
     }
 }
 
-/// Writes a `.env` with the keys and no values, mode `0600`. An existing file
-/// is left exactly as it is — it may be one that failed the ownership check,
-/// and overwriting somebody's configuration to report an error is worse than
-/// the error.
-fn create_empty_env_file(path: &Path) -> Result<(), ConfigError> {
-    if path.exists() {
-        return Ok(());
+/// One `.env` value: the inside of matching quotes, or the bare text up to a
+/// `#` that follows whitespace.
+fn env_value(raw: &str) -> String {
+    let raw = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(rest) = raw.strip_prefix(quote) {
+            if let Some(end) = rest.find(quote) {
+                return rest[..end].to_owned();
+            }
+        }
     }
+    let end = raw
+        .char_indices()
+        .find(|&(i, c)| c == '#' && raw[..i].ends_with(char::is_whitespace))
+        .map_or(raw.len(), |(i, _)| i);
+    raw[..end].trim_end().to_owned()
+}
+
+/// Writes a `.env` with the keys and no values, mode `0600`. Anything already
+/// at the path is left exactly as it is — it may be a file that failed the
+/// ownership check, and overwriting somebody's configuration to report an
+/// error is worse than the error.
+///
+/// "Already there" is decided by the exclusive create itself rather than
+/// checked first: a check followed by a create could truncate a file that
+/// appeared in between, and `exists()` is false for a dangling symlink,
+/// which a plain create then writes through to wherever it points.
+fn create_empty_env_file(path: &Path) -> Result<(), ConfigError> {
     let io = |source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -225,7 +261,11 @@ fn create_empty_env_file(path: &Path) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         crate::private_files::create_dir_all(parent).map_err(io)?;
     }
-    let mut file = crate::private_files::create_file(path).map_err(io)?;
+    let mut file = match crate::private_files::create_new_file(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(io(e)),
+    };
     file.write_all(EMPTY_ENV_FILE.as_bytes()).map_err(io)?;
     tracing::info!(path = %path.display(), "created an empty .env; fill in your own credentials");
     Ok(())
@@ -253,11 +293,60 @@ mod tests {
 
     #[test]
     fn a_filled_env_file_parses() {
-        let content = "TELEGRAM_API_ID=12345\nTELEGRAM_API_HASH=abcdef\n";
+        let content = "TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=abcdef\n";
         assert_eq!(
             parse_env_file(content),
-            Some(("12345".to_owned(), "abcdef".to_owned()))
+            Some(("123".to_owned(), "abcdef".to_owned()))
         );
+    }
+
+    /// The shapes shells and dotenv tools write. Each used to reach TDLib —
+    /// or the id parser — with its quotes or comment still attached.
+    #[test]
+    fn common_env_file_shapes_parse_to_the_bare_values() {
+        let pair = || Some(("123".to_owned(), "abcdef".to_owned()));
+        for content in [
+            "TELEGRAM_API_ID=\"123\"\nTELEGRAM_API_HASH='abcdef'\n",
+            "export TELEGRAM_API_ID=123\nexport  TELEGRAM_API_HASH=abcdef\n",
+            "TELEGRAM_API_ID = 123\nTELEGRAM_API_HASH= abcdef # from my.telegram.org\n",
+            "TELEGRAM_API_ID=123\t# mine\nTELEGRAM_API_HASH=\"abcdef\" # quoted\n",
+            "# TELEGRAM_API_ID=999\nTELEGRAM_API_ID=123\nTELEGRAM_API_HASH=abcdef",
+        ] {
+            assert_eq!(parse_env_file(content), pair(), "{content:?}");
+        }
+        // Inside quotes a `#` is the value's own.
+        assert_eq!(env_value("\"a # b\""), "a # b");
+        assert_eq!(env_value("a#b"), "a#b");
+        // A quote that is never closed is not stripped.
+        assert_eq!(env_value("\"abc"), "\"abc");
+    }
+
+    /// The template is written once, exclusively: a file — or a link —
+    /// already at the path is left as it is.
+    #[test]
+    fn the_empty_env_file_never_replaces_anything() {
+        let dir = std::env::temp_dir().join(format!("lingram-env-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("scratch");
+
+        let existing = dir.join("kept.env");
+        std::fs::write(&existing, "mine").expect("write");
+        create_empty_env_file(&existing).expect("an existing file is fine");
+        assert_eq!(std::fs::read_to_string(&existing).expect("read"), "mine");
+
+        let target = dir.join("elsewhere");
+        let link = dir.join("dangling.env");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        create_empty_env_file(&link).expect("a link is left alone");
+        assert!(!target.exists(), "wrote through a dangling link");
+
+        let fresh = dir.join("lingram").join(".env");
+        create_empty_env_file(&fresh).expect("created");
+        assert_eq!(
+            parse_env_file(&std::fs::read_to_string(&fresh).expect("read")),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The shape `.env.example` ships and the one a fresh install creates:
@@ -273,32 +362,85 @@ mod tests {
     /// No `api_id`/`api_hash` literal may exist in this crate's source. The
     /// point of the finding is that a committed pair is in every revision of
     /// the history forever, so the regression is worth a test.
+    ///
+    /// Shape-based rather than prefix-based, so `api_id: …` or a hash in a
+    /// constant is caught too: an `api_hash` is 32 hex digits, and an
+    /// `api_id` is a number far longer than any fixture here.
     #[test]
     fn no_credentials_are_compiled_in() {
         let source = include_str!("config.rs");
         for line in source.lines() {
-            let line = line.trim();
-            if let Some(value) = line
-                .strip_prefix("TELEGRAM_API_ID=")
-                .or_else(|| line.strip_prefix("TELEGRAM_API_HASH="))
-            {
+            let longest_hex = line
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            assert!(
+                longest_hex < 32,
+                "an api_hash-shaped literal is compiled into config.rs: {line}"
+            );
+            if line.to_ascii_lowercase().contains("api_id") {
+                let longest_number = line
+                    .split(|c: char| !c.is_ascii_digit())
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
                 assert!(
-                    value
-                        .trim_end_matches(&['\\', 'n', '"', ';'][..])
-                        .is_empty(),
-                    "a credential literal is compiled into config.rs: {line}"
+                    longest_number < 5,
+                    "an api_id-shaped literal is compiled into config.rs: {line}"
                 );
             }
         }
     }
 
+    /// Lexically resolved, so `a/b/../.env` and `a/.env` compare equal.
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// A relative candidate would be resolved against wherever the process
+    /// was started, which is the attack; and none may *be* the working
+    /// directory's `.env`, compared after resolving `..` and symlinks — the
+    /// development candidate is spelt with `..` and would never compare equal
+    /// as written. `cargo test` runs this from the package directory, which
+    /// no fixed candidate names.
     #[test]
     fn candidates_never_come_from_the_working_directory() {
-        let candidates = env_file_candidates();
+        let explicit = std::env::var_os("LINGRAM_ENV_FILE").map(PathBuf::from);
         let cwd = std::env::current_dir().expect("cwd");
-        assert!(
-            !candidates.contains(&cwd.join(".env")),
-            "the working directory is not a trusted source of credentials"
-        );
+        let resolve = |path: &Path| {
+            let path = normalized(path);
+            match path.parent().map(std::fs::canonicalize) {
+                Some(Ok(parent)) => parent.join(path.file_name().unwrap_or_default()),
+                _ => path,
+            }
+        };
+        let cwd_env = resolve(&cwd.join(".env"));
+        for candidate in env_file_candidates() {
+            if Some(&candidate) == explicit.as_ref() {
+                // The user's own explicit choice, however they spelt it.
+                continue;
+            }
+            assert!(
+                candidate.is_absolute(),
+                "{} is relative",
+                candidate.display()
+            );
+            assert_ne!(
+                resolve(&candidate),
+                cwd_env,
+                "the working directory is not a trusted source of credentials"
+            );
+        }
     }
 }
