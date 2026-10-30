@@ -282,6 +282,7 @@ core-payment-error-network = Could not reach the payment provider
 # $reason is the payment provider's own explanation, as it gave it.
 core-payment-error-rejected = The payment provider rejected the card: { $reason }
 core-payment-error-invalid-response = The payment provider returned an invalid response
+core-payment-error-unsupported-provider = Lingram cannot pay through this payment provider. Nothing was sent.
 # Stands in for $reason above when the provider gave none.
 core-payment-no-reason = the provider did not give a reason
 # $brand is a card network (Visa, Mastercard) or the word below;

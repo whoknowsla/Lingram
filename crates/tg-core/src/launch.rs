@@ -41,8 +41,11 @@ const EXECUTABLE: &[&str] = &[
     "apk",
     "app",
     "appimage",
+    "awk",
+    "bash",
     "bat",
     "bin",
+    "cjs",
     "cmd",
     "com",
     "command",
@@ -50,7 +53,9 @@ const EXECUTABLE: &[&str] = &[
     "csh",
     "deb",
     "desktop",
+    "elf",
     "exe",
+    "fish",
     "flatpak",
     "flatpakref",
     "flatpakrepo",
@@ -62,6 +67,7 @@ const EXECUTABLE: &[&str] = &[
     "kdelnk",
     "ksh",
     "lnk",
+    "mjs",
     "msc",
     "msi",
     "msp",
@@ -72,10 +78,15 @@ const EXECUTABLE: &[&str] = &[
     "pkg",
     "pl",
     "ps1",
+    "ps1xml",
+    "psd1",
+    "psm1",
     "pup",
     "py",
     "pyc",
     "pyw",
+    "pyz",
+    "pyzw",
     "rb",
     "reg",
     "rpm",
@@ -88,6 +99,7 @@ const EXECUTABLE: &[&str] = &[
     "shar",
     "slp",
     "snap",
+    "tcl",
     "url",
     "vb",
     "vbe",
@@ -168,8 +180,14 @@ const LOCAL_WEB_PAGE_TYPES: &[&str] = &[
 /// the desktop does not know, is typed by *sniffing the bytes*, and bytes
 /// that look like HTML open in the browser. [`content_type_risk`] is the
 /// other half, and the launcher asks both.
+///
+/// Trailing dots and spaces are dropped before the extension is read:
+/// `update.desktop.` is still a desktop entry to everything that matters, and
+/// a name ending in a dot must not slip past the list with an empty
+/// extension.
 pub fn file_risk(name: &str) -> Option<FileRisk> {
     let extension = name
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .rsplit_once('.')
         .map(|(_, extension)| extension.trim().to_ascii_lowercase())?;
     if extension.is_empty() {
@@ -247,8 +265,13 @@ pub fn uri_policy(uri: &str) -> UriPolicy {
 /// provider's terms or verification page may be. Those URLs come from the
 /// bot's invoice and the provider's answer, and are opened at a moment the
 /// user expects a browser; anything else is refused rather than asked about.
-pub fn is_web_url(uri: &str) -> bool {
-    matches!(scheme_of(uri.trim()).as_deref(), Some("http" | "https"))
+///
+/// Returns the address as it was checked, surrounding whitespace removed, so
+/// the caller launches exactly the string that passed rather than the one it
+/// was handed.
+pub fn web_url(uri: &str) -> Option<&str> {
+    let trimmed = uri.trim();
+    matches!(scheme_of(trimmed).as_deref(), Some("http" | "https")).then_some(trimmed)
 }
 
 /// The scheme of `uri`, lowercased, or `None` when it has none.
@@ -258,6 +281,12 @@ pub fn is_web_url(uri: &str) -> bool {
 /// followed by letters, digits, `+`, `-` or `.`, terminated by `:`. A `:`
 /// that appears after a `/`, `?` or `#` is inside a path or a query and is
 /// not a scheme at all.
+///
+/// A host with a port and no scheme (`example.com:8080/x`, `localhost:3000`)
+/// also fits that grammar, and TDLib's URL detector produces exactly that
+/// shape. Read as a scheme it would be confirmed as something strange and
+/// then handed to a handler for "example.com"; so a candidate that is a host
+/// name (it has a dot, or is `localhost`) followed by a port is no scheme.
 fn scheme_of(uri: &str) -> Option<String> {
     let mut chars = uri.char_indices();
     let (_, first) = chars.next()?;
@@ -266,12 +295,30 @@ fn scheme_of(uri: &str) -> Option<String> {
     }
     for (index, c) in chars {
         match c {
-            ':' => return Some(uri[..index].to_ascii_lowercase()),
+            ':' => {
+                let candidate = uri[..index].to_ascii_lowercase();
+                if is_host_with_port(&candidate, &uri[index + 1..]) {
+                    return None;
+                }
+                return Some(candidate);
+            }
             c if c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.' => {}
             _ => return None,
         }
     }
     None
+}
+
+/// Whether `candidate:rest` is `host:port` rather than `scheme:…`: the
+/// candidate looks like a host, and `rest` is digits up to the end or to a
+/// path, query or fragment.
+fn is_host_with_port(candidate: &str, rest: &str) -> bool {
+    if !(candidate.contains('.') || candidate == "localhost") {
+        return false;
+    }
+    let port_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port = &rest[..port_end];
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -280,11 +327,16 @@ mod tests {
 
     #[test]
     fn only_web_addresses_are_payment_pages() {
-        assert!(is_web_url("https://pay.example/verify"));
-        assert!(is_web_url(" HTTP://pay.example"));
-        assert!(!is_web_url("file:///etc/passwd"));
-        assert!(!is_web_url("smb://host/share"));
-        assert!(!is_web_url("pay.example/verify"));
+        assert_eq!(
+            web_url("https://pay.example/verify"),
+            Some("https://pay.example/verify")
+        );
+        // What is launched is what was checked, not the padded original.
+        assert_eq!(web_url(" HTTP://pay.example\n"), Some("HTTP://pay.example"));
+        assert_eq!(web_url("file:///etc/passwd"), None);
+        assert_eq!(web_url("smb://host/share"), None);
+        assert_eq!(web_url("pay.example/verify"), None);
+        assert_eq!(web_url("pay.example:8443/verify"), None);
     }
 
     #[test]
@@ -389,6 +441,40 @@ mod tests {
             uri_policy("example.com/a:b"),
             UriPolicy::Open("https://example.com/a:b".to_owned())
         );
+        // Nor is a port after a host name.
+        assert_eq!(
+            uri_policy("example.com:8080/x"),
+            UriPolicy::Open("https://example.com:8080/x".to_owned())
+        );
+        assert_eq!(
+            uri_policy("localhost:8080"),
+            UriPolicy::Open("https://localhost:8080".to_owned())
+        );
+        assert_eq!(
+            uri_policy("example.com:8080?q=1"),
+            UriPolicy::Open("https://example.com:8080?q=1".to_owned())
+        );
+        // A real scheme followed by digits stays a scheme.
+        assert_eq!(
+            uri_policy("tel:12345"),
+            UriPolicy::Open("tel:12345".to_owned())
+        );
+        assert_eq!(
+            uri_policy("ftp.example:21x"),
+            UriPolicy::Confirm("ftp.example:21x".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_trailing_dot_or_space_does_not_hide_the_extension() {
+        for name in ["update.desktop.", "run.sh .", "setup.exe...", "page.html "] {
+            assert!(file_risk(name).is_some(), "{name}");
+        }
+        for name in [
+            "x.bash", "x.fish", "x.mjs", "x.cjs", "x.pyz", "x.tcl", "x.awk", "x.psm1", "x.ps1xml",
+        ] {
+            assert_eq!(file_risk(name), Some(FileRisk::Executable), "{name}");
+        }
     }
 
     #[test]

@@ -250,6 +250,7 @@ core-payment-error-insecure = Ödeme sağlayıcısının adresi güvenli değil
 core-payment-error-network = Ödeme sağlayıcısına ulaşılamadı
 core-payment-error-rejected = Ödeme sağlayıcısı kartı reddetti: { $reason }
 core-payment-error-invalid-response = Ödeme sağlayıcısı geçersiz bir yanıt döndürdü
+core-payment-error-unsupported-provider = Lingram bu ödeme sağlayıcısı üzerinden ödeme yapamıyor. Hiçbir şey gönderilmedi.
 core-payment-no-reason = sağlayıcı bir neden belirtmedi
 core-payment-card-title = { $digits } ile biten { $brand }
 core-payment-card-generic = kart

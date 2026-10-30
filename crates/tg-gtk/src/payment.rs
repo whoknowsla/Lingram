@@ -223,11 +223,11 @@ async fn accept_terms(ctx: &Rc<Ctx>, invoice: &Invoice) -> bool {
     };
     // The terms must be readable before they can be accepted, and the link is
     // the seller's own string: a non-web address is refused, not opened.
-    if !tg_core::launch::is_web_url(url) {
+    let Some(url) = tg_core::launch::web_url(url) else {
         ctx.announcer
             .announce(Class::Urgent, &t!("payment-terms-not-web"));
         return false;
-    }
+    };
 
     let dialog = adw::AlertDialog::new(
         Some(&t!("payment-terms-heading")),
@@ -816,10 +816,10 @@ async fn submit(
     if result.verification_url.is_empty() {
         return Err(t!("payment-not-completed"));
     }
-    if !tg_core::launch::is_web_url(&result.verification_url) {
+    let Some(verification_url) = tg_core::launch::web_url(&result.verification_url) else {
         return Err(t!("payment-verification-not-web"));
-    }
-    gio::AppInfo::launch_default_for_uri(&result.verification_url, None::<&gio::AppLaunchContext>)
+    };
+    gio::AppInfo::launch_default_for_uri(verification_url, None::<&gio::AppLaunchContext>)
         .map_err(|error| t!("payment-verification-failed", error = error.to_string()))?;
     ctx.announcer
         .announce(Class::Info, &t!("payment-verification-opened"));

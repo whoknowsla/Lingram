@@ -124,8 +124,11 @@ impl Invoice {
         }
     }
 
+    /// The sum of the price parts. [`PaymentForm::parse`] refuses a form
+    /// whose parts overflow, so for a parsed invoice this is exact; the
+    /// saturating sum only keeps a hand-built one from panicking or wrapping.
     pub fn subtotal(&self) -> i64 {
-        self.price_parts.iter().map(|part| part.amount).sum()
+        saturating_total(&self.price_parts)
     }
 
     pub fn needs_order_info(&self) -> bool {
@@ -270,6 +273,11 @@ impl PaymentForm {
             },
             other => PaymentFormKind::Unsupported(other.to_owned()),
         };
+        if let PaymentFormKind::Regular(regular) = &kind {
+            if checked_total(&regular.invoice.price_parts).is_none() {
+                return Err(PaymentError::InvalidForm);
+            }
+        }
         Ok(PaymentForm {
             id,
             seller_bot_user_id: v["seller_bot_user_id"].as_i64().unwrap_or(0),
@@ -289,9 +297,17 @@ impl ValidatedOrderInfo {
     pub fn parse(v: &Value) -> Self {
         ValidatedOrderInfo {
             id: text(v, "order_info_id"),
+            // An option whose price overflows cannot be shown truthfully, so
+            // it is not offered at all.
             shipping_options: v["shipping_options"]
                 .as_array()
-                .map(|options| options.iter().map(ShippingOption::parse).collect())
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(ShippingOption::parse)
+                        .filter(|option| checked_total(&option.price_parts).is_some())
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -313,9 +329,26 @@ impl ShippingOption {
         }
     }
 
+    /// The sum of the price parts; exact for every option
+    /// [`ValidatedOrderInfo::parse`] keeps.
     pub fn total(&self) -> i64 {
-        self.price_parts.iter().map(|part| part.amount).sum()
+        saturating_total(&self.price_parts)
     }
+}
+
+/// The sum of a price, or `None` when the amounts — the seller's and the
+/// server's numbers — overflow, which no real price does. Such a price is
+/// refused rather than shown wrapped around to some other amount.
+fn checked_total(parts: &[PricePart]) -> Option<i64> {
+    parts
+        .iter()
+        .try_fold(0_i64, |total, part| total.checked_add(part.amount))
+}
+
+fn saturating_total(parts: &[PricePart]) -> i64 {
+    parts
+        .iter()
+        .fold(0_i64, |total, part| total.saturating_add(part.amount))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -397,11 +430,13 @@ impl CardInput {
         provider: &PaymentProvider,
         now: (u32, u32),
     ) -> Result<ValidatedCard, CardProblem> {
-        let number = Zeroizing::new(
+        // Built in a buffer sized up front: a `collect` that grows would
+        // free each outgrown buffer, digits and all, without wiping it.
+        let mut number = Zeroizing::new(String::with_capacity(self.number.len()));
+        number.extend(
             self.number
                 .chars()
-                .filter(|character| !character.is_whitespace() && *character != '-')
-                .collect::<String>(),
+                .filter(|character| !character.is_whitespace() && *character != '-'),
         );
         if !(12..=19).contains(&number.len())
             || !number.bytes().all(|byte| byte.is_ascii_digit())
@@ -497,6 +532,8 @@ pub enum PaymentError {
     /// The provider's own explanation, as it gave it.
     Provider(String),
     InvalidProviderResponse,
+    /// A provider this client cannot tokenize a card for. Nothing was sent.
+    UnsupportedProvider,
 }
 
 impl std::fmt::Display for PaymentError {
@@ -510,6 +547,7 @@ impl std::fmt::Display for PaymentError {
                 t!("core-payment-error-rejected", reason = reason.as_str())
             }
             PaymentError::InvalidProviderResponse => t!("core-payment-error-invalid-response"),
+            PaymentError::UnsupportedProvider => t!("core-payment-error-unsupported-provider"),
         };
         formatter.write_str(&text)
     }
@@ -551,7 +589,7 @@ pub async fn tokenize_card(
             tokenize_url,
         } => smart_glocal_token(&public_token, &tokenize_url, &validated).await?,
         PaymentProvider::Other { .. } | PaymentProvider::Unsupported(_) => {
-            return Err(PaymentError::InvalidProviderResponse);
+            return Err(PaymentError::UnsupportedProvider);
         }
     };
     Ok(TokenizedCard {
@@ -587,14 +625,7 @@ async fn stripe_token(key: &str, card: &ValidatedCard) -> Result<String, Payment
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| PaymentError::InvalidProviderResponse)?;
-    if !status.is_success() {
-        return Err(PaymentError::Provider(provider_message(&body)));
-    }
+    let body = provider_answer(response).await?;
     let id = body["id"].as_str().unwrap_or("");
     let kind = body["type"].as_str().unwrap_or("");
     if id.is_empty() || kind.is_empty() {
@@ -609,22 +640,7 @@ async fn smart_glocal_token(
     card: &ValidatedCard,
 ) -> Result<String, PaymentError> {
     let endpoint = smart_glocal_endpoint(tokenize_url)?;
-    // Serialized into a buffer this function owns and wipes, rather than
-    // through `.json(&json!(...))`. That path leaves the number and the
-    // security code in a `Value` and in serde's own buffer, neither of which
-    // is zeroized, on top of the copy reqwest keeps. Only reqwest's own copy
-    // is out of reach from here.
-    let body = Zeroizing::new(
-        serde_json::to_vec(&json!({
-            "card": {
-                "number": card.number.as_str(),
-                "expiration_month": format!("{:02}", card.expiry_month),
-                "expiration_year": format!("{:02}", card.expiry_year % 100),
-                "security_code": card.security_code.as_str(),
-            }
-        }))
-        .map_err(|_| PaymentError::InvalidProviderResponse)?,
-    );
+    let body = smart_glocal_body(card)?;
     let response = http_client()?
         .post(endpoint)
         .header("X-PUBLIC-TOKEN", public_token)
@@ -633,19 +649,67 @@ async fn smart_glocal_token(
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| PaymentError::InvalidProviderResponse)?;
-    if !status.is_success() {
-        return Err(PaymentError::Provider(provider_message(&body)));
-    }
+    let body = provider_answer(response).await?;
     let token = body["data"]["token"].as_str().unwrap_or("");
     if token.is_empty() {
         return Err(PaymentError::InvalidProviderResponse);
     }
     Ok(json!({"type": "card", "token": token}).to_string())
+}
+
+/// SmartGlocal's request body, serialized straight from borrowed strings
+/// into a buffer this function owns, sized up front, and wipes.
+///
+/// Not through `json!`: that copies the number and the security code into a
+/// `Value` nobody zeroizes, and `serde_json::to_vec` grows its buffer by
+/// reallocating, freeing each outgrown copy unwiped. With the capacity
+/// reserved here the one buffer is never reallocated. Only the copy reqwest
+/// keeps of the request is out of reach from here.
+fn smart_glocal_body(card: &ValidatedCard) -> Result<Zeroizing<Vec<u8>>, PaymentError> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        card: Card<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Card<'a> {
+        number: &'a str,
+        expiration_month: &'a str,
+        expiration_year: &'a str,
+        security_code: &'a str,
+    }
+    let expiration_month = format!("{:02}", card.expiry_month);
+    let expiration_year = format!("{:02}", card.expiry_year % 100);
+    let body = Body {
+        card: Card {
+            number: &card.number,
+            expiration_month: &expiration_month,
+            expiration_year: &expiration_year,
+            security_code: &card.security_code,
+        },
+    };
+    let mut buffer = Zeroizing::new(Vec::with_capacity(SMART_GLOCAL_BODY_CAPACITY));
+    serde_json::to_writer(&mut *buffer, &body).map_err(|_| PaymentError::InvalidForm)?;
+    Ok(buffer)
+}
+
+/// Room for SmartGlocal's body with the longest number and code a validated
+/// card holds (19 and 4 digits) and the field names, with margin: about 110
+/// bytes are ever written.
+const SMART_GLOCAL_BODY_CAPACITY: usize = 256;
+
+/// A tokenizer's answer as JSON, its HTTP status looked at first: a refusal
+/// whose body is not JSON (a proxy's error page, an outage) is still a
+/// refusal or an unreachable provider, not "an invalid response".
+async fn provider_answer(response: reqwest::Response) -> Result<Value, PaymentError> {
+    let status = response.status();
+    let body = response.json::<Value>().await;
+    match (status.is_success(), body) {
+        (true, Ok(body)) => Ok(body),
+        (true, Err(_)) => Err(PaymentError::InvalidProviderResponse),
+        (false, Ok(body)) => Err(PaymentError::Provider(provider_message(&body))),
+        (false, Err(_)) if status.is_server_error() => Err(PaymentError::Network),
+        (false, Err(_)) => Err(PaymentError::Provider(status.to_string())),
+    }
 }
 
 /// The client every tokenization request goes through.
@@ -749,15 +813,20 @@ fn card_brand(number: &str) -> String {
         "Visa".to_owned()
     } else if number.starts_with("34") || number.starts_with("37") {
         "American Express".to_owned()
-    } else if number
-        .get(..2)
-        .and_then(|prefix| prefix.parse::<u32>().ok())
-        .is_some_and(|prefix| (51..=55).contains(&prefix))
-    {
+    } else if prefix_in(number, 2, 51..=55) || prefix_in(number, 4, 2221..=2720) {
+        // 2221–2720 is Mastercard's second range, in use since 2017.
         "Mastercard".to_owned()
     } else {
         t!("core-payment-card-generic")
     }
+}
+
+/// Whether the first `digits` digits of `number` fall in `range`.
+fn prefix_in(number: &str, digits: usize, range: std::ops::RangeInclusive<u32>) -> bool {
+    number
+        .get(..digits)
+        .and_then(|prefix| prefix.parse::<u32>().ok())
+        .is_some_and(|prefix| range.contains(&prefix))
 }
 
 fn current_year_month() -> (u32, u32) {
@@ -912,6 +981,89 @@ mod tests {
         assert_eq!(regular.invoice.currency, "TRY");
         assert_eq!(regular.invoice.subtotal(), 149900);
         assert!(matches!(regular.provider, PaymentProvider::Stripe { .. }));
+    }
+
+    fn regular_form_with_parts(parts: Value) -> Value {
+        json!({
+            "id": "99",
+            "type": {
+                "@type": "paymentFormTypeRegular",
+                "invoice": {"currency": "USD", "price_parts": parts},
+                "payment_provider": {"@type": "paymentProviderStripe"}
+            }
+        })
+    }
+
+    /// A price that overflows cannot be shown as itself, so the form is
+    /// refused rather than read as a wrapped-around amount.
+    #[test]
+    fn a_price_that_overflows_is_refused() {
+        let overflowing = json!([
+            {"label": "a", "amount": i64::MAX},
+            {"label": "b", "amount": 1}
+        ]);
+        assert!(matches!(
+            PaymentForm::parse(&regular_form_with_parts(overflowing)),
+            Err(PaymentError::InvalidForm)
+        ));
+        let fine = json!([{"label": "a", "amount": 100}, {"label": "b", "amount": -20}]);
+        assert!(PaymentForm::parse(&regular_form_with_parts(fine)).is_ok());
+
+        let validated = ValidatedOrderInfo::parse(&json!({
+            "order_info_id": "o",
+            "shipping_options": [
+                {"id": "huge", "title": "Huge", "price_parts": [
+                    {"label": "a", "amount": i64::MAX},
+                    {"label": "b", "amount": i64::MAX}
+                ]},
+                {"id": "post", "title": "Post", "price_parts": [{"label": "a", "amount": 500}]}
+            ]
+        }));
+        let ids: Vec<&str> = validated
+            .shipping_options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect();
+        assert_eq!(ids, ["post"]);
+        assert_eq!(validated.shipping_options[0].total(), 500);
+    }
+
+    /// The card goes into one buffer that never reallocates, so no
+    /// outgrown copy is freed unwiped.
+    #[test]
+    fn the_smart_glocal_body_is_written_into_one_wiped_buffer() {
+        let card = card("4242 4242 4242 4242")
+            .validate(&stripe(), (2030, 1))
+            .unwrap();
+        let body = smart_glocal_body(&card).unwrap();
+        assert_eq!(body.capacity(), SMART_GLOCAL_BODY_CAPACITY);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"card": {
+                "number": "4242424242424242",
+                "expiration_month": "12",
+                "expiration_year": "40",
+                "security_code": "123"
+            }})
+        );
+    }
+
+    #[test]
+    fn mastercard_includes_its_two_series() {
+        for number in ["5105105105105100", "2221000000000009", "2720990000000007"] {
+            assert_eq!(card_brand(number), "Mastercard", "{number}");
+        }
+        assert_ne!(card_brand("2220990000000000"), "Mastercard");
+        assert_ne!(card_brand("2721000000000000"), "Mastercard");
+    }
+
+    #[test]
+    fn an_unsupported_provider_is_not_called_an_invalid_answer() {
+        assert_ne!(
+            PaymentError::UnsupportedProvider.to_string(),
+            PaymentError::InvalidProviderResponse.to_string()
+        );
     }
 
     #[test]
