@@ -950,7 +950,12 @@ fn media_page(
                 return;
             }
             let stamp = generation.get();
-            let filter = MediaFilter::from_index(chooser.selected() as usize);
+            let Some(filter) = MediaFilter::from_index(chooser.selected() as usize) else {
+                // Nothing selected: put the chooser back on its first entry,
+                // whose own change starts the search it then shows.
+                chooser.set_selected(0);
+                return;
+            };
             loading.set(true);
             let session = Arc::clone(&session);
             let announcer = announcer.clone();

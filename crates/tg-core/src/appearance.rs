@@ -36,17 +36,20 @@ pub fn peer_color(peer_id: i64) -> usize {
 /// A secret chat's identifier names no peer; with the `Chat` at hand,
 /// [`chat_color`] gives it its person's colour. Without it, the secret chat's
 /// own number is used, which is at least stable.
+///
+/// Any `i64` is accepted: the unwrapping is done in `i128`, so an identifier
+/// outside TDLib's ranges gets a colour instead of an overflow.
 pub fn peer_color_of_chat_id(chat_id: ChatId) -> usize {
-    let secret = chat_id - SECRET_CHAT_ID_ZERO;
-    if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&secret) {
-        return peer_color(secret);
-    }
-    let peer = if chat_id <= -CHANNEL_ID_OFFSET {
-        -chat_id - CHANNEL_ID_OFFSET
+    let chat_id = i128::from(chat_id);
+    let secret = chat_id - i128::from(SECRET_CHAT_ID_ZERO);
+    let peer = if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&secret) {
+        secret
+    } else if chat_id <= -i128::from(CHANNEL_ID_OFFSET) {
+        -chat_id - i128::from(CHANNEL_ID_OFFSET)
     } else {
         chat_id.abs()
     };
-    peer_color(peer)
+    peer.rem_euclid(PEER_COLORS as i128) as usize
 }
 
 /// The colour of a chat's avatar. A secret chat takes its peer's colour, so
@@ -94,6 +97,13 @@ mod tests {
     fn every_colour_is_in_range() {
         for id in -50..50 {
             assert!(peer_color(id) < PEER_COLORS);
+            assert!(peer_color_of_chat_id(id) < PEER_COLORS);
+        }
+    }
+
+    #[test]
+    fn identifiers_outside_tdlib_ranges_do_not_overflow() {
+        for id in [i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1] {
             assert!(peer_color_of_chat_id(id) < PEER_COLORS);
         }
     }

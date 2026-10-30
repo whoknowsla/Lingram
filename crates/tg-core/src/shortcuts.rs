@@ -393,7 +393,25 @@ impl Command {
 
     /// The key this client has always used, before anyone changed it.
     pub fn default_chord(self) -> Chord {
-        Chord::parse(self.spec().default).expect("a command's default is an accelerator")
+        self.default_chord_ref().clone()
+    }
+
+    /// [`Command::default_chord`] without the copy. The literals are parsed
+    /// once, on first use, rather than on every keymap build and every
+    /// "is this the default" question.
+    fn default_chord_ref(self) -> &'static Chord {
+        static DEFAULTS: std::sync::OnceLock<Vec<Chord>> = std::sync::OnceLock::new();
+        let defaults = DEFAULTS.get_or_init(|| {
+            Command::ALL
+                .iter()
+                .map(|command| {
+                    Chord::parse(command.spec().default)
+                        .expect("a command's default is an accelerator")
+                })
+                .collect()
+        });
+        // `ALL` is the declaration order, which is the discriminant order.
+        &defaults[self as usize]
     }
 
     /// Whether the key means something only while there is a call — and
@@ -493,6 +511,11 @@ impl Chord {
         if rest.is_empty() || rest.contains(['<', '>']) {
             return None;
         }
+        // A hand-edited `F05` or `f25` names no key GDK produces, and would
+        // win over the default while never matching a key press.
+        if looks_like_function_key(rest) && !is_function_key(&normalize_key(rest)) {
+            return None;
+        }
         Some(Chord::new(rest, control, alt, shift))
     }
 
@@ -514,12 +537,67 @@ impl Chord {
     }
 }
 
+/// GDK's names for the named keys a chord may hold, in GDK's own spelling.
+/// A settings file edited by hand may say `return` or `page_up`; GDK only
+/// ever reports `Return` and `Page_Up`, so those are folded onto the real
+/// name rather than kept as a key that can never be pressed.
+const NAMED_KEYS: &[&str] = &[
+    "Return",
+    "Delete",
+    "Home",
+    "End",
+    "Page_Up",
+    "Page_Down",
+    "Left",
+    "Right",
+    "Up",
+    "Down",
+    "Begin",
+    "Escape",
+    "Tab",
+    "BackSpace",
+    "space",
+    "Insert",
+    "Menu",
+    "Print",
+    "Pause",
+    "Scroll_Lock",
+    "comma",
+    "period",
+    "slash",
+    "backslash",
+    "semicolon",
+    "apostrophe",
+    "grave",
+    "minus",
+    "equal",
+    "plus",
+    "asterisk",
+    "bracketleft",
+    "bracketright",
+];
+
+/// `F` or `f` and nothing but digits after it: meant as a function key.
+fn looks_like_function_key(key: &str) -> bool {
+    key.strip_prefix(['F', 'f'])
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn normalize_key(key: &str) -> String {
     let mut chars = key.chars();
     if let (Some(letter), None) = (chars.next(), chars.next()) {
         if letter.is_ascii_alphabetic() {
             return letter.to_ascii_lowercase().to_string();
         }
+    }
+    if looks_like_function_key(key) {
+        return format!("F{}", &key[1..]);
+    }
+    if let Some(named) = NAMED_KEYS
+        .iter()
+        .find(|named| named.eq_ignore_ascii_case(key))
+    {
+        return (*named).to_owned();
     }
     let folded = match key {
         "ISO_Left_Tab" | "KP_Tab" => "Tab",
@@ -581,6 +659,7 @@ fn is_modifier_key(key: &str) -> bool {
 /// F1 to F24, the one kind of plain key Unigram lets any shortcut have.
 fn is_function_key(key: &str) -> bool {
     key.strip_prefix('F')
+        .filter(|number| !number.starts_with('0'))
         .and_then(|number| number.parse::<u8>().ok())
         .is_some_and(|number| (1..=24).contains(&number))
 }
@@ -606,10 +685,16 @@ fn is_reserved_key(key: &str) -> bool {
         )
 }
 
-/// What a text field does with Control held: select all, copy, paste, cut,
-/// undo, redo, GTK's Unicode entry (Control Shift U) and its emoji chooser
-/// (Control period, Control semicolon). A shortcut on one of these would
-/// take it from every message box and search field.
+/// What a text field does with Control held: select all (Control A, and
+/// Control slash), unselect all (Control backslash), copy, paste, cut, undo,
+/// redo, GTK's Unicode entry (Control Shift U) and its emoji chooser (Control
+/// period, Control semicolon). A shortcut on one of these would take it from
+/// every message box and search field.
+///
+/// GTK also binds Control Shift A to unselect-all. That one chord is left to
+/// Attach (and to Answer during a call), deliberately: it is the attach key
+/// this client has always had, and any caret movement clears a selection
+/// just as well, while an attach key nobody can find is lost entirely.
 fn is_text_editing(chord: &Chord) -> bool {
     if !chord.control || chord.alt {
         return false;
@@ -617,7 +702,7 @@ fn is_text_editing(chord: &Chord) -> bool {
     matches!(
         (chord.key(), chord.shift),
         (
-            "a" | "c" | "v" | "x" | "z" | "y" | "period" | "semicolon",
+            "a" | "c" | "v" | "x" | "z" | "y" | "period" | "semicolon" | "slash" | "backslash",
             false
         ) | ("z" | "u", true)
     )
@@ -728,7 +813,7 @@ impl Keymap {
     }
 
     pub fn is_default(&self, command: Command) -> bool {
-        self.chord(command) == Some(&command.default_chord())
+        self.chord(command) == Some(command.default_chord_ref())
     }
 
     /// Whether anything differs from the defaults.
@@ -793,7 +878,7 @@ impl Overrides {
     }
 
     fn set(&mut self, command: Command, chord: Option<Chord>) {
-        if chord.as_ref() == Some(&command.default_chord()) {
+        if chord.as_ref() == Some(command.default_chord_ref()) {
             self.0.remove(command.id());
         } else {
             self.0.insert(
@@ -990,6 +1075,28 @@ mod tests {
         assert_eq!(Chord::parse("<Super>a"), None);
         assert_eq!(Chord::parse("<Control>"), None);
         assert_eq!(Chord::parse("<Control"), None);
+    }
+
+    /// A hand-edited key name in the wrong case is read as the key GDK
+    /// reports; a function key GDK never produces is no chord at all, so
+    /// the default stays rather than a key nobody can press.
+    #[test]
+    fn hand_edited_key_names_resolve_to_real_keys() {
+        assert_eq!(chord("<Control>return"), chord("<Control>Return"));
+        assert_eq!(chord("f5"), chord("F5"));
+        assert_eq!(chord("<Control>page_up").key(), "Page_Up");
+        assert_eq!(Chord::parse("<Alt>F05"), None);
+        assert_eq!(Chord::parse("F25"), None);
+        assert_eq!(Chord::parse("F0"), None);
+    }
+
+    /// GTK's select-all and unselect-all on slash and backslash are a text
+    /// field's own, like Control A.
+    #[test]
+    fn text_fields_keep_their_selection_keys() {
+        for key in ["<Control>slash", "<Control>backslash", "<Control>a"] {
+            assert!(!accepts(Command::SearchChats, &chord(key)), "{key}");
+        }
     }
 
     #[test]

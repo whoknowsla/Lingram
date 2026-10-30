@@ -30,12 +30,17 @@ use crate::types::{BlockList, ChatKind, UserId};
 /// `true` — a bot, and a deleted account too: TDLib accepts both, and
 /// Unigram's flyout excludes neither. Bot-ness changes only the wording,
 /// which is [`crate::actions::ChatAction`]'s job.
+///
+/// Until the `my_id` option has arrived (`0`), nobody is offered: Saved
+/// Messages cannot yet be told apart from another person's chat, and a block
+/// sent for one's own account is worse than an entry that appears a moment
+/// later.
 pub fn can_block(kind: &ChatKind, my_id: UserId) -> bool {
     let user_id = match kind {
         ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => *user_id,
-        _ => return false,
+        ChatKind::BasicGroup | ChatKind::Supergroup { .. } => return false,
     };
-    user_id != 0 && user_id != my_id
+    my_id != 0 && user_id != 0 && user_id != my_id
 }
 
 /// Whether the peer's block list stops messages and calls. A stories-only
@@ -69,6 +74,21 @@ mod tests {
         assert!(!can_block(&ChatKind::Private { user_id: 0 }, ME));
         assert!(!can_block(&ChatKind::BasicGroup, ME));
         assert!(!can_block(&ChatKind::Supergroup { is_channel: true }, ME));
+        assert!(!can_block(&ChatKind::Supergroup { is_channel: false }, ME));
+    }
+
+    #[test]
+    fn nobody_is_offered_before_the_own_id_is_known() {
+        // Saved Messages is `Private { user_id: my_id }`; with `my_id` still
+        // unknown it would otherwise look like anyone else's chat.
+        assert!(!can_block(&ChatKind::Private { user_id: 7 }, 0));
+        assert!(!can_block(
+            &ChatKind::Secret {
+                user_id: 7,
+                secret_chat_id: 3,
+            },
+            0
+        ));
     }
 
     #[test]

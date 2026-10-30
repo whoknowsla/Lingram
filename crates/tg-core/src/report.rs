@@ -45,12 +45,23 @@ pub struct ReportOption {
 }
 
 impl ReportOption {
-    pub fn parse(v: &serde_json::Value) -> ReportOption {
-        ReportOption {
-            id: crate::types::parse_bytes(&v["id"]),
+    /// `None` when the id is missing, malformed or empty: an empty id is what
+    /// the *first* request carries, so choosing such an option would restart
+    /// the walk instead of continuing it.
+    pub fn parse(v: &serde_json::Value) -> Option<ReportOption> {
+        Some(ReportOption {
+            id: required_id(&v["id"])?,
             text: v["text"].as_str().unwrap_or("").to_owned(),
-        }
+        })
     }
+}
+
+/// A server-chosen option id that must be present: base64 that decodes to at
+/// least one byte.
+fn required_id(v: &serde_json::Value) -> Option<Vec<u8>> {
+    v.as_str()
+        .and_then(crate::waveform::decode_base64)
+        .filter(|id| !id.is_empty())
 }
 
 /// TDLib's `ReportChatResult`.
@@ -71,19 +82,25 @@ pub enum ReportChatResult {
 impl ReportChatResult {
     /// Returns `None` for a shape this client does not know, which the
     /// session layer turns into an error rather than a silent success — a
-    /// report that quietly did nothing is the worst outcome here.
+    /// report that quietly did nothing is the worst outcome here. A known
+    /// shape whose required option id is missing or empty is just as unknown:
+    /// sent back, it would look like a first request and send a report the
+    /// user never chose.
     pub fn parse(v: &serde_json::Value) -> Option<ReportChatResult> {
         match v["@type"].as_str()? {
             "reportChatResultOk" => Some(ReportChatResult::Ok),
             "reportChatResultOptionRequired" => Some(ReportChatResult::OptionRequired {
                 title: v["title"].as_str().unwrap_or("").to_owned(),
-                options: v["options"]
-                    .as_array()
-                    .map(|a| a.iter().map(ReportOption::parse).collect())
-                    .unwrap_or_default(),
+                options: match v["options"].as_array() {
+                    Some(options) => options
+                        .iter()
+                        .map(ReportOption::parse)
+                        .collect::<Option<Vec<_>>>()?,
+                    None => Vec::new(),
+                },
             }),
             "reportChatResultTextRequired" => Some(ReportChatResult::TextRequired {
-                option_id: crate::types::parse_bytes(&v["option_id"]),
+                option_id: required_id(&v["option_id"])?,
                 is_optional: v["is_optional"].as_bool().unwrap_or(false),
             }),
             "reportChatResultMessagesRequired" => Some(ReportChatResult::MessagesRequired),
@@ -230,7 +247,12 @@ impl ReportFlow {
             },
             ReportChatResult::MessagesRequired => ReportPrompt::ChooseMessages,
         };
-        if let Some(step) = self.current.take() {
+        // Sent is final: nothing before it can be gone back to, because
+        // re-sending any earlier request would be a second report.
+        let previous = self.current.take();
+        if prompt == ReportPrompt::Sent {
+            self.history.clear();
+        } else if let Some(step) = previous {
             self.history.push(step);
         }
         self.current = Some(Step {
@@ -242,9 +264,18 @@ impl ReportFlow {
         prompt
     }
 
+    /// Whether the report has been sent, after which the flow does nothing.
+    pub fn is_sent(&self) -> bool {
+        self.prompt() == Some(&ReportPrompt::Sent)
+    }
+
     /// The user picked an option. The message ids and any comment already
-    /// entered travel with it, as they do in Unigram's `Continue`.
+    /// entered travel with it, as they do in Unigram's `Continue`. Ignored
+    /// once the report has been sent.
     pub fn choose(&mut self, option: &ReportOption) {
+        if self.is_sent() {
+            return;
+        }
         let base = self.base_request();
         self.pending = ReportRequest {
             option_id: option.id.clone(),
@@ -277,13 +308,21 @@ impl ReportFlow {
     /// The user chose the messages the server asked for. The walk resumes
     /// from the same option and comment, which is why this is not a fresh
     /// flow.
-    pub fn with_messages(&mut self, message_ids: Vec<MessageId>) {
+    ///
+    /// Returns `false`, changing nothing, unless the page on screen is the
+    /// one that asked for messages: a stray call would otherwise rewrite the
+    /// next request from whatever page happened to be current.
+    pub fn with_messages(&mut self, message_ids: Vec<MessageId>) -> bool {
+        if self.prompt() != Some(&ReportPrompt::ChooseMessages) {
+            return false;
+        }
         let base = self.base_request();
         self.pending = ReportRequest {
             message_ids,
             ..base
         };
         self.pending_heading = self.heading().to_owned();
+        true
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -459,7 +498,7 @@ mod tests {
         };
         flow.choose(&options[0]);
         flow.accept(ReportChatResult::MessagesRequired);
-        flow.with_messages(vec![3, 4]);
+        assert!(flow.with_messages(vec![3, 4]));
         assert_eq!(
             flow.request(),
             &ReportRequest {
@@ -544,5 +583,71 @@ mod tests {
             ReportChatResult::parse(&json!({"@type": "reportChatResultSomethingNew"})),
             None
         );
+    }
+
+    /// A missing or empty option id would be sent back as a first request,
+    /// restarting the walk or reporting something nobody chose.
+    #[test]
+    fn a_missing_option_id_is_an_unknown_answer() {
+        for option_id in [json!(null), json!(""), json!("not base64!")] {
+            assert_eq!(
+                ReportChatResult::parse(&json!({
+                    "@type": "reportChatResultTextRequired",
+                    "option_id": option_id,
+                    "is_optional": true,
+                })),
+                None
+            );
+            assert_eq!(
+                ReportChatResult::parse(&json!({
+                    "@type": "reportChatResultOptionRequired",
+                    "title": "Report",
+                    "options": [{"id": "AQ==", "text": "Spam"}, {"id": option_id, "text": "Other"}],
+                })),
+                None
+            );
+        }
+    }
+
+    /// Once sent, the walk is over: no Back to an earlier request, and no
+    /// stray call reshapes one.
+    #[test]
+    fn a_sent_report_cannot_be_walked_again() {
+        let mut flow = ReportFlow::new(Vec::new());
+        flow.accept(ReportChatResult::OptionRequired {
+            title: String::new(),
+            options: vec![ReportOption {
+                id: vec![1],
+                text: "Spam".to_owned(),
+            }],
+        });
+        flow.choose(&ReportOption {
+            id: vec![1],
+            text: "Spam".to_owned(),
+        });
+        assert_eq!(flow.accept(ReportChatResult::Ok), ReportPrompt::Sent);
+        assert!(flow.is_sent());
+        assert!(!flow.can_go_back());
+        assert!(flow.back().is_none());
+        let before = flow.request().clone();
+        flow.choose(&ReportOption {
+            id: vec![9],
+            text: "Other".to_owned(),
+        });
+        assert!(!flow.comment("again"));
+        assert!(!flow.with_messages(vec![5]));
+        assert_eq!(flow.request(), &before);
+    }
+
+    #[test]
+    fn messages_are_taken_only_on_the_page_that_asked_for_them() {
+        let mut flow = ReportFlow::new(Vec::new());
+        flow.accept(ReportChatResult::OptionRequired {
+            title: String::new(),
+            options: Vec::new(),
+        });
+        let before = flow.request().clone();
+        assert!(!flow.with_messages(vec![3]));
+        assert_eq!(flow.request(), &before);
     }
 }

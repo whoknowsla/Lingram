@@ -406,6 +406,20 @@ pub struct SelectionContext {
     pub can_report_all: bool,
 }
 
+/// Whether a send may be retried: it failed, and TDLib's
+/// `messageSendingStateFailed.can_retry` says `resendMessages` would accept
+/// it. A failure the server will not take again offers no Retry at all, from
+/// the menu or the key, rather than one that can only be refused.
+pub fn can_retry_send(state: &SendingState) -> bool {
+    matches!(
+        state,
+        SendingState::Failed {
+            can_retry: true,
+            ..
+        }
+    )
+}
+
 /// Menu for a single focused message.
 pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     let mut groups: Vec<Vec<MessageAction>> = Vec::new();
@@ -455,7 +469,7 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
             MessageAction::Pin
         });
     }
-    if matches!(context.sending_state, Some(SendingState::Failed { .. })) {
+    if context.sending_state.as_ref().is_some_and(can_retry_send) {
         manage.push(MessageAction::Retry);
     }
     if context.properties.can_be_deleted() {
@@ -768,6 +782,20 @@ mod tests {
         assert!(actions.contains(&MessageAction::Unpin));
         assert!(!actions.contains(&MessageAction::Pin));
         assert!(actions.contains(&MessageAction::Retry));
+    }
+
+    #[test]
+    fn failed_send_the_server_will_not_take_again_offers_no_retry() {
+        let context = MessageContext {
+            sending_state: Some(SendingState::Failed {
+                error: "MESSAGE_TOO_LONG".into(),
+                can_retry: false,
+            }),
+            ..Default::default()
+        };
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::Retry));
+        assert!(!can_retry_send(&SendingState::Pending));
+        assert!(!can_retry_send(&SendingState::Sent));
     }
 
     #[test]

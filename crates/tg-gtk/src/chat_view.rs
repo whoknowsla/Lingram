@@ -22,7 +22,7 @@ use tg_core::actions::{
 use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
-use tg_core::history::{is_failed, Row};
+use tg_core::history::Row;
 use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
@@ -5977,7 +5977,9 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
             true
         }
         Command::RetrySend => {
-            let Some(message) = message.filter(is_failed) else {
+            let Some(message) =
+                message.filter(|message| tg_core::actions::can_retry_send(&message.sending_state))
+            else {
                 return false;
             };
             resend(inner, message.id);
@@ -6516,10 +6518,15 @@ fn report_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
         .take()
         .filter(|(paused_chat, _)| *paused_chat == chat_id)
         .map(|(_, flow)| flow);
+    // A parked walk resumes only from the page that asked for messages;
+    // anything else starts afresh rather than reshaping a request.
     let flow = match paused {
         Some(mut flow) => {
-            flow.with_messages(ids);
-            flow
+            if flow.with_messages(ids.clone()) {
+                flow
+            } else {
+                tg_core::report::ReportFlow::new(ids)
+            }
         }
         None => tg_core::report::ReportFlow::new(ids),
     };

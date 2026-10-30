@@ -103,12 +103,12 @@ impl MediaFilter {
     }
 
     /// The chooser entry at `index`, for reading a `GtkDropDown` selection
-    /// back without the widget layer knowing the order.
-    pub fn from_index(index: usize) -> MediaFilter {
-        MediaFilter::ALL
-            .get(index)
-            .copied()
-            .unwrap_or(MediaFilter::PhotoAndVideo)
+    /// back without the widget layer knowing the order. `None` for an index
+    /// that names no entry — `GTK_INVALID_LIST_POSITION` when nothing is
+    /// selected — so the caller decides, rather than a search running for a
+    /// filter the chooser is not showing.
+    pub fn from_index(index: usize) -> Option<MediaFilter> {
+        MediaFilter::ALL.get(index).copied()
     }
 }
 
@@ -172,6 +172,10 @@ mod tests {
             ChatKind::BasicGroup,
             ChatKind::Supergroup { is_channel: false },
             ChatKind::Supergroup { is_channel: true },
+            ChatKind::Secret {
+                user_id: 3,
+                secret_chat_id: 1,
+            },
         ] {
             assert!(profile_tabs(&profile(kind, false)).contains(&ProfileTab::Media));
         }
@@ -179,20 +183,28 @@ mod tests {
 
     #[test]
     fn filters_name_real_tdlib_constructors() {
-        // Each of these is a line in `td_api.tl`; a typo here is a request
-        // TDLib rejects at run time.
-        assert_eq!(
-            MediaFilter::PhotoAndVideo.td_type(),
-            "searchMessagesFilterPhotoAndVideo"
-        );
-        assert_eq!(MediaFilter::Url.td_type(), "searchMessagesFilterUrl");
-        assert_eq!(MediaFilter::ALL.len(), 8);
+        // Each of these is a line in `td_api.tl`'s `SearchMessagesFilter`
+        // class; a typo here is a request TDLib rejects at run time.
+        let expected = [
+            "searchMessagesFilterPhotoAndVideo",
+            "searchMessagesFilterPhoto",
+            "searchMessagesFilterVideo",
+            "searchMessagesFilterAnimation",
+            "searchMessagesFilterAudio",
+            "searchMessagesFilterVoiceAndVideoNote",
+            "searchMessagesFilterDocument",
+            "searchMessagesFilterUrl",
+        ];
+        let names: Vec<&str> = MediaFilter::ALL.iter().map(|f| f.td_type()).collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
-    fn an_out_of_range_selection_falls_back_to_the_first_filter() {
-        assert_eq!(MediaFilter::from_index(0), MediaFilter::PhotoAndVideo);
-        assert_eq!(MediaFilter::from_index(7), MediaFilter::Url);
-        assert_eq!(MediaFilter::from_index(99), MediaFilter::PhotoAndVideo);
+    fn an_index_that_names_no_entry_is_no_filter() {
+        assert_eq!(MediaFilter::from_index(0), Some(MediaFilter::PhotoAndVideo));
+        assert_eq!(MediaFilter::from_index(7), Some(MediaFilter::Url));
+        assert_eq!(MediaFilter::from_index(8), None);
+        // GTK_INVALID_LIST_POSITION.
+        assert_eq!(MediaFilter::from_index(u32::MAX as usize), None);
     }
 }

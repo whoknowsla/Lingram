@@ -6,9 +6,10 @@
 //! dialog closed; catching it here means the Create button simply stays off
 //! and says why.
 //!
-//! The limits are Telegram's, and are checked against the account's own
-//! options where TDLib publishes them (`poll_answer_count_max`); the
-//! constants below are the fallback for an option that has not arrived yet.
+//! The limits are Telegram's. The answer count is checked against the
+//! account's own `poll_answer_count_max` option, with [`MAX_OPTIONS`] as the
+//! fallback for an option that has not arrived (or makes no sense). TDLib
+//! publishes no option for the text lengths, so those are fixed here.
 
 /// Fewer than two options is not a question, it is a statement.
 pub const MIN_OPTIONS: usize = 2;
@@ -42,15 +43,21 @@ impl PollDraft {
     ///
     /// The dialog always shows a spare empty option row so another can be
     /// typed without pressing "Add"; those empties must not count towards the
-    /// maximum or fail validation.
+    /// maximum or fail validation. A row holding only invisible characters (a
+    /// zero-width space from a paste) looks and reads as empty, so it counts
+    /// as blank too, and so does such a question.
     pub fn normalized(&self) -> PollDraft {
         PollDraft {
-            question: self.question.trim().to_owned(),
+            question: if is_blank(&self.question) {
+                String::new()
+            } else {
+                self.question.trim().to_owned()
+            },
             options: self
                 .options
                 .iter()
+                .filter(|option| !is_blank(option))
                 .map(|option| option.trim().to_owned())
-                .filter(|option| !option.is_empty())
                 .collect(),
             anonymous: self.anonymous,
             multiple_answers: self.multiple_answers,
@@ -58,8 +65,14 @@ impl PollDraft {
     }
 
     /// Validates the *normalized* form. `max_options` comes from TDLib's
-    /// `poll_answer_count_max` when the store has it.
+    /// `poll_answer_count_max` when the store has it; a value too small to
+    /// allow any poll at all is nonsense and falls back to [`MAX_OPTIONS`].
     pub fn validate(&self, max_options: usize) -> Result<(), PollProblem> {
+        let max_options = if max_options < MIN_OPTIONS {
+            MAX_OPTIONS
+        } else {
+            max_options
+        };
         let draft = self.normalized();
         if draft.question.is_empty() {
             return Err(PollProblem::NoQuestion);
@@ -70,7 +83,7 @@ impl PollDraft {
         if draft.options.len() < MIN_OPTIONS {
             return Err(PollProblem::TooFewOptions);
         }
-        if draft.options.len() > max_options.max(MIN_OPTIONS) {
+        if draft.options.len() > max_options {
             return Err(PollProblem::TooManyOptions);
         }
         if draft
@@ -81,15 +94,32 @@ impl PollDraft {
             return Err(PollProblem::OptionTooLong);
         }
         // Telegram accepts duplicates, but a screen-reader user arrowing
-        // through two identically named answers cannot tell which one they
-        // picked. Refusing is kinder than sending an unanswerable poll.
-        for (index, option) in draft.options.iter().enumerate() {
-            if draft.options[index + 1..].contains(option) {
+        // through two answers that sound the same cannot tell which one they
+        // picked. Refusing is kinder than sending an unanswerable poll, so the
+        // comparison is of what is heard: case, invisible characters and runs
+        // of spaces are not.
+        let mut heard = std::collections::HashSet::with_capacity(draft.options.len());
+        for option in &draft.options {
+            if !heard.insert(spoken_key(option)) {
                 return Err(PollProblem::DuplicateOption);
             }
         }
         Ok(())
     }
+}
+
+/// Whether `text` has nothing a reader would see or hear.
+fn is_blank(text: &str) -> bool {
+    crate::text::sanitize_spoken(text).trim().is_empty()
+}
+
+/// `text` as a screen reader says it, for telling answers apart: invisible
+/// characters dropped, case folded, whitespace collapsed.
+fn spoken_key(text: &str) -> String {
+    crate::text::sanitize_spoken(text)
+        .split_whitespace()
+        .flat_map(|word| word.chars().flat_map(char::to_lowercase).chain([' ']))
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,8 +182,10 @@ mod tests {
         };
         assert_eq!(poll.validate(10), Ok(()));
         assert_eq!(poll.validate(4), Err(PollProblem::TooManyOptions));
-        // A nonsense option value must not make every poll invalid.
-        assert_eq!(poll.validate(0), Err(PollProblem::TooManyOptions));
+        // A nonsense option value falls back to the default limit rather
+        // than refusing every poll with more than two answers.
+        assert_eq!(poll.validate(0), Ok(()));
+        assert_eq!(poll.validate(1), Ok(()));
         assert_eq!(draft("Which?", &["a", "b"]).validate(0), Ok(()));
     }
 
@@ -184,6 +216,33 @@ mod tests {
         assert_eq!(
             draft("Which?", &["Tea", "Coffee", " Tea "]).validate(MAX_OPTIONS),
             Err(PollProblem::DuplicateOption)
+        );
+        for twin in ["tea", "TEA", "T\u{200B}ea", "Tea\u{FEFF}"] {
+            assert_eq!(
+                draft("Which?", &["Tea", twin]).validate(MAX_OPTIONS),
+                Err(PollProblem::DuplicateOption),
+                "{twin:?}"
+            );
+        }
+        assert_eq!(
+            draft("Which?", &["Green tea", "green  TEA"]).validate(MAX_OPTIONS),
+            Err(PollProblem::DuplicateOption)
+        );
+        assert_eq!(
+            draft("Which?", &["Tea", "Teas"]).validate(MAX_OPTIONS),
+            Ok(())
+        );
+    }
+
+    /// A row of nothing but zero-width characters reads as empty, so it is
+    /// not an answer, and such a question is no question.
+    #[test]
+    fn invisible_only_text_is_blank() {
+        let poll = draft("Which?", &["Tea", "Coffee", "\u{200B}\u{2060}", "\u{FEFF}"]);
+        assert_eq!(poll.normalized().options, vec!["Tea", "Coffee"]);
+        assert_eq!(
+            draft("\u{200B} ", &["Tea", "Coffee"]).validate(MAX_OPTIONS),
+            Err(PollProblem::NoQuestion)
         );
     }
 

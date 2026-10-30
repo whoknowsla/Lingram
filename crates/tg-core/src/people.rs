@@ -12,6 +12,7 @@
 //! Telegram allows adding them, so they stay.
 
 use crate::types::{User, UserId, UserKind};
+use std::collections::HashSet;
 use tg_i18n::t;
 
 /// One person offered as a prospective member.
@@ -69,8 +70,10 @@ pub fn member_candidates(
     contacts: &[User],
     my_id: UserId,
 ) -> Vec<PersonCandidate> {
-    let mut seen: Vec<UserId> = Vec::with_capacity(recent.len() + contacts.len());
-    let contact_ids: Vec<UserId> = contacts.iter().map(|user| user.id).collect();
+    // Both inputs can run to thousands (every private chat, the whole address
+    // book), so membership is a hash lookup rather than a scan per user.
+    let mut seen: HashSet<UserId> = HashSet::with_capacity(recent.len() + contacts.len());
+    let contact_ids: HashSet<UserId> = contacts.iter().map(|user| user.id).collect();
     let mut out = Vec::with_capacity(recent.len() + contacts.len());
 
     for (user, is_contact) in recent
@@ -81,15 +84,15 @@ pub fn member_candidates(
         if user.id == 0 || user.id == my_id || user.kind == UserKind::Deleted {
             continue;
         }
-        if seen.contains(&user.id) {
+        if !seen.insert(user.id) {
             continue;
         }
-        seen.push(user.id);
+        // Trimmed, so a person with only a last name is not spoken with a
+        // leading space.
         let name = user.full_name();
-        let name = if name.trim().is_empty() {
-            t!("core-user-fallback-name", id = user.id.to_string())
-        } else {
-            name
+        let name = match name.trim() {
+            "" => t!("core-user-fallback-name", id = user.id.to_string()),
+            trimmed => trimmed.to_owned(),
         };
         out.push(PersonCandidate {
             user_id: user.id,
@@ -141,7 +144,9 @@ mod tests {
         // ...and is still known to be a contact, so the row does not claim
         // otherwise.
         assert!(candidates[0].is_contact);
-        assert!(!candidates[0].label().contains("not in contacts"));
+        assert!(!candidates[0]
+            .label()
+            .contains(&t!("core-person-not-contact")));
     }
 
     #[test]
@@ -163,6 +168,14 @@ mod tests {
         let candidates = member_candidates(&[user(7, "Helper", UserKind::Bot)], &[], 1);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label(), "Helper, bot, not in contacts");
+    }
+
+    #[test]
+    fn a_last_name_alone_is_not_padded() {
+        let mut only_last = user(4, "", UserKind::Regular);
+        only_last.last_name = "Smith".to_owned();
+        let candidates = member_candidates(&[only_last], &[], 1);
+        assert_eq!(candidates[0].name, "Smith");
     }
 
     #[test]

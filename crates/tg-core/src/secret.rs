@@ -73,8 +73,10 @@ pub fn self_destruct_options_for(kind: &ChatKind, current_seconds: i64) -> Vec<i
 
 /// The index of the entry a timer of `seconds` selects. `None` only for a
 /// list that was not built by [`self_destruct_options_for`]; the caller then
-/// has no honest entry to select and must not pick a neighbour.
+/// has no honest entry to select and must not pick a neighbour. A negative
+/// value is no timer at all, which is "Off".
 pub fn self_destruct_index(options: &[i64], seconds: i64) -> Option<usize> {
+    let seconds = seconds.max(0);
     options.iter().position(|option| *option == seconds)
 }
 
@@ -82,15 +84,17 @@ pub fn self_destruct_index(options: &[i64], seconds: i64) -> Option<usize> {
 /// entry only on a private chat (`ProfileViewModel.CreateSecretChat` matches
 /// `ChatTypePrivate`); a secret chat with oneself, with a bot, or with a
 /// deleted account is not something Telegram supports, so the item is not
-/// shown rather than shown and refused.
+/// shown rather than shown and refused. Until the peer's user record and the
+/// account's own id have arrived, neither can be ruled out, so the entry
+/// waits for them rather than appearing and being refused.
 pub fn can_start_secret_chat(kind: &ChatKind, peer: Option<UserKind>, my_id: UserId) -> bool {
     let ChatKind::Private { user_id } = kind else {
         return false;
     };
-    if *user_id == 0 || *user_id == my_id {
+    if *user_id == 0 || my_id == 0 || *user_id == my_id {
         return false;
     }
-    !matches!(peer, Some(UserKind::Bot) | Some(UserKind::Deleted))
+    matches!(peer, Some(UserKind::Regular))
 }
 
 /// Whether messages can be sent into a secret chat in this state. Only a
@@ -136,6 +140,23 @@ mod tests {
         assert_eq!(self_destruct_index(options, 0), Some(0));
         assert_eq!(self_destruct_index(options, 30), Some(16));
         assert_eq!(self_destruct_index(options, 45), None);
+        // A negative value from upstream is "Off", not nothing.
+        let built = self_destruct_options_for(&PRIVATE, -5);
+        assert_eq!(self_destruct_index(&built, -5), Some(0));
+    }
+
+    /// The in-order insert relies on the lists being ascending.
+    #[test]
+    fn every_timer_list_is_strictly_ascending() {
+        for options in [
+            &SECRET_SELF_DESTRUCT_OPTIONS[..],
+            &CHAT_AUTO_DELETE_OPTIONS[..],
+        ] {
+            assert!(
+                options.windows(2).all(|pair| pair[0] < pair[1]),
+                "{options:?}"
+            );
+        }
     }
 
     /// A timer another client set must be visible, in order, and selectable —
@@ -170,10 +191,13 @@ mod tests {
 
     #[test]
     fn secret_chats_start_only_from_a_private_chat_with_another_person() {
-        assert!(can_start_secret_chat(&PRIVATE, None, 1));
         assert!(can_start_secret_chat(&PRIVATE, Some(UserKind::Regular), 1));
+        // Not until the person is known to be a person, and the account
+        // knows who it is.
+        assert!(!can_start_secret_chat(&PRIVATE, None, 1));
+        assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Regular), 0));
         // Oneself, a bot, a deleted account, and any non-private chat.
-        assert!(!can_start_secret_chat(&PRIVATE, None, 7));
+        assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Regular), 7));
         assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Bot), 1));
         assert!(!can_start_secret_chat(&PRIVATE, Some(UserKind::Deleted), 1));
         assert!(!can_start_secret_chat(&SECRET, None, 1));
