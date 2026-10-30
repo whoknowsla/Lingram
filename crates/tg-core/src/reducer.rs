@@ -609,6 +609,9 @@ impl Reducer {
                             .as_str()
                             .unwrap_or("")
                             .to_owned();
+                        // A self-destructing photo or video that expires
+                        // becomes a service message.
+                        cached.is_service = crate::types::is_service_content(&cached.content_type);
                     } else {
                         cached.edit_date = update["edit_date"].as_i64().unwrap_or(0);
                     }

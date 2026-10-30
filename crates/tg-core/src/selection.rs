@@ -34,6 +34,10 @@ impl Selection {
     }
 
     /// Selected ids, oldest first — the order forwarding and copying expect.
+    ///
+    /// Ascending id is chronological, messages still being sent included:
+    /// TDLib gives a yet-unsent message the next id after the newest server
+    /// message it knows, so it sorts after what it was sent under.
     pub fn ids(&self) -> Vec<MessageId> {
         let mut ids: Vec<MessageId> = self.ids.iter().copied().collect();
         ids.sort_unstable();
@@ -65,16 +69,20 @@ impl Selection {
         changed
     }
 
-    /// Drops ids that no longer exist (server-confirmed deletions).
+    /// Drops the ids of deleted messages (server-confirmed deletions).
     /// Returns whether the set shrank.
-    pub fn retain_existing(&mut self, removed: &[MessageId]) -> bool {
+    pub fn remove_deleted(&mut self, deleted: &[MessageId]) -> bool {
         let before = self.ids.len();
-        self.ids.retain(|id| !removed.contains(id));
+        for id in deleted {
+            self.ids.remove(id);
+        }
         self.ids.len() != before
     }
 
-    /// Follows a message through a successful send (pending id → server id),
-    /// so a selection made while sending stays on the same message.
+    /// Follows a message through a successful send (yet-unsent id → server
+    /// id), so a selection made while sending stays on the same message.
+    /// Both ids name that one message, so if the new one is somehow selected
+    /// already the two entries are one.
     pub fn rename(&mut self, old_id: MessageId, new_id: MessageId) {
         if self.ids.remove(&old_id) {
             self.ids.insert(new_id);
@@ -114,17 +122,38 @@ mod tests {
         let mut selection = Selection::default();
         selection.toggle(1);
         selection.toggle(2);
-        assert!(selection.retain_existing(&[2, 99]));
+        assert!(selection.remove_deleted(&[2, 99]));
         assert_eq!(selection.ids(), vec![1]);
-        assert!(!selection.retain_existing(&[99]));
+        assert!(!selection.remove_deleted(&[99]));
+    }
+
+    /// TDLib's ids: a server message's is its server id shifted past the
+    /// type bits, and a yet-unsent one is the next free id after the newest
+    /// server message TDLib knows (`MessageId::get_next_message_id`).
+    fn server(id: MessageId) -> MessageId {
+        id << 20
     }
 
     #[test]
     fn selection_follows_a_message_through_sending() {
         let mut selection = Selection::default();
-        selection.toggle(-7);
-        selection.rename(-7, 4242);
-        assert_eq!(selection.ids(), vec![4242]);
+        let pending = server(41) + 1;
+        selection.toggle(pending);
+        selection.rename(pending, server(42));
+        assert_eq!(selection.ids(), vec![server(42)]);
+    }
+
+    /// A message still being sent is the newest, and comes out last.
+    #[test]
+    fn a_message_being_sent_is_ordered_after_what_it_was_sent_under() {
+        let mut selection = Selection::default();
+        for id in [server(41) + 9, server(40), server(41) + 1, server(41)] {
+            selection.toggle(id);
+        }
+        assert_eq!(
+            selection.ids(),
+            vec![server(40), server(41), server(41) + 1, server(41) + 9]
+        );
     }
 
     #[test]

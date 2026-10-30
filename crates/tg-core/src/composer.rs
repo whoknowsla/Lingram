@@ -37,6 +37,20 @@ pub struct Composer {
     /// Last draft state pushed to TDLib, to skip redundant round-trips
     /// (Unigram's `_draft` cache).
     last_saved: Option<Draft>,
+    /// What the composer held when an edit began, put back when it ends.
+    before_edit: Option<BeforeEdit>,
+}
+
+/// The draft an edit displaced. Unigram saves the draft before an edit and
+/// shows it again afterwards (`EditMessage`'s `SaveDraft`, `ClearReply`'s
+/// and the edit result's `ShowDraftMessage`); keeping it here does the same
+/// without a round-trip, and keeps the edit's text out of it.
+#[derive(Debug)]
+struct BeforeEdit {
+    text: String,
+    entities: serde_json::Value,
+    header: ComposerHeader,
+    dirty: bool,
 }
 
 impl Default for Composer {
@@ -47,6 +61,7 @@ impl Default for Composer {
             header: ComposerHeader::None,
             dirty: false,
             last_saved: None,
+            before_edit: None,
         }
     }
 }
@@ -106,9 +121,22 @@ impl Composer {
         }
     }
 
-    /// Enters edit mode, saving nothing: while editing, drafts are not
-    /// saved (`SaveDraft` early-return).
+    /// Enters edit mode. The draft being written is set aside, not saved or
+    /// lost: while editing, drafts are not saved (`SaveDraft` early-return),
+    /// and the draft comes back when the edit ends either way. Moving from
+    /// one edit straight to another keeps the draft from before the first.
     pub fn begin_edit(&mut self, message_id: MessageId, original: FormattedText) {
+        if self.before_edit.is_none() {
+            self.before_edit = Some(BeforeEdit {
+                text: std::mem::take(&mut self.text),
+                entities: std::mem::replace(
+                    &mut self.entities,
+                    serde_json::Value::Array(Vec::new()),
+                ),
+                header: std::mem::take(&mut self.header),
+                dirty: self.dirty,
+            });
+        }
         self.header = ComposerHeader::Edit {
             message_id,
             original: original.clone(),
@@ -118,14 +146,12 @@ impl Composer {
     }
 
     /// Escape: cancel header. Returns true when something was cancelled.
-    /// Cancelling an edit restores the pre-edit (draft) text empty state.
+    /// Cancelling an edit puts back the draft it displaced.
     pub fn cancel_header(&mut self) -> bool {
         match &self.header {
             ComposerHeader::None => false,
             ComposerHeader::Edit { .. } => {
-                self.header = ComposerHeader::None;
-                self.text.clear();
-                self.entities = serde_json::Value::Array(Vec::new());
+                self.end_edit();
                 true
             }
             ComposerHeader::Reply { .. } => {
@@ -136,12 +162,33 @@ impl Composer {
         }
     }
 
-    /// Clears text + header after a successful send/edit submission.
+    /// Clears text + header after a successful send. A submitted edit
+    /// instead puts back the draft it displaced, which was never sent.
     pub fn clear_after_send(&mut self) {
+        if self.is_editing() {
+            self.end_edit();
+            return;
+        }
         self.text.clear();
         self.entities = serde_json::Value::Array(Vec::new());
         self.header = ComposerHeader::None;
         self.dirty = true;
+    }
+
+    /// Leaves edit mode with the composer exactly as it was before it,
+    /// `dirty` included: a draft that had been typed but not yet flushed is
+    /// still unflushed, and one that matched the server still matches it.
+    fn end_edit(&mut self) {
+        let before = self.before_edit.take().unwrap_or(BeforeEdit {
+            text: String::new(),
+            entities: serde_json::Value::Array(Vec::new()),
+            header: ComposerHeader::None,
+            dirty: self.dirty,
+        });
+        self.text = before.text;
+        self.entities = before.entities;
+        self.header = before.header;
+        self.dirty = before.dirty;
     }
 
     /// Applies a draft (chat open or remote update). Remote drafts apply
@@ -166,15 +213,19 @@ impl Composer {
         }
         self.text = new_text;
         self.entities = new_entities;
-        self.header = match new_reply {
-            // Sender/preview resolved by the controller afterwards.
-            Some(id) => ComposerHeader::Reply {
-                message_id: id,
-                sender: String::new(),
-                preview: String::new(),
-            },
-            None => ComposerHeader::None,
-        };
+        // A draft whose text changed under the same reply keeps the header
+        // already resolved for it; only a different target starts blank.
+        if current_reply != new_reply {
+            self.header = match new_reply {
+                // Sender/preview resolved by the controller afterwards.
+                Some(id) => ComposerHeader::Reply {
+                    message_id: id,
+                    sender: String::new(),
+                    preview: String::new(),
+                },
+                None => ComposerHeader::None,
+            };
+        }
         self.dirty = false;
         self.last_saved = draft.cloned();
         true
@@ -210,11 +261,16 @@ impl Composer {
 /// preserving entities per chunk (entities crossing a boundary are clipped;
 /// TDLib entity offsets are UTF-16). Port of Unigram's entity-preserving
 /// `FormattedText.Split`.
+///
+/// Every chunk holds at least one whole code point, so a `limit` too small
+/// for a surrogate pair (or zero) still makes progress: such a chunk is the
+/// one pair, over the limit, rather than a loop that never ends.
 pub fn split_formatted_text(text: &FormattedText, limit: usize) -> Vec<FormattedText> {
     let units: Vec<u16> = text.text.encode_utf16().collect();
     if units.len() <= limit {
         return vec![text.clone()];
     }
+    let limit = limit.max(1);
     let mut parts = Vec::new();
     let mut start = 0usize;
     while start < units.len() {
@@ -222,6 +278,9 @@ pub fn split_formatted_text(text: &FormattedText, limit: usize) -> Vec<Formatted
         // Never split a surrogate pair.
         if end < units.len() && (0xDC00..0xE000).contains(&units[end]) {
             end -= 1;
+            if end == start {
+                end = (start + 2).min(units.len());
+            }
         }
         // Prefer breaking at the last newline/space inside the chunk.
         if end < units.len() {
@@ -255,7 +314,12 @@ fn clip_entities(entities: &serde_json::Value, start: i64, end: i64) -> serde_js
         .filter_map(|e| {
             let offset = e["offset"].as_i64()?;
             let length = e["length"].as_i64()?;
-            let (s, t) = (offset.max(start), (offset + length).min(end));
+            // Malformed spans are dropped rather than overflowed or clipped
+            // into something that was never there.
+            if offset < 0 || length <= 0 {
+                return None;
+            }
+            let (s, t) = (offset.max(start), offset.checked_add(length)?.min(end));
             if s >= t {
                 return None;
             }
@@ -318,6 +382,90 @@ mod tests {
         assert!(c.text.is_empty());
     }
 
+    /// The reported loss: a draft saved to the server, an edit begun and
+    /// cancelled, and the next flush deleting the draft because the composer
+    /// had been emptied.
+    #[test]
+    fn cancelling_an_edit_puts_the_draft_back() {
+        let mut c = Composer::new();
+        c.begin_reply(77, "Alice".into(), "hi".into());
+        c.set_text_from_user("half a thought".into());
+        let saved = c.draft_to_flush().unwrap().unwrap();
+
+        c.begin_edit(9, FormattedText::plain("original"));
+        c.set_text_from_user("original, edited".into());
+        // Straight on to editing another message keeps the same draft.
+        c.begin_edit(10, FormattedText::plain("other"));
+        assert!(c.cancel_header());
+
+        assert_eq!(c.text, "half a thought");
+        assert_eq!(c.reply_to(), Some(77));
+        assert!(matches!(
+            &c.header,
+            ComposerHeader::Reply { sender, .. } if sender == "Alice"
+        ));
+        assert_eq!(c.draft_to_flush(), None, "the server already has it");
+        assert_eq!(c.snapshot(), Some(saved));
+    }
+
+    /// A draft typed but not yet flushed when the edit began is still owed
+    /// to the server once the edit has been sent.
+    #[test]
+    fn a_submitted_edit_puts_back_an_unflushed_draft() {
+        let mut c = Composer::new();
+        c.set_text_from_user("not yet saved".into());
+        c.begin_edit(9, FormattedText::plain("original"));
+        c.set_text_from_user("edited".into());
+        c.clear_after_send();
+
+        assert!(!c.is_editing());
+        assert_eq!(c.text, "not yet saved");
+        let flushed = c.draft_to_flush().expect("still unflushed");
+        assert_eq!(flushed.unwrap().text.text, "not yet saved");
+
+        // With no draft at all, the composer simply empties.
+        let mut c = Composer::new();
+        c.begin_edit(9, FormattedText::plain("original"));
+        c.clear_after_send();
+        assert!(c.text.is_empty());
+        assert_eq!(c.draft_to_flush(), None);
+    }
+
+    /// The reply's sender and preview were resolved once; a draft update
+    /// that changes only the text must not blank them.
+    #[test]
+    fn a_draft_with_the_same_reply_keeps_its_resolved_header() {
+        let mut c = Composer::new();
+        let first = Draft {
+            reply_to_message_id: Some(77),
+            text: FormattedText::plain("one"),
+        };
+        c.apply_draft(Some(&first), false);
+        c.begin_reply(77, "Alice".into(), "hi".into());
+        let second = Draft {
+            reply_to_message_id: Some(77),
+            text: FormattedText::plain("two"),
+        };
+        assert!(c.apply_draft(Some(&second), false));
+        assert_eq!(
+            c.header,
+            ComposerHeader::Reply {
+                message_id: 77,
+                sender: "Alice".into(),
+                preview: "hi".into(),
+            }
+        );
+        let third = Draft {
+            reply_to_message_id: Some(78),
+            text: FormattedText::plain("two"),
+        };
+        assert!(c.apply_draft(Some(&third), false));
+        assert!(matches!(
+            &c.header,
+            ComposerHeader::Reply { message_id: 78, sender, .. } if sender.is_empty()
+        ));
+    }
+
     #[test]
     fn reply_kept_in_draft_round_trip() {
         let mut c = Composer::new();
@@ -367,5 +515,31 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "😀😀");
         assert_eq!(parts[1].text, "😀");
+    }
+
+    /// A limit too small for one pair used to retreat to where it started
+    /// and spin there forever; so did a limit of zero.
+    #[test]
+    fn split_always_makes_progress() {
+        let text = FormattedText::plain("😀a😀");
+        let parts = split_formatted_text(&text, 1);
+        let joined: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(joined, vec!["😀", "a", "😀"]);
+        let parts = split_formatted_text(&FormattedText::plain("ab"), 0);
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn malformed_entity_spans_are_dropped_not_overflowed() {
+        let entities = serde_json::json!([
+            {"offset": i64::MAX, "length": i64::MAX, "type": {"@type": "textEntityTypeBold"}},
+            {"offset": -3, "length": 5, "type": {"@type": "textEntityTypeBold"}},
+            {"offset": 1, "length": -1, "type": {"@type": "textEntityTypeBold"}},
+            {"offset": 1, "length": 2, "type": {"@type": "textEntityTypeItalic"}},
+        ]);
+        let clipped = clip_entities(&entities, 0, 10);
+        let clipped = clipped.as_array().unwrap();
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0]["type"]["@type"], "textEntityTypeItalic");
     }
 }

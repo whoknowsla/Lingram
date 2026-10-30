@@ -112,21 +112,27 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
 
 /// Where the conversation surface is presented.
 ///
-/// The default is Unigram's: a split view whose content pane is part of the
-/// same window as the chat list. **Split view** — the preference — moves the
+/// The default is Unigram's: the conversation is the content pane beside the
+/// chat list, in the same window (libadwaita's `NavigationSplitView`, a
+/// widget name only). **Split view** — the user-facing preference, and the
+/// `split_view` setting — means the opposite of that widget: it moves the
 /// conversation into a window of its own, which is a keyboard decision rather
 /// than a visual one: a separate window is the only container GTK gives that
 /// Tab cannot leave, so the conversation's own controls are all the focus can
 /// reach until the window closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationHost {
-    /// The content pane of the shell's split view.
+    /// The content pane beside the chat list, in the shell's own window: the
+    /// default, with the Split view preference off.
     Inline,
-    /// A window of its own, holding the same conversation widget.
+    /// A window of its own, holding the same conversation widget: the Split
+    /// view preference on.
     SeparateWindow,
 }
 
 impl ConversationHost {
+    /// The host the Split view preference asks for: on is a window of the
+    /// conversation's own, off is the pane beside the chat list.
     pub fn from_preference(split_view: bool) -> ConversationHost {
         if split_view {
             ConversationHost::SeparateWindow

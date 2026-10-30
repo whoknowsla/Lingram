@@ -40,6 +40,15 @@ pub struct PageOutcome {
     pub retry: Option<HistoryRequest>,
 }
 
+impl PageOutcome {
+    /// An answer to a request the loader was not waiting on: nothing applied,
+    /// nothing asked.
+    pub const IGNORED: PageOutcome = PageOutcome {
+        delta: WindowDelta::UNCHANGED,
+        retry: None,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -65,6 +74,11 @@ pub struct HistoryLoader {
     /// fresh ask and by every page that actually extended the window, so the
     /// budget bounds one stall rather than the conversation's whole life.
     edge_attempts: u32,
+    /// The request this loader is waiting on. An answer to any other — one
+    /// asked for before a jump replaced the loader, or one that crossed this
+    /// one in flight — is not applied: it would extend the window with
+    /// another request's messages and end a wait that is still going on.
+    in_flight: Option<HistoryRequest>,
 }
 
 impl Default for HistoryLoader {
@@ -77,6 +91,7 @@ impl Default for HistoryLoader {
             last_message_id: None,
             unread_anchored: false,
             edge_attempts: 0,
+            in_flight: None,
         }
     }
 }
@@ -90,9 +105,30 @@ impl HistoryLoader {
         self.phase != Phase::Idle
     }
 
+    /// Records `request` as the one now awaited and hands it out.
+    fn ask(&mut self, phase: Phase, request: HistoryRequest) -> Option<HistoryRequest> {
+        self.phase = phase;
+        self.in_flight = Some(request.clone());
+        Some(request)
+    }
+
+    /// Whether `request` is the one this loader is waiting on, as `phase`.
+    fn awaits(&self, phase: Phase, request: &HistoryRequest) -> bool {
+        self.phase == phase && self.in_flight.as_ref() == Some(request)
+    }
+
+    /// Stops waiting: the answer has been applied.
+    fn settle(&mut self) {
+        self.phase = Phase::Idle;
+        self.in_flight = None;
+    }
+
     /// Starts the initial load. Opens at the last-read position so the
     /// unread divider lands in the slice (`§6`); for fully read chats
     /// `last_read == last_message` and TDLib returns the newest page.
+    ///
+    /// The load starts from nothing: a window, edge flags or repeat budget
+    /// left over from an earlier load describe a history this one replaces.
     pub fn begin_initial(
         &mut self,
         last_read_inbox_message_id: MessageId,
@@ -101,37 +137,46 @@ impl HistoryLoader {
         if self.phase != Phase::Idle {
             return None;
         }
-        self.phase = Phase::Initial;
+        self.window = HistoryWindow::new();
+        self.edge_attempts = 0;
         self.initial_attempts = 0;
         self.last_read_inbox_message_id = last_read_inbox_message_id;
         self.last_message_id = last_message_id;
         let unread_anchor = last_read_inbox_message_id != 0
             && last_message_id.is_some_and(|last| last != last_read_inbox_message_id);
         self.unread_anchored = unread_anchor;
-        if unread_anchor {
+        let request = if unread_anchor {
             // Slice around the last read message: half older, half newer.
-            Some(HistoryRequest {
+            HistoryRequest {
                 from_message_id: last_read_inbox_message_id,
                 offset: -(PAGE_SIZE / 2),
                 limit: PAGE_SIZE,
-            })
+            }
         } else {
             // From the newest message down.
-            Some(HistoryRequest {
+            HistoryRequest {
                 from_message_id: 0,
                 offset: 0,
                 limit: PAGE_SIZE,
-            })
-        }
+            }
+        };
+        self.ask(Phase::Initial, request)
     }
 
-    /// Applies the initial slice (TDLib order: newest first). Returns a
-    /// follow-up request when the slice is too small to fill the view
-    /// (TDLib "may return fewer" contract).
-    pub fn apply_initial(&mut self, messages: Vec<Message>) -> Option<HistoryRequest> {
-        debug_assert_eq!(self.phase, Phase::Initial);
+    /// Applies the initial slice (TDLib order: newest first) answering
+    /// `request`. Returns a follow-up request when the slice is too small to
+    /// fill the view (TDLib "may return fewer" contract), and `None` both
+    /// when the load is done and when `request` is not the one awaited.
+    pub fn apply_initial(
+        &mut self,
+        request: &HistoryRequest,
+        messages: Vec<Message>,
+    ) -> Option<HistoryRequest> {
+        if !self.awaits(Phase::Initial, request) {
+            return None;
+        }
         let end_reached = messages.is_empty();
-        if self.window.is_empty() {
+        if self.initial_attempts == 0 {
             let newest_loaded = self.reached_present(&messages);
             self.window.reset_initial(
                 messages,
@@ -149,13 +194,14 @@ impl HistoryLoader {
             && self.window.message_count() < INITIAL_TARGET
             && self.initial_attempts < INITIAL_MAX_ATTEMPTS
         {
-            return Some(HistoryRequest {
+            let request = HistoryRequest {
                 from_message_id: self.window.first_message_id().unwrap_or(0),
                 offset: 0,
                 limit: PAGE_SIZE,
-            });
+            };
+            return self.ask(Phase::Initial, request);
         }
-        self.phase = Phase::Idle;
+        self.settle();
         None
     }
 
@@ -194,17 +240,21 @@ impl HistoryLoader {
             return None;
         }
         let from = self.window.first_message_id()?;
-        self.phase = Phase::Older;
-        Some(HistoryRequest {
+        let request = HistoryRequest {
             from_message_id: from,
             offset: 0,
             limit: PAGE_SIZE,
-        })
+        };
+        self.ask(Phase::Older, request)
     }
 
-    pub fn apply_older(&mut self, messages: Vec<Message>) -> PageOutcome {
-        debug_assert_eq!(self.phase, Phase::Older);
-        self.phase = Phase::Idle;
+    /// Applies the older page answering `request`; an answer to anything
+    /// but the awaited request changes nothing.
+    pub fn apply_older(&mut self, request: &HistoryRequest, messages: Vec<Message>) -> PageOutcome {
+        if !self.awaits(Phase::Older, request) {
+            return PageOutcome::IGNORED;
+        }
+        self.settle();
         // An empty answer is the start of the history (Unigram's rule). A
         // short one is not, and is repeated below rather than believed.
         let end = messages.is_empty();
@@ -224,16 +274,18 @@ impl HistoryLoader {
             return None;
         }
         let from = self.window.last_message_id()?;
-        self.phase = Phase::Newer;
-        Some(HistoryRequest {
+        let request = HistoryRequest {
             from_message_id: from,
             offset: -PAGE_SIZE,
             limit: PAGE_SIZE,
-        })
+        };
+        self.ask(Phase::Newer, request)
     }
 
-    /// Applies a newer page. `chat_last_message_id` is the newest message of
-    /// the scope being read, re-read at each call because it moves.
+    /// Applies the newer page answering `request`; an answer to anything but
+    /// the awaited request changes nothing. `chat_last_message_id` is the
+    /// newest message of the scope being read, re-read at each call because
+    /// it moves.
     ///
     /// Reaching it is the one positive proof that the present is loaded, and
     /// it has to be proved rather than assumed: `newest_loaded` also decides
@@ -241,19 +293,29 @@ impl HistoryLoader {
     /// would trade a frozen history for a silent one. Where the scope cannot
     /// name its newest message, the older rule stands — nothing newer arrived
     /// — but only once repeating the request has stopped producing anything.
+    /// Where it can, pages that bring nothing are not proof of anything: the
+    /// repeats stop, the edge stays open, and the next scroll asks again —
+    /// latching there would accept live messages across a gap of ones never
+    /// loaded and refuse every page that could fill it.
     pub fn apply_newer(
         &mut self,
+        request: &HistoryRequest,
         messages: Vec<Message>,
         chat_last_message_id: Option<MessageId>,
     ) -> PageOutcome {
-        debug_assert_eq!(self.phase, Phase::Newer);
-        self.phase = Phase::Idle;
+        if !self.awaits(Phase::Newer, request) {
+            return PageOutcome::IGNORED;
+        }
+        self.settle();
         // Forward loads include the anchor message; dedup handles it.
         let newest_shown = self.window.last_message_id().unwrap_or(0);
-        let reached_last = chat_last_message_id
-            .is_some_and(|last| newest_shown >= last || messages.iter().any(|m| m.id >= last));
-        let nothing_newer = !messages.iter().any(|m| m.id > newest_shown);
-        let end = reached_last || (nothing_newer && self.edge_attempts >= EDGE_MAX_ATTEMPTS);
+        let end = match chat_last_message_id {
+            Some(last) => newest_shown >= last || messages.iter().any(|m| m.id >= last),
+            None => {
+                let nothing_newer = !messages.iter().any(|m| m.id > newest_shown);
+                nothing_newer && self.edge_attempts >= EDGE_MAX_ATTEMPTS
+            }
+        };
         let delta = self.window.append_newer(messages, end);
         self.edge_outcome(delta, true)
     }
@@ -286,9 +348,13 @@ impl HistoryLoader {
         PageOutcome { delta, retry }
     }
 
-    /// Drops a failed in-flight request so loading can resume.
-    pub fn abort(&mut self) {
-        self.phase = Phase::Idle;
+    /// Drops `request`, which failed, so loading can resume. A failure of a
+    /// request this loader is not waiting on leaves the one it is alone.
+    pub fn abort(&mut self, request: &HistoryRequest) {
+        if self.in_flight.as_ref() != Some(request) {
+            return;
+        }
+        self.settle();
         self.edge_attempts = 0;
     }
 }
@@ -301,18 +367,33 @@ mod tests {
         crate::types::test_message(id, 1_700_000_000 + id, 5, false)
     }
 
+    /// Runs an initial load to completion, answering every request with
+    /// `slice` the first time and nothing after.
+    fn load_initial(
+        loader: &mut HistoryLoader,
+        last_read: MessageId,
+        last: Option<MessageId>,
+        slice: Vec<Message>,
+    ) {
+        let mut request = loader.begin_initial(last_read, last);
+        let mut answer = Some(slice);
+        while let Some(req) = request.take() {
+            request = loader.apply_initial(&req, answer.take().unwrap_or_default());
+        }
+    }
+
     #[test]
     fn initial_load_continues_until_target() {
         let mut loader = HistoryLoader::new();
         let req = loader.begin_initial(0, Some(100)).unwrap();
         assert_eq!(req.from_message_id, 0);
         // TDLib returns a single message first (typical cold cache).
-        let follow = loader.apply_initial(vec![msg(100)]);
+        let follow = loader.apply_initial(&req, vec![msg(100)]);
         let follow = follow.expect("must continue loading");
         assert_eq!(follow.from_message_id, 100);
         // Second slice big enough.
         let batch: Vec<Message> = (60..100).map(msg).collect();
-        assert!(loader.apply_initial(batch).is_none());
+        assert!(loader.apply_initial(&follow, batch).is_none());
         assert!(!loader.is_loading());
         assert_eq!(loader.window.message_count(), 41);
         assert!(loader.window.newest_loaded);
@@ -321,11 +402,71 @@ mod tests {
     #[test]
     fn initial_load_stops_at_end() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(0, Some(3)).unwrap();
-        let follow = loader.apply_initial(vec![msg(3), msg(2)]).unwrap();
+        let req = loader.begin_initial(0, Some(3)).unwrap();
+        let follow = loader.apply_initial(&req, vec![msg(3), msg(2)]).unwrap();
         assert_eq!(follow.from_message_id, 2);
-        assert!(loader.apply_initial(vec![]).is_none());
+        assert!(loader.apply_initial(&follow, vec![]).is_none());
         assert!(loader.window.oldest_loaded);
+    }
+
+    /// A loader used for a second initial load — another scope, or a reload
+    /// after a jump — starts that load from nothing. Prepending the new
+    /// first slice to the old window as an "older" page would keep the old
+    /// edge flags and never ask whether the new one reached the present.
+    #[test]
+    fn a_second_initial_load_replaces_the_first() {
+        let mut loader = HistoryLoader::new();
+        load_initial(&mut loader, 0, Some(500), (450..=500).map(msg).collect());
+        assert!(loader.window.newest_loaded);
+
+        load_initial(&mut loader, 100, Some(200), (76..=125).map(msg).collect());
+        assert_eq!(loader.window.first_message_id(), Some(76));
+        assert_eq!(loader.window.last_message_id(), Some(125));
+        assert!(
+            !loader.window.newest_loaded,
+            "the new slice stops short of the present"
+        );
+    }
+
+    /// An answer to a request the loader is not waiting on — left over from
+    /// before a jump, or crossing another — is not applied, and does not end
+    /// the wait for the real one.
+    #[test]
+    fn an_answer_to_another_request_changes_nothing() {
+        let mut loader = HistoryLoader::new();
+        load_initial(&mut loader, 0, None, (100..160).map(msg).collect());
+        let stale = HistoryRequest {
+            from_message_id: 7,
+            offset: 0,
+            limit: PAGE_SIZE,
+        };
+        // Nothing is awaited at all.
+        assert_eq!(
+            loader.apply_older(&stale, (1..7).map(msg).collect()),
+            PageOutcome::IGNORED
+        );
+        assert_eq!(loader.window.first_message_id(), Some(100));
+
+        let older = loader.begin_older().unwrap();
+        assert_eq!(
+            loader.apply_older(&stale, (1..7).map(msg).collect()),
+            PageOutcome::IGNORED
+        );
+        assert_eq!(
+            loader.apply_newer(&older, vec![msg(500)], None),
+            PageOutcome::IGNORED,
+            "an older request is not answered by a newer page"
+        );
+        // A failure of the stale request leaves the real one in flight.
+        loader.abort(&stale);
+        assert!(loader.is_loading());
+        assert!(loader.apply_initial(&older, vec![msg(1)]).is_none());
+        assert!(loader.is_loading());
+
+        let outcome = loader.apply_older(&older, (50..100).map(msg).collect());
+        assert!(outcome.delta.structural);
+        assert_eq!(loader.window.first_message_id(), Some(50));
+        assert!(!loader.is_loading());
     }
 
     #[test]
@@ -339,10 +480,10 @@ mod tests {
     #[test]
     fn single_flight_guard() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(0, None).unwrap();
+        let req = loader.begin_initial(0, None).unwrap();
         assert!(loader.begin_older().is_none());
         assert!(loader.begin_initial(0, None).is_none());
-        loader.apply_initial((1..40).map(msg).collect());
+        loader.apply_initial(&req, (1..40).map(msg).collect());
         assert!(loader.begin_older().is_some());
         assert!(loader.begin_newer().is_none()); // still loading older
     }
@@ -350,8 +491,7 @@ mod tests {
     #[test]
     fn newer_end_detection() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(0, None).unwrap();
-        loader.apply_initial((1..60).map(msg).collect());
+        load_initial(&mut loader, 0, None, (1..60).map(msg).collect());
         // Window trimmed? 59 messages < 200, fine. Simulate scroll up then
         // forward load returning only known messages → end reached.
         loader.window.newest_loaded = false;
@@ -359,7 +499,7 @@ mod tests {
         assert_eq!(req.offset, -PAGE_SIZE);
         // The chat's newest message is the one already shown, so this page
         // reaches the present and says so at once.
-        loader.apply_newer(vec![msg(59)], Some(59));
+        loader.apply_newer(&req, vec![msg(59)], Some(59));
         assert!(loader.window.newest_loaded);
     }
 
@@ -376,7 +516,7 @@ mod tests {
         assert_eq!(req.from_message_id, 100);
         // TDLib answers with the half-page either side of the marker.
         let slice: Vec<Message> = (76..=125).map(msg).collect();
-        assert!(loader.apply_initial(slice).is_none());
+        assert!(loader.apply_initial(&req, slice).is_none());
         assert!(
             !loader.window.newest_loaded,
             "75 messages are still unloaded ahead of the reader"
@@ -386,12 +526,12 @@ mod tests {
             .begin_newer()
             .expect("the next page must be asked for");
         assert_eq!(req.from_message_id, 125);
-        let outcome = loader.apply_newer((126..=175).map(msg).collect(), Some(200));
+        let outcome = loader.apply_newer(&req, (126..=175).map(msg).collect(), Some(200));
         assert!(outcome.delta.structural);
         assert!(!loader.window.newest_loaded);
         let req = loader.begin_newer().expect("and the page after that");
         assert_eq!(req.from_message_id, 175);
-        loader.apply_newer((176..=200).map(msg).collect(), Some(200));
+        loader.apply_newer(&req, (176..=200).map(msg).collect(), Some(200));
         assert!(
             loader.window.newest_loaded,
             "the chat's own newest message arrived, so the present is loaded"
@@ -404,8 +544,7 @@ mod tests {
     #[test]
     fn an_initial_slice_that_reaches_the_present_says_so() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(100, Some(110)).unwrap();
-        loader.apply_initial((80..=110).map(msg).collect());
+        load_initial(&mut loader, 100, Some(110), (80..=110).map(msg).collect());
         assert!(loader.window.newest_loaded);
         assert!(loader.begin_newer().is_none());
     }
@@ -416,19 +555,18 @@ mod tests {
     #[test]
     fn a_short_page_is_asked_for_again_rather_than_believed() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(100, Some(200)).unwrap();
-        loader.apply_initial((76..=125).map(msg).collect());
+        load_initial(&mut loader, 100, Some(200), (76..=125).map(msg).collect());
         let req = loader.begin_newer().unwrap();
 
         // TDLib answers with the anchor alone — nothing new.
-        let outcome = loader.apply_newer(vec![msg(125)], Some(200));
+        let outcome = loader.apply_newer(&req, vec![msg(125)], Some(200));
         assert!(!outcome.delta.structural);
         let retry = outcome.retry.expect("a short answer is repeated");
         assert_eq!(retry, req, "repeated verbatim, as the schema asks");
         assert!(!loader.window.newest_loaded);
 
         // The repeat carries the rest, and the budget starts again.
-        let outcome = loader.apply_newer((126..=175).map(msg).collect(), Some(200));
+        let outcome = loader.apply_newer(&retry, (126..=175).map(msg).collect(), Some(200));
         assert!(outcome.delta.structural);
         assert!(outcome.retry.is_none());
         assert_eq!(loader.window.last_message_id(), Some(175));
@@ -440,19 +578,43 @@ mod tests {
     #[test]
     fn repeats_are_bounded_and_settle_without_a_known_newest_message() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(0, None).unwrap();
-        loader.apply_initial((1..60).map(msg).collect());
+        load_initial(&mut loader, 0, None, (1..60).map(msg).collect());
         loader.window.newest_loaded = false;
         let mut request = loader.begin_newer();
         let mut asks = 0;
-        while let Some(_req) = request.take() {
+        while let Some(req) = request.take() {
             asks += 1;
             assert!(asks <= EDGE_MAX_ATTEMPTS + 1, "the repeats must be bounded");
-            request = loader.apply_newer(vec![msg(59)], None).retry;
+            request = loader.apply_newer(&req, vec![msg(59)], None).retry;
         }
         assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
         assert!(loader.window.newest_loaded);
         assert!(!loader.is_loading());
+    }
+
+    /// A scope that does name its newest message is not declared caught up
+    /// by pages that bring nothing: with seventy-five messages still ahead,
+    /// latching would refuse every later page and let live messages in across
+    /// the gap. The repeats stop, the edge stays open, and the next scroll
+    /// asks again.
+    #[test]
+    fn short_pages_never_latch_a_scope_whose_newest_message_is_known() {
+        let mut loader = HistoryLoader::new();
+        load_initial(&mut loader, 100, Some(200), (76..=125).map(msg).collect());
+        let mut request = loader.begin_newer();
+        let mut asks = 0;
+        while let Some(req) = request.take() {
+            asks += 1;
+            assert!(asks <= EDGE_MAX_ATTEMPTS + 1, "the repeats must be bounded");
+            request = loader.apply_newer(&req, vec![msg(125)], Some(200)).retry;
+        }
+        assert_eq!(asks, EDGE_MAX_ATTEMPTS + 1);
+        assert!(!loader.window.newest_loaded);
+        assert!(!loader.is_loading());
+
+        let req = loader.begin_newer().expect("a later scroll asks again");
+        loader.apply_newer(&req, (126..=200).map(msg).collect(), Some(200));
+        assert!(loader.window.newest_loaded);
     }
 
     /// An older page that adds nothing is repeated the same way, but never
@@ -461,10 +623,9 @@ mod tests {
     #[test]
     fn an_empty_older_page_is_the_start_of_the_history() {
         let mut loader = HistoryLoader::new();
-        loader.begin_initial(0, Some(60)).unwrap();
-        loader.apply_initial((10..60).map(msg).collect());
-        loader.begin_older().unwrap();
-        let outcome = loader.apply_older(vec![]);
+        load_initial(&mut loader, 0, Some(60), (10..60).map(msg).collect());
+        let req = loader.begin_older().unwrap();
+        let outcome = loader.apply_older(&req, vec![]);
         assert!(loader.window.oldest_loaded);
         assert!(outcome.retry.is_none());
         assert!(loader.begin_older().is_none());

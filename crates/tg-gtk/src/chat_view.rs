@@ -9,6 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2110,11 +2111,11 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
         }
         match result {
             Ok(messages) => {
-                request = inner.loader.borrow_mut().apply_initial(messages);
+                request = inner.loader.borrow_mut().apply_initial(&req, messages);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "initial history load failed");
-                inner.loader.borrow_mut().abort();
+                inner.loader.borrow_mut().abort(&req);
                 break;
             }
         }
@@ -2359,7 +2360,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
 fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
     // The selection must never outlive the messages it names
     // (`interaction-invariants.md §9`).
-    inner.selection.borrow_mut().retain_existing(ids);
+    inner.selection.borrow_mut().remove_deleted(ids);
 
     // Focus restoration rule (`interaction-invariants.md §8`): move focus to
     // the adjacent row and announce; never let focus fall to the window.
@@ -2394,7 +2395,7 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         0
     };
     let removed = inner.loader.borrow_mut().window.remove_messages(ids);
-    if removed.is_empty() {
+    if !removed {
         return;
     }
     if ids.contains(&inner.reaction_message_id.get()) {
@@ -3976,44 +3977,29 @@ fn accept_command_completion(inner: &Rc<Inner>) -> bool {
     inner.programmatic_edit.set(true);
     let completed_label = match item {
         CompletionItem::Command(command) => {
-            let Some(query) = bot_commands::active_query(&text, caret) else {
+            let Some(completed) = bot_commands::active_query(&text, caret)
+                .and_then(|query| bot_commands::complete(&text, &query, &command))
+            else {
                 inner.programmatic_edit.set(false);
                 close_command_completion(inner);
                 return false;
             };
-            let (completed, new_caret) = bot_commands::complete(&text, &query, &command);
-            replace_completion_range(
-                &buffer,
-                &text,
-                query.start,
-                caret,
-                completion_insertion(&completed, query.start, new_caret),
-            );
-            buffer.place_cursor(&buffer.iter_at_offset(new_caret as i32));
+            replace_completion_range(&buffer, completed.replaced, &completed.inserted);
+            buffer.place_cursor(&buffer.iter_at_offset(completed.caret as i32));
             command.typed()
         }
         CompletionItem::Mention(candidate) => {
-            let Some(query) = mentions::active_query(&text, caret) else {
+            let Some(completed) = mentions::active_query(&text, caret)
+                .and_then(|query| mentions::complete(&text, &query, &candidate))
+            else {
                 inner.programmatic_edit.set(false);
                 close_command_completion(inner);
                 return false;
             };
-            let completed = mentions::complete(&text, &query, &candidate);
-            let insertion = completion_insertion(&completed.text, query.start, completed.caret);
-            replace_completion_range(&buffer, &text, query.start, caret, insertion);
-            if completed.named_mention.is_some() {
-                // The same name `tg_core::mentions::complete` inserted, so
-                // the tag covers exactly that text.
-                let deleted = t!("core-deleted-account");
-                let name = if !candidate.first_name.trim().is_empty() {
-                    candidate.first_name.trim()
-                } else if !candidate.last_name.trim().is_empty() {
-                    candidate.last_name.trim()
-                } else {
-                    deleted.as_str()
-                };
-                let end = query.start + name.chars().count();
-                apply_named_mention_tag(&buffer, candidate.user_id, query.start, end);
+            replace_completion_range(&buffer, completed.replaced.clone(), &completed.inserted);
+            // Exactly the name `tg_core::mentions::complete` inserted.
+            if let Some(range) = completed.named_range() {
+                apply_named_mention_tag(&buffer, candidate.user_id, range.start, range.end);
             }
             buffer.place_cursor(&buffer.iter_at_offset(completed.caret as i32));
             tg_summary::mention_candidate_label(&candidate)
@@ -4035,28 +4021,15 @@ fn accept_command_completion(inner: &Rc<Inner>) -> bool {
     true
 }
 
-fn completion_insertion(text: &str, start: usize, caret: usize) -> String {
-    text.chars()
-        .skip(start)
-        .take(caret.saturating_sub(start))
-        .collect()
-}
-
-/// Replaces only the active `@word`/`/word`. TextBuffer maintains tags on
-/// everything outside that range, so completing a second item cannot erase a
-/// username-less mention that was already inserted earlier in the draft.
-fn replace_completion_range(
-    buffer: &gtk::TextBuffer,
-    old_text: &str,
-    start: usize,
-    caret: usize,
-    insertion: String,
-) {
-    let remove_trailing_space = old_text.chars().nth(caret) == Some(' ');
-    let mut from = buffer.iter_at_offset(start as i32);
-    let mut to = buffer.iter_at_offset((caret + usize::from(remove_trailing_space)) as i32);
+/// Replaces only the active `@word`/`/word` — the character range the
+/// completion names. TextBuffer maintains tags on everything outside that
+/// range, so completing a second item cannot erase a username-less mention
+/// that was already inserted earlier in the draft.
+fn replace_completion_range(buffer: &gtk::TextBuffer, replaced: Range<usize>, insertion: &str) {
+    let mut from = buffer.iter_at_offset(replaced.start as i32);
+    let mut to = buffer.iter_at_offset(replaced.end as i32);
     buffer.delete(&mut from, &mut to);
-    buffer.insert(&mut from, &insertion);
+    buffer.insert(&mut from, insertion);
 }
 
 /// Fetches the commands the bots here advertise. Failure is silent by
@@ -4431,9 +4404,9 @@ fn run_load(inner: &Rc<Inner>, request: HistoryRequest, older: bool) {
                     let outcome = {
                         let mut loader = inner.loader.borrow_mut();
                         if older {
-                            loader.apply_older(messages)
+                            loader.apply_older(&request, messages)
                         } else {
-                            loader.apply_newer(messages, last_message)
+                            loader.apply_newer(&request, messages, last_message)
                         }
                     };
                     if outcome.delta.structural {
@@ -4454,7 +4427,7 @@ fn run_load(inner: &Rc<Inner>, request: HistoryRequest, older: bool) {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "history page load failed");
-                    inner.loader.borrow_mut().abort();
+                    inner.loader.borrow_mut().abort(&request);
                 }
             }
         }

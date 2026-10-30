@@ -43,15 +43,40 @@ pub enum PlaybackCommand {
     Speed(bool),
 }
 
+/// The modifiers held with a key, as far as a media window cares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    /// Alt, Super, Hyper or Meta. None of them is bound here, so a key held
+    /// with any of them is someone else's — the window manager's, a
+    /// mnemonic's — and never a bare seek or volume step.
+    pub other: bool,
+}
+
+impl PlaybackModifiers {
+    /// Exactly Control and/or Shift, as given, and nothing else held.
+    pub fn new(ctrl: bool, shift: bool) -> PlaybackModifiers {
+        PlaybackModifiers {
+            ctrl,
+            shift,
+            other: false,
+        }
+    }
+}
+
 /// `None` means the window has no use for the key and must let it through —
 /// a modifier combination it does not bind, or a speed change in a window
 /// that has no speed control.
 pub fn playback_command(
     key: PlaybackKey,
-    ctrl: bool,
-    shift: bool,
+    modifiers: PlaybackModifiers,
     has_speed_control: bool,
 ) -> Option<PlaybackCommand> {
+    let PlaybackModifiers { ctrl, shift, other } = modifiers;
+    if other {
+        return None;
+    }
     match key {
         // A modified Space belongs to whatever else claims it; only the bare
         // key is the transport.
@@ -102,7 +127,8 @@ mod tests {
 
     #[test]
     fn bare_arrows_step_and_modifiers_lengthen_the_seek() {
-        let seek = |ctrl, shift, key| playback_command(key, ctrl, shift, true);
+        let seek =
+            |ctrl, shift, key| playback_command(key, PlaybackModifiers::new(ctrl, shift), true);
         assert_eq!(
             seek(false, false, PlaybackKey::Right),
             Some(PlaybackCommand::Seek(5.0))
@@ -130,15 +156,25 @@ mod tests {
     #[test]
     fn up_and_down_are_the_volume_and_take_no_modifier() {
         assert_eq!(
-            playback_command(PlaybackKey::Up, false, false, true),
+            playback_command(PlaybackKey::Up, PlaybackModifiers::new(false, false), true),
             Some(PlaybackCommand::Volume(true))
         );
         assert_eq!(
-            playback_command(PlaybackKey::Down, false, false, true),
+            playback_command(
+                PlaybackKey::Down,
+                PlaybackModifiers::new(false, false),
+                true
+            ),
             Some(PlaybackCommand::Volume(false))
         );
-        assert_eq!(playback_command(PlaybackKey::Up, true, false, true), None);
-        assert_eq!(playback_command(PlaybackKey::Down, false, true, true), None);
+        assert_eq!(
+            playback_command(PlaybackKey::Up, PlaybackModifiers::new(true, false), true),
+            None
+        );
+        assert_eq!(
+            playback_command(PlaybackKey::Down, PlaybackModifiers::new(false, true), true),
+            None
+        );
     }
 
     /// The video window offers no speed, so Control+Shift there must reach
@@ -146,15 +182,19 @@ mod tests {
     #[test]
     fn speed_exists_only_where_the_window_has_a_speed_control() {
         assert_eq!(
-            playback_command(PlaybackKey::Right, true, true, true),
+            playback_command(PlaybackKey::Right, PlaybackModifiers::new(true, true), true),
             Some(PlaybackCommand::Speed(true))
         );
         assert_eq!(
-            playback_command(PlaybackKey::Left, true, true, true),
+            playback_command(PlaybackKey::Left, PlaybackModifiers::new(true, true), true),
             Some(PlaybackCommand::Speed(false))
         );
         assert_eq!(
-            playback_command(PlaybackKey::Right, true, true, false),
+            playback_command(
+                PlaybackKey::Right,
+                PlaybackModifiers::new(true, true),
+                false
+            ),
             None
         );
     }
@@ -162,17 +202,51 @@ mod tests {
     #[test]
     fn space_plays_only_unmodified() {
         assert_eq!(
-            playback_command(PlaybackKey::Space, false, false, true),
+            playback_command(
+                PlaybackKey::Space,
+                PlaybackModifiers::new(false, false),
+                true
+            ),
             Some(PlaybackCommand::TogglePlay)
         );
         assert_eq!(
-            playback_command(PlaybackKey::Space, true, false, true),
+            playback_command(
+                PlaybackKey::Space,
+                PlaybackModifiers::new(true, false),
+                true
+            ),
             None
         );
         assert_eq!(
-            playback_command(PlaybackKey::Space, false, true, true),
+            playback_command(
+                PlaybackKey::Space,
+                PlaybackModifiers::new(false, true),
+                true
+            ),
             None
         );
+    }
+
+    /// Alt, Super and the rest bind nothing here: Alt+Left is not a five
+    /// second seek, and Super+Space is the window manager's, not a pause.
+    #[test]
+    fn any_other_modifier_lets_every_key_through() {
+        for key in [
+            PlaybackKey::Space,
+            PlaybackKey::Left,
+            PlaybackKey::Right,
+            PlaybackKey::Up,
+            PlaybackKey::Down,
+        ] {
+            for (ctrl, shift) in [(false, false), (true, false), (false, true), (true, true)] {
+                let modifiers = PlaybackModifiers {
+                    ctrl,
+                    shift,
+                    other: true,
+                };
+                assert_eq!(playback_command(key, modifiers, true), None, "{key:?}");
+            }
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //! Typing `/` in the middle of a word (a URL path, a date) is not a command
 //! and must not steal the keyboard.
 
+use std::ops::Range;
+
 /// One command a bot in this chat advertises. `bot_username` is empty in a
 /// private chat with a single bot, and set in a group, where several bots can
 /// offer the same name and `/kick@moderator` is how you say which.
@@ -64,26 +66,60 @@ pub fn active_query(text: &str, caret: usize) -> Option<CommandQuery> {
 /// The commands that still match what has been typed, in the order the bot
 /// declared them. Matching is case-insensitive because the popup is a reading
 /// aid, not a spelling test.
+///
+/// In a group several bots may offer the same command; each row reads as
+/// `/kick@moderator`, so they are told apart by ear. Typing the `@` ends the
+/// word, as it does in Unigram, and closes the popup.
 pub fn matching<'a>(commands: &'a [BotCommand], query: &CommandQuery) -> Vec<&'a BotCommand> {
-    let prefix = query.prefix.to_ascii_lowercase();
     commands
         .iter()
-        .filter(|candidate| candidate.command.to_ascii_lowercase().starts_with(&prefix))
+        .filter(|candidate| {
+            crate::completion::starts_with_ignore_ascii_case(&candidate.command, &query.prefix)
+        })
         .collect()
 }
 
-/// Applies a completion. Returns the new composer text and where the caret
-/// belongs in it.
+/// An accepted command, both as the whole new composer text and as the one
+/// edit that turns the old text into it — the widget applies the edit, so
+/// formatting elsewhere in the text survives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCompletion {
+    pub text: String,
+    /// Character offset of the caret in `text`.
+    pub caret: usize,
+    /// Character range of the old text that `inserted` replaces.
+    pub replaced: Range<usize>,
+    pub inserted: String,
+}
+
+/// Applies a completion, or `None` when `query` no longer describes `text`.
 ///
 /// A trailing space is part of the completion: most commands take arguments,
 /// and a user who has just pressed Tab should be able to type one without
 /// first pressing space — while Enter still sends immediately, trailing space
-/// and all, because TDLib trims it.
-pub fn complete(text: &str, query: &CommandQuery, command: &BotCommand) -> (String, usize) {
-    let (head, tail) = crate::completion::split_around(text, query.start, &query.prefix);
+/// and all, because TDLib trims it. A caret inside the command word finishes
+/// the whole word (see [`crate::completion::splice`]).
+pub fn complete(
+    text: &str,
+    query: &CommandQuery,
+    command: &BotCommand,
+) -> Option<CommandCompletion> {
+    let splice = crate::completion::splice(
+        text,
+        query.start,
+        &query.prefix,
+        '/',
+        is_command_char,
+        &command.command,
+    )?;
     let inserted = format!("{} ", command.typed());
     let caret = query.start + inserted.chars().count();
-    (format!("{head}{inserted}{tail}"), caret)
+    Some(CommandCompletion {
+        text: format!("{}{inserted}{}", splice.head, splice.tail),
+        caret,
+        replaced: splice.replaced,
+        inserted,
+    })
 }
 
 #[cfg(test)]
@@ -168,26 +204,55 @@ mod tests {
         assert_eq!(active_query("/kick someone", 9), None);
     }
 
+    /// What accepting `name` does to `text` with the caret at `caret`.
+    fn accept(text: &str, caret: usize, name: &str) -> (String, usize) {
+        let query = active_query(text, caret).expect("query");
+        let completed = complete(text, &query, &command(name, "")).expect("completion");
+        // The edit the widget applies produces the same text.
+        let mut edited: Vec<char> = text.chars().collect();
+        edited.splice(completed.replaced.clone(), completed.inserted.chars());
+        assert_eq!(edited.into_iter().collect::<String>(), completed.text);
+        (completed.text, completed.caret)
+    }
+
     #[test]
     fn completing_replaces_only_the_command_and_leaves_the_caret_after_it() {
-        let query = active_query("/ki", 3).expect("query");
-        let (text, caret) = complete("/ki", &query, &command("kick", ""));
-        assert_eq!(text, "/kick ");
-        assert_eq!(caret, 6);
+        assert_eq!(accept("/ki", 3, "kick"), ("/kick ".into(), 6));
     }
 
     #[test]
     fn completing_keeps_the_rest_of_the_line() {
-        let query = active_query("/ki someone", 3).expect("query");
-        let (text, caret) = complete("/ki someone", &query, &command("kick", ""));
         // The space that was already there is not doubled.
-        assert_eq!(text, "/kick someone");
-        assert_eq!(caret, 6);
+        assert_eq!(
+            accept("/ki someone", 3, "kick"),
+            ("/kick someone".into(), 6)
+        );
+        assert_eq!(accept("look /he", 8, "help"), ("look /help ".into(), 11));
+    }
 
+    /// Arrowing back into a command and accepting finishes that word; the
+    /// part after the caret is not left behind as `/kick ck someone`.
+    #[test]
+    fn completing_with_the_caret_inside_the_word_replaces_the_whole_word() {
+        assert_eq!(
+            accept("/kick someone", 3, "kick"),
+            ("/kick someone".into(), 6)
+        );
+        assert_eq!(
+            accept("/kick someone", 3, "kickall"),
+            ("/kickall someone".into(), 9)
+        );
+        // Text the command does not contain is not the command's to remove.
+        assert_eq!(accept("/kix", 3, "kick"), ("/kick x".into(), 6));
+    }
+
+    /// A query held while the text changed must neither panic nor splice the
+    /// wrong span.
+    #[test]
+    fn a_query_that_no_longer_matches_the_text_completes_nothing() {
         let query = active_query("look /he", 8).expect("query");
-        let (text, caret) = complete("look /he", &query, &command("help", ""));
-        assert_eq!(text, "look /help ");
-        assert_eq!(caret, 11);
+        assert_eq!(complete("look", &query, &command("help", "")), None);
+        assert_eq!(complete("look /xy", &query, &command("help", "")), None);
     }
 
     /// In a group the same command can belong to several bots, so the
@@ -201,9 +266,9 @@ mod tests {
         };
         assert_eq!(moderator.typed(), "/kick@moderator");
         let query = active_query("/ki", 3).expect("query");
-        let (text, caret) = complete("/ki", &query, &moderator);
-        assert_eq!(text, "/kick@moderator ");
-        assert_eq!(caret, 16);
+        let completed = complete("/ki", &query, &moderator).expect("completion");
+        assert_eq!(completed.text, "/kick@moderator ");
+        assert_eq!(completed.caret, 16);
     }
 
     /// Completion is character-based, so a caret past a multi-byte character
@@ -212,8 +277,6 @@ mod tests {
     fn completion_counts_characters_not_bytes() {
         let query = active_query("héllo /he", 9).expect("query");
         assert_eq!(query.start, 6);
-        let (text, caret) = complete("héllo /he", &query, &command("help", ""));
-        assert_eq!(text, "héllo /help ");
-        assert_eq!(caret, 12);
+        assert_eq!(accept("héllo /he", 9, "help"), ("héllo /help ".into(), 12));
     }
 }

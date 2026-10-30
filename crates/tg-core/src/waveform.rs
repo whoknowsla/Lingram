@@ -8,7 +8,8 @@
 //! The format is Telegram's: one amplitude per sample in the range 0..=31,
 //! packed five bits at a time, least significant bit first, across a byte
 //! string. TDLib's JSON interface carries `bytes` fields base64-encoded, so
-//! that encoder lives here too rather than pulling in a crate for 20 lines.
+//! the standard-alphabet encoder and decoder for those fields live here too,
+//! both over the `base64` crate.
 
 /// How many amplitudes Telegram clients draw. Recording produces one level
 /// reading every few milliseconds; they are resampled onto this grid.
@@ -62,70 +63,22 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// Decodes standard padded or unpadded base64 as used by TDLib `bytes`
-/// fields (for example `minithumbnail.data`). Invalid input is rejected
-/// rather than partially displayed.
+/// fields (for example `minithumbnail.data`), ignoring ASCII whitespace.
+/// Invalid input is rejected rather than partially displayed — a stray
+/// character, padding anywhere but the end, or a last character whose unused
+/// low bits are not zero (`Zh==` is not `Zg==`).
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(input.len() / 4 * 3);
-    let mut quartet = [0_u8; 4];
-    let mut count = 0;
-    let mut padding = 0;
-    let mut finished = false;
-
-    for byte in input.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
-        if finished {
-            return None;
-        }
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                padding += 1;
-                if padding > 2 {
-                    return None;
-                }
-                0
-            }
-            _ => return None,
-        };
-        if padding > 0 && byte != b'=' {
-            return None;
-        }
-        quartet[count] = value;
-        count += 1;
-        if count == 4 {
-            output.push((quartet[0] << 2) | (quartet[1] >> 4));
-            if padding < 2 {
-                output.push((quartet[1] << 4) | (quartet[2] >> 2));
-            }
-            if padding == 0 {
-                output.push((quartet[2] << 6) | quartet[3]);
-            }
-            finished = padding > 0;
-            count = 0;
-            padding = 0;
-        }
-    }
-
-    // Padding is valid only when it completed a four-character quartet.
-    if padding > 0 {
-        return None;
-    }
-    match count {
-        0 => Some(output),
-        2 => {
-            output.push((quartet[0] << 2) | (quartet[1] >> 4));
-            Some(output)
-        }
-        3 => {
-            output.push((quartet[0] << 2) | (quartet[1] >> 4));
-            output.push((quartet[1] << 4) | (quartet[2] >> 2));
-            Some(output)
-        }
-        _ => None,
-    }
+    use ::base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use ::base64::Engine as _;
+    const STANDARD_ANY_PADDING: GeneralPurpose = GeneralPurpose::new(
+        &::base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    STANDARD_ANY_PADDING.decode(cleaned).ok()
 }
 
 #[cfg(test)]
@@ -177,5 +130,19 @@ mod tests {
         assert_eq!(decode_base64("A==="), None);
         assert_eq!(decode_base64("Z="), None);
         assert_eq!(decode_base64("Zg==Zg=="), None);
+        assert_eq!(decode_base64("Zm9v\nYmFy "), Some(b"foobar".to_vec()));
+        assert_eq!(decode_base64(""), Some(Vec::new()));
+    }
+
+    /// The last character of a short group carries bits no byte uses; they
+    /// must be zero, or two different strings would decode to one value.
+    #[test]
+    fn base64_decoder_rejects_nonzero_trailing_bits() {
+        assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(decode_base64("Zh=="), None);
+        assert_eq!(decode_base64("Zh"), None);
+        assert_eq!(decode_base64("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(decode_base64("Zm9="), None);
+        assert_eq!(decode_base64("Zm9"), None);
     }
 }

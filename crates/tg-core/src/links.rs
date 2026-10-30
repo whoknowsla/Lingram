@@ -211,10 +211,14 @@ pub fn message_links(text: &FormattedText) -> Vec<MessageLink> {
         if offset < 0 || length <= 0 {
             continue;
         }
-        let (start, end) = (offset as usize, (offset + length) as usize);
-        if end > units.len() {
+        // Checked, not cast: a value past `usize` (or past `i64` once added)
+        // would otherwise wrap into a small index and slice another span.
+        let (Ok(start), Ok(length)) = (usize::try_from(offset), usize::try_from(length)) else {
             continue;
-        }
+        };
+        let Some(end) = start.checked_add(length).filter(|end| *end <= units.len()) else {
+            continue;
+        };
         let label = String::from_utf16_lossy(&units[start..end]);
         let kind = entity["type"]["@type"].as_str().unwrap_or("");
         let action = match kind {
@@ -247,18 +251,68 @@ pub fn message_links(text: &FormattedText) -> Vec<MessageLink> {
 
 /// The host of a URL, for naming a link whose label does not say where it
 /// goes. Falls back to the whole target when there is nothing better.
+///
+/// It is read the way the browser that will open it reads it (the WHATWG URL
+/// parser), because a host that differs from the browser's is a spoof:
+/// `https://evil.example\@bank.example/` opens `evil.example`, a backslash
+/// ending the authority of a web address just as a slash does, and naming it
+/// `bank.example` would hide the one fact the user needs. So for the web
+/// schemes any run of slashes and backslashes after the colon is skipped, the
+/// authority ends at `/`, `\`, `?` or `#`, the user information ends at its
+/// last `@`, a port is not part of the host, and tabs and newlines, which a
+/// browser drops wherever they are, are dropped first.
 pub fn link_host(url: &str) -> String {
-    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let host = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(without_scheme);
-    let host = host.split('@').next_back().unwrap_or(host);
-    let host = host.strip_prefix("www.").unwrap_or(host);
+    let cleaned: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let host = authority_host(cleaned.trim()).trim_end_matches('.');
+    let host = match host.get(..4) {
+        Some(www) if www.eq_ignore_ascii_case("www.") => &host[4..],
+        _ => host,
+    };
     if host.is_empty() {
         url.to_owned()
     } else {
         host.to_owned()
+    }
+}
+
+/// The schemes a browser parses with an authority however many slashes —
+/// or backslashes — follow the colon (WHATWG's "special" schemes, less
+/// `file`, which names no remote host).
+fn is_web_scheme(scheme: &str) -> bool {
+    ["http", "https", "ws", "wss", "ftp"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+}
+
+/// The host part of `url`'s authority, as [`link_host`] describes. A target
+/// with no `scheme://` and no web scheme is read as a written-out host
+/// (`t.me/name`), or, for `mailto:` and the like, as what follows its last
+/// `@`; neither has a port to strip.
+fn authority_host(url: &str) -> &str {
+    let (rest, has_authority) = match url.split_once(':') {
+        Some((scheme, rest)) if is_web_scheme(scheme) => {
+            (rest.trim_start_matches(['/', '\\']), true)
+        }
+        _ => match url.split_once("://") {
+            Some((_, rest)) => (rest, true),
+            None => (url, false),
+        },
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if !has_authority {
+        return host;
+    }
+    if host.starts_with('[') {
+        // An IPv6 literal carries colons of its own.
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
     }
 }
 
@@ -279,7 +333,9 @@ pub fn label_reveals_target(label: &str, url: &str) -> bool {
 ///
 /// `telegram.org` and `telegra.ph` are ordinary web content and deliberately
 /// stay external. Host boundaries are checked so `t.me.example.org` cannot be
-/// mistaken for Telegram.
+/// mistaken for Telegram, and the authority ends where a browser ends it —
+/// at a backslash too — so `https://evil.example\@t.me/x`, which a browser
+/// opens at `evil.example`, is not taken for a Telegram link either.
 pub fn is_telegram_link(target: &str) -> bool {
     let target = target.trim();
     let lower = target.to_ascii_lowercase();
@@ -296,7 +352,7 @@ pub fn is_telegram_link(target: &str) -> bool {
     } else if lower.contains("://") {
         return false;
     } else if lower
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .is_some_and(|authority| authority.contains(':'))
     {
@@ -307,7 +363,10 @@ pub fn is_telegram_link(target: &str) -> bool {
     } else {
         target
     };
-    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
     let host = authority
         .rsplit('@')
         .next()
@@ -398,7 +457,7 @@ mod tests {
     /// Offsets are UTF-16, so anything outside the basic plane shifts them.
     #[test]
     fn offsets_are_read_as_utf16_code_units() {
-        // The emoji is two UTF-16 units, so the link starts at 3, not 2.
+        // The emoji is two UTF-16 units, so the link starts at 5, not 4.
         let text = formatted(
             "a 😀 https://example.com",
             vec![entity(5, 19, json!({"@type": "textEntityTypeUrl"}))],
@@ -478,6 +537,59 @@ mod tests {
         assert!(message_links(&FormattedText::plain("no entities")).is_empty());
     }
 
+    /// `offset + length` near `i64::MAX` used to overflow before any bounds
+    /// check could see it.
+    #[test]
+    fn an_entity_whose_end_overflows_is_dropped() {
+        let text = formatted(
+            "short",
+            vec![
+                entity(i64::MAX, i64::MAX, json!({"@type": "textEntityTypeUrl"})),
+                entity(1, i64::MAX, json!({"@type": "textEntityTypeUrl"})),
+                entity(0, 5, json!({"@type": "textEntityTypeUrl"})),
+            ],
+        );
+        let labels: Vec<String> = message_links(&text)
+            .into_iter()
+            .map(|link| link.label)
+            .collect();
+        assert_eq!(labels, vec!["short"]);
+    }
+
+    /// The spoof the host exists to stop: a browser ends the authority of a
+    /// web address at a backslash, so this opens `evil.example`, and a label
+    /// reading `bank.example` must not be taken as saying where it goes.
+    #[test]
+    fn the_host_is_the_one_a_browser_opens() {
+        let spoof = "https://evil.example\\@bank.example/";
+        assert_eq!(link_host(spoof), "evil.example");
+        assert!(!label_reveals_target("bank.example", spoof));
+        assert!(!label_reveals_target("https://bank.example", spoof));
+        // Any run of slashes and backslashes after a web scheme's colon.
+        assert_eq!(link_host("https:/\\evil.example/x"), "evil.example");
+        assert_eq!(link_host("HTTPS:\\\\evil.example"), "evil.example");
+        assert!(!label_reveals_target(
+            "https:/bank.example",
+            "https:/\\evil.example"
+        ));
+        // A browser drops tabs and newlines before reading the address.
+        assert_eq!(
+            link_host("https://evil.exa\tmple\\@bank.example"),
+            "evil.example"
+        );
+        // Ports, letter case and a trailing root dot do not change the host.
+        assert_eq!(link_host("https://WWW.Bank.example:8443/x"), "Bank.example");
+        assert_eq!(link_host("https://bank.example./x"), "bank.example");
+        assert_eq!(link_host("http://[::1]:8080/x"), "[::1]");
+        assert!(label_reveals_target(
+            "bank.example",
+            "https://bank.example:443/"
+        ));
+        // Schemes with no authority keep what they had.
+        assert_eq!(link_host("mailto:user@b.example"), "b.example");
+        assert_eq!(link_host("tel:+15550100"), "tel:+15550100");
+    }
+
     #[test]
     fn a_host_is_extracted_for_naming_a_link() {
         assert_eq!(link_host("https://t.me/example"), "t.me");
@@ -516,6 +628,9 @@ mod tests {
             "https://example.org/?next=t.me/example",
             "https://telegram.org/blog",
             "mailto:user@t.me",
+            // A browser opens these at evil.example.
+            "https://evil.example\\@t.me/x",
+            "evil.example\\@t.me/x",
         ] {
             assert!(!is_telegram_link(link), "{link}");
         }

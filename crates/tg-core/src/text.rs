@@ -36,18 +36,35 @@
 /// The bidi set is the explicit-formatting family (U+202A–U+202E), the
 /// isolates (U+2066–U+2069), the two directional marks (U+200E, U+200F) and
 /// the Arabic letter mark (U+061C). The invisible set is the zero-width
-/// characters and the byte-order mark, which pad a name out of view or split
-/// a word the reader would otherwise pronounce.
+/// characters, the rest of the U+2060 block (word joiner, invisible
+/// operators, the deprecated format controls), the soft hyphen, the
+/// Mongolian vowel separator, the interlinear annotation controls — which
+/// hide the annotated text — the tag characters, which spell out text that is
+/// never shown, and the byte-order mark. They pad a name out of view, split a
+/// word the reader would otherwise pronounce, or carry text nobody can see.
+///
+/// The Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) are letters, not
+/// formatting, and stay: a name made only of them would be left empty, and
+/// an empty name is how a deleted account reads — a false statement about a
+/// live one.
 fn is_invisible_formatting(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+/// The line and paragraph separators: a line break, written differently.
+fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// A C0/C1 control other than the two the narration itself uses.
@@ -62,37 +79,108 @@ fn is_stray_control(c: char) -> bool {
     }
 }
 
+const ZERO_WIDTH_JOINER: char = '\u{200D}';
+const WAVING_BLACK_FLAG: char = '\u{1F3F4}';
+const CANCEL_TAG: char = '\u{E007F}';
+
+/// Roughly Unicode's `Extended_Pictographic`: the blocks the components of
+/// emoji ZWJ sequences come from (people, objects, arrows, symbols,
+/// dingbats, geometric shapes).
+fn is_pictographic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2190}'..='\u{21FF}'
+            | '\u{2300}'..='\u{23FF}'
+            | '\u{25A0}'..='\u{27BF}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+/// Whether a zero-width joiner between `before` (already kept) and `after`
+/// joins two emoji into one — a family, a profession, a rainbow flag — which
+/// is all it does there. `before` may be the presentation selector U+FE0F
+/// that ends an emoji (`❤️‍🔥`).
+fn joins_emoji(before: Option<char>, after: Option<char>) -> bool {
+    before.is_some_and(|c| c == '\u{FE0F}' || is_pictographic(c))
+        && after.is_some_and(is_pictographic)
+}
+
+/// The length of the emoji tag sequence starting at `chars[0]`, if there is
+/// one: a waving black flag, tag characters spelling a region, and the
+/// cancel tag (the Scotland, England and Wales flags). Only there do tag
+/// characters belong in a name; anywhere else they are hidden text.
+fn tag_sequence_len(chars: &[char]) -> Option<usize> {
+    if chars.first() != Some(&WAVING_BLACK_FLAG) {
+        return None;
+    }
+    let spec = chars[1..]
+        .iter()
+        .take_while(|&&c| ('\u{E0020}'..='\u{E007E}').contains(&c))
+        .count();
+    (spec > 0 && chars.get(1 + spec) == Some(&CANCEL_TAG)).then_some(spec + 2)
+}
+
 /// Filters a remote string that is about to be spoken.
 ///
 /// Applied to every name, title and preview on the way out of the domain
 /// layer. It removes rather than replaces: a name is a name whether or not
 /// somebody hid a control character in it, and substituting a visible marker
-/// would put text in the reader's mouth that nobody wrote.
+/// would put text in the reader's mouth that nobody wrote. A line or
+/// paragraph separator is the one exception: it is a line break already, and
+/// becomes a newline so whatever handles the narration's own line breaks
+/// handles it too.
+///
+/// What joins emoji stays where it joins emoji: a zero-width joiner between
+/// two of them, and a subdivision flag's tags. Elsewhere both go — a joiner
+/// inside a word splits what the reader pronounces.
 pub fn sanitize_spoken(input: &str) -> String {
     if !input
         .chars()
-        .any(|c| is_invisible_formatting(c) || is_stray_control(c))
+        .any(|c| is_invisible_formatting(c) || is_stray_control(c) || is_line_separator(c))
     {
         return input.to_owned();
     }
-    input
-        .chars()
-        .filter(|&c| !is_invisible_formatting(c) && !is_stray_control(c))
-        .collect()
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        if let Some(len) = tag_sequence_len(&chars[at..]) {
+            out.extend(&chars[at..at + len]);
+            at += len;
+            continue;
+        }
+        if c == ZERO_WIDTH_JOINER {
+            if joins_emoji(out.chars().next_back(), chars.get(at + 1).copied()) {
+                out.push(c);
+            }
+        } else if is_line_separator(c) {
+            out.push('\n');
+        } else if !is_invisible_formatting(c) && !is_stray_control(c) {
+            out.push(c);
+        }
+        at += 1;
+    }
+    out
 }
 
 /// Filters an emoji's alternative text before it is spoken — a custom-emoji
 /// sticker's `emoji`, which its uploader wrote.
 ///
-/// [`sanitize_spoken`] with one exception: the zero-width joiner stays,
-/// because it is what makes a family, a profession or a flag one emoji
-/// rather than a run of separate ones. It joins glyphs; it does not reorder
-/// or hide text, which is what the filter exists to stop.
+/// [`sanitize_spoken`] with one exception: the zero-width joiner and the tag
+/// characters always stay, because they are what makes a family, a
+/// profession or a flag one emoji rather than a run of separate ones. They
+/// join glyphs; they do not reorder text, which is what the filter exists to
+/// stop.
 pub fn sanitize_emoji(input: &str) -> String {
-    const JOINER: char = '\u{200D}';
     input
         .chars()
-        .filter(|&c| c == JOINER || (!is_invisible_formatting(c) && !is_stray_control(c)))
+        .filter(|&c| {
+            c == ZERO_WIDTH_JOINER
+                || ('\u{E0020}'..=CANCEL_TAG).contains(&c)
+                || (!is_invisible_formatting(c) && !is_stray_control(c) && !is_line_separator(c))
+        })
         .collect()
 }
 
@@ -124,16 +212,19 @@ const MAX_NAME_BYTES: usize = 255;
 /// `ToGlibPtr for str` is `CString::new(s).expect(…)` — the save dialog would
 /// panic rather than open.
 pub fn sanitize_file_name(name: &str) -> Option<String> {
-    // `file_name` answers `None` for `.`, `..` and anything ending in them,
-    // and otherwise strips every directory component — including the leading
-    // `/` of an absolute path.
+    // `file_name` keeps the last component only, stripping every directory
+    // before it — the leading `/` of an absolute path included — and answers
+    // `None` for a path that is `.` or `/` or ends in `..`. A trailing `.`
+    // component is normalized away first, so `foo/.` names `foo`. Safety does
+    // not rest on those details: no `/` survives it, the forbidden set below
+    // maps a `\`, and the trim after that empties a name made only of dots.
     let base = std::path::Path::new(name).file_name()?.to_str()?;
 
-    let mut cleaned: String = base
+    let cleaned: String = base
         .chars()
         .filter(|&c| !is_invisible_formatting(c))
         .map(|c| {
-            if c.is_control() || FORBIDDEN_IN_NAME.contains(&c) {
+            if c.is_control() || is_line_separator(c) || FORBIDDEN_IN_NAME.contains(&c) {
                 '_'
             } else {
                 c
@@ -142,19 +233,40 @@ pub fn sanitize_file_name(name: &str) -> Option<String> {
         .collect();
 
     // A leading dot hides the file from the user who saved it; leading and
-    // trailing whitespace is invisible in the name they were read.
-    let trimmed = cleaned.trim().trim_start_matches('.').trim_end();
-    if trimmed.len() != cleaned.len() {
-        cleaned = trimmed.to_owned();
-    }
-
-    while cleaned.len() > MAX_NAME_BYTES {
-        cleaned.pop();
-    }
-    if cleaned.is_empty() {
+    // trailing whitespace is invisible in the name they were read. Dots and
+    // whitespace go together, in any mix, so `. .bashrc` loses both.
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
+    if trimmed.is_empty() {
         return None;
     }
-    Some(cleaned)
+    Some(truncate_keeping_extension(trimmed, MAX_NAME_BYTES))
+}
+
+/// The longest extension kept through truncation, TDLib's own limit in
+/// `clean_filename`.
+const MAX_EXTENSION_CHARS: usize = 16;
+
+/// Cuts `name` to at most `max` bytes, on a character boundary, from the end
+/// of its stem: the extension stays, because a `.pdf` cut away leaves a file
+/// nothing will open, and the cut never leaves the stem ending in the
+/// whitespace the name's own end was trimmed of.
+fn truncate_keeping_extension(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_owned();
+    }
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name[dot + 1..].chars().count() <= MAX_EXTENSION_CHARS => {
+            name.split_at(dot)
+        }
+        _ => (name, ""),
+    };
+    let mut cut = max.saturating_sub(extension.len()).min(stem.len());
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{extension}", stem[..cut].trim_end())
 }
 
 #[cfg(test)]
@@ -207,6 +319,8 @@ mod tests {
         );
         assert_eq!(sanitize_file_name("/etc/passwd").as_deref(), Some("passwd"));
         assert_eq!(sanitize_file_name("a/b/c.txt").as_deref(), Some("c.txt"));
+        // A trailing `.` component is not the end of the path to `file_name`.
+        assert_eq!(sanitize_file_name("a/b.txt/.").as_deref(), Some("b.txt"));
     }
 
     #[test]
@@ -219,6 +333,7 @@ mod tests {
         assert_eq!(sanitize_file_name("   "), None);
         // Only a leading dot is left once the separators are gone.
         assert_eq!(sanitize_file_name("foo/..."), None);
+        assert_eq!(sanitize_file_name(". . ."), None);
     }
 
     /// A track title is proposed as a file name, and titles contain slashes.
@@ -228,6 +343,15 @@ mod tests {
             sanitize_file_name("AC/DC - Back in Black").as_deref(),
             Some("DC - Back in Black")
         );
+    }
+
+    /// Whitespace and dots trimmed together, in any mix: trimming spaces
+    /// first and dots second let the space behind a dot back in.
+    #[test]
+    fn leading_dots_and_spaces_are_trimmed_together() {
+        assert_eq!(sanitize_file_name(". evil").as_deref(), Some("evil"));
+        assert_eq!(sanitize_file_name(". . .x").as_deref(), Some("x"));
+        assert_eq!(sanitize_file_name(" .hidden ").as_deref(), Some("hidden"));
     }
 
     #[test]
@@ -253,5 +377,76 @@ mod tests {
         let long = "a".repeat(400) + ".bin";
         let cleaned = sanitize_file_name(&long).expect("still a name");
         assert_eq!(cleaned.len(), MAX_NAME_BYTES);
+    }
+
+    /// The extension is what makes the saved file open; the stem is what
+    /// gives way. And a cut that lands among spaces does not leave them.
+    #[test]
+    fn truncation_keeps_the_extension_and_ends_on_a_character() {
+        let long = "a".repeat(400) + ".pdf";
+        let cleaned = sanitize_file_name(&long).expect("still a name");
+        assert!(cleaned.ends_with("aaa.pdf"), "{cleaned}");
+        assert_eq!(cleaned.len(), MAX_NAME_BYTES);
+
+        let spaced = "a".repeat(250) + "        " + &"b".repeat(100) + ".pdf";
+        let cleaned = sanitize_file_name(&spaced).expect("still a name");
+        assert_eq!(cleaned, "a".repeat(250) + ".pdf");
+
+        let unbroken = "a".repeat(254) + " " + &"b".repeat(10);
+        let cleaned = sanitize_file_name(&unbroken).expect("still a name");
+        assert_eq!(cleaned, "a".repeat(254));
+
+        let wide = "é".repeat(200) + ".txt";
+        let cleaned = sanitize_file_name(&wide).expect("still a name");
+        assert!(cleaned.len() <= MAX_NAME_BYTES);
+        assert!(cleaned.ends_with("é.txt"));
+    }
+
+    /// What can carry a name out of earshot: separators, fillers of the
+    /// format-control kind, annotations, tag characters.
+    #[test]
+    fn the_wider_invisible_set_is_removed_from_spoken_text() {
+        assert_eq!(sanitize_spoken("Pay\u{00AD}Pal"), "PayPal");
+        assert_eq!(sanitize_spoken("a\u{180E}b\u{2065}c\u{206A}d"), "abcd");
+        assert_eq!(
+            sanitize_spoken("x\u{FFF9}hidden\u{FFFA}shown\u{FFFB}"),
+            "xhiddenshown"
+        );
+        assert_eq!(sanitize_spoken("ok\u{E0041}\u{E0042}"), "ok");
+        // A line or paragraph separator is a line break.
+        assert_eq!(sanitize_spoken("one\u{2028}two\u{2029}"), "one\ntwo\n");
+        // Hangul fillers are letters and stay.
+        assert_eq!(sanitize_spoken("\u{3164}"), "\u{3164}");
+    }
+
+    /// A joiner between two emoji makes them one; inside a word it splits
+    /// what the reader pronounces.
+    #[test]
+    fn a_joiner_survives_only_between_emoji() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(
+            sanitize_spoken(&format!("{family} Smith")),
+            format!("{family} Smith")
+        );
+        let rainbow = "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}";
+        assert_eq!(sanitize_spoken(rainbow), rainbow);
+        let doctor = "\u{1F9D1}\u{200D}\u{2695}\u{FE0F}";
+        assert_eq!(sanitize_spoken(doctor), doctor);
+        assert_eq!(sanitize_spoken("Ad\u{200D}min"), "Admin");
+        assert_eq!(sanitize_spoken("\u{1F600}\u{200D}x"), "\u{1F600}x");
+        assert_eq!(sanitize_spoken("\u{200D}\u{1F600}"), "\u{1F600}");
+    }
+
+    /// A subdivision flag is tag characters too, and stays a flag.
+    #[test]
+    fn a_subdivision_flag_keeps_its_tags() {
+        let scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        assert_eq!(
+            sanitize_spoken(&format!("Go {scotland}!")),
+            format!("Go {scotland}!")
+        );
+        // Tags with no flag to spell, or a flag never closed, are hidden text.
+        assert_eq!(sanitize_spoken("\u{1F3F4}\u{E0067}\u{E0062}"), "\u{1F3F4}");
+        assert_eq!(sanitize_emoji(scotland), scotland);
     }
 }

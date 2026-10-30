@@ -8,6 +8,8 @@
 //! Result assembly is a pure function so the ordering and de-duplication
 //! rules are testable without a network.
 
+use std::collections::HashSet;
+
 use crate::types::{Chat, ChatId};
 use tg_i18n::t;
 
@@ -50,43 +52,32 @@ pub struct RawResults {
 
 /// Flattens the sections into the displayed row list: a chat is listed once,
 /// in the first section that produced it, and empty sections contribute no
-/// header.
-pub fn build_rows(results: &RawResults) -> Vec<SearchRow> {
+/// header. Takes the results by value: it runs on every search update, and
+/// the chats move into the rows rather than being copied.
+pub fn build_rows(results: RawResults) -> Vec<SearchRow> {
+    let RawResults {
+        local,
+        on_server,
+        public,
+    } = results;
     let mut rows = Vec::new();
-    let mut seen: Vec<ChatId> = Vec::new();
+    let mut seen: HashSet<ChatId> = HashSet::new();
 
-    let push_section = |section: SearchSection,
-                        groups: &[&Vec<Chat>],
-                        rows: &mut Vec<SearchRow>,
-                        seen: &mut Vec<ChatId>| {
-        let mut section_rows = Vec::new();
-        for group in groups {
-            for chat in group.iter() {
-                if seen.contains(&chat.id) {
-                    continue;
-                }
-                seen.push(chat.id);
-                section_rows.push(SearchRow::Chat(chat.clone()));
-            }
-        }
+    let mut push_section = |section: SearchSection, groups: [Vec<Chat>; 2]| {
+        let section_rows: Vec<SearchRow> = groups
+            .into_iter()
+            .flatten()
+            .filter(|chat| seen.insert(chat.id))
+            .map(SearchRow::Chat)
+            .collect();
         if !section_rows.is_empty() {
             rows.push(SearchRow::Header(section));
-            rows.append(&mut section_rows);
+            rows.extend(section_rows);
         }
     };
 
-    push_section(
-        SearchSection::Chats,
-        &[&results.local, &results.on_server],
-        &mut rows,
-        &mut seen,
-    );
-    push_section(
-        SearchSection::Global,
-        &[&results.public],
-        &mut rows,
-        &mut seen,
-    );
+    push_section(SearchSection::Chats, [local, on_server]);
+    push_section(SearchSection::Global, [public, Vec::new()]);
     rows
 }
 
@@ -97,16 +88,40 @@ pub fn result_count(rows: &[SearchRow]) -> usize {
         .count()
 }
 
-/// Strips a leading `@` (and a t.me prefix) so the query works whether the
-/// user types `@durov`, `durov`, or pastes a link.
+/// Strips a leading `@` and a Telegram link's address so the query works
+/// whether the user types `@durov`, `durov`, or pastes a link — any of
+/// Telegram's link hosts, any letter case, with a trailing slash, a message
+/// number or a `?start=` after the name. Text that is not such a link is
+/// left alone, `/` and all. An empty result means there is nothing to look
+/// up, and the callers ask for nothing.
 pub fn normalize_query(query: &str) -> String {
     let query = query.trim();
-    for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-        if let Some(rest) = query.strip_prefix(prefix) {
-            return rest.trim().to_owned();
-        }
-    }
-    query.to_owned()
+    let address = ["https://", "http://"]
+        .into_iter()
+        .find_map(|scheme| strip_prefix_ignore_ascii_case(query, scheme))
+        .unwrap_or(query);
+    let rest_of_link = [
+        "www.t.me/",
+        "t.me/",
+        "www.telegram.me/",
+        "telegram.me/",
+        "telegram.dog/",
+    ]
+    .into_iter()
+    .find_map(|host| strip_prefix_ignore_ascii_case(address, host));
+    let name = match rest_of_link {
+        // The username is the first path segment; what follows it names a
+        // message, a parameter or nothing at all.
+        Some(path) => path.split(['/', '?', '#']).next().unwrap_or_default(),
+        None => query,
+    };
+    name.trim().trim_start_matches('@').trim().to_owned()
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 #[cfg(test)]
@@ -150,12 +165,12 @@ mod tests {
             local: vec![chat(1, "Alice")],
             ..Default::default()
         };
-        let rows = build_rows(&results);
+        let rows = build_rows(results);
         assert_eq!(rows[0], SearchRow::Header(SearchSection::Chats));
         assert_eq!(rows.len(), 2);
         assert!(!rows.contains(&SearchRow::Header(SearchSection::Global)));
 
-        assert!(build_rows(&RawResults::default()).is_empty());
+        assert!(build_rows(RawResults::default()).is_empty());
     }
 
     #[test]
@@ -165,7 +180,7 @@ mod tests {
             on_server: vec![chat(1, "Alice"), chat(2, "Alice Cooper")],
             public: vec![chat(1, "Alice"), chat(3, "@alice_news")],
         };
-        let rows = build_rows(&results);
+        let rows = build_rows(results);
         assert_eq!(result_count(&rows), 3);
         assert_eq!(
             rows,
@@ -185,7 +200,7 @@ mod tests {
             public: vec![chat(9, "Durov")],
             ..Default::default()
         };
-        let rows = build_rows(&results);
+        let rows = build_rows(results);
         assert_eq!(rows[0], SearchRow::Header(SearchSection::Global));
         assert_eq!(result_count(&rows), 1);
     }
@@ -197,5 +212,30 @@ mod tests {
         assert_eq!(normalize_query("t.me/durov"), "durov");
         assert_eq!(normalize_query("durov"), "durov");
         assert_eq!(normalize_query("hello world"), "hello world");
+    }
+
+    /// The link forms people actually paste, each down to the username.
+    #[test]
+    fn every_common_link_form_reduces_to_the_username() {
+        for link in [
+            "https://t.me/durov/",
+            "https://t.me/durov/123",
+            "https://t.me/durov?start=x",
+            "t.me/@durov",
+            "HTTPS://T.ME/durov",
+            "https://www.t.me/durov",
+            "telegram.me/durov",
+            "http://telegram.dog/durov#top",
+        ] {
+            assert_eq!(normalize_query(link), "durov", "{link}");
+        }
+        // Text that is not a Telegram link is left as it was.
+        assert_eq!(normalize_query("AC/DC"), "AC/DC");
+        assert_eq!(
+            normalize_query("https://example.com/a"),
+            "https://example.com/a"
+        );
+        // A lone `@` leaves nothing to search for.
+        assert_eq!(normalize_query(" @ "), "");
     }
 }

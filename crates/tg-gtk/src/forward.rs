@@ -228,7 +228,7 @@ fn schedule_query(picker: &Rc<Picker>, query: String) {
                     if picker.generation.get() != generation {
                         return;
                     }
-                    render(&picker, &build_rows(&results));
+                    render(&picker, &build_rows(results));
                 }
             ));
         },

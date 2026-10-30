@@ -189,7 +189,7 @@ fn run_query(inner: &Rc<Inner>, query: String) {
             if inner.generation.get() != generation {
                 return;
             }
-            let rows = build_rows(&results);
+            let rows = build_rows(results);
             let count = result_count(&rows);
             render(&inner, &rows);
             inner

@@ -3615,16 +3615,22 @@ mod tests {
     /// minute. Checked against the key table itself, not against a copy.
     #[test]
     fn the_player_button_names_the_speed_keys_the_window_really_binds() {
-        use tg_core::playback::{playback_command, PlaybackCommand, PlaybackKey};
+        use tg_core::playback::{
+            playback_command, PlaybackCommand, PlaybackKey, PlaybackModifiers,
+        };
         let with_speed = player_button_description(true);
         assert!(with_speed.contains("Control and Shift with Left and Right change the speed"));
         assert!(!with_speed.contains("  "));
         assert_eq!(
-            playback_command(PlaybackKey::Right, true, true, true),
+            playback_command(PlaybackKey::Right, PlaybackModifiers::new(true, true), true),
             Some(PlaybackCommand::Speed(true))
         );
         assert!(matches!(
-            playback_command(PlaybackKey::Right, false, true, true),
+            playback_command(
+                PlaybackKey::Right,
+                PlaybackModifiers::new(false, true),
+                true
+            ),
             Some(PlaybackCommand::Seek(_))
         ));
         assert!(!player_button_description(false).contains("speed"));

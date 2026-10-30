@@ -2,8 +2,8 @@
 //!
 //! The only place in the workspace that calls libc. `localtime_r` is the
 //! canonical answer to "what day/hour is this timestamp here" without taking
-//! a chrono dependency, and confining the single `unsafe` block to this
-//! module keeps the history window and the whole summary layer in safe Rust.
+//! a chrono dependency, and confining the `unsafe` code to this module keeps
+//! the history window and the whole summary layer in safe Rust.
 
 /// A unix timestamp broken down in the local time zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,29 +23,48 @@ pub struct LocalTime {
 /// Breaks a unix timestamp down locally, or `None` when the C library cannot
 /// (an out-of-range timestamp, a broken `TZ`).
 pub fn local_time(unix: i64) -> Option<LocalTime> {
-    let t = unix as libc::time_t;
-    // SAFETY: `localtime_r` writes only into `tm`, which is a valid,
-    // fully-initialized `libc::tm` for the duration of the call, and reads
-    // `t` by pointer for the same duration. The reentrant form touches no
-    // shared buffer, so this is sound from any thread.
+    // Checked, not cast: where `time_t` is 32 bits a cast would wrap an
+    // out-of-range timestamp into a different, plausible instant. Widening
+    // first keeps the conversion fallible whatever width `time_t` has.
+    let t = libc::time_t::try_from(i128::from(unix)).ok()?;
+    // SAFETY: `libc::tm` is plain old data — integers, and on glibc a
+    // `tm_zone` pointer, for which null is a valid value — so the all-zero
+    // bit pattern is a valid `tm`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers come from live locals that outlive the call;
+    // `localtime_r` reads `t` and writes only into `tm`. The reentrant form
+    // uses no shared result buffer, but it does read the process's time zone
+    // state (and, the first time, `TZ` from the environment), which
+    // `setenv` or `tzset` on another thread would race. This process never
+    // sets `TZ` and changes its environment only before any thread exists
+    // (`tg-gtk`'s `choose_language`).
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return None;
     }
+    // A `c_long`: 32 bits on 32-bit targets, where this widens it, and never
+    // more than 64, so the conversion is lossless everywhere.
+    let utc_offset: libc::c_long = tm.tm_gmtoff;
     Some(LocalTime {
         year: 1900 + i64::from(tm.tm_year),
         month: tm.tm_mon.clamp(0, 11) as u32 + 1,
         day: i64::from(tm.tm_mday),
         hour: i64::from(tm.tm_hour),
         minute: i64::from(tm.tm_min),
-        utc_offset_secs: tm.tm_gmtoff,
+        utc_offset_secs: utc_offset as i64,
     })
 }
 
-/// Local calendar day for a unix timestamp, as a day ordinal.
+/// The local UTC offset at `unix`, falling back to UTC when the C library
+/// cannot say. A day ordinal is still needed to place a date separator, and
+/// UTC's is at most a day off; there is nothing better to fall back on.
+fn offset_or_utc(unix: i64) -> i64 {
+    local_time(unix).map_or(0, |local| local.utc_offset_secs)
+}
+
+/// Local calendar day for a unix timestamp, as a day ordinal. In UTC when the
+/// local time zone cannot answer (see [`local_time`]).
 pub fn local_day(unix: i64) -> i64 {
-    let offset = local_time(unix).map_or(0, |local| local.utc_offset_secs);
-    (unix + offset).div_euclid(86400)
+    unix.saturating_add(offset_or_utc(unix)).div_euclid(86400)
 }
 
 /// The local noon of a day ordinal, the safe instant to name a calendar date
@@ -53,21 +72,27 @@ pub fn local_day(unix: i64) -> i64 {
 ///
 /// UTC noon of the ordinal, moved back by the local offset there. Without
 /// that, from UTC+12 eastwards UTC noon is already the next local day, and
-/// every date named from an ordinal came out a day late.
+/// every date named from an ordinal came out a day late. In UTC when the
+/// local time zone cannot answer, like [`local_day`].
 pub fn midday_of(day: i64) -> i64 {
-    let utc_noon = day * 86400 + 12 * 3600;
-    let offset = local_time(utc_noon).map_or(0, |local| local.utc_offset_secs);
-    utc_noon - offset
+    let utc_noon = day.saturating_mul(86400).saturating_add(12 * 3600);
+    utc_noon.saturating_sub(offset_or_utc(utc_noon))
 }
 
 /// Now, as unix seconds. Seven surfaces render a relative time and none of
 /// them may read the clock differently: `tg-summary` takes the instant as an
 /// argument precisely so there is one place that answers "what time is it".
+///
+/// A clock set before 1970 reads as the negative instant it is, not as the
+/// epoch itself: every relative time would otherwise be measured from a
+/// moment the clock never showed.
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    let seconds =
+        |duration: std::time::Duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => seconds(since),
+        Err(before) => -seconds(before.duration()),
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +111,18 @@ mod tests {
         assert_eq!(local_day(midday_of(day)), day);
         assert!((1..=12).contains(&noon.month));
         assert!((1..=31).contains(&noon.day));
+    }
+
+    /// Public, and fed timestamps from the network: an extreme one must give
+    /// an answer, not overflow.
+    #[test]
+    fn extreme_inputs_saturate_rather_than_overflow() {
+        for unix in [i64::MIN, i64::MAX] {
+            let _ = local_day(unix);
+            let _ = local_time(unix);
+        }
+        for day in [i64::MIN, i64::MAX] {
+            let _ = midday_of(day);
+        }
     }
 }

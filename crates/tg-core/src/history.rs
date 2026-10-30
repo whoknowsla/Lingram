@@ -9,6 +9,11 @@
 //! - `is_first`/`is_last` attach flags follow the 900-second same-sender rule;
 //! - at most one `UnreadDivider`, never trailing;
 //! - at most `MAX_WINDOW` messages; trimming clears the far-end "loaded" flag.
+//!
+//! Id order is TDLib's own history order, messages still being sent
+//! included: a yet-unsent message's id is TDLib's next one after the newest
+//! server message it knows (`MessagesManager::get_next_message_id`), which
+//! sorts after that message and before the next one the server assigns.
 
 use crate::types::{Message, MessageId, SendingState};
 
@@ -62,13 +67,20 @@ pub enum LoadDirection {
 }
 
 /// Result of a structural mutation, for the view layer's anchoring logic.
+///
+/// The counts are rows, separators included, measured from the message that
+/// was at that edge before the load: a load that reaches the window cap also
+/// trims the opposite end, and the net change in length would hide the rows
+/// it added.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowDelta {
-    /// Rows inserted at the front (view must re-anchor).
+    /// How many more rows now stand in front of the message that used to be
+    /// first (view must re-anchor).
     pub prepended: usize,
-    /// Rows appended at the back.
+    /// How many more rows now follow the message that used to be last.
     pub appended: usize,
     /// True when rows anywhere were removed/replaced — view rebuild region.
+    /// A trim at the far end is one of those.
     pub structural: bool,
 }
 
@@ -183,11 +195,13 @@ impl HistoryWindow {
         self.normalize();
     }
 
-    /// Merges an older slice (any order) before the current window.
-    /// Returns the number of message rows actually inserted after dedup.
+    /// Merges an older slice (any order) before the current window. The
+    /// delta's `prepended` counts rows (see [`WindowDelta`]); a slice that
+    /// adds no message is [`WindowDelta::UNCHANGED`].
     pub fn prepend_older(&mut self, messages: Vec<Message>, end_reached: bool) -> WindowDelta {
-        let before = self.rows.len();
-        let boundary = self.first_message_id().unwrap_or(MessageId::MAX);
+        let anchor = self.first_message_id();
+        let rows_in_front = anchor.and_then(|id| self.index_of(id));
+        let boundary = anchor.unwrap_or(MessageId::MAX);
         let mut fresh: Vec<Message> = messages
             .into_iter()
             .filter(|m| m.id < boundary && !self.contains(m.id))
@@ -206,7 +220,13 @@ impl HistoryWindow {
         self.rows.splice(0..0, entries);
         self.trim(LoadDirection::Older);
         self.normalize();
-        let prepended = self.rows.len().saturating_sub(before);
+        // Measured at the old first message, which the trim at the newest
+        // end leaves where it is. Only a slice bigger than the whole window
+        // could trim it away, and then every row is new.
+        let prepended = match (anchor.and_then(|id| self.index_of(id)), rows_in_front) {
+            (Some(now), Some(before)) => now.saturating_sub(before),
+            _ => self.rows.len(),
+        };
         WindowDelta {
             prepended,
             appended: 0,
@@ -214,9 +234,17 @@ impl HistoryWindow {
         }
     }
 
-    /// Merges a newer slice after the current window.
+    /// Merges a newer slice after the current window. The delta's
+    /// `appended` counts rows (see [`WindowDelta`]).
     pub fn append_newer(&mut self, messages: Vec<Message>, end_reached: bool) -> WindowDelta {
-        let boundary = self.last_message_id().unwrap_or(0);
+        let anchor = self.last_message_id();
+        let rows_behind = |window: &HistoryWindow| {
+            anchor
+                .and_then(|id| window.index_of(id))
+                .map(|at| window.rows.len() - 1 - at)
+        };
+        let rows_behind_before = rows_behind(self);
+        let boundary = anchor.unwrap_or(0);
         let mut fresh: Vec<Message> = messages
             .into_iter()
             .filter(|m| m.id > boundary && !self.contains(m.id))
@@ -231,15 +259,20 @@ impl HistoryWindow {
             self.normalize();
             return WindowDelta::UNCHANGED;
         }
-        let before = self.rows.len();
         for m in fresh {
             self.rows.push(fresh_row(m));
         }
         self.trim(LoadDirection::Newer);
         self.normalize();
+        // Measured behind the old last message, which the trim at the oldest
+        // end does not move relative to the back.
+        let appended = match (rows_behind(self), rows_behind_before) {
+            (Some(now), Some(before)) => now.saturating_sub(before),
+            _ => self.rows.len(),
+        };
         WindowDelta {
             prepended: 0,
-            appended: self.rows.len().saturating_sub(before),
+            appended,
             structural: true,
         }
     }
@@ -273,24 +306,21 @@ impl HistoryWindow {
         true
     }
 
-    /// Server-confirmed deletion. Returns indices that were removed
-    /// (pre-removal positions of the message rows).
-    pub fn remove_messages(&mut self, ids: &[MessageId]) -> Vec<usize> {
-        let mut removed: Vec<usize> = Vec::new();
-        let mut index = 0;
-        self.rows.retain(|r| {
-            let doomed = r.message_id().is_some_and(|id| ids.contains(&id));
-            if doomed {
-                removed.push(index);
-            }
-            index += 1;
-            !doomed
-        });
-        if removed.is_empty() {
-            return removed;
+    /// Server-confirmed deletion. Returns whether any row went.
+    ///
+    /// Removing a message can take its date separator and the unread divider
+    /// with it, so no list of positions describes the new layout: a caller
+    /// that sees `true` re-reads [`rows`](Self::rows), as after any
+    /// structural change.
+    pub fn remove_messages(&mut self, ids: &[MessageId]) -> bool {
+        let before = self.rows.len();
+        self.rows
+            .retain(|r| !r.message_id().is_some_and(|id| ids.contains(&id)));
+        if self.rows.len() == before {
+            return false;
         }
         self.normalize();
-        removed
+        true
     }
 
     /// Replaces a provisional message id after send success/failure.
@@ -306,6 +336,11 @@ impl HistoryWindow {
     }
 
     /// Applies edited content/metadata in place.
+    ///
+    /// The grouping is recomputed, because a content change can change what
+    /// it depends on: a self-destructing photo that expires becomes
+    /// `messageExpiredPhoto`, a service message, which no longer attaches to
+    /// its neighbours.
     pub fn update_message(&mut self, message: Message) -> bool {
         let Some(at) = self.index_of(message.id) else {
             return false;
@@ -313,6 +348,7 @@ impl HistoryWindow {
         if let Row::Message(entry) = &mut self.rows[at] {
             entry.message = message;
         }
+        self.normalize();
         true
     }
 
@@ -594,11 +630,35 @@ mod tests {
         let older: Vec<Message> = (900..950)
             .map(|i| msg(i, noon(3) + i - 500, 5, false))
             .collect();
-        w.prepend_older(older, false);
+        let delta = w.prepend_older(older, false);
         assert_eq!(w.message_count(), 200);
         // Newest end trimmed → flag cleared.
         assert!(!w.newest_loaded);
         assert_eq!(w.first_message_id(), Some(900));
+        // Fifty rows went in front even though the length did not change.
+        assert_eq!(delta.prepended, 50);
+        assert!(delta.structural);
+    }
+
+    #[test]
+    fn a_capped_newer_page_still_reports_what_it_appended() {
+        let mut w = HistoryWindow::new();
+        let initial: Vec<Message> = (1000..1200)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        w.reset_initial(initial, 0, true, false);
+        let newer: Vec<Message> = (1200..1250)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        let delta = w.append_newer(newer, false);
+        assert_eq!(w.message_count(), 200);
+        assert!(!w.oldest_loaded);
+        assert_eq!(delta.appended, 50);
+
+        // Into an empty window, everything is new.
+        let mut empty = HistoryWindow::new();
+        let delta = empty.append_newer(vec![msg(1, noon(1), 5, false)], true);
+        assert_eq!(delta.appended, empty.rows().len());
     }
 
     #[test]
@@ -613,21 +673,75 @@ mod tests {
         assert!(!w.push_live(msg(20, noon(1) + 5, 5, false)));
     }
 
-    #[test]
-    fn replace_provisional_id() {
-        let mut w = HistoryWindow::new();
-        w.reset_initial(vec![msg(10, noon(1), 5, false)], 0, true, true);
-        let mut pending = msg(9007199254740000, noon(1) + 5, 9, true);
-        pending.sending_state = SendingState::Pending;
-        w.push_live(pending);
-        let confirmed = msg(11, noon(1) + 5, 9, true);
-        assert!(w.replace_message(9007199254740000, confirmed));
-        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
-        assert_eq!(ids, vec![10, 11]);
+    /// TDLib's ids: a server message's is its server id shifted past the
+    /// type bits, and a yet-unsent one is the next free id after the newest
+    /// server message TDLib knows (`MessageId::get_next_message_id`).
+    fn server(id: MessageId) -> MessageId {
+        id << 20
     }
 
     #[test]
-    fn remove_reports_indices_and_merges_separators() {
+    fn replace_provisional_id() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(server(10), noon(1), 5, false)], 0, true, true);
+        let mut pending = msg(server(10) + 1, noon(1) + 5, 9, true);
+        pending.sending_state = SendingState::Pending;
+        w.push_live(pending);
+        let confirmed = msg(server(11), noon(1) + 5, 9, true);
+        assert!(w.replace_message(server(10) + 1, confirmed));
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, vec![server(10), server(11)]);
+    }
+
+    /// A message still being sent sorts where TDLib sorts it — after what it
+    /// was sent under, before anything the server numbers later — so it
+    /// neither hides newer server messages nor takes their place.
+    #[test]
+    fn a_pending_message_at_the_tail_hides_nothing_newer() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(server(10), noon(1), 5, false)], 0, true, true);
+        let mut pending = msg(server(10) + 1, noon(1) + 5, 9, true);
+        pending.sending_state = SendingState::Pending;
+        assert!(w.push_live(pending));
+        assert!(w.push_live(msg(server(11), noon(1) + 6, 5, false)));
+        let delta = w.append_newer(vec![msg(server(12), noon(1) + 7, 5, false)], true);
+        assert!(delta.structural);
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(
+            ids,
+            vec![server(10), server(10) + 1, server(11), server(12)]
+        );
+    }
+
+    /// An expiring self-destructing photo turns into a service message, which
+    /// no longer belongs to its sender's group.
+    #[test]
+    fn an_update_that_makes_a_service_message_regroups_the_window() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![msg(1, noon(1), 5, false), msg(2, noon(1) + 10, 5, false)],
+            0,
+            true,
+            true,
+        );
+        let flags = |w: &HistoryWindow| -> Vec<(bool, bool)> {
+            w.rows()
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Message(e) => Some((e.is_first, e.is_last)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(flags(&w), vec![(true, false), (false, true)]);
+        let mut expired = msg(2, noon(1) + 10, 5, false);
+        expired.is_service = true;
+        assert!(w.update_message(expired));
+        assert_eq!(flags(&w), vec![(true, true), (true, true)]);
+    }
+
+    #[test]
+    fn remove_reports_a_change_and_merges_separators() {
         let mut w = HistoryWindow::new();
         w.reset_initial(
             vec![
@@ -640,8 +754,8 @@ mod tests {
             true,
         );
         // rows: sep, m1, sep, m2, m3
-        let removed = w.remove_messages(&[2, 3]);
-        assert_eq!(removed.len(), 2);
+        assert!(w.remove_messages(&[2, 3]));
+        assert!(!w.remove_messages(&[2, 3]), "nothing left to remove");
         // Day-2 separator must be gone.
         let seps = w
             .rows()

@@ -26,7 +26,9 @@ use gstreamer as gst;
 use gtk::gio;
 use gtk::prelude::*;
 use tg_core::events::{EventFilter, SemanticEvent};
-use tg_core::playback::{playback_command, step_volume, PlaybackCommand, PlaybackKey};
+use tg_core::playback::{
+    playback_command, step_volume, PlaybackCommand, PlaybackKey, PlaybackModifiers,
+};
 use tg_core::settings::{nearest_playback_speed, step_playback_speed, PLAYBACK_SPEEDS};
 use tg_core::types::{ChatPhoto, FileId, FileRef, MediaKind, Message};
 use tg_core::Session;
@@ -1327,7 +1329,7 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
             // No speed control in the video window, so Control+Shift is not
             // ours and must reach whatever else wants it.
             let Some(command) = playback_key(key)
-                .and_then(|key| playback_command(key, ctrl(state), shift(state), false))
+                .and_then(|key| playback_command(key, playback_modifiers(state), false))
             else {
                 return glib::Propagation::Proceed;
             };
@@ -1764,7 +1766,7 @@ fn present_audio(
                 return glib::Propagation::Proceed;
             }
             let Some(command) = playback_key(key)
-                .and_then(|key| playback_command(key, ctrl(state), shift(state), true))
+                .and_then(|key| playback_command(key, playback_modifiers(state), true))
             else {
                 return glib::Propagation::Proceed;
             };
@@ -1817,12 +1819,21 @@ fn present_audio(
     play.grab_focus();
 }
 
-fn ctrl(state: gtk::gdk::ModifierType) -> bool {
-    state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-}
-
-fn shift(state: gtk::gdk::ModifierType) -> bool {
-    state.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+/// The modifiers a player window decides on. Alt, Super, Hyper and Meta are
+/// reported as held so the key goes past the window untouched; Caps Lock and
+/// the pointer buttons are not modifiers of a key press here.
+fn playback_modifiers(state: gtk::gdk::ModifierType) -> PlaybackModifiers {
+    use gtk::gdk::ModifierType;
+    PlaybackModifiers {
+        ctrl: state.contains(ModifierType::CONTROL_MASK),
+        shift: state.contains(ModifierType::SHIFT_MASK),
+        other: state.intersects(
+            ModifierType::ALT_MASK
+                | ModifierType::SUPER_MASK
+                | ModifierType::HYPER_MASK
+                | ModifierType::META_MASK,
+        ),
+    }
 }
 
 /// The keys the player windows bind, keypad variants folded onto the same

@@ -104,6 +104,7 @@ impl Session {
                     for user in self.fetch_users(bot_ids, "guest bot").await {
                         let candidate = MentionCandidate::from(&user);
                         if candidate.is_bot
+                            && candidate.can_be_mentioned()
                             && candidate.matches_query(query)
                             && seen.insert(candidate.user_id)
                         {
@@ -146,11 +147,14 @@ impl Session {
                     }
                     member_ids.push(user_id);
                 }
+                // Nobody without a name or a username to write the mention
+                // with (a deleted account): a row accepting would refuse.
                 users.extend(
                     self.fetch_users(member_ids, "mentionable member")
                         .await
                         .iter()
-                        .map(MentionCandidate::from),
+                        .map(MentionCandidate::from)
+                        .filter(MentionCandidate::can_be_mentioned),
                 );
             }
         }
