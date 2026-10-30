@@ -725,10 +725,13 @@ impl Shell {
             return true;
         }
         // In split view the chat being read is in its own window, and the
-        // shell window is not the active one while the user types there.
+        // shell window is not the active one while the user types there. A
+        // hidden window can keep `is_active` until its focus-out arrives, so
+        // each is asked whether the user is in it.
         self.showing.get() == Some(account_id)
             && self.view(account_id).is_some_and(|view| {
-                (self.window.is_active() || view.conversation_window.is_active())
+                (focus::user_is_in(self.window.upcast_ref())
+                    || focus::user_is_in(view.conversation_window.upcast_ref()))
                     && view.chat_view.current_chat_id() == item.chat_id
             })
     }
