@@ -1,6 +1,7 @@
 //! Privacy and security: who can see what, per-person exceptions, two-step
 //! verification, blocked people.
 
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -132,12 +133,18 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     // -- Blocked people ----------------------------------------------------
     let blocked_header = super::action_row(&t!("settings-privacy-blocked"), &t!("common-reading"));
     row.add_row(&blocked_header);
-    let blocked_rows = Rc::new(DynamicRows::default());
-    let blocked_reads = Generation::default();
+    let blocked = Rc::new(Blocked {
+        ctx: Rc::clone(ctx),
+        category: category.clone(),
+        header: blocked_header,
+        rows: DynamicRows::default(),
+        reads: Generation::default(),
+        more: RefCell::new(None),
+        drawing_more: Cell::new(false),
+    });
 
     let reload = {
         let ctx = Rc::clone(ctx);
-        let category = category.clone();
         let password_row = password_row.clone();
         move || {
             for rule in &rules {
@@ -150,42 +157,21 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
             read_password_state(&ctx, &password_row);
 
-            let stamp = blocked_reads.advance();
-            let ctx = Rc::clone(&ctx);
-            let category = category.clone();
-            let blocked_rows = Rc::clone(&blocked_rows);
-            let blocked_header = blocked_header.clone();
-            let blocked_reads = blocked_reads.clone();
+            let stamp = blocked.reads.advance();
+            let blocked = Rc::clone(&blocked);
             glib::spawn_future_local(async move {
-                let senders = match ctx.session.blocked_senders().await {
+                let senders = match blocked.ctx.session.blocked_senders().await {
                     Ok(senders) => senders,
                     Err(error) => {
-                        if blocked_reads.is_current(stamp) {
-                            blocked_header.set_subtitle(&read_failed("blocked senders", &error));
+                        if blocked.reads.is_current(stamp) {
+                            blocked
+                                .header
+                                .set_subtitle(&read_failed("blocked senders", &error));
                         }
                         return;
                     }
                 };
-                // Every row built — names may take a round trip each — before
-                // any is drawn, and drawn only by the newest read: clearing
-                // first and adding between awaits let two overlapping reads
-                // both clear and then both add.
-                let mut entries = Vec::with_capacity(senders.len());
-                for sender in &senders {
-                    entries.push(blocked_row(&ctx, &category, &blocked_header, sender).await);
-                }
-                let Some(row) = category
-                    .upgrade()
-                    .filter(|_| blocked_reads.is_current(stamp))
-                else {
-                    return;
-                };
-                blocked_rows.clear(&row);
-                blocked_header
-                    .set_subtitle(&t!("settings-privacy-blocked-count", count = senders.len()));
-                for entry in &entries {
-                    blocked_rows.add(&row, entry);
-                }
+                Blocked::show_page(&blocked, Rc::new(senders), 0, stamp).await;
             });
         }
     };
@@ -395,6 +381,94 @@ fn read_password_state(ctx: &Rc<Ctx>, password_row: &adw::ActionRow) {
             Err(error) => read_failed("password state", &error),
         });
     });
+}
+
+/// Blocked senders drawn at a time. The whole list is read, so the count is
+/// right and every entry reachable, but a row for each — its name possibly a
+/// round trip — built on every visit to Privacy and every unblock ran to
+/// thousands of rows on the main thread.
+const BLOCKED_PAGE: usize = 100;
+
+/// The blocked-people section: its header, the rows drawn under it, and
+/// which read may draw them.
+struct Blocked {
+    ctx: Rc<Ctx>,
+    category: WeakCategory,
+    header: adw::ActionRow,
+    rows: DynamicRows,
+    /// Advanced by every read, so only the newest draws.
+    reads: Generation,
+    /// The "Show more" row, while senders are left undrawn.
+    more: RefCell<Option<adw::ActionRow>>,
+    /// A page is being built for "Show more": a second activation meanwhile
+    /// would draw the same page twice.
+    drawing_more: Cell<bool>,
+}
+
+impl Blocked {
+    /// Draws `senders` from `start` on, a page of them, then a "Show more"
+    /// row while any are left, and returns the first row drawn. A page from
+    /// the start replaces whatever an older read drew.
+    ///
+    /// Every row of the page is built — names may take a round trip each —
+    /// before any is drawn, and drawn only by the newest read: clearing first
+    /// and adding between awaits let two overlapping reads both clear and
+    /// then both add.
+    async fn show_page(
+        blocked: &Rc<Blocked>,
+        senders: Rc<Vec<BlockedSender>>,
+        start: usize,
+        stamp: u64,
+    ) -> Option<adw::ActionRow> {
+        let end = (start + BLOCKED_PAGE).min(senders.len());
+        let mut entries = Vec::with_capacity(end.saturating_sub(start));
+        for sender in senders.get(start..end).unwrap_or_default() {
+            entries
+                .push(blocked_row(&blocked.ctx, &blocked.category, &blocked.header, sender).await);
+        }
+        let row = blocked
+            .category
+            .upgrade()
+            .filter(|_| blocked.reads.is_current(stamp))?;
+        let more = blocked.more.borrow_mut().take();
+        if start == 0 {
+            blocked.rows.clear(&row);
+            blocked
+                .header
+                .set_subtitle(&t!("settings-privacy-blocked-count", count = senders.len()));
+        } else if let Some(more) = more {
+            blocked.rows.remove(&row, &more);
+        }
+        for entry in &entries {
+            blocked.rows.add(&row, entry);
+        }
+        let left = senders.len() - end;
+        if left > 0 {
+            let more = super::action_row(&t!("settings-pick-more", count = left), "");
+            more.set_activatable(true);
+            let weak = Rc::downgrade(blocked);
+            more.connect_activated(move |_| {
+                let Some(blocked) = weak.upgrade() else {
+                    return;
+                };
+                if blocked.drawing_more.replace(true) {
+                    return;
+                }
+                let senders = Rc::clone(&senders);
+                glib::spawn_future_local(async move {
+                    let first = Blocked::show_page(&blocked, senders, end, stamp).await;
+                    blocked.drawing_more.set(false);
+                    // Reading goes on where "Show more" was.
+                    if let Some(first) = first {
+                        first.grab_focus();
+                    }
+                });
+            });
+            blocked.rows.add(&row, &more);
+            *blocked.more.borrow_mut() = Some(more);
+        }
+        entries.into_iter().next()
+    }
 }
 
 async fn blocked_row(

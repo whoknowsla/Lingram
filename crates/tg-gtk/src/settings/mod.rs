@@ -777,6 +777,13 @@ impl DynamicRows {
         category.add_row(row);
         self.rows.borrow_mut().push(row.clone().upcast());
     }
+
+    /// Takes one row out, leaving the rest.
+    pub fn remove(&self, category: &Category, row: &impl IsA<gtk::Widget>) {
+        let row = row.upcast_ref::<gtk::Widget>();
+        self.rows.borrow_mut().retain(|drawn| drawn != row);
+        category.remove_row(row);
+    }
 }
 
 /// Runs a settings write, announcing the outcome either way. A silent failure
