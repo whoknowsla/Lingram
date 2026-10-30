@@ -10,7 +10,8 @@ pub struct SendFailure {
     pub sent_parts: usize,
     /// How many parts the message was split into.
     pub parts: usize,
-    /// What did not go, entities included.
+    /// What did not go, as the message box should hold it again: markdown
+    /// in the text, named mentions as entities.
     pub unsent: FormattedText,
 }
 
@@ -43,7 +44,9 @@ impl Session {
     /// [`SendFailure::unsent`] is what did not go, and only that is worth
     /// putting back in the message box — resending the whole text would
     /// repeat what was delivered. When nothing went, it is `text` exactly as
-    /// composed, markdown and all.
+    /// composed, markdown and all; otherwise it is the rest written back as
+    /// markdown, so sending it again formats it as the first attempt would
+    /// have — the message box keeps only named mentions as entities.
     pub async fn send_formatted_text(
         &self,
         chat_id: ChatId,
@@ -54,14 +57,12 @@ impl Session {
         self.send_text_parts(chat_id, topic, reply_to, &parse_markdown(text))
             .await
             .map_err(|failure| {
-                if failure.sent_parts == 0 {
-                    SendFailure {
-                        unsent: text.clone(),
-                        ..failure
-                    }
+                let unsent = if failure.sent_parts == 0 {
+                    text.clone()
                 } else {
-                    failure
-                }
+                    markdown_text(&failure.unsent)
+                };
+                SendFailure { unsent, ..failure }
             })
     }
 

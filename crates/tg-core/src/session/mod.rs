@@ -980,6 +980,22 @@ fn parse_markdown(text: &FormattedText) -> FormattedText {
     }
 }
 
+/// The inverse of [`parse_markdown`], through TDLib `getMarkdownText`: the
+/// markers are written back into the text, and only what Markdown cannot say
+/// stays an entity (a named mention). TDLib checks the result parses back to
+/// `text` and otherwise returns `text` unchanged, so literal markers inside
+/// code are never turned into formatting by a second parse.
+fn markdown_text(text: &FormattedText) -> FormattedText {
+    let request = json!({
+        "@type": "getMarkdownText",
+        "text": text.to_json(),
+    });
+    match td_client::execute(&request) {
+        Ok(v) => FormattedText::parse(&v),
+        Err(_) => text.clone(),
+    }
+}
+
 impl Store {
     /// The one read-side flag write outside the reducer: `have_full` is
     /// monotonic metadata set from the `loadChats` 404 response, which only
@@ -1318,6 +1334,63 @@ mod tests {
                     && entity["type"]["user_id"] == 42
             })
         }));
+    }
+
+    /// What a partial send puts back must send as the rest of the first
+    /// attempt would have: same text, same formatting, wherever the cut fell.
+    #[test]
+    fn an_unsent_rest_goes_back_as_markdown_that_parses_the_same() {
+        fn spans(text: &FormattedText) -> Vec<(i64, i64, String)> {
+            let mut spans: Vec<_> = text
+                .entities
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| {
+                    (
+                        e["offset"].as_i64().unwrap_or(-1),
+                        e["length"].as_i64().unwrap_or(-1),
+                        e["type"].to_string(),
+                    )
+                })
+                .collect();
+            spans.sort();
+            spans
+        }
+        let composed = FormattedText {
+            text: "Alice: **bold words** then `a**b` and ||hidden|| [site](https://example.com) ~~gone~~ __end__"
+                .into(),
+            entities: json!([{
+                "@type": "textEntity",
+                "offset": 0,
+                "length": 5,
+                "type": {"@type": "textEntityTypeMentionName", "user_id": 42},
+            }]),
+        };
+        let parsed = parse_markdown(&composed);
+        assert!(spans(&parsed).len() > 5, "the fixture parsed: {parsed:?}");
+        let units = parsed.text.encode_utf16().count();
+        for cut in 0..units {
+            let unsent = crate::composer::formatted_text_from(&parsed, cut);
+            let restored = markdown_text(&unsent);
+            // The message box keeps named mentions and nothing else.
+            let in_box = FormattedText {
+                text: restored.text.clone(),
+                entities: Value::Array(
+                    restored
+                        .entities
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| e["type"]["@type"] == "textEntityTypeMentionName")
+                        .cloned()
+                        .collect(),
+                ),
+            };
+            let resent = parse_markdown(&in_box);
+            assert_eq!(resent.text, unsent.text, "cut at {cut}: {restored:?}");
+            assert_eq!(spans(&resent), spans(&unsent), "cut at {cut}: {restored:?}");
+        }
     }
 
     #[test]
