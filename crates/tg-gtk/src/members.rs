@@ -70,6 +70,8 @@ struct Controller {
     /// itself, a reload after an editor removes every row — and focus left on
     /// a removed row is focus nowhere.
     resume: RefCell<Option<Resume>>,
+    /// The add-people picker is loading or open (`chat_create::pick_members`).
+    picking: Rc<Cell<bool>>,
     on_open_chat: Rc<dyn Fn(ChatId)>,
 }
 
@@ -220,6 +222,7 @@ pub fn build(
         loading: Cell::new(false),
         pending: Cell::new(false),
         resume: RefCell::new(None),
+        picking: Rc::new(Cell::new(false)),
         on_open_chat,
     });
 
@@ -256,6 +259,10 @@ pub fn build(
             if controller.filter.replace(index) == index {
                 return;
             }
+            // The user is on the chooser, arrowing through lists. A place to
+            // return to that a "Load more" left on the old list would pull
+            // focus off it the moment the new list landed.
+            controller.resume.replace(None);
             reload(&controller);
         });
     }
@@ -361,6 +368,10 @@ fn load(controller: &Rc<Controller>) {
         let page = match result {
             Ok(page) => page,
             Err(error) => {
+                // The place to return to belonged to this load. Kept, it
+                // would move focus when some later, unrelated load landed —
+                // a filter chosen from the drop-down, say.
+                controller.resume.replace(None);
                 tracing::warn!(%error, "loading chat members failed");
                 controller.status.set_label(&t!("members-load-failed"));
                 controller.announcer.announce(
@@ -647,6 +658,7 @@ fn add_members(controller: &Rc<Controller>) {
         &controller.announcer.clone(),
         &controller.window.clone(),
         Vec::new(),
+        &controller.picking.clone(),
         move |user_ids| {
             if user_ids.is_empty() {
                 return;

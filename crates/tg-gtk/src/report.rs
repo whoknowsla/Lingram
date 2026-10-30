@@ -49,6 +49,10 @@ struct Dialog {
     ui: Ui,
     flow: RefCell<ReportFlow>,
     busy: Cell<bool>,
+    /// The window has been closed — by Escape, Cancel, or the walk ending.
+    /// An answer still in flight then reports only what the server did, and
+    /// `on_close` has already run.
+    closed: Cell<bool>,
     /// The comment box, which exists only while the comment page is on
     /// screen — every other page rebuilds the body without one.
     comment_view: RefCell<Option<gtk::TextView>>,
@@ -236,30 +240,46 @@ fn build(
         },
         flow: RefCell::new(flow),
         busy: Cell::new(false),
+        closed: Cell::new(false),
         comment_view: RefCell::new(None),
         send_enabled: Cell::new(false),
         on_messages_required,
         on_close,
     });
 
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    // `Dialog` holds its widgets, so every handler on them holds it weakly;
+    // a strong one would be a cycle that leaked the window, the session and
+    // the caller's callbacks with every report. The one strong reference is
+    // this window's own, below, and it is let go when the window closes.
+    crate::widgets::close_on_click(&cancel, &window);
     back.connect_clicked({
-        let dialog = Rc::clone(&dialog);
-        move |_| go_back(&dialog)
+        let dialog = Rc::downgrade(&dialog);
+        move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                go_back(&dialog);
+            }
+        }
     });
     send.connect_clicked({
-        let dialog = Rc::clone(&dialog);
-        move |_| submit_comment(&dialog)
+        let dialog = Rc::downgrade(&dialog);
+        move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                submit_comment(&dialog);
+            }
+        }
     });
 
     wire_keys(&dialog);
     window.connect_close_request({
-        let dialog = Rc::clone(&dialog);
+        let keeper = RefCell::new(Some(Rc::clone(&dialog)));
         move |_| {
-            (dialog.on_close)();
+            // Taken, so `on_close` runs once however many times the window
+            // is asked to close, and so the dialog can be freed once any
+            // request still in flight has answered.
+            if let Some(dialog) = keeper.borrow_mut().take() {
+                dialog.closed.set(true);
+                (dialog.on_close)();
+            }
             glib::Propagation::Proceed
         }
     });
@@ -278,6 +298,19 @@ fn step(dialog: &Rc<Dialog>) {
     glib::spawn_future_local(async move {
         let answer = dialog.session.report_chat(dialog.chat_id, &request).await;
         dialog.busy.set(false);
+        if dialog.closed.get() {
+            // The user left while this was out. Nothing more is asked and no
+            // selection is started for a report they dismissed — but a
+            // report the server took is said, because it was sent.
+            if let Ok(result) = answer {
+                if dialog.flow.borrow_mut().accept(result) == ReportPrompt::Sent {
+                    dialog
+                        .announcer
+                        .announce(Class::Info, &tg_summary::report_sent());
+                }
+            }
+            return;
+        }
         set_controls_sensitive(&dialog, true);
         match answer {
             Ok(result) => {
@@ -323,8 +356,15 @@ fn render(dialog: &Rc<Dialog>, prompt: &ReportPrompt) {
             match &dialog.on_messages_required {
                 Some(resume) => {
                     let flow = dialog.flow.borrow().clone();
-                    dialog.ui.window.close();
+                    // The conversation takes over before this window closes,
+                    // the order `present` keeps when no window was ever
+                    // built: selection mode places focus, and `on_close` then
+                    // finds it there rather than moving it a second time.
+                    // Hidden first, so what selection mode announces comes
+                    // from a window still on screen, not from this one.
+                    dialog.ui.window.set_visible(false);
                     resume(flow);
+                    dialog.ui.window.close();
                 }
                 None => {
                     // Reached from a chat row or a profile, where there is no
@@ -339,10 +379,12 @@ fn render(dialog: &Rc<Dialog>, prompt: &ReportPrompt) {
             }
         }
         ReportPrompt::Sent => {
+            // Closed before it is said: an announcement made from a window
+            // that is torn down straight after goes with it.
+            dialog.ui.window.close();
             dialog
                 .announcer
                 .announce(Class::Info, &tg_summary::report_sent());
-            dialog.ui.window.close();
         }
     }
 }
@@ -402,9 +444,17 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
     let count = options.len();
     let choices = options.to_vec();
     list.connect_row_activated({
-        let dialog = Rc::clone(dialog);
+        let dialog = Rc::downgrade(dialog);
         move |_, row| {
-            let Some(option) = choices.get(row.index().max(0) as usize) else {
+            let Some(dialog) = dialog.upgrade() else {
+                return;
+            };
+            // A row outside the list answers -1; that is no option at all,
+            // not the first one.
+            let Some(option) = usize::try_from(row.index())
+                .ok()
+                .and_then(|index| choices.get(index))
+            else {
                 return;
             };
             dialog.flow.borrow_mut().choose(option);
@@ -478,8 +528,11 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
     dialog.ui.body.append(&info);
 
     view.buffer().connect_changed({
-        let dialog = Rc::clone(dialog);
+        let dialog = Rc::downgrade(dialog);
         move |buffer| {
+            let Some(dialog) = dialog.upgrade() else {
+                return;
+            };
             let text = buffer_text(buffer);
             let length = text.chars().count();
             let over = length.saturating_sub(MAX_REPORT_TEXT);
@@ -534,24 +587,37 @@ fn wire_keys(dialog: &Rc<Dialog>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let dialog = Rc::clone(dialog);
-        move |_, key, _, state| match key {
-            gtk::gdk::Key::Escape => {
-                dialog.ui.window.close();
-                glib::Propagation::Stop
-            }
-            gtk::gdk::Key::Left if state.contains(gtk::gdk::ModifierType::ALT_MASK) => {
-                if dialog.ui.back.is_visible() {
-                    go_back(&dialog);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
-            }
-            _ => glib::Propagation::Proceed,
+        let dialog = Rc::downgrade(dialog);
+        move |_, key, _, state| {
+            let Some(dialog) = dialog.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            handle_key(&dialog, key, state)
         }
     });
     dialog.ui.window.add_controller(keys);
+}
+
+fn handle_key(
+    dialog: &Rc<Dialog>,
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+) -> glib::Propagation {
+    match key {
+        gtk::gdk::Key::Escape => {
+            dialog.ui.window.close();
+            glib::Propagation::Stop
+        }
+        gtk::gdk::Key::Left if state.contains(gtk::gdk::ModifierType::ALT_MASK) => {
+            if dialog.ui.back.is_visible() {
+                go_back(dialog);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+        _ => glib::Propagation::Proceed,
+    }
 }
 
 /// The page changed under a focus that has not moved yet, so nothing in GTK

@@ -115,6 +115,10 @@ struct Controller {
     /// chat list at once; rendering all of it would put thousands of nodes
     /// in the accessibility tree for a screen reader to walk.
     rendered_cap: Cell<usize>,
+    /// A `loadChats` asked for by scrolling is still out. Scrolling fires on
+    /// every step of the wheel and every frame of an animation; without this
+    /// each one queued another request for the same chats.
+    requesting: Cell<bool>,
     on_populated: RefCell<Option<Rc<dyn Fn()>>>,
     populated: Cell<bool>,
     on_deleted: RefCell<Option<ChatHandler>>,
@@ -172,6 +176,7 @@ pub fn build(
         current_list: Cell::new(ChatListKey::Main),
         order: RefCell::new(Vec::new()),
         rendered_cap: Cell::new(PAGE),
+        requesting: Cell::new(false),
         on_populated: RefCell::new(None),
         populated: Cell::new(false),
         on_deleted: RefCell::new(None),
@@ -181,8 +186,11 @@ pub fn build(
         running_call: Cell::new(None),
     });
 
+    // Weak, here and on the scroller below: the controller owns the list, so
+    // a strong reference from the list's own handlers would be a cycle that
+    // outlives the surface. `ChatList` and the event task hold it.
     list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         controller,
         move |_, row| controller.open(row_chat_id(row))
     ));
@@ -192,7 +200,7 @@ pub fn build(
     // Load more when scrolled near the bottom (Layer B incremental load).
     let vadj = scroller.vadjustment();
     vadj.connect_value_changed(clone!(
-        #[strong]
+        #[weak]
         controller,
         move |adj| {
             if adj.value() + adj.page_size() >= adj.upper() - 200.0 {
@@ -236,14 +244,24 @@ pub fn build(
     }
 }
 
+/// One `loadChats` at a time. The next scroll step after it lands asks again
+/// if the list is still short, and `ensure_chat_list` itself returns at once
+/// when the store already holds `target` chats or the whole list.
 fn request_chats(controller: &Rc<Controller>, target: usize) {
+    if controller.requesting.replace(true) {
+        return;
+    }
     let controller = Rc::clone(controller);
     glib::spawn_future_local(async move {
-        controller
-            .session
-            .ensure_chat_list(controller.current_list.get(), target)
-            .await;
-        // Arrived chats surface as Moved events; nothing else to do here.
+        let list = controller.current_list.get();
+        controller.session.ensure_chat_list(list, target).await;
+        controller.requesting.set(false);
+        // Arrived chats surface as Moved events, which place the ones that
+        // land inside the window. Any that arrived out of order, past a gap
+        // the window had not reached yet, are filled in here.
+        if controller.current_list.get() == list {
+            controller.fill();
+        }
     });
 }
 
@@ -255,8 +273,13 @@ fn row_chat_id(row: &gtk::ListBoxRow) -> ChatId {
 
 fn wire_context_menu(controller: &Rc<Controller>) {
     menu::wire_list_context_menu(&controller.list, {
-        let controller = Rc::clone(controller);
-        move |point| open_context_menu(&controller, point)
+        // Weak for the same reason as the list's other handlers.
+        let controller = Rc::downgrade(controller);
+        move |point| {
+            if let Some(controller) = controller.upgrade() {
+                open_context_menu(&controller, point);
+            }
+        }
     });
 }
 
@@ -691,25 +714,20 @@ impl Controller {
                 return;
             }
             controller.rebuild_from_store();
-            if focus::focus_list(&controller.list) && !controller.order.borrow().is_empty() {
-                controller.announcer.announce(
-                    Class::Info,
-                    &if list == ChatListKey::Archive {
-                        t!("chat-list-archived-label")
-                    } else {
-                        t!("chat-list-label")
-                    },
-                );
-            } else {
-                controller.announcer.announce(
-                    Class::Info,
-                    &if list == ChatListKey::Archive {
-                        t!("chat-list-archived-empty")
-                    } else {
-                        t!("chat-list-empty")
-                    },
-                );
-            }
+            // Which sentence is said depends on the rows alone. Focus can be
+            // refused for reasons of its own — the list hidden behind search
+            // results, the window not active — and a list with chats in it
+            // must never be announced as empty because of that.
+            focus::focus_list(&controller.list);
+            let empty = controller.order.borrow().is_empty();
+            let archive = list == ChatListKey::Archive;
+            let text = match (archive, empty) {
+                (true, true) => t!("chat-list-archived-empty"),
+                (true, false) => t!("chat-list-archived-label"),
+                (false, true) => t!("chat-list-empty"),
+                (false, false) => t!("chat-list-label"),
+            };
+            controller.announcer.announce(Class::Info, &text);
         });
     }
 
@@ -745,30 +763,54 @@ impl Controller {
         }
     }
 
-    /// Materializes the next page of already-known chats (scrolling to the
-    /// bottom), then asks TDLib to extend the list further.
+    /// Opens the window one page past what is drawn (scrolling to the
+    /// bottom) and draws the known chats that fit. Chats TDLib has yet to
+    /// send land in the opened space as they arrive.
+    ///
+    /// Measured from the rows drawn rather than from the cap: after removals
+    /// the window can hold fewer rows than its cap, and growing only from a
+    /// full window left those chats unreachable however far one scrolled.
     fn grow(&self) {
-        let known = self
+        let rendered = self.order.borrow().len();
+        self.rendered_cap
+            .set(self.rendered_cap.get().max(rendered + PAGE));
+        self.fill();
+    }
+
+    /// Draws the store's next chats into the window until it holds
+    /// `rendered_cap` rows or the store has no more.
+    ///
+    /// The rows mirror the store's first chats, so the next one to draw is
+    /// the one at the store position just past them. A chat already drawn is
+    /// skipped rather than drawn twice: during a burst of reorderings the
+    /// store is already final while the rows are still catching up, and that
+    /// chat's own event will put it where it belongs.
+    fn fill(&self) {
+        let cap = self.rendered_cap.get();
+        let rendered = self.order.borrow().len();
+        if rendered >= cap {
+            return;
+        }
+        let ids = self
             .session
             .store
-            .with_chat_list(self.current_list.get(), |idx| idx.len());
-        let rendered = self.order.borrow().len();
-        if rendered >= self.rendered_cap.get() && rendered < known {
-            self.rendered_cap.set(rendered + PAGE);
-            let ids = self
-                .session
-                .store
-                .with_chat_list(self.current_list.get(), |idx| {
-                    idx.range(rendered, self.rendered_cap.get() - rendered)
-                });
-            for id in ids {
-                if let Some(chat) = self.session.store.chat(id) {
-                    let row = self.make_row(&chat);
-                    self.list.append(&row);
-                    self.order.borrow_mut().push(id);
-                }
+            .with_chat_list(self.current_list.get(), |idx| {
+                idx.range(rendered, cap - rendered)
+            });
+        for id in ids {
+            if self.order.borrow().len() >= cap {
+                break;
+            }
+            if self.order.borrow().contains(&id) {
+                continue;
+            }
+            if let Some(chat) = self.session.store.chat(id) {
+                let row = self.make_row(&chat);
+                self.list.append(&row);
+                self.order.borrow_mut().push(id);
             }
         }
+        self.notify_populated();
     }
 
     fn apply(&self, event: SemanticEvent) {
@@ -802,21 +844,38 @@ impl Controller {
     }
 
     fn remove_row(&self, chat_id: ChatId) {
-        let mut order = self.order.borrow_mut();
-        if let Some(index) = order.iter().position(|&id| id == chat_id) {
+        // The mirror is updated and its borrow released before any widget is
+        // touched: removing a row and moving focus both emit GTK signals, and
+        // a handler that reads `order` must not find it borrowed.
+        let index = {
+            let mut order = self.order.borrow_mut();
+            let Some(index) = order.iter().position(|&id| id == chat_id) else {
+                return;
+            };
             order.remove(index);
-            if let Some(row) = self.list.row_at_index(index as i32) {
-                let had_focus = row.has_focus();
-                self.list.remove(&row);
-                if had_focus {
-                    if let Some(next) = self
-                        .list
-                        .row_at_index(index.min(order.len().saturating_sub(1)) as i32)
-                    {
-                        next.grab_focus();
-                    }
-                }
+            index
+        };
+        if let Some(row) = self.list.row_at_index(index as i32) {
+            let had_focus = row.has_focus();
+            self.list.remove(&row);
+            // The window keeps its size: the chat just past it moves up into
+            // the space, as it does in the store.
+            self.fill();
+            if had_focus {
+                self.focus_row_near(index);
             }
+        }
+    }
+
+    /// Focuses the row now at `index`, or the last one when the list ended
+    /// there — where reading continues after the row the user was on went.
+    fn focus_row_near(&self, index: usize) {
+        let count = self.order.borrow().len();
+        if count == 0 {
+            return;
+        }
+        if let Some(row) = self.list.row_at_index(index.min(count - 1) as i32) {
+            row.grab_focus();
         }
     }
 
@@ -855,16 +914,36 @@ impl Controller {
                     .list
                     .selected_row()
                     .is_some_and(|r| r.index() == index as i32);
+                // The rows mirror the store's first chats. A chat whose new
+                // place is past them — or past the cap — has left the window:
+                // parked at the bottom instead, it would stand where another
+                // chat belongs and push every later insert one place off.
+                // The one exception is the row the keyboard is on, which is
+                // never taken from under the user (`trim_to_cap` keeps the
+                // same rule): it stays, as the window's last row.
                 let insert_at = {
                     let mut order = self.order.borrow_mut();
                     order.remove(index);
-                    let at = target.min(order.len());
-                    order.insert(at, chat_id);
+                    let inside = target <= order.len() && target < self.rendered_cap.get();
+                    let at = if inside {
+                        Some(target)
+                    } else if focused {
+                        Some(order.len())
+                    } else {
+                        None
+                    };
+                    if let Some(at) = at {
+                        order.insert(at, chat_id);
+                    }
                     at
                 };
                 if let Some(row) = self.list.row_at_index(index as i32) {
                     self.list.remove(&row);
                 }
+                let Some(insert_at) = insert_at else {
+                    self.fill();
+                    return;
+                };
                 let row = self.make_row(&chat);
                 self.list.insert(&row, insert_at as i32);
                 // Selection/focus follow the chat, not the index

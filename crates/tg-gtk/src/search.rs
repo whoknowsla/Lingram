@@ -84,21 +84,37 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
         on_query_change: RefCell::new(None),
     });
 
+    // Every handler on the entry and the list holds `inner` weakly: `Inner`
+    // owns both widgets, so a strong reference from their own handlers would
+    // be a cycle neither side could leave. `Search` holds it for the surface.
     entry.connect_search_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |entry| {
             let query = entry.text().to_string();
             let active = !query.trim().is_empty();
-            if let Some(handler) = inner.on_query_change.borrow().clone() {
+            // Bound before the call, so the `RefCell` is not still borrowed
+            // while the handler runs and may set another.
+            let handler = inner.on_query_change.borrow().clone();
+            if let Some(handler) = handler {
                 handler(active);
             }
+            // Every edit makes whatever is in flight stale at once, not when
+            // the debounce for the new text fires: an older request landing
+            // inside that window must not draw results for text that is no
+            // longer in the box.
+            let generation = inner.generation.get() + 1;
+            inner.generation.set(generation);
             if !active {
-                inner.generation.set(inner.generation.get() + 1);
+                // A query typed and cleared within the debounce would
+                // otherwise still run, and draw and announce its results.
+                if let Some(pending) = inner.timer.borrow_mut().take() {
+                    pending.remove();
+                }
                 clear_results(&inner);
                 return;
             }
-            schedule_query(&inner, query);
+            schedule_query(&inner, query, generation);
         }
     ));
 
@@ -106,8 +122,10 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
     // type-then-arrow without hunting for the list.
     let entry_keys = gtk::EventControllerKey::new();
     entry_keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, _| {
             use gtk::gdk::Key;
             match key {
@@ -125,12 +143,15 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer) -> Search {
     entry.add_controller(entry_keys);
 
     list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, row| {
-            let index = row.index();
-            let chat_id = inner.rows.borrow().get(index as usize).copied().flatten();
-            if let (Some(chat_id), Some(handler)) = (chat_id, inner.on_open.borrow().clone()) {
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
+            let chat_id = inner.rows.borrow().get(index).copied().flatten();
+            let handler = inner.on_open.borrow().clone();
+            if let (Some(chat_id), Some(handler)) = (chat_id, handler) {
                 handler(chat_id);
             }
         }
@@ -158,7 +179,9 @@ impl Search {
         *self.inner.on_query_change.borrow_mut() = Some(Rc::new(handler));
     }
 
-    /// Clears the query and hands focus back to the entry.
+    /// Clears the query. Focus is the caller's to place: every caller sends
+    /// it on to the chat list, and moving it to the entry first would be one
+    /// more focus change for a screen reader to speak.
     pub fn reset(&self) {
         self.inner.entry.set_text("");
     }
@@ -168,18 +191,18 @@ impl Search {
     }
 }
 
-fn schedule_query(inner: &Rc<Inner>, query: String) {
+fn schedule_query(inner: &Rc<Inner>, query: String, generation: u64) {
     crate::timers::debounce(
         inner,
         |inner| &inner.timer,
         Duration::from_millis(DEBOUNCE_MS),
-        move |inner| run_query(inner, query),
+        move |inner| run_query(inner, query, generation),
     );
 }
 
-fn run_query(inner: &Rc<Inner>, query: String) {
-    let generation = inner.generation.get() + 1;
-    inner.generation.set(generation);
+/// `generation` is the edit this query was typed in; any later edit has
+/// already moved past it.
+fn run_query(inner: &Rc<Inner>, query: String, generation: u64) {
     glib::spawn_future_local(clone!(
         #[strong]
         inner,
@@ -220,6 +243,15 @@ fn first_result_row(inner: &Rc<Inner>) -> Option<gtk::ListBoxRow> {
 }
 
 fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
+    // The rows are about to be replaced. A reader already arrowing through
+    // the last results — Down pressed before the next keystroke's debounce
+    // fired — would otherwise be left on a removed row, which is focus
+    // nowhere.
+    let focus_in_list = inner
+        .list
+        .root()
+        .and_downcast::<gtk::Window>()
+        .is_some_and(|window| focus::is_within(&window, &[inner.list.clone().upcast()]));
     clear_results(inner);
     let now = now_unix();
     for row in rows {
@@ -255,6 +287,16 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                 )]);
                 inner.list.append(&widget_row);
                 inner.rows.borrow_mut().push(Some(chat.id));
+            }
+        }
+    }
+    if focus_in_list {
+        match first_result_row(inner) {
+            Some(row) => {
+                row.grab_focus();
+            }
+            None => {
+                inner.entry.grab_focus();
             }
         }
     }

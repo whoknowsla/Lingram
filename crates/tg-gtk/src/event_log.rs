@@ -106,24 +106,36 @@ impl EventFilterFlag {
         }
     }
 
-    fn set(self, filters: &mut ChatEventLogFilters, value: bool) {
+    /// The one place a flag is tied to its field. TDLib's filters are a flat
+    /// struct of bools with no accessor; both reading and writing go through
+    /// this, so the two cannot drift apart.
+    fn field(self, filters: &mut ChatEventLogFilters) -> &mut bool {
         match self {
-            EventFilterFlag::MessageEdits => filters.message_edits = value,
-            EventFilterFlag::MessageDeletions => filters.message_deletions = value,
-            EventFilterFlag::MessagePins => filters.message_pins = value,
-            EventFilterFlag::MemberJoins => filters.member_joins = value,
-            EventFilterFlag::MemberLeaves => filters.member_leaves = value,
-            EventFilterFlag::MemberInvites => filters.member_invites = value,
-            EventFilterFlag::MemberPromotions => filters.member_promotions = value,
-            EventFilterFlag::MemberRestrictions => filters.member_restrictions = value,
-            EventFilterFlag::MemberTagChanges => filters.member_tag_changes = value,
-            EventFilterFlag::InfoChanges => filters.info_changes = value,
-            EventFilterFlag::SettingChanges => filters.setting_changes = value,
-            EventFilterFlag::InviteLinkChanges => filters.invite_link_changes = value,
-            EventFilterFlag::VideoChatChanges => filters.video_chat_changes = value,
-            EventFilterFlag::ForumChanges => filters.forum_changes = value,
-            EventFilterFlag::SubscriptionExtensions => filters.subscription_extensions = value,
+            EventFilterFlag::MessageEdits => &mut filters.message_edits,
+            EventFilterFlag::MessageDeletions => &mut filters.message_deletions,
+            EventFilterFlag::MessagePins => &mut filters.message_pins,
+            EventFilterFlag::MemberJoins => &mut filters.member_joins,
+            EventFilterFlag::MemberLeaves => &mut filters.member_leaves,
+            EventFilterFlag::MemberInvites => &mut filters.member_invites,
+            EventFilterFlag::MemberPromotions => &mut filters.member_promotions,
+            EventFilterFlag::MemberRestrictions => &mut filters.member_restrictions,
+            EventFilterFlag::MemberTagChanges => &mut filters.member_tag_changes,
+            EventFilterFlag::InfoChanges => &mut filters.info_changes,
+            EventFilterFlag::SettingChanges => &mut filters.setting_changes,
+            EventFilterFlag::InviteLinkChanges => &mut filters.invite_link_changes,
+            EventFilterFlag::VideoChatChanges => &mut filters.video_chat_changes,
+            EventFilterFlag::ForumChanges => &mut filters.forum_changes,
+            EventFilterFlag::SubscriptionExtensions => &mut filters.subscription_extensions,
         }
+    }
+
+    fn set(self, filters: &mut ChatEventLogFilters, value: bool) {
+        *self.field(filters) = value;
+    }
+
+    fn is_set(self, filters: ChatEventLogFilters) -> bool {
+        let mut filters = filters;
+        *self.field(&mut filters)
     }
 }
 
@@ -374,11 +386,26 @@ fn load(controller: &Rc<Controller>) {
             Ok(events) => events,
             Err(error) => {
                 tracing::warn!(%error, "loading the chat event log failed");
+                // The place to return to belonged to this request. Kept, it
+                // would move focus when some later page landed.
+                controller.resume.set(None);
                 controller.status.set_label(&t!("event-log-load-failed"));
                 controller.announcer.announce(
                     Class::Urgent,
                     &t!("event-log-load-failed-detail", error = error.to_string()),
                 );
+                // "Load older actions" stays where it was and asks again. A
+                // first page that failed has no such row, and without one
+                // the only way to retry would be to change the search or
+                // reopen the window — so the list offers one.
+                if controller.more_row.borrow().is_none() {
+                    let row = append_row(&controller.list, &t!("common-try-again"));
+                    *controller.more_row.borrow_mut() = Some(row);
+                    controller.rows.borrow_mut().push(Row {
+                        anti_spam_message: None,
+                        is_more: true,
+                    });
+                }
                 return;
             }
         };
@@ -476,35 +503,58 @@ async fn resolve_names(
         }
     }
     let mut names = HashMap::new();
+    let mut lookups = Vec::new();
     for sender in wanted {
-        let name = match sender {
-            MessageSender::User(user_id) => {
-                let cached = controller
+        match sender {
+            MessageSender::User(user_id) => match cached_user_name(&controller.session, user_id) {
+                Some(name) => {
+                    names.insert(sender, name);
+                }
+                None => lookups.push((sender, look_up_user_name(&controller.session, user_id))),
+            },
+            MessageSender::Chat(chat_id) => {
+                let title = controller
                     .session
                     .store
-                    .user(user_id)
-                    .map(|user| user.full_name());
-                match cached.filter(|name| !name.trim().is_empty()) {
-                    Some(name) => name,
-                    None => controller
-                        .session
-                        .fetch_user(user_id)
-                        .await
-                        .ok()
-                        .map(|user| user.full_name())
-                        .filter(|name| !name.trim().is_empty())
-                        .unwrap_or_default(),
-                }
+                    .with_chat(chat_id, |chat| chat.title.clone())
+                    .unwrap_or_default();
+                names.insert(sender, title);
             }
-            MessageSender::Chat(chat_id) => controller
-                .session
-                .store
-                .with_chat(chat_id, |chat| chat.title.clone())
-                .unwrap_or_default(),
-        };
-        names.insert(sender, name);
+        }
+    }
+    // Every lookup is already running; awaiting them in turn costs the
+    // slowest one, not their sum.
+    for (sender, lookup) in lookups {
+        names.insert(sender, lookup.await.unwrap_or_default());
     }
     names
+}
+
+/// The store's name for a user, when it has a non-empty one.
+fn cached_user_name(session: &Session, user_id: UserId) -> Option<String> {
+    session
+        .store
+        .user(user_id)
+        .map(|user| user.full_name())
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// Starts asking TDLib for a user the store cannot name. Empty when TDLib
+/// cannot either — the sentence then says "Someone" — and the reason is
+/// logged rather than dropped. Spawned, so several run at once.
+fn look_up_user_name(session: &Arc<Session>, user_id: UserId) -> glib::JoinHandle<String> {
+    let session = Arc::clone(session);
+    glib::spawn_future_local(async move {
+        match session.fetch_user(user_id).await {
+            Ok(user) => Some(user.full_name())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(%error, "looking up a user named in the event log failed");
+                String::new()
+            }
+        }
+    })
 }
 
 fn append_event(
@@ -656,13 +706,9 @@ fn present_filters(controller: &Rc<Controller>) {
     ]);
     focus::ignore_horizontal_arrows(&kinds);
     for flag in FILTER_FLAGS {
-        let mut probe = ChatEventLogFilters::default();
-        flag.set(&mut probe, true);
         let check = gtk::CheckButton::builder()
             .label(flag.label())
-            // Reading a flag back means asking the same question the setter
-            // answers; a probe keeps the two in one place.
-            .active(flag_is_set(&current, flag))
+            .active(flag.is_set(current))
             .build();
         check.connect_toggled({
             let draft = Rc::clone(&draft);
@@ -781,6 +827,13 @@ fn present_filters(controller: &Rc<Controller>) {
     // The administrator list is fetched after the window is up, so the kinds
     // are usable immediately rather than behind a request.
     let controller_people = Rc::clone(controller);
+    // Weak: rows for a filter window already closed are work for nobody.
+    let filter_window = window.downgrade();
+    let still_open = move || {
+        filter_window
+            .upgrade()
+            .is_some_and(|window| window.is_visible())
+    };
     glib::spawn_future_local(async move {
         let admins = match controller_people
             .session
@@ -793,12 +846,34 @@ fn present_filters(controller: &Rc<Controller>) {
                 return;
             }
         };
-        for admin in admins {
-            let name = controller_people
-                .session
-                .store
-                .user(admin.user_id)
-                .map(|user| user.full_name())
+        if !still_open() {
+            return;
+        }
+        // Named the way the log's own rows are: the store first, then TDLib
+        // for anyone it has not seen, all asked at once. An administrator
+        // the store had not cached would otherwise be a bare number here.
+        let mut names = Vec::with_capacity(admins.len());
+        let mut lookups = Vec::new();
+        for (index, admin) in admins.iter().enumerate() {
+            match cached_user_name(&controller_people.session, admin.user_id) {
+                Some(name) => names.push(name),
+                None => {
+                    names.push(String::new());
+                    lookups.push((
+                        index,
+                        look_up_user_name(&controller_people.session, admin.user_id),
+                    ));
+                }
+            }
+        }
+        for (index, lookup) in lookups {
+            names[index] = lookup.await.unwrap_or_default();
+        }
+        if !still_open() {
+            return;
+        }
+        for (admin, name) in admins.into_iter().zip(names) {
+            let name = Some(name)
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| t!("event-log-user-fallback", id = admin.user_id.to_string()));
             let label = if admin.is_owner {
@@ -832,32 +907,25 @@ fn present_filters(controller: &Rc<Controller>) {
     });
 }
 
-/// Reads one flag back out of the filter object. TDLib's filters are a flat
-/// struct of bools with no accessor, so the question is asked here rather
-/// than duplicated at every call site.
-fn flag_is_set(filters: &ChatEventLogFilters, flag: EventFilterFlag) -> bool {
-    match flag {
-        EventFilterFlag::MessageEdits => filters.message_edits,
-        EventFilterFlag::MessageDeletions => filters.message_deletions,
-        EventFilterFlag::MessagePins => filters.message_pins,
-        EventFilterFlag::MemberJoins => filters.member_joins,
-        EventFilterFlag::MemberLeaves => filters.member_leaves,
-        EventFilterFlag::MemberInvites => filters.member_invites,
-        EventFilterFlag::MemberPromotions => filters.member_promotions,
-        EventFilterFlag::MemberRestrictions => filters.member_restrictions,
-        EventFilterFlag::MemberTagChanges => filters.member_tag_changes,
-        EventFilterFlag::InfoChanges => filters.info_changes,
-        EventFilterFlag::SettingChanges => filters.setting_changes,
-        EventFilterFlag::InviteLinkChanges => filters.invite_link_changes,
-        EventFilterFlag::VideoChatChanges => filters.video_chat_changes,
-        EventFilterFlag::ForumChanges => filters.forum_changes,
-        EventFilterFlag::SubscriptionExtensions => filters.subscription_extensions,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each check box writes one field and reads back that same field, and
+    /// no other: the list of kinds and the filter object agree.
+    #[test]
+    fn every_kind_reads_back_what_it_wrote() {
+        for flag in FILTER_FLAGS {
+            let mut filters = ChatEventLogFilters::default();
+            flag.set(&mut filters, true);
+            assert!(flag.is_set(filters), "{flag:?}");
+            for other in FILTER_FLAGS.iter().filter(|other| **other != flag) {
+                assert!(!other.is_set(filters), "{flag:?} also set {other:?}");
+            }
+            flag.set(&mut filters, false);
+            assert_eq!(filters, ChatEventLogFilters::default(), "{flag:?}");
+        }
+    }
 
     #[test]
     fn summary_counts_and_qualifies() {

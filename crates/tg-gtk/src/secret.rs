@@ -65,14 +65,13 @@ pub fn present_encryption_key(
         .monospace(true)
         .wrap_mode(gtk::WrapMode::WordChar)
         .build();
-    let body = if key_text.is_empty() {
-        // A pending secret chat has no key yet. Saying so is the whole
-        // answer; an empty box would read as a broken dialog.
+    // A pending secret chat has no key yet. Saying so is the whole answer;
+    // an empty box would read as a broken dialog.
+    view.buffer().set_text(&if key_text.is_empty() {
         t!("secret-key-pending")
     } else {
-        key_text
-    };
-    view.buffer().set_text(&body);
+        key_text.clone()
+    });
     // The view renames itself from its own contents, so the name is set
     // explicitly and the description carries what it is for.
     view.update_property(&[
@@ -88,17 +87,25 @@ pub fn present_encryption_key(
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
-    let copy = gtk::Button::with_label(&t!("secret-copy-key"));
+    // Absent, not merely disabled, while there is no key: the placeholder is
+    // not something to paste or compare, and "key copied" for it would be
+    // false. An insensitive button would still cost a stop.
+    let copy = gtk::Button::builder()
+        .label(t!("secret-copy-key"))
+        .visible(!key_text.is_empty())
+        .build();
     let close = gtk::Button::with_label(&t!("common-close"));
     buttons.append(&copy);
     buttons.append(&close);
     root.append(&buttons);
     window.set_child(Some(&root));
 
-    let copied = body.clone();
     let announcer_copy = announcer.clone();
     copy.connect_clicked(move |button| {
-        button.clipboard().set_text(&copied);
+        if key_text.is_empty() {
+            return;
+        }
+        button.clipboard().set_text(&key_text);
         // `Info`, not `Chatter`: a clipboard write is otherwise imperceptible,
         // and `Chatter` is silent at the default verbosity (the rule every
         // other copy confirmation here follows).
@@ -235,6 +242,9 @@ pub fn present_self_destruct_timer(
                 // leave the drop-down claiming a timer the server never set.
                 match session.set_message_auto_delete_time(chat_id, seconds).await {
                     Ok(()) => {
+                        // Closed before it is said, so it is heard from the
+                        // window the user is back in, not this one.
+                        window.close();
                         announcer.announce(
                             Class::Info,
                             &t!(
@@ -242,7 +252,6 @@ pub fn present_self_destruct_timer(
                                 duration = tg_summary::self_destruct_timer_label(seconds)
                             ),
                         );
-                        window.close();
                     }
                     Err(error) => {
                         let message = t!("secret-timer-failed", error = error.to_string());

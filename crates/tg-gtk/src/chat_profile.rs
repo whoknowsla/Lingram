@@ -230,8 +230,24 @@ pub fn present(
                             // Built from the chat rather than from ids: the
                             // member menu needs this account's own standing
                             // and the chat's default permissions, neither of
-                            // which the profile carries.
-                            let Some(chat) = session.store.chat(chat_id) else {
+                            // which the profile carries. Asked of TDLib when
+                            // the store has not seen the chat: `profile_tabs`
+                            // said this tab exists, and it must not vanish
+                            // without a word.
+                            let chat = match session.store.chat(chat_id) {
+                                Some(chat) => Some(chat),
+                                None => session
+                                    .get_chat(chat_id)
+                                    .await
+                                    .inspect_err(|error| {
+                                        tracing::warn!(
+                                            %error,
+                                            "the Members tab was left out: the chat could not be read"
+                                        );
+                                    })
+                                    .ok(),
+                            };
+                            let Some(chat) = chat else {
                                 continue;
                             };
                             let (page, reveal) = crate::members::build(
@@ -561,11 +577,19 @@ fn information_page(
         let announcer_timer = announcer.clone();
         let window_timer = window.downgrade();
         let kind = profile.kind;
-        let seconds = profile.message_auto_delete_time;
+        let opened_with = profile.message_auto_delete_time;
         timer_button.connect_clicked(move |_| {
             let Some(window_timer) = window_timer.upgrade() else {
                 return;
             };
+            // Read at every press, not when the window opened: a timer set
+            // from this button a moment ago — or from another device — is
+            // the one the dialog has to start from. The reducer keeps the
+            // store's copy current (`updateChatMessageAutoDeleteTime`).
+            let seconds = session_timer
+                .store
+                .with_chat(chat_id, |chat| chat.message_auto_delete_time)
+                .unwrap_or(opened_with);
             crate::secret::present_self_destruct_timer(
                 &session_timer,
                 &announcer_timer,
@@ -707,10 +731,12 @@ fn wire_profile_block(
     dialog_open: Rc<Cell<bool>>,
 ) {
     let blocked = Rc::new(Cell::new(is_blocked));
+    // The button is passed in rather than captured: the label is applied
+    // from the button's own handler, and a button holding a closure that
+    // holds the button would never be freed.
     let apply_label = {
-        let button = button.clone();
         let blocked = Rc::clone(&blocked);
-        move || {
+        move |button: &gtk::Button| {
             let label = if blocked.get() {
                 ChatAction::Unblock { bot }.label()
             } else {
@@ -731,9 +757,15 @@ fn wire_profile_block(
             ]);
         }
     };
-    apply_label();
+    apply_label(button);
     button.set_visible(true);
 
+    // From the click until the server's answer has been handled — the
+    // question *and* the request. Set here, synchronously: the dialog only
+    // appears on a later turn of the main loop, and a second press before
+    // then, or while the request is out with `blocked` still the old value,
+    // would ask the same question again and send the same write twice.
+    let busy = Rc::new(Cell::new(false));
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let window = window.downgrade();
@@ -745,9 +777,13 @@ fn wire_profile_block(
         // One question at a time, and the button keeps focus while it is
         // asked: an insensitive widget cannot hold focus, and this one is
         // where the keyboard is standing.
-        if dialog_open.get() {
+        if dialog_open.get() || busy.get() {
             return;
         }
+        busy.set(true);
+        // The dialog owns Escape while it is up; this window's own
+        // capture-phase handler would otherwise close it outright.
+        dialog_open.set(true);
         let blocking = !blocked.get();
         let dialog = adw::AlertDialog::new(
             Some(&tg_summary::block_confirmation_heading(&title, blocking)),
@@ -775,13 +811,12 @@ fn wire_profile_block(
         let apply_label = apply_label.clone();
         let button = button.clone();
         let dialog_open = Rc::clone(&dialog_open);
+        let busy = Rc::clone(&busy);
         glib::spawn_future_local(async move {
-            // The dialog owns Escape while it is up; this window's own
-            // capture-phase handler would otherwise close it outright.
-            dialog_open.set(true);
             let answer = dialog.choose_future(Some(&window)).await;
             dialog_open.set(false);
             if answer != confirm {
+                busy.set(false);
                 button.grab_focus();
                 return;
             }
@@ -793,13 +828,14 @@ fn wire_profile_block(
                 Ok(chat) => session.set_chat_blocked(&chat, blocking).await,
                 Err(error) => Err(error),
             };
+            busy.set(false);
             // The button stays where the user left it either way: only its
             // label changes, so focus never has to be rescued.
             button.grab_focus();
             match result {
                 Ok(()) => {
                     blocked.set(blocking);
-                    apply_label();
+                    apply_label(&button);
                     announcer.announce(
                         Class::Info,
                         &tg_summary::block_announcement(&title, blocking),

@@ -99,17 +99,28 @@ pub fn present(
 
     render_recent(&picker);
 
+    // The entry's handlers hold the picker strongly — the entry belongs to
+    // the window, so they go when it does. The list's handler below cannot:
+    // the picker owns the list, and that would be a cycle.
     entry.connect_search_changed(clone!(
         #[strong]
         picker,
         move |entry| {
             let query = entry.text().to_string();
+            // Every edit makes whatever is in flight stale at once, not when
+            // the next debounce fires.
+            let generation = picker.generation.get() + 1;
+            picker.generation.set(generation);
             if query.trim().is_empty() {
-                picker.generation.set(picker.generation.get() + 1);
+                // Typed and cleared within the debounce: the pending search
+                // would otherwise still run and replace the recent chats.
+                if let Some(pending) = picker.timer.borrow_mut().take() {
+                    pending.remove();
+                }
                 render_recent(&picker);
                 return;
             }
-            schedule_query(&picker, query);
+            schedule_query(&picker, query, generation);
         }
     ));
 
@@ -132,7 +143,7 @@ pub fn present(
     focus::wire_escape(&window);
 
     list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         picker,
         #[strong]
         announcer,
@@ -141,7 +152,9 @@ pub fn present(
         #[weak]
         send_copy,
         move |_, row| {
-            let index = row.index() as usize;
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
             let Some(chat_id) = picker.rows.borrow().get(index).copied().flatten() else {
                 return;
             };
@@ -154,23 +167,37 @@ pub fn present(
             let send_copy = send_copy.is_active();
             let ids = message_ids.clone();
             let count = ids.len();
+            // The session, not the picker: the picker goes with the window
+            // closed on the next line, and the request outlives both.
+            let session = Arc::clone(&picker.session);
             window.close();
             glib::spawn_future_local(clone!(
                 #[strong]
-                picker,
-                #[strong]
                 announcer,
                 async move {
-                    match picker
-                        .session
+                    match session
                         .forward_messages(chat_id, from_chat_id, ids, send_copy, false)
                         .await
                     {
                         Ok(()) => {
                             announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
                         }
-                        Err(e) => announcer
-                            .announce(Class::Urgent, &t!("forward-failed", error = e.to_string())),
+                        Err(error) => {
+                            // The announcement carries the reason; the log
+                            // keeps what is needed to find out why. Never the
+                            // titles: those are the user's chats.
+                            tracing::warn!(
+                                %error,
+                                to_chat_id = chat_id,
+                                from_chat_id,
+                                count,
+                                "forwarding messages failed"
+                            );
+                            announcer.announce(
+                                Class::Urgent,
+                                &t!("forward-failed", error = error.to_string()),
+                            )
+                        }
                     }
                 }
             ));
@@ -212,14 +239,13 @@ fn render_recent(picker: &Rc<Picker>) {
     );
 }
 
-fn schedule_query(picker: &Rc<Picker>, query: String) {
+/// `generation` is the edit this query was typed in.
+fn schedule_query(picker: &Rc<Picker>, query: String, generation: u64) {
     crate::timers::debounce(
         picker,
         |picker| &picker.timer,
         Duration::from_millis(DEBOUNCE_MS),
         move |picker| {
-            let generation = picker.generation.get() + 1;
-            picker.generation.set(generation);
             glib::spawn_future_local(clone!(
                 #[strong]
                 picker,

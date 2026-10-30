@@ -60,7 +60,16 @@ struct Editor {
     checked: RefCell<Option<(String, UsernameAvailability)>>,
     /// Bumped on every keystroke so a late check for an old link is dropped.
     check_generation: Cell<u64>,
-    saving: Cell<bool>,
+    /// Whether the user chose "public" on the type page. Kept apart from the
+    /// draft's link, because an empty link means "private" to the plan: a
+    /// chat switched to public with no link typed, or a public chat whose
+    /// link was cleared, would otherwise quietly save as private.
+    wants_public: Cell<bool>,
+    /// A write is out — the save plan or the deletion. Shared with the
+    /// window's close-request handler, which refuses to close until it has
+    /// answered: the outcome has nowhere else to be reported, and a partial
+    /// save's retry lives in this window.
+    saving: Rc<Cell<bool>>,
     /// Told when an upgrade replaced the chat with a different one, so the
     /// surfaces behind this window stop addressing a deactivated id.
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
@@ -98,9 +107,22 @@ pub fn present(
     // This window does most of its talking through the announcer — status,
     // page names, save results — so it has to be the node they come from.
     announcer.add_root(&window);
-    window.connect_close_request(move |_| {
-        on_close();
-        glib::Propagation::Proceed
+    // Escape, Cancel and the window's own close button all come through
+    // here. While a write is out the window stays: closed, it would leave a
+    // partial save with no place to say which changes landed, and take the
+    // retry with it.
+    let saving = Rc::new(Cell::new(false));
+    window.connect_close_request({
+        let saving = Rc::clone(&saving);
+        let announcer = announcer.clone();
+        move |_| {
+            if saving.get() {
+                announcer.announce(Class::Info, &t!("chat-edit-saving"));
+                return glib::Propagation::Stop;
+            }
+            on_close();
+            glib::Propagation::Proceed
+        }
     });
     window.present();
     loading.grab_focus();
@@ -108,14 +130,22 @@ pub fn present(
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let on_chat_replaced: Rc<dyn Fn(ChatId)> = Rc::new(on_chat_replaced);
+    // Weak: closing the window while the settings load must not keep it
+    // alive to be built into, announced from and focused, unseen.
+    let window = window.downgrade();
     glib::spawn_future_local(async move {
-        match session.chat_edit_state(chat_id).await {
+        let result = session.chat_edit_state(chat_id).await;
+        let Some(window) = window.upgrade().filter(|window| window.is_visible()) else {
+            return;
+        };
+        match result {
             Ok(state) => build(
                 &session,
                 &announcer,
                 &window,
                 chat_id,
                 state,
+                saving,
                 on_chat_replaced,
             ),
             Err(error) => {
@@ -133,6 +163,7 @@ fn build(
     window: &gtk::Window,
     chat_id: ChatId,
     state: ChatEditState,
+    saving: Rc<Cell<bool>>,
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
 ) {
     let sections = chat_admin::edit_sections(&state);
@@ -159,7 +190,8 @@ fn build(
         state: RefCell::new(state.clone()),
         checked: RefCell::new(None),
         check_generation: Cell::new(0),
-        saving: Cell::new(false),
+        wants_public: Cell::new(state.is_public()),
+        saving,
         on_chat_replaced,
     });
 
@@ -410,10 +442,7 @@ fn build(
         column.append(&delete);
     }
 
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    crate::widgets::close_on_click(&cancel, window);
     save.connect_clicked({
         let editor = Rc::clone(&editor);
         move |button| editor.save(button)
@@ -584,14 +613,24 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
         let opener = opener.clone();
         let remaining = remaining.clone();
         move |is_public: bool| {
+            editor.wants_public.set(is_public);
             link.set_sensitive(is_public);
             explanation.set_label(&tg_summary::chat_type_description(is_channel, is_public));
             set_chat_type_label(&opener, is_channel, is_public);
             if is_public {
                 remaining.set_visible(false);
-                editor.draft.borrow_mut().username = link.text().to_string();
-                editor.check_username(&link.text(), &link_status);
+                let username = link.text().trim().to_owned();
+                editor.draft.borrow_mut().username = username.clone();
+                editor.check_username(&username, &link_status);
             } else {
+                // A check still waiting for the old link — debounced, or
+                // already at the server — would otherwise land after this,
+                // saying "available" or "taken" about a chat that is now
+                // private, and leave its answer in `checked`.
+                editor
+                    .check_generation
+                    .set(editor.check_generation.get() + 1);
+                *editor.checked.borrow_mut() = None;
                 editor.draft.borrow_mut().username = String::new();
                 link_status.set_label("");
                 if !others.is_empty() {
@@ -622,8 +661,11 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
         let editor = Rc::clone(editor);
         let link_status = link_status.clone();
         move |entry| {
-            editor.draft.borrow_mut().username = entry.text().to_string();
-            editor.check_username(&entry.text(), &link_status);
+            // Trimmed once, here, so the draft, the availability check and
+            // the comparison after a partial save all hold the same link.
+            let username = entry.text().trim().to_owned();
+            editor.draft.borrow_mut().username = username.clone();
+            editor.check_username(&username, &link_status);
         }
     });
 
@@ -813,7 +855,21 @@ impl Editor {
         let draft = self.draft.borrow();
         let username = draft.username.trim().to_owned();
         drop(draft);
-        if username.is_empty() || username == self.state.borrow().username {
+        let (current, currently_public) = {
+            let state = self.state.borrow();
+            (state.username.clone(), state.is_public())
+        };
+        if public_without_link(
+            self.wants_public.get(),
+            &username,
+            &current,
+            currently_public,
+        ) {
+            return Err(tg_summary::username_problem_message(
+                chat_admin::UsernameProblem::Empty,
+            ));
+        }
+        if username.is_empty() || username == current {
             return Ok(());
         }
         if let Some(problem) = chat_admin::username_problem(&username) {
@@ -861,9 +917,9 @@ impl Editor {
         let changes = chat_admin::plan(&self.state.borrow(), &self.draft.borrow());
         if changes.is_empty() {
             self.saving.set(false);
+            self.close();
             self.announcer
                 .announce(Class::Info, &tg_summary::chat_edit_saved_announcement(0));
-            self.close();
             return;
         }
         button.set_sensitive(false);
@@ -898,11 +954,16 @@ impl Editor {
             }
             match failure {
                 None => {
+                    // Released first: the window refuses to close while a
+                    // write is out. Closed before it is said, so the
+                    // announcement comes from the window the user is back in
+                    // rather than from this one as it is torn down.
+                    editor.saving.set(false);
+                    editor.close();
                     editor.announcer.announce(
                         Class::Info,
                         &tg_summary::chat_edit_saved_announcement(applied),
                     );
-                    editor.close();
                 }
                 Some(error) => {
                     // A partial save is the dangerous case, twice over. The
@@ -988,6 +1049,13 @@ impl Editor {
     }
 
     fn confirm_delete(self: &Rc<Self>) {
+        // Not while the save plan runs: the delete could address the basic
+        // group an upgrade is about to replace, and the plan's remaining
+        // writes would then fail against a chat that is gone.
+        if self.saving.get() {
+            self.report(&t!("chat-edit-saving"));
+            return;
+        }
         let (is_channel, title) = {
             let state = self.state.borrow();
             (state.is_channel(), state.title.clone())
@@ -1011,12 +1079,20 @@ impl Editor {
             if dialog.choose_future(Some(&window)).await != "delete" {
                 return;
             }
-            match editor
+            // The question was modal, but a save may have been started
+            // before it was asked; and Save must not start under the delete.
+            if editor.saving.replace(true) {
+                editor.report(&t!("chat-edit-saving"));
+                return;
+            }
+            let result = editor
                 .session
                 .delete_chat_for_all(editor.chat_id.get())
-                .await
-            {
+                .await;
+            editor.saving.set(false);
+            match result {
                 Ok(()) => {
+                    editor.close();
                     editor.announcer.announce(
                         Class::Info,
                         &if is_channel {
@@ -1025,7 +1101,6 @@ impl Editor {
                             t!("chat-edit-group-deleted")
                         },
                     );
-                    editor.close();
                 }
                 Err(error) => {
                     editor.report(&t!("chat-edit-delete-failed", error = error.to_string()))
@@ -1033,6 +1108,24 @@ impl Editor {
             }
         });
     }
+}
+
+/// Whether saving would lose the user's "public": chosen with no link, where
+/// an empty link means "private" to `chat_admin::plan`. A private chat
+/// switched to public and saved without a link would stay private; a public
+/// chat whose link was cleared would become private — both while the page
+/// says "public".
+///
+/// A chat that is public only through a name this surface cannot edit — a
+/// collectible username — has no editable link to begin with and stays
+/// public without one, so leaving it empty is not refused.
+fn public_without_link(
+    wants_public: bool,
+    link: &str,
+    current_link: &str,
+    currently_public: bool,
+) -> bool {
+    wants_public && link.is_empty() && (!current_link.is_empty() || !currently_public)
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,4 +1195,29 @@ fn set_permissions_label(button: &gtk::Button, permissions: &tg_core::types::Cha
         gtk::accessible::Property::Label(&label),
         gtk::accessible::Property::Description(&t!("chat-edit-permissions-help")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_without_link;
+
+    #[test]
+    fn a_private_chat_made_public_needs_a_link() {
+        assert!(public_without_link(true, "", "", false));
+        assert!(!public_without_link(true, "club", "", false));
+        // Left private: nothing to refuse.
+        assert!(!public_without_link(false, "", "", false));
+    }
+
+    #[test]
+    fn clearing_a_public_link_while_public_is_refused() {
+        assert!(public_without_link(true, "", "club", true));
+        // Choosing private is how a link is dropped on purpose.
+        assert!(!public_without_link(false, "", "club", true));
+    }
+
+    #[test]
+    fn a_chat_public_only_by_a_collectible_name_may_keep_no_link() {
+        assert!(!public_without_link(true, "", "", true));
+    }
 }

@@ -206,6 +206,12 @@ pub fn present(
             if let Some(timer) = inner.timer.borrow_mut().take() {
                 timer.remove();
             }
+            // A search already in flight cannot be recalled, but its answer
+            // is now for nobody: moving the generation drops it, where it
+            // would otherwise be announced — a failure even as Urgent —
+            // after the dialog had gone.
+            inner.generation.set(inner.generation.get() + 1);
+            inner.loading.set(false);
             on_close();
             glib::Propagation::Proceed
         });
@@ -307,7 +313,7 @@ fn request_page(
                         .iter()
                         .filter(|row| matches!(row, SearchRow::Message(_)))
                         .count();
-                    let text = results_status(&query, shown, page.total_count, page_count);
+                    let text = results_status(&query, shown, page.total_count);
                     inner.status.set_label(&text);
                     inner.announcer.announce(Class::Info, &text);
                     if append {
@@ -336,8 +342,9 @@ fn request_page(
 
 /// The status line and announcement after a page of results: how many are
 /// listed, of how many Telegram found when it says (`total_count` is -1
-/// when it does not).
-fn results_status(query: &str, shown: usize, total_count: i64, page_count: usize) -> String {
+/// when it does not). Always the whole list, never the page that just
+/// arrived: after "Load more", one new hit is not one result.
+fn results_status(query: &str, shown: usize, total_count: i64) -> String {
     if shown == 0 {
         t!("search-no-results", query = query)
     } else if total_count >= 0 {
@@ -346,8 +353,6 @@ fn results_status(query: &str, shown: usize, total_count: i64, page_count: usize
             shown = shown,
             total = total_count
         )
-    } else if page_count == 1 {
-        t!("search-result-count", count = 1)
     } else {
         t!("search-result-count", count = shown)
     }
@@ -416,22 +421,31 @@ mod tests {
 
     #[test]
     fn the_status_counts_what_is_listed() {
-        assert_eq!(results_status("cats", 0, -1, 0), "No results for cats");
-        assert_eq!(results_status("cats", 5, 12, 5), "5 of 12 results");
-        assert_eq!(results_status("cats", 1, -1, 1), "1 result");
-        assert_eq!(results_status("cats", 3, -1, 3), "3 results");
+        assert_eq!(results_status("cats", 0, -1), "No results for cats");
+        assert_eq!(results_status("cats", 5, 12), "5 of 12 results");
+        assert_eq!(results_status("cats", 1, -1), "1 result");
+        assert_eq!(results_status("cats", 3, -1), "3 results");
+    }
+
+    /// "Load more" brought one more hit to the fifty already listed. The
+    /// count is the list's, not the page's.
+    #[test]
+    fn the_status_counts_every_page_not_the_last() {
+        assert_eq!(results_status("cats", 51, -1), "51 results");
+        assert_eq!(results_status("cats", 51, 80), "51 of 80 results");
     }
 
     #[test]
     fn the_status_reads_in_turkish() {
         tg_i18n::with_language("tr", || {
             assert_eq!(
-                results_status("kediler", 0, -1, 0),
+                results_status("kediler", 0, -1),
                 "kediler için sonuç bulunamadı"
             );
-            assert_eq!(results_status("kediler", 5, 12, 5), "12 sonuçtan 5 tanesi");
-            assert_eq!(results_status("kediler", 1, -1, 1), "1 sonuç");
-            assert_eq!(results_status("kediler", 3, -1, 3), "3 sonuç");
+            assert_eq!(results_status("kediler", 5, 12), "12 sonuçtan 5 tanesi");
+            assert_eq!(results_status("kediler", 1, -1), "1 sonuç");
+            assert_eq!(results_status("kediler", 3, -1), "3 sonuç");
+            assert_eq!(results_status("kediler", 51, -1), "51 sonuç");
         });
     }
 }

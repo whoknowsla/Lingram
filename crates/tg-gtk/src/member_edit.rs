@@ -17,7 +17,7 @@
 //! quietly is the worst kind here: the list would redraw with the status the
 //! user chose while the server kept the old one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -83,6 +83,20 @@ pub fn present_admin(
                 return;
             }
         };
+        // The menu never offers this for the owner, so an owner here is one
+        // the status read just now found — ownership changed hands since the
+        // row was drawn. The owner's rights are not anybody's to edit (only
+        // the owner's own anonymity is, Unigram's `canBeEdited`), and an
+        // editor offering Save would only collect a refusal. Saying what
+        // changed is the answer; the reload shows it.
+        if status.is_creator() && member.user_id != session.store.my_id() {
+            announcer.announce(
+                Class::Urgent,
+                &tg_summary::member_status_announcement(&member.name, &status),
+            );
+            on_done();
+            return;
+        }
         build_admin_editor(
             &session, &announcer, &parent, facts, member, status, on_done,
         );
@@ -253,85 +267,110 @@ fn build_admin_editor(
         .build();
     window.set_child(Some(&scroller));
 
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    crate::widgets::close_on_click(&cancel, &window);
+
+    // One write from this editor at a time. Save, Dismiss and Transfer each
+    // start one, and two in flight would leave the server holding whichever
+    // landed last — and announce both outcomes in either order. Held from
+    // the press until the outcome is handled. A flag rather than insensitive
+    // buttons, so the keyboard stays on the button that was pressed: an
+    // insensitive button cannot hold focus, and "Saving…" in the status line
+    // says why a second press does nothing.
+    let busy = Rc::new(Cell::new(false));
 
     let apply = {
         let session = Arc::clone(session);
         let announcer = announcer.clone();
-        let window = window.clone();
-        let status_label = status_label.clone();
+        // Weak, as every capture here is that the window's own buttons keep:
+        // a strong one would be a cycle no close could break.
+        let window = window.downgrade();
+        let status_label = status_label.downgrade();
         let facts = facts.clone();
         let member = member.clone();
-        let tag_entry = tag_entry.clone();
-        Rc::new(
-            move |new_status: ChatMemberStatus, also_tag: bool, busy: gtk::Button| {
-                busy.set_sensitive(false);
-                status_label.set_label(&t!("member-edit-saving"));
-                let session = Arc::clone(&session);
-                let announcer = announcer.clone();
-                let window = window.clone();
-                let status_label = status_label.clone();
-                let facts = facts.clone();
-                let member = member.clone();
-                let tag = also_tag
-                    .then(|| tag_entry.as_ref().map(|entry| entry.text().to_string()))
-                    .flatten();
-                glib::spawn_future_local(async move {
-                    let result = session
-                        .set_chat_member_status(facts.chat_id, member.member_id, new_status)
-                        .await;
-                    if let Err(error) = result {
-                        let message = t!(
-                            "member-edit-rights-failed",
-                            name = member.name.as_str(),
-                            error = error.to_string()
-                        );
-                        status_label.set_label(&message);
-                        announcer.announce(Class::Urgent, &message);
-                        busy.set_sensitive(true);
-                        return;
+        let tag_entry = tag_entry.as_ref().map(|entry| entry.downgrade());
+        let busy = Rc::clone(&busy);
+        Rc::new(move |new_status: ChatMemberStatus, also_tag: bool| {
+            if busy.replace(true) {
+                return;
+            }
+            if let Some(label) = status_label.upgrade() {
+                label.set_label(&t!("member-edit-saving"));
+            }
+            let session = Arc::clone(&session);
+            let announcer = announcer.clone();
+            let window = window.clone();
+            let status_label = status_label.clone();
+            let facts = facts.clone();
+            let member = member.clone();
+            let busy = Rc::clone(&busy);
+            let tag = also_tag
+                .then(|| {
+                    tag_entry
+                        .as_ref()
+                        .and_then(|entry| entry.upgrade())
+                        .map(|entry| entry.text().to_string())
+                })
+                .flatten();
+            glib::spawn_future_local(async move {
+                let result = session
+                    .set_chat_member_status(facts.chat_id, member.member_id, new_status)
+                    .await;
+                if let Err(error) = result {
+                    let message = t!(
+                        "member-edit-rights-failed",
+                        name = member.name.as_str(),
+                        error = error.to_string()
+                    );
+                    if let Some(label) = status_label.upgrade() {
+                        label.set_label(&message);
                     }
-                    // The tag is a second request, so it is reported
-                    // separately: the rights really did change even if this
-                    // one fails, and saying otherwise would be a lie about
-                    // what the server now holds.
-                    if let Some(tag) = tag {
-                        if tag != member.tag && member.user_id != 0 {
-                            if let Err(error) = session
-                                .set_chat_member_tag(facts.chat_id, member.user_id, &tag)
-                                .await
-                            {
-                                announcer.announce(
-                                    Class::Urgent,
-                                    &t!(
-                                        "member-edit-title-failed",
-                                        name = member.name.as_str(),
-                                        error = error.to_string()
-                                    ),
-                                );
+                    announcer.announce(Class::Urgent, &message);
+                    busy.set(false);
+                    return;
+                }
+                // The tag is a second request, so it is reported
+                // separately: the rights really did change even if this
+                // one fails, and saying otherwise would be a lie about
+                // what the server now holds.
+                if let Some(tag) = tag {
+                    if tag != member.tag && member.user_id != 0 {
+                        if let Err(error) = session
+                            .set_chat_member_tag(facts.chat_id, member.user_id, &tag)
+                            .await
+                        {
+                            // Closed before it is said, so the warning
+                            // comes from the window the user is back in.
+                            if let Some(window) = window.upgrade() {
                                 window.close();
-                                return;
                             }
+                            announcer.announce(
+                                Class::Urgent,
+                                &t!(
+                                    "member-edit-title-failed",
+                                    name = member.name.as_str(),
+                                    error = error.to_string()
+                                ),
+                            );
+                            return;
                         }
                     }
-                    announcer.announce(
-                        Class::Info,
-                        &tg_summary::member_status_announcement(&member.name, &new_status),
-                    );
+                }
+                if let Some(window) = window.upgrade() {
                     window.close();
-                });
-            },
-        )
+                }
+                announcer.announce(
+                    Class::Info,
+                    &tg_summary::member_status_announcement(&member.name, &new_status),
+                );
+            });
+        })
     };
 
     save.connect_clicked({
         let apply = Rc::clone(&apply);
         let draft = Rc::clone(&draft);
         let facts = facts.clone();
-        move |save| {
+        move |_| {
             let chosen = *draft.borrow();
             let new_status = moderation::promotion_status(
                 &facts.kind,
@@ -340,21 +379,37 @@ fn build_admin_editor(
                 chosen,
                 facts.my_status.rights(),
             );
-            apply(new_status, true, save.clone());
+            apply(new_status, true);
         }
     });
     dismiss.connect_clicked({
         let apply = Rc::clone(&apply);
-        move |dismiss| apply(ChatMemberStatus::Member, false, dismiss.clone())
+        move |_| apply(ChatMemberStatus::Member, false)
     });
     transfer.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
-        let window = window.clone();
+        let window = window.downgrade();
         let facts = facts.clone();
         let member = member.clone();
+        let busy = Rc::clone(&busy);
         move |_| {
-            transfer_ownership(&session, &announcer, &window, facts.clone(), member.clone());
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            // The readiness check runs before any dialog appears, so without
+            // this each press would start another hand-over.
+            if busy.replace(true) {
+                return;
+            }
+            transfer_ownership(
+                &session,
+                &announcer,
+                &window,
+                facts.clone(),
+                member.clone(),
+                Rc::clone(&busy),
+            );
         }
     });
 
@@ -381,12 +436,18 @@ fn build_admin_editor(
 /// The readiness check runs *first* because two of TDLib's three refusals are
 /// "come back later" — asking for a password and then refusing on a timer the
 /// user could have been told about is the wrong order.
+///
+/// `parent` is the administrator editor and `busy` its one-write guard,
+/// released on every way out but success. Success closes the editor too: it
+/// was built from rights this account no longer holds, and its Save and
+/// Dismiss would write from them.
 fn transfer_ownership(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
     facts: ChatFacts,
     member: ChatMemberEntry,
+    busy: Rc<Cell<bool>>,
 ) {
     let session = Arc::clone(session);
     let announcer = announcer.clone();
@@ -395,6 +456,7 @@ fn transfer_ownership(
         let readiness = match session.can_transfer_ownership().await {
             Ok(readiness) => readiness,
             Err(error) => {
+                busy.set(false);
                 announcer.announce(
                     Class::Urgent,
                     &t!(
@@ -414,6 +476,7 @@ fn transfer_ownership(
             dialog.set_close_response("close");
             announcer.announce(Class::Urgent, &message);
             dialog.choose_future(Some(&parent)).await;
+            busy.set(false);
             return;
         }
 
@@ -435,10 +498,57 @@ fn transfer_ownership(
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         if dialog.choose_future(Some(&parent)).await != "transfer" {
+            busy.set(false);
             return;
         }
-        ask_password(&session, &announcer, &parent, facts, member);
+        ask_password(&session, &announcer, &parent, facts, member, busy);
     });
+}
+
+/// Lends `read` the password entry's text where it lies, in the entry's own
+/// buffer, without the `GString` copy `text()` makes — a copy freed
+/// unwiped, once per call.
+fn with_password_bytes<R>(entry: &gtk::PasswordEntry, read: impl FnOnce(&[u8]) -> R) -> R {
+    use glib::translate::ToGlibPtr;
+
+    let editable: &gtk::Editable = entry.upcast_ref();
+    // SAFETY: `gtk_editable_get_text` returns a NUL-terminated string owned
+    // by the entry's buffer, valid until the text next changes. `editable`
+    // is borrowed for the whole call and nothing here changes the text
+    // before `read` returns.
+    unsafe {
+        let text = gtk::ffi::gtk_editable_get_text(editable.to_glib_none().0);
+        if text.is_null() {
+            read(&[])
+        } else {
+            read(std::ffi::CStr::from_ptr(text).to_bytes())
+        }
+    }
+}
+
+/// Empties a password entry so that nothing of the password stays in it.
+///
+/// `GtkPasswordEntryBuffer` keeps the text in locked memory and wipes it only
+/// when the buffer is freed; deleting text merely moves the terminator, and
+/// the bytes behind it remain. Writing as many bytes over them first means
+/// the emptied entry really is empty.
+fn wipe_password(entry: &gtk::PasswordEntry) {
+    let length = with_password_bytes(entry, <[u8]>::len);
+    if length > 0 {
+        entry.set_text(&"x".repeat(length));
+    }
+    entry.set_text("");
+}
+
+/// The password, copied once into a buffer that is wiped when dropped, and
+/// the entry wiped behind it: the widget does not go on holding it for as
+/// long as the window lives. A retry is typed again.
+fn take_password(entry: &gtk::PasswordEntry) -> Zeroizing<String> {
+    let password = with_password_bytes(entry, |bytes| {
+        Zeroizing::new(String::from_utf8_lossy(bytes).into_owned())
+    });
+    wipe_password(entry);
+    password
 }
 
 fn ask_password(
@@ -447,6 +557,7 @@ fn ask_password(
     parent: &gtk::Window,
     facts: ChatFacts,
     member: ChatMemberEntry,
+    busy: Rc<Cell<bool>>,
 ) {
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -492,31 +603,43 @@ fn ask_password(
     content.append(&buttons);
     window.set_child(Some(&content));
 
-    entry.connect_changed({
-        let confirm = confirm.clone();
-        move |entry| confirm.set_sensitive(!entry.text().is_empty())
-    });
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    // Every capture between this window's widgets is weak: the entry and
+    // the button would otherwise hold each other — and the window — alive,
+    // and with them the buffer the password was typed into.
+    entry.connect_changed(glib::clone!(
+        #[weak]
+        confirm,
+        move |entry| confirm.set_sensitive(with_password_bytes(entry, |bytes| !bytes.is_empty()))
+    ));
+    crate::widgets::close_on_click(&cancel, &window);
+    // Set once the hand-over has gone through; until then, closing this
+    // window ends the flow and frees the editor behind it to write again.
+    let transferred = Rc::new(Cell::new(false));
     confirm.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
-        let window = window.clone();
-        let entry = entry.clone();
-        let status = status.clone();
+        let window = window.downgrade();
+        let parent = parent.downgrade();
+        let entry = entry.downgrade();
+        let status = status.downgrade();
+        let transferred = Rc::clone(&transferred);
         move |confirm| {
+            let (Some(entry), Some(status)) = (entry.upgrade(), status.upgrade()) else {
+                return;
+            };
             // Zeroizing, and never logged: this is the account's own
             // password, held only as long as the request takes.
-            let password = Zeroizing::new(entry.text().to_string());
+            let password = take_password(&entry);
+            if password.is_empty() {
+                return;
+            }
             confirm.set_sensitive(false);
             status.set_label(&t!("member-edit-transferring"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
-            let status = status.clone();
-            let confirm = confirm.clone();
+            let parent = parent.clone();
+            let transferred = Rc::clone(&transferred);
             let name = member.name.clone();
             let chat_id = facts.chat_id;
             let user_id = member.user_id;
@@ -526,20 +649,42 @@ fn ask_password(
                     .await
                 {
                     Ok(()) => {
+                        transferred.set(true);
+                        // The editor behind goes as well: it was built from
+                        // rights this account no longer holds. Both are
+                        // closed before the outcome is said, so it is heard
+                        // from the window the user is returned to.
+                        for window in [window.upgrade(), parent.upgrade()].into_iter().flatten() {
+                            window.close();
+                        }
                         announcer.announce(
                             Class::Urgent,
                             &t!("member-edit-now-owner", name = name.as_str()),
                         );
-                        window.close();
                     }
                     Err(error) => {
                         let message = t!("member-edit-transfer-failed", error = error.to_string());
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
-                        confirm.set_sensitive(true);
+                        // The entry was emptied when the password was read,
+                        // so Confirm comes back with the next keystroke, and
+                        // the keyboard goes where that keystroke belongs.
+                        entry.grab_focus();
                     }
                 }
             });
+        }
+    });
+    window.connect_close_request({
+        let entry = entry.downgrade();
+        move |_| {
+            if let Some(entry) = entry.upgrade() {
+                wipe_password(&entry);
+            }
+            if !transferred.get() {
+                busy.set(false);
+            }
+            glib::Propagation::Proceed
         }
     });
     wire_escape(&window);
@@ -652,11 +797,7 @@ fn build_restriction_editor(
             .map(String::as_str)
             .collect::<Vec<_>>(),
     );
-    duration.set_selected(if existing_until > 0 {
-        0
-    } else {
-        durations.len() as u32 - 1
-    });
+    duration.set_selected(preselected_duration(&durations) as u32);
     duration.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
         duration_label.upcast_ref()
     ])]);
@@ -685,14 +826,13 @@ fn build_restriction_editor(
         .build();
     window.set_child(Some(&scroller));
 
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    crate::widgets::close_on_click(&cancel, &window);
     save.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
-        let window = window.clone();
+        // Weak: Save is inside this window, and a strong reference would be
+        // a cycle that kept the window after it closed.
+        let window = window.downgrade();
         let status_label = status_label.clone();
         let draft = Rc::clone(&draft);
         let duration = duration.clone();
@@ -731,11 +871,15 @@ fn build_restriction_editor(
                     .await
                 {
                     Ok(()) => {
+                        // Closed before it is said, so it is heard from the
+                        // window the user is back in, not this one.
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
                         announcer.announce(
                             Class::Info,
                             &tg_summary::member_status_announcement(&name, &new_status),
                         );
-                        window.close();
                     }
                     Err(error) => {
                         let message = t!(
@@ -772,6 +916,20 @@ fn build_restriction_editor(
             widget = current.next_sibling();
         }
     }
+}
+
+/// Where the duration chooser starts: on "leave unchanged" when the
+/// restriction has an expiry worth keeping, otherwise on "forever".
+///
+/// Found by value, not by place. `RestrictionDuration::options` offers
+/// "leave unchanged" only for an expiry still running, so "an expiry exists"
+/// is not the same question: a restriction that had just run out started on
+/// the first entry — an hour — and Save quietly gave it a new deadline.
+fn preselected_duration(durations: &[RestrictionDuration]) -> usize {
+    let at = |wanted: RestrictionDuration| durations.iter().position(|d| *d == wanted);
+    at(RestrictionDuration::Unchanged)
+        .or_else(|| at(RestrictionDuration::Forever))
+        .unwrap_or(0)
 }
 
 /// The confirmation before a removal, and the write behind it.
@@ -881,4 +1039,48 @@ fn heading(text: &str) -> gtk::Label {
         .css_classes(["title-3"])
         .accessible_role(gtk::AccessibleRole::Heading)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_running_restriction_starts_on_leave_unchanged() {
+        let durations = RestrictionDuration::options(NOW + 3600, NOW);
+        assert_eq!(
+            durations[preselected_duration(&durations)],
+            RestrictionDuration::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_new_restriction_starts_on_forever() {
+        let durations = RestrictionDuration::options(0, NOW);
+        assert_eq!(
+            durations[preselected_duration(&durations)],
+            RestrictionDuration::Forever
+        );
+    }
+
+    /// An expiry that has passed, or is inside TDLib's thirty-second window,
+    /// has nothing to keep; it must not start on the first entry, an hour.
+    #[test]
+    fn a_restriction_that_has_run_out_starts_on_forever() {
+        for until in [NOW - 60, NOW + 10] {
+            let durations = RestrictionDuration::options(until, NOW);
+            assert_eq!(
+                durations[preselected_duration(&durations)],
+                RestrictionDuration::Forever,
+                "until {until}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_durations_is_no_panic() {
+        assert_eq!(preselected_duration(&[]), 0);
+    }
 }

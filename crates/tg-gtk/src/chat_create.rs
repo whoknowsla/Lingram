@@ -10,7 +10,7 @@
 //! same (`ChooseChatsPopup.PickUsersAsync`), and it keeps the create window a
 //! short list of fields instead of a form wrapped around a contact list.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -108,6 +108,7 @@ pub fn present(
     if !is_channel {
         set_members_label(&members_button, 0);
         root.append(&members_button);
+        let picking = Rc::new(Cell::new(false));
         members_button.connect_clicked({
             let session = Arc::clone(session);
             let announcer = announcer.clone();
@@ -122,10 +123,17 @@ pub fn present(
                 };
                 let chosen = members.borrow().clone();
                 let members = Rc::clone(&members);
-                pick_members(&session, &announcer, &window, chosen, move |picked| {
-                    set_members_label(&button, picked.len());
-                    *members.borrow_mut() = picked;
-                });
+                pick_members(
+                    &session,
+                    &announcer,
+                    &window,
+                    chosen,
+                    &picking,
+                    move |picked| {
+                        set_members_label(&button, picked.len());
+                        *members.borrow_mut() = picked;
+                    },
+                );
             }
         });
     }
@@ -141,18 +149,27 @@ pub fn present(
     root.append(&buttons);
     window.set_child(Some(&root));
 
+    // Set from the click on Create until TDLib answers. While it is, an edit
+    // to the name must not turn Create back on, or replace "Creating…" — a
+    // second click would make a second chat.
+    let creating = Rc::new(Cell::new(false));
+
     // The Create button and the status line answer the same question, so they
     // are driven from the same pure check.
     let revalidate = {
         let name = name.downgrade();
         let create = create.downgrade();
         let status = status.downgrade();
+        let creating = Rc::clone(&creating);
         move || {
             let (Some(name), Some(create), Some(status)) =
                 (name.upgrade(), create.upgrade(), status.upgrade())
             else {
                 return;
             };
+            if creating.get() {
+                return;
+            }
             let problem = chat_admin::title_problem(&name.text());
             create.set_sensitive(problem.is_none());
             status.set_label(&match problem {
@@ -182,6 +199,7 @@ pub fn present(
         let members = Rc::clone(&members);
         let on_created = Rc::clone(&on_created);
         let ttl_options = ttl_options.clone();
+        let creating = Rc::clone(&creating);
         move |button| {
             let (Some(window), Some(name), Some(description), Some(ttl), Some(status)) = (
                 window.upgrade(),
@@ -192,6 +210,9 @@ pub fn present(
             ) else {
                 return;
             };
+            if creating.replace(true) {
+                return;
+            }
             let title = name.text().to_string();
             let about = description.text().to_string();
             let seconds = ttl_options
@@ -203,18 +224,20 @@ pub fn present(
             status.set_label(&t!("chat-create-creating"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
-            let button = button.clone();
             let on_created = Rc::clone(&on_created);
+            let creating = Rc::clone(&creating);
+            let button = button.clone();
             glib::spawn_future_local(async move {
-                match session
+                let result = session
                     .create_chat(kind, &title, &about, &chosen, seconds)
-                    .await
-                {
+                    .await;
+                // Escape or Cancel while the request was out closes the
+                // window, not the request: TDLib cannot take a chat back.
+                let dismissed = !window.is_visible();
+                match result {
                     Ok(created) => {
-                        announcer.announce(
-                            Class::Info,
-                            &tg_summary::chat_created_announcement(kind, title.trim()),
-                        );
+                        let mut sentences =
+                            vec![tg_summary::chat_created_announcement(kind, title.trim())];
                         // Somebody's privacy settings can refuse the
                         // invitation; saying nothing would leave the user
                         // believing they had added them.
@@ -233,25 +256,43 @@ pub fn present(
                                         })
                                 })
                                 .collect();
-                            announcer.announce(
-                                Class::Urgent,
-                                &tg_summary::failed_to_add_members_message(&names),
-                            );
+                            sentences.push(tg_summary::failed_to_add_members_message(&names));
                         }
                         if let Some(error) = &created.description_error {
-                            announcer.announce(
-                                Class::Urgent,
-                                &t!("chat-create-description-failed", error = error.to_string()),
-                            );
+                            sentences.push(t!(
+                                "chat-create-description-failed",
+                                error = error.to_string()
+                            ));
                         }
+                        // The outcome and what went wrong with it are one
+                        // answer, said once — Urgent when any part of it is
+                        // a warning, so the quiet tier still hears it.
+                        let class = if sentences.len() > 1 {
+                            Class::Urgent
+                        } else {
+                            Class::Info
+                        };
+                        // Closed before anything is said: announced from
+                        // this window, the outcome would go with it.
                         window.close();
-                        on_created(created.chat_id);
+                        announcer.announce(class, &sentences.join(". "));
+                        // A dialog the user dismissed while waiting does not
+                        // then open the chat and pull focus after them. They
+                        // have been told it exists.
+                        if !dismissed {
+                            on_created(created.chat_id);
+                        }
                     }
                     Err(error) => {
                         let message = t!("chat-create-failed", error = error.to_string());
-                        status.set_label(&message);
+                        creating.set(false);
+                        if !dismissed {
+                            status.set_label(&message);
+                            // Create comes back only for a name that is
+                            // still valid; it may have been edited meanwhile.
+                            button.set_sensitive(chat_admin::title_problem(&name.text()).is_none());
+                        }
                         announcer.announce(Class::Urgent, &message);
-                        button.set_sensitive(true);
                     }
                 }
             });
@@ -300,18 +341,34 @@ fn set_members_label(button: &gtk::Button, count: usize) {
 /// The list is `tg_core::people::member_candidates` — conversations first,
 /// then contacts — rather than the address book alone, because an account
 /// with no contacts still has people it talks to.
+///
+/// `picking` is the caller's, and is set from the click until the picker
+/// closes. The window is modal, but it can only appear once the candidates
+/// have loaded; until then every click would start another picker, each
+/// seeded with the choice as it stood, and whichever was saved last would
+/// silently drop the people chosen in the others.
 pub(crate) fn pick_members(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
     selected: Vec<UserId>,
+    picking: &Rc<Cell<bool>>,
     on_save: impl Fn(Vec<UserId>) + 'static,
 ) {
+    if picking.replace(true) {
+        return;
+    }
+    let picking = Rc::clone(picking);
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
         let (candidates, contacts_error) = session.member_candidates().await;
+        // The window it was asked from has gone while the list loaded.
+        if !parent.is_visible() {
+            picking.set(false);
+            return;
+        }
         if let Some(error) = contacts_error {
             // The conversation list still stands, so this is a partial
             // failure, not an empty picker — say which.
@@ -413,6 +470,12 @@ pub(crate) fn pick_members(
             },
         );
         focus::wire_escape(&window);
+        // Every way out — Done, Cancel, Escape, the window's own close —
+        // passes through here.
+        window.connect_close_request(move |_| {
+            picking.set(false);
+            glib::Propagation::Proceed
+        });
         window.present();
         if !focus::focus_list(&list) {
             save.grab_focus();

@@ -94,7 +94,11 @@ pub fn present(
         // The handler runs before the buffer's own `mark-set` handler, which
         // is the one that updates the selection clipboards, so by the time
         // that runs there is no selection to publish.
-        let collapsing = Rc::new(Cell::new(false));
+        //
+        // `collapsing` guards against the handler's own `select_range`, which
+        // re-enters this same closure; it is never shared, so it needs no
+        // `Rc`, exactly like `told`.
+        let collapsing = Cell::new(false);
         let told = Cell::new(false);
         text_view.buffer().connect_mark_set(move |buffer, _, mark| {
             if collapsing.get() || !buffer.has_selection() {

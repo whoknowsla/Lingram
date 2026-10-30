@@ -209,6 +209,14 @@ impl Announcer {
     /// The node to emit from: the active extra toplevel, or the shell window
     /// it was built with. Roots that have gone are let go of here, so one
     /// that was hidden for good rather than destroyed does not linger.
+    ///
+    /// Only a window still on screen. GTK clears `is-active` on a focus-out
+    /// event alone, and a window that has just been closed is hidden — its
+    /// accessible context unrealized with it — before any such event comes,
+    /// often while something still holds it, so it stays in `roots` reading
+    /// as active. An announcement emitted from it goes nowhere; a dialog that
+    /// closes and then announces its outcome must be heard from the window
+    /// the user is returned to.
     fn target(&self) -> gtk::Widget {
         let mut roots = self.roots.borrow_mut();
         roots.retain(|root| root.upgrade().is_some());
@@ -218,7 +226,7 @@ impl Announcer {
             .find(|root| {
                 root.root()
                     .and_downcast::<gtk::Window>()
-                    .is_some_and(|window| window.is_active())
+                    .is_some_and(|window| window.is_visible() && window.is_active())
             })
             .unwrap_or_else(|| self.widget.clone())
     }
