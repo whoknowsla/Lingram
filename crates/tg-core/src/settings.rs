@@ -170,10 +170,10 @@ pub fn step_playback_speed(rate: f64, faster: bool) -> Option<f64> {
 }
 
 /// Preferences owned by this client. Serialized as JSON; unknown fields are
-/// ignored and missing ones take their default, so an older or newer file
-/// never costs the user their settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+/// ignored, and a field that is missing *or unreadable* takes its default
+/// while every other field keeps its value — so an older or newer file
+/// never costs the user their settings. See the hand-written `Deserialize`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppSettings {
     /// Play Telegram's send/receive cues.
     pub sound_cues: bool,
@@ -204,12 +204,11 @@ pub struct AppSettings {
     pub media_volume: f64,
     /// The microphone every part of the app records through: calls and voice
     /// messages alike. A live call can still be switched to another device
-    /// from the call window without altering this preference.
-    #[serde(alias = "call_microphone")]
+    /// from the call window without altering this preference. Read from
+    /// `call_microphone` in files written before it was application-wide.
     pub audio_input: DevicePreference,
     /// The speaker every part of the app plays through: calls, voice
-    /// messages, media playback and cues.
-    #[serde(alias = "call_speaker")]
+    /// messages, media playback and cues. Formerly `call_speaker`.
     pub audio_output: DevicePreference,
     /// The camera new video calls use. Unlike the two above it has no
     /// meaning outside a call, so it stays a call preference.
@@ -224,6 +223,76 @@ pub struct AppSettings {
     /// decides until then, and an explicit choice overrides it from then on
     /// (`tg_i18n::resolve`).
     pub language: Option<String>,
+}
+
+/// Each field on its own: one value this version cannot read — a colour
+/// scheme a newer version added, a field whose type changed, `null` — takes
+/// that field's default and nothing else. Deriving it let any one of those
+/// fail the whole file, and `load` then started every preference over.
+///
+/// The destructuring below has no `..`, so a new field does not compile
+/// until it is read here too.
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut settings = AppSettings::default();
+        let AppSettings {
+            sound_cues,
+            verbosity,
+            color_scheme,
+            font_scale,
+            send_by_enter,
+            mark_read_on_scroll,
+            split_view,
+            voice_playback_speed,
+            media_volume,
+            audio_input,
+            audio_output,
+            call_camera,
+            shortcuts,
+            auto_download,
+            language,
+        } = &mut settings;
+        read_field(&fields, &["sound_cues"], sound_cues);
+        read_field(&fields, &["verbosity"], verbosity);
+        read_field(&fields, &["color_scheme"], color_scheme);
+        read_field(&fields, &["font_scale"], font_scale);
+        read_field(&fields, &["send_by_enter"], send_by_enter);
+        read_field(&fields, &["mark_read_on_scroll"], mark_read_on_scroll);
+        read_field(&fields, &["split_view"], split_view);
+        read_field(&fields, &["voice_playback_speed"], voice_playback_speed);
+        read_field(&fields, &["media_volume"], media_volume);
+        // The current name first: a file holding both — the old key left
+        // beside the new — is the new one's.
+        read_field(&fields, &["audio_input", "call_microphone"], audio_input);
+        read_field(&fields, &["audio_output", "call_speaker"], audio_output);
+        read_field(&fields, &["call_camera"], call_camera);
+        read_field(&fields, &["shortcuts"], shortcuts);
+        read_field(&fields, &["auto_download"], auto_download);
+        read_field(&fields, &["language"], language);
+        Ok(settings)
+    }
+}
+
+/// Reads the first of `keys` the file has into `slot`. A value of the wrong
+/// shape leaves the default in place, and says which field it was.
+fn read_field<T: serde::de::DeserializeOwned>(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+    slot: &mut T,
+) {
+    let Some((key, value)) = keys
+        .iter()
+        .find_map(|key| fields.get(*key).map(|value| (*key, value)))
+    else {
+        return;
+    };
+    match T::deserialize(value) {
+        Ok(read) => *slot = read,
+        Err(e) => {
+            tracing::warn!(field = key, error = %e, "a setting is unreadable; using its default")
+        }
+    }
 }
 
 /// Auto-download switches as last written, per account and network kind.
@@ -290,6 +359,8 @@ impl AppSettings {
         if !self.media_volume.is_finite() {
             self.media_volume = 1.0;
         }
+        // Silence is in range: Down reaches it in a player, Up comes back
+        // from it, and the level left is the level the next player opens at.
         self.media_volume = self.media_volume.clamp(0.0, 1.0);
         self
     }
@@ -300,15 +371,31 @@ impl AppSettings {
 
     /// Reads the file, falling back to defaults for anything missing or
     /// unreadable — settings are never a reason to fail to start.
+    ///
+    /// No file is the one silent case. A file that is there and cannot be
+    /// read — no permission, not UTF-8, not a JSON object — is moved aside
+    /// before the defaults are used, because the next `save` replaces
+    /// `settings.json` atomically and would otherwise destroy every
+    /// preference in it for good. The copy keeps its contents for whoever
+    /// can mend it; the rename needs the same directory access the next save
+    /// would, so a file that could not be moved is one that save cannot
+    /// replace either.
     pub fn load(data_dir: &Path) -> AppSettings {
         let path = Self::path(data_dir);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return AppSettings::default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppSettings::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "settings file unreadable, using defaults");
+                set_aside_unreadable(&path);
+                return AppSettings::default();
+            }
         };
         match serde_json::from_str::<AppSettings>(&text) {
             Ok(settings) => settings.sanitized(),
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "settings file unreadable, using defaults");
+                set_aside_unreadable(&path);
                 AppSettings::default()
             }
         }
@@ -324,6 +411,22 @@ impl AppSettings {
         let text = serde_json::to_string_pretty(&self.clone().sanitized())
             .map_err(std::io::Error::other)?;
         crate::persist::write_atomic(&Self::path(data_dir), text.as_bytes())
+    }
+}
+
+/// Moves an unreadable settings file out of the way of the next save, to
+/// `settings.json.unreadable-<seconds>`: a name of its own each time, so a
+/// second bad file never replaces the first one's copy.
+fn set_aside_unreadable(path: &Path) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".unreadable-{stamp}"));
+    let kept = path.with_file_name(name);
+    match std::fs::rename(path, &kept) {
+        Ok(()) => tracing::warn!(path = %kept.display(), "kept the unreadable settings file"),
+        Err(e) => tracing::warn!(error = %e, "could not move the unreadable settings file aside"),
     }
 }
 
@@ -419,10 +522,79 @@ mod tests {
         assert_eq!(AppSettings::load(&missing), AppSettings::default());
 
         let dir = std::env::temp_dir().join(format!("lingram-broken-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("temp dir");
         std::fs::write(AppSettings::path(&dir), "{ not json").expect("write");
         assert_eq!(AppSettings::load(&dir), AppSettings::default());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The next save replaces `settings.json` whole. A file that could not
+    /// be read is therefore kept under another name first, or the save that
+    /// follows a bad start destroys every preference in it.
+    #[test]
+    fn an_unreadable_file_is_kept_before_defaults_can_replace_it() {
+        let dir = std::env::temp_dir().join(format!("lingram-kept-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = AppSettings::path(&dir);
+        std::fs::write(&path, "{ \"sound_cues\": false, oops").expect("write");
+
+        assert_eq!(AppSettings::load(&dir), AppSettings::default());
+        AppSettings::default().save(&dir).expect("saved");
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "the unreadable file was not kept");
+        assert_eq!(
+            std::fs::read_to_string(kept[0].path()).expect("read"),
+            "{ \"sound_cues\": false, oops"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One value this version cannot read costs that value, not the file.
+    #[test]
+    fn one_unreadable_value_keeps_every_other_preference() {
+        let loaded: AppSettings = serde_json::from_str(
+            r#"{
+                "sound_cues": false,
+                "color_scheme": "high-contrast",
+                "verbosity": "verbose",
+                "font_scale": "large",
+                "media_volume": null,
+                "split_view": true
+            }"#,
+        )
+        .expect("a newer file still reads");
+        assert!(!loaded.sound_cues);
+        assert_eq!(loaded.color_scheme, ColorScheme::default());
+        assert_eq!(loaded.verbosity, Verbosity::Verbose);
+        assert_eq!(loaded.font_scale, 1.0);
+        assert_eq!(loaded.media_volume, 1.0);
+        assert!(loaded.split_view);
+    }
+
+    /// A file with both the old device key and the new one is not a
+    /// duplicate-field error that resets everything; the new key wins.
+    #[test]
+    fn the_current_device_key_wins_over_the_old_one() {
+        let loaded: AppSettings = serde_json::from_str(
+            r#"{
+                "sound_cues": false,
+                "call_microphone": {"name": "Old", "id": "alsa_input.old"},
+                "audio_input": {"name": "New", "id": "alsa_input.new"}
+            }"#,
+        )
+        .expect("both keys read");
+        assert!(!loaded.sound_cues);
+        assert_eq!(loaded.audio_input.id, "alsa_input.new");
     }
 
     /// Split view is off by default: the shell's own split view is what a
@@ -434,7 +606,8 @@ mod tests {
 
     /// The volume a player opens at is the one the last player was left at,
     /// so a hand-edited or future file cannot produce a level the keyboard
-    /// cannot get back from — or a silent one that reads as a broken player.
+    /// cannot get back from. Silence is such a level: the player's own Down
+    /// reaches it, and Up steps back out of it.
     #[test]
     fn media_volume_is_clamped_to_a_level_a_player_can_use() {
         let clamp = |value: f64| {

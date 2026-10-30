@@ -167,6 +167,14 @@ pub enum Lookup {
 /// belongs to a set of files, and account ids are a registry concern: a
 /// registry rebuilt from disk can renumber, and filing the key under a number
 /// would hand it to whichever database inherited it.
+///
+/// The directory is the exact string TDLib is given as `database_directory`
+/// (`Session::start` makes both from the same `Registry::directory_for`,
+/// absolute by construction, and TDLib's JSON is UTF-8 so the lossy form is
+/// the directory TDLib really opens). That is deliberate on both counts.
+/// Canonicalizing now would re-file the key of every database whose path
+/// crosses a symlink and refuse to open them; a lossless byte encoding would
+/// file two keys for what TDLib treats as one database.
 fn attributes(database_directory: &Path) -> HashMap<&'static str, String> {
     HashMap::from([
         ("application", "lingram".to_owned()),
@@ -255,11 +263,27 @@ async fn read(database_directory: &Path) -> Lookup {
             item.secret()
                 .await
                 .map(|secret| Zeroizing::new(secret.as_bytes().to_vec()))
-                .map_err(|e| e.to_string()),
+                .map_err(|e| (problem_of(&e), e.to_string())),
         );
     }
     settle(secrets)
 }
+
+/// Which plain-words problem an `oo7` error is. Only the Secret Service's
+/// own "is locked" — or an unlock prompt the user dismissed — is a locked
+/// store; telling someone to unlock a store that failed on the wire or in a
+/// decryption does not help them.
+fn problem_of(error: &oo7::Error) -> StoreProblem {
+    use oo7::dbus::{Error as DBus, ServiceError};
+    match error {
+        oo7::Error::DBus(DBus::Service(ServiceError::IsLocked(_)) | DBus::Dismissed)
+        | oo7::Error::File(oo7::file::Error::Locked) => StoreProblem::Locked,
+        _ => StoreProblem::Unreadable,
+    }
+}
+
+/// One item's secret as the store answered: the bytes, or why not.
+type StoredSecret = Result<Zeroizing<Vec<u8>>, (StoreProblem, String)>;
 
 /// What the items filed under one database amount to.
 ///
@@ -268,23 +292,40 @@ async fn read(database_directory: &Path) -> Lookup {
 /// already encrypted was then refused as if its key had never existed — and
 /// had the database still been unencrypted, a fresh key would have been
 /// filed over the one that could not be read.
-fn settle(secrets: Vec<Result<Zeroizing<Vec<u8>>, String>>) -> Lookup {
+///
+/// `create_item` replaces, so one database has one item; more than one with
+/// *different* keys was filed by something else. The first readable one is
+/// still tried — TDLib says plainly when it is the wrong key — but the
+/// disagreement goes to the log, because which one comes first is the
+/// store's choice, not this client's.
+fn settle(secrets: Vec<StoredSecret>) -> Lookup {
     let mut unreadable = None;
+    let mut keys: Vec<DatabaseKey> = Vec::new();
     for secret in secrets {
         match secret {
             Ok(bytes) => {
                 if let Some(key) = DatabaseKey::from_bytes(&bytes) {
-                    return Lookup::Found(key);
+                    if !keys.iter().any(|known| *known.0 == *key.0) {
+                        keys.push(key);
+                    }
                 }
             }
             Err(error) => unreadable = Some(error),
         }
     }
+    if keys.len() > 1 {
+        tracing::warn!(
+            keys = keys.len(),
+            "the password store holds different keys for one database; trying the first"
+        );
+    }
+    if let Some(key) = keys.into_iter().next() {
+        return Lookup::Found(key);
+    }
     match unreadable {
-        Some(error) => Lookup::Unavailable(
-            StoreProblem::Locked,
-            t!("core-keystore-key-unreadable", error = error),
-        ),
+        Some((problem, error)) => {
+            Lookup::Unavailable(problem, t!("core-keystore-key-unreadable", error = error))
+        }
         None => Lookup::Absent,
     }
 }
@@ -434,10 +475,17 @@ mod tests {
     /// skipped, and nothing at all read as "no key".
     #[test]
     fn a_key_that_cannot_be_read_is_not_an_absent_key() {
-        let locked = || Err::<Zeroizing<Vec<u8>>, String>("locked".to_owned());
+        let locked = || Err::<Zeroizing<Vec<u8>>, _>((StoreProblem::Locked, "locked".to_owned()));
         assert!(matches!(
             settle(vec![locked()]),
             Lookup::Unavailable(StoreProblem::Locked, _)
+        ));
+        // Not every failure is a locked store, and saying "unlock it" about
+        // one that broke on the wire sends the user the wrong way.
+        let broken = Err((StoreProblem::Unreadable, "D-Bus went away".to_owned()));
+        assert!(matches!(
+            settle(vec![broken]),
+            Lookup::Unavailable(StoreProblem::Unreadable, _)
         ));
         assert!(matches!(settle(Vec::new()), Lookup::Absent));
         assert!(matches!(
@@ -485,6 +533,41 @@ mod tests {
             code: 401,
             message: "Unauthorized".to_owned(),
         }));
+    }
+
+    #[test]
+    fn only_a_locked_answer_reads_as_a_locked_store() {
+        use oo7::dbus::{Error as DBus, ServiceError};
+        let locked = oo7::Error::DBus(DBus::Service(ServiceError::IsLocked("x".into())));
+        assert_eq!(problem_of(&locked), StoreProblem::Locked);
+        assert_eq!(
+            problem_of(&oo7::Error::DBus(DBus::Dismissed)),
+            StoreProblem::Locked
+        );
+        assert_eq!(
+            problem_of(&oo7::Error::File(oo7::file::Error::Locked)),
+            StoreProblem::Locked
+        );
+        assert_eq!(
+            problem_of(&oo7::Error::DBus(DBus::Deleted)),
+            StoreProblem::Unreadable
+        );
+        assert_eq!(
+            problem_of(&oo7::Error::DBus(DBus::NotFound("x".into()))),
+            StoreProblem::Unreadable
+        );
+    }
+
+    /// Two different keys for one database are both kept in mind long
+    /// enough to say so; the first is the one tried.
+    #[test]
+    fn disagreeing_keys_still_open_with_the_first() {
+        let first = Zeroizing::new(vec![1; 32]);
+        let second = Zeroizing::new(vec![2; 32]);
+        let Lookup::Found(key) = settle(vec![Ok(first.clone()), Ok(second), Ok(first)]) else {
+            panic!("a readable key was not found");
+        };
+        assert_eq!(*key.0, vec![1; 32]);
     }
 
     #[test]
