@@ -158,13 +158,11 @@ impl Session {
     /// Creates the TDLib client, spawns the reducer, and nudges TDLib so the
     /// authorization state machine starts (first request triggers
     /// `authorizationStateWaitTdlibParameters`).
+    ///
+    /// The session directory is made owner-only by the bootstrap, before
+    /// TDLib is given it (`reducer::bootstrap_client`), and a directory that
+    /// cannot be made so refuses to open rather than being handed over.
     pub fn start(credentials: &ApiCredentials, session_dir: std::path::PathBuf) -> Arc<Session> {
-        // Owner-only. TDLib creates its own files `0640` inside this, so the
-        // directory mode is what actually keeps the binlog — which holds the
-        // MTProto authorization key — away from other users of the machine.
-        if let Err(e) = crate::private_files::create_dir_all(&session_dir) {
-            tracing::warn!(error = %e, "could not create the session directory");
-        }
         let (handle, updates) = TdRuntime::global().create_client();
         let store = Arc::new(Store::default());
         let hub = EventHub::default();

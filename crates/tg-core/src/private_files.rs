@@ -39,6 +39,32 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes `path` a directory only its owner can enter: created `0700` when it
+/// is missing, narrowed to `0700` when it exists with more.
+///
+/// For a directory that holds credentials — an account's TDLib database,
+/// whose binlog carries the MTProto authorization key. TDLib creates its
+/// files there `0640` and the directory itself `0750` (`TdDb.cpp`), so the
+/// directory's mode is all that keeps them from other users, and one left
+/// wider by an older version or by TDLib is narrowed rather than trusted. A
+/// directory somebody else owns is refused: its owner decides who reads it.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    create_dir_all(path)?;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    // SAFETY: `getuid` is always successful and touches no memory.
+    if meta.uid() != unsafe { libc::getuid() } {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+    }
+    Ok(())
+}
+
 /// Creates or truncates a file that only its owner can read.
 ///
 /// `mode` applies to a file this call creates; an existing file keeps its
@@ -96,6 +122,31 @@ mod tests {
         }
         // Recursion over a path that already exists is not an error.
         create_dir_all(&dir.join("a/b")).expect("idempotent");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_credentials_directory_is_created_or_narrowed_to_its_owner() {
+        let dir = scratch("credentials");
+        let fresh = dir.join("1");
+        ensure_private_dir(&fresh).expect("create");
+        let mode = std::fs::metadata(&fresh)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, DIR_MODE, "{mode:o}");
+
+        // What TDLib makes when it gets there first.
+        let wide = dir.join("2");
+        std::fs::create_dir_all(&wide).expect("create");
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        ensure_private_dir(&wide).expect("narrow");
+        let mode = std::fs::metadata(&wide).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, DIR_MODE, "{mode:o}");
+
+        let file = dir.join("file");
+        drop(create_file(&file).expect("create file"));
+        assert!(ensure_private_dir(&file).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

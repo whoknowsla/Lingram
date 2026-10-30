@@ -809,7 +809,15 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
     let directory = std::path::PathBuf::from(&bootstrap.database_directory);
     let pending = loop {
         let _ = bootstrap.database_tx.send(DatabaseState::Opening);
-        match open_database(&handle, &bootstrap, &directory).await {
+        // The directory is owner-only before TDLib is given it, every
+        // attempt: TDLib would otherwise create it `0750` itself, and its
+        // binlog holds the account's authorization key. One that cannot be
+        // made so is refused like any other database that will not open.
+        let opened = match crate::private_files::ensure_private_dir(&directory) {
+            Ok(()) => open_database(&handle, &bootstrap, &directory).await,
+            Err(e) => Err(DatabaseRefusal::Failed(e.to_string())),
+        };
+        match opened {
             Ok(pending) => break pending,
             Err(refusal) => {
                 tracing::warn!(?refusal, "the message database could not be opened");
