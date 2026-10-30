@@ -1,7 +1,9 @@
 //! The categories backed by this client's own preferences rather than by
 //! Telegram: appearance, accessibility and behaviour, and About.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use glib::clone;
 use tg_core::settings::{
@@ -11,6 +13,30 @@ use tg_i18n::t;
 
 use super::{action_row, category, Category, Ctx};
 use crate::announcer::Class;
+
+/// How long the text size has to stay put before it is applied and saved.
+///
+/// Every step of the spin row — and a held arrow key or a held + button is
+/// a step per repeat — used to write `settings.json` and re-run every
+/// preference listener, the CSS reload among them, on the main thread.
+const TEXT_SIZE_SETTLE: Duration = Duration::from_millis(300);
+
+/// The text size waiting for the spin row to settle.
+#[derive(Default)]
+struct PendingTextSize {
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+/// Where `value` is in `options`, or where `default` is when `value` is not
+/// there. Looked up rather than written as an index, so a list put in a new
+/// order cannot start its picker on the wrong entry.
+fn position_or<T: PartialEq>(options: &[T], value: &T, default: &T) -> u32 {
+    options
+        .iter()
+        .position(|option| option == value)
+        .or_else(|| options.iter().position(|option| option == default))
+        .unwrap_or(0) as u32
+}
 
 pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
     let row = category(
@@ -33,10 +59,11 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         &t!("settings-appearance-theme"),
         &t!("settings-appearance-theme-subtitle"),
         &scheme_labels,
-        ColorScheme::ALL
-            .iter()
-            .position(|s| *s == settings.color_scheme)
-            .unwrap_or(0) as u32,
+        position_or(
+            &ColorScheme::ALL,
+            &settings.color_scheme,
+            &ColorScheme::default(),
+        ),
     );
     row.add_row(scheme_row.widget());
     scheme.connect_selected_notify(clone!(
@@ -65,12 +92,19 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         .digits(2)
         .build();
     row.add_row(&scale);
+    let pending = Rc::new(PendingTextSize::default());
     scale.connect_value_notify(clone!(
         #[strong]
         ctx,
         move |spin| {
             let value = spin.value();
-            ctx.prefs.update(|settings| settings.font_scale = value);
+            let ctx = Rc::clone(&ctx);
+            crate::timers::debounce(
+                &pending,
+                |pending| &pending.timer,
+                TEXT_SIZE_SETTLE,
+                move |_| ctx.prefs.update(|settings| settings.font_scale = value),
+            );
         }
     ));
 
@@ -111,10 +145,7 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         &t!("settings-accessibility-announcements"),
         &t!("settings-accessibility-announcements-subtitle"),
         &verbosity_labels,
-        Verbosity::ALL
-            .iter()
-            .position(|v| *v == settings.verbosity)
-            .unwrap_or(1) as u32,
+        position_or(&Verbosity::ALL, &settings.verbosity, &Verbosity::default()),
     );
     row.add_row(verbosity_row.widget());
     verbosity.connect_selected_notify(clone!(
@@ -164,10 +195,11 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         &t!("settings-accessibility-voice-speed"),
         &t!("settings-accessibility-voice-speed-subtitle"),
         &speed_refs,
-        PLAYBACK_SPEEDS
-            .iter()
-            .position(|s| *s == nearest_playback_speed(settings.voice_playback_speed))
-            .unwrap_or(3) as u32,
+        position_or(
+            &PLAYBACK_SPEEDS,
+            &nearest_playback_speed(settings.voice_playback_speed),
+            &AppSettings::default().voice_playback_speed,
+        ),
     );
     row.add_row(speed_row.widget());
     speed.connect_selected_notify(clone!(
@@ -227,4 +259,22 @@ pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
         &ctx.prefs.file().display().to_string(),
     ));
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picker_falls_back_to_the_default_entry_wherever_it_is() {
+        assert_eq!(
+            position_or(&Verbosity::ALL, &Verbosity::Verbose, &Verbosity::default()),
+            2
+        );
+        // A value the list lacks lands on the default, found by value.
+        assert_eq!(position_or(&[3, 1, 2], &9, &1), 1);
+        assert_eq!(position_or(&PLAYBACK_SPEEDS, &9.0, &1.0), 3);
+        // With neither there, the first entry.
+        assert_eq!(position_or(&[3, 1, 2], &9, &8), 0);
+    }
 }

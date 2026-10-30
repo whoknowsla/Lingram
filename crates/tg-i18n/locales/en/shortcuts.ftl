@@ -167,6 +167,9 @@ shortcuts-restored = { $command } is back to { $chord }
 # The same, when that took the key from other commands; $taken is the
 # shortcuts-taken-from sentence.
 shortcuts-restored-taking = { $command } is back to { $chord }. { $taken }
+# A confirmed key the editor refused after all; nothing changed and the
+# editor is still waiting.
+shortcuts-refused = { $chord } cannot be the shortcut for { $command }. Nothing was changed; press another shortcut, or Escape to cancel.
 shortcuts-reset-all-heading = Reset all shortcuts?
 shortcuts-reset-all-body = Every keyboard shortcut goes back to its default.
 shortcuts-reset-all-done = Every shortcut is back to its default

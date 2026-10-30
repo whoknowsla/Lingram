@@ -12,7 +12,7 @@
 //! everything as it was. Every sentence is `tg-summary`'s.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use tg_core::shortcuts::{Capture, CaptureStep, Category as ShortcutCategory, Command, Keymap};
@@ -81,12 +81,15 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
         command_rows.extend(rows);
     }
     {
-        let view = view.clone();
+        // Weak: the view holds the page this list is on.
+        let view = view.downgrade();
         categories.connect_row_activated(move |_, row| {
             let Some(shortcut_category) = ShortcutCategory::ALL.get(row.index() as usize) else {
                 return;
             };
-            view.push_by_tag(&page_tag(*shortcut_category));
+            if let Some(view) = view.upgrade() {
+                view.push_by_tag(&page_tag(*shortcut_category));
+            }
         });
     }
 
@@ -106,34 +109,51 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
 
     // The list is one Tab stop: Tab leaves it for Reset all, whichever row
     // the reading cursor is on, and Shift+Tab from the button comes back.
+    // Each holds the other weakly: two siblings holding each other strongly
+    // from their own key handlers would never be freed.
     focus::make_single_tab_stop(
         &categories,
         {
-            let reset_all = reset_all.clone();
-            move || Some(reset_all.clone().upcast())
+            let reset_all = reset_all.downgrade();
+            move || reset_all.upgrade().map(Cast::upcast)
         },
         || None,
     );
     focus::make_single_tab_stop(&reset_all, || None, {
-        let categories = categories.clone();
-        move || Some(focus::list_focus_widget(&categories))
+        let categories = categories.downgrade();
+        move || {
+            categories
+                .upgrade()
+                .map(|categories| focus::list_focus_widget(&categories))
+        }
     });
 
     page.add_row(&categories);
     page.add_row(&reset_all);
 
     // Written from the keymap now and after every change, wherever it came
-    // from: this editor, Reset all, or another account's Settings page.
+    // from: this editor, Reset all, or another account's Settings page. The
+    // rows are held weakly: the preferences outlive this page, and a
+    // listener holding its rows would keep the whole page alive — and keep
+    // rewriting it — after the account it belongs to is gone.
+    let category_rows: Vec<_> = category_rows
+        .into_iter()
+        .map(|(shortcut_category, row)| (shortcut_category, row.downgrade()))
+        .collect();
+    let command_rows: Vec<_> = command_rows.iter().map(Rc::downgrade).collect();
     env.prefs.connect_changed({
         let keymap_of = env.prefs.clone();
         move |_| {
             let keymap = keymap_of.keymap();
             for (shortcut_category, row) in &category_rows {
-                let label = tg_summary::shortcut_category_row_label(&keymap, *shortcut_category);
-                set_row_text(row, &label, &label);
+                if let Some(row) = row.upgrade() {
+                    let label =
+                        tg_summary::shortcut_category_row_label(&keymap, *shortcut_category);
+                    set_row_text(&row, &label, &label);
+                }
             }
-            for command_row in &command_rows {
-                describe_command_row(&keymap, command_row);
+            for command_row in command_rows.iter().filter_map(Weak::upgrade) {
+                describe_command_row(&keymap, &command_row);
             }
         }
     });
@@ -350,13 +370,24 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
                     *capture.borrow_mut() = Capture::Holding(chord);
                 }
                 CaptureStep::Confirm(chord) => {
-                    let mut losers = Vec::new();
+                    let mut assigned = None;
                     env.prefs.update(|settings| {
-                        losers = settings
-                            .shortcuts
-                            .assign(command, chord)
-                            .unwrap_or_default();
+                        assigned = settings.shortcuts.assign(command, chord.clone());
                     });
+                    let Some(losers) = assigned else {
+                        // Refused, and nothing changed. The capture should
+                        // never hold such a chord, but if it and `assign` ever
+                        // disagree, the editor stays open and says so rather
+                        // than closing as if it had saved.
+                        held.set_label(&t!("settings-shortcuts-press"));
+                        save.set_sensitive(false);
+                        *capture.borrow_mut() = Capture::Waiting;
+                        env.announcer.announce(
+                            Class::Urgent,
+                            &tg_summary::shortcut_refused(command, &chord),
+                        );
+                        return;
+                    };
                     finish(&window, &command_row);
                     if let Some(taken) = tg_summary::shortcut_taken_from(&losers) {
                         env.announcer.announce(Class::Info, &taken);

@@ -77,11 +77,12 @@ fn device_row(
             if ctx.syncing.get() {
                 return;
             }
-            let chosen = choices
-                .borrow()
-                .get(drop_down.selected() as usize)
-                .cloned()
-                .unwrap_or_default();
+            // A position with no entry is no choice at all — not "System
+            // default", which written here would erase the device the user
+            // picked.
+            let Some(chosen) = choices.borrow().get(drop_down.selected() as usize).cloned() else {
+                return;
+            };
             let device = chosen.name.as_str();
             let spoken = match (direction, chosen.follows_system()) {
                 (Direction::Input, true) => t!("settings-audio-microphone-follows-system"),
@@ -121,7 +122,7 @@ fn device_row(
                         option.name.clone()
                     } else {
                         t!(
-                            "settings-audio-not-connected",
+                            "settings-device-not-connected",
                             device = option.name.as_str()
                         )
                     }
@@ -134,7 +135,7 @@ fn device_row(
                 .unwrap_or(0) as u32;
 
             *choices.borrow_mut() = options;
-            ctx.quietly(|| set_choices(&drop_down, &label_refs, selected));
+            set_choices(&ctx, &drop_down, &label_refs, selected);
         }
     };
     reload();

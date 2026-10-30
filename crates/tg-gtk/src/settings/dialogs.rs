@@ -4,23 +4,27 @@
 //! All three are keyboard-shaped: a list you arrow through, Space to tick,
 //! Enter to accept, Escape to abandon.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::prelude::*;
 use glib::clone;
 use tg_core::account::ProxyKind;
-use tg_core::types::{ChatId, ChatListKey, UserId};
+use tg_core::types::{ChatId, ChatListKey, User, UserId};
 use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use super::Ctx;
+use crate::announcer::Class;
 use crate::focus;
 
-/// Common modal shell: titled, Escape closes, content in a vertical box.
-fn shell(ctx: &Rc<Ctx>, title: &str) -> (gtk::Window, gtk::Box) {
+/// Common modal shell over `parent`: titled, Escape closes, content in a
+/// vertical box.
+fn shell(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
     let window = gtk::Window::builder()
-        .transient_for(&ctx.window)
+        .transient_for(parent)
         .modal(true)
         .title(title)
         .default_width(460)
@@ -37,16 +41,19 @@ fn shell(ctx: &Rc<Ctx>, title: &str) -> (gtk::Window, gtk::Box) {
     (window, content)
 }
 
-/// A checkable list of names. Returns the ids that were ticked when the user
-/// pressed Save; never fires on cancel.
+/// A checkable list of names over `parent`. `on_save` gets the ids ticked
+/// when the user pressed Save, and answers whether that closes the list: a
+/// caller that needs at least one tick refuses an empty Save, and the list
+/// stays open with its ticks as they were. Never fires on cancel. Returns
+/// the window, so a caller can follow it closing.
 fn pick(
-    ctx: &Rc<Ctx>,
+    parent: &gtk::Window,
     title: &str,
     entries: Vec<(i64, String)>,
-    selected: Vec<i64>,
-    on_save: impl Fn(Vec<i64>) + 'static,
-) {
-    let (window, content) = shell(ctx, title);
+    selected: &[i64],
+    on_save: impl Fn(Vec<i64>) -> bool + 'static,
+) -> gtk::Window {
+    let (window, content) = shell(parent, title);
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -101,8 +108,9 @@ fn pick(
                 .filter(|(_, check)| check.is_active())
                 .map(|(id, _)| *id)
                 .collect();
-            window.close();
-            on_save(chosen);
+            if on_save(chosen) {
+                window.close();
+            }
         }
     ));
 
@@ -127,19 +135,39 @@ fn pick(
     if !focus::focus_list(&list) {
         save.grab_focus();
     }
+    window
+}
+
+/// What the user did in an exception editor: whom it offered, and which of
+/// them were left ticked.
+///
+/// Applied to the list as the server holds it when the write goes out, not
+/// as it was when the editor opened — the editor can stay open for minutes,
+/// and a list read then and written back now would undo whatever another
+/// device changed in between.
+pub(super) struct ExceptionEdit {
+    offered: Vec<UserId>,
+    ticked: Vec<UserId>,
+}
+
+impl ExceptionEdit {
+    /// The list to write: the ticked people, plus anyone on `current` the
+    /// editor did not offer, so nobody leaves the list except by being
+    /// unticked (`account::apply_exception_edit`).
+    pub fn apply_to(&self, current: &[UserId]) -> Vec<UserId> {
+        tg_core::account::apply_exception_edit(current, &self.offered, &self.ticked)
+    }
 }
 
 /// Picks people for a privacy exception list: every contact, plus everyone
 /// already on the list who is not one (`account::exception_candidates`).
-/// `on_save` receives the list to write — the ticked people, plus anyone on
-/// `selected` the picker could not offer — so nobody leaves the list except
-/// by being unticked. A failed contact read opens nothing: an editor missing
-/// people would write their removal.
+/// A failed contact read opens nothing: an editor missing people would
+/// write their removal.
 pub(super) fn pick_users(
     ctx: &Rc<Ctx>,
     title: &str,
     selected: Vec<UserId>,
-    on_save: impl Fn(Vec<UserId>) + 'static,
+    on_save: impl Fn(ExceptionEdit) + 'static,
 ) {
     let ctx = Rc::clone(ctx);
     let title = title.to_owned();
@@ -148,44 +176,73 @@ pub(super) fn pick_users(
             Ok(contacts) => contacts,
             Err(error) => {
                 tracing::warn!(%error, "contacts read failed; exception editor not opened");
-                ctx.announcer.announce(
-                    crate::announcer::Class::Urgent,
-                    &t!("settings-privacy-contacts-unreadable"),
-                );
+                ctx.announcer
+                    .announce(Class::Urgent, &t!("settings-privacy-contacts-unreadable"));
                 return;
             }
         };
         let contact_ids: Vec<UserId> = contacts.iter().map(|user| user.id).collect();
         let offered = tg_core::account::exception_candidates(&contact_ids, &selected);
-        let mut entries: Vec<(i64, String)> = Vec::with_capacity(offered.len());
-        for &id in &offered {
-            let user = match contacts.iter().find(|user| user.id == id) {
-                Some(user) => Some(user.clone()),
-                None => ctx.session.fetch_user(id).await.ok(),
-            };
-            let name = user.map(|user| user.full_name()).unwrap_or_default();
-            let name = if name.trim().is_empty() {
-                t!("settings-user-fallback-name", id = id.to_string())
-            } else {
-                name
-            };
-            entries.push((id, name));
+        let mut known: HashMap<UserId, User> =
+            contacts.into_iter().map(|user| (user.id, user)).collect();
+        // The people on the list who are not contacts, read together rather
+        // than one round trip after another while the editor waits to open.
+        let reads: Vec<_> = offered
+            .iter()
+            .copied()
+            .filter(|id| !known.contains_key(id))
+            .map(|id| {
+                let session = Arc::clone(&ctx.session);
+                glib::spawn_future_local(async move { session.fetch_user(id).await })
+            })
+            .collect();
+        for read in reads {
+            match read.await {
+                Ok(Ok(user)) => {
+                    known.insert(user.id, user);
+                }
+                // Offered all the same, under their number: leaving them
+                // out would write them off the list.
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "exception list member read failed");
+                }
+                Err(error) => tracing::warn!(%error, "exception list member read dropped"),
+            }
         }
-        let previous = selected.clone();
-        pick(&ctx, &title, entries, selected, move |ticked| {
-            on_save(tg_core::account::apply_exception_edit(
-                &previous, &offered, &ticked,
-            ));
+        let entries: Vec<(i64, String)> = offered
+            .iter()
+            .map(|&id| {
+                let name = known.get(&id).map(User::full_name).unwrap_or_default();
+                let name = if name.trim().is_empty() {
+                    t!("settings-user-fallback-name", id = id.to_string())
+                } else {
+                    name
+                };
+                (id, name)
+            })
+            .collect();
+        pick(&ctx.window, &title, entries, &selected, move |ticked| {
+            on_save(ExceptionEdit {
+                offered: offered.clone(),
+                ticked,
+            });
+            true
         });
     });
 }
 
-/// Picks chats from the top of the main list.
-pub(super) fn pick_chats(ctx: &Rc<Ctx>, title: &str, on_save: impl Fn(Vec<ChatId>) + 'static) {
+/// Picks chats from the main list — all of it as far as it has loaded, not
+/// a first page: a chat further down has to be reachable too.
+fn pick_chats(
+    ctx: &Rc<Ctx>,
+    parent: &gtk::Window,
+    title: &str,
+    on_save: impl Fn(Vec<ChatId>) -> bool + 'static,
+) -> gtk::Window {
     let ids = ctx
         .session
         .store
-        .with_chat_list(ChatListKey::Main, |index| index.range(0, 100));
+        .with_chat_list(ChatListKey::Main, |index| index.range(0, index.len()));
     let entries: Vec<(i64, String)> = ids
         .into_iter()
         .filter_map(|id| ctx.session.store.chat(id))
@@ -198,13 +255,13 @@ pub(super) fn pick_chats(ctx: &Rc<Ctx>, title: &str, on_save: impl Fn(Vec<ChatId
             (chat.id, title)
         })
         .collect();
-    pick(ctx, title, entries, Vec::new(), on_save);
+    pick(parent, title, entries, &[], on_save)
 }
 
 /// Sets, changes or removes two-step verification. Leaving the new password
 /// empty removes it, which is how every Telegram client spells "turn it off".
 pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, &t!("settings-two-step-title"));
+    let (window, content) = shell(&ctx.window, &t!("settings-two-step-title"));
     window.set_default_height(360);
 
     let explain = gtk::Label::builder()
@@ -265,6 +322,12 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
+    // One request at a time. A second Save while the first is out would send
+    // the old password again after the first had already replaced it, and
+    // its refusal would be read out as a failure over a change that worked.
+    // A flag rather than an insensitive button: the button has focus, and an
+    // insensitive focus widget leaves the screen reader nowhere.
+    let saving = Rc::new(Cell::new(false));
     save.connect_clicked(clone!(
         #[strong]
         ctx,
@@ -284,7 +347,12 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
         status,
         #[strong]
         on_done,
+        #[strong]
+        saving,
         move |_| {
+            if saving.get() {
+                return;
+            }
             let new_password = Zeroizing::new(new.text().to_string());
             let repeated = Zeroizing::new(confirm.text().to_string());
             if *new_password != *repeated {
@@ -298,8 +366,10 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
             let hint_text = hint.text().to_string();
             let email_text = email.text().trim().to_owned();
             let removing = new_password.is_empty();
+            saving.set(true);
             let ctx = Rc::clone(&ctx);
             let on_done = Rc::clone(&on_done);
+            let saving = Rc::clone(&saving);
             glib::spawn_future_local(async move {
                 let result = ctx
                     .session
@@ -310,6 +380,7 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
                         (!email_text.is_empty()).then_some(email_text.as_str()),
                     )
                     .await;
+                saving.set(false);
                 match result {
                     Ok(_) => {
                         ctx.announcer.announce(
@@ -342,9 +413,23 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     }
 }
 
+/// A port as typed, when it is one: 1 to 65535. Checked here rather than
+/// left to TDLib, whose refusal ("Wrong port number") is in English and
+/// comes after a round trip.
+fn proxy_port(text: &str) -> Option<u16> {
+    text.trim().parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+/// Says why a form cannot be sent yet: on the form's status line, and aloud,
+/// because the button that was pressed did nothing visible.
+fn refuse(ctx: &Ctx, status: &gtk::Label, message: &str) {
+    status.set_label(message);
+    ctx.announcer.announce(Class::Urgent, message);
+}
+
 /// Adds a proxy.
 pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, &t!("settings-proxy-title"));
+    let (window, content) = shell(&ctx.window, &t!("settings-proxy-title"));
     window.set_default_height(380);
 
     let server = gtk::Entry::new();
@@ -392,6 +477,9 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
+    // One request at a time, for the same reason as two-step verification:
+    // a repeated Enter would otherwise send it again before the first answer.
+    let adding = Rc::new(Cell::new(false));
     save.connect_clicked(clone!(
         #[strong]
         ctx,
@@ -413,16 +501,21 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
         status,
         #[strong]
         on_done,
+        #[strong]
+        adding,
         move |_| {
-            let host = server.text().trim().to_owned();
-            let Ok(port_number) = port.text().trim().parse::<i64>() else {
-                status.set_label(&t!("settings-proxy-port-not-number"));
-                return;
-            };
-            if host.is_empty() {
-                status.set_label(&t!("settings-proxy-server-required"));
+            if adding.get() {
                 return;
             }
+            let host = server.text().trim().to_owned();
+            if host.is_empty() {
+                refuse(&ctx, &status, &t!("settings-proxy-server-required"));
+                return;
+            }
+            let Some(port_number) = proxy_port(&port.text()) else {
+                refuse(&ctx, &status, &t!("settings-proxy-port-invalid"));
+                return;
+            };
             let proxy_kind = match kind.selected() {
                 1 => ProxyKind::Http {
                     username: username.text().to_string(),
@@ -431,22 +524,30 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
                     // tunnels TCP through `CONNECT`, as before.
                     http_only: false,
                 },
-                2 => ProxyKind::Mtproto {
-                    secret: secret.text().to_string(),
-                },
+                2 => {
+                    let secret = secret.text().trim().to_owned();
+                    if secret.is_empty() {
+                        refuse(&ctx, &status, &t!("settings-proxy-secret-required"));
+                        return;
+                    }
+                    ProxyKind::Mtproto { secret }
+                }
                 _ => ProxyKind::Socks5 {
                     username: username.text().to_string(),
                     password: password.text().to_string(),
                 },
             };
+            adding.set(true);
             let ctx = Rc::clone(&ctx);
             let on_done = Rc::clone(&on_done);
+            let adding = Rc::clone(&adding);
             glib::spawn_future_local(async move {
-                match ctx
+                let added = ctx
                     .session
                     .add_proxy(&host, port_number, &proxy_kind, true)
-                    .await
-                {
+                    .await;
+                adding.set(false);
+                match added {
                     Ok(()) => {
                         ctx.announcer
                             .announce(crate::announcer::Class::Info, &t!("settings-proxy-added"));
@@ -469,8 +570,13 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 }
 
 /// Creates a chat folder from a name and a set of chats.
+///
+/// The name stays where it was typed until the folder exists: the chat list
+/// opens over this window rather than in its place, so leaving the list, a
+/// Save with nothing ticked, or a refused request all come back to a name
+/// that is still there instead of an editor that has to be started again.
 pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
-    let (window, content) = shell(ctx, &t!("settings-folder-new-title"));
+    let (window, content) = shell(&ctx.window, &t!("settings-folder-new-title"));
     window.set_default_height(220);
 
     let name = gtk::Entry::new();
@@ -495,6 +601,9 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     crate::widgets::close_on_click(&cancel, &window);
 
     let on_done = Rc::new(on_done);
+    // Set from the chosen chats going out until the answer: a second folder
+    // is not started from the same name meanwhile.
+    let creating = Rc::new(Cell::new(false));
     next.connect_clicked(clone!(
         #[strong]
         ctx,
@@ -506,42 +615,84 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
         status,
         #[strong]
         on_done,
+        #[strong]
+        creating,
         move |_| {
-            let title = name.text().trim().to_owned();
-            if title.is_empty() {
-                status.set_label(&t!("settings-folder-name-required"));
+            if creating.get() {
                 return;
             }
-            window.close();
-            let ctx2 = Rc::clone(&ctx);
-            let on_done = Rc::clone(&on_done);
-            pick_chats(&ctx, &t!("settings-folder-chats-title"), move |chat_ids| {
-                if chat_ids.is_empty() {
-                    ctx2.announcer.announce(
-                        crate::announcer::Class::Info,
-                        &t!("settings-folder-needs-chat"),
-                    );
-                    return;
-                }
-                let ctx3 = Rc::clone(&ctx2);
-                let title = title.clone();
+            let title = name.text().trim().to_owned();
+            if title.is_empty() {
+                refuse(&ctx, &status, &t!("settings-folder-name-required"));
+                return;
+            }
+            let picker = pick_chats(&ctx, &window, &t!("settings-folder-chats-title"), {
+                let ctx = Rc::clone(&ctx);
                 let on_done = Rc::clone(&on_done);
-                glib::spawn_future_local(async move {
-                    match ctx3.session.create_chat_folder(&title, chat_ids).await {
-                        Ok(()) => {
-                            ctx3.announcer.announce(
-                                crate::announcer::Class::Info,
-                                &t!("settings-folder-created"),
-                            );
-                            on_done();
-                        }
-                        Err(e) => ctx3.announcer.announce(
-                            crate::announcer::Class::Urgent,
-                            &t!("common-error-detail", error = e.to_string()),
-                        ),
+                let creating = Rc::clone(&creating);
+                let (window, name, status) =
+                    (window.downgrade(), name.downgrade(), status.downgrade());
+                move |chat_ids| {
+                    if chat_ids.is_empty() {
+                        // The list stays open, ticks and all.
+                        ctx.announcer
+                            .announce(Class::Urgent, &t!("settings-folder-needs-chat"));
+                        return false;
                     }
-                });
+                    creating.set(true);
+                    let ctx = Rc::clone(&ctx);
+                    let title = title.clone();
+                    let on_done = Rc::clone(&on_done);
+                    let creating = Rc::clone(&creating);
+                    let (window, name, status) = (window.clone(), name.clone(), status.clone());
+                    glib::spawn_future_local(async move {
+                        let created = ctx.session.create_chat_folder(&title, chat_ids).await;
+                        creating.set(false);
+                        match created {
+                            Ok(()) => {
+                                ctx.announcer
+                                    .announce(Class::Info, &t!("settings-folder-created"));
+                                if let Some(window) = window.upgrade() {
+                                    window.close();
+                                }
+                                on_done();
+                            }
+                            Err(e) => {
+                                // Back to the name, which is still there to
+                                // try again with.
+                                let message = t!("common-error-detail", error = e.to_string());
+                                if let Some(status) = status.upgrade() {
+                                    status.set_label(&message);
+                                }
+                                ctx.announcer.announce(Class::Urgent, &message);
+                                if let Some(name) = name.upgrade() {
+                                    name.grab_focus();
+                                }
+                            }
+                        }
+                    });
+                    true
+                }
             });
+            // Leaving the list without a folder — Cancel, Escape — lands back
+            // on the name rather than wherever the window manager puts focus.
+            picker.connect_close_request(clone!(
+                #[weak]
+                window,
+                #[weak]
+                name,
+                #[strong]
+                creating,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_| {
+                    if !creating.get() {
+                        window.present();
+                        name.grab_focus();
+                    }
+                    glib::Propagation::Proceed
+                }
+            ));
         }
     ));
 
@@ -564,4 +715,30 @@ fn labelled(text: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     let accessible: gtk::Accessible = widget.clone().upcast::<gtk::Widget>().into();
     accessible.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
     box_
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_port_is_a_number_from_one_to_65535() {
+        assert_eq!(proxy_port("1080"), Some(1080));
+        assert_eq!(proxy_port(" 443 "), Some(443));
+        assert_eq!(proxy_port("65535"), Some(65535));
+        for refused in ["0", "65536", "-5", "99999999999", "", "port"] {
+            assert_eq!(proxy_port(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_exception_edit_applies_to_the_list_as_it_is_now() {
+        // Opened over [2, 9]; offered contacts 1 and 2 plus 9; the user
+        // ticked 1 and left 9. Meanwhile another device added 7.
+        let edit = ExceptionEdit {
+            offered: vec![1, 2, 9],
+            ticked: vec![1, 9],
+        };
+        assert_eq!(edit.apply_to(&[2, 9, 7]), vec![1, 9, 7]);
+    }
 }

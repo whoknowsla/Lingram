@@ -32,18 +32,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
 
     let languages = Rc::new(tg_i18n::languages());
     let running = tg_i18n::current();
-    let name_of = {
-        let languages = Rc::clone(&languages);
-        move |code: &str| {
-            languages
-                .iter()
-                .find(|language| language.code == code)
-                .map_or_else(|| code.to_owned(), |language| language.name.clone())
-        }
-    };
     let chosen = chosen_language(&ctx.prefs.get());
 
-    let description = t!("settings-language-description");
     let (choice, drop_down) = language_choice(&languages, chosen);
     row.add_row(choice.widget());
 
@@ -54,47 +44,27 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     );
     row.add_row(&restart_row);
 
-    // The caption, the combo box's description and the restart row all say
-    // the same thing: whether a language is waiting for a restart. The row
-    // is shown only then, so it is never a stop that would do nothing.
-    let show = {
-        let choice = choice.clone();
-        let drop_down = drop_down.clone();
-        let restart_row = restart_row.clone();
-        let name_of = name_of.clone();
-        move |chosen: &str| {
-            let pending = chosen != running;
-            let caption = if pending {
-                t!(
-                    "settings-language-pending-caption",
-                    current = name_of(running),
-                    chosen = name_of(chosen)
-                )
-            } else {
-                description.clone()
-            };
-            choice.set_subtitle(&caption);
-            drop_down.update_property(&[gtk::accessible::Property::Description(&caption)]);
-            restart_row.set_visible(pending);
-        }
-    };
-
     // The page follows the saved choice wherever it was made — here, or on
     // the Language page of another account's Settings, which is the same
     // preference — and is written once now. Following is done quietly, so it
-    // is not taken for the user choosing. Weak: the preferences outlive any
-    // one account's Settings.
+    // is not taken for the user choosing. Everything the listener reaches is
+    // held weakly: the preferences outlive any one account's Settings, and a
+    // listener holding this page's widgets would keep them alive, and keep
+    // rewriting them, for as long as the application runs.
     ctx.prefs.connect_changed({
         let ctx = Rc::downgrade(ctx);
-        let drop_down = drop_down.clone();
+        let choice = choice.downgrade();
+        let restart_row = restart_row.downgrade();
         let languages = Rc::clone(&languages);
         move |settings| {
-            let Some(ctx) = ctx.upgrade() else {
+            let (Some(ctx), Some(choice), Some(restart_row)) =
+                (ctx.upgrade(), choice.upgrade(), restart_row.upgrade())
+            else {
                 return;
             };
             let chosen = chosen_language(settings);
-            select(&ctx, &drop_down, &languages, chosen);
-            show(chosen);
+            select(&ctx, choice.drop_down(), &languages, chosen);
+            show_pending(&choice, &restart_row, &languages, running, chosen);
         }
     });
 
@@ -118,9 +88,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
             {
                 Ok(()) => {
                     let said = if code == running {
-                        t!("settings-language-unchanged", language = name_of(code))
+                        t!(
+                            "settings-language-unchanged",
+                            language = language_name(&languages, code)
+                        )
                     } else {
-                        t!("settings-language-pending", language = name_of(code))
+                        t!(
+                            "settings-language-pending",
+                            language = language_name(&languages, code)
+                        )
                     };
                     ctx.announcer.announce(Class::Info, &said);
                 }
@@ -156,6 +132,38 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     }
 
     row
+}
+
+/// A language under its own name, or its code when it does not ship.
+fn language_name(languages: &[tg_i18n::Language], code: &str) -> String {
+    languages
+        .iter()
+        .find(|language| language.code == code)
+        .map_or_else(|| code.to_owned(), |language| language.name.clone())
+}
+
+/// The caption, the combo box's description and the restart row all say the
+/// same thing: whether a language is waiting for a restart. The row is shown
+/// only then, so it is never a stop that would do nothing.
+fn show_pending(
+    choice: &ChoiceRow,
+    restart_row: &adw::ActionRow,
+    languages: &[tg_i18n::Language],
+    running: &str,
+    chosen: &str,
+) {
+    let pending = chosen != running;
+    let caption = if pending {
+        t!(
+            "settings-language-pending-caption",
+            current = language_name(languages, running),
+            chosen = language_name(languages, chosen)
+        )
+    } else {
+        t!("settings-language-description")
+    };
+    choice.set_subtitle(&caption);
+    restart_row.set_visible(pending);
 }
 
 /// The combo box itself: every shipped language under its own name, with

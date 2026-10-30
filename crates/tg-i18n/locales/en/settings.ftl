@@ -15,6 +15,11 @@ settings-device-system-default = System default
 # A person or chat that has no name to show; $id is its number.
 settings-user-fallback-name = User { $id }
 settings-chat-fallback-name = Chat { $id }
+# A remembered device — microphone, speaker, camera — that is unplugged now.
+settings-device-not-connected = { $device } — not connected
+# The line under a value or list that could not be read from Telegram;
+# $error is the reason as TDLib gave it.
+settings-read-failed = Could not be read: { $error }
 
 ## Account.
 
@@ -28,6 +33,11 @@ settings-account-phone = Phone number
 settings-account-name-updated = Name updated
 settings-account-username-updated = Username updated
 settings-account-bio-updated = Bio updated
+# Applying the name before this visit's read of the profile has landed:
+# the half not yet read would have been sent empty.
+settings-account-name-not-read = The name was not changed: your profile has not been read from Telegram yet
+# $error is the reason as TDLib gave it.
+settings-account-profile-unreadable = Your profile could not be read: { $error }
 # The row's title, its button, and the button that confirms it.
 settings-account-log-out = Log out
 settings-account-log-out-subtitle = Ends this session and erases the local database
@@ -93,6 +103,9 @@ settings-two-step-email-optional = Recovery email address, optional
 settings-two-step-mismatch = The two new passwords do not match
 settings-two-step-turned-off = Two-step verification turned off
 settings-two-step-updated = Two-step verification updated
+# Which form opens depends on whether a password is set; $error is the
+# reason as TDLib gave it.
+settings-two-step-unreadable = Could not read whether a password is set, so nothing was opened: { $error }
 
 ## Picking people or chats.
 
@@ -173,19 +186,20 @@ settings-audio-speaker = Speaker
 settings-audio-speaker-subtitle = Plays voice messages, media, sound cues and calls
 settings-audio-speaker-follows-system = Speaker follows the system default
 settings-audio-speaker-set = Speaker set to { $device }
-# A remembered device that is unplugged now.
-settings-audio-not-connected = { $device } — not connected
 
 ## Calls.
 
 settings-calls-title = Calls
+settings-calls-subtitle = The camera for video calls, and the call media engine
 settings-calls-camera-description = The camera new video calls use
 settings-calls-unavailable = Call media unavailable
 settings-calls-unavailable-subtitle = Run scripts/setup-ntgcalls.sh, then restart Lingram
 settings-calls-engine = Call media engine
 settings-calls-engine-no-version = NTgCalls, version not reported
 settings-calls-camera = Camera
-settings-calls-camera-saved = Default call camera saved
+settings-calls-camera-follows-system = Camera follows the system default
+# $device is the camera's name as the system gives it.
+settings-calls-camera-set = Camera set to { $device }
 
 ## Devices and connections.
 
@@ -209,11 +223,18 @@ settings-devices-ttl-week = After 1 week
 settings-devices-ttl-month = After 1 month
 settings-devices-ttl-three-months = After 3 months
 settings-devices-ttl-six-months = After 6 months
+# A limit set on another device that is none of the four above.
+settings-devices-ttl-days = { $count ->
+    [one] After 1 day
+   *[other] After { $count } days
+}
 settings-devices-ttl-updated = Updated
 settings-devices-unknown-application = Unknown application
 settings-devices-device-logged-out = Device logged out
 settings-devices-websites = Connected websites
 settings-devices-disconnect-all = Disconnect all
+settings-devices-disconnect-all-heading = Disconnect all websites?
+settings-devices-disconnect-all-body = Every website you logged in to with Telegram will be logged out, and you will have to log in to each of them again.
 settings-devices-websites-disconnected = All websites disconnected
 settings-devices-website-count = { $count ->
     [one] 1 website
@@ -250,8 +271,9 @@ settings-proxy-password = Password
 settings-proxy-password-optional = Password, optional
 settings-proxy-secret = MTProto secret
 settings-proxy-add-and-use = Add and use
-settings-proxy-port-not-number = The port must be a number
+settings-proxy-port-invalid = The port must be a number from 1 to 65535
 settings-proxy-server-required = A server address is required
+settings-proxy-secret-required = An MTProto proxy needs its secret
 settings-proxy-added = Proxy added and in use
 
 ## Appearance.

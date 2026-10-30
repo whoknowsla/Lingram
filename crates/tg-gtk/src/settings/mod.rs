@@ -35,7 +35,10 @@ mod shortcuts;
 pub(crate) use shortcuts::Env as ShortcutsEnv;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
@@ -47,6 +50,9 @@ use crate::focus;
 use crate::prefs::Prefs;
 use crate::widgets::page_shell;
 
+/// The Settings tab. Keep it for as long as `root` is on screen: the tab's
+/// own handlers hold its navigation — and through it every category —
+/// weakly, so that dropping this is what lets an account's Settings go.
 pub struct Settings {
     pub root: gtk::Widget,
     inner: Rc<Navigation>,
@@ -75,6 +81,15 @@ struct Navigation {
     list: gtk::ListBox,
     /// Tag of the open category page, if any.
     open: RefCell<Option<String>>,
+    /// The row the open category was opened from, which Back returns focus
+    /// to. Asking the list does not work: GTK forgets a list's focus child
+    /// once focus moves into the page, and this list selects nothing, so the
+    /// list alone would always answer with its first row.
+    opened_from: RefCell<Option<gtk::ListBoxRow>>,
+    /// The categories, owned here. Everything inside a category — its rows'
+    /// handlers, its own reload — holds it weakly: a widget in the category's
+    /// group holding the group strongly is a cycle nothing ever breaks.
+    categories: Vec<Category>,
     announcer: Announcer,
 }
 
@@ -91,11 +106,32 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     /// Runs `edit` with the echo guard raised.
+    ///
+    /// The guard is put back to what it was rather than lowered, so a nested
+    /// call — a listener that runs inside another quiet edit — cannot drop it
+    /// in the middle of the outer edit and let the rest of it go to the
+    /// server as if the user had made it. Restored on unwind too.
     pub fn quietly(&self, edit: impl FnOnce()) {
-        self.syncing.set(true);
-        edit();
-        self.syncing.set(false);
+        raised(&self.syncing, edit);
     }
+}
+
+/// Runs `edit` with `flag` set, then puts it back to what it was.
+fn raised(flag: &Cell<bool>, edit: impl FnOnce()) {
+    struct Restore<'a> {
+        flag: &'a Cell<bool>,
+        previous: bool,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.flag.set(self.previous);
+        }
+    }
+    let _restore = Restore {
+        previous: flag.replace(true),
+        flag,
+    };
+    edit();
 }
 
 pub fn build(
@@ -158,6 +194,7 @@ pub fn build(
         list.append(&category.entry_row());
         view.add(&category.page());
     }
+    let categories = Vec::from(categories);
 
     let list_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_column.set_margin_top(12);
@@ -184,31 +221,37 @@ pub fn build(
         view: view.clone(),
         list: list.clone(),
         open: RefCell::new(None),
+        opened_from: RefCell::new(None),
+        categories,
         announcer: announcer.clone(),
     });
 
-    // Opening a category loads it from the server first, then pushes.
-    let openers: Vec<(String, Rc<dyn Fn()>)> = categories
-        .iter()
-        .map(|category| (category.tag.clone(), category.loader()))
-        .collect();
+    // Opening a category loads it from the server first, then pushes. Both
+    // handlers below hold the navigation weakly: it holds the list and the
+    // view they are connected to.
     {
-        let navigation = Rc::clone(&navigation);
+        let navigation = Rc::downgrade(&navigation);
         list.connect_row_activated(move |_, row| {
-            let index = row.index();
-            let Some((tag, load)) = openers.get(index as usize) else {
+            let Some(navigation) = navigation.upgrade() else {
                 return;
             };
-            load();
-            navigation.view.push_by_tag(tag);
+            let Some(category) = navigation.categories.get(row.index() as usize).cloned() else {
+                return;
+            };
+            *navigation.opened_from.borrow_mut() = Some(row.clone());
+            category.loader()();
+            navigation.view.push_by_tag(category.tag());
         });
     }
 
     // The page a category lives on is only known to the view; asking it back
     // is how the shell knows whether Escape has a page to pop.
     {
-        let navigation = Rc::clone(&navigation);
+        let navigation = Rc::downgrade(&navigation);
         view.connect_visible_page_notify(move |view| {
+            let Some(navigation) = navigation.upgrade() else {
+                return;
+            };
             let tag = view
                 .visible_page()
                 .and_then(|page| page.tag())
@@ -227,7 +270,10 @@ pub fn build(
             if inside {
                 navigation.announcer.announce(Class::Info, &title);
             } else if was_inside {
-                focus::focus_list(&navigation.list);
+                let opened_from = navigation.opened_from.borrow_mut().take();
+                if !opened_from.is_some_and(|row| row.grab_focus()) {
+                    focus::focus_list(&navigation.list);
+                }
                 navigation
                     .announcer
                     .announce(Class::Info, &t!("settings-title"));
@@ -251,17 +297,34 @@ pub fn build(
 /// assistive technology meets exactly one node per category with no state to
 /// interpret — the category is a place you go, not a thing that unfolds.
 #[derive(Clone)]
-pub(crate) struct Category {
+pub(crate) struct Category(Rc<CategoryParts>);
+
+struct CategoryParts {
     /// Both the page tag and the row's identity, so activating row *n* opens
     /// page *n* without either side holding a widget reference.
     tag: String,
     title: String,
     subtitle: String,
     /// The tile beside the title: icon candidates and a peer colour.
-    icon: Option<(&'static [&'static str], usize)>,
+    icon: Cell<Option<(&'static [&'static str], usize)>>,
     group: adw::PreferencesGroup,
     /// Loads the category's server state; run each time the page opens.
-    load: Rc<RefCell<Option<Loader>>>,
+    load: RefCell<Option<Loader>>,
+}
+
+/// A category as its own rows and its own reload hold it.
+///
+/// Those all live inside the category's group, so a strong hold from any of
+/// them — a Delete button's handler, the reload closure the category itself
+/// stores — would keep the group alive for as long as the group exists, which
+/// is forever. The navigation owns the category; everything inside it asks.
+#[derive(Clone)]
+pub(crate) struct WeakCategory(Weak<CategoryParts>);
+
+impl WeakCategory {
+    pub fn upgrade(&self) -> Option<Category> {
+        self.0.upgrade().map(Category)
+    }
 }
 
 /// A category's "read this back from the server" closure.
@@ -280,29 +343,37 @@ fn clamped(child: &impl IsA<gtk::Widget>) -> adw::Clamp {
 /// `tag` names the page for navigation and never changes; `title` is what the
 /// row and the page say, in the interface language.
 pub(crate) fn category(tag: &str, title: &str, subtitle: &str) -> Category {
-    Category {
+    Category(Rc::new(CategoryParts {
         tag: tag.to_owned(),
         title: title.to_owned(),
         subtitle: subtitle.to_owned(),
-        icon: None,
+        icon: Cell::new(None),
         group: adw::PreferencesGroup::new(),
-        load: Rc::new(RefCell::new(None)),
-    }
+        load: RefCell::new(None),
+    }))
 }
 
 impl Category {
     /// Gives the category's row a coloured icon tile. Paint only.
-    pub fn with_icon(mut self, icons: &'static [&'static str], color: usize) -> Self {
-        self.icon = Some((icons, color));
+    pub fn with_icon(self, icons: &'static [&'static str], color: usize) -> Self {
+        self.0.icon.set(Some((icons, color)));
         self
     }
 
+    pub fn downgrade(&self) -> WeakCategory {
+        WeakCategory(Rc::downgrade(&self.0))
+    }
+
+    fn tag(&self) -> &str {
+        &self.0.tag
+    }
+
     pub fn add_row(&self, row: &impl IsA<gtk::Widget>) {
-        self.group.add(row);
+        self.0.group.add(row);
     }
 
     pub fn remove_row(&self, row: &impl IsA<gtk::Widget>) {
-        self.group.remove(row);
+        self.0.group.remove(row);
     }
 
     /// The row in the categories list.
@@ -314,13 +385,13 @@ impl Category {
     /// whole sentence, and the labels inside it are presentation-only.
     fn entry_row(&self) -> gtk::ListBoxRow {
         let title = gtk::Label::builder()
-            .label(&self.title)
+            .label(&self.0.title)
             .xalign(0.0)
             .css_classes(["category-title"])
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
         let subtitle = gtk::Label::builder()
-            .label(&self.subtitle)
+            .label(&self.0.subtitle)
             .xalign(0.0)
             .wrap(true)
             .css_classes(["category-subtitle"])
@@ -342,7 +413,9 @@ impl Category {
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
         if let Some(tile) = self
+            .0
             .icon
+            .get()
             .and_then(|(icons, color)| crate::style::icon_tile(icons, color))
         {
             content.append(&tile);
@@ -360,8 +433,8 @@ impl Category {
         row.update_property(&[
             gtk::accessible::Property::Label(&t!(
                 "settings-category-row",
-                title = self.title.as_str(),
-                subtitle = self.subtitle.as_str()
+                title = self.0.title.as_str(),
+                subtitle = self.0.subtitle.as_str()
             )),
             gtk::accessible::Property::Description(&t!("settings-category-row-description")),
         ]);
@@ -375,7 +448,7 @@ impl Category {
         column.set_margin_bottom(12);
         column.set_margin_start(12);
         column.set_margin_end(12);
-        column.append(&self.group);
+        column.append(&self.0.group);
 
         // Not a stop of its own: every category page holds focusable rows,
         // and an unnamed scroll pane before them is a Tab that says nothing.
@@ -386,14 +459,14 @@ impl Category {
             .vexpand(true)
             .build();
         adw::NavigationPage::builder()
-            .child(&page_shell(&scroller, &self.title))
-            .title(&self.title)
-            .tag(&self.tag)
+            .child(&page_shell(&scroller, &self.0.title))
+            .title(&self.0.title)
+            .tag(&self.0.tag)
             .build()
     }
 
     fn loader(&self) -> Loader {
-        match self.load.borrow().clone() {
+        match self.0.load.borrow().clone() {
             Some(load) => load,
             None => Rc::new(|| {}),
         }
@@ -406,7 +479,7 @@ impl Category {
 /// server settings are read back on every visit, never cached and assumed
 /// (`design-lessons.md`).
 pub(crate) fn on_open(category: &Category, load: impl Fn() + 'static) {
-    *category.load.borrow_mut() = Some(Rc::new(load));
+    *category.0.load.borrow_mut() = Some(Rc::new(load));
 }
 
 pub(crate) fn action_row(title: &str, subtitle: &str) -> adw::ActionRow {
@@ -500,16 +573,21 @@ pub(crate) fn choice_row(
         ChoiceRow {
             widget: row,
             caption,
+            drop_down: drop_down.clone(),
         },
         drop_down,
     )
 }
 
 /// A choice row, with the caption that doubles as its live summary.
+///
+/// It holds its own drop-down, so a handler connected to that drop-down must
+/// not hold the row: that would be the widget keeping itself alive.
 #[derive(Clone)]
 pub(crate) struct ChoiceRow {
     widget: gtk::Box,
     caption: gtk::Label,
+    drop_down: gtk::DropDown,
 }
 
 impl ChoiceRow {
@@ -517,16 +595,158 @@ impl ChoiceRow {
         &self.widget
     }
 
-    /// Updates the line under the title (what the current answer means).
+    pub fn drop_down(&self) -> &gtk::DropDown {
+        &self.drop_down
+    }
+
+    /// For something that outlives the row — a preference listener — to
+    /// reach it without keeping it alive.
+    pub fn downgrade(&self) -> WeakChoiceRow {
+        WeakChoiceRow {
+            widget: self.widget.downgrade(),
+            caption: self.caption.downgrade(),
+            drop_down: self.drop_down.downgrade(),
+        }
+    }
+
+    /// Updates the line under the title (what the current answer means),
+    /// and the combo box's description with it: the caption is drawn for
+    /// sight only, so the description is what a screen reader reads.
     pub fn set_subtitle(&self, text: &str) {
         self.caption.set_label(text);
+        self.drop_down
+            .update_property(&[gtk::accessible::Property::Description(text)]);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakChoiceRow {
+    widget: glib::WeakRef<gtk::Box>,
+    caption: glib::WeakRef<gtk::Label>,
+    drop_down: glib::WeakRef<gtk::DropDown>,
+}
+
+impl WeakChoiceRow {
+    pub fn upgrade(&self) -> Option<ChoiceRow> {
+        Some(ChoiceRow {
+            widget: self.widget.upgrade()?,
+            caption: self.caption.upgrade()?,
+            drop_down: self.drop_down.upgrade()?,
+        })
     }
 }
 
 /// Replaces a drop-down's options, keeping its accessible name.
-pub(crate) fn set_choices(drop_down: &gtk::DropDown, options: &[&str], selected: u32) {
-    drop_down.set_model(Some(&gtk::StringList::new(options)));
-    drop_down.set_selected(selected);
+///
+/// Swapping the model moves the selection — to nothing, then to `selected` —
+/// and each move is a `notify::selected` the drop-down's own handler would
+/// otherwise take for the user choosing. So the swap is done under the echo
+/// guard, here, rather than trusting every caller to remember it.
+pub(crate) fn set_choices(ctx: &Ctx, drop_down: &gtk::DropDown, options: &[&str], selected: u32) {
+    ctx.quietly(|| {
+        drop_down.set_model(Some(&gtk::StringList::new(options)));
+        drop_down.set_selected(selected);
+    });
+}
+
+/// A drop-down's values with the one in force added, in order, when it is
+/// not among them.
+///
+/// Another client can set a value this list does not offer. Drawing the
+/// nearest entry instead — or the first, "Off" for a timer that is running —
+/// shows an answer the server does not hold, one touch away from being
+/// written over the real one. `self_destruct_options_for` is the same rule
+/// for a chat's timer.
+pub(crate) fn options_with(base: &[i64], current: i64) -> Vec<i64> {
+    let mut options = base.to_vec();
+    if !options.contains(&current) {
+        let at = options
+            .iter()
+            .position(|option| *option > current)
+            .unwrap_or(options.len());
+        options.insert(at, current);
+    }
+    options
+}
+
+/// The line a row shows when what it describes could not be read: neither
+/// "Reading…" forever nor an empty answer ("No folders") the server never
+/// gave. Logged here, once, for every such row.
+pub(crate) fn read_failed(what: &'static str, error: &tg_core::TdError) -> String {
+    tracing::warn!(%error, what, "settings read failed");
+    t!("settings-read-failed", error = error.to_string())
+}
+
+/// Numbers something's reads and changes, so a slow answer cannot draw over
+/// a newer one.
+///
+/// A category reload is several round trips, and a page can be reloaded
+/// while one is still out — opened twice, or read back after a write. Each
+/// reload takes a stamp, draws nothing once a newer one has begun, and draws
+/// each section in one go after its read (clear and add with no `await`
+/// between), so two reloads can neither double a list nor mix two answers.
+/// The same counter, advanced by every flip of a switch or a combo box, stops
+/// a read sent before the flip from putting the old answer back over it.
+#[derive(Clone, Default)]
+pub(crate) struct Generation(Rc<Cell<u64>>);
+
+impl Generation {
+    /// Starts a new generation and returns its stamp.
+    pub fn advance(&self) -> u64 {
+        let stamp = self.0.get().wrapping_add(1);
+        self.0.set(stamp);
+        stamp
+    }
+
+    /// The stamp in force now, for a read that should only draw if nothing
+    /// newer starts before it lands.
+    pub fn current(&self) -> u64 {
+        self.0.get()
+    }
+
+    pub fn is_current(&self, stamp: u64) -> bool {
+        self.0.get() == stamp
+    }
+}
+
+/// One setting's server round trips, run one after another.
+///
+/// A write here is read-modify-write: read the whole object, change one
+/// field, write it back whole. Two in flight together both read the same
+/// object, and the second write puts back what the first one changed — two
+/// switches flipped in quick succession, and the first flip is undone on the
+/// server while its switch still shows it. Queued, each read sees the write
+/// before it, and the writes land in the order the user made them. A page's
+/// read of the same setting goes through the same queue, so it can never be
+/// answered from before a write and drawn after it.
+#[derive(Clone, Default)]
+pub(crate) struct Serial(Rc<SerialQueue>);
+
+#[derive(Default)]
+struct SerialQueue {
+    running: Cell<bool>,
+    tasks: RefCell<VecDeque<Pin<Box<dyn Future<Output = ()>>>>>,
+}
+
+impl Serial {
+    /// Queues `task`; it starts when everything queued before it has ended.
+    pub fn push(&self, task: impl Future<Output = ()> + 'static) {
+        self.0.tasks.borrow_mut().push_back(Box::pin(task));
+        if self.0.running.replace(true) {
+            return;
+        }
+        let queue = Rc::clone(&self.0);
+        glib::spawn_future_local(async move {
+            loop {
+                let next = queue.tasks.borrow_mut().pop_front();
+                let Some(task) = next else {
+                    break;
+                };
+                task.await;
+            }
+            queue.running.set(false);
+        });
+    }
 }
 
 pub(crate) fn destructive_button_row(
@@ -592,7 +812,7 @@ pub(crate) fn run(
 /// focus nowhere.
 pub(crate) fn run_and_reload(
     ctx: &Rc<Ctx>,
-    category: &Category,
+    category: &WeakCategory,
     landing: Option<gtk::Widget>,
     success: String,
     task: impl std::future::Future<Output = tg_core::TdResult<()>> + 'static,
@@ -606,7 +826,7 @@ pub(crate) fn run_and_reload(
                     landing.grab_focus();
                 }
                 ctx.announcer.announce(Class::Info, &success);
-                category.loader()();
+                reload_category(&category);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings write failed");
@@ -620,8 +840,11 @@ pub(crate) fn run_and_reload(
 }
 
 /// Re-reads a category from the server, for an editor that changed it.
-pub(crate) fn reload_category(category: &Category) {
-    category.loader()();
+/// Nothing, when the category is gone with the account it belonged to.
+pub(crate) fn reload_category(category: &WeakCategory) {
+    if let Some(category) = category.upgrade() {
+        category.loader()();
+    }
 }
 
 /// Confirms a destructive action before it happens.
@@ -704,4 +927,87 @@ pub(crate) fn categories_fixture() -> gtk::ListBox {
         list.append(&row.entry_row());
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_inner_quiet_edit_leaves_the_outer_one_quiet() {
+        let syncing = Cell::new(false);
+        let mut seen = Vec::new();
+        raised(&syncing, || {
+            raised(&syncing, || seen.push(syncing.get()));
+            // Still inside the outer edit: what is written now is the
+            // server's value going into a widget, not the user's choice.
+            seen.push(syncing.get());
+        });
+        seen.push(syncing.get());
+        assert_eq!(seen, [true, true, false]);
+    }
+
+    #[test]
+    fn a_value_the_list_lacks_is_offered_in_order() {
+        assert_eq!(options_with(&[7, 30, 90, 183], 30), [7, 30, 90, 183]);
+        assert_eq!(options_with(&[7, 30, 90, 183], 365), [7, 30, 90, 183, 365]);
+        assert_eq!(options_with(&[7, 30, 90, 183], 14), [7, 14, 30, 90, 183]);
+        assert_eq!(options_with(&[0, 86_400], 3_600), [0, 3_600, 86_400]);
+    }
+
+    #[test]
+    fn a_newer_generation_retires_the_older_stamp() {
+        let generation = Generation::default();
+        let first = generation.advance();
+        assert!(generation.is_current(first));
+        let second = generation.advance();
+        assert!(!generation.is_current(first));
+        assert!(generation.is_current(second));
+        assert_eq!(generation.current(), second);
+    }
+
+    /// Each task starts only when the one before it has ended, even when the
+    /// earlier one is the slower: the read in a read-modify-write must see
+    /// the write queued before it.
+    #[test]
+    fn queued_round_trips_run_one_after_another() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let serial = Serial::default();
+                    let log = Rc::new(RefCell::new(Vec::new()));
+                    for (task, delay) in [(1, 20), (2, 1), (3, 5)] {
+                        let log = Rc::clone(&log);
+                        serial.push(async move {
+                            log.borrow_mut().push((task, "start"));
+                            glib::timeout_future(Duration::from_millis(delay)).await;
+                            log.borrow_mut().push((task, "end"));
+                        });
+                    }
+                    let finished = Rc::new(Cell::new(false));
+                    serial.push({
+                        let finished = Rc::clone(&finished);
+                        async move { finished.set(true) }
+                    });
+                    while !finished.get() {
+                        glib::timeout_future(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(
+                        *log.borrow(),
+                        [
+                            (1, "start"),
+                            (1, "end"),
+                            (2, "start"),
+                            (2, "end"),
+                            (3, "start"),
+                            (3, "end"),
+                        ]
+                    );
+                    assert!(!serial.0.running.get());
+                })
+            })
+            .expect("a fresh context is free to own");
+    }
 }

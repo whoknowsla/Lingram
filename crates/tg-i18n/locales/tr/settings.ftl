@@ -11,6 +11,8 @@ settings-category-row-description = Enter bu kategoriyi açar
 settings-device-system-default = Sistem varsayılanı
 settings-user-fallback-name = Kullanıcı { $id }
 settings-chat-fallback-name = Sohbet { $id }
+settings-device-not-connected = { $device } — bağlı değil
+settings-read-failed = Okunamadı: { $error }
 
 ## Hesap.
 
@@ -24,6 +26,8 @@ settings-account-phone = Telefon numarası
 settings-account-name-updated = Ad güncellendi
 settings-account-username-updated = Kullanıcı adı güncellendi
 settings-account-bio-updated = Biyografi güncellendi
+settings-account-name-not-read = Ad değiştirilmedi: profiliniz henüz Telegram'dan okunmadı
+settings-account-profile-unreadable = Profiliniz okunamadı: { $error }
 settings-account-log-out = Çıkış yap
 settings-account-log-out-subtitle = Bu oturumu sonlandırır ve yerel veritabanını siler
 settings-account-log-out-heading = Çıkış yapılsın mı?
@@ -83,6 +87,7 @@ settings-two-step-email-optional = Kurtarma e-posta adresi, isteğe bağlı
 settings-two-step-mismatch = Girdiğiniz iki yeni şifre aynı değil
 settings-two-step-turned-off = İki adımlı doğrulama kapatıldı
 settings-two-step-updated = İki adımlı doğrulama güncellendi
+settings-two-step-unreadable = Şifre ayarlı olup olmadığı okunamadı, bu yüzden hiçbir şey açılmadı: { $error }
 
 ## Kişi ya da sohbet seçmek.
 
@@ -145,18 +150,19 @@ settings-audio-speaker = Hoparlör
 settings-audio-speaker-subtitle = Sesli mesajları, medyayı, uyarı seslerini ve aramaları çalar
 settings-audio-speaker-follows-system = Hoparlör sistem varsayılanını kullanıyor
 settings-audio-speaker-set = Hoparlör { $device } olarak ayarlandı
-settings-audio-not-connected = { $device } — bağlı değil
 
 ## Aramalar.
 
 settings-calls-title = Aramalar
+settings-calls-subtitle = Görüntülü aramalarda kullanılan kamera ve arama medya motoru
 settings-calls-camera-description = Yeni görüntülü aramalarda kullanılan kamera
 settings-calls-unavailable = Arama medyası kullanılamıyor
 settings-calls-unavailable-subtitle = scripts/setup-ntgcalls.sh betiğini çalıştırın, ardından Lingram'ı yeniden başlatın
 settings-calls-engine = Arama medya motoru
 settings-calls-engine-no-version = NTgCalls, sürüm bildirilmedi
 settings-calls-camera = Kamera
-settings-calls-camera-saved = Varsayılan arama kamerası kaydedildi
+settings-calls-camera-follows-system = Kamera sistem varsayılanını kullanıyor
+settings-calls-camera-set = Kamera { $device } olarak ayarlandı
 
 ## Cihazlar ve bağlantılar.
 
@@ -178,11 +184,14 @@ settings-devices-ttl-week = 1 hafta sonra
 settings-devices-ttl-month = 1 ay sonra
 settings-devices-ttl-three-months = 3 ay sonra
 settings-devices-ttl-six-months = 6 ay sonra
+settings-devices-ttl-days = { $count } gün sonra
 settings-devices-ttl-updated = Güncellendi
 settings-devices-unknown-application = Bilinmeyen uygulama
 settings-devices-device-logged-out = Cihazdan çıkış yapıldı
 settings-devices-websites = Bağlı web siteleri
 settings-devices-disconnect-all = Tümünün bağlantısını kes
+settings-devices-disconnect-all-heading = Tüm web sitelerinin bağlantısı kesilsin mi?
+settings-devices-disconnect-all-body = Telegram ile giriş yaptığınız tüm web sitelerinden çıkış yapılacak ve her birine yeniden giriş yapmanız gerekecek.
 settings-devices-websites-disconnected = Tüm web sitelerinin bağlantısı kesildi
 settings-devices-website-count = { $count } web sitesi
 settings-devices-no-websites = Bağlı web sitesi yok
@@ -214,8 +223,9 @@ settings-proxy-password = Şifre
 settings-proxy-password-optional = Şifre, isteğe bağlı
 settings-proxy-secret = MTProto gizli anahtarı
 settings-proxy-add-and-use = Ekle ve kullan
-settings-proxy-port-not-number = Port bir sayı olmalı
+settings-proxy-port-invalid = Port 1 ile 65535 arasında bir sayı olmalı
 settings-proxy-server-required = Sunucu adresi gerekli
+settings-proxy-secret-required = MTProto proxy'si için gizli anahtar gerekli
 settings-proxy-added = Proxy eklendi ve kullanımda
 
 ## Görünüm.

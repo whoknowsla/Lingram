@@ -2,7 +2,8 @@
 //! and the default auto-delete timer. The language is its own category
 //! (`language.rs`): it is this client's, not the account's.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use glib::clone;
@@ -10,8 +11,73 @@ use tg_core::account::{NetworkKind, AUTO_DELETE_OPTIONS};
 use tg_i18n::t;
 
 use super::dialogs;
-use super::{action_row, button_row, category, on_open, run, Ctx, DynamicRows};
+use super::{
+    action_row, button_row, category, on_open, options_with, read_failed, run, set_choices,
+    ChoiceRow, Ctx, DynamicRows, Generation, Serial, WeakCategory,
+};
 use crate::announcer::Class;
+
+/// Everything a reload of this page draws into, held once by the page's
+/// reload rather than cloned field by field into it on every visit. Handlers
+/// on these widgets hold it weakly: it holds the widgets.
+struct Page {
+    ctx: Rc<Ctx>,
+    category: WeakCategory,
+    storage_row: adw::ActionRow,
+    network_row: adw::ActionRow,
+    auto_switches: Vec<AutoSwitch>,
+    auto_delete: AutoDelete,
+    folders_header: adw::ActionRow,
+    folder_rows: DynamicRows,
+    stickers_header: adw::ActionRow,
+    sticker_rows: DynamicRows,
+    reloads: Generation,
+}
+
+/// One network's auto-download switch.
+struct AutoSwitch {
+    network: NetworkKind,
+    switch: adw::SwitchRow,
+    /// Its writes and reads, in order: a quick on-off-on otherwise sent
+    /// three writes that could land in any order, leaving the server, the
+    /// record and the switch disagreeing.
+    writes: Serial,
+    /// Advanced by every flip, so a read queued before one does not redraw
+    /// the switch over it.
+    flips: Generation,
+}
+
+/// The default auto-delete timer's chooser and the values it offers now:
+/// the usual four, plus whatever other value the server holds.
+struct AutoDelete {
+    row: ChoiceRow,
+    combo: gtk::DropDown,
+    options: RefCell<Vec<i64>>,
+}
+
+/// A timer as the chooser names it: one of the usual four by its own name,
+/// any other the server holds as exactly the length it is, in the largest
+/// unit that divides it — 90 days is "90 days", not a rounded "12 weeks".
+fn auto_delete_label(seconds: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    if let Some(index) = AUTO_DELETE_OPTIONS
+        .iter()
+        .position(|value| *value == seconds)
+    {
+        return tg_core::account::auto_delete_labels()[index].clone();
+    }
+    match seconds {
+        s if s <= 0 => t!("common-off"),
+        s if s % WEEK == 0 => t!("content-weeks", count = s / WEEK),
+        s if s % DAY == 0 => t!("content-days", count = s / DAY),
+        s if s % HOUR == 0 => t!("content-hours", count = s / HOUR),
+        s if s % MINUTE == 0 => t!("content-minutes", count = s / MINUTE),
+        s => t!("content-seconds", count = s),
+    }
+}
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -74,78 +140,81 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             .sensitive(false)
             .build();
         row.add_row(&switch);
-        switch.connect_active_notify(clone!(
+        let auto = AutoSwitch {
+            network,
+            switch,
+            writes: Serial::default(),
+            flips: Generation::default(),
+        };
+        auto.switch.connect_active_notify(clone!(
             #[strong]
             ctx,
+            #[strong(rename_to = writes)]
+            auto.writes,
+            #[strong(rename_to = flips)]
+            auto.flips,
             move |switch| {
                 if ctx.syncing.get() {
                     return;
                 }
+                flips.advance();
                 let enabled = switch.is_active();
                 let user_id = ctx.session.store.my_id();
-                let ctx2 = Rc::clone(&ctx);
-                let switch = switch.clone();
-                glib::spawn_future_local(async move {
+                let ctx = Rc::clone(&ctx);
+                let (switch, queue, flips) = (switch.downgrade(), writes.clone(), flips.clone());
+                writes.push(async move {
                     let written = async {
-                        let mut settings = ctx2.session.auto_download_preset().await?;
+                        let mut settings = ctx.session.auto_download_preset().await?;
                         settings.enabled = enabled;
-                        ctx2.session.set_auto_download(network, &settings).await
+                        ctx.session.set_auto_download(network, &settings).await
                     }
                     .await;
                     match written {
                         Ok(()) => {
-                            ctx2.prefs.record(|settings| {
+                            ctx.prefs.record(|settings| {
                                 settings.auto_download.set(user_id, network, enabled)
                             });
-                            ctx2.announcer
+                            ctx.announcer
                                 .announce(Class::Info, &t!("settings-data-auto-download-updated"));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "auto-download write failed");
-                            // The switch goes back to what the server still
-                            // holds rather than showing an answer it refused.
-                            ctx2.quietly(|| switch.set_active(!enabled));
-                            ctx2.announcer.announce(
+                            ctx.announcer.announce(
                                 Class::Urgent,
                                 &t!(
                                     "settings-data-auto-download-failed",
                                     error = error.to_string()
                                 ),
                             );
+                            // Back to what was last written and accepted —
+                            // not to the opposite of this flip, which is a
+                            // guess once several flips are queued — unless a
+                            // newer flip is on its way to the server.
+                            show_auto_download(&ctx, &queue, &flips, network, switch);
                         }
                     }
                 });
             }
         ));
-        auto_switches.push((network, switch));
+        auto_switches.push(auto);
     }
 
     // -- Default auto-delete timer ----------------------------------------
-    let delete_labels = tg_core::account::auto_delete_labels();
+    // Not answerable until the server's value is read: "Off" drawn over a
+    // timer that is running would be written the first time it was touched.
+    let delete_labels: Vec<String> = AUTO_DELETE_OPTIONS
+        .iter()
+        .map(|seconds| auto_delete_label(*seconds))
+        .collect();
     let delete_labels: Vec<&str> = delete_labels.iter().map(String::as_str).collect();
-    let (auto_delete_row, auto_delete) = super::choice_row(
+    let (auto_delete_row, auto_delete_combo) = super::choice_row(
         &t!("settings-data-auto-delete"),
         &t!("settings-data-auto-delete-subtitle"),
         &delete_labels,
         0,
     );
+    auto_delete_combo.set_sensitive(false);
     row.add_row(auto_delete_row.widget());
-    auto_delete.connect_selected_notify(clone!(
-        #[strong]
-        ctx,
-        move |combo| {
-            if ctx.syncing.get() {
-                return;
-            }
-            let Some(seconds) = AUTO_DELETE_OPTIONS.get(combo.selected() as usize).copied() else {
-                return;
-            };
-            let ctx2 = Rc::clone(&ctx);
-            run(&ctx, t!("settings-data-auto-delete-updated"), async move {
-                ctx2.session.set_default_auto_delete_time(seconds).await
-            });
-        }
-    ));
 
     // -- Folders -----------------------------------------------------------
     let (folders_header, new_folder) = button_row(
@@ -154,180 +223,337 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &t!("settings-data-new-folder"),
     );
     row.add_row(&folders_header);
-    let folder_rows = Rc::new(DynamicRows::default());
 
     // -- Sticker sets ------------------------------------------------------
     let stickers_header = action_row(&t!("settings-data-sticker-sets"), &t!("common-reading"));
     row.add_row(&stickers_header);
-    let sticker_rows = Rc::new(DynamicRows::default());
 
-    let reload = {
-        let ctx = Rc::clone(ctx);
-        let row = row.clone();
-        let (storage_row, network_row) = (storage_row.clone(), network_row.clone());
-        let auto_delete = auto_delete.clone();
-        let folders_header = folders_header.clone();
-        let folder_rows = Rc::clone(&folder_rows);
-        let stickers_header = stickers_header.clone();
-        let sticker_rows = Rc::clone(&sticker_rows);
-        let auto_switches = auto_switches.clone();
-        move || {
-            let ctx = Rc::clone(&ctx);
-            let row = row.clone();
-            let (storage_row, network_row) = (storage_row.clone(), network_row.clone());
-            let auto_delete = auto_delete.clone();
-            let folders_header = folders_header.clone();
-            let folder_rows = Rc::clone(&folder_rows);
-            let stickers_header = stickers_header.clone();
-            let sticker_rows = Rc::clone(&sticker_rows);
-            let auto_switches = auto_switches.clone();
+    let page = Rc::new(Page {
+        ctx: Rc::clone(ctx),
+        category: row.downgrade(),
+        storage_row,
+        network_row,
+        auto_switches,
+        auto_delete: AutoDelete {
+            row: auto_delete_row,
+            combo: auto_delete_combo,
+            options: RefCell::new(AUTO_DELETE_OPTIONS.to_vec()),
+        },
+        folders_header,
+        folder_rows: DynamicRows::default(),
+        stickers_header,
+        sticker_rows: DynamicRows::default(),
+        reloads: Generation::default(),
+    });
+
+    page.auto_delete.combo.connect_selected_notify({
+        let page = Rc::downgrade(&page);
+        move |combo| {
+            let Some(page) = page.upgrade() else {
+                return;
+            };
+            if page.ctx.syncing.get() {
+                return;
+            }
+            let Some(seconds) = page
+                .auto_delete
+                .options
+                .borrow()
+                .get(combo.selected() as usize)
+                .copied()
+            else {
+                return;
+            };
+            let weak = Rc::downgrade(&page);
+            let ctx = Rc::clone(&page.ctx);
             glib::spawn_future_local(async move {
-                let user_id = ctx.session.store.my_id();
-                let written = ctx.prefs.get().auto_download;
-                let preset = ctx.session.auto_download_preset().await.ok();
-                for (network, switch) in &auto_switches {
-                    let shown = written
-                        .get(user_id, *network)
-                        .or(preset.as_ref().map(|preset| preset.enabled));
-                    // Neither known: left insensitive rather than guessed.
-                    if let Some(enabled) = shown {
-                        ctx.quietly(|| switch.set_active(enabled));
-                        switch.set_sensitive(true);
-                    }
-                }
-
-                if let Ok(stats) = ctx.session.storage_statistics().await {
-                    storage_row.set_subtitle(&storage_summary(
-                        stats.files_size,
-                        stats.file_count,
-                        stats.database_size,
-                    ));
-                }
-                if let Ok(stats) = ctx.session.network_statistics().await {
-                    network_row.set_subtitle(&t!(
-                        "settings-data-network-summary",
-                        received = tg_summary::format_size(stats.received),
-                        sent = tg_summary::format_size(stats.sent)
-                    ));
-                }
-                if let Ok(seconds) = ctx.session.default_auto_delete_time().await {
-                    let index = AUTO_DELETE_OPTIONS
-                        .iter()
-                        .position(|value| *value == seconds)
-                        .unwrap_or(0) as u32;
-                    ctx.quietly(|| auto_delete.set_selected(index));
-                }
-                folder_rows.clear(&row);
-                match ctx.session.chat_folders().await {
-                    Ok(folders) if !folders.is_empty() => {
-                        folders_header
-                            .set_subtitle(&t!("settings-data-folder-count", count = folders.len()));
-                        for folder in folders {
-                            let (entry, delete) = super::destructive_button_row(
-                                &folder.title,
-                                &t!("settings-data-folder"),
-                                &t!("common-delete"),
-                            );
-                            let id = folder.id;
-                            let title = folder.title.clone();
-                            delete.connect_clicked(clone!(
-                                #[strong]
-                                ctx,
-                                #[strong(rename_to = category)]
-                                row,
-                                #[strong]
-                                folders_header,
-                                move |_| {
-                                    let ctx = Rc::clone(&ctx);
-                                    let title = title.clone();
-                                    let category = category.clone();
-                                    let landing: gtk::Widget = folders_header.clone().upcast();
-                                    glib::spawn_future_local(async move {
-                                        if super::confirm(
-                                            &ctx,
-                                            &t!(
-                                                "settings-data-delete-folder-heading",
-                                                title = title.as_str()
-                                            ),
-                                            &t!("settings-data-delete-folder-body"),
-                                            &t!("common-delete"),
-                                        )
-                                        .await
-                                        {
-                                            let ctx2 = Rc::clone(&ctx);
-                                            super::run_and_reload(
-                                                &ctx,
-                                                &category,
-                                                Some(landing),
-                                                t!("settings-data-folder-deleted"),
-                                                async move {
-                                                    ctx2.session.delete_chat_folder(id).await
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
-                            ));
-                            folder_rows.add(&row, &entry);
+                match ctx.session.set_default_auto_delete_time(seconds).await {
+                    Ok(()) => ctx
+                        .announcer
+                        .announce(Class::Info, &t!("settings-data-auto-delete-updated")),
+                    Err(error) => {
+                        tracing::warn!(%error, "default auto-delete write failed");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("common-error-detail", error = error.to_string()),
+                        );
+                        // Back to the timer the server still holds.
+                        if let Some(page) = weak.upgrade() {
+                            read_auto_delete(&page).await;
                         }
                     }
-                    _ => folders_header.set_subtitle(&t!("settings-data-no-folders")),
-                }
-
-                sticker_rows.clear(&row);
-                match ctx.session.installed_sticker_sets().await {
-                    Ok(sets) if !sets.is_empty() => {
-                        stickers_header.set_subtitle(&t!(
-                            "settings-data-sticker-set-count",
-                            count = sets.len()
-                        ));
-                        for set in sets {
-                            let (entry, remove) = super::destructive_button_row(
-                                &set.title,
-                                &t!("settings-data-sticker-count", count = set.count),
-                                &t!("common-remove"),
-                            );
-                            let id = set.id;
-                            remove.connect_clicked(clone!(
-                                #[strong]
-                                ctx,
-                                #[strong(rename_to = category)]
-                                row,
-                                #[strong]
-                                stickers_header,
-                                move |_| {
-                                    let ctx2 = Rc::clone(&ctx);
-                                    super::run_and_reload(
-                                        &ctx,
-                                        &category,
-                                        Some(stickers_header.clone().upcast()),
-                                        t!("settings-data-sticker-set-removed"),
-                                        async move { ctx2.session.remove_sticker_set(id).await },
-                                    );
-                                }
-                            ));
-                            sticker_rows.add(&row, &entry);
-                        }
-                    }
-                    _ => stickers_header.set_subtitle(&t!("settings-data-no-sticker-sets")),
                 }
             });
         }
-    };
+    });
 
-    new_folder.connect_clicked(clone!(
-        #[strong]
-        ctx,
-        #[strong(rename_to = category)]
-        row,
+    new_folder.connect_clicked({
+        let page = Rc::downgrade(&page);
         move |_| {
-            let category = category.clone();
-            dialogs::create_folder(&ctx, move || super::reload_category(&category))
+            let Some(page) = page.upgrade() else {
+                return;
+            };
+            let category = page.category.clone();
+            dialogs::create_folder(&page.ctx, move || super::reload_category(&category))
         }
-    ));
+    });
 
-    on_open(&row, reload);
+    on_open(&row, move || reload(&page));
     row
+}
+
+/// Reads the page back from the server, section by section.
+///
+/// Each section is drawn whole straight after its own read, and only by the
+/// newest reload: clearing a list before an `await` and filling it after let
+/// two overlapping reloads — the page reopened, or read back after a delete —
+/// both clear it and then both fill it.
+fn reload(page: &Rc<Page>) {
+    let stamp = page.reloads.advance();
+    for auto in &page.auto_switches {
+        show_auto_download(
+            &page.ctx,
+            &auto.writes,
+            &auto.flips,
+            auto.network,
+            auto.switch.downgrade(),
+        );
+    }
+    let page = Rc::downgrade(page);
+    glib::spawn_future_local(async move {
+        let current = |page: &Weak<Page>| page.upgrade().filter(|p| p.reloads.is_current(stamp));
+
+        let Some(ctx) = current(&page).map(|p| Rc::clone(&p.ctx)) else {
+            return;
+        };
+        let storage = ctx.session.storage_statistics().await;
+        let Some(p) = current(&page) else {
+            return;
+        };
+        p.storage_row.set_subtitle(&match storage {
+            Ok(stats) => storage_summary(stats.files_size, stats.file_count, stats.database_size),
+            Err(error) => read_failed("storage statistics", &error),
+        });
+
+        let network = ctx.session.network_statistics().await;
+        let Some(p) = current(&page) else {
+            return;
+        };
+        p.network_row.set_subtitle(&match network {
+            Ok(stats) => t!(
+                "settings-data-network-summary",
+                received = tg_summary::format_size(stats.received),
+                sent = tg_summary::format_size(stats.sent)
+            ),
+            Err(error) => read_failed("network statistics", &error),
+        });
+
+        let Some(p) = current(&page) else {
+            return;
+        };
+        read_auto_delete(&p).await;
+
+        let folders = ctx.session.chat_folders().await;
+        let Some(p) = current(&page) else {
+            return;
+        };
+        draw_folders(&p, folders);
+
+        let sets = ctx.session.installed_sticker_sets().await;
+        let Some(p) = current(&page) else {
+            return;
+        };
+        draw_sticker_sets(&p, sets);
+    });
+}
+
+/// Draws one network's switch from what was last written and accepted, or
+/// the medium preset until there is such a thing — queued behind the flips
+/// already on their way, and dropped if another flip comes after it.
+fn show_auto_download(
+    ctx: &Rc<Ctx>,
+    writes: &Serial,
+    flips: &Generation,
+    network: NetworkKind,
+    switch: glib::WeakRef<adw::SwitchRow>,
+) {
+    let at = flips.current();
+    let (ctx, flips) = (Rc::clone(ctx), flips.clone());
+    writes.push(async move {
+        let user_id = ctx.session.store.my_id();
+        let shown = match ctx.prefs.get().auto_download.get(user_id, network) {
+            Some(written) => Ok(written),
+            None => ctx
+                .session
+                .auto_download_preset()
+                .await
+                .map(|preset| preset.enabled),
+        };
+        let Some(switch) = switch.upgrade() else {
+            return;
+        };
+        match shown {
+            Ok(enabled) if flips.is_current(at) => {
+                ctx.quietly(|| switch.set_active(enabled));
+                if !switch.is_sensitive() {
+                    switch.set_subtitle(&t!("settings-data-auto-download-subtitle"));
+                    switch.set_sensitive(true);
+                }
+            }
+            Ok(_) => {}
+            // Neither known: left insensitive rather than guessed.
+            Err(error) => {
+                if !switch.is_sensitive() {
+                    switch.set_subtitle(&read_failed("auto-download preset", &error));
+                }
+            }
+        }
+    });
+}
+
+/// Reads the default auto-delete timer into its chooser, adding the value to
+/// the list when it is not one of the usual four.
+async fn read_auto_delete(page: &Page) {
+    let read = page.ctx.session.default_auto_delete_time().await;
+    let auto_delete = &page.auto_delete;
+    match read {
+        Ok(seconds) => {
+            let options = options_with(&AUTO_DELETE_OPTIONS, seconds);
+            let labels: Vec<String> = options.iter().map(|s| auto_delete_label(*s)).collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let selected = options.iter().position(|s| *s == seconds).unwrap_or(0) as u32;
+            *auto_delete.options.borrow_mut() = options;
+            set_choices(&page.ctx, &auto_delete.combo, &labels, selected);
+            auto_delete
+                .row
+                .set_subtitle(&t!("settings-data-auto-delete-subtitle"));
+            auto_delete.combo.set_sensitive(true);
+        }
+        Err(error) => {
+            let failed = read_failed("default auto-delete timer", &error);
+            if !auto_delete.combo.is_sensitive() {
+                auto_delete.row.set_subtitle(&failed);
+            }
+        }
+    }
+}
+
+fn draw_folders(page: &Page, folders: tg_core::TdResult<Vec<tg_core::account::ChatFolder>>) {
+    let Some(row) = page.category.upgrade() else {
+        return;
+    };
+    page.folder_rows.clear(&row);
+    let folders = match folders {
+        Ok(folders) if folders.is_empty() => {
+            page.folders_header
+                .set_subtitle(&t!("settings-data-no-folders"));
+            return;
+        }
+        Ok(folders) => folders,
+        // Not "No folders": the list was never read.
+        Err(error) => {
+            page.folders_header
+                .set_subtitle(&read_failed("chat folders", &error));
+            return;
+        }
+    };
+    page.folders_header
+        .set_subtitle(&t!("settings-data-folder-count", count = folders.len()));
+    for folder in folders {
+        let (entry, delete) = super::destructive_button_row(
+            &folder.title,
+            &t!("settings-data-folder"),
+            &t!("common-delete"),
+        );
+        let id = folder.id;
+        let title = folder.title.clone();
+        delete.connect_clicked(clone!(
+            #[strong(rename_to = ctx)]
+            page.ctx,
+            #[strong(rename_to = category)]
+            page.category,
+            #[weak(rename_to = folders_header)]
+            page.folders_header,
+            move |_| {
+                let ctx = Rc::clone(&ctx);
+                let title = title.clone();
+                let category = category.clone();
+                let landing: gtk::Widget = folders_header.clone().upcast();
+                glib::spawn_future_local(async move {
+                    if super::confirm(
+                        &ctx,
+                        &t!(
+                            "settings-data-delete-folder-heading",
+                            title = title.as_str()
+                        ),
+                        &t!("settings-data-delete-folder-body"),
+                        &t!("common-delete"),
+                    )
+                    .await
+                    {
+                        let ctx2 = Rc::clone(&ctx);
+                        super::run_and_reload(
+                            &ctx,
+                            &category,
+                            Some(landing),
+                            t!("settings-data-folder-deleted"),
+                            async move { ctx2.session.delete_chat_folder(id).await },
+                        );
+                    }
+                });
+            }
+        ));
+        page.folder_rows.add(&row, &entry);
+    }
+}
+
+fn draw_sticker_sets(page: &Page, sets: tg_core::TdResult<Vec<tg_core::account::StickerSet>>) {
+    let Some(row) = page.category.upgrade() else {
+        return;
+    };
+    page.sticker_rows.clear(&row);
+    let sets = match sets {
+        Ok(sets) if sets.is_empty() => {
+            page.stickers_header
+                .set_subtitle(&t!("settings-data-no-sticker-sets"));
+            return;
+        }
+        Ok(sets) => sets,
+        Err(error) => {
+            page.stickers_header
+                .set_subtitle(&read_failed("installed sticker sets", &error));
+            return;
+        }
+    };
+    page.stickers_header
+        .set_subtitle(&t!("settings-data-sticker-set-count", count = sets.len()));
+    for set in sets {
+        let (entry, remove) = super::destructive_button_row(
+            &set.title,
+            &t!("settings-data-sticker-count", count = set.count),
+            &t!("common-remove"),
+        );
+        let id = set.id;
+        remove.connect_clicked(clone!(
+            #[strong(rename_to = ctx)]
+            page.ctx,
+            #[strong(rename_to = category)]
+            page.category,
+            #[weak(rename_to = stickers_header)]
+            page.stickers_header,
+            move |_| {
+                let ctx2 = Rc::clone(&ctx);
+                super::run_and_reload(
+                    &ctx,
+                    &category,
+                    Some(stickers_header.clone().upcast()),
+                    t!("settings-data-sticker-set-removed"),
+                    async move { ctx2.session.remove_sticker_set(id).await },
+                );
+            }
+        ));
+        page.sticker_rows.add(&row, &entry);
+    }
 }
 
 /// The storage row's line: the cached files, how many, and the database.
@@ -366,5 +592,19 @@ mod tests {
                 "Otomatik indirme: Wi-Fi"
             );
         });
+    }
+
+    #[test]
+    fn a_timer_set_elsewhere_is_named_for_what_it_is() {
+        assert_eq!(auto_delete_label(0), "Off");
+        assert_eq!(
+            auto_delete_label(AUTO_DELETE_OPTIONS[1]),
+            tg_core::account::auto_delete_labels()[1]
+        );
+        // Three months from another client is not "Off", nor a rounded
+        // number of weeks.
+        assert_eq!(auto_delete_label(7_776_000), "90 days");
+        assert_eq!(auto_delete_label(2 * 604_800), "2 weeks");
+        assert_eq!(auto_delete_label(3_600), "1 hour");
     }
 }

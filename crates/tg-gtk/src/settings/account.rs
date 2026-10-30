@@ -1,5 +1,6 @@
 //! Account category: the profile other people see, plus logging out.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use adw::prelude::*;
 use glib::clone;
 use tg_i18n::t;
 
-use super::{category, on_open, run, Ctx};
+use super::{category, on_open, run, Ctx, Generation};
 use crate::announcer::Class;
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
@@ -41,17 +42,32 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     }
     row.add_row(&phone);
 
-    // Name is one TDLib call for both halves, so either apply sends both.
+    // Whether the fields hold what the server has, from a read made on this
+    // visit. False until the read lands, and after it fails.
+    let profile_read = Rc::new(Cell::new(false));
+    // Each visit's read takes a stamp; only the newest one fills the fields.
+    let reads = Generation::default();
+
+    // Name is one TDLib call for both halves, so either apply sends both —
+    // which is why it waits for the read: a half that was never filled in
+    // would be sent as empty, and erase that half of the name on the server.
     for entry in [&first, &last] {
         entry.connect_apply(clone!(
             #[strong]
             ctx,
+            #[strong]
+            profile_read,
             #[weak]
             first,
             #[weak]
             last,
             move |_| {
                 if ctx.syncing.get() {
+                    return;
+                }
+                if !profile_read.get() {
+                    ctx.announcer
+                        .announce(Class::Urgent, &t!("settings-account-name-not-read"));
                     return;
                 }
                 let (first_name, last_name) = (first.text().to_string(), last.text().to_string());
@@ -132,50 +148,68 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
-    on_open(
-        &row,
-        clone!(
-            #[strong]
-            ctx,
-            #[weak]
-            first,
-            #[weak]
-            last,
-            #[weak]
-            username,
-            #[weak]
-            bio,
-            #[weak]
-            phone,
-            move || {
-                let ctx = Rc::clone(&ctx);
-                let (first, last, username, bio, phone) = (
-                    first.clone(),
-                    last.clone(),
-                    username.clone(),
-                    bio.clone(),
-                    phone.clone(),
-                );
-                glib::spawn_future_local(async move {
-                    let Ok((me, bio_text, username_text)) = ctx.session.get_my_profile().await
-                    else {
-                        return;
-                    };
-                    ctx.quietly(|| {
-                        first.set_text(&me.first_name);
-                        last.set_text(&me.last_name);
-                        username.set_text(&username_text);
-                        bio.set_text(&bio_text);
-                        phone.set_subtitle(if me.phone_number.is_empty() {
-                            "—"
-                        } else {
-                            me.phone_number.as_str()
-                        });
-                    });
-                });
+    // Held weakly across the round trip, so a page torn down meanwhile is
+    // neither kept alive by its own read nor written into afterwards.
+    let fields = [&first, &last, &username, &bio].map(|entry| entry.downgrade());
+    let phone = phone.downgrade();
+    let ctx = Rc::clone(ctx);
+    on_open(&row, move || {
+        let stamp = reads.advance();
+        profile_read.set(false);
+        // What each field says as the read goes out. A field that says
+        // anything else when the answer lands has been typed into since,
+        // and the answer does not overwrite what the user is writing.
+        let sent: Vec<Option<glib::GString>> = fields
+            .iter()
+            .map(|field| field.upgrade().map(|entry| entry.text()))
+            .collect();
+        let ctx = Rc::clone(&ctx);
+        let (fields, phone) = (fields.clone(), phone.clone());
+        let (reads, profile_read) = (reads.clone(), Rc::clone(&profile_read));
+        glib::spawn_future_local(async move {
+            let read = ctx.session.get_my_profile().await;
+            if !reads.is_current(stamp) {
+                return;
             }
-        ),
-    );
+            let (me, bio_text, username_text) = match read {
+                Ok(profile) => profile,
+                Err(error) => {
+                    tracing::warn!(%error, "own profile read failed");
+                    ctx.announcer.announce(
+                        Class::Urgent,
+                        &t!(
+                            "settings-account-profile-unreadable",
+                            error = error.to_string()
+                        ),
+                    );
+                    return;
+                }
+            };
+            let answers = [
+                me.first_name.as_str(),
+                me.last_name.as_str(),
+                username_text.as_str(),
+                bio_text.as_str(),
+            ];
+            ctx.quietly(|| {
+                for ((field, sent), answer) in fields.iter().zip(&sent).zip(answers) {
+                    if let Some(entry) = field.upgrade() {
+                        if sent.as_ref() == Some(&entry.text()) {
+                            entry.set_text(answer);
+                        }
+                    }
+                }
+                if let Some(phone) = phone.upgrade() {
+                    phone.set_subtitle(if me.phone_number.is_empty() {
+                        "—"
+                    } else {
+                        me.phone_number.as_str()
+                    });
+                }
+            });
+            profile_read.set(true);
+        });
+    });
 
     row
 }

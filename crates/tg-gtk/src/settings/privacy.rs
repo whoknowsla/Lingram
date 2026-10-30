@@ -1,16 +1,34 @@
 //! Privacy and security: who can see what, per-person exceptions, two-step
 //! verification, blocked people.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use glib::clone;
-use tg_core::account::{BlockedSender, PrivacyRule, PrivacySetting};
+use tg_core::account::{BlockedSender, PrivacyRule, PrivacyRules, PrivacySetting};
 use tg_i18n::t;
 
 use super::dialogs;
-use super::{button_row, category, on_open, run, Ctx, DynamicRows};
+use super::{
+    button_row, category, on_open, read_failed, ChoiceRow, Ctx, DynamicRows, Generation, Serial,
+    WeakCategory,
+};
 use crate::announcer::Class;
+
+/// One privacy setting's chooser, and the queue its reads and writes share.
+struct RuleRow {
+    setting: PrivacySetting,
+    choice: ChoiceRow,
+    combo: gtk::DropDown,
+    /// Every read and write of this setting, one at a time. Each is a
+    /// read-modify-write of the whole rule list, so a change to the broad
+    /// answer and an exception edit in flight together both read the same
+    /// list, and whichever landed second undid the other.
+    queue: Serial,
+    /// Advanced by every choice in the combo box, so a read queued before
+    /// one cannot put the old answer back over it.
+    flips: Generation,
+}
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -19,42 +37,45 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &t!("settings-privacy-subtitle"),
     )
     .with_icon(&["channel-secure-symbolic", "security-high-symbolic"], 3);
+    let category = row.downgrade();
 
     let labels: Vec<String> = PrivacyRule::ALL.iter().map(|r| r.label()).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let mut combos = Vec::new();
+    let mut rules = Vec::new();
     for setting in PrivacySetting::ALL {
-        let (combo_row, combo) =
+        let (choice, combo) =
             super::choice_row(&setting.label(), &t!("settings-privacy-who"), &labels, 0);
-        row.add_row(combo_row.widget());
-        combo.connect_selected_notify(clone!(
+        // Not answerable until the rules have been read: the first answer in
+        // the list is the most open one, and drawn over a stricter rule it
+        // would tell the user they are more exposed — or, touched, make it so.
+        combo.set_sensitive(false);
+        row.add_row(choice.widget());
+        let rule = Rc::new(RuleRow {
+            setting,
+            choice,
+            combo,
+            queue: Serial::default(),
+            flips: Generation::default(),
+        });
+        // Weak from here on: the rule row holds these widgets.
+        let weak = Rc::downgrade(&rule);
+
+        rule.combo.connect_selected_notify(clone!(
             #[strong]
             ctx,
             #[strong]
-            combo_row,
+            weak,
             move |combo| {
                 if ctx.syncing.get() {
                     return;
                 }
+                let Some(rule) = weak.upgrade() else {
+                    return;
+                };
                 let Some(base) = PrivacyRule::ALL.get(combo.selected() as usize).copied() else {
                     return;
                 };
-                let ctx2 = Rc::clone(&ctx);
-                let combo_row = combo_row.clone();
-                run(&ctx, t!("settings-privacy-updated"), async move {
-                    // Read first: the per-person exceptions another device set
-                    // must survive a change to the broad answer.
-                    // A failed read writes nothing: a default written back
-                    // would delete every exception and could loosen the
-                    // answer the server actually holds.
-                    let mut rules = ctx2.session.privacy_rules(setting).await?;
-                    rules.base = base;
-                    let result = ctx2.session.set_privacy_rules(setting, &rules).await;
-                    if result.is_ok() {
-                        combo_row.set_subtitle(&rules.describe());
-                    }
-                    result
-                });
+                change_base(&ctx, &rule, base);
             }
         ));
 
@@ -83,60 +104,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 #[strong]
                 ctx,
                 #[strong]
-                combo_row,
-                move |_| {
-                    let ctx = Rc::clone(&ctx);
-                    let combo_row = combo_row.clone();
-                    glib::spawn_future_local(async move {
-                        let rules = match ctx.session.privacy_rules(setting).await {
-                            Ok(rules) => rules,
-                            Err(error) => {
-                                tracing::warn!(%error, "privacy rules read failed; not editing");
-                                ctx.announcer.announce(
-                                    Class::Urgent,
-                                    &t!("settings-privacy-setting-unreadable"),
-                                );
-                                return;
-                            }
-                        };
-                        let selected = if allow {
-                            rules.allowed_users.clone()
-                        } else {
-                            rules.restricted_users.clone()
-                        };
-                        let title = if allow {
-                            t!("settings-privacy-always-allow")
-                        } else {
-                            t!("settings-privacy-never-allow")
-                        };
-                        let ctx2 = Rc::clone(&ctx);
-                        dialogs::pick_users(&ctx, &title, selected, move |chosen| {
-                            let ctx3 = Rc::clone(&ctx2);
-                            let mut rules = rules.clone();
-                            if allow {
-                                rules.allowed_users = chosen;
-                            } else {
-                                rules.restricted_users = chosen;
-                            }
-                            let combo_row = combo_row.clone();
-                            run(
-                                &ctx2,
-                                t!("settings-privacy-exceptions-updated"),
-                                async move {
-                                    let result =
-                                        ctx3.session.set_privacy_rules(setting, &rules).await;
-                                    if result.is_ok() {
-                                        combo_row.set_subtitle(&rules.describe());
-                                    }
-                                    result
-                                },
-                            );
-                        });
-                    });
-                }
+                weak,
+                move |_| edit_exceptions(&ctx, &weak, allow)
             ));
         }
-        combos.push((setting, combo, combo_row));
+        rules.push(rule);
     }
 
     // -- Message database on disk ------------------------------------------
@@ -161,58 +133,58 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let blocked_header = super::action_row(&t!("settings-privacy-blocked"), &t!("common-reading"));
     row.add_row(&blocked_header);
     let blocked_rows = Rc::new(DynamicRows::default());
+    let blocked_reads = Generation::default();
 
     let reload = {
         let ctx = Rc::clone(ctx);
-        let row = row.clone();
-        let blocked_rows = Rc::clone(&blocked_rows);
+        let category = category.clone();
         let password_row = password_row.clone();
-        let blocked_header = blocked_header.clone();
-        let storage_row = storage_row.clone();
         move || {
-            for (setting, combo, combo_row) in combos.clone() {
-                let ctx = Rc::clone(&ctx);
-                glib::spawn_future_local(async move {
-                    let Ok(rules) = ctx.session.privacy_rules(setting).await else {
-                        return;
-                    };
-                    let index = PrivacyRule::ALL
-                        .iter()
-                        .position(|r| *r == rules.base)
-                        .unwrap_or(0) as u32;
-                    ctx.quietly(|| {
-                        combo.set_selected(index);
-                        combo_row.set_subtitle(&rules.describe());
-                    });
-                });
+            for rule in &rules {
+                read_rules(&ctx, rule);
             }
 
             storage_row.set_subtitle(&tg_summary::storage_protection_status(
                 &ctx.session.storage_protection().borrow(),
             ));
 
-            let ctx_password = Rc::clone(&ctx);
-            let password_row = password_row.clone();
-            glib::spawn_future_local(async move {
-                if let Ok(state) = ctx_password.session.password_state().await {
-                    password_row.set_subtitle(&state.describe());
-                }
-            });
+            read_password_state(&ctx, &password_row);
 
-            let ctx_blocked = Rc::clone(&ctx);
-            let row = row.clone();
+            let stamp = blocked_reads.advance();
+            let ctx = Rc::clone(&ctx);
+            let category = category.clone();
             let blocked_rows = Rc::clone(&blocked_rows);
             let blocked_header = blocked_header.clone();
+            let blocked_reads = blocked_reads.clone();
             glib::spawn_future_local(async move {
-                let Ok(senders) = ctx_blocked.session.blocked_senders().await else {
+                let senders = match ctx.session.blocked_senders().await {
+                    Ok(senders) => senders,
+                    Err(error) => {
+                        if blocked_reads.is_current(stamp) {
+                            blocked_header.set_subtitle(&read_failed("blocked senders", &error));
+                        }
+                        return;
+                    }
+                };
+                // Every row built — names may take a round trip each — before
+                // any is drawn, and drawn only by the newest read: clearing
+                // first and adding between awaits let two overlapping reads
+                // both clear and then both add.
+                let mut entries = Vec::with_capacity(senders.len());
+                for sender in &senders {
+                    entries.push(blocked_row(&ctx, &category, &blocked_header, sender).await);
+                }
+                let Some(row) = category
+                    .upgrade()
+                    .filter(|_| blocked_reads.is_current(stamp))
+                else {
                     return;
                 };
                 blocked_rows.clear(&row);
                 blocked_header
                     .set_subtitle(&t!("settings-privacy-blocked-count", count = senders.len()));
-                for sender in senders {
-                    let entry = blocked_row(&ctx_blocked, &row, &blocked_header, &sender).await;
-                    blocked_rows.add(&row, &entry);
+                for entry in &entries {
+                    blocked_rows.add(&row, entry);
                 }
             });
         }
@@ -221,28 +193,33 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     password_button.connect_clicked(clone!(
         #[strong]
         ctx,
-        #[strong]
+        #[weak]
         password_row,
         move |_| {
             let ctx = Rc::clone(&ctx);
-            let password_row = password_row.clone();
             glib::spawn_future_local(async move {
-                let has_password = ctx
-                    .session
-                    .password_state()
-                    .await
-                    .is_ok_and(|state| state.has_password);
+                // Which form opens depends on the answer, so no answer opens
+                // none: taken for "no password", it offered to set one over
+                // a password that may well exist.
+                let has_password = match ctx.session.password_state().await {
+                    Ok(state) => state.has_password,
+                    Err(error) => {
+                        tracing::warn!(%error, "password state read failed; editor not opened");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("settings-two-step-unreadable", error = error.to_string()),
+                        );
+                        return;
+                    }
+                };
                 let ctx2 = Rc::clone(&ctx);
+                let password_row = password_row.downgrade();
                 dialogs::two_step(&ctx, has_password, move || {
                     // Refresh the subtitle from the server, not from what we
                     // think we just did.
-                    let ctx3 = Rc::clone(&ctx2);
-                    let password_row = password_row.clone();
-                    glib::spawn_future_local(async move {
-                        if let Ok(state) = ctx3.session.password_state().await {
-                            password_row.set_subtitle(&state.describe());
-                        }
-                    });
+                    if let Some(password_row) = password_row.upgrade() {
+                        read_password_state(&ctx2, &password_row);
+                    }
                 });
             });
         }
@@ -252,9 +229,177 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     row
 }
 
+/// Writes a new broad answer: the rules as the server holds them now, with
+/// only the broad answer changed, so per-person exceptions set on another
+/// device survive. A failed read writes nothing — a default written back
+/// would delete every exception and could loosen the answer the server
+/// actually holds — and a failed write puts the combo box back to what the
+/// server still says.
+fn change_base(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, base: PrivacyRule) {
+    rule.flips.advance();
+    let ctx = Rc::clone(ctx);
+    let weak = Rc::downgrade(rule);
+    let setting = rule.setting;
+    rule.queue.push(async move {
+        let written = async {
+            let mut rules = ctx.session.privacy_rules(setting).await?;
+            rules.base = base;
+            ctx.session.set_privacy_rules(setting, &rules).await?;
+            Ok::<_, tg_core::TdError>(rules)
+        }
+        .await;
+        let Some(rule) = weak.upgrade() else {
+            return;
+        };
+        match written {
+            Ok(rules) => {
+                rule.choice.set_subtitle(&rules.describe());
+                ctx.announcer
+                    .announce(Class::Info, &t!("settings-privacy-updated"));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "privacy rule write failed");
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("common-error-detail", error = error.to_string()),
+                );
+                // A privacy control must never show a stricter answer than
+                // the one in force.
+                read_rules(&ctx, &rule);
+            }
+        }
+    });
+}
+
+/// Opens the exception editor for one setting's "always" or "never" list.
+fn edit_exceptions(ctx: &Rc<Ctx>, rule: &Weak<RuleRow>, allow: bool) {
+    let Some(setting) = rule.upgrade().map(|rule| rule.setting) else {
+        return;
+    };
+    let ctx = Rc::clone(ctx);
+    let rule = rule.clone();
+    glib::spawn_future_local(async move {
+        let rules = match ctx.session.privacy_rules(setting).await {
+            Ok(rules) => rules,
+            Err(error) => {
+                tracing::warn!(%error, "privacy rules read failed; not editing");
+                ctx.announcer
+                    .announce(Class::Urgent, &t!("settings-privacy-setting-unreadable"));
+                return;
+            }
+        };
+        let selected = if allow {
+            rules.allowed_users
+        } else {
+            rules.restricted_users
+        };
+        let title = if allow {
+            t!("settings-privacy-always-allow")
+        } else {
+            t!("settings-privacy-never-allow")
+        };
+        let ctx2 = Rc::clone(&ctx);
+        dialogs::pick_users(&ctx, &title, selected, move |edit| {
+            let Some(row) = rule.upgrade() else {
+                return;
+            };
+            let ctx = Rc::clone(&ctx2);
+            let weak = rule.clone();
+            let at = row.flips.current();
+            // The editor may have been open for minutes: the list is read
+            // again when the write goes out, and the edit applied to that,
+            // so whatever changed in between — this setting's broad answer,
+            // its other list, a person added elsewhere — is not undone.
+            row.queue.push(async move {
+                let written = async {
+                    let mut rules = ctx.session.privacy_rules(setting).await?;
+                    let list = if allow {
+                        &mut rules.allowed_users
+                    } else {
+                        &mut rules.restricted_users
+                    };
+                    *list = edit.apply_to(list);
+                    ctx.session.set_privacy_rules(setting, &rules).await?;
+                    Ok::<_, tg_core::TdError>(rules)
+                }
+                .await;
+                match written {
+                    Ok(rules) => {
+                        if let Some(rule) = weak.upgrade() {
+                            if rule.flips.is_current(at) {
+                                show(&ctx, &rule, &rules);
+                            }
+                        }
+                        ctx.announcer
+                            .announce(Class::Info, &t!("settings-privacy-exceptions-updated"));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "privacy exceptions write failed");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("common-error-detail", error = error.to_string()),
+                        );
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Reads one setting into its combo box, behind any write still queued.
+fn read_rules(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>) {
+    let at = rule.flips.current();
+    let ctx = Rc::clone(ctx);
+    let weak = Rc::downgrade(rule);
+    let setting = rule.setting;
+    rule.queue.push(async move {
+        let read = ctx.session.privacy_rules(setting).await;
+        let Some(rule) = weak.upgrade() else {
+            return;
+        };
+        match read {
+            Ok(rules) if rule.flips.is_current(at) => show(&ctx, &rule, &rules),
+            Ok(_) => {}
+            // Never read: left unanswerable, saying why — not the default
+            // answer drawn as if it were the server's.
+            Err(error) => {
+                let failed = read_failed("privacy rules", &error);
+                if !rule.combo.is_sensitive() {
+                    rule.choice.set_subtitle(&failed);
+                }
+            }
+        }
+    });
+}
+
+/// Draws rules the server gave as the setting's answer.
+fn show(ctx: &Ctx, rule: &RuleRow, rules: &PrivacyRules) {
+    if let Some(index) = PrivacyRule::ALL.iter().position(|r| *r == rules.base) {
+        ctx.quietly(|| rule.combo.set_selected(index as u32));
+    }
+    rule.choice.set_subtitle(&rules.describe());
+    rule.combo.set_sensitive(true);
+}
+
+/// The two-step verification row's line, from the server.
+fn read_password_state(ctx: &Rc<Ctx>, password_row: &adw::ActionRow) {
+    let ctx = Rc::clone(ctx);
+    let password_row = password_row.downgrade();
+    glib::spawn_future_local(async move {
+        let read = ctx.session.password_state().await;
+        let Some(password_row) = password_row.upgrade() else {
+            return;
+        };
+        password_row.set_subtitle(&match read {
+            Ok(state) => state.describe(),
+            Err(error) => read_failed("password state", &error),
+        });
+    });
+}
+
 async fn blocked_row(
     ctx: &Rc<Ctx>,
-    category: &super::Category,
+    category: &WeakCategory,
     landing: &adw::ActionRow,
     sender: &BlockedSender,
 ) -> adw::ActionRow {
@@ -288,17 +433,18 @@ async fn blocked_row(
     );
     let sender = sender.clone();
     let category = category.clone();
-    let landing: gtk::Widget = landing.clone().upcast();
     button.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[weak]
+        landing,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
             let sender = sender.clone();
             super::run_and_reload(
                 &ctx,
                 &category,
-                Some(landing.clone()),
+                Some(landing.clone().upcast()),
                 t!("settings-privacy-unblocked"),
                 async move { ctx2.session.unblock_sender(&sender).await },
             );

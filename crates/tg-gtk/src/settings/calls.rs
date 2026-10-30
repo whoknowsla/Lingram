@@ -7,20 +7,22 @@
 //! enumerated by NTgCalls rather than GStreamer, since nothing else in the
 //! app opens a camera.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use tg_core::settings::DevicePreference;
 use tg_i18n::t;
 
+use crate::announcer::Class;
 use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
 
-use super::{action_row, category, choice_row, Category, Ctx};
+use super::{action_row, category, choice_row, on_open, set_choices, Category, Ctx};
 
 pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
     let category = category(
         "calls",
         &t!("settings-calls-title"),
-        &t!("settings-calls-camera-description"),
+        &t!("settings-calls-subtitle"),
     )
     .with_icon(&["call-start-symbolic"], 3);
     let Some(native) = native else {
@@ -30,7 +32,8 @@ pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
         ));
         return category;
     };
-    add_camera(ctx, &category, native, &ctx.prefs.get().call_camera);
+    let reload = add_camera(ctx, &category, native);
+    on_open(&category, reload);
     add_engine(&category, native);
     category
 }
@@ -48,50 +51,150 @@ fn add_engine(category: &Category, native: &NativeLibrary) {
     category.add_row(&action_row(&t!("settings-calls-engine"), &subtitle));
 }
 
-fn add_camera(
-    ctx: &Rc<Ctx>,
-    category: &Category,
-    native: &NativeLibrary,
-    preference: &DevicePreference,
-) {
-    let inventory = native.devices();
-    let cameras = inventory.list(DeviceKind::Camera);
-    let mut choices: Vec<Option<MediaDevice>> = vec![None];
-    choices.extend(cameras.iter().cloned().map(Some));
-    let labels: Vec<String> = std::iter::once(t!("settings-device-system-default"))
-        .chain(cameras.iter().map(|device| device.name.clone()))
-        .collect();
-    let labels_ref: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let selected = choices
-        .iter()
-        .position(|choice| {
-            choice
-                .as_ref()
-                .is_some_and(|device| device.id() == preference.id)
-        })
-        .unwrap_or(0) as u32;
+/// The camera chooser, and the closure that rebuilds it from the engine's
+/// device list and the saved preference.
+///
+/// Rebuilt on every visit, the way Audio is: a camera can be plugged in or
+/// out while the app runs, and the preference can be changed on another
+/// account's Settings page in the meantime.
+fn add_camera(ctx: &Rc<Ctx>, category: &Category, native: &NativeLibrary) -> impl Fn() {
     let (row, dropdown) = choice_row(
         &t!("settings-calls-camera"),
         &t!("settings-calls-camera-description"),
-        &labels_ref,
-        selected,
+        &[t!("settings-device-system-default").as_str()],
+        0,
     );
-    let choices = Rc::new(choices);
+    category.add_row(row.widget());
+
+    // Position 0 is always "follow the system"; the rest are the entries
+    // the last rebuild offered, in order.
+    let choices: Rc<RefCell<Vec<DevicePreference>>> =
+        Rc::new(RefCell::new(vec![DevicePreference::default()]));
     dropdown.connect_selected_notify({
         let ctx = Rc::clone(ctx);
+        let choices = Rc::clone(&choices);
         move |dropdown| {
-            let preference = choices
-                .get(dropdown.selected() as usize)
-                .and_then(Clone::clone)
-                .map(|device| device.preference())
-                .unwrap_or_default();
+            // A rebuild moves the selection; that is not the user choosing.
+            if ctx.syncing.get() {
+                return;
+            }
+            let Some(preference) = choices.borrow().get(dropdown.selected() as usize).cloned()
+            else {
+                return;
+            };
+            let spoken = if preference.follows_system() {
+                t!("settings-calls-camera-follows-system")
+            } else {
+                t!(
+                    "settings-calls-camera-set",
+                    device = preference.name.as_str()
+                )
+            };
             ctx.prefs
-                .update(|settings| settings.call_camera = preference);
-            ctx.announcer.announce(
-                crate::announcer::Class::Info,
-                &t!("settings-calls-camera-saved"),
-            );
+                .update(|settings| settings.call_camera = preference.clone());
+            ctx.announcer.announce(Class::Info, &spoken);
         }
     });
-    category.add_row(row.widget());
+
+    let ctx = Rc::clone(ctx);
+    let native = native.clone();
+    let reload = move || {
+        let cameras = native.devices().list(DeviceKind::Camera).to_vec();
+        let preference = ctx.prefs.get().call_camera;
+        let (options, labels) = camera_choices(&cameras, &preference);
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let selected = options
+            .iter()
+            .position(|option| option.id == preference.id)
+            .unwrap_or(0) as u32;
+        *choices.borrow_mut() = options;
+        set_choices(&ctx, &dropdown, &label_refs, selected);
+    };
+    reload();
+    reload
+}
+
+/// What the camera chooser offers, and how each entry is named.
+///
+/// "System default" first. A camera whose descriptor carries no id is left
+/// out: what is saved is the id, and an empty one *is* "System default", so
+/// choosing it would quietly save the other answer. A remembered camera that
+/// is not plugged in stays on the list, named as such, as in Audio — dropping
+/// it would redraw the choice as "System default" while the preference
+/// still names the camera, and the first touch of the chooser would erase it.
+fn camera_choices(
+    cameras: &[MediaDevice],
+    preference: &DevicePreference,
+) -> (Vec<DevicePreference>, Vec<String>) {
+    let connected: Vec<DevicePreference> = cameras
+        .iter()
+        .map(MediaDevice::preference)
+        .filter(|camera| !camera.follows_system())
+        .collect();
+    let mut options = vec![DevicePreference::default()];
+    options.extend(connected.iter().cloned());
+    if !preference.follows_system() && !connected.iter().any(|c| c.id == preference.id) {
+        options.push(preference.clone());
+    }
+    let labels = options
+        .iter()
+        .map(|option| {
+            if option.follows_system() {
+                t!("settings-device-system-default")
+            } else if connected.iter().any(|camera| camera.id == option.id) {
+                option.name.clone()
+            } else {
+                t!(
+                    "settings-device-not-connected",
+                    device = option.name.as_str()
+                )
+            }
+        })
+        .collect();
+    (options, labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera(name: &str, metadata: &str) -> MediaDevice {
+        MediaDevice {
+            name: name.to_owned(),
+            metadata: metadata.to_owned(),
+        }
+    }
+
+    fn remembered(name: &str, id: &str) -> DevicePreference {
+        DevicePreference {
+            name: name.to_owned(),
+            id: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_camera_without_an_id_is_not_offered_as_a_choice() {
+        let cameras = [
+            camera("Webcam", r#"{"id":"/dev/video0"}"#),
+            camera("Mystery", "not json"),
+        ];
+        let (options, labels) = camera_choices(&cameras, &DevicePreference::default());
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["", "/dev/video0"]
+        );
+        assert_eq!(labels, ["System default", "Webcam"]);
+    }
+
+    #[test]
+    fn a_remembered_camera_that_is_unplugged_stays_selectable() {
+        let cameras = [camera("Webcam", r#"{"id":"/dev/video0"}"#)];
+        let preference = remembered("Studio camera", "/dev/video2");
+        let (options, labels) = camera_choices(&cameras, &preference);
+        assert_eq!(options.last(), Some(&preference));
+        assert_eq!(
+            labels,
+            ["System default", "Webcam", "Studio camera — not connected"]
+        );
+    }
 }

@@ -1,12 +1,60 @@
 //! Notifications and sounds, per Telegram scope plus this client's own cues.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
+use adw::prelude::*;
 use glib::clone;
-use tg_core::account::NotificationScope;
+use tg_core::account::{NotificationScope, ScopeSettings};
 use tg_i18n::t;
 
-use super::{category, on_open, run, Ctx};
+use super::{category, on_open, read_failed, Ctx, Generation, Serial};
+use crate::announcer::Class;
+
+/// One scope's three switches, and the queue its reads and writes share.
+struct ScopeRows {
+    scope: NotificationScope,
+    enabled: adw::SwitchRow,
+    preview: adw::SwitchRow,
+    pinned: adw::SwitchRow,
+    /// Every read and write of this scope, one at a time. Each flip is a
+    /// read-modify-write of the whole object, and two in flight together
+    /// read the same object: the second write put back what the first had
+    /// changed, while the first switch went on showing it.
+    queue: Serial,
+    /// Advanced by every flip, so a read queued before one cannot redraw the
+    /// switches over it.
+    flips: Generation,
+}
+
+/// Which of a scope's switches was flipped. Each writes its own field and
+/// nothing else.
+#[derive(Clone, Copy)]
+enum Field {
+    Enabled,
+    Preview,
+    Pinned,
+}
+
+impl Field {
+    /// Sets this switch's field in a scope's settings to `on`.
+    ///
+    /// Notifications on or off is a mute, and a mute has a length: a scope
+    /// muted for eight hours by another device is muted, and must stay
+    /// muted for eight hours. So `mute_for` is only touched when the answer
+    /// actually changes — and never by the other two switches, which used to
+    /// write it too and turned every timed mute into a permanent one.
+    fn apply(self, settings: &mut ScopeSettings, on: bool) {
+        match self {
+            Field::Enabled => {
+                if settings.is_muted() == on {
+                    settings.mute_for = if on { 0 } else { i64::from(i32::MAX) };
+                }
+            }
+            Field::Preview => settings.show_preview = on,
+            Field::Pinned => settings.disable_pinned_message_notifications = !on,
+        }
+    }
+}
 
 pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let row = category(
@@ -24,56 +72,56 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
     let mut scopes = Vec::new();
     for scope in NotificationScope::ALL {
+        // Not answerable until the scope has been read: a switch drawn "off"
+        // over notifications that are on is a lie one flip away from being
+        // written.
         let enabled = adw::SwitchRow::builder()
             .title(t!("settings-notifications-enabled", scope = scope.label()))
+            .sensitive(false)
             .build();
         let preview = adw::SwitchRow::builder()
             .title(t!("settings-notifications-preview", scope = scope.label()))
             .subtitle(t!("settings-notifications-preview-subtitle"))
+            .sensitive(false)
             .build();
         let pinned = adw::SwitchRow::builder()
             .title(t!("settings-notifications-pinned", scope = scope.label()))
+            .sensitive(false)
             .build();
         row.add_row(&enabled);
         row.add_row(&preview);
         row.add_row(&pinned);
 
-        for switch in [&enabled, &preview, &pinned] {
+        let rows = Rc::new(ScopeRows {
+            scope,
+            enabled,
+            preview,
+            pinned,
+            queue: Serial::default(),
+            flips: Generation::default(),
+        });
+        for (field, switch) in [
+            (Field::Enabled, &rows.enabled),
+            (Field::Preview, &rows.preview),
+            (Field::Pinned, &rows.pinned),
+        ] {
+            // Weak: the scope's rows hold this switch.
+            let rows = Rc::downgrade(&rows);
             switch.connect_active_notify(clone!(
                 #[strong]
                 ctx,
-                #[weak]
-                enabled,
-                #[weak]
-                preview,
-                #[weak]
-                pinned,
-                move |_| {
+                move |switch| {
                     if ctx.syncing.get() {
                         return;
                     }
-                    let (muted, show_preview, pinned_on) = (
-                        !enabled.is_active(),
-                        preview.is_active(),
-                        pinned.is_active(),
-                    );
-                    let ctx2 = Rc::clone(&ctx);
-                    run(&ctx, t!("settings-notifications-updated"), async move {
-                        // Read-modify-write: the object carries fields this
-                        // client does not model, and writing a fresh one
-                        // would reset them.
-                        let mut settings = ctx2.session.scope_notification_settings(scope).await?;
-                        settings.mute_for = if muted { i32::MAX as i64 } else { 0 };
-                        settings.show_preview = show_preview;
-                        settings.disable_pinned_message_notifications = !pinned_on;
-                        ctx2.session
-                            .set_scope_notification_settings(scope, &settings)
-                            .await
-                    });
+                    let Some(rows) = rows.upgrade() else {
+                        return;
+                    };
+                    write(&ctx, &rows, field, switch.is_active());
                 }
             ));
         }
-        scopes.push((scope, enabled, preview, pinned));
+        scopes.push(rows);
     }
 
     // This client's own cue preference lives here, where a user looks for it.
@@ -98,23 +146,128 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             #[strong]
             ctx,
             move || {
-                for (scope, enabled, preview, pinned) in scopes.clone() {
-                    let ctx = Rc::clone(&ctx);
-                    glib::spawn_future_local(async move {
-                        let Ok(settings) = ctx.session.scope_notification_settings(scope).await
-                        else {
-                            return;
-                        };
-                        ctx.quietly(|| {
-                            enabled.set_active(!settings.is_muted());
-                            preview.set_active(settings.show_preview);
-                            pinned.set_active(!settings.disable_pinned_message_notifications);
-                        });
-                    });
+                for rows in &scopes {
+                    read(&ctx, rows);
                 }
             }
         ),
     );
 
     row
+}
+
+/// Writes one flip: the scope as the server holds it now, with only this
+/// switch's field changed.
+fn write(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>, field: Field, on: bool) {
+    rows.flips.advance();
+    let ctx = Rc::clone(ctx);
+    let weak = Rc::downgrade(rows);
+    let scope = rows.scope;
+    rows.queue.push(async move {
+        // Read-modify-write: the object carries fields this client does not
+        // model, and writing a fresh one would reset them.
+        let written = async {
+            let mut settings = ctx.session.scope_notification_settings(scope).await?;
+            field.apply(&mut settings, on);
+            ctx.session
+                .set_scope_notification_settings(scope, &settings)
+                .await
+        }
+        .await;
+        match written {
+            Ok(()) => ctx
+                .announcer
+                .announce(Class::Info, &t!("settings-notifications-updated")),
+            Err(error) => {
+                tracing::warn!(%error, "notification settings write failed");
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("common-error-detail", error = error.to_string()),
+                );
+                // The switches go back to what the server holds, read again
+                // rather than guessed — unless a newer flip is on its way.
+                if let Some(rows) = weak.upgrade() {
+                    read(&ctx, &rows);
+                }
+            }
+        }
+    });
+}
+
+/// Reads a scope into its switches, behind any write still queued for it.
+fn read(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>) {
+    let at = rows.flips.current();
+    let ctx = Rc::clone(ctx);
+    let weak: Weak<ScopeRows> = Rc::downgrade(rows);
+    let scope = rows.scope;
+    rows.queue.push(async move {
+        let read = ctx.session.scope_notification_settings(scope).await;
+        let Some(rows) = weak.upgrade() else {
+            return;
+        };
+        let switches = [&rows.enabled, &rows.preview, &rows.pinned];
+        match read {
+            Ok(settings) => {
+                if !rows.flips.is_current(at) {
+                    return;
+                }
+                ctx.quietly(|| {
+                    rows.enabled.set_active(!settings.is_muted());
+                    rows.preview.set_active(settings.show_preview);
+                    rows.pinned
+                        .set_active(!settings.disable_pinned_message_notifications);
+                });
+                if !rows.enabled.is_sensitive() {
+                    rows.enabled.set_subtitle("");
+                }
+                for switch in switches {
+                    switch.set_sensitive(true);
+                }
+            }
+            // Never read: the switches stay unanswerable, and the first of
+            // them says why.
+            Err(error) => {
+                let failed = read_failed("scope notification settings", &error);
+                if !rows.enabled.is_sensitive() {
+                    rows.enabled.set_subtitle(&failed);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn muted_for(seconds: i64) -> ScopeSettings {
+        ScopeSettings {
+            mute_for: seconds,
+            ..ScopeSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_timed_mute_survives_the_other_two_switches() {
+        let mut settings = muted_for(8 * 3600);
+        Field::Preview.apply(&mut settings, false);
+        Field::Pinned.apply(&mut settings, false);
+        assert_eq!(settings.mute_for, 8 * 3600);
+        assert!(!settings.show_preview);
+        assert!(settings.disable_pinned_message_notifications);
+    }
+
+    #[test]
+    fn the_enabled_switch_changes_the_mute_only_when_the_answer_changes() {
+        // Still muted: a timed mute keeps its length.
+        let mut settings = muted_for(8 * 3600);
+        Field::Enabled.apply(&mut settings, false);
+        assert_eq!(settings.mute_for, 8 * 3600);
+        // Turned on: unmuted.
+        Field::Enabled.apply(&mut settings, true);
+        assert_eq!(settings.mute_for, 0);
+        // Turned off: muted until the user says otherwise.
+        Field::Enabled.apply(&mut settings, false);
+        assert_eq!(settings.mute_for, i64::from(i32::MAX));
+    }
 }

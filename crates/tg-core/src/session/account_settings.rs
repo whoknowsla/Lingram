@@ -171,7 +171,7 @@ impl Session {
     pub async fn add_proxy(
         &self,
         server: &str,
-        port: i64,
+        port: u16,
         kind: &ProxyKind,
         enable: bool,
     ) -> TdResult<()> {
@@ -389,12 +389,13 @@ impl Session {
             .map(drop)
     }
 
-    pub async fn active_sessions(&self) -> TdResult<Vec<ActiveSession>> {
+    /// The logged-in devices, with the idle limit that comes only with them.
+    pub async fn active_sessions(&self) -> TdResult<ActiveSessions> {
         let v = self
             .handle
             .send_raw(json!({"@type": "getActiveSessions"}))
             .await?;
-        Ok(parse_list(&v["sessions"], ActiveSession::parse))
+        Ok(ActiveSessions::parse(&v))
     }
 
     pub async fn terminate_session(&self, session_id: i64) -> TdResult<()> {
@@ -550,7 +551,7 @@ impl BlockedPage {
 /// (`addProxy proxy:proxy enable:Bool comment:string`). Sent as loose
 /// fields, TDLib reads no `proxy` at all and refuses every proxy with
 /// "Proxy must be non-empty".
-fn add_proxy_request(server: &str, port: i64, kind: &ProxyKind, enable: bool) -> Value {
+fn add_proxy_request(server: &str, port: u16, kind: &ProxyKind, enable: bool) -> Value {
     json!({
         "@type": "addProxy",
         "proxy": {

@@ -840,7 +840,35 @@ impl ActiveSession {
             last_active_date: v["last_active_date"].as_i64().unwrap_or(0),
         }
     }
+}
 
+/// Every logged-in device, and how long one may sit unused before the server
+/// signs it out (TDLib `sessions`). The idle limit comes with the list, and
+/// nowhere else: there is no request that reads it on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSessions {
+    pub sessions: Vec<ActiveSession>,
+    /// `inactive_session_ttl_days`, 1–366. `None` when the answer did not
+    /// carry a usable one: Settings then draws no answer rather than a guess
+    /// that one touch would write back.
+    pub inactive_session_ttl_days: Option<i64>,
+}
+
+impl ActiveSessions {
+    pub fn parse(v: &Value) -> ActiveSessions {
+        ActiveSessions {
+            sessions: v["sessions"]
+                .as_array()
+                .map(|list| list.iter().map(ActiveSession::parse).collect())
+                .unwrap_or_default(),
+            inactive_session_ttl_days: v["inactive_session_ttl_days"]
+                .as_i64()
+                .filter(|days| *days > 0),
+        }
+    }
+}
+
+impl ActiveSession {
     /// One line naming the device, for a list row's accessible name.
     pub fn describe(&self) -> String {
         let mut parts = Vec::with_capacity(5);
@@ -1317,6 +1345,27 @@ mod tests {
             session.describe(),
             "This device, Lingram 0.1.0, Desktop, Linux, Ankara, Turkey"
         );
+    }
+
+    #[test]
+    fn the_idle_limit_is_read_with_the_device_list() {
+        let answer = serde_json::json!({
+            "@type": "sessions",
+            "sessions": [
+                {"@type": "session", "id": "11", "is_current": true, "application_name": "Lingram"},
+                {"@type": "session", "id": "12", "is_current": false},
+            ],
+            "inactive_session_ttl_days": 90,
+        });
+        let read = ActiveSessions::parse(&answer);
+        assert_eq!(read.inactive_session_ttl_days, Some(90));
+        assert_eq!(
+            read.sessions.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [11, 12]
+        );
+        // An answer without the limit draws none, not a default.
+        let bare = ActiveSessions::parse(&serde_json::json!({"sessions": []}));
+        assert_eq!(bare.inactive_session_ttl_days, None);
     }
 
     #[test]

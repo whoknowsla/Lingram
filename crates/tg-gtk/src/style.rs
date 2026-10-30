@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use tg_i18n::t;
 
 const STYLESHEET: &str = include_str!("style.css");
 
@@ -32,12 +33,17 @@ thread_local! {
 /// Loads the stylesheet and keeps the palette in step with the desktop's
 /// light/dark and contrast settings. Idempotent.
 pub fn install() {
-    if INSTALLED.with(|installed| installed.replace(true)) {
+    if INSTALLED.with(Cell::get) {
         return;
     }
+    // Marked installed only once there is a display to install on: a call
+    // made before GTK opened one does nothing, and must not stop the next
+    // call from doing the work.
     let Some(display) = gtk::gdk::Display::default() else {
+        tracing::warn!("no display yet; the stylesheet is not installed");
         return;
     };
+    INSTALLED.with(|installed| installed.set(true));
     // One step above the stylesheet, so the high-contrast rules in it win
     // over the stylesheet's dimming.
     let palette = gtk::CssProvider::new();
@@ -100,7 +106,7 @@ const LIGHT: &str = "
 @define-color lg_pill_fg @view_fg_color;
 @define-color lg_field_border alpha(@window_fg_color, 0.18);
 @define-color lg_tick_seen @accent_color;
-@define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.45);
+@define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.70);
 @define-color lg_reaction_badge #d93f45;
 @define-color lg_online #22a85a;
 @define-color lg_online_ring @window_bg_color;
@@ -122,7 +128,7 @@ const DARK: &str = "
 @define-color lg_pill_fg @view_fg_color;
 @define-color lg_field_border alpha(@window_fg_color, 0.20);
 @define-color lg_tick_seen #9fd8ff;
-@define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.45);
+@define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.55);
 @define-color lg_reaction_badge #e5484d;
 @define-color lg_online #3ccf7a;
 @define-color lg_online_ring @window_bg_color;
@@ -137,6 +143,11 @@ const DARK_NAMES: [&str; 7] = [
 ];
 
 /// High contrast: every surface gets a real edge, and nothing is dimmed.
+///
+/// The avatars keep Telegram's peer colours, so a person is the colour they
+/// are on every other client; those gradients are light, and Telegram's white
+/// initials on them fall well short of legible. High contrast trades the
+/// match for black, which every gradient carries at 4.5:1 or better.
 const HIGH_CONTRAST: &str = "
 @define-color lg_hairline alpha(@window_fg_color, 0.55);
 @define-color lg_bubble_border alpha(@window_fg_color, 0.60);
@@ -145,6 +156,7 @@ const HIGH_CONTRAST: &str = "
 @define-color lg_card_glow transparent;
 .chat-time, .chat-preview, .chat-state-icon, .chat-subtitle, .meta, .delivery,
 .category-subtitle, .brand-subtitle, .content-icon { opacity: 1; }
+.lg-avatar > avatar { color: black; }
 ";
 
 /// The first icon of `candidates` the current icon theme has.
@@ -253,14 +265,25 @@ pub fn set_avatar(avatar: &adw::Avatar, text: &str, color: usize) {
 }
 
 /// Saved Messages' avatar: a bookmark rather than the user's own initials.
+///
+/// Without either icon in the theme it shows the initials of "Saved
+/// Messages" itself. Whatever text the avatar was built or last pointed with
+/// — the user's own name, on the profile page — must not show through.
 pub fn set_saved_avatar(avatar: &adw::Avatar) {
     for class in PEER_CLASSES {
         avatar.remove_css_class(class);
     }
     avatar.add_css_class("saved");
-    if let Some(icon) = icon_name(&["user-bookmarks-symbolic", "starred-symbolic"]) {
-        avatar.set_show_initials(false);
-        avatar.set_icon_name(Some(icon));
+    match icon_name(&["user-bookmarks-symbolic", "starred-symbolic"]) {
+        Some(icon) => {
+            avatar.set_show_initials(false);
+            avatar.set_icon_name(Some(icon));
+        }
+        None => {
+            avatar.set_icon_name(None);
+            avatar.set_text(Some(&t!("content-saved-messages")));
+            avatar.set_show_initials(true);
+        }
     }
 }
 
@@ -393,27 +416,34 @@ mod tests {
         }
     }
 
+    /// WCAG relative luminance of one sRGB channel in 0..=1.
+    fn linear(c: f64) -> f64 {
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance_rgb([r, g, b]: [f64; 3]) -> f64 {
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    fn luminance(hex: &str) -> f64 {
+        let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+        let channel = |shift: u32| f64::from((v >> shift) as u8) / 255.0;
+        luminance_rgb([channel(16), channel(8), channel(0)])
+    }
+
+    fn contrast(a: f64, b: f64) -> f64 {
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     /// Sender names must stay legible on the bubble behind them. The
     /// incoming bubble is libadwaita's view colour in light mode (white)
     /// and roughly #333336 in dark mode.
     #[test]
     fn sender_name_colours_meet_text_contrast() {
-        fn channel(c: u8) -> f64 {
-            let c = f64::from(c) / 255.0;
-            if c <= 0.039_28 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn luminance(hex: &str) -> f64 {
-            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
-            let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, v as u8);
-            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-        }
-        fn contrast(a: f64, b: f64) -> f64 {
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
         for name in LIGHT_NAMES {
             let ratio = contrast(luminance(name), luminance("#ffffff"));
             assert!(ratio >= 4.5, "{name} on white is {ratio:.2}");
@@ -422,5 +452,70 @@ mod tests {
             let ratio = contrast(luminance(name), luminance("#333336"));
             assert!(ratio >= 4.5, "{name} on dark is {ratio:.2}");
         }
+    }
+
+    /// The muted unread badge is small bold text in the view colour on a mix
+    /// of the view's colours, so the mix decides whether its count can be
+    /// read. libadwaita's view foreground is translucent in light mode
+    /// (`rgb(0 0 6 / 80%)`); the mix is taken premultiplied, the less
+    /// favourable of the two ways GTK has computed it, and painted over the
+    /// view background. Dark mode is #1e1e1e under white.
+    #[test]
+    fn the_muted_badge_count_meets_text_contrast() {
+        fn factor(palette: &str) -> f64 {
+            let start = palette
+                .find("lg_muted_badge mix(@view_bg_color, @view_fg_color, ")
+                .expect("muted badge colour")
+                + "lg_muted_badge mix(@view_bg_color, @view_fg_color, ".len();
+            let end = start + palette[start..].find(')').expect("closing parenthesis");
+            palette[start..end].trim().parse().expect("mix factor")
+        }
+        // (background rgb, foreground rgb, foreground alpha)
+        let modes = [
+            (
+                "light",
+                LIGHT,
+                [1.0, 1.0, 1.0],
+                [0.0, 0.0, 6.0 / 255.0],
+                0.8,
+            ),
+            ("dark", DARK, [30.0 / 255.0; 3], [1.0, 1.0, 1.0], 1.0),
+        ];
+        for (mode, palette, bg, fg, fg_alpha) in modes {
+            let f = factor(palette);
+            let alpha = (1.0 - f) + f * fg_alpha;
+            let badge: [f64; 3] = std::array::from_fn(|i| {
+                let premultiplied = (1.0 - f) * bg[i] + f * fg[i] * fg_alpha;
+                premultiplied + (1.0 - alpha) * bg[i]
+            });
+            let ratio = contrast(luminance_rgb(badge), luminance_rgb(bg));
+            assert!(ratio >= 4.5, "{mode} muted badge is {ratio:.2}:1");
+        }
+    }
+
+    /// High contrast puts black initials on every avatar gradient, and black
+    /// must then be legible on both ends of each one.
+    #[test]
+    fn high_contrast_avatar_initials_meet_text_contrast() {
+        assert!(HIGH_CONTRAST.contains(".lg-avatar > avatar { color: black; }"));
+        let mut checked = 0;
+        for line in STYLESHEET
+            .lines()
+            .filter(|line| line.starts_with(".lg-avatar"))
+        {
+            let Some(start) = line.find("linear-gradient(") else {
+                continue;
+            };
+            let stops = &line[start + "linear-gradient(".len()..];
+            let stops = &stops[..stops.find(')').expect("gradient end")];
+            for stop in stops.split(',').map(str::trim) {
+                let ratio = contrast(luminance(stop), luminance("#000000"));
+                assert!(ratio >= 4.5, "black on {stop} is {ratio:.2}:1");
+                checked += 1;
+            }
+        }
+        // Seven peer colours, two stops each; Saved Messages is on its own
+        // lines and not counted here.
+        assert_eq!(checked, 2 * PEER_CLASSES.len());
     }
 }

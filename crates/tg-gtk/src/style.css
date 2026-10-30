@@ -97,14 +97,18 @@ list.chat-list > row:selected:focus-visible {
   color: @error_color;
 }
 
-row:selected .preview-prefix,
-row:selected .preview-prefix.draft {
+/* Only the chat list fills its selected row with the accent (above), so
+ * only there do a row's coloured parts have to turn to the accent's own
+ * foreground. Elsewhere a selected row keeps libadwaita's light selection,
+ * where these overrides would paint near-white on near-white. */
+list.chat-list > row:selected .preview-prefix,
+list.chat-list > row:selected .preview-prefix.draft {
   color: inherit;
 }
 
-row:selected .chat-time,
-row:selected .chat-preview,
-row:selected .chat-state-icon {
+list.chat-list > row:selected .chat-time,
+list.chat-list > row:selected .chat-preview,
+list.chat-list > row:selected .chat-state-icon {
   opacity: 0.88;
 }
 
@@ -135,9 +139,9 @@ row:selected .chat-state-icon {
   color: white;
 }
 
-row:selected .badge,
-row:selected .badge.muted,
-row:selected .badge.reaction {
+list.chat-list > row:selected .badge,
+list.chat-list > row:selected .badge.muted,
+list.chat-list > row:selected .badge.reaction {
   background-color: @accent_fg_color;
   color: @accent_bg_color;
 }
@@ -151,7 +155,7 @@ row:selected .badge.reaction {
   margin: 1px;
 }
 
-row:selected .online-dot {
+list.chat-list > row:selected .online-dot {
   box-shadow: 0 0 0 2px @accent_bg_color;
 }
 

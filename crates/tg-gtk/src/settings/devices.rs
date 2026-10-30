@@ -1,5 +1,6 @@
 //! Devices, websites and proxies — everywhere this account reaches from.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -8,19 +9,26 @@ use tg_core::account::ActiveSession;
 use tg_i18n::t;
 
 use super::dialogs;
-use super::{action_row, button_row, category, on_open, run, run_and_reload, Ctx, DynamicRows};
+use super::{
+    action_row, button_row, category, on_open, options_with, read_failed, run_and_reload,
+    set_choices, Ctx, DynamicRows, Generation, WeakCategory,
+};
+use crate::announcer::Class;
 
 /// Telegram's own choices for "log out devices that have been idle this
 /// long", in days.
 const TTL_OPTIONS: [i64; 4] = [7, 30, 90, 183];
 
-/// How one of `TTL_OPTIONS` is offered.
+/// How an idle limit is offered: Telegram's four by name, and any other the
+/// server holds — another client can set anything from 1 to 366 days — as
+/// the number of days it is.
 fn ttl_label(days: i64) -> String {
     match days {
         7 => t!("settings-devices-ttl-week"),
         30 => t!("settings-devices-ttl-month"),
         90 => t!("settings-devices-ttl-three-months"),
-        _ => t!("settings-devices-ttl-six-months"),
+        183 => t!("settings-devices-ttl-six-months"),
+        days => t!("settings-devices-ttl-days", count = days),
     }
 }
 
@@ -31,6 +39,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &t!("settings-devices-subtitle"),
     )
     .with_icon(&["computer-symbolic", "phone-symbolic"], 1);
+    let category = row.downgrade();
 
     let (all_row, terminate_all) = super::destructive_button_row(
         &t!("settings-devices-other"),
@@ -41,8 +50,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     terminate_all.connect_clicked(clone!(
         #[strong]
         ctx,
-        #[strong(rename_to = category)]
-        row,
+        #[strong]
+        category,
         move |_| {
             let ctx = Rc::clone(&ctx);
             let category = category.clone();
@@ -68,6 +77,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
+    // Drawn with Telegram's four, and not answerable until the server's own
+    // value is read: a chooser showing "1 month" over an account set to a
+    // week would write the month the first time anyone confirmed it.
+    let ttl_options = Rc::new(RefCell::new(TTL_OPTIONS.to_vec()));
     let ttl_labels: Vec<String> = TTL_OPTIONS.iter().map(|days| ttl_label(*days)).collect();
     let ttl_labels: Vec<&str> = ttl_labels.iter().map(String::as_str).collect();
     let (ttl_row, ttl) = super::choice_row(
@@ -76,20 +89,39 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &ttl_labels,
         1,
     );
+    ttl.set_sensitive(false);
     row.add_row(ttl_row.widget());
     ttl.connect_selected_notify(clone!(
         #[strong]
         ctx,
+        #[strong]
+        category,
+        #[strong]
+        ttl_options,
         move |combo| {
             if ctx.syncing.get() {
                 return;
             }
-            let Some(days) = TTL_OPTIONS.get(combo.selected() as usize).copied() else {
+            let Some(days) = ttl_options.borrow().get(combo.selected() as usize).copied() else {
                 return;
             };
-            let ctx2 = Rc::clone(&ctx);
-            run(&ctx, t!("settings-devices-ttl-updated"), async move {
-                ctx2.session.set_inactive_session_ttl(days).await
+            let ctx = Rc::clone(&ctx);
+            let category = category.clone();
+            glib::spawn_future_local(async move {
+                match ctx.session.set_inactive_session_ttl(days).await {
+                    Ok(()) => ctx
+                        .announcer
+                        .announce(Class::Info, &t!("settings-devices-ttl-updated")),
+                    Err(error) => {
+                        tracing::warn!(%error, "idle limit write failed");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("common-error-detail", error = error.to_string()),
+                        );
+                        // Back to the limit the server still holds.
+                        super::reload_category(&category);
+                    }
+                }
             });
         }
     ));
@@ -104,20 +136,35 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     );
     row.add_row(&websites_header);
     let website_rows = Rc::new(DynamicRows::default());
+    // Every website at once, and none of them can be brought back from
+    // here: asked first, as logging out the other devices is.
     disconnect_all.connect_clicked(clone!(
         #[strong]
         ctx,
-        #[strong(rename_to = category)]
-        row,
+        #[strong]
+        category,
         move |_| {
-            let ctx2 = Rc::clone(&ctx);
-            run_and_reload(
-                &ctx,
-                &category,
-                None,
-                t!("settings-devices-websites-disconnected"),
-                async move { ctx2.session.disconnect_all_websites().await },
-            );
+            let ctx = Rc::clone(&ctx);
+            let category = category.clone();
+            glib::spawn_future_local(async move {
+                if super::confirm(
+                    &ctx,
+                    &t!("settings-devices-disconnect-all-heading"),
+                    &t!("settings-devices-disconnect-all-body"),
+                    &t!("settings-devices-disconnect-all"),
+                )
+                .await
+                {
+                    let ctx2 = Rc::clone(&ctx);
+                    run_and_reload(
+                        &ctx,
+                        &category,
+                        None,
+                        t!("settings-devices-websites-disconnected"),
+                        async move { ctx2.session.disconnect_all_websites().await },
+                    );
+                }
+            });
         }
     ));
 
@@ -138,8 +185,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     direct.connect_clicked(clone!(
         #[strong]
         ctx,
-        #[strong(rename_to = category)]
-        row,
+        #[strong]
+        category,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
             run_and_reload(
@@ -152,38 +199,75 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         }
     ));
 
+    let reloads = Generation::default();
     let reload = {
         let ctx = Rc::clone(ctx);
-        let row = row.clone();
-        let all_row = all_row.clone();
-        let websites_header = websites_header.clone();
-        let proxy_header = proxy_header.clone();
-        let device_rows = Rc::clone(&device_rows);
-        let website_rows = Rc::clone(&website_rows);
-        let proxy_rows = Rc::clone(&proxy_rows);
+        let category = category.clone();
         move || {
+            let stamp = reloads.advance();
             let ctx = Rc::clone(&ctx);
-            let row = row.clone();
-            let all_row = all_row.clone();
-            let websites_header = websites_header.clone();
-            let proxy_header = proxy_header.clone();
-            let device_rows = Rc::clone(&device_rows);
-            let website_rows = Rc::clone(&website_rows);
-            let proxy_rows = Rc::clone(&proxy_rows);
+            let category = category.clone();
+            let reloads = reloads.clone();
+            let (all_row, websites_header, proxy_header) = (
+                all_row.clone(),
+                websites_header.clone(),
+                proxy_header.clone(),
+            );
+            let (ttl_row, ttl, ttl_options) =
+                (ttl_row.clone(), ttl.clone(), Rc::clone(&ttl_options));
+            let (device_rows, website_rows, proxy_rows) = (
+                Rc::clone(&device_rows),
+                Rc::clone(&website_rows),
+                Rc::clone(&proxy_rows),
+            );
             glib::spawn_future_local(async move {
+                // Each section is drawn whole, straight after its own read
+                // and only by the newest reload: clearing before an await
+                // let two overlapping reloads both clear and then both add.
+                let sessions = ctx.session.active_sessions().await;
+                let Some(row) = category.upgrade().filter(|_| reloads.is_current(stamp)) else {
+                    return;
+                };
                 device_rows.clear(&row);
-                if let Ok(sessions) = ctx.session.active_sessions().await {
-                    let others = sessions.iter().filter(|s| !s.is_current).count();
-                    all_row.set_subtitle(&t!("settings-devices-other-count", count = others));
-                    for session in sessions {
-                        let entry = device_row(&ctx, &row, &all_row, &session);
-                        device_rows.add(&row, &entry);
+                match sessions {
+                    Ok(sessions) => {
+                        let others = sessions.sessions.iter().filter(|s| !s.is_current).count();
+                        all_row.set_subtitle(&t!("settings-devices-other-count", count = others));
+                        for session in &sessions.sessions {
+                            let entry = device_row(&ctx, &category, &all_row, session);
+                            device_rows.add(&row, &entry);
+                        }
+                        if let Some(days) = sessions.inactive_session_ttl_days {
+                            let options = options_with(&TTL_OPTIONS, days);
+                            let labels: Vec<String> =
+                                options.iter().map(|days| ttl_label(*days)).collect();
+                            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                            let selected = options.iter().position(|o| *o == days).unwrap_or(0);
+                            *ttl_options.borrow_mut() = options;
+                            set_choices(&ctx, &ttl, &labels, selected as u32);
+                            ttl_row.set_subtitle(&t!("settings-devices-ttl-subtitle"));
+                            ttl.set_sensitive(true);
+                        }
+                    }
+                    Err(error) => {
+                        let failed = read_failed("active sessions", &error);
+                        all_row.set_subtitle(&failed);
+                        if !ttl.is_sensitive() {
+                            ttl_row.set_subtitle(&failed);
+                        }
                     }
                 }
 
+                let sites = ctx.session.web_sessions().await;
+                let Some(row) = category.upgrade().filter(|_| reloads.is_current(stamp)) else {
+                    return;
+                };
                 website_rows.clear(&row);
-                match ctx.session.web_sessions().await {
-                    Ok(sites) if !sites.is_empty() => {
+                match sites {
+                    Ok(sites) if sites.is_empty() => {
+                        websites_header.set_subtitle(&t!("settings-devices-no-websites"));
+                    }
+                    Ok(sites) => {
                         websites_header.set_subtitle(&t!(
                             "settings-devices-website-count",
                             count = sites.len()
@@ -198,9 +282,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             disconnect.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
-                                #[strong(rename_to = category)]
-                                row,
                                 #[strong]
+                                category,
+                                #[weak]
                                 websites_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
@@ -216,12 +300,21 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             website_rows.add(&row, &entry);
                         }
                     }
-                    _ => websites_header.set_subtitle(&t!("settings-devices-no-websites")),
+                    Err(error) => {
+                        websites_header.set_subtitle(&read_failed("connected websites", &error));
+                    }
                 }
 
+                let proxies = ctx.session.proxies().await;
+                let Some(row) = category.upgrade().filter(|_| reloads.is_current(stamp)) else {
+                    return;
+                };
                 proxy_rows.clear(&row);
-                match ctx.session.proxies().await {
-                    Ok(proxies) if !proxies.is_empty() => {
+                match proxies {
+                    Ok(proxies) if proxies.is_empty() => {
+                        proxy_header.set_subtitle(&t!("settings-devices-no-proxies"));
+                    }
+                    Ok(proxies) => {
                         let active = proxies.iter().find(|p| p.is_enabled);
                         proxy_header.set_subtitle(&match active {
                             Some(proxy) => t!(
@@ -252,9 +345,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             use_button.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
-                                #[strong(rename_to = category)]
-                                row,
                                 #[strong]
+                                category,
+                                #[weak]
                                 proxy_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
@@ -270,9 +363,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             remove.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
-                                #[strong(rename_to = category)]
-                                row,
                                 #[strong]
+                                category,
+                                #[weak]
                                 proxy_header,
                                 move |_| {
                                     let ctx2 = Rc::clone(&ctx);
@@ -288,7 +381,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             proxy_rows.add(&row, &entry);
                         }
                     }
-                    _ => proxy_header.set_subtitle(&t!("settings-devices-no-proxies")),
+                    Err(error) => {
+                        proxy_header.set_subtitle(&read_failed("proxies", &error));
+                    }
                 }
             });
         }
@@ -297,8 +392,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     add_proxy.connect_clicked(clone!(
         #[strong]
         ctx,
-        #[strong(rename_to = category)]
-        row,
+        #[strong]
+        category,
         move |_| {
             let category = category.clone();
             dialogs::add_proxy(&ctx, move || super::reload_category(&category))
@@ -311,7 +406,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 
 fn device_row(
     ctx: &Rc<Ctx>,
-    category: &super::Category,
+    category: &WeakCategory,
     landing: &adw::ActionRow,
     session: &ActiveSession,
 ) -> adw::ActionRow {
@@ -327,16 +422,17 @@ fn device_row(
         super::destructive_button_row(&title, &session.describe(), &t!("settings-devices-log-out"));
     let id = session.id;
     let category = category.clone();
-    let landing: gtk::Widget = landing.clone().upcast();
     button.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[weak]
+        landing,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
             run_and_reload(
                 &ctx,
                 &category,
-                Some(landing.clone()),
+                Some(landing.clone().upcast()),
                 t!("settings-devices-device-logged-out"),
                 async move { ctx2.session.terminate_session(id).await },
             );
@@ -357,11 +453,17 @@ mod tests {
         assert_eq!(others(1), "1 other device");
         assert_eq!(others(3), "3 other devices");
         assert_eq!(ttl_label(90), "After 3 months");
+        assert_eq!(ttl_label(183), "After 6 months");
+        // A limit set elsewhere is said as the days it is, not as the
+        // nearest of Telegram's four.
+        assert_eq!(ttl_label(365), "After 365 days");
+        assert_eq!(ttl_label(1), "After 1 day");
         with_language("tr", || {
             assert_eq!(others(0), "Başka hiçbir cihazda giriş yapılmamış");
             assert_eq!(others(1), "1 başka cihaz");
             assert_eq!(others(3), "3 başka cihaz");
             assert_eq!(ttl_label(183), "6 ay sonra");
+            assert_eq!(ttl_label(365), "365 gün sonra");
             assert_eq!(
                 t!(
                     "settings-devices-proxy-using",

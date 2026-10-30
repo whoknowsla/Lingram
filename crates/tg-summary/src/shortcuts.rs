@@ -333,6 +333,16 @@ pub fn shortcut_restored(command: Command, losers: &[Command]) -> String {
     }
 }
 
+/// Said when a confirmed chord is refused after all and nothing changed:
+/// the editor stays open, waiting for another.
+pub fn shortcut_refused(command: Command, chord: &Chord) -> String {
+    t!(
+        "shortcuts-refused",
+        chord = chord_spoken(chord),
+        command = shortcut_command_label(command)
+    )
+}
+
 pub fn shortcuts_reset_all_heading() -> String {
     t!("shortcuts-reset-all-heading")
 }
@@ -585,6 +595,20 @@ mod tests {
             shortcut_category_row_label(&defaults, Category::History),
             "Message history, 10 shortcuts"
         );
+    }
+
+    #[test]
+    fn a_refused_chord_says_nothing_changed_in_both_languages() {
+        let refused = || shortcut_refused(Command::SearchChats, &chord("Delete"));
+        assert_eq!(
+            refused(),
+            "Delete cannot be the shortcut for Search chats. Nothing was changed; \
+             press another shortcut, or Escape to cancel."
+        );
+        tg_i18n::with_language("tr", || {
+            assert!(refused().starts_with("Delete, "), "{}", refused());
+            assert!(refused().contains("Hiçbir şey değişmedi"), "{}", refused());
+        });
     }
 
     #[test]

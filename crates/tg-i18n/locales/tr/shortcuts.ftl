@@ -139,6 +139,7 @@ shortcuts-taken-from = { $count ->
     }
 shortcuts-restored = { $command } kısayolu varsayılana döndü: { $chord }
 shortcuts-restored-taking = { $command } kısayolu varsayılana döndü: { $chord }. { $taken }
+shortcuts-refused = { $chord }, { $command } için kısayol olamaz. Hiçbir şey değişmedi; başka bir kısayola basın ya da iptal etmek için Esc'e basın.
 shortcuts-reset-all-heading = Tüm kısayollar sıfırlansın mı?
 shortcuts-reset-all-body = Tüm klavye kısayolları varsayılanlarına döner.
 shortcuts-reset-all-done = Tüm kısayollar varsayılanlarına döndü
