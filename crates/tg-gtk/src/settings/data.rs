@@ -53,6 +53,11 @@ struct AutoDelete {
     row: ChoiceRow,
     combo: gtk::DropDown,
     options: RefCell<Vec<i64>>,
+    /// Its writes and reads, in order, like an auto-download switch's.
+    writes: Serial,
+    /// Advanced by every choice, so a read sent before one — the page's own,
+    /// or a failed write's recovery — does not redraw the chooser over it.
+    choices: Generation,
 }
 
 /// A timer as the chooser names it: one of the usual four by its own name,
@@ -238,6 +243,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             row: auto_delete_row,
             combo: auto_delete_combo,
             options: RefCell::new(AUTO_DELETE_OPTIONS.to_vec()),
+            writes: Serial::default(),
+            choices: Generation::default(),
         },
         folders_header,
         folder_rows: DynamicRows::default(),
@@ -264,9 +271,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             else {
                 return;
             };
+            let at = page.auto_delete.choices.advance();
             let weak = Rc::downgrade(&page);
             let ctx = Rc::clone(&page.ctx);
-            glib::spawn_future_local(async move {
+            page.auto_delete.writes.push(async move {
                 match ctx.session.set_default_auto_delete_time(seconds).await {
                     Ok(()) => ctx
                         .announcer
@@ -277,9 +285,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             Class::Urgent,
                             &t!("common-error-detail", error = error.to_string()),
                         );
-                        // Back to the timer the server still holds.
+                        // Back to the timer the server still holds — unless
+                        // a newer choice is queued, whose own write decides.
                         if let Some(page) = weak.upgrade() {
-                            read_auto_delete(&page).await;
+                            read_auto_delete(&page, at).await;
                         }
                     }
                 }
@@ -351,7 +360,7 @@ fn reload(page: &Rc<Page>) {
         let Some(p) = current(&page) else {
             return;
         };
-        read_auto_delete(&p).await;
+        show_auto_delete(&p);
 
         let folders = ctx.session.chat_folders().await;
         let Some(p) = current(&page) else {
@@ -411,11 +420,27 @@ fn show_auto_download(
     });
 }
 
+/// Queues a read of the default auto-delete timer behind the choices already
+/// on their way, dropped if another choice comes after it.
+fn show_auto_delete(page: &Rc<Page>) {
+    let at = page.auto_delete.choices.current();
+    let weak = Rc::downgrade(page);
+    page.auto_delete.writes.push(async move {
+        if let Some(page) = weak.upgrade() {
+            read_auto_delete(&page, at).await;
+        }
+    });
+}
+
 /// Reads the default auto-delete timer into its chooser, adding the value to
-/// the list when it is not one of the usual four.
-async fn read_auto_delete(page: &Page) {
+/// the list when it is not one of the usual four — unless a choice made since
+/// stamp `at` has made the answer old.
+async fn read_auto_delete(page: &Page, at: u64) {
     let read = page.ctx.session.default_auto_delete_time().await;
     let auto_delete = &page.auto_delete;
+    if !auto_delete.choices.is_current(at) {
+        return;
+    }
     match read {
         Ok(seconds) => {
             let options = options_with(&AUTO_DELETE_OPTIONS, seconds);

@@ -301,6 +301,20 @@ pub struct PrivacyRules {
     /// verbatim: a write neither drops them nor — by moving them in front of
     /// the catch-all — brings them to life.
     unreachable: Vec<Value>,
+    /// The two lists as the server had them, to tell which one the user has
+    /// added someone to: that list goes first, where Unigram and Telegram's
+    /// own clients write it, so the person just named is decided before any
+    /// broader rule — `[AllowContacts, RestrictUsers{…}, AllowAll]` would
+    /// otherwise let a contact added to "never" in through `AllowContacts`.
+    /// A list nobody joined keeps its place.
+    loaded_allowed: Vec<UserId>,
+    loaded_restricted: Vec<UserId>,
+}
+
+/// Whether `now` holds anyone `loaded` did not.
+fn gained(now: &[UserId], loaded: &[UserId]) -> bool {
+    let loaded: HashSet<UserId> = loaded.iter().copied().collect();
+    now.iter().any(|id| !loaded.contains(id))
 }
 
 /// One position in [`PrivacyRules`]' rule order.
@@ -367,7 +381,21 @@ impl PrivacyRules {
             _ if contacts => PrivacyRule::Contacts,
             _ => PrivacyRule::Nobody,
         };
+        rules.loaded_allowed = rules.allowed_users.clone();
+        rules.loaded_restricted = rules.restricted_users.clone();
         rules
+    }
+
+    /// Whether the always-allow list goes first rather than in its place.
+    fn allow_first(&self) -> bool {
+        !self.layout.contains(&RuleSlot::AllowUsers)
+            || gained(&self.allowed_users, &self.loaded_allowed)
+    }
+
+    /// Whether the never-allow list goes first rather than in its place.
+    fn restrict_first(&self) -> bool {
+        !self.layout.contains(&RuleSlot::RestrictUsers)
+            || gained(&self.restricted_users, &self.loaded_restricted)
     }
 
     /// Whether the server's `AllowContacts` is written back where it stood.
@@ -398,9 +426,10 @@ impl PrivacyRules {
     /// before the catch-all where it stood — this client's two lists in
     /// their own places — then the broad answer, then whatever followed it.
     ///
-    /// A list the server did not have goes first. That is where Telegram's
-    /// own clients write it, and it is what the user just asked for: "always"
-    /// or "never" for that person, whatever any broader rule says.
+    /// A list the server did not have, or one the user has added someone
+    /// to, goes first. That is where Telegram's own clients write it, and it
+    /// is what the user just asked for: "always" or "never" for that person,
+    /// whatever any broader rule says.
     pub fn to_json(&self) -> Value {
         let allow = (!self.allowed_users.is_empty()).then(|| {
             serde_json::json!({
@@ -414,18 +443,20 @@ impl PrivacyRules {
                 "user_ids": self.restricted_users,
             })
         });
+        let (allow_first, restrict_first) = (self.allow_first(), self.restrict_first());
         let mut list = Vec::with_capacity(3 + self.layout.len() + self.unreachable.len());
-        if !self.layout.contains(&RuleSlot::AllowUsers) {
+        if allow_first {
             list.extend(allow.clone());
         }
-        if !self.layout.contains(&RuleSlot::RestrictUsers) {
+        if restrict_first {
             list.extend(restrict.clone());
         }
         let contacts_rule = || serde_json::json!({"@type": "userPrivacySettingRuleAllowContacts"});
         for slot in &self.layout {
             match slot {
-                RuleSlot::AllowUsers => list.extend(allow.clone()),
-                RuleSlot::RestrictUsers => list.extend(restrict.clone()),
+                RuleSlot::AllowUsers if !allow_first => list.extend(allow.clone()),
+                RuleSlot::RestrictUsers if !restrict_first => list.extend(restrict.clone()),
+                RuleSlot::AllowUsers | RuleSlot::RestrictUsers => {}
                 RuleSlot::Contacts => {
                     if self.keeps_contacts_slot() {
                         list.push(contacts_rule());
@@ -1166,7 +1197,8 @@ mod tests {
     /// TDLib stops at the first match. A member of chat X who is also on the
     /// allow list below the restriction is *restricted*; writing the allow
     /// list first — as the page did whatever the server's order — let them
-    /// in after an edit that only touched the broad answer.
+    /// in after an edit that only touched the broad answer. Adding someone
+    /// to a list is another matter: see the test after this one.
     #[test]
     fn an_exception_keeps_its_place_relative_to_the_rules_around_it() {
         let response = serde_json::json!({
@@ -1180,7 +1212,8 @@ mod tests {
         });
         let mut rules = PrivacyRules::parse(&response);
         rules.base = PrivacyRule::Everybody;
-        rules.allowed_users.push(8);
+        // Someone leaving a list is no reason to move it either.
+        rules.restricted_users.clear();
         let written = rules.to_json();
         assert_eq!(
             rule_types(&written),
@@ -1188,11 +1221,60 @@ mod tests {
                 "userPrivacySettingRuleRestrictChatMembers",
                 "userPrivacySettingRuleAllowUsers",
                 "userPrivacySettingRuleAllowChatMembers",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
+        assert_eq!(written["rules"][1]["user_ids"], serde_json::json!([7]));
+    }
+
+    /// The person just added to a list must not be decided by a broader rule
+    /// before it: left in its place after `AllowContacts`, a contact added
+    /// to "never" was still let in, with the save reported as done. The
+    /// list they joined goes first, as Telegram's own clients write it; the
+    /// one nobody joined stays where it was.
+    #[test]
+    fn a_list_someone_joins_goes_before_the_broader_rules() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [5]},
+                {"@type": "userPrivacySettingRuleAllowAll"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        rules.restricted_users.push(6);
+        let written = rules.to_json();
+        assert_eq!(
+            rule_types(&written),
+            vec![
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowContacts",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
+        assert_eq!(written["rules"][0]["user_ids"], serde_json::json!([5, 6]));
+
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleRestrictChatMembers", "chat_ids": [-100]},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [7]},
+                {"@type": "userPrivacySettingRuleAllowChatMembers", "chat_ids": [-300]},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [9]},
+                {"@type": "userPrivacySettingRuleAllowAll"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        rules.allowed_users.push(8);
+        assert_eq!(
+            rule_types(&rules.to_json()),
+            vec![
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleAllowChatMembers",
                 "userPrivacySettingRuleRestrictUsers",
                 "userPrivacySettingRuleAllowAll",
             ]
         );
-        assert_eq!(written["rules"][1]["user_ids"], serde_json::json!([7, 8]));
     }
 
     /// Rules after the first catch-all never matched. Collecting them into

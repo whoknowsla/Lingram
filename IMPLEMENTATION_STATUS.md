@@ -2699,7 +2699,8 @@ a control that already existed at one point and was bypassed at a sibling.
 
 127. **A setting is read before it is drawn, and written one change at a
      time.** Every read-modify-write of a notification scope, a privacy
-     setting or an auto-download network, and the page's own read of it, goes
+     setting, an auto-download network or the default auto-delete timer, and
+     the page's own read of it, goes
      through one queue per setting (`settings::Serial`); a read queued before
      a flip does not redraw over it (`Generation`), and a failed write
      redraws from the server or the recorded value, never from a guessed
@@ -2709,7 +2710,9 @@ a control that already existed at one point and was bypassed at a sibling.
      rules are written back in the server's order; `AllowContacts` keeps its
      place there and is not a catch-all (everyone but contacts goes on to the
      rules after it), only `AllowAll` and `RestrictAll` end the reachable
-     list. `settings.json` is
+     list. The exception: a per-person list the user added someone to goes
+     first, as Unigram writes it, so that person is not decided by a broader
+     rule before it. `settings.json` is
      read field by field, an unreadable file moved aside before defaults are
      used. A dialog allows one write in flight, guarded by a flag rather than
      insensitive buttons so focus stays put, and closes before it announces
