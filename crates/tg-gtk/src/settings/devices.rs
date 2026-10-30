@@ -91,6 +91,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     );
     ttl.set_sensitive(false);
     row.add_row(ttl_row.widget());
+    // Moves with every choice the user makes. A read that went out before
+    // one must not draw the limit it read over the one just chosen: the
+    // chooser stays usable through later reloads, and the older answer can
+    // land after the newer write.
+    let ttl_edits = Generation::default();
     ttl.connect_selected_notify(clone!(
         #[strong]
         ctx,
@@ -98,6 +103,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         category,
         #[strong]
         ttl_options,
+        #[strong]
+        ttl_edits,
         move |combo| {
             if ctx.syncing.get() {
                 return;
@@ -105,6 +112,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             let Some(days) = ttl_options.borrow().get(combo.selected() as usize).copied() else {
                 return;
             };
+            ttl_edits.advance();
             let ctx = Rc::clone(&ctx);
             let category = category.clone();
             glib::spawn_future_local(async move {
@@ -213,8 +221,12 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 websites_header.clone(),
                 proxy_header.clone(),
             );
-            let (ttl_row, ttl, ttl_options) =
-                (ttl_row.clone(), ttl.clone(), Rc::clone(&ttl_options));
+            let (ttl_row, ttl, ttl_options, ttl_edits) = (
+                ttl_row.clone(),
+                ttl.clone(),
+                Rc::clone(&ttl_options),
+                ttl_edits.clone(),
+            );
             let (device_rows, website_rows, proxy_rows) = (
                 Rc::clone(&device_rows),
                 Rc::clone(&website_rows),
@@ -224,6 +236,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 // Each section is drawn whole, straight after its own read
                 // and only by the newest reload: clearing before an await
                 // let two overlapping reloads both clear and then both add.
+                let edits_before = ttl_edits.current();
                 let sessions = ctx.session.active_sessions().await;
                 let Some(row) = category.upgrade().filter(|_| reloads.is_current(stamp)) else {
                     return;
@@ -237,7 +250,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             let entry = device_row(&ctx, &category, &all_row, session);
                             device_rows.add(&row, &entry);
                         }
-                        if let Some(days) = sessions.inactive_session_ttl_days {
+                        let chosen_since = !ttl_edits.is_current(edits_before);
+                        if let Some(days) =
+                            sessions.inactive_session_ttl_days.filter(|_| !chosen_since)
+                        {
                             let options = options_with(&TTL_OPTIONS, days);
                             let labels: Vec<String> =
                                 options.iter().map(|days| ttl_label(*days)).collect();

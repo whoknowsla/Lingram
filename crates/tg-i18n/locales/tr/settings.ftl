@@ -92,6 +92,7 @@ settings-two-step-unreadable = Şifre ayarlı olup olmadığı okunamadı, bu y�
 ## Kişi ya da sohbet seçmek.
 
 settings-pick-nothing = Seçilecek bir şey yok
+settings-pick-more = { $count } tane daha göster
 
 ## Veri ve depolama.
 

@@ -110,6 +110,8 @@ settings-two-step-unreadable = Could not read whether a password is set, so noth
 ## Picking people or chats.
 
 settings-pick-nothing = Nothing to choose from
+# The last row of a long list of chats or people; $count are not shown yet.
+settings-pick-more = Show { $count } more
 
 ## Data and storage.
 

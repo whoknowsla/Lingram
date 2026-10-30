@@ -68,23 +68,21 @@ fn pick(
     content.append(&scroller);
 
     // The check button is the row's whole content, so it is the one
-    // accessible node and Space toggles it natively.
-    let checks: Rc<RefCell<Vec<(i64, gtk::CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
-    for (id, name) in entries {
-        let check = gtk::CheckButton::builder()
-            .label(&name)
-            .active(selected.contains(&id))
-            .build();
-        let row = gtk::ListBoxRow::builder()
-            .child(&check)
-            .activatable(false)
-            .build();
-        list.append(&row);
-        checks.borrow_mut().push((id, check));
-    }
-    if checks.borrow().is_empty() {
+    // accessible node and Space toggles it natively. Rows are drawn a page
+    // at a time behind a "Show more" row: an account with thousands of chats
+    // would otherwise put a node per chat in the tree at once (the chat
+    // list's own rule), yet every one stays reachable.
+    let picker = Rc::new(Picker {
+        list: list.clone(),
+        entries,
+        selected: selected.iter().copied().collect(),
+        checks: RefCell::new(Vec::new()),
+        more: RefCell::new(None),
+    });
+    if picker.entries.is_empty() {
         content.append(&gtk::Label::new(Some(&t!("settings-pick-nothing"))));
     }
+    Picker::show_page(&picker);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
@@ -100,15 +98,9 @@ fn pick(
         #[weak]
         window,
         #[strong]
-        checks,
+        picker,
         move |_| {
-            let chosen: Vec<i64> = checks
-                .borrow()
-                .iter()
-                .filter(|(_, check)| check.is_active())
-                .map(|(id, _)| *id)
-                .collect();
-            if on_save(chosen) {
+            if on_save(picker.chosen()) {
                 window.close();
             }
         }
@@ -136,6 +128,83 @@ fn pick(
         save.grab_focus();
     }
     window
+}
+
+/// How many rows of a picker are drawn before a "Show more" row.
+const PICK_PAGE: usize = 100;
+
+/// A picker's rows, drawn a page at a time.
+struct Picker {
+    list: gtk::ListBox,
+    entries: Vec<(i64, String)>,
+    /// What was ticked when the picker opened.
+    selected: std::collections::HashSet<i64>,
+    /// The rows drawn so far, in `entries` order.
+    checks: RefCell<Vec<(i64, gtk::CheckButton)>>,
+    /// The trailing "Show more" row, while entries remain undrawn.
+    more: RefCell<Option<gtk::ListBoxRow>>,
+}
+
+impl Picker {
+    /// Draws the next page, with a "Show more" row after it if anything is
+    /// still left, and returns the first row it drew.
+    fn show_page(picker: &Rc<Picker>) -> Option<gtk::ListBoxRow> {
+        if let Some(more) = picker.more.borrow_mut().take() {
+            picker.list.remove(&more);
+        }
+        let start = picker.checks.borrow().len();
+        let end = (start + PICK_PAGE).min(picker.entries.len());
+        let mut first = None;
+        for (id, name) in &picker.entries[start..end] {
+            let check = gtk::CheckButton::builder()
+                .label(name)
+                .active(picker.selected.contains(id))
+                .build();
+            let row = gtk::ListBoxRow::builder()
+                .child(&check)
+                .activatable(false)
+                .build();
+            picker.list.append(&row);
+            first.get_or_insert(row);
+            picker.checks.borrow_mut().push((*id, check));
+        }
+        let left = picker.entries.len() - end;
+        if left > 0 {
+            let button = gtk::Button::with_label(&t!("settings-pick-more", count = left));
+            let row = gtk::ListBoxRow::builder()
+                .child(&button)
+                .activatable(false)
+                .build();
+            let weak = Rc::downgrade(picker);
+            button.connect_clicked(move |_| {
+                let Some(picker) = weak.upgrade() else {
+                    return;
+                };
+                // Reading goes on where "Show more" was.
+                if let Some(row) = Picker::show_page(&picker) {
+                    row.grab_focus();
+                }
+            });
+            picker.list.append(&row);
+            *picker.more.borrow_mut() = Some(row);
+        }
+        first
+    }
+
+    /// What is ticked: the drawn rows as they stand, and the rows never
+    /// drawn as they were when the picker opened.
+    fn chosen(&self) -> Vec<i64> {
+        let checks = self.checks.borrow();
+        let drawn = checks
+            .iter()
+            .filter(|(_, check)| check.is_active())
+            .map(|(id, _)| *id);
+        let undrawn = self.entries[checks.len()..]
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| self.selected.contains(id));
+        drawn.chain(undrawn).collect()
+    }
 }
 
 /// What the user did in an exception editor: whom it offered, and which of
@@ -232,7 +301,8 @@ pub(super) fn pick_users(
 }
 
 /// Picks chats from the main list — all of it as far as it has loaded, not
-/// a first page: a chat further down has to be reachable too.
+/// a first page: a chat further down has to be reachable too, through the
+/// picker's "Show more".
 fn pick_chats(
     ctx: &Rc<Ctx>,
     parent: &gtk::Window,
