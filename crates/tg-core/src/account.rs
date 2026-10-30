@@ -196,11 +196,10 @@ impl PrivacyRule {
         }
     }
 
-    /// The broad answer of a `userPrivacySettingRules` list: its first
-    /// catch-all, wherever in the list that is. A list usually *starts* with
-    /// exceptions, so the leading rule is not the answer — reading it was
-    /// how "always allow Alice, everybody else my contacts" came out as
-    /// Nobody.
+    /// The broad answer of a `userPrivacySettingRules` list, wherever in
+    /// the list it is. A list usually *starts* with exceptions, so the
+    /// leading rule is not the answer — reading it was how "always allow
+    /// Alice, everybody else my contacts" came out as Nobody.
     pub fn parse(rules: &Value) -> PrivacyRule {
         PrivacyRules::parse(rules).base
     }
@@ -292,10 +291,15 @@ pub struct PrivacyRules {
     /// This is the same round-trip [`ScopeSettings`] does, and the same rule
     /// `ChatPermissions` and `ChatMemberStatus` follow: read the object back,
     /// change the fields you mean, write all of it.
+    ///
+    /// `AllowContacts` is one of these places, not a catch-all: it decides
+    /// only for contacts, and everyone else goes on to the rules after it —
+    /// `[AllowContacts, AllowUsers{Alice}]` lets a non-contact Alice in.
     layout: Vec<RuleSlot>,
-    /// Rules after the first catch-all. TDLib never reaches them, so they
-    /// are written back after it, verbatim: a write neither drops them nor —
-    /// by moving them in front of the catch-all — brings them to life.
+    /// Rules after the first true catch-all (`AllowAll` or `RestrictAll`).
+    /// TDLib never reaches them, so they are written back after it,
+    /// verbatim: a write neither drops them nor — by moving them in front of
+    /// the catch-all — brings them to life.
     unreachable: Vec<Value>,
 }
 
@@ -306,6 +310,8 @@ enum RuleSlot {
     AllowUsers,
     /// Where the server's never-allow list stood.
     RestrictUsers,
+    /// Where the server's `AllowContacts` stood.
+    Contacts,
     /// A rule kind this client does not model, exactly as it arrived.
     Carried(Value),
 }
@@ -317,11 +323,11 @@ impl PrivacyRules {
             rules.base = PrivacyRule::Nobody;
             return rules;
         };
-        let mut base = None;
+        // The first rule that matches everybody: nothing after it is
+        // reachable, for TDLib either.
+        let mut catch_all = None;
         for rule in list {
-            if base.is_some() {
-                // The first catch-all decides the broad answer; anything
-                // after it is unreachable for TDLib too.
+            if catch_all.is_some() {
                 if rule.is_object() {
                     rules.unreachable.push(rule.clone());
                 }
@@ -342,9 +348,11 @@ impl PrivacyRules {
                     rules.restricted_users.extend(ids("user_ids"));
                     rules.place(RuleSlot::RestrictUsers);
                 }
-                "userPrivacySettingRuleAllowAll" => base = Some(PrivacyRule::Everybody),
-                "userPrivacySettingRuleAllowContacts" => base = Some(PrivacyRule::Contacts),
-                "userPrivacySettingRuleRestrictAll" => base = Some(PrivacyRule::Nobody),
+                "userPrivacySettingRuleAllowAll" => catch_all = Some(PrivacyRule::Everybody),
+                "userPrivacySettingRuleRestrictAll" => catch_all = Some(PrivacyRule::Nobody),
+                // Decides for contacts only; the rules after it still
+                // decide for everyone else.
+                "userPrivacySettingRuleAllowContacts" => rules.place(RuleSlot::Contacts),
                 // A rule kind with no control here. It still has to be
                 // written back, so it is kept exactly as it arrived.
                 _ if rule.is_object() => rules.layout.push(RuleSlot::Carried(rule.clone())),
@@ -352,9 +360,30 @@ impl PrivacyRules {
             }
         }
         // No catch-all: nothing else matches, and TDLib does not allow what
-        // no rule allows.
-        rules.base = base.unwrap_or(PrivacyRule::Nobody);
+        // no rule allows — so contacts, if they were let in, and nobody else.
+        let contacts = rules.layout.contains(&RuleSlot::Contacts);
+        rules.base = match catch_all {
+            Some(PrivacyRule::Everybody) => PrivacyRule::Everybody,
+            _ if contacts => PrivacyRule::Contacts,
+            _ => PrivacyRule::Nobody,
+        };
         rules
+    }
+
+    /// Whether the server's `AllowContacts` is written back where it stood.
+    /// For My contacts it is the answer. Under Everybody it still matters
+    /// while rules follow it — a contact it let in would otherwise meet them
+    /// — and is redundant as the last one. Under Nobody it would let the
+    /// contacts in, so it goes.
+    fn keeps_contacts_slot(&self) -> bool {
+        match self.base {
+            PrivacyRule::Contacts => true,
+            PrivacyRule::Nobody => false,
+            PrivacyRule::Everybody => {
+                self.layout.last() != Some(&RuleSlot::Contacts)
+                    && self.layout.contains(&RuleSlot::Contacts)
+            }
+        }
     }
 
     /// Records where a modelled list stood. A list split over two rules is
@@ -392,14 +421,32 @@ impl PrivacyRules {
         if !self.layout.contains(&RuleSlot::RestrictUsers) {
             list.extend(restrict.clone());
         }
+        let contacts_rule = || serde_json::json!({"@type": "userPrivacySettingRuleAllowContacts"});
         for slot in &self.layout {
             match slot {
                 RuleSlot::AllowUsers => list.extend(allow.clone()),
                 RuleSlot::RestrictUsers => list.extend(restrict.clone()),
+                RuleSlot::Contacts => {
+                    if self.keeps_contacts_slot() {
+                        list.push(contacts_rule());
+                    }
+                }
                 RuleSlot::Carried(rule) => list.push(rule.clone()),
             }
         }
-        list.push(self.base.to_json()["rules"][0].clone());
+        match self.base {
+            PrivacyRule::Contacts => {
+                if !self.layout.contains(&RuleSlot::Contacts) {
+                    list.push(contacts_rule());
+                }
+                // Nobody else is let in either way; the explicit catch-all
+                // only keeps what followed one on the server out of reach.
+                if !self.unreachable.is_empty() {
+                    list.push(PrivacyRule::Nobody.to_json()["rules"][0].clone());
+                }
+            }
+            base => list.push(base.to_json()["rules"][0].clone()),
+        }
         list.extend(self.unreachable.iter().cloned());
         serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
     }
@@ -1104,7 +1151,7 @@ mod tests {
             serde_json::json!([-100, -200])
         );
         // And a second round trip is stable.
-        assert_eq!(PrivacyRules::parse(&written), rules);
+        assert_eq!(PrivacyRules::parse(&written).to_json(), written);
     }
 
     fn rule_types(rules: &Value) -> Vec<&str> {
@@ -1155,17 +1202,77 @@ mod tests {
     fn rules_after_the_catch_all_stay_after_it() {
         let response = serde_json::json!({
             "rules": [
+                {"@type": "userPrivacySettingRuleAllowAll"},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [5]},
+            ]
+        });
+        let rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.base, PrivacyRule::Everybody);
+        assert!(
+            rules.restricted_users.is_empty(),
+            "a dead rule was read as live"
+        );
+        assert_eq!(rules.to_json()["rules"], response["rules"]);
+    }
+
+    /// `AllowContacts` decides for contacts only: everyone else still meets
+    /// the rules after it. Reading it as a catch-all hid a non-contact's
+    /// exception from the editor and dropped it when the answer changed.
+    #[test]
+    fn rules_after_allow_contacts_still_decide_for_everyone_else() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [5]},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.base, PrivacyRule::Contacts);
+        assert_eq!(rules.allowed_users, vec![5]);
+        assert_eq!(rules.to_json()["rules"], response["rules"]);
+
+        // Nobody else: the exception stays, the contacts go.
+        rules.base = PrivacyRule::Nobody;
+        assert_eq!(
+            rule_types(&rules.to_json()),
+            vec![
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictAll",
+            ]
+        );
+        assert_eq!(
+            rules.to_json()["rules"][0]["user_ids"],
+            serde_json::json!([5])
+        );
+
+        // A restriction after it, under a later catch-all, is live too.
+        let response = serde_json::json!({
+            "rules": [
                 {"@type": "userPrivacySettingRuleAllowContacts"},
                 {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [5]},
                 {"@type": "userPrivacySettingRuleAllowAll"},
             ]
         });
         let rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.base, PrivacyRule::Everybody);
+        assert_eq!(rules.restricted_users, vec![5]);
+        assert_eq!(rules.to_json()["rules"], response["rules"]);
+    }
+
+    /// TDLib drops only a *trailing* `RestrictAll`; one with rules after it
+    /// is still "my contacts", and what follows stays out of reach.
+    #[test]
+    fn contacts_then_nobody_else_keeps_what_follows_out_of_reach() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowContacts"},
+                {"@type": "userPrivacySettingRuleRestrictAll"},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [5]},
+            ]
+        });
+        let rules = PrivacyRules::parse(&response);
         assert_eq!(rules.base, PrivacyRule::Contacts);
-        assert!(
-            rules.restricted_users.is_empty(),
-            "a dead rule was read as live"
-        );
+        assert!(rules.allowed_users.is_empty());
         assert_eq!(rules.to_json()["rules"], response["rules"]);
     }
 

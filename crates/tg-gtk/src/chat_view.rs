@@ -1215,6 +1215,9 @@ fn close_view(inner: &Rc<Inner>) {
         timer.remove();
     }
     close_command_completion(inner);
+    // Messages held for the end of their window are this conversation's;
+    // said after it closes they would have nothing to belong to.
+    inner.announcer.flush(Class::Incoming);
 
     inner.chat_id.set(0);
     inner.discussion.borrow_mut().take();
@@ -1750,6 +1753,9 @@ fn open_scope(
 ) {
     let previous = inner.chat_id.get();
     if previous != 0 {
+        // Said while they still belong to the conversation they came from,
+        // not held into the next one.
+        inner.announcer.flush(Class::Incoming);
         flush_draft(inner);
         inner.player.stop();
         cancel_recording(inner);

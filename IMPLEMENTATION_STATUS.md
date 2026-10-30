@@ -2706,7 +2706,10 @@ a control that already existed at one point and was bypassed at a sibling.
      opposite. A server-backed control is insensitive until read and says
      "Could not be read" otherwise; a server value missing from its list is
      offered as itself, never drawn as a neighbour (extends 113). Privacy
-     rules are written back in the server's order, and `settings.json` is
+     rules are written back in the server's order; `AllowContacts` keeps its
+     place there and is not a catch-all (everyone but contacts goes on to the
+     rules after it), only `AllowAll` and `RestrictAll` end the reachable
+     list. `settings.json` is
      read field by field, an unreadable file moved aside before defaults are
      used. A dialog allows one write in flight, guarded by a flag rather than
      insensitive buttons so focus stays put, and closes before it announces
@@ -2797,7 +2800,9 @@ a control that already existed at one point and was bypassed at a sibling.
      thread. `wire_escape` stands aside while focus is inside a popover (62).
      The announcer holds the latest `Connection` transition and corrects it
      at the window's end, throttles `NewBelow` and coalesces `Incoming`
-     bursts into one utterance. Two-step recovery with an empty new password
+     bursts into one utterance; held `Incoming` speech is said at once when
+     its conversation closes or changes (it names no chat) and withdrawn on
+     an account switch. Two-step recovery with an empty new password
      asks first, Cancel the default. GTK's Control slash and backslash
      (select and unselect all) stay a text field's; Control Shift A, which
      GTK also binds to unselect-all, is deliberately left to Attach and

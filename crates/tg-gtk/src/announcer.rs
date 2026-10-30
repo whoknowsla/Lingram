@@ -312,15 +312,31 @@ impl Announcer {
         state.held.insert(class, (message.to_owned(), timer));
     }
 
+    /// Says now what a class is holding for the end of its window, for a
+    /// change after which it could no longer be placed: messages held from a
+    /// conversation the user is leaving carry no chat name, so said in the
+    /// next one they would read as that one's.
+    pub fn flush(&self, class: Class) {
+        let Some((held, timer)) = self.state.borrow_mut().held.remove(&class) else {
+            return;
+        };
+        timer.remove();
+        self.say_held(class, held);
+    }
+
     /// The end of a class's window: says what it held, which opens the next
     /// window.
     fn release(&self, class: Class) {
+        // The timer that called this has fired; its id is spent.
+        let Some((held, _)) = self.state.borrow_mut().held.remove(&class) else {
+            return;
+        };
+        self.say_held(class, held);
+    }
+
+    fn say_held(&self, class: Class, held: String) {
         let said = {
             let mut state = self.state.borrow_mut();
-            // The timer that called this has fired; its id is spent.
-            let Some((held, _)) = state.held.remove(&class) else {
-                return;
-            };
             // A connection back where it was last said to be has nothing to
             // correct.
             let unchanged = class == Class::Connection

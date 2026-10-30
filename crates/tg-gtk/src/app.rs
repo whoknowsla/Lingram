@@ -499,8 +499,11 @@ impl Shell {
         self.showing.set(Some(id));
         if previous != Some(id) {
             // A connection change held back for the account just left is no
-            // longer this user's business (`Class::Connection`).
+            // longer this user's business (`Class::Connection`), and neither
+            // are its messages still held for their window: a background
+            // account never speaks, and they stay unread there.
             self.announcer.withdraw(Class::Connection);
+            self.announcer.withdraw(Class::Incoming);
         }
         self.sync_online();
         self.refresh_menus();
