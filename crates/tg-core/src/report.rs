@@ -85,20 +85,25 @@ impl ReportChatResult {
     /// report that quietly did nothing is the worst outcome here. A known
     /// shape whose required option id is missing or empty is just as unknown:
     /// sent back, it would look like a first request and send a report the
-    /// user never chose.
+    /// user never chose. So is a choice page with nothing to choose: shown,
+    /// it is a page the user cannot answer and the walk cannot leave.
     pub fn parse(v: &serde_json::Value) -> Option<ReportChatResult> {
         match v["@type"].as_str()? {
             "reportChatResultOk" => Some(ReportChatResult::Ok),
-            "reportChatResultOptionRequired" => Some(ReportChatResult::OptionRequired {
-                title: v["title"].as_str().unwrap_or("").to_owned(),
-                options: match v["options"].as_array() {
-                    Some(options) => options
-                        .iter()
-                        .map(ReportOption::parse)
-                        .collect::<Option<Vec<_>>>()?,
-                    None => Vec::new(),
-                },
-            }),
+            "reportChatResultOptionRequired" => {
+                let options = v["options"]
+                    .as_array()?
+                    .iter()
+                    .map(ReportOption::parse)
+                    .collect::<Option<Vec<_>>>()?;
+                if options.is_empty() {
+                    return None;
+                }
+                Some(ReportChatResult::OptionRequired {
+                    title: v["title"].as_str().unwrap_or("").to_owned(),
+                    options,
+                })
+            }
             "reportChatResultTextRequired" => Some(ReportChatResult::TextRequired {
                 option_id: required_id(&v["option_id"])?,
                 is_optional: v["is_optional"].as_bool().unwrap_or(false),
@@ -170,6 +175,12 @@ pub fn can_report_selection(chat_can_be_reported: bool, properties: &[MessagePro
 /// Trims a comment to what TDLib will accept, counting characters rather than
 /// bytes — the schema's limit is in characters, and a comment in a non-Latin
 /// script would otherwise be cut a quarter of the way through.
+///
+/// A backstop for the request, not a way to fit a comment in: a cut can
+/// fall inside a letter written with combining marks or an emoji sequence,
+/// and leave half of it behind. A surface refuses a longer comment before it
+/// gets here, as the report dialog does, so nothing the user wrote is ever
+/// sent cut short.
 pub fn clamp_report_text(text: &str) -> String {
     text.chars().take(MAX_REPORT_TEXT).collect()
 }
@@ -231,7 +242,15 @@ impl ReportFlow {
 
     /// Records the server's answer to [`ReportFlow::request`] and returns the
     /// page to show.
+    ///
+    /// Once the report has been sent the walk is over, and a late or repeated
+    /// answer changes nothing: taken in, it would put the finished step back
+    /// into the history, make Back possible again, and let the surface send
+    /// a second report.
     pub fn accept(&mut self, result: ReportChatResult) -> ReportPrompt {
+        if self.is_sent() {
+            return ReportPrompt::Sent;
+        }
         let prompt = match result {
             ReportChatResult::Ok => ReportPrompt::Sent,
             ReportChatResult::OptionRequired { title, options } => ReportPrompt::ChooseOption {
@@ -270,11 +289,18 @@ impl ReportFlow {
     }
 
     /// The user picked an option. The message ids and any comment already
-    /// entered travel with it, as they do in Unigram's `Continue`. Ignored
-    /// once the report has been sent.
-    pub fn choose(&mut self, option: &ReportOption) {
-        if self.is_sent() {
-            return;
+    /// entered travel with it, as they do in Unigram's `Continue`.
+    ///
+    /// Returns `false`, changing nothing, unless the page on screen is a
+    /// choice page offering this very option — which also covers a report
+    /// already sent. A stray choice would otherwise rewrite the next request
+    /// with an option the server never offered on the page it last sent.
+    pub fn choose(&mut self, option: &ReportOption) -> bool {
+        let Some(ReportPrompt::ChooseOption { options, .. }) = self.prompt() else {
+            return false;
+        };
+        if !options.contains(option) {
+            return false;
         }
         let base = self.base_request();
         self.pending = ReportRequest {
@@ -282,6 +308,7 @@ impl ReportFlow {
             ..base
         };
         self.pending_heading = option.text.clone();
+        true
     }
 
     /// The user submitted the comment. The option id comes from the answer
@@ -637,6 +664,85 @@ mod tests {
         assert!(!flow.comment("again"));
         assert!(!flow.with_messages(vec![5]));
         assert_eq!(flow.request(), &before);
+    }
+
+    /// A late or repeated answer after the report went through must not
+    /// bring the finished walk back to life.
+    #[test]
+    fn an_answer_after_the_report_was_sent_changes_nothing() {
+        let mut flow = ReportFlow::new(Vec::new());
+        flow.accept(ReportChatResult::OptionRequired {
+            title: String::new(),
+            options: vec![ReportOption {
+                id: vec![1],
+                text: "Spam".to_owned(),
+            }],
+        });
+        assert_eq!(flow.accept(ReportChatResult::Ok), ReportPrompt::Sent);
+
+        assert_eq!(
+            flow.accept(ReportChatResult::TextRequired {
+                option_id: vec![2],
+                is_optional: true,
+            }),
+            ReportPrompt::Sent
+        );
+        assert!(flow.is_sent());
+        assert!(!flow.can_go_back());
+        assert_eq!(flow.accept(ReportChatResult::Ok), ReportPrompt::Sent);
+        assert!(!flow.can_go_back());
+    }
+
+    /// A choice counts only on the choice page that offered it.
+    #[test]
+    fn an_option_is_taken_only_from_the_page_that_offers_it() {
+        let spam = ReportOption {
+            id: vec![1],
+            text: "Spam".to_owned(),
+        };
+        let mut flow = ReportFlow::new(Vec::new());
+        // Before any page is on screen.
+        assert!(!flow.choose(&spam));
+        assert!(flow.request().option_id.is_empty());
+
+        flow.accept(ReportChatResult::OptionRequired {
+            title: String::new(),
+            options: vec![spam.clone()],
+        });
+        // An option this page does not offer.
+        let elsewhere = ReportOption {
+            id: vec![9],
+            text: "Other".to_owned(),
+        };
+        assert!(!flow.choose(&elsewhere));
+        assert!(flow.request().option_id.is_empty());
+
+        assert!(flow.choose(&spam));
+        flow.accept(ReportChatResult::TextRequired {
+            option_id: vec![2],
+            is_optional: true,
+        });
+        // The comment page is on screen now: the earlier page's option no
+        // longer reshapes the next request.
+        let before = flow.request().clone();
+        assert!(!flow.choose(&spam));
+        assert_eq!(flow.request(), &before);
+    }
+
+    /// A choice page that offers nothing is a dead end, not a page.
+    #[test]
+    fn a_choice_page_without_options_is_an_unknown_answer() {
+        for options in [json!(null), json!([]), json!("Spam")] {
+            assert_eq!(
+                ReportChatResult::parse(&json!({
+                    "@type": "reportChatResultOptionRequired",
+                    "title": "Report",
+                    "options": options,
+                })),
+                None,
+                "{options}"
+            );
+        }
     }
 
     #[test]

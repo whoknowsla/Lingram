@@ -27,7 +27,7 @@ use crate::loader::HistoryRequest;
 use crate::mentions::MentionCandidate;
 use crate::payment;
 use crate::reducer::{self, BootstrapConfig, MessageCache, Reducer};
-use crate::store::{RecoverMutex, Store, StoreWriter};
+use crate::store::{RecoverMutex, RecoverRwLock, Store, StoreWriter};
 use crate::types::*;
 
 struct RuntimeOwner {
@@ -87,25 +87,23 @@ pub fn runtime() -> &'static tokio::runtime::Handle {
 
 /// Stops and joins every tg-core worker. Call only after all sessions and the
 /// process-global TDLib receive loop have been closed.
+///
+/// Irreversible, whether or not anything had used the runtime yet. One that
+/// was never started is started here only to be stopped at once: returning
+/// early instead left the next [`runtime`] call to start a live runtime that
+/// nobody would ever stop or join.
 pub fn shutdown_runtime() {
-    let Some(owner) = CORE_RUNTIME.get() else {
-        return;
-    };
     RUNTIME_STOPPED.store(true, Ordering::Release);
-    if let Some(shutdown) = owner
-        .shutdown
-        .lock()
-        .expect("runtime shutdown lock poisoned")
-        .take()
-    {
+    let owner = runtime_owner();
+    // Each taken before it is acted on, so neither lock is held across the
+    // blocking join. Both guard an `Option` that is only ever taken, so a
+    // poisoned lock still holds a sound value.
+    let shutdown = owner.shutdown.lock_unpoisoned().take();
+    if let Some(shutdown) = shutdown {
         let _ = shutdown.send(());
     }
-    if let Some(thread) = owner
-        .thread
-        .lock()
-        .expect("runtime thread lock poisoned")
-        .take()
-    {
+    let thread = owner.thread.lock_unpoisoned().take();
+    if let Some(thread) = thread {
         if thread.join().is_err() {
             tracing::warn!("tg-core runtime owner panicked during shutdown");
         }
@@ -166,6 +164,7 @@ pub use moderation::{ChatAdministrator, OwnershipTransferReadiness};
 pub use topics::ForumTopicOffset;
 mod report;
 mod secret_chats;
+pub use secret_chats::SecretChatFailure;
 mod topics;
 
 impl Session {
@@ -213,6 +212,9 @@ impl Session {
         // The reducer is the only thing that moves this account's state
         // forward. If it dies, its watch senders go with it — the shell's
         // watchers see the channels close — but nothing would ever say why.
+        // A return is `reducer::run`'s to explain, which it does when the
+        // updates stop before the client closed; a cancellation is the
+        // runtime itself stopping, at quit.
         runtime().spawn(async move {
             if let Err(error) = reducer.await {
                 if error.is_panic() {
@@ -428,15 +430,61 @@ impl Session {
             STORE_CATCH_UP,
             ready,
         ));
-        match task.await {
-            Ok(StoreWait::Ready) => Ok(()),
-            Ok(StoreWait::Closed) => Err(TdError::ClientClosed),
-            Ok(StoreWait::TimedOut) => Err(TdError::Decode(format!(
-                "{what} did not arrive from TDLib in time"
-            ))),
-            Err(error) => Err(TdError::Decode(format!(
+        store_wait_outcome(task.await, what)
+    }
+
+    /// Sends `request`, which creates or finds the chat with one user, and
+    /// returns the chat's id with a [`EventFilter::ChatList`] subscription
+    /// taken *before* the request — what [`Session::wait_for_chat`] needs to
+    /// wait for the reducer to hold it, since TDLib sends `updateNewChat`
+    /// ahead of its answer. The private and the secret chat both start here,
+    /// and part ways over what a failed wait means.
+    async fn request_user_chat(
+        &self,
+        user_id: UserId,
+        request: Value,
+    ) -> TdResult<(ChatId, crate::events::Subscription)> {
+        let ty = request["@type"].as_str().unwrap_or("?").to_owned();
+        if user_id == 0 {
+            return Err(TdError::InvalidArgument(format!(
+                "{ty} needs a user, and none was given"
+            )));
+        }
+        let events = self.subscribe(EventFilter::ChatList);
+        let response = self.handle.send_raw(request).await?;
+        let chat_id = response["id"]
+            .as_i64()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| TdError::Decode(format!("{ty} returned no chat identifier")))?;
+        Ok((chat_id, events))
+    }
+}
+
+/// What a [`Session::wait_for_store`] caller is told, each way the wait can
+/// end kept apart: a late update is not a malformed answer, and neither is
+/// the runtime stopping.
+fn store_wait_outcome(
+    outcome: Result<StoreWait, tokio::task::JoinError>,
+    what: &str,
+) -> TdResult<()> {
+    match outcome {
+        Ok(StoreWait::Ready) => Ok(()),
+        Ok(StoreWait::Closed) => Err(TdError::ClientClosed),
+        // The request may well have worked; its update is only late.
+        Ok(StoreWait::TimedOut) => Err(TdError::Timeout(format!(
+            "{what} did not arrive from TDLib"
+        ))),
+        // Only the runtime stopping cancels a wait still awaited, and it
+        // stops once every client has closed.
+        Err(error) if error.is_cancelled() => Err(TdError::ClientClosed),
+        // A panic in the wait is a bug in this crate, which no kind of TDLib
+        // failure describes: it keeps the generic failure it always had, and
+        // is logged in full where it can be traced.
+        Err(error) => {
+            tracing::error!(%error, what, "waiting for the store panicked");
+            Err(TdError::Decode(format!(
                 "waiting for {what} failed: {error}"
-            ))),
+            )))
         }
     }
 }
@@ -509,6 +557,14 @@ impl<T> Drop for RuntimeTask<T> {
 /// TDLib answers concurrent requests independently, so N lookups cost about
 /// one round trip rather than N. It only polls, so it is runtime-agnostic
 /// like every other session future: the GTK main loop can await it.
+///
+/// The price of having no waker per future: every wake polls each future
+/// still pending, so a batch whose answers trickle in one at a time costs
+/// N² polls in the worst case. The batches it is given keep that cheap: in
+/// a user lookup a store hit is ready at its first poll, so only the misses
+/// stay pending, and each further poll of a pending TDLib answer is one
+/// channel check. A batch of thousands of slow futures wants a structure
+/// with a waker per future instead.
 async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut pending: Vec<Option<Pin<Box<F>>>> =
         futures.into_iter().map(|f| Some(Box::pin(f))).collect();
@@ -976,7 +1032,11 @@ fn parse_markdown(text: &FormattedText) -> FormattedText {
     });
     match td_client::execute(&request) {
         Ok(v) => FormattedText::parse(&v),
-        Err(_) => text.clone(),
+        Err(error) => {
+            // The error only: the text is what the user is writing.
+            tracing::warn!(%error, "parseMarkdown failed; the text goes as written");
+            text.clone()
+        }
     }
 }
 
@@ -992,7 +1052,10 @@ fn markdown_text(text: &FormattedText) -> FormattedText {
     });
     match td_client::execute(&request) {
         Ok(v) => FormattedText::parse(&v),
-        Err(_) => text.clone(),
+        Err(error) => {
+            tracing::warn!(%error, "getMarkdownText failed; the text is kept with its entities");
+            text.clone()
+        }
     }
 }
 
@@ -1001,9 +1064,10 @@ impl Store {
     /// monotonic metadata set from the `loadChats` 404 response, which only
     /// the requester observes (documented ADR-3 exception).
     pub(crate) fn mark_list_full_readside(&self, list: ChatListKey) {
+        // The store's own policy for every lock (`RecoverRwLock`): a panic
+        // elsewhere must not turn this one flag into a second panic.
         self.chat_lists
-            .write()
-            .expect("chat_lists lock")
+            .write_unpoisoned()
             .entry(list)
             .or_default()
             .have_full = true;
@@ -1132,6 +1196,29 @@ mod tests {
         drop(hub);
         let waited = store_catch_up(store, events, std::time::Duration::from_secs(5), never).await;
         assert_eq!(waited, StoreWait::Closed);
+    }
+
+    /// A late update, a client gone and a runtime stopping are three
+    /// different answers, and none of them is a malformed response.
+    #[tokio::test]
+    async fn each_way_a_store_wait_ends_is_its_own_error() {
+        assert!(store_wait_outcome(Ok(StoreWait::Ready), "chat 1").is_ok());
+        assert!(matches!(
+            store_wait_outcome(Ok(StoreWait::TimedOut), "chat 1"),
+            Err(TdError::Timeout(what)) if what.contains("chat 1")
+        ));
+        assert!(matches!(
+            store_wait_outcome(Ok(StoreWait::Closed), "chat 1"),
+            Err(TdError::ClientClosed)
+        ));
+
+        let stopped = tokio::spawn(std::future::pending::<StoreWait>());
+        stopped.abort();
+        let cancelled = stopped.await;
+        assert!(matches!(
+            store_wait_outcome(cancelled, "chat 1"),
+            Err(TdError::ClientClosed)
+        ));
     }
 
     #[test]

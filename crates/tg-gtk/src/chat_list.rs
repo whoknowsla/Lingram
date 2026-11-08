@@ -530,7 +530,24 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
                 );
                 controller.open(chat_id);
             }
-            Err(error) => controller.announcer.announce(
+            // The server made the chat; only opening it failed. Saying it
+            // was not started would be untrue, and the user would start
+            // another.
+            Err(tg_core::session::SecretChatFailure {
+                error,
+                created: Some(_),
+            }) => controller.announcer.announce(
+                Class::Urgent,
+                &t!(
+                    "chat-list-secret-created-unopened",
+                    title = title.as_str(),
+                    error = error.to_string()
+                ),
+            ),
+            Err(tg_core::session::SecretChatFailure {
+                error,
+                created: None,
+            }) => controller.announcer.announce(
                 Class::Urgent,
                 &t!("chat-list-secret-failed", error = error.to_string()),
             ),

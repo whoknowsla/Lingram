@@ -37,10 +37,13 @@ pub enum ProfileTab {
 /// `Media` is offered everywhere, including a private chat, because shared
 /// media exists in every conversation.
 ///
-/// Saved Messages is the exception on both counts Unigram makes: it has no
-/// members, and it is still a conversation with media in it.
+/// Saved Messages needs no case of its own: it is a private chat (with
+/// oneself), so it gets a private chat's tabs — no members, and media like
+/// any other conversation.
 pub fn profile_tabs(profile: &ChatProfile) -> Vec<ProfileTab> {
-    let mut tabs = vec![ProfileTab::Information];
+    // At most the three tabs there are.
+    let mut tabs = Vec::with_capacity(3);
+    tabs.push(ProfileTab::Information);
     let has_members = match profile.kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => false,
         // A basic group's members arrive inside `basicGroupFullInfo`, so
@@ -55,14 +58,38 @@ pub fn profile_tabs(profile: &ChatProfile) -> Vec<ProfileTab> {
     tabs
 }
 
-/// A kind of shared media, which is a TDLib `SearchMessagesFilter`.
-///
-/// The set is Unigram's (`ProfileTabsViewModel.LoadTabs`) plus the two halves
-/// of its combined media tab: it offers photos and videos together, but the
-/// request for either alone is a real filter and asking for just one is the
-/// obvious thing to want from a chooser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaFilter {
+/// Declares [`MediaFilter`] and [`MediaFilter::ALL`] from one list, so a
+/// filter cannot exist without the chooser offering it — the reason
+/// `shortcuts::commands!` declares commands the same way. A hand-kept `ALL`
+/// still compiled when a variant was added, and the new filter was then
+/// silently never offered.
+macro_rules! media_filters {
+    ($($variant:ident,)+) => {
+        /// A kind of shared media, which is a TDLib `SearchMessagesFilter`.
+        ///
+        /// The set is Unigram's (`ProfileTabsViewModel.LoadTabs`) plus the
+        /// two halves of its combined media tab: it offers photos and videos
+        /// together, but the request for either alone is a real filter and
+        /// asking for just one is the obvious thing to want from a chooser.
+        ///
+        /// Each variant is named after its constructor, less the
+        /// `searchMessagesFilter` prefix.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum MediaFilter {
+            $($variant,)+
+        }
+
+        impl MediaFilter {
+            /// Every filter, in the order the chooser offers them — the
+            /// order they are declared in. Photos and videos together is
+            /// first because it is Unigram's default Media tab.
+            pub const ALL: [MediaFilter; [$(stringify!($variant)),+].len()] =
+                [$(MediaFilter::$variant),+];
+        }
+    };
+}
+
+media_filters! {
     PhotoAndVideo,
     Photo,
     Video,
@@ -74,19 +101,6 @@ pub enum MediaFilter {
 }
 
 impl MediaFilter {
-    /// Every filter, in the order the chooser offers them. Photos and videos
-    /// together is first because it is Unigram's default Media tab.
-    pub const ALL: [MediaFilter; 8] = [
-        MediaFilter::PhotoAndVideo,
-        MediaFilter::Photo,
-        MediaFilter::Video,
-        MediaFilter::Animation,
-        MediaFilter::Audio,
-        MediaFilter::VoiceAndVideoNote,
-        MediaFilter::Document,
-        MediaFilter::Url,
-    ];
-
     /// The TDLib constructor name. Checked against
     /// `td_api.tl`'s `SearchMessagesFilter` class.
     pub fn td_type(self) -> &'static str {
@@ -181,22 +195,30 @@ mod tests {
         }
     }
 
+    /// Saved Messages is a private chat with oneself: the same tabs as any
+    /// private chat, with no case of its own.
+    #[test]
+    fn saved_messages_has_a_private_chats_tabs() {
+        let saved = ChatProfile {
+            is_saved_messages: true,
+            ..profile(ChatKind::Private { user_id: 3 }, true)
+        };
+        assert_eq!(
+            profile_tabs(&saved),
+            vec![ProfileTab::Information, ProfileTab::Media]
+        );
+    }
+
     #[test]
     fn filters_name_real_tdlib_constructors() {
         // Each of these is a line in `td_api.tl`'s `SearchMessagesFilter`
-        // class; a typo here is a request TDLib rejects at run time.
-        let expected = [
-            "searchMessagesFilterPhotoAndVideo",
-            "searchMessagesFilterPhoto",
-            "searchMessagesFilterVideo",
-            "searchMessagesFilterAnimation",
-            "searchMessagesFilterAudio",
-            "searchMessagesFilterVoiceAndVideoNote",
-            "searchMessagesFilterDocument",
-            "searchMessagesFilterUrl",
-        ];
-        let names: Vec<&str> = MediaFilter::ALL.iter().map(|f| f.td_type()).collect();
-        assert_eq!(names, expected);
+        // class; a typo here is a request TDLib rejects at run time. The
+        // expectation comes from the variant's own name, not from a second
+        // copy of the strings, so a typo in `td_type` cannot pass by being
+        // copied into the test as well.
+        for filter in MediaFilter::ALL {
+            assert_eq!(filter.td_type(), format!("searchMessagesFilter{filter:?}"));
+        }
     }
 
     #[test]

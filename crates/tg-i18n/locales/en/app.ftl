@@ -102,6 +102,8 @@ chat-list-secret-heading = Start a secret chat with { $title }?
 chat-list-secret-body = Secret chats are end-to-end encrypted and live only on the two devices that take part. This opens a new conversation, separate from the existing one, and it stays empty until the other person's device comes online.
 chat-list-secret-start = Start
 chat-list-secret-created = Secret chat with { $title } created, waiting for their device
+# The chat exists on the server; only opening it here failed.
+chat-list-secret-created-unopened = Secret chat with { $title } created, but it could not be opened: { $error }
 chat-list-secret-failed = Could not start the secret chat: { $error }
 
 ## Deleting a chat

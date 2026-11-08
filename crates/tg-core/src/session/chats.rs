@@ -283,22 +283,9 @@ impl Session {
     /// Creates or retrieves the ordinary private chat for an id-based
     /// mention, waiting for the reducer before returning its id.
     pub async fn private_chat_id(&self, user_id: UserId) -> TdResult<ChatId> {
-        if user_id == 0 {
-            return Err(TdError::Decode(
-                "cannot create a private chat without a user".into(),
-            ));
-        }
-        let events = self.subscribe(EventFilter::ChatList);
-        let response = self
-            .handle
-            .send_raw(create_private_chat_request(user_id))
+        let (chat_id, events) = self
+            .request_user_chat(user_id, create_private_chat_request(user_id))
             .await?;
-        let chat_id = response["id"]
-            .as_i64()
-            .filter(|id| *id != 0)
-            .ok_or_else(|| {
-                TdError::Decode("createPrivateChat returned no chat identifier".into())
-            })?;
         self.wait_for_chat(chat_id, events).await?;
         Ok(chat_id)
     }

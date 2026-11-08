@@ -140,10 +140,16 @@ pub(crate) async fn run(mut reducer: Reducer, mut updates: mpsc::UnboundedReceiv
     while let Some(update) = updates.recv().await {
         reducer.apply(&update);
         if *reducer.auth_tx.borrow() == AuthState::Closed {
-            break;
+            tracing::debug!("reducer task exited");
+            return;
         }
     }
-    tracing::debug!("reducer task exited");
+    // Every orderly end is `authorizationStateClosed`, above. A stream that
+    // stops before it leaves the account frozen where it was, and nothing
+    // else would ever say so.
+    tracing::warn!(
+        "the update stream ended before the client closed; this account receives no more updates"
+    );
 }
 
 impl Reducer {
@@ -347,27 +353,26 @@ impl Reducer {
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
             }
-            // A secret chat's state, layer and key hash arrive here and
-            // nowhere else. `updateSecretChat` names only the secret chat id,
-            // so the chat it belongs to is resolved before publishing — the
-            // chat row and the open conversation both key off the chat id.
             // Both forum updates are published as one id-only invalidation.
             // `Store` does not mirror topics — it is the reducer's mirror of
             // chats and messages, and a forum's topic list is a surface that
             // pages its own rows — so the event says *which* topic changed
-            // and the list re-reads that one from TDLib.
-            "updateForumTopicInfo" => {
-                let info = &update["info"];
-                self.hub.publish(SemanticEvent::TopicUpdated {
-                    chat_id: info["chat_id"].as_i64().unwrap_or(0),
-                    topic_id: info["forum_topic_id"].as_i64().unwrap_or(0),
-                });
-            }
-            "updateForumTopic" => {
-                self.hub.publish(SemanticEvent::TopicUpdated {
-                    chat_id: update["chat_id"].as_i64().unwrap_or(0),
-                    topic_id: update["forum_topic_id"].as_i64().unwrap_or(0),
-                });
+            // and the list re-reads that one from TDLib. No store write vets
+            // the ids, so a missing one drops the update: the list would
+            // otherwise go asking TDLib for topic 0.
+            "updateForumTopicInfo" | "updateForumTopic" => {
+                let ids = if ty == "updateForumTopicInfo" {
+                    &update["info"]
+                } else {
+                    update
+                };
+                if let (Some(chat_id), Some(topic_id)) = (
+                    event_key(ids, "chat_id", ty),
+                    event_key(ids, "forum_topic_id", ty),
+                ) {
+                    self.hub
+                        .publish(SemanticEvent::TopicUpdated { chat_id, topic_id });
+                }
             }
             "updateChatViewAsTopics" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
@@ -379,6 +384,10 @@ impl Reducer {
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
             }
+            // A secret chat's state, layer and key hash arrive here and
+            // nowhere else. `updateSecretChat` names only the secret chat id,
+            // so the chat it belongs to is resolved before publishing — the
+            // chat row and the open conversation both key off the chat id.
             "updateSecretChat" => {
                 let secret = SecretChat::parse(&update["secret_chat"]);
                 let secret_chat_id = secret.id;
@@ -449,7 +458,9 @@ impl Reducer {
                 }
             }
             "updateChatAction" => {
-                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let Some(chat_id) = event_key(update, "chat_id", ty) else {
+                    return;
+                };
                 // Lingram currently displays the chat-wide history rather
                 // than a forum topic. Do not put another topic's activity in
                 // this header.
@@ -533,14 +544,16 @@ impl Reducer {
                     .publish(SemanticEvent::CallSignalingData { call_id, sequence });
             }
             "updateMessageIsPinned" => {
-                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let Some((chat_id, message_id)) = message_key(update, ty) else {
+                    return;
+                };
                 let is_pinned = update["is_pinned"].as_bool().unwrap_or(false);
                 self.edit_cached(chat_id, message_id, |cached| cached.is_pinned = is_pinned);
             }
             "updateMessageInteractionInfo" => {
-                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let Some((chat_id, message_id)) = message_key(update, ty) else {
+                    return;
+                };
                 let reply_info = crate::types::MessageReplyInfo::parse(
                     &update["interaction_info"]["reply_info"],
                 );
@@ -595,8 +608,9 @@ impl Reducer {
                 });
             }
             "updateMessageContent" | "updateMessageEdited" => {
-                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let message_id = update["message_id"].as_i64().unwrap_or(0);
+                let Some((chat_id, message_id)) = message_key(update, ty) else {
+                    return;
+                };
                 self.edit_cached(chat_id, message_id, |cached| {
                     if ty == "updateMessageContent" {
                         // The cached message knows whether it is a channel
@@ -620,14 +634,16 @@ impl Reducer {
             "updateDeleteMessages" => {
                 // Cache evictions (`from_cache == true`) never reach the UI.
                 let from_cache = update["from_cache"].as_bool().unwrap_or(false);
-                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                if from_cache {
+                    return;
+                }
+                let Some(chat_id) = event_key(update, "chat_id", ty) else {
+                    return;
+                };
                 let ids: Vec<MessageId> = update["message_ids"]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_i64).collect())
                     .unwrap_or_default();
-                if from_cache {
-                    return;
-                }
                 self.messages.lock_unpoisoned().remove_all(chat_id, &ids);
                 self.hub.publish(SemanticEvent::HistoryChanged {
                     chat_id,
@@ -791,9 +807,7 @@ impl Reducer {
                     "limit": 20,
                 }));
             }
-            AuthState::Closed => {
-                self.writer.clear();
-            }
+            AuthState::Closed => forget_mirrors(&self.writer, &self.messages),
             _ => {}
         }
         self.auth_tx.send_replace(auth);
@@ -1131,6 +1145,36 @@ fn report_unencrypted(bootstrap: &BootstrapConfig, reason: String) {
         .send(StorageProtection::Unencrypted(reason));
 }
 
+/// Forgets everything a closed client's session mirrored: the store and the
+/// message cache with it. The cache holds whole messages, secret-chat
+/// bodies included, and `Session::cached_message` keeps answering from it
+/// for as long as the session object lives.
+fn forget_mirrors(writer: &StoreWriter, messages: &std::sync::Mutex<MessageCache>) {
+    writer.clear();
+    *messages.lock_unpoisoned() = MessageCache::default();
+}
+
+/// The identifier an update's event is keyed by, when no store write vets
+/// it first. TDLib serializes every field, so a missing or zero one is an
+/// update of a shape this client does not know: named in the log and
+/// dropped, rather than published as news about chat, message or topic 0.
+fn event_key(update: &Value, field: &str, ty: &str) -> Option<i64> {
+    let key = update[field].as_i64().filter(|key| *key != 0);
+    if key.is_none() {
+        tracing::warn!(update = %ty, field, "an update without its identifier was dropped");
+    }
+    key
+}
+
+/// The chat and message an update about one message names, as
+/// [`event_key`]s: the history event it becomes is keyed by both.
+fn message_key(update: &Value, ty: &str) -> Option<(ChatId, MessageId)> {
+    Some((
+        event_key(update, "chat_id", ty)?,
+        event_key(update, "message_id", ty)?,
+    ))
+}
+
 fn merge_positions(chat: &mut Chat, positions: &[ChatPosition]) {
     for position in positions {
         chat.positions.retain(|p| p.list != position.list);
@@ -1223,6 +1267,69 @@ mod tests {
         cache.remove_all(1, &[2, 3, 4]);
         assert_eq!(cache.order.len(), cache.by_id.len());
         assert!(cache.get(1, 3).is_none());
+    }
+
+    /// A closed client's messages go with its store: the cache holds whole
+    /// payloads, secret-chat bodies included, and the session keeps
+    /// answering from it while the object lives.
+    #[test]
+    fn a_closed_client_forgets_its_cached_messages() {
+        let writer = StoreWriter {
+            store: Arc::new(crate::store::Store::default()),
+        };
+        let messages = std::sync::Mutex::new(MessageCache::default());
+        messages
+            .lock_unpoisoned()
+            .insert(test_message(1, 0, 7, false));
+        writer.upsert_chat(Chat::parse(&json!({
+            "@type": "chat",
+            "id": 1,
+            "type": {"@type": "chatTypePrivate", "user_id": 7},
+            "title": "Alice",
+        })));
+
+        forget_mirrors(&writer, &messages);
+
+        let cache = messages.lock_unpoisoned();
+        assert!(cache.get(1, 1).is_none());
+        assert!(cache.order.is_empty());
+        assert!(writer.store.chat(1).is_none());
+    }
+
+    /// An update whose identifiers are missing is not news about chat,
+    /// message or topic 0.
+    #[test]
+    fn an_update_without_its_identifiers_is_keyed_by_nothing() {
+        let topic = json!({"chat_id": 5, "forum_topic_id": 3});
+        assert_eq!(event_key(&topic, "chat_id", "updateForumTopic"), Some(5));
+        assert_eq!(
+            event_key(&topic, "forum_topic_id", "updateForumTopic"),
+            Some(3)
+        );
+        assert_eq!(
+            event_key(&json!({"chat_id": 5}), "forum_topic_id", "updateForumTopic"),
+            None
+        );
+        assert_eq!(
+            event_key(&json!({"chat_id": 0}), "chat_id", "updateChatAction"),
+            None
+        );
+
+        assert_eq!(
+            message_key(
+                &json!({"chat_id": 5, "message_id": 9}),
+                "updateMessageEdited"
+            ),
+            Some((5, 9))
+        );
+        assert_eq!(
+            message_key(&json!({"chat_id": 5}), "updateMessageEdited"),
+            None
+        );
+        assert_eq!(
+            message_key(&json!({"message_id": 9}), "updateMessageEdited"),
+            None
+        );
     }
 
     fn bootstrap(auth_rx: watch::Receiver<AuthState>) -> BootstrapConfig {

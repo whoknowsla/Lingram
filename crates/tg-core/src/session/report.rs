@@ -29,7 +29,7 @@ impl Session {
             .await?;
         ReportChatResult::parse(&response).ok_or_else(|| {
             TdError::Decode(format!(
-                "reportChat answered with an unsupported result: {}",
+                "reportChat answered with an unsupported or unparsable result: {}",
                 response["@type"].as_str().unwrap_or("(no type)")
             ))
         })

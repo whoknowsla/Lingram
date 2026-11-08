@@ -457,8 +457,11 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
             else {
                 return;
             };
-            dialog.flow.borrow_mut().choose(option);
-            step(&dialog);
+            // Refused when this page is no longer the one on screen: sending
+            // anyway would repeat the request that produced it.
+            if dialog.flow.borrow_mut().choose(option) {
+                step(&dialog);
+            }
         }
     });
     let scroller = gtk::ScrolledWindow::builder()

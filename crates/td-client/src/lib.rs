@@ -31,6 +31,16 @@ pub enum TdError {
     ClientClosed,
     #[error("failed to decode TDLib response: {0}")]
     Decode(String),
+    /// A request refused before it was sent, because an argument is one
+    /// TDLib could not act on — no user to create a chat with, a value out
+    /// of the field's range. Not TDLib's answer: nothing reached it.
+    #[error("invalid request: {0}")]
+    InvalidArgument(String),
+    /// Something TDLib promised — an answer, or an update it sends ahead of
+    /// one — did not arrive in time. The request may still have taken
+    /// effect, unlike a [`TdError::Decode`] of an answer that did arrive.
+    #[error("TDLib did not deliver in time: {0}")]
+    Timeout(String),
 }
 
 impl TdError {

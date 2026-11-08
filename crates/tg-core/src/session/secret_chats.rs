@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Why a secret chat could not be opened, and whether it exists anyway.
+#[derive(Debug)]
+pub struct SecretChatFailure {
+    pub error: TdError,
+    /// The chat TDLib had already created when the failure came: the wait
+    /// for the reducer to hold it is what failed. It exists on the server
+    /// all the same, and the user must be told so rather than that nothing
+    /// was started.
+    pub created: Option<ChatId>,
+}
+
 impl Session {
     /// Creates a secret chat with a user and returns the chat to open, the
     /// port of Unigram's `CreateSecretChat` (`ProfileViewModel.cs:918`). Like
@@ -13,25 +24,27 @@ impl Session {
     /// A new secret chat starts in `SecretChatState::Pending` — the other
     /// device has to come online — so the conversation that opens is
     /// deliberately one with no message box yet.
-    pub async fn create_secret_chat(&self, user_id: UserId) -> TdResult<ChatId> {
-        if user_id == 0 {
-            return Err(TdError::Decode(
-                "cannot create a secret chat without a user".into(),
-            ));
-        }
-        let events = self.subscribe(EventFilter::ChatList);
-        let response = self
-            .handle
-            .send_raw(json!({"@type": "createNewSecretChat", "user_id": user_id}))
-            .await?;
-        let chat_id = response["id"]
-            .as_i64()
-            .filter(|id| *id != 0)
-            .ok_or_else(|| {
-                TdError::Decode("createNewSecretChat returned no chat identifier".into())
+    pub async fn create_secret_chat(&self, user_id: UserId) -> Result<ChatId, SecretChatFailure> {
+        let (chat_id, events) = self
+            .request_user_chat(
+                user_id,
+                json!({"@type": "createNewSecretChat", "user_id": user_id}),
+            )
+            .await
+            .map_err(|error| SecretChatFailure {
+                error,
+                created: None,
             })?;
-        self.wait_for_chat(chat_id, events).await?;
-        Ok(chat_id)
+        match self.wait_for_chat(chat_id, events).await {
+            Ok(()) => Ok(chat_id),
+            Err(error) => {
+                tracing::warn!(chat_id, %error, "a secret chat was created but could not be opened");
+                Err(SecretChatFailure {
+                    error,
+                    created: Some(chat_id),
+                })
+            }
+        }
     }
 
     /// Sets the self-destruct timer, in seconds; 0 turns it off. TDLib
@@ -61,7 +74,7 @@ fn auto_delete_seconds(seconds: i64) -> TdResult<i32> {
         .ok()
         .filter(|seconds| *seconds >= 0)
         .ok_or_else(|| {
-            TdError::Decode(format!(
+            TdError::InvalidArgument(format!(
                 "an auto-delete time of {seconds} seconds is out of range"
             ))
         })
@@ -75,7 +88,14 @@ mod tests {
     fn an_auto_delete_time_must_fit_tdlibs_field() {
         assert_eq!(auto_delete_seconds(0).ok(), Some(0));
         assert_eq!(auto_delete_seconds(86_400).ok(), Some(86_400));
-        assert!(auto_delete_seconds(-1).is_err());
-        assert!(auto_delete_seconds(i64::from(i32::MAX) + 1).is_err());
+        // Refused here, as the caller's mistake rather than TDLib's answer.
+        assert!(matches!(
+            auto_delete_seconds(-1),
+            Err(TdError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            auto_delete_seconds(i64::from(i32::MAX) + 1),
+            Err(TdError::InvalidArgument(_))
+        ));
     }
 }

@@ -21,14 +21,20 @@ impl Selection {
         self.active
     }
 
+    /// Whether this message is checked. Says nothing about the mode: see
+    /// [`Selection::is_active`].
     pub fn contains(&self, id: MessageId) -> bool {
         self.ids.contains(&id)
     }
 
+    /// How many messages are checked, whether or not the mode is active.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// Whether no message is checked. The mode may still be active — it is
+    /// left with Escape, not by unchecking the last message — so "selecting,
+    /// with something selected" is `is_active() && !is_empty()`.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }

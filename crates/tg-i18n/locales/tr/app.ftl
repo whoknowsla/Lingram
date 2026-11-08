@@ -81,6 +81,7 @@ chat-list-secret-heading = { $title } ile gizli sohbet başlatılsın mı?
 chat-list-secret-body = Gizli sohbetler uçtan uca şifrelidir ve yalnızca katılan iki cihazda bulunur. Bu, mevcut sohbetten ayrı yeni bir sohbet açar; sohbet, karşı tarafın cihazı çevrimiçi olana kadar boş kalır.
 chat-list-secret-start = Başlat
 chat-list-secret-created = { $title } ile gizli sohbet oluşturuldu, karşı tarafın cihazı bekleniyor
+chat-list-secret-created-unopened = { $title } ile gizli sohbet oluşturuldu ancak açılamadı: { $error }
 chat-list-secret-failed = Gizli sohbet başlatılamadı: { $error }
 
 ## Sohbeti silmek

@@ -13,6 +13,10 @@ use crate::types::{ChatKind, SecretChatState, UserId, UserKind};
 /// every second up to fifteen, then 30 s, a minute, an hour, a day, a week.
 /// The fine-grained end is the point — a secret chat is where "burn this in
 /// two seconds" is a real request.
+///
+/// Strictly ascending, like [`CHAT_AUTO_DELETE_OPTIONS`]: that is what lets
+/// [`self_destruct_options_for`] put a timer set elsewhere in its place, and
+/// a list out of order does not compile.
 pub const SECRET_SELF_DESTRUCT_OPTIONS: [i64; 21] = [
     0,
     1,
@@ -40,7 +44,26 @@ pub const SECRET_SELF_DESTRUCT_OPTIONS: [i64; 21] = [
 /// The auto-delete timers an ordinary chat offers (`ChatTtlType.Normal`):
 /// off, a day, a week. Telegram has no sub-minute timer outside a secret
 /// chat, so offering one would promise something the server will not do.
+/// Strictly ascending, as [`SECRET_SELF_DESTRUCT_OPTIONS`] is.
 pub const CHAT_AUTO_DELETE_OPTIONS: [i64; 3] = [0, 60 * 60 * 24, 60 * 60 * 24 * 7];
+
+/// Whether `options` only ever goes up.
+const fn strictly_ascending(options: &[i64]) -> bool {
+    let mut i = 1;
+    while i < options.len() {
+        if options[i - 1] >= options[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The in-order insert in `self_destruct_options_for` depends on these: an
+// edit that breaks the order breaks the build instead of putting a timer
+// set elsewhere in the wrong place on the drop-down.
+const _: () = assert!(strictly_ascending(&SECRET_SELF_DESTRUCT_OPTIONS));
+const _: () = assert!(strictly_ascending(&CHAT_AUTO_DELETE_OPTIONS));
 
 /// The timers to offer for a chat of this kind.
 pub fn self_destruct_options(kind: &ChatKind) -> &'static [i64] {
@@ -61,20 +84,21 @@ pub fn self_destruct_options(kind: &ChatKind) -> &'static [i64] {
 /// running before deciding to turn it off.
 pub fn self_destruct_options_for(kind: &ChatKind, current_seconds: i64) -> Vec<i64> {
     let mut options = self_destruct_options(kind).to_vec();
-    if current_seconds > 0 && !options.contains(&current_seconds) {
-        let at = options
-            .iter()
-            .position(|option| *option > current_seconds)
-            .unwrap_or(options.len());
-        options.insert(at, current_seconds);
+    // Both lists are strictly ascending (asserted beside them), which is
+    // what the search for the unlisted value's place relies on.
+    if let Err(at) = options.binary_search(&current_seconds) {
+        if current_seconds > 0 {
+            options.insert(at, current_seconds);
+        }
     }
     options
 }
 
-/// The index of the entry a timer of `seconds` selects. `None` only for a
-/// list that was not built by [`self_destruct_options_for`]; the caller then
-/// has no honest entry to select and must not pick a neighbour. A negative
-/// value is no timer at all, which is "Off".
+/// The index of the entry a timer of `seconds` selects. `None` when
+/// `options` does not hold `seconds` — a list not built by
+/// [`self_destruct_options_for`], or built for a different timer; the caller
+/// then has no honest entry to select and must not pick a neighbour. A
+/// negative value is no timer at all, which is "Off".
 pub fn self_destruct_index(options: &[i64], seconds: i64) -> Option<usize> {
     let seconds = seconds.max(0);
     options.iter().position(|option| *option == seconds)
@@ -145,18 +169,16 @@ mod tests {
         assert_eq!(self_destruct_index(&built, -5), Some(0));
     }
 
-    /// The in-order insert relies on the lists being ascending.
+    /// The in-order insert relies on the lists being ascending; the lists
+    /// are checked when the crate compiles, and this checks the check.
     #[test]
-    fn every_timer_list_is_strictly_ascending() {
-        for options in [
-            &SECRET_SELF_DESTRUCT_OPTIONS[..],
-            &CHAT_AUTO_DELETE_OPTIONS[..],
-        ] {
-            assert!(
-                options.windows(2).all(|pair| pair[0] < pair[1]),
-                "{options:?}"
-            );
-        }
+    fn the_order_check_refuses_a_list_out_of_order() {
+        assert!(strictly_ascending(&SECRET_SELF_DESTRUCT_OPTIONS));
+        assert!(strictly_ascending(&CHAT_AUTO_DELETE_OPTIONS));
+        assert!(strictly_ascending(&[]));
+        assert!(!strictly_ascending(&[0, 30, 15]));
+        // A repeated entry is two drop-down rows for one timer.
+        assert!(!strictly_ascending(&[0, 60, 60]));
     }
 
     /// A timer another client set must be visible, in order, and selectable —
