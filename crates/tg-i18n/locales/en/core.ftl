@@ -60,21 +60,21 @@ core-chat-call-submenu = Call
 ## The menu while messages are selected; each entry counts what it acts on.
 
 core-selection-forward = { $count ->
-        [one] Forward { $count } message…
-       *[other] Forward { $count } messages…
-    }
+    [one] Forward { $count } message…
+   *[other] Forward { $count } messages…
+}
 core-selection-delete = { $count ->
-        [one] Delete { $count } message
-       *[other] Delete { $count } messages
-    }
+    [one] Delete { $count } message
+   *[other] Delete { $count } messages
+}
 core-selection-copy = { $count ->
-        [one] Copy { $count } message
-       *[other] Copy { $count } messages
-    }
+    [one] Copy { $count } message
+   *[other] Copy { $count } messages
+}
 core-selection-report = { $count ->
-        [one] Report { $count } message…
-       *[other] Report { $count } messages…
-    }
+    [one] Report { $count } message…
+   *[other] Report { $count } messages…
+}
 core-selection-clear = Clear selection
 
 ## A forum topic's context menu. Pin, mute and read reuse the chat entries.
@@ -245,7 +245,8 @@ core-poll-unavailable = Voting is unavailable
 core-service-added-member = added a member
 core-service-removed-member = removed a member
 core-service-joined-by-link = joined the group via invite link
-core-service-joined-by-request = joined the group
+# An administrator approved the person's request to join.
+core-service-joined-by-request = was accepted into the group
 core-service-changed-name = changed the name
 core-service-changed-name-to = changed the name to { $title }
 core-service-changed-photo = changed the photo
@@ -276,7 +277,7 @@ core-service-video-expired = Video expired
 
 core-payment-card-number = Enter a valid card number
 core-payment-card-expiry = Enter a valid future expiry date as month slash year
-core-payment-card-security-code = Enter the 3 or 4 digit security code
+core-payment-card-security-code = Enter the 3- or 4-digit security code
 core-payment-card-holder = Enter the cardholder name
 core-payment-card-country = Enter a two-letter billing country code
 core-payment-card-postal-code = Enter the billing postal code
@@ -303,7 +304,7 @@ core-payment-amount-whole = { $whole } { $currency }
 ## "Not encrypted: …", so it starts in lowercase. $error is the system's
 ## own error text.
 
-core-keystore-no-randomness = no source of randomness on this system: { $error }
+core-keystore-no-randomness = no source of randomness on this system ({ $error })
 core-keystore-unreachable = the password store could not be reached ({ $error })
 core-keystore-missing = no password store is available on this system ({ $error })
 core-keystore-locked = the password store is locked ({ $error })

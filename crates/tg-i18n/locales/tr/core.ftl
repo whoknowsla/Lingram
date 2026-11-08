@@ -212,7 +212,7 @@ core-poll-unavailable = Oylama kullanılamıyor
 core-service-added-member = bir üye ekledi
 core-service-removed-member = bir üyeyi çıkardı
 core-service-joined-by-link = davet bağlantısıyla gruba katıldı
-core-service-joined-by-request = gruba katıldı
+core-service-joined-by-request = gruba kabul edildi
 core-service-changed-name = adı değiştirdi
 core-service-changed-name-to = adı { $title } olarak değiştirdi
 core-service-changed-photo = fotoğrafı değiştirdi
@@ -235,6 +235,7 @@ core-service-edited-topic = konuyu düzenledi
 core-service-topic-status = konunun durumunu değiştirdi
 core-service-topic-visibility = konunun görünürlüğünü değiştirdi
 core-service-screenshot = ekran görüntüsü aldı
+# Bu ikisi tek başına durur, önlerinde bir ad olmaz.
 core-service-photo-expired = Fotoğrafın süresi doldu
 core-service-video-expired = Videonun süresi doldu
 
@@ -261,7 +262,7 @@ core-payment-amount-whole = { $whole } { $currency }
 ## Mesaj veritabanının neden şifrelenmediği. Her biri "…şifrelenmeden saklanıyor, çünkü …"
 ## ve "Şifreli değil: …" cümlelerini tamamlar, bu yüzden küçük harfle başlar.
 
-core-keystore-no-randomness = bu sistemde rastgelelik kaynağı yok: { $error }
+core-keystore-no-randomness = bu sistemde rastgelelik kaynağı yok ({ $error })
 core-keystore-unreachable = parola deposuna ulaşılamadı ({ $error })
 core-keystore-missing = bu sistemde kullanılabilir bir parola deposu yok ({ $error })
 core-keystore-locked = parola deposu kilitli ({ $error })

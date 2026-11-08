@@ -3533,6 +3533,28 @@ mod tests {
         );
     }
 
+    /// Unigram's `UserAcceptedToGroupAction`: a join an administrator
+    /// approved is not told as one through a link, nor as a plain join.
+    #[test]
+    fn a_join_by_request_says_it_was_approved() {
+        let by_link = serde_json::json!({"@type": "messageChatJoinByLink"});
+        let by_request = serde_json::json!({"@type": "messageChatJoinByRequest"});
+        assert_eq!(
+            MessageContent::parse(&by_link),
+            MessageContent::Service("joined the group via invite link".into())
+        );
+        assert_eq!(
+            MessageContent::parse(&by_request),
+            MessageContent::Service("was accepted into the group".into())
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                MessageContent::parse(&by_request),
+                MessageContent::Service("gruba kabul edildi".into())
+            );
+        });
+    }
+
     #[test]
     fn polls_are_typed_and_unknown_content_still_falls_back() {
         let poll = serde_json::json!({

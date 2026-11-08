@@ -73,6 +73,8 @@ chat-view-new-below = Aşağıda { $count } yeni mesaj
 chat-view-incoming = { $sender }: { $summary }
 chat-view-message-deleted = Mesaj silindi
 chat-view-unread-divider = Okunmamış mesajlar
+# Bu üçü yalnızca balonda çizilir, hiç seslendirilmez: neye yanıt verildiğini
+# satırın anlatımı söyler. Oku koruyun.
 chat-view-bubble-reply = ↳ yanıt
 chat-view-bubble-reply-to = ↳ { $name }
 chat-view-bubble-reply-to-preview = ↳ { $name }: { $preview }
@@ -142,8 +144,8 @@ chat-view-recording-cancelled = Kayıt iptal edildi
 
 ## Seçim ve mesaj menüsü
 
-chat-view-selected = Seçildi, { $count } seçili
-chat-view-deselected = Seçim kaldırıldı, { $count } seçili
+chat-view-selected = Seçildi, { $count } mesaj seçili
+chat-view-deselected = Seçim kaldırıldı, { $count } mesaj seçili
 chat-view-selection-cleared = Seçim temizlendi
 chat-view-copied-messages = { $count } mesaj kopyalandı
 chat-view-forward-refused = { $count ->

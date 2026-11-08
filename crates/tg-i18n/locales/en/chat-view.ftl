@@ -8,17 +8,26 @@
 
 ## Header
 
-# Accessible name of the chat's picture at the start of the header.
+# The chat's picture at the start of the header is a button. Its accessible
+# name, while no chat has been named to it.
 chat-view-profile-picture = Profile picture
+# The picture button's accessible description as the header is first built,
+# before it knows whether the chat has a picture.
 chat-view-profile-picture-description = Opens the current profile picture, if one is available
-# $title is the chat's name.
+# The picture button's accessible name once a chat is open; $title is the
+# chat's name.
 chat-view-profile-picture-named = Profile picture, { $title }
+# The picture button's accessible description: the open chat has a picture,
+# has none, or no chat is open at all.
 chat-view-profile-picture-opens = Opens the current profile picture
 chat-view-profile-picture-none = No profile picture is available
 chat-view-profile-picture-closed = No conversation is open
+# The picture button's accessible description in a channel post's comments.
 chat-view-profile-picture-discussion-description = Opens the discussion group's profile
+# Said when the picture button is pressed and the chat has no picture.
 chat-view-no-profile-picture = No profile picture
-# Shown in the header while no chat is open.
+# Shown in the header while no chat is open, and the name of the chat's
+# title button then.
 chat-view-no-conversation = No conversation open
 # The chat's name in the header is a button.
 chat-view-title-description = Opens chat information
@@ -87,10 +96,14 @@ chat-view-linked-message-gone = The linked message is no longer available
 chat-view-send-failed = Message not sent
 chat-view-send-failed-error = Message not sent: { $error }
 # A long message goes out in parts; $sent of $parts went before the refusal.
-chat-view-send-failed-partly = Only { $sent } of { $parts } parts of the message were sent: { $error }. The rest is back in the message box.
+# $parts is always more than $sent, and $sent at least 1.
+chat-view-send-failed-partly = { $sent ->
+    [one] Only { $sent } of { $parts } parts of the message was sent: { $error }. The rest is back in the message box.
+   *[other] Only { $sent } of { $parts } parts of the message were sent: { $error }. The rest is back in the message box.
+}
 # Said while the user reads older messages and new ones arrive.
 chat-view-new-below = { $count ->
-    [one] 1 new message below
+    [one] { $count } new message below
    *[other] { $count } new messages below
 }
 # A new message in the open chat; $sender is who sent it, $summary
@@ -98,7 +111,9 @@ chat-view-new-below = { $count ->
 chat-view-incoming = { $sender }: { $summary }
 chat-view-message-deleted = Message deleted
 chat-view-unread-divider = Unread messages
-# The line above a reply's text in its bubble.
+# The line above a reply's text in its bubble. These three are only drawn,
+# never spoken: the row's narration says what the message replies to, and
+# the bubble is hidden from screen readers. Keep the arrow.
 chat-view-bubble-reply = ↳ reply
 # $name is the sender of the message replied to.
 chat-view-bubble-reply-to = ↳ { $name }
@@ -190,8 +205,16 @@ chat-view-recording-cancelled = Recording cancelled
 
 ## Selection and the message menu
 
-chat-view-selected = Selected, { $count } selected
-chat-view-deselected = Deselected, { $count } selected
+# The focused message was ticked or unticked; $count is how many messages
+# are selected now.
+chat-view-selected = { $count ->
+    [one] Selected, { $count } message selected
+   *[other] Selected, { $count } messages selected
+}
+chat-view-deselected = { $count ->
+    [one] Deselected, { $count } message selected
+   *[other] Deselected, { $count } messages selected
+}
 chat-view-selection-cleared = Selection cleared
 chat-view-copied-messages = { $count ->
     [one] Copied { $count } message

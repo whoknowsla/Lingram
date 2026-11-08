@@ -42,6 +42,11 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 /// The language every other one falls back to.
 pub const FALLBACK: &str = "en";
 
+/// [`FALLBACK`]'s place in the catalogs. `build.rs` puts English first and
+/// stops the build if it is missing; `english_is_first_and_the_default`
+/// checks that the two still agree.
+const FALLBACK_INDEX: usize = 0;
+
 /// Asks the active catalog for a sentence.
 ///
 /// ```ignore
@@ -67,6 +72,9 @@ macro_rules! t {
 struct Catalog {
     code: &'static str,
     bundle: FluentBundle<FluentResource>,
+    /// Its `number-decimal-separator`, if it has one that can stand between
+    /// digits ([`decimal_mark`]).
+    decimal_mark: Option<String>,
 }
 
 static CATALOGS: LazyLock<Vec<Catalog>> = LazyLock::new(|| {
@@ -111,11 +119,54 @@ fn load(code: &'static str, files: &[(&str, &str)]) -> Catalog {
             );
         }
     }
-    Catalog { code, bundle }
+    let mut catalog = Catalog {
+        code,
+        bundle,
+        decimal_mark: None,
+    };
+    catalog.decimal_mark = decimal_mark(&catalog);
+    catalog
+}
+
+/// `catalog`'s decimal mark, if it can stand between the digits of a
+/// number: one character that is not itself a digit, a sign, a space or a
+/// control character. The mark is formatting data, but a translator types
+/// it like any sentence, and an empty one, a digit or a word would garble
+/// every number shown. A catalog without one reads English's.
+fn decimal_mark(catalog: &Catalog) -> Option<String> {
+    let mark = format(catalog, "number-decimal-separator", None)?;
+    let mut chars = mark.chars();
+    let usable = matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None)
+            if !(c.is_numeric() || c.is_whitespace() || c.is_control() || matches!(c, '-' | '+'))
+    );
+    if !usable {
+        tracing::warn!(
+            language = catalog.code,
+            ?mark,
+            "decimal separator is not a single mark"
+        );
+    }
+    usable.then_some(mark)
+}
+
+/// The decimal mark in force on this thread: the active catalog's, else
+/// English's, else ".". Never a message identifier, whatever the catalogs
+/// hold.
+fn decimal_separator() -> &'static str {
+    separator_in(&CATALOGS, active_index())
+}
+
+fn separator_in(catalogs: &[Catalog], active: usize) -> &str {
+    [active, FALLBACK_INDEX]
+        .into_iter()
+        .find_map(|index| catalogs.get(index)?.decimal_mark.as_deref())
+        .unwrap_or(".")
 }
 
 /// The catalog in force for the process, as an index into [`CATALOGS`].
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AtomicUsize = AtomicUsize::new(FALLBACK_INDEX);
 
 thread_local! {
     /// A per-thread override, so a test can read a sentence in Turkish while
@@ -162,7 +213,7 @@ pub fn current() -> &'static str {
 pub fn with_language<R>(code: &str, f: impl FnOnce() -> R) -> R {
     let index = index_of(code);
     debug_assert!(index.is_some(), "with_language: no catalog for {code:?}");
-    let index = index.unwrap_or(0);
+    let index = index.unwrap_or(FALLBACK_INDEX);
     let previous = OVERRIDE.with(|cell| cell.replace(Some(index)));
     struct Restore(Option<usize>);
     impl Drop for Restore {
@@ -238,12 +289,7 @@ pub fn decimal(value: f64, max_fraction: usize) -> String {
         &text
     };
     match text.split_once('.') {
-        Some((whole, fraction)) => {
-            format!(
-                "{whole}{}{fraction}",
-                message("number-decimal-separator", None)
-            )
-        }
+        Some((whole, fraction)) => format!("{whole}{}{fraction}", decimal_separator()),
         None => text.to_owned(),
     }
 }
@@ -253,12 +299,7 @@ pub fn decimal(value: f64, max_fraction: usize) -> String {
 pub fn fixed(value: f64, digits: usize) -> String {
     let text = without_negative_zero(format!("{value:.digits$}"));
     match text.split_once('.') {
-        Some((whole, fraction)) => {
-            format!(
-                "{whole}{}{fraction}",
-                message("number-decimal-separator", None)
-            )
-        }
+        Some((whole, fraction)) => format!("{whole}{}{fraction}", decimal_separator()),
         None => text,
     }
 }
@@ -279,7 +320,7 @@ fn without_negative_zero(text: String) -> String {
 pub fn message(id: &str, args: Option<&FluentArgs>) -> String {
     let catalogs = &*CATALOGS;
     let active = active_index();
-    if active != 0 {
+    if active != FALLBACK_INDEX {
         if let Some(text) = format(&catalogs[active], id, args) {
             return text;
         }
@@ -289,7 +330,7 @@ pub fn message(id: &str, args: Option<&FluentArgs>) -> String {
             "message falls back to English"
         );
     }
-    match render(&catalogs[0], id, args) {
+    match render(&catalogs[FALLBACK_INDEX], id, args) {
         Some((text, errors)) if errors.is_empty() => text,
         // Even an imperfect English sentence beats the identifier, but the
         // call that produced it is wrong and has to be findable. The errors
@@ -337,6 +378,8 @@ mod tests {
     #[test]
     fn english_is_first_and_the_default() {
         assert_eq!(SOURCES[0].0, "en");
+        assert_eq!(SOURCES[FALLBACK_INDEX].0, FALLBACK);
+        assert_eq!(CATALOGS[FALLBACK_INDEX].code, FALLBACK);
         assert_eq!(current(), "en");
     }
 
@@ -429,6 +472,48 @@ mod tests {
         assert_eq!(fixed(2.25, 2), "2.25");
         assert_eq!(fixed(7.0, 0), "7");
         with_language("tr", || assert_eq!(fixed(1.0, 1), "1,0"));
+    }
+
+    /// Every shipped language names a mark of its own, so none of them is
+    /// reading English's by accident.
+    #[test]
+    fn every_catalog_has_a_usable_decimal_mark() {
+        for catalog in CATALOGS.iter() {
+            assert!(catalog.decimal_mark.is_some(), "{}", catalog.code);
+        }
+    }
+
+    /// A mark that cannot stand between digits is passed over for
+    /// English's, and with none usable a number still reads as a number,
+    /// never with the message identifier in the middle of it.
+    #[test]
+    fn a_number_never_carries_a_broken_decimal_mark() {
+        let mark = |source: &str| load("tr", &[("t.ftl", source)]).decimal_mark;
+        assert_eq!(mark("number-decimal-separator = ,\n").as_deref(), Some(","));
+        // Arabic's own decimal mark is one character too.
+        assert_eq!(
+            mark("number-decimal-separator = \u{066b}\n").as_deref(),
+            Some("\u{066b}")
+        );
+        for broken in ["..", "5", "-", "comma", "\u{00a0}"] {
+            assert_eq!(
+                mark(&format!("number-decimal-separator = {broken}\n")),
+                None,
+                "{broken:?}"
+            );
+        }
+        assert_eq!(mark("greeting = Merhaba\n"), None);
+
+        let english = load("en", &[("t.ftl", "number-decimal-separator = .\n")]);
+        let broken = load("tr", &[("t.ftl", "number-decimal-separator = 0\n")]);
+        let comma = load("tr", &[("t.ftl", "number-decimal-separator = ,\n")]);
+        let catalogs = [english, broken];
+        assert_eq!(separator_in(&catalogs, 1), ".");
+        let catalogs = [load("en", &[]), comma];
+        assert_eq!(separator_in(&catalogs, 1), ",");
+        let catalogs = [load("en", &[]), load("tr", &[])];
+        assert_eq!(separator_in(&catalogs, 1), ".");
+        assert_eq!(separator_in(&catalogs, FALLBACK_INDEX), ".");
     }
 
     #[test]

@@ -63,3 +63,46 @@ fn a_partial_save_counts_what_was_saved() {
         );
     });
 }
+
+/// Ticking a message says how many are selected now, naming what is
+/// counted and agreeing with the number.
+#[test]
+fn one_selected_message_is_singular() {
+    assert_eq!(
+        t!("chat-view-selected", count = 1),
+        "Selected, 1 message selected"
+    );
+    assert_eq!(
+        t!("chat-view-deselected", count = 3),
+        "Deselected, 3 messages selected"
+    );
+    with_language("tr", || {
+        assert_eq!(
+            t!("chat-view-selected", count = 1),
+            "Seçildi, 1 mesaj seçili"
+        );
+    });
+}
+
+/// The verb agrees with how many parts went, not with how many there were.
+#[test]
+fn one_part_sent_is_singular() {
+    assert_eq!(
+        t!(
+            "chat-view-send-failed-partly",
+            sent = 1,
+            parts = 3,
+            error = "FLOOD_WAIT"
+        ),
+        "Only 1 of 3 parts of the message was sent: FLOOD_WAIT. The rest is back in the message box."
+    );
+    assert_eq!(
+        t!(
+            "chat-view-send-failed-partly",
+            sent = 2,
+            parts = 3,
+            error = "FLOOD_WAIT"
+        ),
+        "Only 2 of 3 parts of the message were sent: FLOOD_WAIT. The rest is back in the message box."
+    );
+}
