@@ -13,6 +13,14 @@ use gtk::prelude::*;
 /// the key is pressed, so callers can point at widgets whose relevance
 /// changes at runtime (for example the composer only once a chat is open).
 ///
+/// Both closures live in a controller that `widget` owns, for as long as
+/// `widget` does. Whatever they hold strongly therefore cannot go before it:
+/// capturing `widget` itself, an ancestor of it, anything that owns it, or a
+/// neighbour whose own tab stop holds `widget` back, makes a cycle that
+/// frees none of them. Such a target is held weakly (`downgrade()` and
+/// `upgrade()` when the key is pressed); a plain sibling that holds nothing
+/// of `widget` may be held as it is.
+///
 /// Ctrl+Tab and Ctrl+Shift+Tab hop too: in GTK they are the same move out of
 /// a widget that keeps plain Tab for itself, and handing them to the default
 /// chain would walk a list's rows one by one. Tab held with Alt, Super, Hyper
@@ -95,14 +103,15 @@ pub fn user_is_in(window: &gtk::Window) -> bool {
 
 /// True when the window's focus is one of `widgets` or a descendant of one.
 pub fn is_within(window: &gtk::Window, widgets: &[gtk::Widget]) -> bool {
-    let mut node = gtk::prelude::GtkWindowExt::focus(window);
-    while let Some(current) = node {
-        if widgets.contains(&current) {
-            return true;
-        }
-        node = current.parent();
-    }
-    false
+    focus_and_ancestors(window).any(|widget| widgets.contains(&widget))
+}
+
+/// The window's focus widget, then each of its parents in turn up to the
+/// window. Empty when nothing has focus.
+fn focus_and_ancestors(window: &gtk::Window) -> impl Iterator<Item = gtk::Widget> {
+    std::iter::successors(gtk::prelude::GtkWindowExt::focus(window), |widget| {
+        widget.parent()
+    })
 }
 
 /// Swallows Left/Right inside a vertical list.
@@ -157,12 +166,5 @@ pub fn wire_escape(window: &gtk::Window) {
 /// its window's tree and a capture-phase controller there sees its keys
 /// first; Escape in particular belongs to the popup while it is up.
 pub fn focus_is_inside_popover(window: &gtk::Window) -> bool {
-    let mut node = gtk::prelude::GtkWindowExt::focus(window);
-    while let Some(widget) = node {
-        if widget.is::<gtk::Popover>() {
-            return true;
-        }
-        node = widget.parent();
-    }
-    false
+    focus_and_ancestors(window).any(|widget| widget.is::<gtk::Popover>())
 }

@@ -86,10 +86,12 @@ struct Inner {
     ///
     /// Empty until the first list of a call arrives — that snapshot is not
     /// news and must not be announced, the same rule the notification
-    /// renderer follows for `updateActiveNotifications`. The call id is kept
-    /// with it because the map would otherwise survive into the *next* call:
-    /// rejoining the same video chat later would then report everyone whose
-    /// mute state differed from last time as having just changed it.
+    /// renderer follows for `updateActiveNotifications`. Emptied when the call
+    /// ends (`finish`, `shutdown`), because the map would otherwise survive
+    /// into the *next* call: rejoining the same video chat later would then
+    /// report everyone whose mute state differed from last time as having
+    /// just changed it. The call id it was collected in is kept with it, so a
+    /// list for another call is never compared against this one.
     mute_states: RefCell<(Option<GroupCallId>, HashMap<MessageSender, bool>)>,
     /// Bumped by every `join`, so each attempt can be told from the last.
     join_generation: Cell<u64>,
@@ -241,6 +243,7 @@ impl Coordinator {
         }
         let active = self.inner.active.borrow_mut().take();
         drop(active);
+        self.forget_mute_states();
         self.notify_busy();
         // Taken out before closing: `close` emits close-request, which comes
         // back into this coordinator, and must not find `window` borrowed.
@@ -1134,7 +1137,16 @@ impl Coordinator {
         };
         let session = Arc::clone(&self.inner.session);
         glib::spawn_future_local(async move {
-            let _ = session.leave_group_call(group_call_id).await;
+            // The media is already stopped here, so the user is out of the
+            // call whatever the answer; a refusal only means the server may
+            // list them a while longer. Logged, not announced, as a private
+            // call's refused discard is: TDLib also refuses, with
+            // GROUPCALL_JOIN_MISSING, a call that has already ended or no
+            // longer counts this account as joined, and saying the user may
+            // still be in it would then be false.
+            if let Err(error) = session.leave_group_call(group_call_id).await {
+                tracing::warn!(%error, group_call_id, "leaving the video chat was refused");
+            }
         });
         self.finish(GroupCallEnd::Left);
     }
@@ -1211,8 +1223,12 @@ impl Coordinator {
             .as_ref()
             .is_some_and(|active| active.sharing);
         // Dropping the engine stops the media thread and the native instance,
-        // and with it the screen capturer.
-        *self.inner.active.borrow_mut() = None;
+        // and with it the screen capturer. Out of the cell first, as in
+        // `shutdown`: that teardown joins the media thread, and the cell is
+        // not held borrowed across it.
+        let active = self.inner.active.borrow_mut().take();
+        drop(active);
+        self.forget_mute_states();
         self.notify_busy();
         // A call that ends while the screen is out takes the share with it.
         // The user has no other way to learn their screen is private again.
@@ -1228,6 +1244,11 @@ impl Coordinator {
         if let Some(window) = window {
             window.window.close();
         }
+    }
+
+    /// The next call's first participant list is a snapshot again, not news.
+    fn forget_mute_states(&self) {
+        *self.inner.mute_states.borrow_mut() = (None, HashMap::new());
     }
 
     fn fail(self: &Rc<Self>, message: &str) {
@@ -1353,27 +1374,37 @@ impl Coordinator {
         group_call_id: GroupCallId,
         participants: &[GroupCallParticipant],
     ) {
-        let mut history = self.inner.mute_states.borrow_mut();
-        let first_load = history.0 != Some(group_call_id) || history.1.is_empty();
-        let mut next = HashMap::with_capacity(participants.len());
-        for participant in participants {
-            let muted = participant.is_muted_for_all_users;
-            if !first_load
-                && !participant.is_current_user
-                && history
-                    .1
-                    .get(&participant.participant_id)
-                    .is_some_and(|was| *was != muted)
-            {
-                let name = self.sender_name(participant.participant_id);
-                self.announce(
-                    &tg_summary::participant_mute_change(&name, muted),
-                    Class::Chatter,
-                );
+        // Compared and replaced under the borrow, spoken after it: naming
+        // and announcing run code of their own, and none of it should find
+        // the history held.
+        let changed: Vec<(MessageSender, bool)> = {
+            let mut history = self.inner.mute_states.borrow_mut();
+            let first_load = history.0 != Some(group_call_id) || history.1.is_empty();
+            let mut changed = Vec::new();
+            let mut next = HashMap::with_capacity(participants.len());
+            for participant in participants {
+                let muted = participant.is_muted_for_all_users;
+                if !first_load
+                    && !participant.is_current_user
+                    && history
+                        .1
+                        .get(&participant.participant_id)
+                        .is_some_and(|was| *was != muted)
+                {
+                    changed.push((participant.participant_id, muted));
+                }
+                next.insert(participant.participant_id, muted);
             }
-            next.insert(participant.participant_id, muted);
+            *history = (Some(group_call_id), next);
+            changed
+        };
+        for (participant_id, muted) in changed {
+            let name = self.sender_name(participant_id);
+            self.announce(
+                &tg_summary::participant_mute_change(&name, muted),
+                Class::Chatter,
+            );
         }
-        *history = (Some(group_call_id), next);
     }
 
     fn refresh_controls(self: &Rc<Self>) {

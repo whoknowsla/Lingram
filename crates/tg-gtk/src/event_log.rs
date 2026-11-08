@@ -26,6 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use tg_core::localtime::now_unix;
@@ -46,6 +47,9 @@ const PAGE: i64 = 50;
 /// The cap the profile's paged lists use, for the same reason: a bounded
 /// accessibility tree.
 const MAX_ROWS: usize = 500;
+/// How long typing in the search box has to pause before the log is asked
+/// again; the same wait as the other searches that go to the server.
+const SEARCH_DEBOUNCE_MS: u64 = 300;
 
 /// One switchable kind of event, in the order Unigram lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,10 +151,16 @@ struct Row {
     is_more: bool,
 }
 
+/// Owned by the log window's close-request handler, so it lives exactly as
+/// long as the window. Everything else that reaches it from the window's own
+/// widgets — their signal handlers — holds it weakly, and it holds the window
+/// weakly: the widgets it does hold strongly would otherwise keep the
+/// handlers, the handlers it, and it them, long after the window closed.
 struct Controller {
     session: Arc<Session>,
     announcer: Announcer,
-    window: gtk::Window,
+    /// Only the parent the filter window is put over.
+    window: glib::WeakRef<gtk::Window>,
     chat_id: ChatId,
     supergroup_id: i64,
     list: gtk::ListBox,
@@ -173,6 +183,8 @@ struct Controller {
     /// cannot be cancelled, so it starts this one when it lands.
     pending: Cell<bool>,
     generation: Cell<u64>,
+    /// The reload waiting for typing in the search box to stop.
+    search_timer: RefCell<Option<glib::SourceId>>,
     /// The row to focus once the page in flight is drawn. "Load older
     /// actions" removes the row it was activated from, and focus left on a
     /// removed row is focus nowhere.
@@ -259,7 +271,7 @@ pub fn present(
     let controller = Rc::new(Controller {
         session: Arc::clone(session),
         announcer: announcer.clone(),
-        window: window.clone(),
+        window: window.downgrade(),
         chat_id,
         supergroup_id,
         list: list.clone(),
@@ -275,6 +287,7 @@ pub fn present(
         loading: Cell::new(false),
         pending: Cell::new(false),
         generation: Cell::new(0),
+        search_timer: RefCell::new(None),
         resume: Cell::new(None),
     });
 
@@ -292,8 +305,11 @@ pub fn present(
     focus::ignore_horizontal_arrows(&list);
 
     list.connect_row_activated({
-        let controller = Rc::clone(&controller);
+        let controller = Rc::downgrade(&controller);
         move |_, row| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
             let index = row.index().max(0) as usize;
             let is_more = controller
                 .rows
@@ -307,24 +323,44 @@ pub fn present(
         }
     });
 
+    // Every reload empties the list and asks TDLib again, so it waits for
+    // the typing to stop, as the other searches against the server do.
     search.connect_search_changed({
-        let controller = Rc::clone(&controller);
-        move |_| reload(&controller)
+        let controller = Rc::downgrade(&controller);
+        move |_| {
+            if let Some(controller) = controller.upgrade() {
+                crate::timers::debounce(
+                    &controller,
+                    |controller| &controller.search_timer,
+                    Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                    reload,
+                );
+            }
+        }
     });
     filters_button.connect_clicked({
-        let controller = Rc::clone(&controller);
-        move |_| present_filters(&controller)
+        let controller = Rc::downgrade(&controller);
+        move |_| {
+            if let Some(controller) = controller.upgrade() {
+                present_filters(&controller);
+            }
+        }
     });
-    close.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    crate::widgets::close_on_click(&close, &window);
 
     wire_context_menu(&controller);
     wire_escape(&window);
-    window.connect_close_request(move |_| {
-        on_close();
-        glib::Propagation::Proceed
+    window.connect_close_request({
+        let controller = Rc::clone(&controller);
+        move |_| {
+            // A search still waiting to run would ask TDLib for a log nobody
+            // is reading.
+            if let Some(pending) = controller.search_timer.borrow_mut().take() {
+                pending.remove();
+            }
+            on_close();
+            glib::Propagation::Proceed
+        }
     });
     window.present();
     load(&controller);
@@ -332,6 +368,11 @@ pub fn present(
 }
 
 fn reload(controller: &Rc<Controller>) {
+    // This reload reads the search box as it is now, which is what a pending
+    // debounced one would have done.
+    if let Some(pending) = controller.search_timer.borrow_mut().take() {
+        pending.remove();
+    }
     controller.resume.set(None);
     controller.from_event_id.set(0);
     controller.shown.set(0);
@@ -592,8 +633,12 @@ fn append_event(
 
 fn wire_context_menu(controller: &Rc<Controller>) {
     menu::wire_list_context_menu(&controller.list, {
-        let controller = Rc::clone(controller);
-        move |point| open_event_menu(&controller, point)
+        let controller = Rc::downgrade(controller);
+        move |point| {
+            if let Some(controller) = controller.upgrade() {
+                open_event_menu(&controller, point);
+            }
+        }
     });
 }
 
@@ -668,12 +713,12 @@ fn report_false_positive(controller: &Rc<Controller>, message_id: i64) {
 /// Which kinds of action to show, and whose.
 fn present_filters(controller: &Rc<Controller>) {
     let window = gtk::Window::builder()
-        .transient_for(&controller.window)
         .modal(true)
         .title(t!("event-log-filter-title"))
         .default_width(460)
         .default_height(560)
         .build();
+    window.set_transient_for(controller.window.upgrade().as_ref());
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
 
     let content = crate::widgets::dialog_content(10);
@@ -765,11 +810,14 @@ fn present_filters(controller: &Rc<Controller>) {
     content.append(&buttons);
     window.set_child(Some(&content));
 
+    // The two lists are each other's neighbours, so each holds the other
+    // weakly: held strongly from their own key handlers, neither would ever
+    // be freed — nor Clear, nor the log's controller behind it.
     focus::make_single_tab_stop(
         &kinds,
         {
-            let people = people.clone();
-            move || Some(people.clone().upcast())
+            let people = people.downgrade();
+            move || people.upgrade().map(Cast::upcast)
         },
         {
             let clear = clear.clone();
@@ -783,28 +831,28 @@ fn present_filters(controller: &Rc<Controller>) {
             move || Some(clear.clone().upcast())
         },
         {
-            let kinds = kinds.clone();
-            move || Some(kinds.clone().upcast())
+            let kinds = kinds.downgrade();
+            move || kinds.upgrade().map(Cast::upcast)
         },
     );
 
-    cancel.connect_clicked({
-        let window = window.clone();
-        move |_| window.close()
-    });
+    crate::widgets::close_on_click(&cancel, &window);
+    // The window weakly from its own buttons, which it owns.
     clear.connect_clicked({
         let controller = Rc::clone(controller);
-        let window = window.clone();
+        let window = window.downgrade();
         move |_| {
             controller.filters.set(None);
             controller.user_ids.borrow_mut().clear();
-            window.close();
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
             reload(&controller);
         }
     });
     apply.connect_clicked({
         let controller = Rc::clone(controller);
-        let window = window.clone();
+        let window = window.downgrade();
         let draft = Rc::clone(&draft);
         let chosen = Rc::clone(&chosen);
         move |_| {
@@ -815,7 +863,9 @@ fn present_filters(controller: &Rc<Controller>) {
                 .filters
                 .set((kinds != ChatEventLogFilters::default()).then_some(kinds));
             *controller.user_ids.borrow_mut() = chosen.borrow().clone();
-            window.close();
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
             reload(&controller);
         }
     });

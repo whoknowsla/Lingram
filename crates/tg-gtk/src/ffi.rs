@@ -20,14 +20,24 @@ pub(crate) fn guard<T>(callback: &'static str, fallback: T, body: impl FnOnce() 
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => value,
         Err(payload) => {
-            tracing::error!(
-                callback,
-                panic = panic_message(payload.as_ref()),
-                "a native callback panicked; its event was dropped"
-            );
-            // The payload is an arbitrary value, and its `Drop` may panic in
-            // turn — which would unwind out of this frame into C after all.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            // Both steps below run code this frame does not control, and a
+            // panic in either would unwind out of it into C after all: the
+            // subscriber's own formatting and writing, and the payload's
+            // `Drop` — an arbitrary value's. Each is caught. What a second
+            // panic leaves behind is forgotten rather than dropped, because
+            // dropping it could panic once more.
+            let logged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracing::error!(
+                    callback,
+                    panic = panic_message(payload.as_ref()),
+                    "a native callback panicked; its event was dropped"
+                );
+            }));
+            let dropped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            for second in [logged.err(), dropped.err()].into_iter().flatten() {
+                std::mem::forget(second);
+            }
             fallback
         }
     }
@@ -65,11 +75,19 @@ pub(crate) unsafe fn dl_error(no_detail: &str) -> String {
 /// `name` is one C string, NUL included (`b"mpv_create\0"`). That is
 /// checked rather than trusted: handed to `dlsym` without its NUL, it would
 /// be read past the end of the slice. A name that is not one C string is a
-/// mistake in this program, and resolves nothing.
+/// mistake in this program, and resolves nothing. Neither does a null
+/// `handle`: glibc reads it as `RTLD_DEFAULT` and would answer with whichever
+/// already-loaded library happens to export the name.
 ///
 /// # Safety
-/// `handle` must be a live `dlopen` handle and `T` the symbol's real
-/// signature; calling a mistyped one is undefined behaviour.
+/// `handle` must be a live `dlopen` handle, and `T` must be a bare
+/// `extern "C"` function pointer type (`unsafe extern "C" fn(..) -> ..`)
+/// with the symbol's real signature. Nothing else is acceptable even when
+/// it is pointer-sized: the address `dlsym` returns is written into `T` as
+/// it stands, which a reference, `NonNull`, integer or data pointer type
+/// does not describe, and calling a mistyped function pointer is undefined
+/// behaviour. Turning `dlsym`'s data pointer into a function pointer is
+/// itself guaranteed by POSIX, not by C or Rust; Linux is what this runs on.
 pub(crate) unsafe fn symbol<T: Copy>(
     handle: *mut std::ffi::c_void,
     name: &[u8],
@@ -88,11 +106,25 @@ pub(crate) unsafe fn symbol<T: Copy>(
             String::from_utf8_lossy(name)
         ));
     };
+    if handle.is_null() {
+        return Err(format!(
+            "{} was looked up without a library",
+            name.to_string_lossy()
+        ));
+    }
+    // SAFETY: `handle` is a live `dlopen` handle (the caller's contract;
+    // null was refused above) and `name` a NUL-terminated string that lives
+    // across the call. `dlerror`'s state is per thread, so clearing it,
+    // calling `dlsym` and reading the error back on this one thread, with no
+    // other `dl*` call in between, reads this lookup's error and no other;
+    // `dl_error` copies the text out before anything could replace it.
     libc::dlerror();
     let pointer = libc::dlsym(handle, name.as_ptr());
     if pointer.is_null() {
         return Err(dl_error(no_detail));
     }
+    // SAFETY: the sizes agree (asserted above), the address is non-null, and
+    // `T` is the symbol's function pointer type (the caller's contract).
     Ok(std::mem::transmute_copy(&pointer))
 }
 
@@ -136,11 +168,50 @@ mod tests {
         assert_eq!(answer, 0);
     }
 
+    /// A subscriber that panics while logging the first panic must not let
+    /// that second panic unwind out of the guard either.
+    #[test]
+    fn a_panic_while_logging_stays_inside_the_guard() {
+        struct Failing;
+        impl tracing::Subscriber for Failing {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                panic!("the subscriber failed");
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let answer = tracing::subscriber::with_default(Failing, || {
+            guard("test", 0, || -> i32 { panic!("malformed event") })
+        });
+        assert_eq!(answer, 0);
+    }
+
     /// A name without its NUL would send `dlsym` past the end of the slice;
-    /// it is refused before `dlsym` is reached.
+    /// it is refused before anything else is looked at. The null handle is
+    /// refused too, so neither order of the two checks reaches `dlsym`; the
+    /// message says which one answered.
     #[test]
     fn a_symbol_name_without_its_nul_is_refused() {
         let result = unsafe { symbol::<extern "C" fn()>(std::ptr::null_mut(), b"dlsym", "") };
-        assert!(result.is_err());
+        assert_eq!(result.err().as_deref(), Some("dlsym is not a C string"));
+    }
+
+    /// A null handle is `RTLD_DEFAULT` to glibc, which would resolve the name
+    /// in whatever is already loaded; it is refused instead.
+    #[test]
+    fn a_symbol_without_a_library_is_refused() {
+        let result = unsafe { symbol::<extern "C" fn()>(std::ptr::null_mut(), b"dlsym\0", "") };
+        assert_eq!(
+            result.err().as_deref(),
+            Some("dlsym was looked up without a library")
+        );
     }
 }

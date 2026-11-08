@@ -32,7 +32,7 @@ pub(crate) fn chord_of(
     {
         Some(event) => event
             .match_()
-            .and_then(|(key, state)| chord_from(key, state)),
+            .and_then(|(matched_key, matched_state)| chord_from(matched_key, matched_state)),
         None => chord_from(key, state),
     }
 }
@@ -41,6 +41,11 @@ pub(crate) fn chord_of(
 /// event would see them. The values are taken as they stand: a caller that
 /// has a key event goes through [`chord_of`], which has GDK drop the
 /// modifiers the layout consumed first.
+///
+/// The key's name goes to [`Chord::new`] as GDK spells it ("A", "KP_1",
+/// "KP_Enter"). Folding a letter to one case and a keypad key onto the key it
+/// duplicates is `Chord::new`'s work, not this function's — the tests below
+/// hold this crate to that contract.
 pub(crate) fn chord_from(key: gdk::Key, state: gdk::ModifierType) -> Option<Chord> {
     let window_manager = gdk::ModifierType::SUPER_MASK
         | gdk::ModifierType::HYPER_MASK
@@ -109,6 +114,26 @@ mod tests {
         let copy = chord_from(gdk::Key::c, gdk::ModifierType::CONTROL_MASK).expect("chord");
         assert!(!keymap.matches(Command::ReturnToCall, &copy));
         assert!(keymap.matches(Command::CopyText, &copy));
+    }
+
+    /// A handler run with no key event in progress — as here, outside any
+    /// dispatch — reads the values it was handed. (The other branch, a real
+    /// key event, cannot be built in a test without injecting input.)
+    #[test]
+    #[ignore = "requires a display"]
+    fn without_a_key_event_the_handed_values_are_the_chord() {
+        crate::process_globals::with_gtk(|| {
+            let controller = gtk::EventControllerKey::new();
+            assert!(controller.current_event().is_none());
+            let chord = chord_of(&controller, gdk::Key::A, control_shift()).expect("chord");
+            assert_eq!(
+                chord,
+                chord_from(gdk::Key::a, control_shift()).expect("chord")
+            );
+            assert!(Keymap::default().matches(Command::Attach, &chord));
+            let state = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK;
+            assert_eq!(chord_of(&controller, gdk::Key::k, state), None);
+        });
     }
 
     /// The window manager owns Super; a chord held with it is nobody's here.

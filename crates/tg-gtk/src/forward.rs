@@ -141,6 +141,22 @@ pub fn present(
     entry.add_controller(entry_keys);
 
     focus::wire_escape(&window);
+    // Every way out — Escape, a chosen chat, the window manager — ends the
+    // search with the window: the pending debounce is removed, and whatever
+    // search is in flight goes stale instead of filling a list nobody sees.
+    window.connect_close_request(clone!(
+        #[weak]
+        picker,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_| {
+            picker.generation.set(picker.generation.get() + 1);
+            if let Some(pending) = picker.timer.borrow_mut().take() {
+                pending.remove();
+            }
+            glib::Propagation::Proceed
+        }
+    ));
 
     list.connect_row_activated(clone!(
         #[weak]
@@ -170,13 +186,16 @@ pub fn present(
             // The session, not the picker: the picker goes with the window
             // closed on the next line, and the request outlives both.
             let session = Arc::clone(&picker.session);
+            // Captions travel with the messages: the only option this picker
+            // offers is "without quoting" (`send_copy`).
+            let remove_caption = false;
             window.close();
             glib::spawn_future_local(clone!(
                 #[strong]
                 announcer,
                 async move {
                     match session
-                        .forward_messages(chat_id, from_chat_id, ids, send_copy, false)
+                        .forward_messages(chat_id, from_chat_id, ids, send_copy, remove_caption)
                         .await
                     {
                         Ok(sent) if sent == count => {
@@ -244,18 +263,12 @@ fn render_recent(picker: &Rc<Picker>) {
         .session
         .store
         .with_chat_list(ChatListKey::Main, |index| index.range(0, RECENT));
-    let chats: Vec<tg_core::types::Chat> = ids
+    let rows: Vec<SearchRow> = ids
         .into_iter()
         .filter_map(|id| picker.session.store.chat(id))
+        .map(SearchRow::Chat)
         .collect();
-    render(
-        picker,
-        &chats
-            .iter()
-            .cloned()
-            .map(SearchRow::Chat)
-            .collect::<Vec<_>>(),
-    );
+    render(picker, &rows);
 }
 
 /// `generation` is the edit this query was typed in.
@@ -284,7 +297,9 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
     while let Some(child) = picker.list.first_child() {
         picker.list.remove(&child);
     }
-    picker.rows.borrow_mut().clear();
+    // One entry per row appended below, in the same order: row activation
+    // reads this by `ListBoxRow::index()`.
+    let mut ids = Vec::with_capacity(rows.len());
 
     for row in rows {
         match row {
@@ -302,7 +317,7 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                     .build();
                 widget_row.update_property(&[gtk::accessible::Property::Label(&section.title())]);
                 picker.list.append(&widget_row);
-                picker.rows.borrow_mut().push(None);
+                ids.push(None);
             }
             SearchRow::Chat(chat) => {
                 let facts = crate::chat_list::peer_facts(&picker.session, chat);
@@ -321,10 +336,11 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                 // One accessible node per row, like every other list here.
                 widget_row.update_property(&[gtk::accessible::Property::Label(&title)]);
                 picker.list.append(&widget_row);
-                picker.rows.borrow_mut().push(Some(chat.id));
+                ids.push(Some(chat.id));
             }
         }
     }
+    picker.rows.replace(ids);
 }
 
 #[cfg(test)]

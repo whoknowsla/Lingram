@@ -10,7 +10,7 @@
 //! exists to put emoji into a message, so that is where the user is going
 //! next whichever way they opened it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -38,6 +38,9 @@ pub struct Picker {
     insert: Insert,
     set_open: SetOpen,
     message_box: MessageBox,
+    /// The anchor's `clicked` handler, disconnected when the picker goes, so
+    /// the button is not left holding a handler that can only do nothing.
+    clicked: RefCell<Option<glib::SignalHandlerId>>,
 }
 
 impl Picker {
@@ -114,6 +117,7 @@ impl Picker {
             insert: Rc::new(insert),
             set_open: Rc::new(set_open),
             message_box: Rc::new(message_box),
+            clicked: RefCell::new(None),
         });
         picker.rebuild(false);
 
@@ -182,11 +186,12 @@ impl Picker {
             picker,
             move |_| (picker.set_open)(false)
         ));
-        anchor.connect_clicked(clone!(
+        let clicked = anchor.connect_clicked(clone!(
             #[weak]
             picker,
             move |_| picker.present()
         ));
+        picker.clicked.replace(Some(clicked));
 
         focus::make_single_tab_stop(
             &picker.list,
@@ -314,9 +319,14 @@ impl Drop for Picker {
     /// The popover was parented with `set_parent`, which nothing undoes by
     /// itself: left attached, the anchor is finalized with a child still on it
     /// (a GTK warning, and the popover leaks with it), or outlives the picker
-    /// with a popover whose handlers all point at nothing. The picker holds
-    /// the anchor, so this always runs while the anchor is still alive.
+    /// with a popover whose handlers all point at nothing. The same goes for
+    /// the anchor's `clicked` handler, which would stay connected doing
+    /// nothing. The picker holds the anchor, so this always runs while the
+    /// anchor is still alive.
     fn drop(&mut self) {
+        if let Some(clicked) = self.clicked.get_mut().take() {
+            self.anchor.disconnect(clicked);
+        }
         self.popover.unparent();
     }
 }

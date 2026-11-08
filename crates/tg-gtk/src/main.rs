@@ -95,9 +95,14 @@ fn main() -> glib::ExitCode {
         }
     };
     // Owner-only: this directory holds every account's message database and
-    // the registry naming who is signed in, phone numbers included.
-    if let Err(e) = tg_core::private_files::create_dir_all(&base) {
-        eprintln!("lingram: cannot create {}: {e}", base.display());
+    // the registry naming who is signed in, phone numbers included. Created
+    // `0700`, and narrowed to that when an older version or a restore left it
+    // wider; one another user owns is refused rather than written into.
+    if let Err(e) = tg_core::private_files::ensure_private_dir(&base) {
+        eprintln!(
+            "lingram: cannot keep the data directory {} private: {e}",
+            base.display()
+        );
         return glib::ExitCode::FAILURE;
     }
     choose_language(AppSettings::load(&base).language.as_deref());
@@ -123,12 +128,11 @@ fn main() -> glib::ExitCode {
     // Accounts are discovered from disk here, but their TDLib clients are
     // only created once the GTK main context is running: each session installs
     // a `spawn_future_local` watcher.
-    let base_for_prefs = base.clone();
+    let prefs_dir = base.clone();
     let accounts = accounts::AccountManager::new(credentials, base);
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     let shutdown_accounts = Rc::clone(&accounts);
-    let prefs_dir = base_for_prefs;
     // Filled on the first activation, for shutdown to write down a preference
     // that is still waiting to be saved (`Prefs::record`).
     let loaded_prefs: Rc<std::cell::RefCell<Option<prefs::Prefs>>> = Rc::default();
