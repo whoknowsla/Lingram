@@ -24,8 +24,8 @@ calls-connecting = Bağlanıyor
 calls-ending = Arama bitiriliyor
 calls-canceling = Arama iptal ediliyor
 calls-failed = Arama başarısız oldu
-# $message Telegram'ın hataya dair kendi açıklamasıdır.
-calls-failed-detail = Arama başarısız oldu: { $message }
+# $error Telegram'ın hataya dair kendi açıklamasıdır.
+calls-failed-detail = Arama başarısız oldu: { $error }
 calls-state-unsupported = Bu arama durumu desteklenmiyor
 # $error medya motorunun hataya dair açıklamasıdır.
 calls-media-start-failed = Aramanın ses ve görüntüsü başlatılamadı: { $error }
@@ -60,17 +60,25 @@ calls-decline = Reddet
 # Reddet düğmesinin ekran okuyucunun okuduğu tam adı.
 calls-decline-call = Aramayı reddet
 calls-end = Aramayı bitir
-# Mikrofon açıkken mikrofon düğmesinde görünen yazı.
-calls-mute = Mikrofonu kapat
-# Mikrofon kapalıyken mikrofon düğmesinde görünen yazı.
-calls-unmute = Mikrofonu aç
+# Mikrofon açıkken mikrofon düğmesinde görünen kısa yazı.
+calls-mute = Sessize al
+# Mikrofon kapalıyken mikrofon düğmesinde görünen kısa yazı.
+calls-unmute = Sesi aç
+# Mikrofon açıkken mikrofon düğmesinin ekran okuyucunun okuduğu tam adı.
 calls-mute-microphone = Mikrofonu kapat
+# Mikrofon kapalıyken aynı ad.
 calls-unmute-microphone = Mikrofonu aç
+# Mikrofon gerçekten kapatıldığında söylenir.
 calls-microphone-muted = Mikrofon kapatıldı
+# Mikrofon gerçekten açıldığında söylenir.
 calls-microphone-unmuted = Mikrofon açıldı
+# Kamera açıkken kamera düğmesinin hem görünen yazısı hem adı.
 calls-camera-turn-off = Kamerayı kapat
+# Kamera kapalıyken kamera düğmesinin hem görünen yazısı hem adı.
 calls-camera-turn-on = Kamerayı aç
+# Kamera gerçekten açıldığında söylenir.
 calls-camera-on = Kamera açıldı
+# Kamera gerçekten kapatıldığında söylenir.
 calls-camera-off = Kamera kapatıldı
 
 ## Aramanın şifreleme anahtarı: iki kişinin karşılaştırdığı dört emoji.
@@ -116,6 +124,7 @@ group-call-no-connection-details = Görüntülü sohbet bağlantı bilgisi gönd
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
 group-call-join-refused = Görüntülü sohbete katılım reddedildi: { $error }
 group-call-joined = Görüntülü sohbete katıldınız
+# Sunucu bu istemciyi aramadan düşürdü; istemci kendiliğinden yeniden katılıyor.
 group-call-rejoining = Görüntülü sohbetle bağlantı koptu. Yeniden katılınıyor
 group-call-connection-failed = Görüntülü sohbet bağlantısı başarısız oldu
 # $error medya motorunun hataya dair açıklamasıdır.

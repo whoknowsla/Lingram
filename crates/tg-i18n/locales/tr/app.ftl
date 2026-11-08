@@ -41,8 +41,9 @@ app-connection-updating = Güncelleniyor…
 app-connection-ready = Bağlandı
 
 ## Hesaplar
-## "Veritabanı kenara alınamadı: …" cümlesini tamamlar.
 
+# Bu ve accounts-not-closed, "Veritabanı kenara alınamadı: …" cümlesini
+# (chats-database-set-aside-failed) tamamlar.
 accounts-gone = hesap artık yok
 accounts-not-closed = TDLib kapandığını doğrulamadı
 # Aşağıdaki "Hesap eklenemedi: …" cümlesini tamamlar.
@@ -63,14 +64,16 @@ chat-list-unarchived = Sohbet arşivden çıkarıldı
 chat-list-move-failed = Sohbet taşınamadı: { $error }
 chat-list-pinned = Sohbet sabitlendi
 chat-list-unpinned = Sohbetin sabitlemesi kaldırıldı
-chat-list-pin-failed = Sohbetin sabitlemesi değiştirilemedi: { $error }
+chat-list-pin-failed = Sohbet sabitlenemedi: { $error }
+chat-list-unpin-failed = Sohbetin sabitlemesi kaldırılamadı: { $error }
 chat-list-muted = Sohbet sessize alındı
 chat-list-unmuted = Sohbetin sesi açıldı
 chat-list-mute-failed = Bildirimler değiştirilemedi: { $error }
 chat-list-marked-read = Sohbet okundu olarak işaretlendi
 chat-list-marked-unread = Sohbet okunmadı olarak işaretlendi
 chat-list-read-failed = Okunma durumu değiştirilemedi: { $error }
-chat-list-block-failed = Engelleme durumu değiştirilemedi: { $error }
+chat-list-block-failed = Engellenemedi: { $error }
+chat-list-unblock-failed = Engel kaldırılamadı: { $error }
 
 ## Sohbet listesinden gizli sohbet başlatmak
 
@@ -118,7 +121,7 @@ attach-choose = Seç
 attach-images-filter = Görseller
 attach-photo-not-chosen = Fotoğraf seçilemedi: { $error }
 attach-file-not-chosen = Dosya seçilemedi: { $error }
-attach-no-local-file = Bu konumda Lingram'ın yükleyebileceği yerel bir dosya yok
+attach-no-local-file = Bu konumda bu uygulamanın yükleyebileceği yerel bir dosya yok
 attach-send-photo = Fotoğraf gönder
 attach-send-file = Dosya gönder
 attach-send = Gönder

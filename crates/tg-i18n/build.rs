@@ -13,7 +13,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    // Read when the script runs, not baked in when it was compiled: Cargo
+    // can reuse a compiled build script after the checkout has moved.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let root = Path::new(&manifest).join("locales");
     // A directory here makes Cargo rescan everything under it, so a new
     // language or a new file is picked up without touching this script.
     println!("cargo:rerun-if-changed=locales");
@@ -31,14 +34,35 @@ fn main() {
         let mut files = Vec::new();
         for file in std::fs::read_dir(&path).expect("a language directory is readable") {
             let path = file.expect("a catalog entry is readable").path();
-            if path.extension().is_some_and(|ext| ext == "ftl") {
-                let name = utf8_file_name(&path);
-                let path = path
-                    .to_str()
-                    .unwrap_or_else(|| panic!("catalog path {path:?} is not UTF-8"))
-                    .to_owned();
-                files.push((name, path));
+            // The same rules as for a language: hidden entries (an editor's
+            // `.#home.ftl` lock, which is a dangling link, or a `.home.ftl`
+            // backup) are not catalogs, and neither is a directory. `is_file`
+            // follows a link, so a linked catalog counts.
+            let hidden = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            if hidden || !path.is_file() {
+                continue;
             }
+            let catalog = path.extension().is_some_and(|ext| ext == "ftl");
+            // A `Home.FTL` would otherwise be left out without a word, and
+            // its messages would be missing from the language.
+            assert!(
+                catalog
+                    || !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ftl")),
+                "{path:?}: a catalog's extension is `.ftl`, in lower case"
+            );
+            if !catalog {
+                continue;
+            }
+            let name = utf8_file_name(&path);
+            let path = path
+                .to_str()
+                .unwrap_or_else(|| panic!("catalog path {path:?} is not UTF-8"))
+                .to_owned();
+            files.push((name, path));
         }
         // A directory without catalogs would be offered in Settings as a
         // language and then show nothing but English.
@@ -65,7 +89,8 @@ fn main() {
     }
     out.push_str("];\n");
 
-    let target = Path::new(&std::env::var("OUT_DIR").unwrap()).join("locales.rs");
+    let out_dir = std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
+    let target = Path::new(&out_dir).join("locales.rs");
     std::fs::write(target, out).expect("OUT_DIR is writable");
 }
 

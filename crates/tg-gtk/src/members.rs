@@ -732,11 +732,11 @@ mod tests {
             );
             assert_eq!(
                 list_summary(MemberFilter::Banned, true, 3, 3, false),
-                "3 çıkarılan kişi"
+                "Çıkarılan 3 kişi"
             );
             assert_eq!(
                 list_summary(MemberFilter::Restricted, false, 2, 9, true),
-                "2 kısıtlanan kişi. Liste daha fazlasını gösteremiyor"
+                "Kısıtlanan 2 kişi. Liste daha fazlasını gösteremiyor"
             );
         });
     }

@@ -19,7 +19,8 @@ chat-create-members-chosen = { $count ->
 }
 chat-create-members-help = Opens the list of people you have talked with and your contacts. A group can also be created with nobody in it.
 chat-create-creating = Creating…
-# A person whose name is unknown; { $id } is their numeric Telegram id.
+# A person whose name is unknown; { $id } is their numeric Telegram id,
+# passed as text so that its digits arrive exactly as Telegram gave them.
 chat-create-user-fallback = User { $id }
 chat-create-description-failed = The description could not be set: { $error }
 chat-create-failed = The chat could not be created: { $error }
@@ -78,12 +79,9 @@ chat-edit-partial = { $count ->
     [one] { $count } change was saved, but the rest could not be: { $error }
    *[other] { $count } changes were saved, but the rest could not be: { $error }
 }
-# The same, when the chat's settings could not be read again afterwards.
-chat-edit-partial-stale = { $count ->
-    [0] Nothing was saved: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
-    [one] { $count } change was saved, but the rest could not be: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
-   *[other] { $count } changes were saved, but the rest could not be: { $error }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
-}
+# The same, when the chat's settings could not be read again afterwards. It
+# includes chat-edit-partial, which is given the same $count and $error.
+chat-edit-partial-stale = { chat-edit-partial }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
 chat-edit-invite-failed = The invite link could not be created: { $error }
 chat-edit-no-invite = This chat has no invite link
 chat-edit-invite-copied = Invite link copied
@@ -99,7 +97,7 @@ event-log-heading = Recent actions in { $chat }
 event-log-intro = What administrators have done here in the last 48 hours. Only administrators can see this, and it cannot be edited.
 event-log-search-placeholder = Search the log
 event-log-filters-button = Filters…
-event-log-list-help = Up and Down read each action, newest first. The Menu key or Shift F10 offers what can be done about one. A final Load more row fetches older actions.
+event-log-list-help = Up and Down read each action, newest first. The Menu key or Shift F10 offers what can be done about one. A final Load older actions row fetches earlier ones.
 event-log-load-failed = Recent actions could not be loaded
 event-log-load-failed-detail = Recent actions could not be loaded: { $error }
 event-log-load-older = Load older actions
@@ -129,7 +127,8 @@ event-log-filter-admins = Administrators
 event-log-filter-admins-help = Space includes or excludes one. With nobody ticked, everyone is shown.
 event-log-filter-clear = Show everything
 event-log-filter-apply = Apply
-# An administrator whose name is unknown; { $id } is their numeric Telegram id.
+# An administrator whose name is unknown; { $id } is their numeric Telegram
+# id, passed as text so that its digits arrive exactly as Telegram gave them.
 event-log-user-fallback = User { $id }
 # The chat's owner in the list of administrators to filter by.
 event-log-filter-owner = { $name }, owner
@@ -230,5 +229,6 @@ members-nothing-to-do = Nothing can be done about { $name } from here
 # The name of the menu of things to do about one member.
 members-menu-title = Actions for { $name }
 members-open-chat-failed = The chat with { $name } could not be opened: { $error }
-# A person whose name is unknown; { $id } is their numeric Telegram id.
+# A person whose name is unknown; { $id } is their numeric Telegram id,
+# passed as text so that its digits arrive exactly as Telegram gave them.
 members-user-fallback = User { $id }

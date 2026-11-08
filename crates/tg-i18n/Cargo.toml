@@ -3,6 +3,10 @@ name = "tg-i18n"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+# Internal to Lingram: the wording of this one application, which nothing
+# outside the workspace depends on.
+publish = false
 
 [dependencies]
 # Project Fluent: plural and selector rules belong to each language's file,

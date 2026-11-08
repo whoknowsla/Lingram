@@ -4,6 +4,7 @@
 
 ## The navigation menu
 
+# The menu item that shows the main list of chats.
 app-menu-chats = Chats
 app-menu-archived-chats = Archived Chats
 app-menu-saved-messages = Saved Messages
@@ -19,6 +20,9 @@ app-navigation-menu-description = Opens navigation options such as Saved Message
 
 ## Tabs, pages and windows
 
+# The tab that holds the chat list and the open chat. It, app-menu-chats and
+# app-sidebar all read "Chats" in English but name three different things,
+# so each is its own message and may be worded differently.
 app-tab-chats = Chats
 app-tab-settings = Settings
 # The title of the side panel that holds the chat list.
@@ -36,7 +40,8 @@ app-cancel-new-account = Cancel adding this account
 
 app-opening-saved-messages = Opening Saved Messages
 app-saved-messages-failed = Saved Messages could not be opened: { $error }
-# Said when focus lands on the chat list.
+# Said when the window moves focus to the chat list by itself, as at
+# start-up; the list's own name is chat-list-label.
 app-chat-list = Chat list
 app-search-cleared = Search cleared
 app-split-view-on = Split view on: conversations open in their own window
@@ -51,8 +56,9 @@ app-connection-updating = Updating…
 app-connection-ready = Connected
 
 ## Accounts
-## These complete "The database could not be set aside: …".
 
+# This and accounts-not-closed complete "The database could not be set
+# aside: …" (chats-database-set-aside-failed).
 accounts-gone = the account no longer exists
 accounts-not-closed = TDLib did not confirm it closed
 # Completes "The account could not be added: …" below.
@@ -62,6 +68,8 @@ accounts-not-added = The account could not be added: { $reason }. Nothing was ch
 
 ## The chat list
 
+# The chat list's name, also said when the list has been switched to and
+# filled; app-chat-list is said when the window focuses it by itself.
 chat-list-label = Chat list
 chat-list-archived-label = Archived chats
 # The list's description: the keys that work in it.
@@ -76,14 +84,16 @@ chat-list-unarchived = Chat unarchived
 chat-list-move-failed = Could not move the chat: { $error }
 chat-list-pinned = Chat pinned
 chat-list-unpinned = Chat unpinned
-chat-list-pin-failed = Could not change the chat pin: { $error }
+chat-list-pin-failed = Could not pin the chat: { $error }
+chat-list-unpin-failed = Could not unpin the chat: { $error }
 chat-list-muted = Chat muted
 chat-list-unmuted = Chat unmuted
 chat-list-mute-failed = Could not change notifications: { $error }
 chat-list-marked-read = Chat marked as read
 chat-list-marked-unread = Chat marked as unread
 chat-list-read-failed = Could not change the read state: { $error }
-chat-list-block-failed = Could not change the block: { $error }
+chat-list-block-failed = Could not block: { $error }
+chat-list-unblock-failed = Could not unblock: { $error }
 
 ## Starting a secret chat from the chat list
 

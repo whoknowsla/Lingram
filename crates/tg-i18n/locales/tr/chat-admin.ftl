@@ -72,10 +72,7 @@ chat-edit-partial = { $count ->
     [0] Hiçbir değişiklik kaydedilemedi: { $error }
    *[other] { $count } değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: { $error }
 }
-chat-edit-partial-stale = { $count ->
-    [0] Hiçbir değişiklik kaydedilemedi: { $error }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
-   *[other] { $count } değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: { $error }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
-}
+chat-edit-partial-stale = { chat-edit-partial }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
 chat-edit-invite-failed = Davet bağlantısı oluşturulamadı: { $error }
 chat-edit-no-invite = Bu sohbetin davet bağlantısı yok
 chat-edit-invite-copied = Davet bağlantısı kopyalandı
@@ -90,7 +87,7 @@ event-log-heading = { $chat } sohbetindeki son işlemler
 event-log-intro = Yöneticilerin son 48 saatte burada yaptıkları. Bunu yalnızca yöneticiler görebilir ve kayıt düzenlenemez.
 event-log-search-placeholder = Kayıtta ara
 event-log-filters-button = Filtreler…
-event-log-list-help = Yukarı ve Aşağı oklar işlemleri en yeniden başlayarak okur. Menü tuşu ya da Shift F10, bir işlemle ilgili yapılabilecekleri sunar. Sondaki satır daha eski işlemleri yükler.
+event-log-list-help = Yukarı ve Aşağı oklar işlemleri en yeniden başlayarak okur. Menü tuşu ya da Shift F10, bir işlemle ilgili yapılabilecekleri sunar. Sondaki Daha eski işlemleri yükle satırı, daha önceki işlemleri getirir.
 event-log-load-failed = Son işlemler yüklenemedi
 event-log-load-failed-detail = Son işlemler yüklenemedi: { $error }
 event-log-load-older = Daha eski işlemleri yükle
@@ -137,7 +134,7 @@ event-log-kind-subscriptions = Abonelikler
 
 member-edit-rights-read-failed = { $name } adlı kişinin yetkileri okunamadı: { $error }
 member-edit-admin-title = Yönetici yetkileri
-member-edit-promote-title = Yönetici yap
+member-edit-promote-title = Yöneticiliğe yükselt
 member-edit-basic-group-note = Süper grup olmayan bir grupta yöneticiler tüm yetkilere zaten sahiptir; bu yüzden burada seçilecek bir şey yok.
 member-edit-right-moot = Bu sohbetteki her üye bunu zaten yapabiliyor
 member-edit-right-not-held = Bu hesapta bu yetki olmadığı için başkasına verilemez
@@ -187,11 +184,11 @@ members-summary-administrators = { $count ->
 }
 members-summary-restricted = { $count ->
     [0] Kısıtlanan kimse yok
-   *[other] { $count } kısıtlanan kişi
+   *[other] Kısıtlanan { $count } kişi
 }
 members-summary-removed = { $count ->
     [0] Çıkarılan kimse yok
-   *[other] { $count } çıkarılan kişi
+   *[other] Çıkarılan { $count } kişi
 }
 members-list-truncated = { $summary }. Liste daha fazlasını gösteremiyor
 members-row-titled = unvan: { $tag }

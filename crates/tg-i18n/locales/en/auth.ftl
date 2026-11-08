@@ -20,6 +20,10 @@ auth-qr-image-description = Scan this code from Settings, Devices, Link Desktop 
 auth-qr-link = QR sign-in link, read only
 auth-qr-heading = Scan this QR code with Telegram on your phone
 auth-qr-copy = Copy sign-in link
+# The Copy sign-in link button's description. It repeats the instruction the
+# QR code itself carries (auth-qr-image-description), so someone who reaches
+# the button first hears it too; it names the same menu items of the Telegram
+# app on the phone.
 auth-qr-copy-description = Scan the QR code from Settings, Devices, Link Desktop Device in Telegram on your phone
 auth-qr-copied = Sign-in link copied
 auth-qr-not-drawn = The QR code could not be drawn. Copy the sign-in link instead.
@@ -103,6 +107,8 @@ payment-stars-cost = { $count ->
     [one] Cost: { $count } Telegram Star.
    *[other] Cost: { $count } Telegram Stars.
 }
+# The button that pays; $count is the same number of Telegram Stars, passed as
+# a number so the variants can choose by it.
 payment-stars-pay = { $count ->
     [one] Pay { $count } Star
    *[other] Pay { $count } Stars
@@ -117,6 +123,7 @@ payment-provider-task-stopped = The payment provider task stopped unexpectedly
 # One line of the price list: $label is the seller's name for the part,
 # $amount its price.
 payment-price-part = { $label }: { $amount }
+# The last line of the price list; $amount is the total with its currency.
 payment-total = Total: { $amount }
 
 ## Payment: the terms
@@ -137,7 +144,9 @@ payment-order-name = Name
 payment-order-phone = Phone number
 payment-order-email = Email address
 payment-order-country = Shipping country code
-payment-order-state = Shipping state or region
+# Not every address has one, so this field may be left empty; if the address
+# needs one, checking the order information says so.
+payment-order-state = Shipping state or region (if any)
 payment-order-city = Shipping city
 payment-order-street1 = Shipping address line 1
 payment-order-street2 = Shipping address line 2 (optional)
@@ -189,6 +198,7 @@ payment-review-pay-unknown-seller = Pay { $amount } to the seller for { $product
 payment-review-provider = Payment is processed by { $provider }.
 payment-review-provider-unknown = Payment is processed by the payment provider.
 payment-review-trust = Only continue if you trust the seller.
+# The review's confirm button; $amount is the total with its currency.
 payment-pay-amount = Pay { $amount }
 payment-submitting = Submitting payment
 # $error is the reason Telegram gave for refusing the payment, as it gave it.

@@ -52,7 +52,16 @@ fn a_partial_save_counts_what_was_saved() {
     );
     assert!(t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT")
         .starts_with("Nothing was saved: TIMEOUT. The chat's current settings"));
+    // The stale form includes the partial one, which reads the same count.
+    assert_eq!(
+        t!("chat-edit-partial-stale", count = 1, error = "TIMEOUT"),
+        "1 change was saved, but the rest could not be: TIMEOUT. The chat's current settings \
+         could not be re-read either, so close this window and open it again before retrying"
+    );
     with_language("tr", || {
+        assert!(t!("chat-edit-partial-stale", count = 2, error = "TIMEOUT").starts_with(
+            "2 değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: TIMEOUT. Sohbetin güncel"
+        ));
         assert_eq!(
             t!("chat-edit-partial", count = 0, error = "TIMEOUT"),
             "Hiçbir değişiklik kaydedilemedi: TIMEOUT"

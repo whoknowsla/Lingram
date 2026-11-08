@@ -711,7 +711,7 @@ impl Coordinator {
                 let message = if message.is_empty() {
                     t!("calls-failed")
                 } else {
-                    t!("calls-failed-detail", message = message.as_str())
+                    t!("calls-failed-detail", error = message.as_str())
                 };
                 self.fail(&message);
             }
@@ -2254,7 +2254,7 @@ mod tests {
                 "Mikrofon: Sistem varsayılanı"
             );
             assert_eq!(
-                t!("calls-failed-detail", message = "USER_BUSY"),
+                t!("calls-failed-detail", error = "USER_BUSY"),
                 "Arama başarısız oldu: USER_BUSY"
             );
         });

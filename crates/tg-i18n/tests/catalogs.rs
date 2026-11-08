@@ -13,7 +13,7 @@ use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use fluent_syntax::ast;
 
 /// Messages read by `tg-i18n` itself rather than through `t!`.
-const INTERNAL: [&str; 2] = ["language-name", "number-decimal-separator"];
+const INTERNAL: &[&str] = &["language-name", "number-decimal-separator"];
 
 /// One language: message identifier → the variables it reads, including
 /// those of the messages it refers to.
@@ -148,7 +148,9 @@ fn walk_arguments(arguments: &ast::CallArguments<&str>, found: &mut Parsed) {
 /// English, which every other language is checked against. `sources()`
 /// lists it first; this says so rather than trusting it.
 fn english<'a>(catalogs: &'a [(&'static str, Messages)]) -> &'a Messages {
-    let (code, english) = &catalogs[0];
+    let Some((code, english)) = catalogs.first() else {
+        panic!("there is no catalog at all; the first must be English");
+    };
     assert_eq!(*code, "en", "the first catalog must be English");
     english
 }
@@ -193,6 +195,16 @@ fn every_message_formats_cleanly_in_every_language() {
                 .unwrap_or_else(|errors| panic!("{code}/{name}: {errors:?}"));
         }
         for (id, variables) in messages {
+            let value = bundle
+                .get_message(id)
+                .and_then(|message| message.value())
+                .unwrap_or_else(|| panic!("{code}: the bundle has no value for {id}"));
+            // The samples select only some variants: `[0]`, `[today]` and the
+            // like would never be formatted. Each variant is formatted on its
+            // own as well, so a mistake inside one cannot hide behind the
+            // selector.
+            let mut patterns = vec![value];
+            collect_variants(value, &mut patterns);
             // Numbers reach the plural selectors; text reaches the rest.
             for sample in [
                 FluentValue::from(1),
@@ -203,13 +215,45 @@ fn every_message_formats_cleanly_in_every_language() {
                 for variable in variables {
                     args.set(variable.clone(), sample.clone());
                 }
-                let pattern = bundle.get_message(id).unwrap().value().unwrap();
-                let mut errors = Vec::new();
-                let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
-                assert!(errors.is_empty(), "{code}: {id}: {errors:?}");
-                assert!(!text.trim().is_empty(), "{code}: {id} formats to nothing");
+                for pattern in &patterns {
+                    let mut errors = Vec::new();
+                    let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
+                    assert!(errors.is_empty(), "{code}: {id}: {errors:?}");
+                    assert!(!text.trim().is_empty(), "{code}: {id} formats to nothing");
+                }
             }
         }
+    }
+}
+
+/// The value of every variant of every selector in `pattern`, those nested
+/// inside other variants included.
+fn collect_variants<'a>(
+    pattern: &'a ast::Pattern<&'a str>,
+    found: &mut Vec<&'a ast::Pattern<&'a str>>,
+) {
+    for element in &pattern.elements {
+        if let ast::PatternElement::Placeable { expression } = element {
+            collect_expression_variants(expression, found);
+        }
+    }
+}
+
+fn collect_expression_variants<'a>(
+    expression: &'a ast::Expression<&'a str>,
+    found: &mut Vec<&'a ast::Pattern<&'a str>>,
+) {
+    match expression {
+        ast::Expression::Select { variants, .. } => {
+            for variant in variants {
+                found.push(&variant.value);
+                collect_variants(&variant.value, found);
+            }
+        }
+        ast::Expression::Inline(ast::InlineExpression::Placeable { expression }) => {
+            collect_expression_variants(expression, found)
+        }
+        ast::Expression::Inline(_) => {}
     }
 }
 
@@ -334,7 +378,14 @@ fn mask(text: &str) -> Vec<u8> {
             // An ordinary or byte string: `b` is left as it is.
             let mut j = i + 1;
             while j < source.len() && source[j] != b'"' {
-                j += if source[j] == b'\\' { 2 } else { 1 };
+                // An escape covers the whole character after the backslash.
+                // Rust escapes only ASCII ones, but a file that is not valid
+                // Rust must not have a character cut in two by the mask.
+                j += if source[j] == b'\\' {
+                    1 + text[j + 1..].chars().next().map_or(0, char::len_utf8)
+                } else {
+                    1
+                };
             }
             blank(&mut out, i + 1..j.min(source.len()));
             i = j + 1;
@@ -369,10 +420,15 @@ fn mask(text: &str) -> Vec<u8> {
 /// or strings.
 fn calls_in(path: &Path, text: &str) -> Vec<Call> {
     let masked = mask(text);
-    let code = String::from_utf8(masked).expect("masking keeps the text UTF-8");
+    let code = String::from_utf8(masked)
+        .unwrap_or_else(|error| panic!("{}: masking cut a character: {error}", path.display()));
     let bytes = code.as_bytes();
     let mut calls = Vec::new();
     let mut from = 0;
+    // The line `counted` is on, counted once rather than from the top of the
+    // file for every call.
+    let mut line = 1;
+    let mut counted = 0;
     while let Some(offset) = code[from..].find("t!(") {
         let start = from + offset;
         from = start + 3;
@@ -382,23 +438,40 @@ fn calls_in(path: &Path, text: &str) -> Vec<Call> {
                 continue;
             }
         }
-        let line = code[..start].matches('\n').count() + 1;
+        line += code[counted..start].matches('\n').count();
+        counted = start;
         let at = format!("{}:{line}", path.display());
         let after = start + 3;
         let open = after + (code[after..].len() - code[after..].trim_start().len());
-        match bytes.get(open) {
-            Some(b'"') => {}
+        // `t!` takes `$id:literal`, so the identifier is a string, ordinary
+        // or raw (`r"…"`, `r#"…"#`). Anything else cannot be read here, and
+        // a call this test cannot read is a call it cannot check.
+        let hashes = match bytes.get(open) {
+            Some(b'"') => None,
+            Some(b'r') => Some(bytes[open + 1..].iter().take_while(|&&b| b == b'#').count()),
             // A macro passing on its own `$id`: the calls to that macro
             // carry the literals.
             Some(b'$') => continue,
-            _ => panic!("{at}: t! takes a literal identifier"),
-        }
+            _ => panic!("{at}: the identifier given to t! is not a string literal"),
+        };
+        let quote = hashes.map_or(open, |hashes| open + 1 + hashes);
+        assert_eq!(
+            bytes.get(quote),
+            Some(&b'"'),
+            "{at}: the identifier given to t! is not a string literal"
+        );
+        // A raw string closes with as many hashes as opened it.
+        let closing = format!("\"{}", "#".repeat(hashes.unwrap_or(0)));
         // The mask keeps the quotes and blanks what is between them, so the
         // closing quote is found in the mask and the identifier read from
         // the original text.
-        let close = open + 1 + code[open + 1..].find('"').unwrap();
-        let id = text[open + 1..close].to_owned();
-        let args = arguments(&code[close + 1..]);
+        let close = quote
+            + 1
+            + code[quote + 1..]
+                .find(&closing)
+                .unwrap_or_else(|| panic!("{at}: the identifier's string never closes"));
+        let id = text[quote + 1..close].to_owned();
+        let args = arguments(&code[close + closing.len()..]);
         calls.push(Call { at, id, args });
     }
     calls
@@ -567,6 +640,36 @@ fn f<'a>(x: &'a str) -> String { t!("four", name = x) }
             ("two", vec!["next", "open", "quote", "sep"], "x.rs:7"),
             ("three", vec!["count", "text"], "x.rs:8"),
             ("four", vec!["name"], "x.rs:10"),
+        ]
+    );
+}
+
+/// `t!` takes any string literal, raw ones too; and a stray escape of a
+/// character that is not ASCII, which no valid Rust has but a file under
+/// `src` might, neither cuts the character in two nor hides the next call.
+#[test]
+fn the_scanner_reads_raw_identifiers_and_survives_odd_escapes() {
+    let text = r####"let a = t!(r"raw", count = n);
+let b = t!(r#"hashed"#);
+let s = "\ş"; let c = t!("after", name = s);
+"####;
+    let calls = calls_in(Path::new("x.rs"), text);
+    let found: Vec<(&str, Vec<&str>, &str)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call.id.as_str(),
+                call.args.iter().map(String::as_str).collect(),
+                call.at.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("raw", vec!["count"], "x.rs:1"),
+            ("hashed", vec![], "x.rs:2"),
+            ("after", vec!["name"], "x.rs:3"),
         ]
     );
 }

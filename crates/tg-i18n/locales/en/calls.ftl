@@ -22,10 +22,10 @@ calls-incoming-voice = Incoming voice call
 calls-exchanging-keys = Exchanging encryption keys
 calls-connecting = Connecting
 calls-ending = Ending call
-calls-canceling = Canceling call
+calls-canceling = Cancelling call
 calls-failed = The call failed
-# $message is Telegram's own description of the failure.
-calls-failed-detail = The call failed: { $message }
+# $error is Telegram's own description of the failure.
+calls-failed-detail = The call failed: { $error }
 calls-state-unsupported = This call state is not supported
 # $error is the media engine's description of the failure.
 calls-media-start-failed = Call media could not start: { $error }
@@ -64,14 +64,23 @@ calls-end = End call
 calls-mute = Mute
 # The visible word on the microphone button while the microphone is off.
 calls-unmute = Unmute
+# The microphone button's full name, read by the screen reader, while the
+# microphone is on.
 calls-mute-microphone = Mute microphone
+# The same while the microphone is off.
 calls-unmute-microphone = Unmute microphone
+# Announced when the microphone has actually been muted.
 calls-microphone-muted = Microphone muted
+# Announced when the microphone has actually been unmuted.
 calls-microphone-unmuted = Microphone unmuted
+# The camera button while the camera is on; its visible word and its name.
 calls-camera-turn-off = Turn camera off
+# The camera button while the camera is off; its visible word and its name.
 calls-camera-turn-on = Turn camera on
-calls-camera-on = Camera on
-calls-camera-off = Camera off
+# Announced when the camera has actually been turned on.
+calls-camera-on = Camera turned on
+# Announced when the camera has actually been turned off.
+calls-camera-off = Camera turned off
 
 ## The call's encryption key: four emoji both people compare.
 

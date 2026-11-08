@@ -429,7 +429,11 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
                     ),
                     Err(error) => controller.announcer.announce(
                         Class::Urgent,
-                        &t!("chat-list-pin-failed", error = error.to_string()),
+                        &if pin {
+                            t!("chat-list-pin-failed", error = error.to_string())
+                        } else {
+                            t!("chat-list-unpin-failed", error = error.to_string())
+                        },
                     ),
                 }
             });
@@ -585,7 +589,11 @@ fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
             ),
             Err(error) => controller.announcer.announce(
                 Class::Urgent,
-                &t!("chat-list-block-failed", error = error.to_string()),
+                &if blocking {
+                    t!("chat-list-block-failed", error = error.to_string())
+                } else {
+                    t!("chat-list-unblock-failed", error = error.to_string())
+                },
             ),
         }
     });
