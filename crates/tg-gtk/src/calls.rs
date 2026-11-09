@@ -309,6 +309,10 @@ impl Coordinator {
             active.is_video,
             active.camera_state.requested(),
         );
+        // Counted for every description, a hotplug push's as much as a
+        // toggle's: each carries the camera, and only the answer to the last
+        // one may move the request (`CameraState::applied`).
+        active.camera_state.sent();
         active.applied_microphone = microphone;
         active.applied_speaker = speaker;
     }
@@ -902,6 +906,7 @@ impl Coordinator {
                 // toggle leaves the state where it was, and `ControlFailed` is
                 // what reports that.
                 NativeEvent::MediaApplied {
+                    control,
                     muted,
                     camera_enabled,
                 } => {
@@ -913,8 +918,12 @@ impl Coordinator {
                                     active.muted = muted;
                                     changed
                                 });
-                                let camera_changed = camera_enabled
-                                    .is_some_and(|enabled| active.camera_state.applied(enabled));
+                                // Only a device description carries the
+                                // camera, and every one of them is answered
+                                // here once — with nothing read back, too —
+                                // so the count of those sent stays in step.
+                                let camera_changed = control == Control::Devices
+                                    && active.camera_state.applied(camera_enabled);
                                 (mute_changed, camera_changed)
                             }
                             None => (false, false),

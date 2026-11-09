@@ -340,17 +340,21 @@ pub struct RemoteMediaChange {
 /// before it. Comparing it with the request, which has already moved, finds
 /// nothing to say, and the user is never told the camera came on.
 ///
-/// Whether a toggle is in flight is counted, not inferred from the two
-/// differing: two toggles before the first answer leave them equal again,
-/// and the first answer was then taken for a device push and moved the
-/// request back — so the next hotplug push turned the camera on that the
-/// user had just turned off.
+/// Every description handed to the engine is counted — a toggle's and a
+/// hotplug push's alike, since each carries the camera — and every answer
+/// takes one off. Only the answer to the last one outstanding may move the
+/// request: that description carried the user's latest choice, and every
+/// earlier answer reports something sent before it. Inferring "in flight"
+/// from the two differing failed after two toggles (they agree again), and
+/// counting toggles alone failed after two pushes (their answers used the
+/// toggle's count up); either way a stale "on" moved the request back, and
+/// the next push turned on a camera the user had just turned off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CameraState {
     requested: bool,
     confirmed: bool,
-    /// Toggles sent to the engine and not answered yet.
-    in_flight: u32,
+    /// Descriptions handed to the engine and not answered yet.
+    pending: u32,
 }
 
 impl CameraState {
@@ -358,7 +362,7 @@ impl CameraState {
         Self {
             requested: enabled,
             confirmed: enabled,
-            in_flight: 0,
+            pending: 0,
         }
     }
 
@@ -367,49 +371,60 @@ impl CameraState {
         self.requested
     }
 
-    /// Flips the request and returns it. Nothing is confirmed yet.
+    /// Flips the request and returns it. Nothing is confirmed yet, and
+    /// nothing is sent: the description that carries it is counted by
+    /// [`CameraState::sent`].
     pub fn toggle(&mut self) -> bool {
         self.requested = !self.requested;
-        self.in_flight = self.in_flight.saturating_add(1);
         self.requested
+    }
+
+    /// A description carrying [`CameraState::requested`] was handed to the
+    /// engine; its answer is [`CameraState::applied`].
+    pub fn sent(&mut self) {
+        self.pending = self.pending.saturating_add(1);
     }
 
     /// Takes the request as the state. Only for a call with no engine yet:
     /// nothing is transmitting, so there is nothing to wait for.
     pub fn settle(&mut self) {
         self.confirmed = self.requested;
-        self.in_flight = 0;
+        self.pending = 0;
     }
 
-    /// The engine's answer. Returns whether what the user was last told is
-    /// no longer true — an answer that only repeats it (every device push
-    /// carries the camera) stays quiet.
+    /// The engine's answer to one description, in the order they were sent,
+    /// with the camera it read back — `None` when nothing could establish
+    /// it. Returns whether what the user was last told is no longer true; an
+    /// answer that only repeats it (every device push carries the camera)
+    /// stays quiet.
     ///
-    /// With no toggle in flight the request follows the engine, so the next
-    /// toggle starts from what is really happening. With one in flight, the
-    /// answer is to something sent before the latest request — a device push
-    /// or an earlier toggle (the engine answers in order) — and leaves the
-    /// request alone: otherwise the next push would quietly undo what the
-    /// user asked for. An engine that really kept the old state says so with
-    /// `ControlFailed` first, and [`CameraState::refused`] has already put
-    /// the request back.
-    pub fn applied(&mut self, enabled: bool) -> bool {
+    /// Once nothing else is outstanding the request follows the engine, so
+    /// the next toggle starts from what is really happening. Before that the
+    /// answer is to something sent before the latest description and leaves
+    /// the request alone: otherwise the next push would quietly undo what
+    /// the user asked for.
+    pub fn applied(&mut self, enabled: Option<bool>) -> bool {
+        self.pending = self.pending.saturating_sub(1);
+        let Some(enabled) = enabled else {
+            return false;
+        };
         let changed = self.confirmed != enabled;
         self.confirmed = enabled;
-        if self.in_flight > 0 {
-            self.in_flight -= 1;
-        } else {
+        if self.pending == 0 {
             self.requested = enabled;
         }
         changed
     }
 
-    /// A request the engine refused. The next description goes back to the
-    /// last confirmed state rather than repeating the refused one, and the
-    /// next toggle starts from what is really happening.
+    /// The engine refused a description; its [`CameraState::applied`]
+    /// answer still follows. When it was the last outstanding, the next
+    /// description goes back to the last confirmed state rather than
+    /// repeating the refused one. A newer description outstanding carries a
+    /// later choice of the user's, which a refused older one must not undo.
     pub fn refused(&mut self) {
-        self.requested = self.confirmed;
-        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.pending <= 1 {
+            self.requested = self.confirmed;
+        }
     }
 }
 
@@ -818,15 +833,17 @@ mod tests {
     fn a_confirmed_camera_toggle_is_a_change_even_though_the_request_moved_first() {
         let mut camera = CameraState::new(false);
         assert!(camera.toggle());
+        camera.sent();
         assert!(camera.requested());
-        assert!(camera.applied(true));
+        assert!(camera.applied(Some(true)));
     }
 
     #[test]
     fn an_answer_that_repeats_the_confirmed_state_stays_quiet() {
         // A device push on hotplug carries the camera too.
         let mut camera = CameraState::new(true);
-        assert!(!camera.applied(true));
+        camera.sent();
+        assert!(!camera.applied(Some(true)));
     }
 
     #[test]
@@ -835,24 +852,37 @@ mod tests {
         // `ControlFailed` before its read-back.
         let mut camera = CameraState::new(false);
         camera.toggle();
+        camera.sent();
         camera.refused();
-        assert!(!camera.applied(false));
+        assert!(!camera.applied(Some(false)));
         assert!(!camera.requested());
         // The next toggle asks to turn it on again, not off.
         assert!(camera.toggle());
     }
 
     #[test]
+    fn a_refusal_with_nothing_read_back_still_puts_the_request_back() {
+        let mut camera = CameraState::new(false);
+        camera.toggle();
+        camera.sent();
+        camera.refused();
+        assert!(!camera.applied(None));
+        assert!(!camera.requested());
+    }
+
+    #[test]
     fn a_device_push_answered_during_a_toggle_does_not_cancel_it() {
         let mut camera = CameraState::new(false);
+        // A hotplug push sent before the toggle, with the camera it carried:
+        // still off.
+        camera.sent();
         assert!(camera.toggle());
-        // A hotplug push sent before the toggle is answered first, with the
-        // camera it carried: still off.
-        assert!(!camera.applied(false));
+        camera.sent();
+        assert!(!camera.applied(Some(false)));
         // The next description still asks for the camera.
         assert!(camera.requested());
         // The toggle's own answer is the change the user is told about.
-        assert!(camera.applied(true));
+        assert!(camera.applied(Some(true)));
         assert!(camera.requested());
     }
 
@@ -864,23 +894,58 @@ mod tests {
     fn a_second_toggle_before_the_first_answer_is_not_undone_by_it() {
         let mut camera = CameraState::new(false);
         assert!(camera.toggle());
+        camera.sent();
         assert!(!camera.toggle());
+        camera.sent();
         // The first toggle's answer is a real change, and is said…
-        assert!(camera.applied(true));
+        assert!(camera.applied(Some(true)));
         // …but the user's latest choice is still what the engine is asked.
         assert!(!camera.requested());
-        assert!(camera.applied(false));
+        assert!(camera.applied(Some(false)));
         assert!(!camera.requested());
-        // Settled: the request follows the engine again.
-        assert!(camera.applied(true));
-        assert!(camera.requested());
+    }
+
+    /// Two hotplug pushes outstanding, then the camera turned off: counting
+    /// toggles alone let the first push's answer use the toggle's count up,
+    /// and the second ("still on") moved the request back on — so the next
+    /// push turned the camera on again.
+    #[test]
+    fn answers_to_pushes_sent_before_a_toggle_do_not_undo_it() {
+        let mut camera = CameraState::new(true);
+        camera.sent();
+        camera.sent();
+        assert!(!camera.toggle());
+        camera.sent();
+        assert!(!camera.applied(Some(true)));
+        assert!(!camera.requested());
+        assert!(!camera.applied(Some(true)));
+        assert!(!camera.requested());
+        assert!(camera.applied(Some(false)));
+        assert!(!camera.requested());
+    }
+
+    /// A push sent before the toggle failed: what the user chose since is
+    /// still on its way, and the refusal must not put the old state back.
+    #[test]
+    fn a_refused_older_description_does_not_undo_a_newer_choice() {
+        let mut camera = CameraState::new(true);
+        camera.sent();
+        assert!(!camera.toggle());
+        camera.sent();
+        camera.refused();
+        assert!(!camera.requested());
+        assert!(!camera.applied(Some(true)));
+        assert!(!camera.requested());
+        assert!(camera.applied(Some(false)));
+        assert!(!camera.requested());
     }
 
     #[test]
     fn with_nothing_in_flight_the_request_follows_the_engine() {
         let mut camera = CameraState::new(true);
-        // The camera went away on its own.
-        assert!(camera.applied(false));
+        // The camera went away on its own, read back by a hotplug push.
+        camera.sent();
+        assert!(camera.applied(Some(false)));
         assert!(!camera.requested());
         assert!(camera.toggle());
     }
@@ -889,6 +954,7 @@ mod tests {
     fn a_refused_request_is_not_repeated_by_the_next_description() {
         let mut camera = CameraState::new(true);
         camera.toggle();
+        camera.sent();
         camera.refused();
         assert!(camera.requested());
     }
@@ -898,6 +964,7 @@ mod tests {
         let mut camera = CameraState::new(true);
         camera.toggle();
         camera.settle();
-        assert!(!camera.applied(false));
+        camera.sent();
+        assert!(!camera.applied(Some(false)));
     }
 }

@@ -370,7 +370,15 @@ pub enum NativeEvent {
     /// buttons and the announcements both wait for it. A field is `None` only
     /// when nothing could establish it — an engine with no `ntg_get_state`,
     /// answering a request that did not name it.
+    ///
+    /// Every [`Control::Devices`] request ends in exactly one of these, after
+    /// its `ControlFailed` if it failed, even when nothing could be read back
+    /// (both fields `None`): the one-to-one coordinator counts the camera
+    /// descriptions it sent and must be able to tell which answer is to the
+    /// last of them.
     MediaApplied {
+        /// The control this answers.
+        control: Control,
         muted: Option<bool>,
         camera_enabled: Option<bool>,
     },
@@ -1482,16 +1490,27 @@ unsafe fn apply_media_control(
         // touched.
         Some(state) => {
             let _ = events.send(NativeEvent::MediaApplied {
+                control,
                 muted: request.muted.map(|_| state.muted),
                 camera_enabled: request.camera_enabled.map(|_| state.camera_enabled),
             });
         }
-        // Nothing to go on beyond the request. On failure, say nothing at all
-        // rather than invent a state: the surface then keeps what it had.
+        // Nothing to go on beyond the request. On failure, invent no state:
+        // the surface then keeps what it had.
         None if succeeded => {
             let _ = events.send(NativeEvent::MediaApplied {
+                control,
                 muted: request.muted,
                 camera_enabled: request.camera_enabled,
+            });
+        }
+        // A device request still ends in an answer, with nothing in it, so
+        // the camera descriptions counted against answers stay in step.
+        None if control == Control::Devices => {
+            let _ = events.send(NativeEvent::MediaApplied {
+                control,
+                muted: None,
+                camera_enabled: None,
             });
         }
         None => {}
