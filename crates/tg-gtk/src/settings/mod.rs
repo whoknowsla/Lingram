@@ -86,10 +86,11 @@ struct Navigation {
     /// once focus moves into the page, and this list selects nothing, so the
     /// list alone would always answer with its first row.
     opened_from: RefCell<Option<gtk::ListBoxRow>>,
-    /// The categories, owned here. Everything inside a category — its rows'
-    /// handlers, its own reload — holds it weakly: a widget in the category's
-    /// group holding the group strongly is a cycle nothing ever breaks.
-    categories: Vec<Category>,
+    /// The categories, owned here, each with the list row that opens it.
+    /// Everything inside a category — its rows' handlers, its own reload —
+    /// holds it weakly: a widget in the category's group holding the group
+    /// strongly is a cycle nothing ever breaks.
+    categories: Vec<(gtk::ListBoxRow, Category)>,
     announcer: Announcer,
 }
 
@@ -190,11 +191,18 @@ pub fn build(
     // tab and look like the row was activated.
     focus::ignore_horizontal_arrows(&list);
 
-    for category in &categories {
-        list.append(&category.entry_row());
-        view.add(&category.page());
-    }
-    let categories = Vec::from(categories);
+    // Each row is kept with its category, so activating a row opens that
+    // row's page whatever else the list comes to hold, rather than the
+    // category at the same position.
+    let categories: Vec<(gtk::ListBoxRow, Category)> = categories
+        .into_iter()
+        .map(|category| {
+            let row = category.entry_row();
+            list.append(&row);
+            view.add(&category.page());
+            (row, category)
+        })
+        .collect();
 
     let list_column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_column.set_margin_top(12);
@@ -235,7 +243,12 @@ pub fn build(
             let Some(navigation) = navigation.upgrade() else {
                 return;
             };
-            let Some(category) = navigation.categories.get(row.index() as usize).cloned() else {
+            let Some(category) = navigation
+                .categories
+                .iter()
+                .find(|(entry, _)| entry == row)
+                .map(|(_, category)| category.clone())
+            else {
                 return;
             };
             *navigation.opened_from.borrow_mut() = Some(row.clone());
@@ -252,17 +265,16 @@ pub fn build(
             let Some(navigation) = navigation.upgrade() else {
                 return;
             };
-            let tag = view
-                .visible_page()
+            let page = view.visible_page();
+            let title = page.as_ref().map(|page| page.title()).unwrap_or_default();
+            // Every page pushed here has a tag; the list's is "categories".
+            let open = page
                 .and_then(|page| page.tag())
-                .map(|tag| tag.to_string());
-            let title = view
-                .visible_page()
-                .and_then(|page| page.title().into())
-                .unwrap_or_default();
-            let inside = tag.as_deref().is_some_and(|tag| tag != "categories");
+                .map(|tag| tag.to_string())
+                .filter(|tag| tag != "categories");
+            let inside = open.is_some();
             let was_inside = navigation.open.borrow().is_some();
-            *navigation.open.borrow_mut() = inside.then(|| tag.clone().unwrap_or_default());
+            *navigation.open.borrow_mut() = open;
 
             // Focus lands where the page starts, and the page says its own
             // name — a screen reader has no other cue that the surface
@@ -300,8 +312,8 @@ pub fn build(
 pub(crate) struct Category(Rc<CategoryParts>);
 
 struct CategoryParts {
-    /// Both the page tag and the row's identity, so activating row *n* opens
-    /// page *n* without either side holding a widget reference.
+    /// The page's tag, which is how the row's activation reaches the page
+    /// without the row holding it.
     tag: String,
     title: String,
     subtitle: String,
@@ -677,6 +689,18 @@ pub(crate) fn read_failed(what: &'static str, error: &tg_core::TdError) -> Strin
     t!("settings-read-failed", error = error.to_string())
 }
 
+/// Says that a refused write's read-back failed as well. The refusal has
+/// been said already, but the control still shows the answer the server
+/// refused, and nothing could be read to put in its place: without this the
+/// row's own line is the only trace, heard only when the user goes back to
+/// it. The failure itself is logged by [`read_failed`].
+pub(crate) fn read_back_failed(ctx: &Ctx, error: &tg_core::TdError) {
+    ctx.announcer.announce(
+        Class::Urgent,
+        &t!("settings-read-back-failed", error = error.to_string()),
+    );
+}
+
 /// Numbers something's reads and changes, so a slow answer cannot draw over
 /// a newer one.
 ///
@@ -737,15 +761,39 @@ impl Serial {
         }
         let queue = Rc::clone(&self.0);
         glib::spawn_future_local(async move {
+            // Lowered however the drain ends. A task that panics ends it
+            // early — glib drops the future and goes on — and a flag left
+            // raised then would queue every later write behind a drain that
+            // no longer exists, never to be sent. The next push starts a new
+            // drain, which runs whatever was left queued.
+            struct Running(Rc<SerialQueue>);
+            impl Drop for Running {
+                fn drop(&mut self) {
+                    self.0.running.set(false);
+                }
+            }
+            let running = Running(queue);
             loop {
-                let next = queue.tasks.borrow_mut().pop_front();
+                let next = running.0.tasks.borrow_mut().pop_front();
                 let Some(task) = next else {
                     break;
                 };
                 task.await;
             }
-            queue.running.set(false);
         });
+    }
+
+    /// Queues `task` like [`Serial::push`] and waits for its answer: a read
+    /// that has to see every write queued before it, by a caller that goes
+    /// on to other things afterwards. `None` when the task was dropped
+    /// before it answered.
+    pub async fn answer<T: 'static>(&self, task: impl Future<Output = T> + 'static) -> Option<T> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.push(async move {
+            // The caller may have stopped waiting; the answer is then nobody's.
+            let _ = sender.send(task.await);
+        });
+        receiver.await.ok()
     }
 }
 
@@ -768,7 +816,10 @@ pub(crate) struct DynamicRows {
 
 impl DynamicRows {
     pub fn clear(&self, category: &Category) {
-        for row in self.rows.borrow_mut().drain(..) {
+        // Taken out first, as `remove` does: removing a widget can run
+        // handlers, and none of them may meet this list still borrowed.
+        let rows = std::mem::take(&mut *self.rows.borrow_mut());
+        for row in rows {
             category.remove_row(&row);
         }
     }
@@ -1013,6 +1064,64 @@ mod tests {
                         ]
                     );
                     assert!(!serial.0.running.get());
+                })
+            })
+            .expect("a fresh context is free to own");
+    }
+
+    /// A task that panics ends its drain, but not the queue: what is pushed
+    /// afterwards still runs.
+    #[test]
+    fn a_panicking_round_trip_does_not_stall_the_ones_after_it() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let serial = Serial::default();
+                    serial.push(async { panic!("a settings task panicked") });
+                    while serial.0.running.get() {
+                        glib::timeout_future(Duration::from_millis(1)).await;
+                    }
+                    let ran = Rc::new(Cell::new(false));
+                    serial.push({
+                        let ran = Rc::clone(&ran);
+                        async move { ran.set(true) }
+                    });
+                    for _ in 0..1000 {
+                        if ran.get() {
+                            break;
+                        }
+                        glib::timeout_future(Duration::from_millis(1)).await;
+                    }
+                    assert!(ran.get());
+                })
+            })
+            .expect("a fresh context is free to own");
+    }
+
+    /// An answered read waits its turn behind what was queued before it.
+    #[test]
+    fn an_answer_comes_after_the_round_trips_queued_before_it() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let serial = Serial::default();
+                    let written = Rc::new(Cell::new(false));
+                    serial.push({
+                        let written = Rc::clone(&written);
+                        async move {
+                            glib::timeout_future(Duration::from_millis(10)).await;
+                            written.set(true);
+                        }
+                    });
+                    let seen = serial
+                        .answer({
+                            let written = Rc::clone(&written);
+                            async move { written.get() }
+                        })
+                        .await;
+                    assert_eq!(seen, Some(true));
                 })
             })
             .expect("a fresh context is free to own");

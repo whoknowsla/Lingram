@@ -50,8 +50,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
     // is not taken for the user choosing. Everything the listener reaches is
     // held weakly: the preferences outlive any one account's Settings, and a
     // listener holding this page's widgets would keep them alive, and keep
-    // rewriting them, for as long as the application runs.
-    ctx.prefs.connect_changed({
+    // rewriting them, for as long as the application runs. It goes with the
+    // row: an account's Settings can be thrown away, and a listener left
+    // behind for each would be called on every preference change for good.
+    let listener = ctx.prefs.connect_changed_until({
         let ctx = Rc::downgrade(ctx);
         let choice = choice.downgrade();
         let restart_row = restart_row.downgrade();
@@ -66,6 +68,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
             select(&ctx, choice.drop_down(), &languages, chosen);
             show_pending(&choice, &restart_row, &languages, running, chosen);
         }
+    });
+    choice.widget().connect_destroy({
+        let prefs = ctx.prefs.clone();
+        move |_| prefs.disconnect(listener)
     });
 
     {
@@ -87,16 +93,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> Category {
                 .update_and_save(|settings| settings.language = Some(code.to_owned()))
             {
                 Ok(()) => {
+                    let name = language.name.as_str();
                     let said = if code == running {
-                        t!(
-                            "settings-language-unchanged",
-                            language = language_name(&languages, code)
-                        )
+                        t!("settings-language-unchanged", language = name)
                     } else {
-                        t!(
-                            "settings-language-pending",
-                            language = language_name(&languages, code)
-                        )
+                        t!("settings-language-pending", language = name)
                     };
                     ctx.announcer.announce(Class::Info, &said);
                 }
@@ -177,11 +178,23 @@ fn language_choice(languages: &[tg_i18n::Language], chosen: &str) -> (ChoiceRow,
         &t!("settings-language-label"),
         &t!("settings-language-description"),
         &names,
-        languages
-            .iter()
-            .position(|language| language.code == chosen)
-            .unwrap_or(0) as u32,
+        position_of(languages, chosen).unwrap_or(0),
     )
+}
+
+/// Where `code` is among the shipped languages. `chosen_language` only ever
+/// answers a shipped one, so a miss means a catalog was dropped without that
+/// being followed here: logged, because the combo box then shows a language
+/// that is neither saved nor running.
+fn position_of(languages: &[tg_i18n::Language], code: &str) -> Option<u32> {
+    let position = languages
+        .iter()
+        .position(|language| language.code == code)
+        .map(|index| index as u32);
+    if position.is_none() {
+        tracing::warn!(code, "language is not among the shipped catalogs");
+    }
+    position
 }
 
 /// The language row as the accessibility fixture shows it, built by the real
@@ -204,10 +217,10 @@ fn chosen_language(settings: &AppSettings) -> &'static str {
 
 /// Shows `code` as the combo box's answer without it counting as a choice.
 fn select(ctx: &Ctx, drop_down: &gtk::DropDown, languages: &[tg_i18n::Language], code: &str) {
-    let Some(index) = languages.iter().position(|language| language.code == code) else {
+    let Some(index) = position_of(languages, code) else {
         return;
     };
-    if drop_down.selected() != index as u32 {
-        ctx.quietly(|| drop_down.set_selected(index as u32));
+    if drop_down.selected() != index {
+        ctx.quietly(|| drop_down.set_selected(index));
     }
 }

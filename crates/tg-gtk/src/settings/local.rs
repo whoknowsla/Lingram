@@ -67,10 +67,16 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         ),
     );
     row.add_row(scheme_row.widget());
+    // Every handler here checks the echo guard, as the server-backed
+    // categories do: nothing writes these widgets from outside today, but a
+    // value put into one quietly must never come back as the user's choice.
     scheme.connect_selected_notify(clone!(
         #[strong]
         ctx,
         move |combo| {
+            if ctx.syncing.get() {
+                return;
+            }
             let Some(value) = ColorScheme::ALL.get(combo.selected() as usize).copied() else {
                 return;
             };
@@ -98,14 +104,25 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |spin| {
+            if ctx.syncing.get() {
+                return;
+            }
             let value = spin.value();
             ctx.prefs.record(|settings| settings.font_scale = value);
             let ctx = Rc::clone(&ctx);
+            // The timer holds the pending size itself, not only this handler:
+            // `debounce` reaches its owner weakly, and a page dropped inside
+            // the wait would otherwise leave the new size recorded but never
+            // applied for the rest of the session.
+            let pending_until_fired = Rc::clone(&pending);
             crate::timers::debounce(
                 &pending,
                 |pending| &pending.timer,
                 TEXT_SIZE_SETTLE,
-                move |_| ctx.prefs.notify_in_force(),
+                move |_| {
+                    drop(pending_until_fired);
+                    ctx.prefs.notify_in_force();
+                },
             );
         }
     ));
@@ -124,6 +141,9 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |switch| {
+            if ctx.syncing.get() {
+                return;
+            }
             let on = switch.is_active();
             ctx.prefs.update(|settings| settings.split_view = on);
         }
@@ -154,6 +174,9 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |combo| {
+            if ctx.syncing.get() {
+                return;
+            }
             let Some(value) = Verbosity::ALL.get(combo.selected() as usize).copied() else {
                 return;
             };
@@ -180,6 +203,9 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |switch| {
+            if ctx.syncing.get() {
+                return;
+            }
             let on = switch.is_active();
             ctx.prefs.update(|settings| settings.send_by_enter = on);
         }
@@ -208,6 +234,9 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |combo| {
+            if ctx.syncing.get() {
+                return;
+            }
             let Some(value) = PLAYBACK_SPEEDS.get(combo.selected() as usize).copied() else {
                 return;
             };
@@ -228,6 +257,9 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
         #[strong]
         ctx,
         move |switch| {
+            if ctx.syncing.get() {
+                return;
+            }
             let on = switch.is_active();
             ctx.prefs
                 .update(|settings| settings.mark_read_on_scroll = on);
@@ -255,13 +287,13 @@ pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
     ));
     // The file really in use, not where it usually is: the data directory
     // follows `XDG_DATA_HOME`, and the user reading this is usually about to
-    // go and look at it. Preferences held only in memory have none to name.
-    if let Some(file) = ctx.prefs.file() {
-        row.add_row(&action_row(
-            &t!("settings-about-settings-file"),
-            &file.display().to_string(),
-        ));
-    }
+    // go and look at it. Preferences held only in memory have no file: said
+    // so, rather than a row with nothing after its name.
+    let file = match ctx.prefs.file() {
+        Some(file) => file.display().to_string(),
+        None => t!("settings-about-settings-file-none"),
+    };
+    row.add_row(&action_row(&t!("settings-about-settings-file"), &file));
     row
 }
 

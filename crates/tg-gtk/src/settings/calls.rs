@@ -95,17 +95,23 @@ fn add_camera(ctx: &Rc<Ctx>, category: &Category, native: &NativeLibrary) -> imp
                 )
             };
             ctx.prefs
-                .update(|settings| settings.call_camera = preference.clone());
+                .update(move |settings| settings.call_camera = preference);
             ctx.announcer.announce(Class::Info, &spoken);
         }
     });
 
     let ctx = Rc::clone(ctx);
     let native = native.clone();
-    let reload = move || {
-        let cameras = native.devices().list(DeviceKind::Camera).to_vec();
+    let draw = move |re_enumerate: bool| {
+        // The engine's list is the one it read when it loaded, and is read
+        // again only when audio hardware changes during a call: without this,
+        // a camera plugged in since start-up would never be offered.
+        if re_enumerate {
+            native.refresh_devices();
+        }
+        let inventory = native.devices();
         let preference = ctx.prefs.get().call_camera;
-        let (options, labels) = camera_choices(&cameras, &preference);
+        let (options, labels) = camera_choices(inventory.list(DeviceKind::Camera), &preference);
         let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let selected = options
             .iter()
@@ -114,8 +120,10 @@ fn add_camera(ctx: &Rc<Ctx>, category: &Category, native: &NativeLibrary) -> imp
         *choices.borrow_mut() = options;
         set_choices(&ctx, &dropdown, &label_refs, selected);
     };
-    reload();
-    reload
+    // At start-up the list the engine has just read is current; every visit
+    // after that reads it again.
+    draw(false);
+    move || draw(true)
 }
 
 /// What the camera chooser offers, and how each entry is named.
@@ -133,7 +141,16 @@ fn camera_choices(
     let connected: Vec<DevicePreference> = cameras
         .iter()
         .map(MediaDevice::preference)
-        .filter(|camera| !camera.follows_system())
+        .filter(|camera| {
+            let offered = !camera.follows_system();
+            if !offered {
+                // Left out on purpose, but not without a trace: otherwise a
+                // camera the engine found and this list dropped is invisible
+                // in a bug report.
+                tracing::warn!(name = %camera.name, "camera descriptor carries no id; not offered");
+            }
+            offered
+        })
         .collect();
     let mut options = vec![DevicePreference::default()];
     options.extend(connected.iter().cloned());

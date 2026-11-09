@@ -100,6 +100,13 @@ impl Prefs {
         Rc::clone(&self.inner.keymap.borrow())
     }
 
+    /// Reads part of the preferences in force without copying the rest, as
+    /// [`Prefs::get`] does. `read` must not change these preferences: they
+    /// are borrowed while it runs.
+    pub fn read<R>(&self, read: impl FnOnce(&AppSettings) -> R) -> R {
+        read(&self.inner.settings.borrow())
+    }
+
     /// Applies an edit, persists it, and notifies listeners — but only when
     /// something actually changed, so a listener cannot loop through a write.
     ///

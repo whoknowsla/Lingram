@@ -15,7 +15,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use tg_core::shortcuts::{Capture, CaptureStep, Category as ShortcutCategory, Command, Keymap};
+use tg_core::shortcuts::{
+    Capture, CaptureStep, Category as ShortcutCategory, Command, Keymap, Overrides,
+};
 use tg_i18n::t;
 
 use super::{category, Category};
@@ -141,9 +143,18 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
         .map(|(shortcut_category, row)| (shortcut_category, row.downgrade()))
         .collect();
     let command_rows: Vec<_> = command_rows.iter().map(Rc::downgrade).collect();
-    env.prefs.connect_changed({
+    let listener = env.prefs.connect_changed_until({
         let keymap_of = env.prefs.clone();
-        move |_| {
+        // What the rows were last written from. Every preference change is
+        // heard here — the volume, the theme — and rewriting the name of the
+        // row under the reading cursor for one that is not about shortcuts
+        // can have it read out again for nothing.
+        let drawn: RefCell<Option<Overrides>> = RefCell::new(None);
+        move |settings| {
+            if drawn.borrow().as_ref() == Some(&settings.shortcuts) {
+                return;
+            }
+            *drawn.borrow_mut() = Some(settings.shortcuts.clone());
             let keymap = keymap_of.keymap();
             for (shortcut_category, row) in &category_rows {
                 if let Some(row) = row.upgrade() {
@@ -156,6 +167,14 @@ pub(super) fn build(env: &Env, view: &adw::NavigationView) -> Category {
                 describe_command_row(&keymap, &command_row);
             }
         }
+    });
+    // The listener goes with the page. Settings are built per account and
+    // thrown away with it, and one left behind each time would be called on
+    // every preference change for good — holding the preferences it lives
+    // in, so they could never be freed either.
+    categories.connect_destroy({
+        let prefs = env.prefs.clone();
+        move |_| prefs.disconnect(listener)
     });
     page
 }
@@ -447,12 +466,17 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
     });
     window.connect_close_request({
         let command_row = Rc::clone(command_row);
-        let editing = Rc::clone(editing);
         move |_| {
-            editing.set(false);
             command_row.row.grab_focus();
             glib::Propagation::Proceed
         }
+    });
+    // The one-editor latch is let go when the window goes, however it goes:
+    // `close-request` is not emitted for a window destroyed any other way,
+    // and a latch left set would leave every row of the list unopenable.
+    window.connect_destroy({
+        let editing = Rc::clone(editing);
+        move |_| editing.set(false)
     });
 
     // Announced from this window, which is the one the screen reader is in;

@@ -7,7 +7,7 @@ use glib::clone;
 use tg_core::account::{NotificationScope, ScopeSettings};
 use tg_i18n::t;
 
-use super::{category, on_open, read_failed, Ctx, Generation, Serial};
+use super::{category, on_open, read_back_failed, read_failed, Ctx, Generation, Serial};
 use crate::announcer::Class;
 
 /// One scope's three switches, and the queue its reads and writes share.
@@ -135,6 +135,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         #[strong]
         ctx,
         move |switch| {
+            if ctx.syncing.get() {
+                return;
+            }
             let on = switch.is_active();
             ctx.prefs.update(|settings| settings.sound_cues = on);
         }
@@ -147,7 +150,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             ctx,
             move || {
                 for rows in &scopes {
-                    read(&ctx, rows);
+                    read(&ctx, rows, false);
                 }
             }
         ),
@@ -187,7 +190,7 @@ fn write(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>, field: Field, on: bool) {
                 // The switches go back to what the server holds, read again
                 // rather than guessed — unless a newer flip is on its way.
                 if let Some(rows) = weak.upgrade() {
-                    read(&ctx, &rows);
+                    read(&ctx, &rows, true);
                 }
             }
         }
@@ -195,7 +198,8 @@ fn write(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>, field: Field, on: bool) {
 }
 
 /// Reads a scope into its switches, behind any write still queued for it.
-fn read(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>) {
+/// `recovering` is a refused flip's read-back: the switch still shows it.
+fn read(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>, recovering: bool) {
     let at = rows.flips.current();
     let ctx = Rc::clone(ctx);
     let weak: Weak<ScopeRows> = Rc::downgrade(rows);
@@ -205,7 +209,6 @@ fn read(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>) {
         let Some(rows) = weak.upgrade() else {
             return;
         };
-        let switches = [&rows.enabled, &rows.preview, &rows.pinned];
         match read {
             Ok(settings) => {
                 if !rows.flips.is_current(at) {
@@ -217,19 +220,24 @@ fn read(ctx: &Rc<Ctx>, rows: &Rc<ScopeRows>) {
                     rows.pinned
                         .set_active(!settings.disable_pinned_message_notifications);
                 });
-                if !rows.enabled.is_sensitive() {
-                    rows.enabled.set_subtitle("");
-                }
-                for switch in switches {
+                // Also takes back the line a failed read left.
+                rows.enabled.set_subtitle("");
+                for switch in [&rows.enabled, &rows.preview, &rows.pinned] {
                     switch.set_sensitive(true);
                 }
             }
-            // Never read: the switches stay unanswerable, and the first of
-            // them says why.
+            // Never read, the switches stay unanswerable; read before, what
+            // they show may be old — after a refused flip it is. Either way
+            // the first of them says why, unless a newer flip is on its way,
+            // whose own write decides. The switches keep their sensitivity:
+            // one turned insensitive under the reading cursor drops focus.
             Err(error) => {
                 let failed = read_failed("scope notification settings", &error);
-                if !rows.enabled.is_sensitive() {
+                if rows.flips.is_current(at) {
                     rows.enabled.set_subtitle(&failed);
+                    if recovering {
+                        read_back_failed(&ctx, &error);
+                    }
                 }
             }
         }

@@ -12,8 +12,8 @@ use tg_i18n::t;
 
 use super::dialogs;
 use super::{
-    action_row, button_row, category, on_open, options_with, read_failed, run, set_choices,
-    ChoiceRow, Ctx, DynamicRows, Generation, Serial, WeakCategory,
+    action_row, button_row, category, on_open, options_with, read_back_failed, read_failed, run,
+    set_choices, ChoiceRow, Ctx, DynamicRows, Generation, Serial, WeakCategory,
 };
 use crate::announcer::Class;
 
@@ -60,10 +60,46 @@ struct AutoDelete {
     choices: Generation,
 }
 
-/// A timer as the chooser names it: one of the usual four by its own name,
-/// any other the server holds as exactly the length it is, in the largest
-/// unit that divides it — 90 days is "90 days", not a rounded "12 weeks".
-fn auto_delete_label(seconds: i64) -> String {
+/// Why a setting is read back into its control.
+enum ReadFor {
+    /// A visit's reload, stamped: once a newer reload has begun, this one's
+    /// read is dropped before it goes out rather than sent a second time.
+    Visit { page: Weak<Page>, stamp: u64 },
+    /// A refused write's read-back. The control still shows what the server
+    /// refused, so a read that fails too is said, not only written on the row.
+    Recovery,
+}
+
+impl ReadFor {
+    fn wanted(&self) -> bool {
+        match self {
+            ReadFor::Visit { page, stamp } => page
+                .upgrade()
+                .is_some_and(|page| page.reloads.is_current(*stamp)),
+            ReadFor::Recovery => true,
+        }
+    }
+
+    fn recovering(&self) -> bool {
+        matches!(self, ReadFor::Recovery)
+    }
+}
+
+/// The chooser's names for `options`, in order. The usual four's names are
+/// looked up once for the whole list, not once per entry.
+fn auto_delete_names(options: &[i64]) -> Vec<String> {
+    let usual = tg_core::account::auto_delete_labels();
+    options
+        .iter()
+        .map(|seconds| auto_delete_label(*seconds, &usual))
+        .collect()
+}
+
+/// A timer as the chooser names it: one of the usual four by its own name
+/// (`usual`, in [`AUTO_DELETE_OPTIONS`] order), any other the server holds as
+/// exactly the length it is, in the largest unit that divides it — 90 days is
+/// "90 days", not a rounded "12 weeks".
+fn auto_delete_label(seconds: i64, usual: &[String; 4]) -> String {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
@@ -72,7 +108,7 @@ fn auto_delete_label(seconds: i64) -> String {
         .iter()
         .position(|value| *value == seconds)
     {
-        return tg_core::account::auto_delete_labels()[index].clone();
+        return usual[index].clone();
     }
     match seconds {
         s if s <= 0 => t!("common-off"),
@@ -195,7 +231,14 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             // not to the opposite of this flip, which is a
                             // guess once several flips are queued — unless a
                             // newer flip is on its way to the server.
-                            show_auto_download(&ctx, &queue, &flips, network, switch);
+                            show_auto_download(
+                                &ctx,
+                                &queue,
+                                &flips,
+                                network,
+                                switch,
+                                ReadFor::Recovery,
+                            );
                         }
                     }
                 });
@@ -207,10 +250,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     // -- Default auto-delete timer ----------------------------------------
     // Not answerable until the server's value is read: "Off" drawn over a
     // timer that is running would be written the first time it was touched.
-    let delete_labels: Vec<String> = AUTO_DELETE_OPTIONS
-        .iter()
-        .map(|seconds| auto_delete_label(*seconds))
-        .collect();
+    let delete_labels = auto_delete_names(&AUTO_DELETE_OPTIONS);
     let delete_labels: Vec<&str> = delete_labels.iter().map(String::as_str).collect();
     let (auto_delete_row, auto_delete_combo) = super::choice_row(
         &t!("settings-data-auto-delete"),
@@ -288,7 +328,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         // Back to the timer the server still holds — unless
                         // a newer choice is queued, whose own write decides.
                         if let Some(page) = weak.upgrade() {
-                            read_auto_delete(&page, at).await;
+                            read_auto_delete(&page, at, true).await;
                         }
                     }
                 }
@@ -319,6 +359,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
 /// both clear it and then both fill it.
 fn reload(page: &Rc<Page>) {
     let stamp = page.reloads.advance();
+    let weak = Rc::downgrade(page);
     for auto in &page.auto_switches {
         show_auto_download(
             &page.ctx,
@@ -326,9 +367,13 @@ fn reload(page: &Rc<Page>) {
             &auto.flips,
             auto.network,
             auto.switch.downgrade(),
+            ReadFor::Visit {
+                page: weak.clone(),
+                stamp,
+            },
         );
     }
-    let page = Rc::downgrade(page);
+    let page = weak;
     glib::spawn_future_local(async move {
         let current = |page: &Weak<Page>| page.upgrade().filter(|p| p.reloads.is_current(stamp));
 
@@ -360,7 +405,13 @@ fn reload(page: &Rc<Page>) {
         let Some(p) = current(&page) else {
             return;
         };
-        show_auto_delete(&p);
+        show_auto_delete(
+            &p,
+            ReadFor::Visit {
+                page: page.clone(),
+                stamp,
+            },
+        );
 
         let folders = ctx.session.chat_folders().await;
         let Some(p) = current(&page) else {
@@ -385,12 +436,19 @@ fn show_auto_download(
     flips: &Generation,
     network: NetworkKind,
     switch: glib::WeakRef<adw::SwitchRow>,
+    read: ReadFor,
 ) {
     let at = flips.current();
     let (ctx, flips) = (Rc::clone(ctx), flips.clone());
     writes.push(async move {
+        if !read.wanted() {
+            return;
+        }
         let user_id = ctx.session.store.my_id();
-        let shown = match ctx.prefs.get().auto_download.get(user_id, network) {
+        let written = ctx
+            .prefs
+            .read(|settings| settings.auto_download.get(user_id, network));
+        let shown = match written {
             Some(written) => Ok(written),
             None => ctx
                 .session
@@ -404,16 +462,22 @@ fn show_auto_download(
         match shown {
             Ok(enabled) if flips.is_current(at) => {
                 ctx.quietly(|| switch.set_active(enabled));
-                if !switch.is_sensitive() {
-                    switch.set_subtitle(&t!("settings-data-auto-download-subtitle"));
-                    switch.set_sensitive(true);
-                }
+                // Also takes back the line a failed read left.
+                switch.set_subtitle(&t!("settings-data-auto-download-subtitle"));
+                switch.set_sensitive(true);
             }
             Ok(_) => {}
-            // Neither known: left insensitive rather than guessed.
+            // Neither known. Never answered, the switch stays insensitive
+            // rather than guessed; answered before, it may no longer hold.
+            // Either way the row says so — unless a newer flip is on its
+            // way, whose own write decides.
             Err(error) => {
-                if !switch.is_sensitive() {
-                    switch.set_subtitle(&read_failed("auto-download preset", &error));
+                let failed = read_failed("auto-download preset", &error);
+                if flips.is_current(at) {
+                    switch.set_subtitle(&failed);
+                    if read.recovering() {
+                        read_back_failed(&ctx, &error);
+                    }
                 }
             }
         }
@@ -422,20 +486,24 @@ fn show_auto_download(
 
 /// Queues a read of the default auto-delete timer behind the choices already
 /// on their way, dropped if another choice comes after it.
-fn show_auto_delete(page: &Rc<Page>) {
+fn show_auto_delete(page: &Rc<Page>, read: ReadFor) {
     let at = page.auto_delete.choices.current();
     let weak = Rc::downgrade(page);
     page.auto_delete.writes.push(async move {
+        if !read.wanted() {
+            return;
+        }
         if let Some(page) = weak.upgrade() {
-            read_auto_delete(&page, at).await;
+            read_auto_delete(&page, at, read.recovering()).await;
         }
     });
 }
 
 /// Reads the default auto-delete timer into its chooser, adding the value to
 /// the list when it is not one of the usual four — unless a choice made since
-/// stamp `at` has made the answer old.
-async fn read_auto_delete(page: &Page, at: u64) {
+/// stamp `at` has made the answer old. `recovering` is a refused choice's
+/// read-back: the chooser still shows that choice.
+async fn read_auto_delete(page: &Page, at: u64, recovering: bool) {
     let read = page.ctx.session.default_auto_delete_time().await;
     let auto_delete = &page.auto_delete;
     if !auto_delete.choices.is_current(at) {
@@ -444,7 +512,7 @@ async fn read_auto_delete(page: &Page, at: u64) {
     match read {
         Ok(seconds) => {
             let options = options_with(&AUTO_DELETE_OPTIONS, seconds);
-            let labels: Vec<String> = options.iter().map(|s| auto_delete_label(*s)).collect();
+            let labels = auto_delete_names(&options);
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
             let selected = options.iter().position(|s| *s == seconds).unwrap_or(0) as u32;
             *auto_delete.options.borrow_mut() = options;
@@ -454,10 +522,16 @@ async fn read_auto_delete(page: &Page, at: u64) {
                 .set_subtitle(&t!("settings-data-auto-delete-subtitle"));
             auto_delete.combo.set_sensitive(true);
         }
+        // Never answered, the chooser stays insensitive and says why. Answered
+        // before, the timer it shows may no longer be the server's — after a
+        // refused choice it is certainly not — so the line says so too; the
+        // chooser keeps its focus rather than turning insensitive under it.
         Err(error) => {
-            let failed = read_failed("default auto-delete timer", &error);
-            if !auto_delete.combo.is_sensitive() {
-                auto_delete.row.set_subtitle(&failed);
+            auto_delete
+                .row
+                .set_subtitle(&read_failed("default auto-delete timer", &error));
+            if recovering {
+                read_back_failed(&page.ctx, &error);
             }
         }
     }
@@ -621,15 +695,30 @@ mod tests {
 
     #[test]
     fn a_timer_set_elsewhere_is_named_for_what_it_is() {
-        assert_eq!(auto_delete_label(0), "Off");
-        assert_eq!(
-            auto_delete_label(AUTO_DELETE_OPTIONS[1]),
-            tg_core::account::auto_delete_labels()[1]
-        );
+        let usual = tg_core::account::auto_delete_labels();
+        let label = |seconds| auto_delete_label(seconds, &usual);
+        assert_eq!(label(0), "Off");
+        assert_eq!(label(AUTO_DELETE_OPTIONS[1]), usual[1]);
         // Three months from another client is not "Off", nor a rounded
         // number of weeks.
-        assert_eq!(auto_delete_label(7_776_000), "90 days");
-        assert_eq!(auto_delete_label(2 * 604_800), "2 weeks");
-        assert_eq!(auto_delete_label(3_600), "1 hour");
+        assert_eq!(label(7_776_000), "90 days");
+        assert_eq!(label(2 * 604_800), "2 weeks");
+        assert_eq!(label(3_600), "1 hour");
+    }
+
+    #[test]
+    fn a_list_with_a_value_set_elsewhere_names_every_entry_in_order() {
+        let options = options_with(&AUTO_DELETE_OPTIONS, 7_776_000);
+        let usual = tg_core::account::auto_delete_labels();
+        assert_eq!(
+            auto_delete_names(&options),
+            [
+                usual[0].clone(),
+                usual[1].clone(),
+                usual[2].clone(),
+                usual[3].clone(),
+                "90 days".to_owned()
+            ]
+        );
     }
 }

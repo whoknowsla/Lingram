@@ -26,6 +26,7 @@ settings-device-not-connected = { $device } — bağlı değil
 # Telegram'dan okunamayan bir değerin ya da listenin altındaki satır;
 # $error TDLib'in bildirdiği nedendir.
 settings-read-failed = Okunamadı: { $error }
+settings-read-back-failed = Sunucudaki güncel değer de okunamadı, bu yüzden gösterilen değer geçerli olmayabilir: { $error }
 
 ## Hesap.
 
@@ -105,7 +106,6 @@ settings-two-step-current = Mevcut şifre
 settings-two-step-new = Yeni şifre
 settings-two-step-repeat = Yeni şifreyi tekrarlayın
 settings-two-step-hint = İpucu
-settings-two-step-email = Kurtarma e-posta adresi
 settings-two-step-email-optional = Kurtarma e-posta adresi, isteğe bağlı
 settings-two-step-mismatch = Girdiğiniz iki yeni şifre aynı değil
 settings-two-step-turned-off = İki adımlı doğrulama kapatıldı
@@ -226,6 +226,7 @@ settings-devices-ttl-six-months = 6 ay sonra
 settings-devices-ttl-days = { $count } gün sonra
 # Yeni süre kaydedildiğinde söylenir.
 settings-devices-ttl-updated = Otomatik çıkış süresi güncellendi
+settings-devices-ttl-unknown = Sunucu sürenin ne olduğunu bildirmedi, bu yüzden gösterilen süre geçerli olmayabilir
 settings-devices-unknown-application = Bilinmeyen uygulama
 settings-devices-device-logged-out = Cihazdan çıkış yapıldı
 settings-devices-websites = Bağlı web siteleri
@@ -248,6 +249,8 @@ settings-devices-proxy-in-use-button = Kullanımda
 settings-devices-proxy-use = Kullan
 settings-devices-proxy-in-use = Proxy kullanımda
 settings-devices-proxy-removed = Proxy kaldırıldı
+settings-devices-remove-proxy-heading = { $server } proxy'si kaldırılsın mı?
+settings-devices-remove-proxy-body = Adresi, portu ve giriş bilgileri silinir ve buradan geri getirilemez.
 settings-devices-direct = Doğrudan bağlan
 settings-devices-direct-subtitle = Hiçbir proxy kullanma
 settings-devices-direct-button = Proxy kullanma
@@ -259,9 +262,7 @@ settings-proxy-title = Proxy ekle
 settings-proxy-server = Sunucu
 settings-proxy-port = Port
 settings-proxy-type = Tür
-settings-proxy-username = Kullanıcı adı
 settings-proxy-username-optional = Kullanıcı adı, isteğe bağlı
-settings-proxy-password = Şifre
 settings-proxy-password-optional = Şifre, isteğe bağlı
 settings-proxy-secret = MTProto gizli anahtarı
 settings-proxy-add-and-use = Ekle ve kullan
@@ -302,6 +303,7 @@ settings-about-title = Hakkında
 # $version Lingram'ın sürüm numarasıdır.
 settings-about-version = sürüm { $version } — Linux için klavye öncelikli Telegram
 settings-about-settings-file = Ayarlar dosyası
+settings-about-settings-file-none = Yok: bu tercihler kaydedilmiyor, yalnızca Lingram kapanana kadar geçerli
 
 ## Klavye kısayolları.
 

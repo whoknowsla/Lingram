@@ -345,36 +345,29 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
         .build();
     content.append(&explain);
 
-    let old = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    old.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-two-step-current"
-    ))]);
+    // Every field is named by its visible label alone (`labelled`): a second
+    // name set as a property disagreed with what is on screen.
+    //
+    // The current-password field exists only when there is a password. Built
+    // regardless and left unparented, nothing held it once this function
+    // returned, and Save — which holds it weakly — then did nothing at all
+    // when setting a first password.
+    let old = has_password.then(|| gtk::PasswordEntry::builder().show_peek_icon(true).build());
     let new = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    new.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-two-step-new"
-    ))]);
     let confirm = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    confirm.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-two-step-repeat"
-    ))]);
     let hint = gtk::Entry::new();
-    hint.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-two-step-hint"
-    ))]);
     let email = gtk::Entry::new();
-    email.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-two-step-email-optional"
-    ))]);
 
     let grid = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    if has_password {
-        grid.append(&labelled(&t!("settings-two-step-current"), &old));
+    if let Some(old) = &old {
+        grid.append(&labelled(&t!("settings-two-step-current"), old));
     }
     grid.append(&labelled(&t!("settings-two-step-new"), &new));
     grid.append(&labelled(&t!("settings-two-step-repeat"), &confirm));
     grid.append(&labelled(&t!("settings-two-step-hint"), &hint));
-    grid.append(&labelled(&t!("settings-two-step-email"), &email));
+    grid.append(&labelled(&t!("settings-two-step-email-optional"), &email));
     content.append(&grid);
+    let old_field = old.as_ref().map(|old| old.downgrade());
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
     status.set_accessible_role(gtk::AccessibleRole::Status);
@@ -404,8 +397,6 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
         #[weak]
         window,
         #[weak]
-        old,
-        #[weak]
         new,
         #[weak]
         confirm,
@@ -432,7 +423,17 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
                     .announce(crate::announcer::Class::Urgent, &mismatch);
                 return;
             }
-            let old_password = Zeroizing::new(old.text().to_string());
+            let old_password = match &old_field {
+                // There for as long as the window is, which is upgraded above.
+                Some(old) => {
+                    let Some(old) = old.upgrade() else {
+                        return;
+                    };
+                    Zeroizing::new(old.text().to_string())
+                }
+                // No password yet: TDLib takes an empty current one.
+                None => Zeroizing::new(String::new()),
+            };
             let hint_text = hint.text().to_string();
             let email_text = email.text().trim().to_owned();
             let removing = new_password.is_empty();
@@ -476,11 +477,10 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     ));
 
     window.present();
-    if has_password {
-        old.grab_focus();
-    } else {
-        new.grab_focus();
-    }
+    match &old {
+        Some(old) => old.grab_focus(),
+        None => new.grab_focus(),
+    };
 }
 
 /// A port as typed, when it is one: 1 to 65535. Checked here rather than
@@ -502,33 +502,28 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     let (window, content) = shell(&ctx.window, &t!("settings-proxy-title"));
     window.set_default_height(380);
 
+    // Named by their visible labels alone (`labelled`), "optional" included,
+    // so what is heard is what is on screen. The type's drop-down could not
+    // keep a name property anyway: it names itself after its selection.
     let server = gtk::Entry::new();
-    server.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-proxy-server"
-    ))]);
     let port = gtk::Entry::new();
-    port.update_property(&[gtk::accessible::Property::Label(&t!("settings-proxy-port"))]);
     let kinds = gtk::StringList::new(&["SOCKS5", "HTTP", "MTProto"]);
     let kind = gtk::DropDown::builder().model(&kinds).build();
-    kind.update_property(&[gtk::accessible::Property::Label(&t!("settings-proxy-type"))]);
     let username = gtk::Entry::new();
-    username.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-proxy-username-optional"
-    ))]);
     let password = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-    password.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-proxy-password-optional"
-    ))]);
     let secret = gtk::Entry::new();
-    secret.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-proxy-secret"
-    ))]);
 
     content.append(&labelled(&t!("settings-proxy-server"), &server));
     content.append(&labelled(&t!("settings-proxy-port"), &port));
     content.append(&labelled(&t!("settings-proxy-type"), &kind));
-    content.append(&labelled(&t!("settings-proxy-username"), &username));
-    content.append(&labelled(&t!("settings-proxy-password"), &password));
+    content.append(&labelled(
+        &t!("settings-proxy-username-optional"),
+        &username,
+    ));
+    content.append(&labelled(
+        &t!("settings-proxy-password-optional"),
+        &password,
+    ));
     content.append(&labelled(&t!("settings-proxy-secret"), &secret));
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
@@ -650,9 +645,6 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     window.set_default_height(220);
 
     let name = gtk::Entry::new();
-    name.update_property(&[gtk::accessible::Property::Label(&t!(
-        "settings-folder-name"
-    ))]);
     content.append(&labelled(&t!("settings-folder-name"), &name));
 
     let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
@@ -735,6 +727,13 @@ pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
                                     status.set_label(&message);
                                 }
                                 ctx.announcer.announce(Class::Urgent, &message);
+                                // The chat list closed while the folder was
+                                // being made, so it handed nothing back: the
+                                // name's window is brought forward first, or
+                                // the focus asked for here may never arrive.
+                                if let Some(window) = window.upgrade() {
+                                    window.present();
+                                }
                                 if let Some(name) = name.upgrade() {
                                     name.grab_focus();
                                 }

@@ -26,6 +26,9 @@ settings-device-not-connected = { $device } — not connected
 # The line under a value or list that could not be read from Telegram;
 # $error is the reason as TDLib gave it.
 settings-read-failed = Could not be read: { $error }
+# Said after a change was refused, when reading back what the server holds
+# failed too: the control still shows the refused answer.
+settings-read-back-failed = What the server holds now could not be read either, so what is shown may not be in force: { $error }
 
 ## Account.
 
@@ -108,7 +111,6 @@ settings-two-step-current = Current password
 settings-two-step-new = New password
 settings-two-step-repeat = Repeat the new password
 settings-two-step-hint = Hint
-settings-two-step-email = Recovery email address
 settings-two-step-email-optional = Recovery email address, optional
 settings-two-step-mismatch = The two new passwords do not match
 settings-two-step-turned-off = Two-step verification turned off
@@ -244,6 +246,8 @@ settings-devices-ttl-days = { $count ->
 }
 # Said once a new limit is saved.
 settings-devices-ttl-updated = Idle device logout updated
+# The server's list of devices came without the idle limit.
+settings-devices-ttl-unknown = The server did not say what the limit is, so the one shown may not be in force
 settings-devices-unknown-application = Unknown application
 settings-devices-device-logged-out = Device logged out
 settings-devices-websites = Connected websites
@@ -269,6 +273,9 @@ settings-devices-proxy-in-use-button = In use
 settings-devices-proxy-use = Use
 settings-devices-proxy-in-use = Proxy in use
 settings-devices-proxy-removed = Proxy removed
+# $server is the proxy's address.
+settings-devices-remove-proxy-heading = Remove the proxy { $server }?
+settings-devices-remove-proxy-body = Its address, port and sign-in details are deleted, and cannot be brought back from here.
 settings-devices-direct = Connect directly
 settings-devices-direct-subtitle = Stop using any proxy
 settings-devices-direct-button = Use no proxy
@@ -280,9 +287,7 @@ settings-proxy-title = Add a proxy
 settings-proxy-server = Server
 settings-proxy-port = Port
 settings-proxy-type = Type
-settings-proxy-username = Username
 settings-proxy-username-optional = Username, optional
-settings-proxy-password = Password
 settings-proxy-password-optional = Password, optional
 settings-proxy-secret = MTProto secret
 settings-proxy-add-and-use = Add and use
@@ -323,6 +328,8 @@ settings-about-title = About
 # $version is Lingram's version number.
 settings-about-version = version { $version } — keyboard-first Telegram for Linux
 settings-about-settings-file = Settings file
+# Instead of a path, when the preferences are kept only in memory.
+settings-about-settings-file-none = None: these preferences are not saved, and last only until Lingram closes
 
 ## Keyboard shortcuts.
 

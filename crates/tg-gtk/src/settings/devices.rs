@@ -11,7 +11,7 @@ use tg_i18n::t;
 use super::dialogs;
 use super::{
     action_row, button_row, category, on_open, options_with, read_failed, run_and_reload,
-    set_choices, Ctx, DynamicRows, Generation, WeakCategory,
+    set_choices, Ctx, DynamicRows, Generation, Serial, WeakCategory,
 };
 use crate::announcer::Class;
 
@@ -96,6 +96,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     // chooser stays usable through later reloads, and the older answer can
     // land after the newer write.
     let ttl_edits = Generation::default();
+    // The limit's writes, and the reads that carry it, one at a time: a read
+    // sent while a write was out could be answered from before that write
+    // and put the old limit back over the one just chosen, and two quick
+    // choices could land in either order.
+    let ttl_queue = Serial::default();
     ttl.connect_selected_notify(clone!(
         #[strong]
         ctx,
@@ -105,6 +110,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ttl_options,
         #[strong]
         ttl_edits,
+        #[strong]
+        ttl_queue,
         move |combo| {
             if ctx.syncing.get() {
                 return;
@@ -115,7 +122,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             ttl_edits.advance();
             let ctx = Rc::clone(&ctx);
             let category = category.clone();
-            glib::spawn_future_local(async move {
+            ttl_queue.push(async move {
                 match ctx.session.set_inactive_session_ttl(days).await {
                     Ok(()) => ctx
                         .announcer
@@ -221,6 +228,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 websites_header.clone(),
                 proxy_header.clone(),
             );
+            let (terminate_all, disconnect_all, ttl_queue) = (
+                terminate_all.clone(),
+                disconnect_all.clone(),
+                ttl_queue.clone(),
+            );
             let (ttl_row, ttl, ttl_options, ttl_edits) = (
                 ttl_row.clone(),
                 ttl.clone(),
@@ -237,38 +249,63 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 // and only by the newest reload: clearing before an await
                 // let two overlapping reloads both clear and then both add.
                 let edits_before = ttl_edits.current();
-                let sessions = ctx.session.active_sessions().await;
+                // Behind any idle-limit write still out, so its answer is
+                // never from before one.
+                let sessions = {
+                    let ctx = Rc::clone(&ctx);
+                    ttl_queue
+                        .answer(async move { ctx.session.active_sessions().await })
+                        .await
+                };
+                let Some(sessions) = sessions else {
+                    return;
+                };
                 let Some(row) = category.upgrade().filter(|_| reloads.is_current(stamp)) else {
                     return;
                 };
                 device_rows.clear(&row);
+                // A choice made after this read was queued has its own write
+                // behind it, which decides.
+                let chosen_since = !ttl_edits.is_current(edits_before);
                 match sessions {
                     Ok(sessions) => {
                         let others = sessions.sessions.iter().filter(|s| !s.is_current).count();
                         all_row.set_subtitle(&t!("settings-devices-other-count", count = others));
+                        // Nobody else to log out: the button would confirm a
+                        // question about nothing.
+                        terminate_all.set_sensitive(others > 0);
                         for session in &sessions.sessions {
                             let entry = device_row(&ctx, &category, &all_row, session);
                             device_rows.add(&row, &entry);
                         }
-                        let chosen_since = !ttl_edits.is_current(edits_before);
-                        if let Some(days) =
-                            sessions.inactive_session_ttl_days.filter(|_| !chosen_since)
-                        {
-                            let options = options_with(&TTL_OPTIONS, days);
-                            let labels: Vec<String> =
-                                options.iter().map(|days| ttl_label(*days)).collect();
-                            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-                            let selected = options.iter().position(|o| *o == days).unwrap_or(0);
-                            *ttl_options.borrow_mut() = options;
-                            set_choices(&ctx, &ttl, &labels, selected as u32);
-                            ttl_row.set_subtitle(&t!("settings-devices-ttl-subtitle"));
-                            ttl.set_sensitive(true);
+                        match sessions.inactive_session_ttl_days {
+                            _ if chosen_since => {}
+                            Some(days) => {
+                                let options = options_with(&TTL_OPTIONS, days);
+                                let labels: Vec<String> =
+                                    options.iter().map(|days| ttl_label(*days)).collect();
+                                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                                let selected = options.iter().position(|o| *o == days).unwrap_or(0);
+                                *ttl_options.borrow_mut() = options;
+                                set_choices(&ctx, &ttl, &labels, selected as u32);
+                                ttl_row.set_subtitle(&t!("settings-devices-ttl-subtitle"));
+                                ttl.set_sensitive(true);
+                            }
+                            // The answer came without a usable limit. Never
+                            // answered, the chooser stays insensitive rather
+                            // than offering its placeholder as the server's;
+                            // answered before, what it shows may be old.
+                            // Either way the row says so instead of nothing.
+                            None => {
+                                tracing::warn!("sessions answer carried no idle limit");
+                                ttl_row.set_subtitle(&t!("settings-devices-ttl-unknown"));
+                            }
                         }
                     }
                     Err(error) => {
                         let failed = read_failed("active sessions", &error);
                         all_row.set_subtitle(&failed);
-                        if !ttl.is_sensitive() {
+                        if !chosen_since {
                             ttl_row.set_subtitle(&failed);
                         }
                     }
@@ -279,6 +316,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     return;
                 };
                 website_rows.clear(&row);
+                if let Ok(sites) = &sites {
+                    // No website to disconnect: nothing for the question to
+                    // be about.
+                    disconnect_all.set_sensitive(!sites.is_empty());
+                }
                 match sites {
                     Ok(sites) if sites.is_empty() => {
                         websites_header.set_subtitle(&t!("settings-devices-no-websites"));
@@ -358,6 +400,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 .build();
                             entry.add_suffix(&remove);
                             let id = proxy.id;
+                            let server = proxy.server.clone();
                             use_button.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
@@ -376,6 +419,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                     );
                                 }
                             ));
+                            // Its address and sign-in details go with it, and
+                            // nothing here brings them back: asked first, as
+                            // Unigram does (`SettingsProxyViewModel`).
                             remove.connect_clicked(clone!(
                                 #[strong]
                                 ctx,
@@ -384,14 +430,33 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 #[weak]
                                 proxy_header,
                                 move |_| {
-                                    let ctx2 = Rc::clone(&ctx);
-                                    run_and_reload(
-                                        &ctx,
-                                        &category,
-                                        Some(proxy_header.clone().upcast()),
-                                        t!("settings-devices-proxy-removed"),
-                                        async move { ctx2.session.remove_proxy(id).await },
-                                    );
+                                    let ctx = Rc::clone(&ctx);
+                                    let category = category.clone();
+                                    let server = server.clone();
+                                    let landing: gtk::Widget = proxy_header.clone().upcast();
+                                    glib::spawn_future_local(async move {
+                                        if !super::confirm(
+                                            &ctx,
+                                            &t!(
+                                                "settings-devices-remove-proxy-heading",
+                                                server = server.as_str()
+                                            ),
+                                            &t!("settings-devices-remove-proxy-body"),
+                                            &t!("common-remove"),
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                        let ctx2 = Rc::clone(&ctx);
+                                        run_and_reload(
+                                            &ctx,
+                                            &category,
+                                            Some(landing),
+                                            t!("settings-devices-proxy-removed"),
+                                            async move { ctx2.session.remove_proxy(id).await },
+                                        );
+                                    });
                                 }
                             ));
                             proxy_rows.add(&row, &entry);

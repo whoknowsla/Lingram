@@ -11,8 +11,8 @@ use tg_i18n::t;
 
 use super::dialogs;
 use super::{
-    button_row, category, on_open, read_failed, ChoiceRow, Ctx, DynamicRows, Generation, Serial,
-    WeakCategory,
+    button_row, category, on_open, read_back_failed, read_failed, ChoiceRow, Ctx, DynamicRows,
+    Generation, Serial, WeakCategory,
 };
 use crate::announcer::Class;
 
@@ -129,6 +129,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &t!("settings-privacy-change"),
     );
     row.add_row(&password_row);
+    let password_reads = Generation::default();
 
     // -- Blocked people ----------------------------------------------------
     let blocked_header = super::action_row(&t!("settings-privacy-blocked"), &t!("common-reading"));
@@ -146,16 +147,17 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     let reload = {
         let ctx = Rc::clone(ctx);
         let password_row = password_row.clone();
+        let password_reads = password_reads.clone();
         move || {
             for rule in &rules {
-                read_rules(&ctx, rule);
+                read_rules(&ctx, rule, false);
             }
 
             storage_row.set_subtitle(&tg_summary::storage_protection_status(
                 &ctx.session.storage_protection().borrow(),
             ));
 
-            read_password_state(&ctx, &password_row);
+            read_password_state(&ctx, &password_row, &password_reads);
 
             let stamp = blocked.reads.advance();
             let blocked = Rc::clone(&blocked);
@@ -163,10 +165,17 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 let senders = match blocked.ctx.session.blocked_senders().await {
                     Ok(senders) => senders,
                     Err(error) => {
+                        let failed = read_failed("blocked senders", &error);
                         if blocked.reads.is_current(stamp) {
-                            blocked
-                                .header
-                                .set_subtitle(&read_failed("blocked senders", &error));
+                            // An older read's rows are not this answer, and
+                            // its "Show more" row would draw nothing: its
+                            // read is no longer the newest. Neither stays
+                            // under a line saying the list could not be read.
+                            if let Some(category) = blocked.category.upgrade() {
+                                blocked.rows.clear(&category);
+                            }
+                            blocked.more.replace(None);
+                            blocked.header.set_subtitle(&failed);
                         }
                         return;
                     }
@@ -181,8 +190,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ctx,
         #[weak]
         password_row,
+        #[strong]
+        password_reads,
         move |_| {
             let ctx = Rc::clone(&ctx);
+            let password_reads = password_reads.clone();
             glib::spawn_future_local(async move {
                 // Which form opens depends on the answer, so no answer opens
                 // none: taken for "no password", it offered to set one over
@@ -204,7 +216,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     // Refresh the subtitle from the server, not from what we
                     // think we just did.
                     if let Some(password_row) = password_row.upgrade() {
-                        read_password_state(&ctx2, &password_row);
+                        read_password_state(&ctx2, &password_row, &password_reads);
                     }
                 });
             });
@@ -251,7 +263,7 @@ fn change_base(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, base: PrivacyRule) {
                 );
                 // A privacy control must never show a stricter answer than
                 // the one in force.
-                read_rules(&ctx, &rule);
+                read_rules(&ctx, &rule, true);
             }
         }
     });
@@ -333,7 +345,9 @@ fn edit_exceptions(ctx: &Rc<Ctx>, rule: &Weak<RuleRow>, allow: bool) {
 }
 
 /// Reads one setting into its combo box, behind any write still queued.
-fn read_rules(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>) {
+/// `recovering` is a refused change's read-back: the combo box still shows
+/// the answer the server refused.
+fn read_rules(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, recovering: bool) {
     let at = rule.flips.current();
     let ctx = Rc::clone(ctx);
     let weak = Rc::downgrade(rule);
@@ -347,11 +361,19 @@ fn read_rules(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>) {
             Ok(rules) if rule.flips.is_current(at) => show(&ctx, &rule, &rules),
             Ok(_) => {}
             // Never read: left unanswerable, saying why — not the default
-            // answer drawn as if it were the server's.
+            // answer drawn as if it were the server's. Read before, the
+            // answer shown may be old, and after a refused change it is the
+            // refused one: said on the row and, then, aloud. The combo box
+            // keeps its sensitivity — turned insensitive under the reading
+            // cursor it would drop focus — and a newer change on its way
+            // decides by its own write.
             Err(error) => {
                 let failed = read_failed("privacy rules", &error);
-                if !rule.combo.is_sensitive() {
+                if rule.flips.is_current(at) {
                     rule.choice.set_subtitle(&failed);
+                    if recovering {
+                        read_back_failed(&ctx, &error);
+                    }
                 }
             }
         }
@@ -367,13 +389,18 @@ fn show(ctx: &Ctx, rule: &RuleRow, rules: &PrivacyRules) {
     rule.combo.set_sensitive(true);
 }
 
-/// The two-step verification row's line, from the server.
-fn read_password_state(ctx: &Rc<Ctx>, password_row: &adw::ActionRow) {
+/// The two-step verification row's line, from the server — drawn only by the
+/// newest of `reads`: a visit's read and the one after a password change can
+/// both be out, and the older answering last would put back "no password"
+/// over one just set.
+fn read_password_state(ctx: &Rc<Ctx>, password_row: &adw::ActionRow, reads: &Generation) {
+    let stamp = reads.advance();
     let ctx = Rc::clone(ctx);
+    let reads = reads.clone();
     let password_row = password_row.downgrade();
     glib::spawn_future_local(async move {
         let read = ctx.session.password_state().await;
-        let Some(password_row) = password_row.upgrade() else {
+        let Some(password_row) = password_row.upgrade().filter(|_| reads.is_current(stamp)) else {
             return;
         };
         password_row.set_subtitle(&match read {
@@ -421,10 +448,34 @@ impl Blocked {
         stamp: u64,
     ) -> Option<adw::ActionRow> {
         let end = (start + BLOCKED_PAGE).min(senders.len());
-        let mut entries = Vec::with_capacity(end.saturating_sub(start));
-        for sender in senders.get(start..end).unwrap_or_default() {
-            entries
-                .push(blocked_row(&blocked.ctx, &blocked.category, &blocked.header, sender).await);
+        let page = senders.get(start..end).unwrap_or_default();
+        // The names are read together: a chat's may be a round trip, and a
+        // page of them one after another kept every row off the screen until
+        // the last had answered.
+        let names: Vec<_> = page
+            .iter()
+            .map(|sender| {
+                let ctx = Rc::clone(&blocked.ctx);
+                let sender = sender.clone();
+                glib::spawn_future_local(async move { blocked_name(&ctx, &sender).await })
+            })
+            .collect();
+        let mut entries = Vec::with_capacity(page.len());
+        for (sender, name) in page.iter().zip(names) {
+            let name = match name.await {
+                Ok(name) => name,
+                Err(error) => {
+                    tracing::warn!(%error, "blocked sender name read dropped");
+                    fallback_name(sender)
+                }
+            };
+            entries.push(blocked_row(
+                &blocked.ctx,
+                &blocked.category,
+                &blocked.header,
+                sender,
+                &name,
+            ));
         }
         let row = blocked
             .category
@@ -471,37 +522,48 @@ impl Blocked {
     }
 }
 
-async fn blocked_row(
-    ctx: &Rc<Ctx>,
-    category: &WeakCategory,
-    landing: &adw::ActionRow,
-    sender: &BlockedSender,
-) -> adw::ActionRow {
-    let name = if sender.user_id != 0 {
+/// What a blocked sender's row is called: a person by their name from the
+/// store, a chat by its title — a round trip when it is not loaded.
+async fn blocked_name(ctx: &Ctx, sender: &BlockedSender) -> String {
+    if sender.user_id != 0 {
         ctx.session
             .store
             .user(sender.user_id)
             .map(|u| u.full_name())
-            .unwrap_or_else(|| {
-                t!(
-                    "settings-user-fallback-name",
-                    id = sender.user_id.to_string()
-                )
-            })
+            .unwrap_or_else(|| fallback_name(sender))
     } else {
         ctx.session
             .get_chat(sender.chat_id)
             .await
             .map(|c| c.title)
-            .unwrap_or_else(|_| {
-                t!(
-                    "settings-chat-fallback-name",
-                    id = sender.chat_id.to_string()
-                )
-            })
-    };
+            .unwrap_or_else(|_| fallback_name(sender))
+    }
+}
+
+/// A blocked sender named by number, when nothing better is known.
+fn fallback_name(sender: &BlockedSender) -> String {
+    if sender.user_id != 0 {
+        t!(
+            "settings-user-fallback-name",
+            id = sender.user_id.to_string()
+        )
+    } else {
+        t!(
+            "settings-chat-fallback-name",
+            id = sender.chat_id.to_string()
+        )
+    }
+}
+
+fn blocked_row(
+    ctx: &Rc<Ctx>,
+    category: &WeakCategory,
+    landing: &adw::ActionRow,
+    sender: &BlockedSender,
+    name: &str,
+) -> adw::ActionRow {
     let (row, button) = button_row(
-        &name,
+        name,
         &t!("settings-privacy-blocked-row"),
         &t!("settings-privacy-unblock"),
     );
