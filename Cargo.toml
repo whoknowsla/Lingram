@@ -11,8 +11,19 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# The toolchain the workspace is built and tested with on the development
+# machine; CI runs the newest stable. An older one is refused by name instead
+# of failing somewhere in a dependency, and clippy's `incompatible_msrv` keeps
+# CI's newer standard library from being used. A dependency that needs a
+# newer Rust raises this with it.
+rust-version = "1.97"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/whoknowsla/lingram"
+# Nothing here is published: the members are Lingram's own parts, and most
+# could not be anyway, with build scripts outside their packages, where
+# `cargo package` cannot follow, and path dependencies that carry no
+# versions. Each member inherits this with `publish.workspace = true`.
+publish = false
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +37,9 @@ zeroize = "1"
 # The system trust store, not a root list frozen into the binary: a root the
 # distribution or an administrator has distrusted stops being trusted when the
 # system updates, not when Lingram is next rebuilt. Only payment tokenization
-# makes HTTPS requests of its own; everything else goes through TDLib.
+# makes HTTPS requests of its own; everything else goes through TDLib. Its
+# one request per payment, answered in JSON, needs neither of the other
+# defaults: HTTP/2, or `charset`, which only `Response::text` uses.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 # The database key's path: the Secret Service client, with RustCrypto rather
 # than OpenSSL and zbus on Tokio (`keystore.rs` explains why that matters),

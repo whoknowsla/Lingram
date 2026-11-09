@@ -48,17 +48,24 @@ impl TdError {
         matches!(self, TdError::Api { code: 404, .. })
     }
 
-    /// Parses the trailing integer of `FLOOD_WAIT_N` / `Too Many Requests: retry after N`.
+    /// The wait a flood-limit error asks for, in seconds.
+    ///
+    /// TDLib reports one as `Too Many Requests: retry after N`, the whole
+    /// message (`Global::get_retry_after` reads it the same way); the
+    /// server's own `FLOOD_WAIT_N` is accepted too. Anything else is not a
+    /// flood limit, whatever digits it happens to end in, and neither is a
+    /// wait of zero.
     pub fn flood_wait_secs(&self) -> Option<u64> {
         let TdError::Api { message, .. } = self else {
             return None;
         };
-        message
-            .rsplit(|c: char| !c.is_ascii_digit())
-            .next()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse().ok())
-            .filter(|_| message.contains("FLOOD_WAIT") || message.contains("retry after"))
+        let seconds = message
+            .strip_prefix("Too Many Requests: retry after ")
+            .or_else(|| message.strip_prefix("FLOOD_WAIT_"))?;
+        if seconds.is_empty() || !seconds.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        seconds.parse().ok().filter(|&seconds| seconds > 0)
     }
 }
 
@@ -435,21 +442,21 @@ async fn answer(reply: oneshot::Receiver<Value>) -> TdResult<Value> {
 /// leaves the bytes written so far behind in freed memory. So the length is
 /// measured first, by a serialization that keeps nothing, and the buffer is
 /// allocated once at its final size, terminator included.
+///
+/// The second serialization writes into that buffer as a slice, which cannot
+/// grow: had it come out longer than measured, it would fail rather than
+/// reallocate and leave a copy behind. A check after the fact could only
+/// report a copy already freed.
 fn secret_payload(request: &Value) -> Zeroizing<Vec<u8>> {
     let mut length = ByteCount(0);
     serde_json::to_writer(&mut length, request).expect("serializable request");
-    let mut payload = Zeroizing::new(Vec::with_capacity(length.0 + 1));
-    let allocation = payload.as_ptr();
-    serde_json::to_writer(&mut *payload, request).expect("serializable request");
-    // `serde_json` escapes an embedded NUL as an escape sequence rather
-    // than a raw byte, so these bytes contain none and the one pushed here
-    // is the only terminator.
-    payload.push(0);
-    debug_assert_eq!(
-        payload.as_ptr(),
-        allocation,
-        "a secret's serialization outgrew its buffer"
-    );
+    // Zero-filled, so the last byte is the terminator already. `serde_json`
+    // escapes an embedded NUL as an escape sequence rather than a raw byte,
+    // so the JSON before it contains none.
+    let mut payload = Zeroizing::new(vec![0; length.0 + 1]);
+    let mut unwritten = &mut payload[..length.0];
+    serde_json::to_writer(&mut unwritten, request)
+        .expect("a secret's serialization outgrew its buffer");
     payload
 }
 
@@ -500,8 +507,14 @@ pub fn execute(request: &Value) -> TdResult<Value> {
 
 /// Configures TDLib file logging before any client exists (Unigram order).
 /// The log itself never receives request payloads at verbosity <= 2.
+///
+/// When TDLib refuses either setting — a file it cannot open, a level out of
+/// range — the log is turned off instead ([`disable_logging`]) and the
+/// refusal is logged here. Left as it was, the log would stay on stderr, or
+/// in the file at TDLib's default verbosity of 5, which writes whole
+/// requests.
 pub fn init_logging(log_path: &str, verbosity: i32) {
-    let _ = execute(&serde_json::json!({
+    let configured = execute(&serde_json::json!({
         "@type": "setLogStream",
         "log_stream": {
             "@type": "logStreamFile",
@@ -510,26 +523,46 @@ pub fn init_logging(log_path: &str, verbosity: i32) {
             // Keep the app's own stderr (tracing) separate from TDLib's log.
             "redirect_stderr": false,
         }
-    }));
-    let _ = execute(&serde_json::json!({
-        "@type": "setLogVerbosityLevel",
-        "new_verbosity_level": verbosity,
-    }));
+    }))
+    .and_then(|_| {
+        execute(&serde_json::json!({
+            "@type": "setLogVerbosityLevel",
+            "new_verbosity_level": verbosity,
+        }))
+    });
+    if let Err(error) = configured {
+        tracing::error!(%error, "TDLib's log could not be set up, so it is turned off");
+        disable_logging();
+    }
 }
 
 /// Turns TDLib's own log off: no stream and verbosity 0. For when there is
 /// no safe file to log to. Doing nothing is not the same: TDLib's default is
 /// stderr at verbosity 5, which writes whole requests, answers and updates —
 /// message text and phone numbers — wherever stderr goes.
+///
+/// TDLib accepts both settings unconditionally; should it ever refuse one,
+/// the refusal is logged rather than passed over.
 pub fn disable_logging() {
-    let _ = execute(&serde_json::json!({
-        "@type": "setLogStream",
-        "log_stream": { "@type": "logStreamEmpty" },
-    }));
-    let _ = execute(&serde_json::json!({
-        "@type": "setLogVerbosityLevel",
-        "new_verbosity_level": 0,
-    }));
+    let requests = [
+        serde_json::json!({
+            "@type": "setLogStream",
+            "log_stream": { "@type": "logStreamEmpty" },
+        }),
+        serde_json::json!({
+            "@type": "setLogVerbosityLevel",
+            "new_verbosity_level": 0,
+        }),
+    ];
+    for request in &requests {
+        if let Err(error) = execute(request) {
+            tracing::error!(
+                request = request["@type"].as_str().unwrap_or("?"),
+                %error,
+                "TDLib's log could not be turned off"
+            );
+        }
+    }
 }
 
 fn into_result(value: Value) -> TdResult<Value> {
@@ -663,28 +696,64 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError;
 
     /// Left alone, TDLib logs whole requests to stderr; turned off, it keeps
-    /// no stream and says nothing.
+    /// no stream and says nothing. One test, because TDLib's log settings
+    /// belong to the whole process.
     #[test]
-    fn a_disabled_log_has_no_stream_and_no_verbosity() {
+    fn the_log_is_the_file_asked_for_or_none_at_all() {
+        let log_stream = || execute(&json!({"@type": "getLogStream"})).expect("log stream");
+        let verbosity = || {
+            execute(&json!({"@type": "getLogVerbosityLevel"})).expect("verbosity")
+                ["verbosity_level"]
+                .clone()
+        };
+
         disable_logging();
-        let stream = execute(&json!({"@type": "getLogStream"})).expect("log stream");
-        assert_eq!(stream["@type"], "logStreamEmpty");
-        let level = execute(&json!({"@type": "getLogVerbosityLevel"})).expect("verbosity");
-        assert_eq!(level["verbosity_level"], 0);
+        assert_eq!(log_stream()["@type"], "logStreamEmpty");
+        assert_eq!(verbosity(), 0);
+
+        let directory = std::env::temp_dir().join(format!("td-client-log-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("log directory");
+        init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), 1);
+        assert_eq!(log_stream()["@type"], "logStreamFile");
+        assert_eq!(verbosity(), 1);
+
+        // A file TDLib cannot open leaves no log, not the previous one or
+        // stderr.
+        init_logging(
+            directory.join("missing/tdlib.log").to_str().expect("UTF-8"),
+            1,
+        );
+        assert_eq!(log_stream()["@type"], "logStreamEmpty");
+        assert_eq!(verbosity(), 0);
+
+        // Nor does a level TDLib refuses.
+        init_logging(directory.join("tdlib.log").to_str().expect("UTF-8"), -1);
+        assert_eq!(log_stream()["@type"], "logStreamEmpty");
+        assert_eq!(verbosity(), 0);
+
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
     fn flood_wait_parsing() {
-        let e = TdError::Api {
-            code: 429,
-            message: "Too Many Requests: retry after 42".into(),
+        let wait = |code, message: &str| {
+            TdError::Api {
+                code,
+                message: message.into(),
+            }
+            .flood_wait_secs()
         };
-        assert_eq!(e.flood_wait_secs(), Some(42));
-        let e = TdError::Api {
-            code: 400,
-            message: "PHONE_NUMBER_INVALID".into(),
-        };
-        assert_eq!(e.flood_wait_secs(), None);
+        assert_eq!(wait(429, "Too Many Requests: retry after 42"), Some(42));
+        assert_eq!(wait(420, "FLOOD_WAIT_60"), Some(60));
+        assert_eq!(wait(400, "PHONE_NUMBER_INVALID"), None);
+        // Digits at the end of some other message are no wait.
+        assert_eq!(wait(400, "Can't retry after an upload of part 5"), None);
+        assert_eq!(wait(400, "FILE_PART_7_MISSING FLOOD_WAIT 3"), None);
+        assert_eq!(wait(429, "Too Many Requests: retry after "), None);
+        assert_eq!(wait(429, "Too Many Requests: retry after +5"), None);
+        assert_eq!(wait(429, "Too Many Requests: retry after 0"), None);
+        assert_eq!(wait(420, "FLOOD_WAIT_5_SECONDS"), None);
+        assert_eq!(TdError::ClientClosed.flood_wait_secs(), None);
     }
 
     #[test]

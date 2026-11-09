@@ -2,10 +2,14 @@
 name = "td-client"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Lingram's tdjson runtime: one receive thread, @extra correlation"
-publish = false
+publish.workspace = true
+# The native library `build.rs` links: Cargo then refuses a second package
+# in the graph that links its own copy.
+links = "tdjson"
 
 [dependencies]
 serde.workspace = true

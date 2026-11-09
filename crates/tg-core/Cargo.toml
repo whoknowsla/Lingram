@@ -2,11 +2,10 @@
 name = "tg-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Internal: path dependencies without versions, and a build script outside the
-# package that `cargo package` cannot include.
-publish = false
+publish.workspace = true
 build = "../../build-support/dev-rpath.rs"
 
 [dependencies]

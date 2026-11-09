@@ -60,3 +60,26 @@ jobs:
       # nobody reads it.
       - name: Audit Cargo.lock
         run: cargo audit --deny warnings
+
+      # `cargo audit` never reports an ignore that has stopped matching, so
+      # one would stay after its reason is gone. Each entry in
+      # .cargo/audit.toml names its crate in a trailing comment, and the
+      # change that takes the crate out of Cargo.lock must take it out too.
+      - name: Every ignored advisory still applies
+        run: |
+          set -eu
+          listed="$(grep -c '"RUSTSEC-' .cargo/audit.toml || true)"
+          named="$(sed -n 's/^ *"\(RUSTSEC-[0-9]*-[0-9]*\)", *# *\([A-Za-z0-9_-]*\) *$/\1 \2/p' .cargo/audit.toml)"
+          if [ "$(printf '%s' "$named" | grep -c . || true)" != "$listed" ]; then
+            echo '::error::every ignore in .cargo/audit.toml must end in a comment naming its crate: "RUSTSEC-…", # crate'
+            exit 1
+          fi
+          stale=0
+          while read -r id crate; do
+            [ -n "$id" ] || continue
+            if ! grep -qx "name = \"$crate\"" Cargo.lock; then
+              echo "::error::$crate is no longer in Cargo.lock: remove $id from .cargo/audit.toml"
+              stale=1
+            fi
+          done <<< "$named"
+          exit "$stale"

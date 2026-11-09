@@ -9,7 +9,8 @@
 
 use std::ffi::{c_char, c_double, c_int};
 
-extern "C" {
+// `unsafe`: these signatures are asserted, not checked, against the header.
+unsafe extern "C" {
     /// Reserves the identifier of a new TDLib instance. The instance itself
     /// starts with the first request sent to it.
     pub(crate) fn td_create_client_id() -> c_int;
@@ -28,10 +29,13 @@ extern "C" {
     ///
     /// # Safety
     ///
-    /// Never called from two threads at once: the crate keeps one receive
-    /// thread for the whole process. The result belongs to TDLib and is
-    /// freed by the next `td_receive` or `td_execute` *on the same thread*,
-    /// so it is copied out before either is called again, and never freed.
+    /// Must not be called from two threads at once (the header's own rule).
+    /// Nothing here enforces that: it holds because the crate's one receive
+    /// thread is the only caller, and a second call site would break it.
+    ///
+    /// The result belongs to TDLib and is freed by the next `td_receive` or
+    /// `td_execute` *on the same thread*, so it is copied out before either
+    /// is called again, and never freed.
     pub(crate) fn td_receive(timeout: c_double) -> *const c_char;
 
     /// Runs a request documented "Can be called synchronously" on the

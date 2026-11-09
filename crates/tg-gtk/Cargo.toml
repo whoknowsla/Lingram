@@ -2,10 +2,9 @@
 name = "tg-gtk"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-# An application, not a library: its build script lives outside the crate and
-# its workspace dependencies carry no versions, so it cannot be packaged.
-publish = false
+publish.workspace = true
 build = "../../build-support/dev-rpath.rs"
 
 [[bin]]

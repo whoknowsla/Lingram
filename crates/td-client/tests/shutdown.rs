@@ -17,11 +17,20 @@ fn process_global_receive_thread_can_be_joined() {
     within("shutdown_global joins the receive thread", || {
         TdRuntime::shutdown_global()
     });
+    // The join returns once the thread has stopped running, which can be a
+    // moment before the kernel stops listing it; a thread that was never
+    // joined keeps running, and is still listed when the wait runs out.
     #[cfg(target_os = "linux")]
-    assert!(
-        !thread_names().iter().any(|name| name == "td-receive"),
-        "the receive thread outlived shutdown"
-    );
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while thread_names().is_none_or(|names| names.iter().any(|name| name == "td-receive")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receive thread outlived shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     // A second call has nothing left to join.
     within("a second shutdown_global returns", || {
@@ -32,7 +41,10 @@ fn process_global_receive_thread_can_be_joined() {
     // of waiting for an answer no thread is left to read.
     let outcome = within("a request after shutdown fails", || {
         let (handle, _updates) = TdRuntime::global().create_client();
+        // With the drivers the application's runtime has, so that what is
+        // asserted is the refusal and never a missing timer or reactor.
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .expect("test runtime")
             .block_on(handle.send_raw(json!({"@type": "getOption", "name": "version"})))
@@ -44,21 +56,37 @@ fn process_global_receive_thread_can_be_joined() {
 }
 
 /// Runs `work` on a helper thread and fails the test, rather than hanging
-/// it, when `work` has not finished in time.
+/// it, when `work` has not finished in time. A panic in `work` fails the
+/// test as that panic, not as the closed channel it leaves behind.
 fn within<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let _ = tx.send(work());
     });
-    rx.recv_timeout(PATIENCE)
-        .unwrap_or_else(|error| panic!("expected: {what}; instead: {error}"))
+    match rx.recv_timeout(PATIENCE) {
+        Ok(value) => value,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("expected: {what}; instead: still running after {PATIENCE:?}")
+        }
+        // The sender is gone unsent only when `work` unwound.
+        Err(mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => panic!("expected: {what}; instead: no result"),
+        },
+    }
 }
 
+/// The names of this process's threads, or `None` while one of them cannot
+/// be read — usually a thread that ended between the listing and the read.
+/// A thread whose name is unknown might be the one looked for, so it never
+/// counts as absent.
 #[cfg(target_os = "linux")]
-fn thread_names() -> Vec<String> {
+fn thread_names() -> Option<Vec<String>> {
     std::fs::read_dir("/proc/self/task")
         .expect("/proc/self/task")
-        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
-        .map(|name| name.trim_end().to_owned())
+        .map(|task| {
+            let name = std::fs::read_to_string(task.ok()?.path().join("comm")).ok()?;
+            Some(name.trim_end().to_owned())
+        })
         .collect()
 }

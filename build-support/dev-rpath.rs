@@ -4,9 +4,13 @@
 //! nowhere else: an rpath such as `$ORIGIN/../..` escapes the installation
 //! directory, and whoever can write to that grandparent (a shared `/tmp`, a
 //! group-writable share) runs code inside Lingram before `main`. So every
-//! profile gets `$ORIGIN`, and development builds alone also get the build
-//! tree's copy of TDLib, as an absolute path. Invariant 99 in
+//! Linux profile gets `$ORIGIN`, and development builds alone also get the
+//! build tree's copy of TDLib, as an absolute path. Invariant 99 in
 //! `IMPLEMENTATION_STATUS.md`.
+//!
+//! `$ORIGIN` is ELF's, and Linux is the only system Lingram ships for, so no
+//! other target gets a self-relative entry: a Mach-O build would need
+//! `@loader_path`, and Windows finds a DLL beside the executable by itself.
 //!
 //! `$ORIGIN` is emitted here rather than from `.cargo/config.toml`: a
 //! `target.<cfg>.rustflags` entry is silently dropped whenever `RUSTFLAGS`,
@@ -26,7 +30,10 @@ fn main() {
     if !development_build() {
         return;
     }
-    // td-client's build script already reports a missing library.
+    // Nothing to say when there is none: every crate built with this script
+    // reaches TDLib only through td-client, a dependency of each (directly
+    // or through tg-core), whose build script reports a missing library in
+    // the same build.
     if let Some(dir) = tdjson::library_dir(false) {
         tdjson::emit_rpath(&dir);
     }
