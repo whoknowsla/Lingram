@@ -8,11 +8,18 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long any one wait here may take before it is a failure rather than
+/// a hang that stalls CI.
+const WAIT: Duration = Duration::from_secs(30);
 
 /// Polls a future to completion on this thread, without a runtime: what is
 /// being awaited is a task handle of a runtime that may no longer exist.
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+/// Bounded like every other wait in this test — nothing is left that is
+/// sure to wake this thread if that handle never completes — so `None`
+/// means the future was still pending at the deadline.
+fn block_on<F: std::future::Future>(future: F, within: Duration) -> Option<F::Output> {
     use std::task::{Context, Poll, Wake, Waker};
 
     struct Unpark(std::thread::Thread);
@@ -22,14 +29,19 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 
+    let deadline = Instant::now() + within;
     let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
     loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::park(),
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return Some(value);
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
     }
 }
 
@@ -49,23 +61,38 @@ fn process_global_async_workers_can_be_joined() {
     assert_eq!(tg_core::runtime().block_on(task).expect("worker task"), 42);
 
     // A task that would never finish by itself: only the runtime's own
-    // teardown ends it.
+    // teardown ends it. It says when a worker has started it, so what is
+    // torn down below is a task a worker is running, not one still queued.
     let dropped = Arc::new(AtomicBool::new(false));
     let guard = DroppedWith(Arc::clone(&dropped));
+    let (started_tx, started_rx) = mpsc::channel();
     tg_core::runtime().spawn(async move {
         let _guard = guard;
+        let _ = started_tx.send(());
         std::future::pending::<()>().await;
     });
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("no worker ever ran the pending task");
 
     // Bounded, so a teardown that hangs fails here instead of stalling CI.
+    // The thread is left running on purpose when it does: it is stuck
+    // inside the teardown, and there is nothing to join it into.
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
         tg_core::shutdown();
         let _ = done_tx.send(());
     });
-    done_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("tg_core::shutdown did not return");
+    if done_rx.recv_timeout(WAIT).is_err() {
+        panic!(
+            "tg_core::shutdown did not return within {WAIT:?}; the pending task {}",
+            if dropped.load(Ordering::SeqCst) {
+                "had been dropped, so the hang is after the workers stopped"
+            } else {
+                "was still alive, so the workers never stopped"
+            }
+        );
+    }
 
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -74,6 +101,8 @@ fn process_global_async_workers_can_be_joined() {
     // The runtime is gone for good, not quietly made again: work handed to
     // it now is cancelled rather than run.
     let after = tg_core::runtime().spawn(async {});
-    let refused = block_on(after).expect_err("a task ran after shutdown");
+    let refused = block_on(after, WAIT)
+        .expect("a task handed to the runtime after shutdown never completed")
+        .expect_err("a task ran after shutdown");
     assert!(refused.is_cancelled(), "{refused}");
 }

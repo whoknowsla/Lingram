@@ -177,6 +177,15 @@ pub enum AuthState {
     Unknown(String),
 }
 
+/// Where a sign-in code went.
+///
+/// `Debug` is derived, phone number and all, where `CallState` and
+/// `CallServerType` redact theirs: redaction in `Debug` is kept for
+/// credentials — a call key, a relay password, a proxy secret, the API
+/// hash — which grant access to whoever reads them off a log line. A phone
+/// number is personal, not a key, and like the one on `User` and
+/// `ChatProfile` it is kept out of logs where logs are written: nothing
+/// logs an `AuthState`, and TDLib traffic is logged by `@type` alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodeInfo {
     /// Code length (0 = unknown).
@@ -407,6 +416,13 @@ impl NotificationItem {
     /// a secret chat arrives in an ordinary `notificationGroupTypeMessages`
     /// group, and `notificationGroupTypeSecretChat` only ever holds the
     /// invitation. An unresolved chat is treated as possibly secret.
+    ///
+    /// A push notification has no `show_preview` to honour: the schema gives
+    /// `notificationTypeNewPushMessage` none, because the server applies
+    /// the account's preview setting before the push is sent, and a push it
+    /// has hidden reaches TDLib as `pushMessageContentHidden`, which carries
+    /// no text. (This client never registers for pushes in any case, so
+    /// TDLib does not produce them.)
     pub fn permits_preview(&self, chat_kind: Option<&ChatKind>) -> bool {
         chat_kind.is_some_and(|kind| !matches!(kind, ChatKind::Secret { .. }))
             && self.group_kind != NotificationGroupKind::SecretChat
@@ -420,8 +436,13 @@ impl NotificationItem {
     }
 }
 
+/// The preview of a push notification. Its text is the sender's and goes
+/// straight into a desktop notification, so it is filtered here like every
+/// other remote string at this boundary; there are no entities that need it
+/// kept whole.
 fn push_content_summary(v: &Value) -> String {
-    let text = v["text"].as_str().unwrap_or("").trim();
+    let text = spoken(&v["text"]);
+    let text = text.trim();
     if !text.is_empty() {
         return text.to_owned();
     }
@@ -1151,6 +1172,11 @@ impl Chat {
             last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
             is_muted: parse_is_muted(v),
+            // Not a field of `chat`: only `updateChatOnlineMemberCount`
+            // brings it. The store takes a parsed chat from `updateNewChat`
+            // alone, which TDLib sends once per chat and before any count,
+            // so nothing it has learned is replaced by this 0. A path that
+            // re-parsed a chat already in the store would have to keep it.
             online_member_count: 0,
             message_auto_delete_time: v["message_auto_delete_time"].as_i64().unwrap_or(0),
             can_be_deleted_only_for_self: v["can_be_deleted_only_for_self"]
@@ -1985,9 +2011,11 @@ impl ReactionType {
             ReactionType::Emoji(emoji) => {
                 serde_json::json!({"@type": "reactionTypeEmoji", "emoji": emoji})
             }
+            // An `int64`, in the string form TDLib's JSON interface writes
+            // one in — the shape `ForumTopicIcon::to_json` sends it in too.
             ReactionType::CustomEmoji(custom_emoji_id) => serde_json::json!({
                 "@type": "reactionTypeCustomEmoji",
-                "custom_emoji_id": custom_emoji_id,
+                "custom_emoji_id": custom_emoji_id.to_string(),
             }),
             ReactionType::Paid => serde_json::json!({"@type": "reactionTypePaid"}),
         }
@@ -2429,11 +2457,17 @@ impl MessageContent {
     pub fn suggested_file_name(&self) -> String {
         let named = match self {
             MessageContent::Video { file_name, .. }
-            | MessageContent::Document { file_name, .. } => file_name.as_str(),
-            MessageContent::Audio { title, .. } => title.as_str(),
-            _ => "",
+            | MessageContent::Document { file_name, .. } => {
+                std::borrow::Cow::Borrowed(file_name.as_str())
+            }
+            // A title is not a path, so a `/` in it separates nothing: it is
+            // folded into the name, the way the sanitizer folds `\` and `:`,
+            // rather than letting the path reduction keep only what follows
+            // the last one — "AC/DC - Back in Black" losing its band.
+            MessageContent::Audio { title, .. } => std::borrow::Cow::Owned(title.replace('/', "_")),
+            _ => std::borrow::Cow::Borrowed(""),
         };
-        if let Some(name) = crate::text::sanitize_file_name(named) {
+        if let Some(name) = crate::text::sanitize_file_name(&named) {
             return name;
         }
         // Fall back to whatever TDLib named the cached file. That one is
@@ -2884,8 +2918,16 @@ fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
     let kind = v["type"]["@type"].as_str().unwrap_or("");
     let action = match kind {
         // The ordinary case, and the only one that needs no extra permission
-        // dialog: pressing the button sends its own label.
-        "keyboardButtonTypeText" => ButtonAction::SendText(text.clone()),
+        // dialog: pressing the button sends its own label — exactly as the
+        // bot wrote it, as Unigram sends `keyboardButton.text`, because that
+        // is what the bot matches the reply against. `text` is the label
+        // filtered for narration; a directional mark or padding character it
+        // lost would leave the press matching nothing.
+        "keyboardButtonTypeText" => ButtonAction::SendText(
+            v["text"]
+                .as_str()
+                .map_or_else(|| text.clone(), str::to_owned),
+        ),
         "keyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
             Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
             _ => ButtonAction::Unsupported(kind.to_owned()),
@@ -3260,6 +3302,23 @@ mod reply_markup_tests {
             markup,
             ReplyMarkup::Keyboard { one_time: true, .. }
         ));
+    }
+
+    /// The bot recognises the press by the label it wrote, so the label is
+    /// sent exactly — directional mark, padding and all — while the name
+    /// read out is the filtered one.
+    #[test]
+    fn a_reply_keyboard_button_sends_its_label_as_the_bot_wrote_it() {
+        let label = "\u{200F}Saldo \u{2063}";
+        let markup = ReplyMarkup::parse(&json!({
+            "@type": "replyMarkupShowKeyboard",
+            "rows": [[{"text": label, "type": {"@type": "keyboardButtonTypeText"}}]],
+        }));
+        assert_eq!(markup.buttons()[0].text, "Saldo");
+        assert_eq!(
+            markup.buttons()[0].action,
+            ButtonAction::SendText(label.into())
+        );
     }
 
     /// A buy button has no payload: the carrying message identifies the
@@ -3707,17 +3766,81 @@ mod tests {
     }
 
     /// A track title is metadata, not a file name, and slashes are ordinary
-    /// in one.
+    /// in one: it stays one entry, and none of the title is lost to it.
     #[test]
     fn an_audio_title_is_reduced_to_one_entry() {
-        let audio = MessageContent::Audio {
+        let audio = |title: &str| MessageContent::Audio {
             caption: String::new(),
             file: FileRef::default(),
             duration: 200,
-            title: "AC/DC - Back in Black".into(),
+            title: title.into(),
             performer: String::new(),
         };
-        assert_eq!(audio.suggested_file_name(), "DC - Back in Black");
+        assert_eq!(
+            audio("AC/DC - Back in Black").suggested_file_name(),
+            "AC_DC - Back in Black"
+        );
+        // Still never a path, however the title is written.
+        assert_eq!(
+            audio("../../.config/autostart/x.desktop").suggested_file_name(),
+            "_.._.config_autostart_x.desktop"
+        );
+    }
+
+    /// A push preview is the sender's text, put straight into a desktop
+    /// notification: it is filtered like every other remote string.
+    #[test]
+    fn a_push_preview_loses_its_invisible_formatting() {
+        let item = NotificationItem::parse(
+            1,
+            5,
+            NotificationGroupKind::Messages,
+            &serde_json::json!({
+                "id": 2,
+                "type": {
+                    "@type": "notificationTypeNewPushMessage",
+                    "message_id": 3,
+                    "sender_name": "Bob",
+                    "content": {"@type": "pushMessageContentText", "text": " Pay\u{202E}lapyap\u{200B} "},
+                },
+            }),
+        );
+        match item.payload {
+            NotificationPayload::PushMessage { summary, .. } => assert_eq!(summary, "Paylapyap"),
+            other => panic!("expected a push message, got {other:?}"),
+        }
+    }
+
+    /// Sticker set ids are `int64`, which arrive as strings: a set that is
+    /// there must not read as removed.
+    #[test]
+    fn a_sticker_set_change_reads_its_int64_id() {
+        for kind in [
+            "chatEventStickerSetChanged",
+            "chatEventCustomEmojiStickerSetChanged",
+        ] {
+            let removed = |new: &str| match ChatEventAction::parse(&serde_json::json!({
+                "@type": kind,
+                "old_sticker_set_id": "0",
+                "new_sticker_set_id": new,
+            })) {
+                ChatEventAction::StickerSetChanged { removed }
+                | ChatEventAction::CustomEmojiStickerSetChanged { removed } => removed,
+                other => panic!("{kind} parsed as {other:?}"),
+            };
+            assert!(!removed("5704000000000000001"), "{kind}");
+            assert!(removed("0"), "{kind}");
+        }
+    }
+
+    /// A custom emoji reaction goes back to TDLib as the `int64` string it
+    /// came as, and reads back as itself.
+    #[test]
+    fn a_custom_emoji_reaction_is_sent_in_tdlibs_int64_form() {
+        let reaction = ReactionType::CustomEmoji(5_704_000_000_000_000_001);
+        let json = reaction.to_json();
+        assert_eq!(json["custom_emoji_id"], "5704000000000000001");
+        assert_eq!(ReactionType::parse(&json), Some(reaction));
     }
 
     /// A display name or chat title is spoken next to other narration
@@ -4360,12 +4483,14 @@ impl ChatEventAction {
                 old_chat_id: number("old_linked_chat_id"),
                 new_chat_id: number("new_linked_chat_id"),
             },
+            // Sticker set ids are `int64`, which TDLib's JSON writes as a
+            // string: `number` would read every one as 0, "removed".
             "chatEventStickerSetChanged" => ChatEventAction::StickerSetChanged {
-                removed: number("new_sticker_set_id") == 0,
+                removed: parse_int64(&v["new_sticker_set_id"]) == 0,
             },
             "chatEventCustomEmojiStickerSetChanged" => {
                 ChatEventAction::CustomEmojiStickerSetChanged {
-                    removed: number("new_sticker_set_id") == 0,
+                    removed: parse_int64(&v["new_sticker_set_id"]) == 0,
                 }
             }
             "chatEventAvailableReactionsChanged" => ChatEventAction::AvailableReactionsChanged,

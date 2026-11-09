@@ -3,7 +3,7 @@
 //! `.await`; write methods live on `StoreWriter`, which only the reducer owns.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::types::*;
@@ -188,6 +188,30 @@ impl ChatListIndex {
     }
 }
 
+/// The few fields of a chat that send and attach rights are decided from,
+/// copied out under the read lock: the rest of a `Chat` — title, photo,
+/// draft, last message — is owned data those questions never read.
+#[derive(Clone, Copy)]
+struct RightsFacts {
+    kind: ChatKind,
+    supergroup_id: i64,
+    basic_group_id: i64,
+    permissions: ChatPermissions,
+    block_list: Option<BlockList>,
+}
+
+impl RightsFacts {
+    fn of(chat: &Chat) -> RightsFacts {
+        RightsFacts {
+            kind: chat.kind,
+            supergroup_id: chat.supergroup_id,
+            basic_group_id: chat.basic_group_id,
+            permissions: chat.permissions,
+            block_list: chat.block_list,
+        }
+    }
+}
+
 /// Typed cache of TDLib options that arrive as `updateOption`.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -226,7 +250,9 @@ pub struct Store {
     /// consumer can read the list without re-sorting it.
     pub(crate) group_call_participants: RwLock<HashMap<GroupCallId, Vec<GroupCallParticipant>>>,
     pub(crate) call_signals: RwLock<HashMap<CallId, VecDeque<CallSignal>>>,
-    pub(crate) next_call_signal_sequence: RwLock<u64>,
+    /// The last signaling sequence handed out; only ever counts up, and is
+    /// advanced only under the `call_signals` write lock.
+    pub(crate) next_call_signal_sequence: AtomicU64,
     pub(crate) notification_groups: RwLock<HashMap<i32, (ChatId, NotificationGroupKind)>>,
     pub(crate) notifications: RwLock<HashMap<NotificationKey, NotificationItem>>,
     pub(crate) notifications_synchronized: AtomicBool,
@@ -388,19 +414,35 @@ impl Store {
     /// The user's own standing in a chat, or `None` for private and secret
     /// chats (and for a group that has not reached the store yet).
     pub fn member_status(&self, chat: &Chat) -> Option<ChatMemberStatus> {
+        self.member_status_in(RightsFacts::of(chat))
+    }
+
+    fn member_status_in(&self, chat: RightsFacts) -> Option<ChatMemberStatus> {
         match chat.kind {
             ChatKind::Supergroup { .. } => self
-                .supergroup(chat.supergroup_id)
+                .supergroups
+                .read_unpoisoned()
+                .get(&chat.supergroup_id)
                 .map(|group| group.status),
-            ChatKind::BasicGroup => self.basic_group(chat.basic_group_id).map(|g| g.status),
+            ChatKind::BasicGroup => self
+                .basic_groups
+                .read_unpoisoned()
+                .get(&chat.basic_group_id)
+                .map(|group| group.status),
             ChatKind::Private { .. } | ChatKind::Secret { .. } => None,
         }
+    }
+
+    /// Whether the user is a bot, read without copying the user out.
+    fn is_bot(&self, user_id: UserId) -> bool {
+        self.with_user(user_id, |user| user.kind == crate::types::UserKind::Bot)
+            .unwrap_or(false)
     }
 
     /// What the user may send in a chat. Unknown chat → nothing is offered,
     /// because there is no conversation to write into.
     pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
-        match self.chat(chat_id) {
+        match self.with_chat(chat_id, RightsFacts::of) {
             Some(chat) => {
                 // A blocked peer answers before anything else a private chat
                 // could say: Telegram takes the message box away and offers
@@ -408,10 +450,7 @@ impl Store {
                 // whatever the chat's other state is.
                 if crate::block::blocks_messaging(chat.block_list) {
                     if let Some(user_id) = chat.kind.peer_user_id() {
-                        let bot = matches!(
-                            self.user(user_id).map(|user| user.kind),
-                            Some(crate::types::UserKind::Bot)
-                        );
+                        let bot = self.is_bot(user_id);
                         return crate::permissions::SendRights {
                             text: false,
                             voice: false,
@@ -438,7 +477,7 @@ impl Store {
                         };
                     }
                 }
-                let status = self.member_status(&chat);
+                let status = self.member_status_in(chat);
                 crate::permissions::send_rights(&chat.kind, chat.permissions, status)
             }
             None => crate::permissions::SendRights {
@@ -453,19 +492,17 @@ impl Store {
     /// the other party in a private chat is, so it is resolved from the user
     /// cache rather than guessed.
     pub fn attach_rights(&self, chat_id: ChatId) -> crate::permissions::AttachRights {
-        let Some(chat) = self.chat(chat_id) else {
+        let Some(chat) = self.with_chat(chat_id, RightsFacts::of) else {
             return crate::permissions::AttachRights::default();
         };
         let peer = chat.kind.peer_user_id().map_or_else(
             crate::permissions::PrivatePeer::default,
             |user_id| crate::permissions::PrivatePeer {
-                is_bot: self
-                    .user(user_id)
-                    .is_some_and(|user| user.kind == crate::types::UserKind::Bot),
+                is_bot: self.is_bot(user_id),
                 is_self: user_id == self.my_id(),
             },
         );
-        let status = self.member_status(&chat);
+        let status = self.member_status_in(chat);
         crate::permissions::attach_rights(&chat.kind, chat.permissions, status, peer)
     }
 
@@ -558,6 +595,8 @@ impl StoreWriter {
         self.store.links.write_unpoisoned().relink(id, old, new);
     }
 
+    /// [`StoreWriter::update_chat`] for a closure with nothing to report;
+    /// the same rules for the closure apply.
     pub(crate) fn with_chat_mut(&self, id: ChatId, f: impl FnOnce(&mut Chat)) -> bool {
         self.update_chat(id, f).is_some()
     }
@@ -566,8 +605,16 @@ impl StoreWriter {
     /// compare the previous value against the new one inside the single write
     /// lock, instead of cloning the whole chat first just to read two fields.
     ///
+    /// The closure runs under the chats write lock, so it must not block and
+    /// must not read the store: std's `RwLock` is not reentrant, so reading
+    /// any chat from inside it — `Store::chat`, `send_rights`, a sender's
+    /// name — deadlocks this thread. It should change fields and nothing
+    /// more.
+    ///
     /// The closure may change what the chat is linked by (its video chat,
     /// say), so the reverse lookups are brought along before the lock goes.
+    /// That nests `links` inside `chats`, the order [`StoreWriter::upsert_chat`]
+    /// takes them in too; nothing takes `chats` while holding `links`.
     pub(crate) fn update_chat<R>(&self, id: ChatId, f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
         let mut chats = self.store.chats.write_unpoisoned();
         let chat = chats.get_mut(&id)?;
@@ -674,7 +721,13 @@ impl StoreWriter {
         self.store.files.write_unpoisoned().insert(file.id, file);
     }
 
+    /// A call that has ended takes its signaling queue with it: nothing
+    /// reads a finished call's packets, and otherwise each call would keep
+    /// up to a full queue of them for the rest of the session.
     pub(crate) fn upsert_call(&self, call: Call) {
+        if call.state.is_terminal() {
+            self.store.call_signals.write_unpoisoned().remove(&call.id);
+        }
         self.store.calls.write_unpoisoned().insert(call.id, call);
     }
 
@@ -685,18 +738,17 @@ impl StoreWriter {
             .insert(call.id, call);
     }
 
-    /// Applies one participant update. Returns the merged list so the reducer
-    /// can publish without re-reading, and drops a participant whose `order`
-    /// TDLib has emptied.
+    /// Applies one participant update, dropping a participant whose `order`
+    /// TDLib has emptied. Nothing is handed back: the event that follows is
+    /// id-only, and its consumers re-read the list.
     pub(crate) fn apply_group_call_participant(
         &self,
         group_call_id: GroupCallId,
         participant: GroupCallParticipant,
-    ) -> Vec<GroupCallParticipant> {
+    ) {
         let mut all = self.store.group_call_participants.write_unpoisoned();
         let existing = all.entry(group_call_id).or_default();
         *existing = crate::group_call::merge_participant(existing, participant);
-        existing.clone()
     }
 
     /// Replaces a call's participant list wholesale, for the reply to
@@ -713,14 +765,21 @@ impl StoreWriter {
             .insert(group_call_id, participants);
     }
 
+    /// Queues one signaling packet and returns its sequence number.
+    ///
+    /// The number is taken under the queue's own lock, so the queue is in
+    /// sequence order whoever pushes — the consumer's `sequence > cursor`
+    /// filter could not recover from two pushes landing the other way round.
+    /// A `u64` counted up once per packet never wraps in practice: at a
+    /// million packets a second it would take over half a million years.
     pub(crate) fn push_call_signal(&self, call_id: CallId, data: Vec<u8>) -> u64 {
         const CAP: usize = 256;
-        let sequence = {
-            let mut next = self.store.next_call_signal_sequence.write_unpoisoned();
-            *next = next.saturating_add(1);
-            *next
-        };
         let mut all = self.store.call_signals.write_unpoisoned();
+        let sequence = self
+            .store
+            .next_call_signal_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         let signals = all.entry(call_id).or_default();
         signals.push_back(CallSignal { sequence, data });
         while signals.len() > CAP {
@@ -1016,6 +1075,31 @@ mod tests {
         assert!(store.secret_chat(5).is_some());
         writer.clear();
         assert!(store.secret_chat(5).is_none());
+    }
+
+    /// A finished call's packets are read by nobody, so they do not stay for
+    /// the rest of the session; a call still going keeps its own.
+    #[test]
+    fn an_ended_call_takes_its_signaling_queue_with_it() {
+        let (store, writer) = writer();
+        let call = |id: CallId, state: &str| {
+            Call::parse(&serde_json::json!({
+                "id": id,
+                "user_id": 3,
+                "state": {"@type": state},
+            }))
+        };
+        writer.push_call_signal(7, vec![1]);
+        writer.push_call_signal(8, vec![2]);
+        writer.upsert_call(call(7, "callStateExchangingKeys"));
+        assert_eq!(store.call_signals_after(7, 0).len(), 1);
+        writer.upsert_call(call(7, "callStateDiscarded"));
+        assert!(store.call_signals_after(7, 0).is_empty());
+        writer.upsert_call(call(8, "callStateError"));
+        assert!(store.call_signals_after(8, 0).is_empty());
+        // The count goes on, so a later call's packets are still after any
+        // cursor an earlier one left behind.
+        assert_eq!(writer.push_call_signal(9, vec![3]), 3);
     }
 
     /// A call consumer's cursor is a sequence number; restarting the count

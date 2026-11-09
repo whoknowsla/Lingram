@@ -24,6 +24,11 @@ impl Session {
     /// topics there — the topic list owns its rows, exactly as the members
     /// list owns its page, and a `TopicUpdated` event tells it which row to
     /// re-read.
+    ///
+    /// `limit` is held to TDLib's ceiling of 100 topics a page. One below 1
+    /// is a caller's mistake, and it is sent as it is so that TDLib refuses
+    /// it ("Invalid limit specified") — rather than quietly asking for a
+    /// single topic, which reads as a list that ends after one row.
     pub async fn forum_topics(
         &self,
         chat_id: ChatId,
@@ -33,15 +38,7 @@ impl Session {
     ) -> TdResult<ForumTopicPage> {
         let raw = self
             .handle
-            .send_raw(json!({
-                "@type": "getForumTopics",
-                "chat_id": chat_id,
-                "query": query,
-                "offset_date": offset.date,
-                "offset_message_id": offset.message_id,
-                "offset_forum_topic_id": offset.topic_id,
-                "limit": limit.clamp(1, 100),
-            }))
+            .send_raw(forum_topics_request(chat_id, query, offset, limit))
             .await?;
         parse_forum_topic_page(&raw)
     }
@@ -295,6 +292,27 @@ impl Session {
     }
 }
 
+/// TDLib's most topics in one `getForumTopics` page.
+const MAX_FORUM_TOPICS_PER_PAGE: i64 = 100;
+
+/// The `getForumTopics` request [`Session::forum_topics`] sends.
+fn forum_topics_request(
+    chat_id: ChatId,
+    query: &str,
+    offset: ForumTopicOffset,
+    limit: i64,
+) -> Value {
+    json!({
+        "@type": "getForumTopics",
+        "chat_id": chat_id,
+        "query": query,
+        "offset_date": offset.date,
+        "offset_message_id": offset.message_id,
+        "offset_forum_topic_id": offset.topic_id,
+        "limit": limit.min(MAX_FORUM_TOPICS_PER_PAGE),
+    })
+}
+
 /// `forumTopics`, with its cursor checked.
 ///
 /// TDLib takes the next cursor from the page's last topic
@@ -414,6 +432,19 @@ mod tests {
             .expect("the end")
             .topics
             .is_empty());
+    }
+
+    /// Past TDLib's ceiling the page is held to it; below 1 the request goes
+    /// as asked, for TDLib to refuse, rather than as a one-topic page.
+    #[test]
+    fn a_page_limit_is_capped_but_never_raised() {
+        let limit = |asked: i64| {
+            forum_topics_request(1, "", ForumTopicOffset::default(), asked)["limit"].as_i64()
+        };
+        assert_eq!(limit(40), Some(40));
+        assert_eq!(limit(500), Some(100));
+        assert_eq!(limit(0), Some(0));
+        assert_eq!(limit(-3), Some(-3));
     }
 
     #[test]

@@ -65,6 +65,20 @@ macro_rules! commands {
 
         const COMMAND_COUNT: usize = [$(Command::$command),+].len();
 
+        // `Command::default_chord_ref` indexes by discriminant into a table
+        // built in `ALL`'s order; a variant out of step with `ALL` stops the
+        // build rather than reading another command's chord.
+        const _: () = {
+            let mut index = 0;
+            while index < COMMAND_COUNT {
+                assert!(
+                    Command::ALL[index] as usize == index,
+                    "Command::ALL is not in discriminant order"
+                );
+                index += 1;
+            }
+        };
+
         impl Command {
             /// Every command, in table order: the order a category's page
             /// lists them in, and the order defaults claim their keys.
@@ -410,7 +424,8 @@ impl Command {
                 })
                 .collect()
         });
-        // `ALL` is the declaration order, which is the discriminant order.
+        // `ALL` is the declaration order, which is the discriminant order —
+        // checked when the table is compiled, beside `COMMAND_COUNT`.
         &defaults[self as usize]
     }
 
@@ -724,6 +739,13 @@ fn is_text_editing(chord: &Chord) -> bool {
 ///   are allowed there, as `r` for Reply has always been; only the keys that
 ///   move the list cursor need Control or Alt.
 pub fn accepts(command: Command, chord: &Chord) -> bool {
+    // A chord is kept as its accelerator text. One that does not read back
+    // as itself — a key GDK can report but `Chord::parse` refuses, such as
+    // F25 — would be stored, dropped at the next start, and the shortcut
+    // silently back on its default.
+    if Chord::parse(&chord.to_accelerator()).as_ref() != Some(chord) {
+        return false;
+    }
     let key = chord.key();
     if is_reserved_key(key) {
         return false;
@@ -897,8 +919,22 @@ impl Overrides {
             return None;
         }
         let losers = Keymap::new(self).conflicts(command, &chord);
+        // A stored choice of the same chord that already lost it — a file
+        // naming one chord twice — holds nothing in the keymap, so it is not
+        // a loser to report. But it is still a claim, and the next keymap
+        // build replays the user's choices in table order: one listed before
+        // `command` would take the chord back from it. It is cleared
+        // silently; it had no shortcut before and has none after.
+        let stale: Vec<Command> = Command::ALL
+            .into_iter()
+            .filter(|other| {
+                command.collides(*other)
+                    && !losers.contains(other)
+                    && self.choice(*other) == Some(Some(chord.clone()))
+            })
+            .collect();
         self.set(command, Some(chord));
-        for loser in &losers {
+        for loser in losers.iter().chain(&stale) {
             self.set(*loser, None);
         }
         Some(losers)
@@ -1292,6 +1328,46 @@ mod tests {
         let keymap = Keymap::new(&overrides);
         assert!(keymap.matches(Command::Reply, &chord("q")));
         assert_eq!(keymap.chord(Command::Edit), None);
+    }
+
+    /// The chord such a file repeats, given to a third command: the copy
+    /// that already lost it holds nothing to report, but it must not take
+    /// the chord back from the command the user just gave it to.
+    #[test]
+    fn a_chord_moved_past_a_repeat_in_the_file_stays_where_it_was_put() {
+        let mut overrides = Overrides::default();
+        overrides.0.insert("reply".into(), Some("q".into()));
+        overrides.0.insert("edit".into(), Some("q".into()));
+        // Only Reply held it, so only Reply has lost something to say.
+        assert_eq!(
+            overrides.assign(Command::Forward, chord("q")),
+            Some(vec![Command::Reply])
+        );
+        let keymap = Keymap::new(&overrides);
+        assert!(keymap.matches(Command::Forward, &chord("q")));
+        assert_eq!(keymap.chord(Command::Reply), None);
+        // Edit had no shortcut before, and has none now.
+        assert_eq!(keymap.chord(Command::Edit), None);
+    }
+
+    /// GDK reports F25 to F35 on keyboards that have them, but the settings
+    /// file reads only F1 to F24, so such a chord would be kept for one run
+    /// and silently gone at the next: it is refused in the editor instead.
+    #[test]
+    fn a_key_the_settings_file_cannot_read_back_is_refused() {
+        for (command, modifier) in [(Command::Reply, false), (Command::SearchChats, true)] {
+            let high = Chord::new("F25", modifier, false, false);
+            assert!(!accepts(command, &high), "{command:?}");
+            assert_eq!(
+                Capture::Waiting.step(command, Some(&high)),
+                CaptureStep::Ignore
+            );
+            let mut overrides = Overrides::default();
+            assert_eq!(overrides.assign(command, high), None);
+            assert!(overrides.is_empty());
+            // The highest key the file does read is still a shortcut.
+            assert!(accepts(command, &Chord::new("F24", modifier, false, false)));
+        }
     }
 
     /// The user's choice beats a default that arrives later on the same key.

@@ -162,8 +162,12 @@ pub struct TopicContext {
 impl TopicContext {
     /// Whether this account opened the topic. The schema's "unless the user
     /// is creator of the topic" exception hangs off exactly this.
+    ///
+    /// `my_id` is 0 until TDLib's `my_id` option has arrived (`Options`
+    /// starts there), and 0 is no user — so an id not yet known owns
+    /// nothing, rather than every topic whose creator also reads as 0.
     fn is_mine(&self) -> bool {
-        self.creator_id == Some(MessageSender::User(self.my_id)) && self.my_id != 0
+        self.my_id != 0 && self.creator_id == Some(MessageSender::User(self.my_id))
     }
 
     fn manages_topics(&self) -> bool {
@@ -174,6 +178,18 @@ impl TopicContext {
     /// topic. The General topic is nobody's, so only the right opens it.
     fn may_edit(&self) -> bool {
         self.manages_topics() || (self.is_mine() && !self.is_general)
+    }
+
+    /// Deleting stays with administrators, and among them follows the right
+    /// `deleteForumTopic` names — `can_delete_messages`, not
+    /// `can_manage_topics`. TDLib refuses anyone without it before asking
+    /// the server ("Not enough rights to delete the topic",
+    /// `ForumTopicManager::delete_forum_topic`) unless they opened the topic
+    /// themselves; that one it passes on for the server to decide, so an
+    /// administrator's own topic keeps its Delete.
+    fn may_delete(&self) -> bool {
+        self.my_status.is_privileged()
+            && (self.my_status.rights().can_delete_messages || self.is_mine())
     }
 }
 
@@ -223,7 +239,7 @@ pub fn topic_menu(context: &TopicContext) -> Vec<MenuEntry<TopicAction>> {
 
     // Its own group, and never for General: `deleteForumTopic` removes every
     // message in it, and the General topic cannot be removed at all.
-    let delete = (!context.is_general && context.manages_topics())
+    let delete = (!context.is_general && context.may_delete())
         .then_some(TopicAction::Delete)
         .into_iter()
         .collect();
@@ -528,6 +544,47 @@ mod tests {
         let entries = items(&member);
         assert!(!entries.contains(&TopicAction::Hide));
         assert!(!entries.contains(&TopicAction::Close));
+    }
+
+    /// The chat's owner holds every right without a rights object of their
+    /// own (`ChatMemberStatus::rights` makes one up), so the owner's menu is
+    /// the whole menu.
+    #[test]
+    fn the_owner_is_offered_everything_an_ordinary_topic_allows() {
+        let entries = items(&context(ChatMemberStatus::OWNER));
+        for action in [
+            TopicAction::Open,
+            TopicAction::Mute,
+            TopicAction::Edit,
+            TopicAction::Pin,
+            TopicAction::Close,
+            TopicAction::Delete,
+        ] {
+            assert!(entries.contains(&action), "{action:?} missing: {entries:?}");
+        }
+        let mut general = context(ChatMemberStatus::OWNER);
+        general.is_general = true;
+        assert!(items(&general).contains(&TopicAction::Hide));
+    }
+
+    /// Delete follows the right TDLib checks for it, which is not the one
+    /// that manages topics: offered to whoever may delete messages, and
+    /// not to a topic manager for somebody else's topic, which TDLib
+    /// refuses — though still for their own, which it lets through.
+    #[test]
+    fn deleting_a_topic_follows_the_right_to_delete_messages() {
+        let deleter = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        });
+        let entries = items(&context(deleter));
+        assert!(entries.contains(&TopicAction::Delete));
+        assert!(!entries.contains(&TopicAction::Pin));
+
+        assert!(!items(&context(manager())).contains(&TopicAction::Delete));
+        let mut own = context(manager());
+        own.creator_id = Some(MessageSender::User(ME));
+        assert!(items(&own).contains(&TopicAction::Delete));
     }
 
     #[test]

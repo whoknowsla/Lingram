@@ -42,6 +42,11 @@
 /// hide the annotated text — the tag characters, which spell out text that is
 /// never shown, and the byte-order mark. They pad a name out of view, split a
 /// word the reader would otherwise pronounce, or carry text nobody can see.
+/// The script-specific format controls that draw nothing of their own are in
+/// it too: the Egyptian hieroglyph joiners and segment marks, the shorthand
+/// format controls and the musical beam, tie, slur and phrase marks. Format
+/// controls that *are* drawn — the Arabic number signs, the Syriac
+/// abbreviation mark — are visible text and stay.
 ///
 /// The Hangul fillers (U+115F, U+1160, U+3164, U+FFA0) are letters, not
 /// formatting, and stay: a name made only of them would be left empty, and
@@ -58,6 +63,9 @@ pub(crate) fn is_invisible_formatting(c: char) -> bool {
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
     )
 }
@@ -83,9 +91,19 @@ const ZERO_WIDTH_JOINER: char = '\u{200D}';
 const WAVING_BLACK_FLAG: char = '\u{1F3F4}';
 const CANCEL_TAG: char = '\u{E007F}';
 
-/// Roughly Unicode's `Extended_Pictographic`: the blocks the components of
-/// emoji ZWJ sequences come from (people, objects, arrows, symbols,
-/// dingbats, geometric shapes).
+/// The blocks the components of emoji ZWJ sequences come from (people,
+/// objects, arrows, symbols, dingbats, geometric shapes) — what a joiner
+/// next to a character needs to know, rather than Unicode's
+/// `Extended_Pictographic` itself.
+///
+/// It covers every component Unicode's recommended ZWJ sequences use: the
+/// gender and profession signs, the heart, the snowflake, the black square
+/// of the black cat, the arrows of a person facing right. The
+/// `Extended_Pictographic` singletons outside these blocks — ©, ®, ™, ‼, ⁉,
+/// 〰, ㊗, ㊙ — join nothing, so a joiner beside one is dropped. The blocks also
+/// hold symbols no emoji sequence uses, and a joiner kept between two of
+/// those is harmless: it neither hides text nor splits a pronounced word,
+/// which is what the joiner rule is there to stop.
 fn is_pictographic(c: char) -> bool {
     matches!(
         c,
@@ -135,12 +153,39 @@ fn tag_sequence_len(chars: &[char]) -> Option<usize> {
 /// two of them, and a subdivision flag's tags. Elsewhere both go — a joiner
 /// inside a word splits what the reader pronounces.
 pub fn sanitize_spoken(input: &str) -> String {
+    filter_spoken(input, Some('\n'))
+}
+
+/// Filters an emoji's alternative text before it is spoken — a custom-emoji
+/// sticker's `emoji`, which its uploader wrote.
+///
+/// [`sanitize_spoken`], except that a line or paragraph separator goes
+/// rather than becoming a line break: one emoji has no lines. The joiner and
+/// the tag characters are kept exactly where they make a family, a
+/// profession or a flag one emoji, and nowhere else — the uploader chose
+/// this text, and a run of tag characters is hidden text in an emoji's label
+/// as much as in a name.
+pub fn sanitize_emoji(input: &str) -> String {
+    filter_spoken(input, None)
+}
+
+/// [`sanitize_spoken`]'s filter, with what a line or paragraph separator
+/// becomes: `line_break`, or nothing.
+fn filter_spoken(input: &str, line_break: Option<char>) -> String {
     if !input
         .chars()
         .any(|c| is_invisible_formatting(c) || is_stray_control(c) || is_line_separator(c))
     {
         return input.to_owned();
     }
+    // Whether a character is dropped whatever surrounds it. The joiner is
+    // the one invisible character that is decided by its neighbours.
+    let dropped = |c: char| {
+        c != ZERO_WIDTH_JOINER
+            && (is_invisible_formatting(c)
+                || is_stray_control(c)
+                || (line_break.is_none() && is_line_separator(c)))
+    };
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut at = 0;
@@ -152,36 +197,22 @@ pub fn sanitize_spoken(input: &str) -> String {
             continue;
         }
         if c == ZERO_WIDTH_JOINER {
-            if joins_emoji(out.chars().next_back(), chars.get(at + 1).copied()) {
+            // Judged by what it will sit between once the filter is done:
+            // the last character kept, and the next one that will be — so a
+            // control slipped in after the joiner neither breaks a real
+            // sequence nor lets the joiner through where there is none.
+            let after = chars[at + 1..].iter().copied().find(|&c| !dropped(c));
+            if joins_emoji(out.chars().next_back(), after) {
                 out.push(c);
             }
         } else if is_line_separator(c) {
-            out.push('\n');
-        } else if !is_invisible_formatting(c) && !is_stray_control(c) {
+            out.extend(line_break);
+        } else if !dropped(c) {
             out.push(c);
         }
         at += 1;
     }
     out
-}
-
-/// Filters an emoji's alternative text before it is spoken — a custom-emoji
-/// sticker's `emoji`, which its uploader wrote.
-///
-/// [`sanitize_spoken`] with one exception: the zero-width joiner and the tag
-/// characters always stay, because they are what makes a family, a
-/// profession or a flag one emoji rather than a run of separate ones. They
-/// join glyphs; they do not reorder text, which is what the filter exists to
-/// stop.
-pub fn sanitize_emoji(input: &str) -> String {
-    input
-        .chars()
-        .filter(|&c| {
-            c == ZERO_WIDTH_JOINER
-                || ('\u{E0020}'..=CANCEL_TAG).contains(&c)
-                || (!is_invisible_formatting(c) && !is_stray_control(c) && !is_line_separator(c))
-        })
-        .collect()
 }
 
 /// Characters TDLib's own `clean_filename` refuses, plus the path separator
@@ -252,6 +283,10 @@ const MAX_EXTENSION_CHARS: usize = 16;
 /// of its stem: the extension stays, because a `.pdf` cut away leaves a file
 /// nothing will open, and the cut never leaves the stem ending in the
 /// whitespace the name's own end was trimmed of.
+///
+/// An extension that leaves no room for any stem is cut with the rest
+/// instead: kept whole it would be the entire name — longer than `max`, or
+/// a dot-leading, hidden file with no name at all.
 fn truncate_keeping_extension(name: &str, max: usize) -> String {
     if name.len() <= max {
         return name.to_owned();
@@ -262,11 +297,21 @@ fn truncate_keeping_extension(name: &str, max: usize) -> String {
         }
         _ => (name, ""),
     };
-    let mut cut = max.saturating_sub(extension.len()).min(stem.len());
-    while !stem.is_char_boundary(cut) {
+    let kept = cut_at_most(stem, max.saturating_sub(extension.len()));
+    if kept.is_empty() {
+        return cut_at_most(name, max).to_owned();
+    }
+    format!("{kept}{extension}")
+}
+
+/// The longest start of `text` within `max` bytes that ends on a character,
+/// without the whitespace the cut leaves at its end.
+fn cut_at_most(text: &str, max: usize) -> &str {
+    let mut cut = max.min(text.len());
+    while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}{extension}", stem[..cut].trim_end())
+    text[..cut].trim_end()
 }
 
 #[cfg(test)]
@@ -402,6 +447,23 @@ mod tests {
         assert!(cleaned.ends_with("é.txt"));
     }
 
+    /// The cut holds to its limit whatever the limit is: an extension that
+    /// would leave no stem is cut with the rest, never kept as the whole —
+    /// too long, and hidden — name.
+    #[test]
+    fn an_extension_that_fills_the_limit_is_cut_with_the_rest() {
+        assert_eq!(truncate_keeping_extension("abcdef.pdf", 4), "abcd");
+        assert_eq!(
+            truncate_keeping_extension("abcdef.verylongext", 8),
+            "abcdef.v"
+        );
+        // Room for one character of stem is still room.
+        assert_eq!(truncate_keeping_extension("abcdef.pdf", 5), "a.pdf");
+        // A stem cut inside its first wide character is no stem either.
+        assert_eq!(truncate_keeping_extension("éé.pdf", 5), "éé.");
+        assert_eq!(truncate_keeping_extension("éé.pdf", 4), "éé");
+    }
+
     /// What can carry a name out of earshot: separators, fillers of the
     /// format-control kind, annotations, tag characters.
     #[test]
@@ -448,5 +510,81 @@ mod tests {
         // Tags with no flag to spell, or a flag never closed, are hidden text.
         assert_eq!(sanitize_spoken("\u{1F3F4}\u{E0067}\u{E0062}"), "\u{1F3F4}");
         assert_eq!(sanitize_emoji(scotland), scotland);
+    }
+
+    /// A custom emoji's text is its uploader's: tag characters there spell
+    /// out hidden text as surely as in a name, and a joiner between letters
+    /// splits a word. Only the sequences that make one emoji keep them.
+    #[test]
+    fn an_emoji_label_keeps_joiners_and_tags_only_where_they_make_an_emoji() {
+        assert_eq!(
+            sanitize_emoji("\u{1F600}\u{E0069}\u{E0067}\u{E006E}"),
+            "\u{1F600}"
+        );
+        assert_eq!(sanitize_emoji("no\u{200D}te"), "note");
+        assert_eq!(sanitize_emoji("\u{1F3F4}\u{E0067}\u{E0062}"), "\u{1F3F4}");
+        let doctor = "\u{1F9D1}\u{200D}\u{2695}\u{FE0F}";
+        assert_eq!(sanitize_emoji(doctor), doctor);
+        // One emoji has no lines.
+        assert_eq!(sanitize_emoji("\u{1F600}\u{2028}"), "\u{1F600}");
+    }
+
+    /// A joiner is judged by what it ends up between: a removed control
+    /// after it neither breaks the sequence nor lets the joiner into a word.
+    #[test]
+    fn a_joiner_is_judged_by_the_characters_kept_around_it() {
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        assert_eq!(
+            sanitize_spoken("\u{1F468}\u{200D}\u{2066}\u{1F469}"),
+            family
+        );
+        assert_eq!(
+            sanitize_spoken("\u{1F468}\u{2066}\u{200D}\u{1F469}"),
+            family
+        );
+        assert_eq!(sanitize_spoken("\u{1F468}\u{200D}\u{200B}x"), "\u{1F468}x");
+    }
+
+    /// Every component Unicode's recommended ZWJ sequences join, so none of
+    /// those sequences loses its joiner: gender and profession signs, heart,
+    /// snowflake, the black cat's square, a person facing right, a rainbow,
+    /// fire, a speech bubble, a collision, a broken chain.
+    #[test]
+    fn every_component_of_an_emoji_sequence_is_pictographic() {
+        for c in [
+            '\u{2640}',
+            '\u{2642}',
+            '\u{2695}',
+            '\u{2696}',
+            '\u{2708}',
+            '\u{2764}',
+            '\u{2744}',
+            '\u{26A7}',
+            '\u{26D3}',
+            '\u{2B1B}',
+            '\u{2194}',
+            '\u{2195}',
+            '\u{27A1}',
+            '\u{1F308}',
+            '\u{1F525}',
+            '\u{1F5E8}',
+            '\u{1F4A5}',
+            '\u{1F9B0}',
+            '\u{1F3FB}',
+            '\u{1FAF2}',
+        ] {
+            assert!(is_pictographic(c), "U+{:04X}", u32::from(c));
+        }
+    }
+
+    /// Format controls of particular scripts draw nothing either, and carry
+    /// a name out of earshot the same way.
+    #[test]
+    fn script_format_controls_that_draw_nothing_are_removed() {
+        assert_eq!(sanitize_spoken("a\u{1D173}b\u{1D17A}c"), "abc");
+        assert_eq!(sanitize_spoken("a\u{13430}b\u{1343F}c"), "abc");
+        assert_eq!(sanitize_spoken("a\u{1BCA0}b\u{1BCA3}c"), "abc");
+        // The Arabic number sign is a format control that is drawn: it stays.
+        assert_eq!(sanitize_spoken("\u{0600}12"), "\u{0600}12");
     }
 }

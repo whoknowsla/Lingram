@@ -421,22 +421,73 @@ fn set_aside_unreadable(path: &Path) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".unreadable-{stamp}"));
-    let kept = path.with_file_name(name);
-    match std::fs::rename(path, &kept) {
-        Ok(()) => tracing::warn!(path = %kept.display(), "kept the unreadable settings file"),
-        Err(e) => tracing::warn!(error = %e, "could not move the unreadable settings file aside"),
+    set_aside_unreadable_at(path, stamp);
+}
+
+/// [`set_aside_unreadable`] with the clock read already, so a test can make
+/// two bad starts happen within the same second.
+///
+/// The seconds alone do not make the name unique — two bad starts within
+/// one second, or a clock set back, arrive at a name already taken, and a
+/// rename onto it would replace the copy kept there. So a taken name moves
+/// on to `…-<seconds>-1`, `-2` and so on, until one is free.
+fn set_aside_unreadable_at(path: &Path, stamp: u64) {
+    /// Far more bad starts than one second, or one clock, can hold.
+    const ATTEMPTS: u32 = 1000;
+    let base = path.file_name().unwrap_or_default();
+    for attempt in 0..ATTEMPTS {
+        let mut name = base.to_os_string();
+        name.push(format!(".unreadable-{stamp}"));
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
+        let kept = path.with_file_name(name);
+        match std::fs::symlink_metadata(&kept) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A name that cannot be looked at cannot be known to be free.
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move the unreadable settings file aside");
+                return;
+            }
+        }
+        match std::fs::rename(path, &kept) {
+            Ok(()) => tracing::warn!(path = %kept.display(), "kept the unreadable settings file"),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move the unreadable settings file aside")
+            }
+        }
+        return;
     }
+    tracing::warn!("could not move the unreadable settings file aside: every name is taken");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn settings_round_trip_through_disk() {
-        let dir = std::env::temp_dir().join(format!("lingram-settings-{}", std::process::id()));
-        let settings = AppSettings {
+
+    /// An empty directory of this test's own. The name carries the test, the
+    /// process and a counter, and whatever an earlier run left under it is
+    /// removed first: a stale `settings.json` in the shared temporary
+    /// directory would otherwise decide what a test loads.
+    fn scratch(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lingram-settings-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        // `create_dir`, not `create_dir_all`: a directory that is still there
+        // is not this run's, and the test stops rather than read from it.
+        std::fs::create_dir(&dir).expect("a fresh scratch directory");
+        dir
+    }
+
+    /// Every preference away from its default, so a field that does not
+    /// survive a write and a read comes back looking different.
+    fn every_field_changed() -> AppSettings {
+        AppSettings {
             sound_cues: false,
             verbosity: Verbosity::Verbose,
             color_scheme: ColorScheme::Dark,
@@ -450,8 +501,14 @@ mod tests {
                 name: "Studio microphone".into(),
                 id: "alsa_input.usb-studio".into(),
             },
-            audio_output: DevicePreference::default(),
-            call_camera: DevicePreference::default(),
+            audio_output: DevicePreference {
+                name: "Desk speakers".into(),
+                id: "alsa_output.usb-desk".into(),
+            },
+            call_camera: DevicePreference {
+                name: "Webcam".into(),
+                id: "/dev/video0".into(),
+            },
             shortcuts: {
                 let mut shortcuts = Overrides::default();
                 shortcuts.assign(
@@ -466,10 +523,36 @@ mod tests {
                 choices
             },
             language: Some("tr".into()),
-        };
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_through_disk() {
+        let dir = scratch("round-trip");
+        let settings = every_field_changed();
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `Serialize` is derived and `Deserialize` names each key by hand, so a
+    /// key spelt differently in the two compiles and quietly loses that
+    /// preference at every start. Each key written must be a key read.
+    #[test]
+    fn every_key_written_is_a_key_read() {
+        let written = serde_json::to_value(every_field_changed()).expect("serializes");
+        let fields = written.as_object().expect("settings are an object");
+        for (key, value) in fields {
+            let mut one = serde_json::Map::new();
+            one.insert(key.clone(), value.clone());
+            let read: AppSettings =
+                serde_json::from_value(serde_json::Value::Object(one)).expect("reads");
+            assert_ne!(
+                read,
+                AppSettings::default(),
+                "`{key}` is written but never read back"
+            );
+        }
     }
 
     /// A file written before the language setting existed reads as "never
@@ -499,7 +582,7 @@ mod tests {
     fn a_non_finite_value_does_not_reset_every_other_preference() {
         // serde_json writes NaN as `null`, `null` does not read back as an
         // f64, and an unreadable file loads as all defaults.
-        let dir = std::env::temp_dir().join(format!("lingram-nan-{}", std::process::id()));
+        let dir = scratch("nan");
         let settings = AppSettings {
             sound_cues: false,
             split_view: true,
@@ -518,12 +601,16 @@ mod tests {
 
     #[test]
     fn missing_or_broken_file_yields_defaults() {
-        let missing = std::env::temp_dir().join("lingram-does-not-exist-hopefully");
-        assert_eq!(AppSettings::load(&missing), AppSettings::default());
+        // Inside a directory of this run's own, so nobody else's file can be
+        // there to find.
+        let parent = scratch("missing");
+        assert_eq!(
+            AppSettings::load(&parent.join("absent")),
+            AppSettings::default()
+        );
+        std::fs::remove_dir_all(&parent).ok();
 
-        let dir = std::env::temp_dir().join(format!("lingram-broken-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("broken");
         std::fs::write(AppSettings::path(&dir), "{ not json").expect("write");
         assert_eq!(AppSettings::load(&dir), AppSettings::default());
         std::fs::remove_dir_all(&dir).ok();
@@ -534,9 +621,7 @@ mod tests {
     /// follows a bad start destroys every preference in it.
     #[test]
     fn an_unreadable_file_is_kept_before_defaults_can_replace_it() {
-        let dir = std::env::temp_dir().join(format!("lingram-kept-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("kept");
         let path = AppSettings::path(&dir);
         std::fs::write(&path, "{ \"sound_cues\": false, oops").expect("write");
 
@@ -556,6 +641,27 @@ mod tests {
             std::fs::read_to_string(kept[0].path()).expect("read"),
             "{ \"sound_cues\": false, oops"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two bad starts within one second — or a clock set back — reach the
+    /// same stamp, and the second copy must not replace the first.
+    #[test]
+    fn a_second_bad_file_in_the_same_second_keeps_the_first_ones_copy() {
+        let dir = scratch("same-second");
+        let path = AppSettings::path(&dir);
+        for contents in ["first, oops", "second, oops", "third, oops"] {
+            std::fs::write(&path, contents).expect("write");
+            set_aside_unreadable_at(&path, 1_700_000_000);
+            assert!(!path.exists(), "{contents:?} was not moved aside");
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+        assert_eq!(read("settings.json.unreadable-1700000000"), "first, oops");
+        assert_eq!(
+            read("settings.json.unreadable-1700000000-1"),
+            "second, oops"
+        );
+        assert_eq!(read("settings.json.unreadable-1700000000-2"), "third, oops");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -627,8 +733,7 @@ mod tests {
 
     #[test]
     fn partial_file_keeps_defaults_for_the_rest() {
-        let dir = std::env::temp_dir().join(format!("lingram-partial-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("partial");
         std::fs::write(
             AppSettings::path(&dir),
             r#"{"sound_cues": false, "unknown_future_key": 3}"#,
@@ -643,8 +748,7 @@ mod tests {
 
     #[test]
     fn absurd_font_scale_is_clamped() {
-        let dir = std::env::temp_dir().join(format!("lingram-scale-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("scale");
         std::fs::write(AppSettings::path(&dir), r#"{"font_scale": 99.0}"#).expect("write");
         assert_eq!(AppSettings::load(&dir).font_scale, 2.0);
         std::fs::remove_dir_all(&dir).ok();
@@ -657,8 +761,7 @@ mod tests {
         assert_eq!(nearest_playback_speed(9.0), 2.0);
         assert_eq!(nearest_playback_speed(f64::NAN), 1.0);
 
-        let dir = std::env::temp_dir().join(format!("lingram-speed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("speed");
         std::fs::write(AppSettings::path(&dir), r#"{"voice_playback_speed": 3.7}"#).expect("write");
         assert_eq!(AppSettings::load(&dir).voice_playback_speed, 2.0);
         std::fs::remove_dir_all(&dir).ok();
@@ -669,8 +772,7 @@ mod tests {
         // Files written before this setting applied outside calls carry the
         // old key and NTgCalls' own descriptor. Losing either would silently
         // move the user back to the system default.
-        let dir = std::env::temp_dir().join(format!("lingram-devices-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("devices");
         std::fs::write(
             AppSettings::path(&dir),
             r#"{
@@ -691,8 +793,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_device_descriptor_falls_back_to_the_system_default() {
-        let dir = std::env::temp_dir().join(format!("lingram-device-junk-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = scratch("device-junk");
         std::fs::write(
             AppSettings::path(&dir),
             r#"{"call_speaker": {"name": "Gone", "metadata": "not json"}}"#,
