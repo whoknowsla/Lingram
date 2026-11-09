@@ -4,6 +4,10 @@
 //! canonical answer to "what day/hour is this timestamp here" without taking
 //! a chrono dependency, and confining the `unsafe` code to this module keeps
 //! the history window and the whole summary layer in safe Rust.
+//!
+//! Unix only, like the client: `localtime_r` is POSIX, and `tm_gmtoff` is
+//! the extension glibc, musl and the BSDs all carry. A target without them
+//! fails to build here, by name, rather than computing a wrong date.
 
 /// A unix timestamp broken down in the local time zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +18,9 @@ pub struct LocalTime {
     pub month: u32,
     /// Day of the month, 1–31.
     pub day: i64,
+    /// Hour of the local day, 0–23.
     pub hour: i64,
+    /// Minute of the hour, 0–59.
     pub minute: i64,
     /// Seconds east of UTC at that instant, daylight saving included.
     pub utc_offset_secs: i64,
@@ -34,22 +40,30 @@ pub fn local_time(unix: i64) -> Option<LocalTime> {
     // SAFETY: both pointers come from live locals that outlive the call;
     // `localtime_r` reads `t` and writes only into `tm`. The reentrant form
     // uses no shared result buffer, but it does read the process's time zone
-    // state (and, the first time, `TZ` from the environment), which
-    // `setenv` or `tzset` on another thread would race. This process never
-    // sets `TZ` and changes its environment only before any thread exists
-    // (`tg-gtk`'s `choose_language`).
+    // state (and `TZ` from the environment), which `setenv` or `tzset` on
+    // another thread would race — as would any other `getenv` in the
+    // process. This process never sets `TZ` and changes its environment only
+    // before any thread exists (`tg-gtk`'s `choose_language`); the
+    // workspace's `clippy.toml` refuses every other `std::env::set_var` and
+    // `remove_var`, so a new one cannot be added without saying why it is
+    // sound.
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return None;
     }
     // A `c_long`: 32 bits on 32-bit targets, where this widens it, and never
     // more than 64, so the conversion is lossless everywhere.
     let utc_offset: libc::c_long = tm.tm_gmtoff;
+    // Fields no calendar has are an answer the C library could not give;
+    // they are refused like its other failures, not bent into a date.
+    let in_range = |value: libc::c_int, range: std::ops::RangeInclusive<libc::c_int>| {
+        range.contains(&value).then_some(value)
+    };
     Some(LocalTime {
         year: 1900 + i64::from(tm.tm_year),
-        month: tm.tm_mon.clamp(0, 11) as u32 + 1,
-        day: i64::from(tm.tm_mday),
-        hour: i64::from(tm.tm_hour),
-        minute: i64::from(tm.tm_min),
+        month: in_range(tm.tm_mon, 0..=11)?.unsigned_abs() + 1,
+        day: i64::from(in_range(tm.tm_mday, 1..=31)?),
+        hour: i64::from(in_range(tm.tm_hour, 0..=23)?),
+        minute: i64::from(in_range(tm.tm_min, 0..=59)?),
         utc_offset_secs: utc_offset as i64,
     })
 }
@@ -70,13 +84,24 @@ pub fn local_day(unix: i64) -> i64 {
 /// The local noon of a day ordinal, the safe instant to name a calendar date
 /// from: midnight can fall inside a daylight-saving jump.
 ///
-/// UTC noon of the ordinal, moved back by the local offset there. Without
-/// that, from UTC+12 eastwards UTC noon is already the next local day, and
-/// every date named from an ordinal came out a day late. In UTC when the
-/// local time zone cannot answer, like [`local_day`].
+/// UTC noon of the ordinal, moved back by the local offset. Without that,
+/// from UTC+12 eastwards UTC noon is already the next local day, and every
+/// date named from an ordinal came out a day late. In UTC when the local
+/// time zone cannot answer, like [`local_day`].
 pub fn midday_of(day: i64) -> i64 {
+    midday_with(day, offset_or_utc)
+}
+
+/// [`midday_of`] for any zone, given its offset at an instant.
+///
+/// The offset is sampled twice: first at UTC noon, which gives an instant
+/// near local noon, then at that instant. A daylight-saving change between
+/// UTC noon and local noon would otherwise leave the answer an hour off
+/// noon — still the right date, but not the instant this promises.
+fn midday_with(day: i64, offset_at: impl Fn(i64) -> i64) -> i64 {
     let utc_noon = day.saturating_mul(86400).saturating_add(12 * 3600);
-    utc_noon.saturating_sub(offset_or_utc(utc_noon))
+    let near_noon = utc_noon.saturating_sub(offset_at(utc_noon));
+    utc_noon.saturating_sub(offset_at(near_noon))
 }
 
 /// Now, as unix seconds. Seven surfaces render a relative time and none of
@@ -111,6 +136,28 @@ mod tests {
         assert_eq!(local_day(midday_of(day)), day);
         assert!((1..=12).contains(&noon.month));
         assert!((1..=31).contains(&noon.day));
+    }
+
+    /// A clock change between UTC noon and local noon moves the offset under
+    /// the first sample; the answer is still local noon, not an hour off it.
+    #[test]
+    fn midday_is_local_noon_across_a_clock_change() {
+        const HOUR: i64 = 3600;
+        let day = 19_675;
+        let utc_noon = day * 86400 + 12 * HOUR;
+        // UTC-5 until two hours after UTC noon, UTC-4 from then on.
+        let change = utc_noon + 2 * HOUR;
+        let offset = |unix: i64| if unix < change { -5 * HOUR } else { -4 * HOUR };
+        let midday = midday_with(day, offset);
+        let local_seconds = midday + offset(midday);
+        assert_eq!(local_seconds.div_euclid(86400), day);
+        assert_eq!(local_seconds.rem_euclid(86400), 12 * HOUR);
+
+        // Without a change both samples agree, east and west of Greenwich.
+        for hours in [-11, -5, 0, 5, 13, 14] {
+            let midday = midday_with(day, |_| hours * HOUR);
+            assert_eq!(midday + hours * HOUR, utc_noon, "UTC{hours:+}");
+        }
     }
 
     /// Public, and fed timestamps from the network: an extreme one must give

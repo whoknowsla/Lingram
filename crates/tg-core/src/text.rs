@@ -47,7 +47,7 @@
 /// formatting, and stay: a name made only of them would be left empty, and
 /// an empty name is how a deleted account reads — a false statement about a
 /// live one.
-fn is_invisible_formatting(c: char) -> bool {
+pub(crate) fn is_invisible_formatting(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

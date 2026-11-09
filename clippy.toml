@@ -1,0 +1,8 @@
+# Changing the environment of a running process races every `getenv` on
+# another thread — glibc's `localtime_r` reading `TZ` among them
+# (`tg-core/src/localtime.rs`). The one sanctioned write happens before any
+# thread exists and says so where it is allowed (`tg-gtk/src/main.rs`).
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "the environment may change only before any thread exists; see tg-core/src/localtime.rs" },
+    { path = "std::env::remove_var", reason = "the environment may change only before any thread exists; see tg-core/src/localtime.rs" },
+]

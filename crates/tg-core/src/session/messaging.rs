@@ -3,6 +3,10 @@
 use super::*;
 
 /// A composed message TDLib refused, and what of it is not in the chat.
+///
+/// An error in its own right, with TDLib's refusal as its source, so it
+/// composes with `?` and a log line like any other. Its text is for logs:
+/// what the user hears is built from the fields (`chat-view-send-failed-*`).
 #[derive(Debug)]
 pub struct SendFailure {
     pub error: TdError,
@@ -13,6 +17,27 @@ pub struct SendFailure {
     /// What did not go, as the message box should hold it again: markdown
     /// in the text, named mentions as entities.
     pub unsent: FormattedText,
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sent_parts == 0 {
+            f.write_str("TDLib refused the message; none of it was sent")
+        } else {
+            write!(
+                f,
+                "TDLib refused part {} of {}; the parts before it were sent",
+                self.sent_parts + 1,
+                self.parts
+            )
+        }
+    }
+}
+
+impl std::error::Error for SendFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 impl Session {
@@ -123,6 +148,13 @@ impl Session {
     ///
     /// Dimensions are left at 0: TDLib reads them from the file, and guessing
     /// them here would only be a way to get them wrong.
+    ///
+    /// `caption` is parsed as markdown, so it must be what the user typed —
+    /// the attach dialog's caption box, which starts empty — never text from
+    /// anywhere else, such as the file's name or a bot: markdown is the
+    /// composer's convention (see [`Session::send_text`]). Its length is the
+    /// caller's to check against `message_caption_length_max` before this is
+    /// called, as that dialog does while the caption is typed.
     pub async fn send_photo(
         &self,
         chat_id: ChatId,
@@ -155,7 +187,8 @@ impl Session {
     }
 
     /// Sends a local file as a document — the uncompressed path, which is
-    /// what "File" in the attach menu promises even for an image.
+    /// what "File" in the attach menu promises even for an image. `caption`
+    /// is the user's own, as for [`Session::send_photo`].
     pub async fn send_document(
         &self,
         chat_id: ChatId,
@@ -195,11 +228,11 @@ impl Session {
         let draft = draft.normalized();
         let options: Vec<Value> = draft
             .options
-            .iter()
+            .into_iter()
             .map(|text| {
                 json!({
                     "@type": "inputPollOption",
-                    "text": FormattedText::plain(text.clone()).to_json(),
+                    "text": FormattedText::plain(text).to_json(),
                 })
             })
             .collect();
@@ -243,5 +276,32 @@ impl Session {
             "topic_id": topic.map(MessageTopic::to_json),
             "draft_message": draft_json,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn a_send_failure_is_an_error_whose_source_is_the_refusal() {
+        let refusal = TdError::Api {
+            code: 400,
+            message: "MESSAGE_TOO_LONG".to_owned(),
+        };
+        let failure = |sent_parts| SendFailure {
+            error: refusal.clone(),
+            sent_parts,
+            parts: 3,
+            unsent: FormattedText::plain("rest"),
+        };
+        let partial = failure(2);
+        assert_eq!(
+            partial.source().map(ToString::to_string),
+            Some(refusal.to_string())
+        );
+        assert!(partial.to_string().contains("part 3 of 3"));
+        assert!(failure(0).to_string().contains("none of it was sent"));
     }
 }

@@ -189,6 +189,9 @@ fn choose_language(chosen: Option<&str>) {
     let language = tg_i18n::resolve(chosen, system.iter().map(|name| name.as_str()));
     tg_i18n::set_language(language);
     if chosen.is_some() {
+        // The workspace's one environment write (`clippy.toml`): sound only
+        // because it runs before any thread exists, as said above.
+        #[allow(clippy::disallowed_methods)]
         std::env::set_var("LANGUAGE", language);
     }
     tracing::info!(language, "interface language");

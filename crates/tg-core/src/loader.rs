@@ -57,19 +57,40 @@ enum Phase {
     Newer,
 }
 
+/// Where the initial request was anchored, with the newest message of
+/// whatever this conversation is scoped to as it stood when the load began.
+/// That message is what says whether a slice reached the present; the read
+/// marker cannot, because the initial request asks for only half a page of
+/// messages newer than it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialAnchor {
+    /// Run from the newest message down. The scope may not name its newest
+    /// message at all.
+    Newest { last_message_id: Option<MessageId> },
+    /// Around the read marker, which is chosen only when the scope names a
+    /// newest message the marker has not reached.
+    Unread { last_message_id: MessageId },
+}
+
+impl InitialAnchor {
+    fn last_message_id(self) -> Option<MessageId> {
+        match self {
+            InitialAnchor::Newest { last_message_id } => last_message_id,
+            InitialAnchor::Unread { last_message_id } => Some(last_message_id),
+        }
+    }
+}
+
 pub struct HistoryLoader {
     pub window: HistoryWindow,
     phase: Phase,
+    /// Answers to initial requests received so far in this load.
     initial_attempts: u32,
+    /// Whether an initial answer has been taken as the first slice. Until
+    /// then the window is the empty one `begin_initial` left.
+    first_slice_applied: bool,
     last_read_inbox_message_id: MessageId,
-    /// The newest message of whatever this conversation is scoped to, as it
-    /// stood when the initial load began. It is what says whether a slice
-    /// reached the present; the read marker cannot, because the initial
-    /// request asks for only half a page of messages newer than it.
-    last_message_id: Option<MessageId>,
-    /// True when the initial request was anchored at the read marker rather
-    /// than run from the newest message down.
-    unread_anchored: bool,
+    anchor: InitialAnchor,
     /// Repeats already spent on the edge request in hand. Reset by every
     /// fresh ask and by every page that actually extended the window, so the
     /// budget bounds one stall rather than the conversation's whole life.
@@ -87,9 +108,11 @@ impl Default for HistoryLoader {
             window: HistoryWindow::new(),
             phase: Phase::Idle,
             initial_attempts: 0,
+            first_slice_applied: false,
             last_read_inbox_message_id: 0,
-            last_message_id: None,
-            unread_anchored: false,
+            anchor: InitialAnchor::Newest {
+                last_message_id: None,
+            },
             edge_attempts: 0,
             in_flight: None,
         }
@@ -140,25 +163,29 @@ impl HistoryLoader {
         self.window = HistoryWindow::new();
         self.edge_attempts = 0;
         self.initial_attempts = 0;
+        self.first_slice_applied = false;
         self.last_read_inbox_message_id = last_read_inbox_message_id;
-        self.last_message_id = last_message_id;
-        let unread_anchor = last_read_inbox_message_id != 0
-            && last_message_id.is_some_and(|last| last != last_read_inbox_message_id);
-        self.unread_anchored = unread_anchor;
-        let request = if unread_anchor {
+        self.anchor = match last_message_id {
+            Some(last) if last_read_inbox_message_id != 0 && last != last_read_inbox_message_id => {
+                InitialAnchor::Unread {
+                    last_message_id: last,
+                }
+            }
+            _ => InitialAnchor::Newest { last_message_id },
+        };
+        let request = match self.anchor {
             // Slice around the last read message: half older, half newer.
-            HistoryRequest {
+            InitialAnchor::Unread { .. } => HistoryRequest {
                 from_message_id: last_read_inbox_message_id,
                 offset: -(PAGE_SIZE / 2),
                 limit: PAGE_SIZE,
-            }
-        } else {
+            },
             // From the newest message down.
-            HistoryRequest {
+            InitialAnchor::Newest { .. } => HistoryRequest {
                 from_message_id: 0,
                 offset: 0,
                 limit: PAGE_SIZE,
-            }
+            },
         };
         self.ask(Phase::Initial, request)
     }
@@ -167,6 +194,14 @@ impl HistoryLoader {
     /// `request`. Returns a follow-up request when the slice is too small to
     /// fill the view (TDLib "may return fewer" contract), and `None` both
     /// when the load is done and when `request` is not the one awaited.
+    ///
+    /// An empty *first* answer is not believed while the scope names a
+    /// newest message: a history that has a message in it has not ended, and
+    /// TDLib's "fewer than the limit" includes none at all. Taking it as the
+    /// whole history latched both edges on an empty window, and with no
+    /// message to page from, nothing could ever ask again. The same request
+    /// is repeated instead, within the same bound as the continuation; a
+    /// scope that names no newest message is empty, and is shown as such.
     pub fn apply_initial(
         &mut self,
         request: &HistoryRequest,
@@ -175,8 +210,16 @@ impl HistoryLoader {
         if !self.awaits(Phase::Initial, request) {
             return None;
         }
+        self.initial_attempts += 1;
         let end_reached = messages.is_empty();
-        if self.initial_attempts == 0 {
+        if !self.first_slice_applied {
+            if end_reached
+                && self.anchor.last_message_id().is_some()
+                && self.initial_attempts < INITIAL_MAX_ATTEMPTS
+            {
+                return self.ask(Phase::Initial, request.clone());
+            }
+            self.first_slice_applied = true;
             let newest_loaded = self.reached_present(&messages);
             self.window.reset_initial(
                 messages,
@@ -189,17 +232,23 @@ impl HistoryLoader {
             // the newest edge keeps whatever the first slice established.
             self.window.prepend_older(messages, end_reached);
         }
-        self.initial_attempts += 1;
         if !self.window.oldest_loaded
             && self.window.message_count() < INITIAL_TARGET
             && self.initial_attempts < INITIAL_MAX_ATTEMPTS
         {
-            let request = HistoryRequest {
-                from_message_id: self.window.first_message_id().unwrap_or(0),
-                offset: 0,
-                limit: PAGE_SIZE,
-            };
-            return self.ask(Phase::Initial, request);
+            // Paged back from the oldest message shown. A window with none
+            // has nothing to page from, and asking "from 0" would be the
+            // first request again rather than an older page.
+            if let Some(from_message_id) = self.window.first_message_id() {
+                return self.ask(
+                    Phase::Initial,
+                    HistoryRequest {
+                        from_message_id,
+                        offset: 0,
+                        limit: PAGE_SIZE,
+                    },
+                );
+            }
         }
         self.settle();
         None
@@ -218,13 +267,12 @@ impl HistoryLoader {
     /// comparing the last loaded message against the chat's own newest one
     /// (`DialogViewModel.IsEndReached`), and so does this.
     fn reached_present(&self, messages: &[Message]) -> bool {
-        if !self.unread_anchored {
+        match self.anchor {
             // The request ran from the newest message down.
-            return true;
-        }
-        match self.last_message_id {
-            Some(last) => messages.iter().any(|m| m.id >= last),
-            None => messages.is_empty(),
+            InitialAnchor::Newest { .. } => true,
+            InitialAnchor::Unread { last_message_id } => {
+                messages.iter().any(|m| m.id >= last_message_id)
+            }
         }
     }
 
@@ -339,12 +387,15 @@ impl HistoryLoader {
         if edge_loaded || self.edge_attempts >= EDGE_MAX_ATTEMPTS {
             return PageOutcome { delta, retry: None };
         }
-        self.edge_attempts += 1;
         let retry = if newer {
             self.request_newer()
         } else {
             self.request_older()
         };
+        // The budget counts requests sent, not decisions to send one.
+        if retry.is_some() {
+            self.edge_attempts += 1;
+        }
         PageOutcome { delta, retry }
     }
 
@@ -491,10 +542,10 @@ mod tests {
     #[test]
     fn newer_end_detection() {
         let mut loader = HistoryLoader::new();
-        load_initial(&mut loader, 0, None, (1..60).map(msg).collect());
-        // Window trimmed? 59 messages < 200, fine. Simulate scroll up then
-        // forward load returning only known messages → end reached.
-        loader.window.newest_loaded = false;
+        // Read up to 30 of 60: the slice around the marker stops short of
+        // the present, so the newest edge is still open.
+        load_initial(&mut loader, 30, Some(60), (1..60).map(msg).collect());
+        assert!(!loader.window.newest_loaded);
         let req = loader.begin_newer().unwrap();
         assert_eq!(req.offset, -PAGE_SIZE);
         // The chat's newest message is the one already shown, so this page
@@ -578,8 +629,9 @@ mod tests {
     #[test]
     fn repeats_are_bounded_and_settle_without_a_known_newest_message() {
         let mut loader = HistoryLoader::new();
-        load_initial(&mut loader, 0, None, (1..60).map(msg).collect());
-        loader.window.newest_loaded = false;
+        load_initial(&mut loader, 30, Some(60), (1..60).map(msg).collect());
+        assert!(!loader.window.newest_loaded);
+        // From here on the scope cannot name its newest message.
         let mut request = loader.begin_newer();
         let mut asks = 0;
         while let Some(req) = request.take() {
@@ -620,6 +672,61 @@ mod tests {
     /// An older page that adds nothing is repeated the same way, but never
     /// latches: the oldest edge only gates requests, so leaving it open costs
     /// one more ask rather than a silent history.
+    /// A first answer with nothing in it, from a chat whose newest message is
+    /// known, used to latch both edges on an empty window: no message to page
+    /// from, no page ever asked for, an empty history until the chat was
+    /// reopened. It is asked for again instead, exactly as it was.
+    #[test]
+    fn an_empty_first_answer_from_a_chat_with_messages_is_asked_again() {
+        for (last_read, last) in [(0, Some(100)), (50, Some(100))] {
+            let mut loader = HistoryLoader::new();
+            let first = loader.begin_initial(last_read, last).unwrap();
+            let again = loader
+                .apply_initial(&first, vec![])
+                .expect("an empty first answer is repeated");
+            assert_eq!(again, first, "repeated verbatim");
+            assert!(!loader.window.oldest_loaded);
+            assert!(!loader.window.newest_loaded);
+
+            let slice: Vec<Message> = (60..=100).map(msg).collect();
+            assert!(loader.apply_initial(&again, slice).is_none());
+            assert!(!loader.is_loading());
+            assert_eq!(loader.window.first_message_id(), Some(60));
+            assert!(loader.window.newest_loaded);
+            assert!(!loader.window.oldest_loaded);
+            assert!(loader.begin_older().is_some(), "and paging works from it");
+        }
+    }
+
+    /// The repeats are bounded like the continuation, and what is still
+    /// empty at the end is shown as empty rather than asked for forever.
+    #[test]
+    fn empty_first_answers_are_repeated_a_bounded_number_of_times() {
+        let mut loader = HistoryLoader::new();
+        let mut request = loader.begin_initial(0, Some(100));
+        let mut asks = 0;
+        while let Some(req) = request.take() {
+            asks += 1;
+            assert!(asks <= INITIAL_MAX_ATTEMPTS, "the repeats must be bounded");
+            request = loader.apply_initial(&req, vec![]);
+        }
+        assert_eq!(asks, INITIAL_MAX_ATTEMPTS);
+        assert!(!loader.is_loading());
+        assert!(loader.window.is_empty());
+    }
+
+    /// A scope that names no newest message has none: its empty answer is
+    /// the whole history, believed at once.
+    #[test]
+    fn an_empty_scope_settles_on_its_first_answer() {
+        let mut loader = HistoryLoader::new();
+        let first = loader.begin_initial(0, None).unwrap();
+        assert!(loader.apply_initial(&first, vec![]).is_none());
+        assert!(!loader.is_loading());
+        assert!(loader.window.oldest_loaded);
+        assert!(loader.window.newest_loaded);
+    }
+
     #[test]
     fn an_empty_older_page_is_the_start_of_the_history() {
         let mut loader = HistoryLoader::new();

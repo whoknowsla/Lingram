@@ -175,7 +175,7 @@ pub fn can_remove(context: &MemberContext) -> bool {
 /// change what they may do inside it.
 pub fn member_menu(context: &MemberContext) -> Vec<MenuEntry<MemberAction>> {
     let mut open = Vec::new();
-    if context.member_user_id != 0 && !context.is_self() {
+    if context.is_user() && !context.is_self() {
         open.push(MemberAction::OpenChat);
     }
 
@@ -233,7 +233,10 @@ pub enum AdminRight {
 
 impl AdminRight {
     /// Every variant, for the passes that have to consider all of them
-    /// rather than only the ones a particular chat offers.
+    /// rather than only the ones a particular chat offers. Listed by hand,
+    /// so a test checks it reaches every editable field of
+    /// `ChatAdministratorRights` exactly once: a right left out of it would
+    /// escape the actor's cap in [`initial_promotion_rights`].
     pub const ALL: [AdminRight; 16] = [
         AdminRight::ChangeInfo,
         AdminRight::PostMessages,
@@ -340,7 +343,10 @@ pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
 
 /// The rights a promotion starts from.
 ///
-/// An existing administrator keeps what they hold. Anybody else starts with
+/// An existing administrator keeps what they hold of the rights this chat
+/// has — one it does not offer has no check box, and [`promotion_status`]
+/// writes it as `false` whatever the draft says, so the draft starts without
+/// it rather than disagreeing with what Save will write. Anybody else starts with
 /// everything applicable *except* the power to appoint further
 /// administrators, which is Unigram's rule
 /// (`CanPromoteMembers = member.Status is ChatMemberStatusCreator`) and
@@ -361,7 +367,14 @@ pub fn initial_promotion_rights(
         // sensitivity is not setting state, so nothing on screen explained
         // it. Dropping it here means the save succeeds and the right this
         // account cannot grant is simply not among the ones it grants.
-        return intersect(rights, actor);
+        let mut kept = intersect(rights, actor);
+        let applicable = applicable_rights(kind, is_forum);
+        for right in AdminRight::ALL {
+            if !applicable.contains(&right) {
+                right.set(&mut kept, false);
+            }
+        }
+        return kept;
     }
     let mut rights = ChatAdministratorRights::default();
     for right in applicable_rights(kind, is_forum) {
@@ -522,9 +535,13 @@ impl RestrictionDuration {
     /// TDLib also reads any date less than 30 seconds away as forever, so a
     /// kept expiry that has run out by the time Save is pressed is moved to
     /// the nearest one TDLib still takes as temporary — "unchanged" must
-    /// never become permanent.
+    /// never become permanent. Nor may a permanent one become temporary:
+    /// [`RestrictionDuration::options`] offers "unchanged" only for a
+    /// temporary restriction, but keeping an expiry of 0 is keeping
+    /// "forever", whoever asks.
     pub fn until(self, now: i64, existing_until: i64) -> i64 {
         match self {
+            RestrictionDuration::Unchanged if existing_until == 0 => 0,
             RestrictionDuration::Unchanged => existing_until.max(now + SHORTEST_RESTRICTION + 1),
             RestrictionDuration::Hour => now + 60 * 60,
             RestrictionDuration::Day => now + 60 * 60 * 24,
@@ -553,6 +570,16 @@ pub fn initial_restriction(
 /// A restriction that takes nothing away is not a restriction: TDLib would
 /// store one that grants the chat defaults and the member would show as
 /// "restricted" for no reason, so it collapses back to an ordinary member.
+///
+/// "Nothing" is judged against what the chat grants, not field for field.
+/// The editor shows a box only for a permission the chat grants, so one the
+/// chat has withdrawn since this member was restricted can still be set in
+/// the draft, unseen; an exact comparison kept such a member "restricted"
+/// with every box ticked. That hidden value is written back as it was when a
+/// restriction remains: TDLib applies the chat's own permissions on top of a
+/// member's, so it grants nothing today, and replacing it would change a
+/// permission the editor never showed — it decides what this member may do
+/// if the chat gives that permission back.
 pub fn restriction_status(
     chat_permissions: ChatPermissions,
     chosen: ChatPermissions,
@@ -563,7 +590,7 @@ pub fn restriction_status(
     // asked for.
     is_member: bool,
 ) -> ChatMemberStatus {
-    if chosen == chat_permissions {
+    if allowed_by_both(chosen, chat_permissions) == chat_permissions {
         // Lifting a restriction on somebody who is not in the chat leaves
         // them out of it; only a member becomes an ordinary member again.
         return if is_member {
@@ -576,6 +603,29 @@ pub fn restriction_status(
         is_member,
         restricted_until_date: until,
         permissions: chosen,
+    }
+}
+
+/// Every permission both `a` and `b` grant. Written out field by field, so a
+/// permission added to `ChatPermissions` cannot be left out of it.
+fn allowed_by_both(a: ChatPermissions, b: ChatPermissions) -> ChatPermissions {
+    ChatPermissions {
+        can_send_basic_messages: a.can_send_basic_messages && b.can_send_basic_messages,
+        can_send_audios: a.can_send_audios && b.can_send_audios,
+        can_send_documents: a.can_send_documents && b.can_send_documents,
+        can_send_photos: a.can_send_photos && b.can_send_photos,
+        can_send_videos: a.can_send_videos && b.can_send_videos,
+        can_send_video_notes: a.can_send_video_notes && b.can_send_video_notes,
+        can_send_voice_notes: a.can_send_voice_notes && b.can_send_voice_notes,
+        can_send_polls: a.can_send_polls && b.can_send_polls,
+        can_send_other_messages: a.can_send_other_messages && b.can_send_other_messages,
+        can_add_link_previews: a.can_add_link_previews && b.can_add_link_previews,
+        can_react_to_messages: a.can_react_to_messages && b.can_react_to_messages,
+        can_edit_tag: a.can_edit_tag && b.can_edit_tag,
+        can_change_info: a.can_change_info && b.can_change_info,
+        can_invite_users: a.can_invite_users && b.can_invite_users,
+        can_pin_messages: a.can_pin_messages && b.can_pin_messages,
+        can_create_topics: a.can_create_topics && b.can_create_topics,
     }
 }
 
@@ -1238,6 +1288,64 @@ mod tests {
         );
     }
 
+    /// A right this chat does not offer has no check box and is written as
+    /// `false`, so editing an administrator who holds one — a supergroup
+    /// that was once a channel — starts without it rather than with a draft
+    /// that disagrees with what Save writes.
+    #[test]
+    fn an_edit_starts_from_the_rights_this_chat_has() {
+        let held = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_post_messages: true,
+            can_edit_messages: true,
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        };
+        let start = initial_promotion_rights(&GROUP, false, admin(held), all_rights());
+        assert!(!start.can_post_messages);
+        assert!(!start.can_edit_messages);
+        assert!(start.can_delete_messages);
+        assert!(start.can_manage_chat, "no box, but held and kept");
+        assert_eq!(
+            promotion_status(&GROUP, false, admin(held), start, all_rights()),
+            promotion_status(&GROUP, false, admin(held), held, all_rights()),
+        );
+    }
+
+    /// `AdminRight::ALL` is listed by hand, and a right missing from it
+    /// escapes the cap `intersect` puts on every edit. Setting each one in
+    /// turn must reach every editable field — the struct literal below
+    /// cannot compile without a field added later.
+    #[test]
+    fn every_editable_right_is_in_the_list_once() {
+        let mut through_all = ChatAdministratorRights::default();
+        for right in AdminRight::ALL {
+            assert!(!right.get(&through_all), "{right:?} is listed twice");
+            right.set(&mut through_all, true);
+            assert!(right.get(&through_all), "{right:?}");
+        }
+        let every_field_but_manage_chat = ChatAdministratorRights {
+            can_manage_chat: false,
+            can_change_info: true,
+            can_post_messages: true,
+            can_edit_messages: true,
+            can_delete_messages: true,
+            can_invite_users: true,
+            can_restrict_members: true,
+            can_pin_messages: true,
+            can_manage_topics: true,
+            can_promote_members: true,
+            can_manage_video_chats: true,
+            can_post_stories: true,
+            can_edit_stories: true,
+            can_delete_stories: true,
+            can_manage_direct_messages: true,
+            can_manage_tags: true,
+            is_anonymous: true,
+        };
+        assert_eq!(through_all, every_field_but_manage_chat);
+    }
+
     #[test]
     fn a_restriction_that_takes_nothing_away_is_not_a_restriction() {
         let defaults = ChatPermissions::default();
@@ -1251,6 +1359,40 @@ mod tests {
         };
         assert_eq!(
             restriction_status(defaults, muted, 99, true),
+            ChatMemberStatus::Restricted {
+                is_member: true,
+                restricted_until_date: 99,
+                permissions: muted,
+            }
+        );
+    }
+
+    /// A permission the chat withdrew from everybody after this member was
+    /// restricted has no box, so it can still be set in the draft. With every
+    /// box ticked the member is restricted in nothing and becomes a member;
+    /// while something is still taken away, the unseen value is written back
+    /// as it was rather than replaced.
+    #[test]
+    fn a_restriction_is_judged_by_what_the_chat_grants() {
+        let chat = ChatPermissions {
+            can_send_photos: false,
+            ..ChatPermissions::default()
+        };
+        let from_before = ChatPermissions::default();
+        assert_eq!(
+            restriction_status(chat, from_before, 0, true),
+            ChatMemberStatus::Member
+        );
+        assert_eq!(
+            restriction_status(chat, from_before, 0, false),
+            ChatMemberStatus::Left
+        );
+        let muted = ChatPermissions {
+            can_send_basic_messages: false,
+            ..from_before
+        };
+        assert_eq!(
+            restriction_status(chat, muted, 99, true),
             ChatMemberStatus::Restricted {
                 is_member: true,
                 restricted_until_date: 99,
@@ -1326,6 +1468,14 @@ mod tests {
         );
         let until = RestrictionDuration::Unchanged.until(9_000, 5_000);
         assert!(until > 9_000 + 30, "{until}");
+    }
+
+    /// The other direction: keeping "never expires" keeps it. "Unchanged" is
+    /// offered only for a temporary restriction, but a stale choice or
+    /// another caller must not turn forever into thirty-one seconds.
+    #[test]
+    fn a_permanent_restriction_kept_unchanged_stays_permanent() {
+        assert_eq!(RestrictionDuration::Unchanged.until(9_000, 0), 0);
     }
 
     #[test]

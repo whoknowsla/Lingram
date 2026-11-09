@@ -46,9 +46,12 @@ impl MentionCandidate {
     /// the query matched the person's name instead, it creates a named
     /// mention so users without usernames remain mentionable.
     pub fn matching_username(&self, prefix: &str) -> Option<&str> {
-        // Usernames are ASCII, so an ASCII comparison is the whole rule.
+        // Usernames are ASCII, so an ASCII comparison is the whole rule. An
+        // empty one is no username — every prefix of a bare `@` would match
+        // it and insert `@ ` — and is skipped here as everywhere else.
         self.usernames
             .iter()
+            .filter(|username| !username.is_empty())
             .find(|username| crate::completion::starts_with_ignore_ascii_case(username, prefix))
             .map(String::as_str)
     }
@@ -71,11 +74,17 @@ impl MentionCandidate {
         {
             return true;
         }
-        let query = query.to_lowercase();
+        // Names are not ASCII, so their case is folded in full — character
+        // by character on both sides, which allocates nothing per word and
+        // folds a final sigma the same in the name as in what was typed.
+        let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
         self.first_name
             .split_whitespace()
             .chain(self.last_name.split_whitespace())
-            .any(|word| word.to_lowercase().starts_with(&query))
+            .any(|word| {
+                let mut word = word.chars().flat_map(char::to_lowercase);
+                query.iter().all(|&expected| word.next() == Some(expected))
+            })
     }
 
     /// Whether completing this person can put a real mention in a message:
@@ -138,15 +147,17 @@ pub struct MentionCompletion {
     /// The mention and the space after it.
     pub inserted: String,
     pub named_mention: Option<NamedMention>,
+    /// Character range of `text` the name of a named mention covers,
+    /// measured from the name itself when it was inserted rather than
+    /// recovered from `inserted` by knowing what follows it.
+    named_range: Option<Range<usize>>,
 }
 
 impl MentionCompletion {
     /// Character range of the new text a named mention covers — the name
     /// alone, without the space after it — for the widget's own span.
     pub fn named_range(&self) -> Option<Range<usize>> {
-        self.named_mention.as_ref()?;
-        let start = self.replaced.start;
-        Some(start..start + self.inserted.chars().count().saturating_sub(1))
+        self.named_range.clone()
     }
 }
 
@@ -189,13 +200,18 @@ pub fn complete(
     } else {
         format!("@{word} ")
     };
-    let caret = query.start + inserted.chars().count();
+    // Both measured from where the splice put the insertion, not from where
+    // the query began: they agree today, and this keeps them agreeing.
+    let at = splice.replaced.start;
+    let caret = at + inserted.chars().count();
+    let named_range = named.then(|| at..at + word.chars().count());
     Some(MentionCompletion {
         text: format!("{}{inserted}{}", splice.head, splice.tail),
         caret,
         replaced: splice.replaced,
         inserted,
         named_mention,
+        named_range,
     })
 }
 
@@ -314,6 +330,29 @@ mod tests {
         assert_eq!(complete("@x", &query, &deleted), None);
         assert!(nameless(&["ghost"]).can_be_mentioned());
         assert!(alice(&[]).can_be_mentioned());
+    }
+
+    /// An empty username matches every prefix, a bare `@` included, and
+    /// would put a mention of nobody in the message.
+    #[test]
+    fn an_empty_username_is_never_the_one_inserted() {
+        let candidate = alice(&["", "alice"]);
+        assert_eq!(candidate.matching_username(""), Some("alice"));
+        let completed = accept("@", 1, &alice(&[""]));
+        assert_eq!(completed.text, "Alice ");
+        assert!(completed.named_mention.is_some());
+    }
+
+    /// A name is matched with its case folded in full, the same way on both
+    /// sides: a capital sigma typed last folds as it does inside the name.
+    #[test]
+    fn names_match_with_their_case_folded() {
+        let mut candidate = alice(&[]);
+        candidate.first_name = "Οδυσσέας".into();
+        assert!(candidate.matches_query("ΟΔΥΣ"));
+        assert!(candidate.matches_query("οδυσσ"));
+        assert!(alice(&[]).matches_query("ALI"));
+        assert!(!alice(&[]).matches_query("Alicea"));
     }
 
     #[test]

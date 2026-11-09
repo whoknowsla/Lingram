@@ -219,23 +219,35 @@ pub fn message_links(text: &FormattedText) -> Vec<MessageLink> {
         let Some(end) = start.checked_add(length).filter(|end| *end <= units.len()) else {
             continue;
         };
-        let label = String::from_utf16_lossy(&units[start..end]);
+        // A boundary inside a surrogate pair leaves half a character at the
+        // edge of the span. As the text the user heard, a replacement
+        // character there is harmless; as the address, mention or command
+        // the link acts on, it names a different one, so a span whose own
+        // text is the payload is dropped instead.
+        let exact = String::from_utf16(&units[start..end]).ok();
+        let label = exact
+            .clone()
+            .unwrap_or_else(|| String::from_utf16_lossy(&units[start..end]));
+        let payload = |action: fn(String) -> LinkAction| exact.clone().map(action);
         let kind = entity["type"]["@type"].as_str().unwrap_or("");
         let action = match kind {
-            "textEntityTypeUrl" => LinkAction::Open(label.clone()),
+            "textEntityTypeUrl" => payload(LinkAction::Open),
             "textEntityTypeTextUrl" => match entity["type"]["url"].as_str() {
-                Some(url) if !url.is_empty() => LinkAction::Open(url.to_owned()),
-                _ => continue,
+                Some(url) if !url.is_empty() => Some(LinkAction::Open(url.to_owned())),
+                _ => None,
             },
-            "textEntityTypeMention" => LinkAction::Mention(label.clone()),
+            "textEntityTypeMention" => payload(LinkAction::Mention),
             "textEntityTypeMentionName" => match entity["type"]["user_id"].as_i64() {
-                Some(user_id) if user_id != 0 => LinkAction::MentionUser(user_id),
-                _ => continue,
+                Some(user_id) if user_id != 0 => Some(LinkAction::MentionUser(user_id)),
+                _ => None,
             },
-            "textEntityTypeEmailAddress" => LinkAction::Email(label.clone()),
-            "textEntityTypePhoneNumber" => LinkAction::Phone(label.clone()),
-            "textEntityTypeBotCommand" => LinkAction::Command(label.clone()),
-            _ => continue,
+            "textEntityTypeEmailAddress" => payload(LinkAction::Email),
+            "textEntityTypePhoneNumber" => payload(LinkAction::Phone),
+            "textEntityTypeBotCommand" => payload(LinkAction::Command),
+            _ => None,
+        };
+        let Some(action) = action else {
+            continue;
         };
         if label.trim().is_empty() {
             continue;
@@ -262,10 +274,7 @@ pub fn message_links(text: &FormattedText) -> Vec<MessageLink> {
 /// last `@`, a port is not part of the host, and tabs and newlines, which a
 /// browser drops wherever they are, are dropped first.
 pub fn link_host(url: &str) -> String {
-    let cleaned: String = url
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
+    let cleaned = as_browser_reads(url);
     let host = authority_host(cleaned.trim()).trim_end_matches('.');
     let host = match host.get(..4) {
         Some(www) if www.eq_ignore_ascii_case("www.") => &host[4..],
@@ -276,6 +285,15 @@ pub fn link_host(url: &str) -> String {
     } else {
         host.to_owned()
     }
+}
+
+/// `url` with the tabs and line breaks removed that a browser drops wherever
+/// they appear, before it reads anything else. Every reading of a link's
+/// host here starts from this, so no two of them disagree about one.
+fn as_browser_reads(url: &str) -> String {
+    url.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
 }
 
 /// The schemes a browser parses with an authority however many slashes —
@@ -335,9 +353,12 @@ pub fn label_reveals_target(label: &str, url: &str) -> bool {
 /// stay external. Host boundaries are checked so `t.me.example.org` cannot be
 /// mistaken for Telegram, and the authority ends where a browser ends it —
 /// at a backslash too — so `https://evil.example\@t.me/x`, which a browser
-/// opens at `evil.example`, is not taken for a Telegram link either.
+/// opens at `evil.example`, is not taken for a Telegram link either. Tabs
+/// and line breaks are dropped first, as [`link_host`] drops them: a browser
+/// opens `https://t.me<tab>/x` at `t.me`.
 pub fn is_telegram_link(target: &str) -> bool {
-    let target = target.trim();
+    let cleaned = as_browser_reads(target);
+    let target = cleaned.trim();
     let lower = target.to_ascii_lowercase();
     if lower.starts_with("tg:") {
         return true;
@@ -378,16 +399,21 @@ pub fn is_telegram_link(target: &str) -> bool {
         .to_ascii_lowercase();
     ["t.me", "telegram.me", "telegram.dog"]
         .iter()
-        .any(|telegram_host| host == *telegram_host || host.ends_with(&format!(".{telegram_host}")))
+        .any(|telegram_host| {
+            host.strip_suffix(telegram_host)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
 }
 
 /// Gives TDLib an absolute form even when Telegram marked a written-out
-/// `t.me/name` entity without a scheme.
+/// `t.me/name` entity without a scheme — the form [`is_telegram_link`]
+/// judged, tabs and line breaks removed.
 pub fn normalized_telegram_link(target: &str) -> Option<String> {
     if !is_telegram_link(target) {
         return None;
     }
-    let target = target.trim();
+    let cleaned = as_browser_reads(target);
+    let target = cleaned.trim();
     let lower = target.to_ascii_lowercase();
     if lower.starts_with("tg:") || lower.starts_with("http://") || lower.starts_with("https://") {
         Some(target.to_owned())
@@ -554,6 +580,59 @@ mod tests {
             .map(|link| link.label)
             .collect();
         assert_eq!(labels, vec!["short"]);
+    }
+
+    /// A span that starts or ends inside a surrogate pair would act on a
+    /// replacement character: a different address, mention or command than
+    /// the message holds. Those are dropped; a link whose target is its own
+    /// field keeps the span only as the label it is read by.
+    #[test]
+    fn a_span_that_splits_a_character_never_becomes_a_payload() {
+        // "😀" is units 0–1; each span below starts on its second half.
+        let text = formatted(
+            "😀x.example",
+            vec![
+                entity(1, 10, json!({"@type": "textEntityTypeUrl"})),
+                entity(1, 2, json!({"@type": "textEntityTypeMention"})),
+                entity(1, 2, json!({"@type": "textEntityTypeBotCommand"})),
+                entity(
+                    1,
+                    10,
+                    json!({"@type": "textEntityTypeTextUrl", "url": "https://x.example"}),
+                ),
+            ],
+        );
+        let links = message_links(&text);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].action,
+            LinkAction::Open("https://x.example".into())
+        );
+        assert!(links[0].label.ends_with("x.example"));
+    }
+
+    /// A browser drops tabs and line breaks wherever they are, so this link
+    /// opens `t.me`, and is Telegram's — handed to TDLib without them.
+    #[test]
+    fn a_telegram_link_is_read_without_its_tabs_and_line_breaks() {
+        for link in [
+            "https://t.me\t/example",
+            "t.m\ne/example",
+            "https://t.me/ex\rample",
+        ] {
+            assert!(is_telegram_link(link), "{link:?}");
+        }
+        assert_eq!(
+            normalized_telegram_link("https://t.me\t/example"),
+            Some("https://t.me/example".into())
+        );
+        assert_eq!(
+            normalized_telegram_link("t.m\ne/example"),
+            Some("https://t.me/example".into())
+        );
+        // Removing them does not make a lookalike host Telegram's.
+        assert!(!is_telegram_link("https://evil\t.example\\@t.me/x"));
+        assert!(!is_telegram_link("https://not-t.me/x"));
     }
 
     /// The spoof the host exists to stop: a browser ends the authority of a

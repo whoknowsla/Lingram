@@ -53,17 +53,21 @@ impl Session {
         // `ChatMemberStatus::parse` reads anything it does not know as an
         // ordinary member. Here that would open an editor on rights and a
         // `can_be_edited` the server never sent — the stale-row mistake this
-        // read exists to prevent — so an unknown status is an error.
-        known_member_status(&raw["status"])
-            .ok_or_else(|| TdError::Decode("getChatMember returned no known status".into()))
+        // read exists to prevent — so an unknown status is an error, naming
+        // the status it was.
+        known_member_status(&raw["status"]).ok_or_else(|| {
+            TdError::Decode(format!(
+                "getChatMember returned an unknown status: {}",
+                raw["status"]["@type"].as_str().unwrap_or("none")
+            ))
+        })
     }
 
     /// Adds one person to a group or channel.
     ///
     /// `addChatMember` answers `failedToAddMembers` rather than an error when
-    /// privacy settings refuse: an empty list is the only success, and a
-    /// non-empty one is reported as a failure so the surface never claims
-    /// somebody was added who was not.
+    /// privacy settings refuse (`added_or_refused`), so the surface never
+    /// claims somebody was added who was not.
     pub async fn add_chat_member(&self, chat_id: ChatId, user_id: UserId) -> TdResult<()> {
         let raw = self
             .handle
@@ -77,16 +81,7 @@ impl Session {
                 "forward_limit": 0,
             }))
             .await?;
-        let failed = raw["failed_to_add_members"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty());
-        if failed {
-            return Err(TdError::Api {
-                code: 400,
-                message: "USER_PRIVACY_RESTRICTED".to_owned(),
-            });
-        }
-        Ok(())
+        added_or_refused(&raw)
     }
 
     /// An administrator's custom title, or an ordinary member's tag. TDLib
@@ -126,6 +121,11 @@ impl Session {
     }
 
     /// Reports messages to a supergroup's own administrators as spam.
+    ///
+    /// `supergroup_id` here and in the two anti-spam calls below is the
+    /// supergroup's own identifier (`Chat::supergroup_id`), not its chat's.
+    /// They are different numbers in the same type, so a chat id passed by
+    /// mistake compiles and is refused only by the server.
     pub async fn report_supergroup_spam(
         &self,
         supergroup_id: i64,
@@ -248,6 +248,10 @@ impl Session {
     /// chat events of all types". An all-false `chatEventLogFilters` is not
     /// the same request: it asks for none of them, and the log comes back
     /// empty.
+    ///
+    /// `limit` is held to the schema's range, 1 to 100 ("up to 100"): a
+    /// larger one asks for 100 and a smaller one for 1, so a page can be
+    /// shorter than a caller's page size without the log having ended.
     pub async fn chat_event_log(
         &self,
         chat_id: ChatId,
@@ -299,12 +303,41 @@ fn known_member_status(status: &Value) -> Option<ChatMemberStatus> {
     .then(|| ChatMemberStatus::parse(status))
 }
 
+/// `addChatMember`'s `failedToAddMembers`: an empty list is the only success.
+///
+/// The list is mandatory in the schema, so an answer without one is an error
+/// rather than a success nobody confirmed. An entry in it is a refusal by
+/// the person's privacy settings — TDLib reports one the same way where it
+/// adds a member itself (`USER_PRIVACY_RESTRICTED`,
+/// `DialogParticipantManager::set_chat_participant_status`) — including when
+/// Premium would have let the invitation through, which is still their
+/// setting refusing this account.
+fn added_or_refused(raw: &Value) -> TdResult<()> {
+    let failed = raw["failed_to_add_members"].as_array().ok_or_else(|| {
+        TdError::Decode(format!(
+            "addChatMember answered {} without a failed_to_add_members list",
+            raw["@type"].as_str().unwrap_or("nothing")
+        ))
+    })?;
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(TdError::Api {
+            code: 400,
+            message: "USER_PRIVACY_RESTRICTED".to_owned(),
+        })
+    }
+}
+
 /// `chatAdministrators`. An answer without the list is an error, not a chat
 /// with no administrators, and an entry without a user is left out rather
 /// than listed as user 0.
 fn parse_chat_administrators(raw: &Value) -> TdResult<Vec<ChatAdministrator>> {
     let items = raw["administrators"].as_array().ok_or_else(|| {
-        TdError::Decode("getChatAdministrators returned no administrators".into())
+        TdError::Decode(format!(
+            "getChatAdministrators answered {} without an administrators list",
+            raw["@type"].as_str().unwrap_or("nothing")
+        ))
     })?;
     Ok(items
         .iter()
@@ -364,6 +397,34 @@ mod tests {
             known_member_status(&json!({"@type": "chatMemberStatusSomethingNew"})),
             None
         );
+    }
+
+    /// Only an empty list is somebody added. An answer without the list is
+    /// not a success nobody refused: it is an answer this client cannot read.
+    #[test]
+    fn a_member_is_added_only_when_nobody_was_refused() {
+        assert!(added_or_refused(&json!({
+            "@type": "failedToAddMembers",
+            "failed_to_add_members": [],
+        }))
+        .is_ok());
+        let refused = added_or_refused(&json!({
+            "@type": "failedToAddMembers",
+            "failed_to_add_members": [{
+                "@type": "failedToAddMember",
+                "user_id": 7,
+                "premium_would_allow_invite": true,
+                "premium_required_to_send_messages": false,
+            }],
+        }));
+        assert!(matches!(
+            refused,
+            Err(TdError::Api { ref message, .. }) if message == "USER_PRIVACY_RESTRICTED"
+        ));
+        assert!(matches!(
+            added_or_refused(&json!({"@type": "ok"})),
+            Err(TdError::Decode(_))
+        ));
     }
 
     #[test]
