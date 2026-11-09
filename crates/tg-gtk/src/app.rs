@@ -1808,31 +1808,42 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     //
     // Bound on both hosts for the same reason Ctrl+F is: split view puts the
     // conversation in a window this surface's controllers never see.
+    //
+    // The shell's own state — the Settings tab, the search — is asked only
+    // about a key pressed in the shell window. GTK keeps each window's focus
+    // widget and visible tab while the user is in another window, so in
+    // split view the shell window can still "have focus" in a search, or
+    // show an open Settings page, that the user left for the conversation
+    // window. Read for a key pressed in there, that remembered state cleared
+    // a search in a window the user was not in, or swallowed Escape
+    // entirely, instead of cancelling a reply or closing the chat (O200).
     {
         let chat_view = Rc::clone(&chat_view);
         let search = Rc::clone(&search);
-        let window_for_focus: gtk::Window = window.clone().upcast();
+        let shell_window: gtk::Window = window.clone().upcast();
         let chats_list = chats.list.clone();
         let announcer = announcer.clone();
         let settings_for_escape = Rc::clone(&settings_view);
         let tabs_for_escape = tabs.clone();
-        let handle: Rc<dyn Fn(gtk::gdk::Key) -> glib::Propagation> = Rc::new(move |key| {
+        let handle = Rc::new(move |key: gtk::gdk::Key, in_conversation_window: bool| {
             if key != gtk::gdk::Key::Escape {
                 return glib::Propagation::Proceed;
             }
             // The Settings tab owns Escape while a category page is open: it
             // means "back to the category list", and must not reach past the
             // tab to close a conversation waiting on the other one.
-            if tabs_for_escape.visible_child_name().as_deref() == Some("settings")
+            if !in_conversation_window
+                && tabs_for_escape.visible_child_name().as_deref() == Some("settings")
                 && settings_for_escape.go_back()
             {
                 return glib::Propagation::Stop;
             }
             let mut context = chat_view.escape_context();
-            context.focus_in_search = focus::is_within(
-                &window_for_focus,
-                &[search.entry.clone().upcast(), search.list.clone().upcast()],
-            );
+            context.focus_in_search = !in_conversation_window
+                && focus::is_within(
+                    &shell_window,
+                    &[search.entry.clone().upcast(), search.list.clone().upcast()],
+                );
             context.search_active = search.has_query();
 
             match tg_core::interaction::resolve_escape(context) {
@@ -1849,14 +1860,17 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 }
             }
         });
-        for widget in [
-            outer.clone().upcast::<gtk::Widget>(),
-            conversation_window.clone().upcast(),
+        // Each controller knows which window it hears: the surface is in the
+        // shell window in both hosts (inline, the conversation is inside it),
+        // and the conversation window hears keys only in split view.
+        for (widget, in_conversation_window) in [
+            (outer.clone().upcast::<gtk::Widget>(), false),
+            (conversation_window.clone().upcast(), true),
         ] {
             let controller = gtk::EventControllerKey::new();
             controller.set_propagation_phase(gtk::PropagationPhase::Capture);
             let handle = Rc::clone(&handle);
-            controller.connect_key_pressed(move |_, key, _, _| handle(key));
+            controller.connect_key_pressed(move |_, key, _, _| handle(key, in_conversation_window));
             widget.add_controller(controller);
         }
     }

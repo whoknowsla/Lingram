@@ -49,7 +49,12 @@ pub struct EscapeContext {
     pub focus_in_history: bool,
     /// Top of the jump-back stack, if any.
     pub jump_origin: Option<MessageId>,
-    /// Keyboard focus is in the search entry or its results.
+    /// Keyboard focus is in the search entry or its results — in the window
+    /// Escape was pressed in. GTK keeps a window's focus widget while the user
+    /// is in another window, so in split view the shell window can still
+    /// "have focus" in a search the user left for the conversation window;
+    /// that remembered focus is not where the key was pressed and must not be
+    /// reported here.
     pub focus_in_search: bool,
     /// A search query is currently entered.
     pub search_active: bool,
@@ -59,8 +64,11 @@ pub struct EscapeContext {
     pub recording: bool,
     /// The composer's `/` command list is showing. It sits over the message
     /// box without taking focus, so Escape has to dismiss it before it means
-    /// anything else — otherwise the first Escape after typing `/` closes the
-    /// whole conversation.
+    /// anything else in the conversation — otherwise the first Escape after
+    /// typing `/` closes the whole conversation. It stays up when focus
+    /// leaves the message box (Shift+Tab to the Emoji button, say), so it is
+    /// reported whether or not the box has focus; [`resolve_escape`] puts
+    /// focus in the search ahead of it instead.
     pub completion_open: bool,
     /// The chat offers a message box at all. A channel the user cannot post
     /// in has none, so Escape from the history has nowhere to retreat to and
@@ -75,12 +83,14 @@ pub struct EscapeContext {
 /// 1. a modal dialog → [`Propagate`](EscapeAction::Propagate): it is on top
 ///    and handles Escape itself;
 /// 2. a recording → [`CancelRecording`](EscapeAction::CancelRecording);
-/// 3. the composer's completion list →
-///    [`CloseCompletion`](EscapeAction::CloseCompletion);
-/// 4. focus in the search entry or its results →
+/// 3. focus in the search entry or its results →
 ///    [`ClearSearch`](EscapeAction::ClearSearch) when a query is entered,
 ///    otherwise `Propagate`: an empty box has nothing to abandon, and the
-///    key must not reach past the search to the conversation behind it;
+///    key must not reach past the search to the conversation behind it —
+///    a completion list left showing over the message box included, since
+///    Ctrl+K moves focus into the search without closing it;
+/// 4. the composer's completion list →
+///    [`CloseCompletion`](EscapeAction::CloseCompletion);
 /// 5. no conversation open → `Propagate`;
 /// 6. multi-select → [`ClearSelection`](EscapeAction::ClearSelection);
 /// 7. a reply or edit header → [`CancelHeader`](EscapeAction::CancelHeader);
@@ -96,17 +106,18 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     if context.recording {
         return EscapeAction::CancelRecording;
     }
-    if context.completion_open {
-        return EscapeAction::CloseCompletion;
-    }
     // Searching is its own surface: Escape there abandons the search, and
-    // must not reach past it to close a conversation open behind it.
+    // must not reach past it into the conversation behind it — not even to a
+    // completion list still showing over the message box the user left.
     if context.focus_in_search {
         return if context.search_active {
             EscapeAction::ClearSearch
         } else {
             EscapeAction::Propagate
         };
+    }
+    if context.completion_open {
+        return EscapeAction::CloseCompletion;
     }
     if !context.chat_open {
         return EscapeAction::Propagate;
@@ -339,6 +350,126 @@ mod tests {
             ..open()
         };
         assert_eq!(resolve_escape(context), EscapeAction::Propagate);
+    }
+
+    /// O200, in the inline host: with the `/` or `@` list showing, Ctrl+K
+    /// moves focus into the shell search and the list stays up over the
+    /// message box. Escape there belongs to the search the user is in, not to
+    /// the list they left; it used to close the list and leave the query.
+    #[test]
+    fn escape_in_the_search_clears_it_while_a_completion_list_is_showing() {
+        let in_search = EscapeContext {
+            completion_open: true,
+            focus_in_search: true,
+            search_active: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(in_search), EscapeAction::ClearSearch);
+
+        // An empty search box still keeps the key from the conversation
+        // behind it, the list over the message box included.
+        let empty = EscapeContext {
+            search_active: false,
+            ..in_search
+        };
+        assert_eq!(resolve_escape(empty), EscapeAction::Propagate);
+
+        // Clearing the search puts focus on the chat list; the list is still
+        // up over the message box and is the next thing Escape takes down,
+        // before the conversation itself.
+        let after_clearing = EscapeContext {
+            focus_in_search: false,
+            search_active: false,
+            ..in_search
+        };
+        assert_eq!(
+            resolve_escape(after_clearing),
+            EscapeAction::CloseCompletion
+        );
+
+        // Focus that left the message box for the Emoji button rather than
+        // the search still finds the list first: the conversation must not
+        // close under a list that is showing.
+        let on_emoji_button = EscapeContext {
+            completion_open: true,
+            has_composer_header: true,
+            ..open()
+        };
+        assert_eq!(
+            resolve_escape(on_emoji_button),
+            EscapeAction::CloseCompletion
+        );
+
+        // Running equipment and a dialog still come first.
+        let recording = EscapeContext {
+            recording: true,
+            ..in_search
+        };
+        assert_eq!(resolve_escape(recording), EscapeAction::CancelRecording);
+        let dialog = EscapeContext {
+            dialog_open: true,
+            ..in_search
+        };
+        assert_eq!(resolve_escape(dialog), EscapeAction::Propagate);
+    }
+
+    /// Split view: the conversation is a window of its own and the search is
+    /// in the shell window, which keeps its focus widget in a search the user
+    /// left. The shell reports focus in the search only for a key pressed in
+    /// the shell window, so a query left there does not own a key pressed in
+    /// the conversation window — that Escape used to clear the other window's
+    /// search, or do nothing at all when the box was empty, instead of
+    /// unwinding the conversation the user is in.
+    #[test]
+    fn a_search_left_in_the_shell_window_does_not_take_the_conversations_escape() {
+        // Pressed in the conversation window, with a query left in the shell
+        // window's search: what the shell reports is "not in the search".
+        let query_left_behind = EscapeContext {
+            search_active: true,
+            focus_in_search: false,
+            ..open()
+        };
+        assert_eq!(
+            resolve_escape(EscapeContext {
+                has_composer_header: true,
+                ..query_left_behind
+            }),
+            EscapeAction::CancelHeader
+        );
+        assert_eq!(
+            resolve_escape(EscapeContext {
+                completion_open: true,
+                ..query_left_behind
+            }),
+            EscapeAction::CloseCompletion
+        );
+        assert_eq!(
+            resolve_escape(EscapeContext {
+                selection_active: true,
+                ..query_left_behind
+            }),
+            EscapeAction::ClearSelection
+        );
+        assert_eq!(
+            resolve_escape(EscapeContext {
+                focus_in_history: true,
+                jump_origin: Some(9),
+                ..query_left_behind
+            }),
+            EscapeAction::JumpBack(9)
+        );
+        assert_eq!(resolve_escape(query_left_behind), EscapeAction::CloseChat);
+
+        // Pressed in the shell window's search while a list is still showing
+        // over the message box in the conversation window: the search's.
+        let in_shell_search = EscapeContext {
+            focus_in_search: true,
+            search_active: true,
+            completion_open: true,
+            has_composer_header: true,
+            ..open()
+        };
+        assert_eq!(resolve_escape(in_shell_search), EscapeAction::ClearSearch);
     }
 
     #[test]
