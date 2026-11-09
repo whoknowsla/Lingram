@@ -110,8 +110,15 @@ pub(crate) fn splice(
         .take_while(|&&c| is_word_char(c))
         .count();
     if rest_len > 0 {
-        let word: String = chars[typed_from..end + rest_len].iter().collect();
-        if completed.to_lowercase().starts_with(&word.to_lowercase()) {
+        // Folded the way names are matched (`text::fold_case`), not with
+        // `str::to_lowercase`: that turns a capital sigma ending the word
+        // into the final `ς`, which no name continuing past it starts with,
+        // and the word's tail was left behind the completed name.
+        let fold = |text: &mut dyn Iterator<Item = char>| -> String {
+            text.flat_map(crate::text::fold_case).collect()
+        };
+        let word = fold(&mut chars[typed_from..end + rest_len].iter().copied());
+        if fold(&mut completed.chars()).starts_with(&word) {
             end += rest_len;
         }
     }
@@ -167,6 +174,15 @@ mod tests {
         assert_eq!(splice("x@al", 1, "al", '@', word, "alice"), None);
         assert!(splice(" @al", 1, "al", '@', word, "alice").is_some());
         assert!(splice("\n@al", 1, "al", '@', word, "alice").is_some());
+    }
+
+    /// The caret moved back into a word ending in a capital sigma: the whole
+    /// word is replaced, as it is for any other word the name continues.
+    #[test]
+    fn a_word_ending_in_a_capital_sigma_is_replaced_whole() {
+        let placed = splice("@ΟΔΥΣ", 0, "ΟΔ", '@', word, "Οδυσσέας").expect("splices");
+        assert_eq!(placed.replaced, 0..5);
+        assert_eq!(placed.tail, "");
     }
 
     /// The caret is a char index, so a word after multi-byte text is still
