@@ -327,6 +327,7 @@ content-restricted = You are not allowed to send messages here
 content-restricted-not-member = Join this chat to send messages
 content-restricted-secret-pending = Waiting for the other person's device to accept this secret chat
 content-restricted-secret-closed = This secret chat was cancelled
+content-restricted-topic-closed = This topic is closed
 content-restricted-blocked-person = You blocked this person. Unblock them to send messages
 content-restricted-blocked-bot = You blocked this bot. Unblock it to write here
 

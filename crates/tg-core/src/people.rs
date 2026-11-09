@@ -22,8 +22,10 @@ pub struct PersonCandidate {
     /// The name to show and to speak. Never empty — a user with no name at
     /// all falls back to their id, because an unnamed row is unpickable.
     pub name: String,
-    /// `@username` when the account has one, else empty. Two people share a
-    /// display name often enough that the row has to be able to disambiguate.
+    /// The username without its `@` ([`User::first_username`]) when the
+    /// account has one, else empty; [`PersonCandidate::label`] adds the `@`.
+    /// Two people share a display name often enough that the row has to be
+    /// able to disambiguate.
     pub username: String,
     pub kind: UserKind,
     /// True when this person is in the address book, false when they were
@@ -63,8 +65,10 @@ impl PersonCandidate {
 ///
 /// Excluded: this account itself (Saved Messages is a chat with yourself, not
 /// a person to invite), deleted accounts (TDLib rejects adding them and their
-/// row would have no name), and duplicates — a contact you also have a chat
-/// with appears once, in its recent position.
+/// row would have no name), a user whose id is 0 — no real account, only
+/// what a `user` object without an `id` is read as, and nothing TDLib could
+/// add — and duplicates: a contact you also have a chat with appears once, in
+/// its recent position.
 pub fn member_candidates(
     recent: &[User],
     contacts: &[User],
@@ -88,12 +92,15 @@ pub fn member_candidates(
             continue;
         }
         // Trimmed, so a person with only a last name is not spoken with a
-        // leading space.
-        let name = user.full_name();
-        let name = match name.trim() {
-            "" => t!("core-user-fallback-name", id = user.id.to_string()),
-            trimmed => trimmed.to_owned(),
-        };
+        // leading space — copied again only when trimming changed it, which
+        // for most of a long list it does not.
+        let mut name = user.full_name();
+        if name.trim().len() != name.len() {
+            name = name.trim().to_owned();
+        }
+        if name.is_empty() {
+            name = t!("core-user-fallback-name", id = user.id.to_string());
+        }
         out.push(PersonCandidate {
             user_id: user.id,
             name,
@@ -161,6 +168,31 @@ mod tests {
             .map(|candidate| candidate.user_id)
             .collect();
         assert_eq!(ids, vec![5]);
+    }
+
+    /// Id 0 is a user object that never parsed, not a person; it is left
+    /// out whether or not this account's own id is known yet.
+    #[test]
+    fn a_user_without_an_id_is_never_offered() {
+        let recent = [user(0, "Nobody", UserKind::Regular)];
+        let contacts = [
+            user(0, "Nobody", UserKind::Regular),
+            user(6, "Real", UserKind::Regular),
+        ];
+        for my_id in [1, 0] {
+            let ids: Vec<UserId> = member_candidates(&recent, &contacts, my_id)
+                .iter()
+                .map(|candidate| candidate.user_id)
+                .collect();
+            assert_eq!(ids, vec![6], "my id {my_id}");
+        }
+    }
+
+    #[test]
+    fn a_padded_name_is_trimmed() {
+        let mut padded = user(8, "  Ada", UserKind::Regular);
+        padded.last_name = "Lovelace ".to_owned();
+        assert_eq!(member_candidates(&[padded], &[], 1)[0].name, "Ada Lovelace");
     }
 
     #[test]

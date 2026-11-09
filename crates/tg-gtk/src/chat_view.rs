@@ -1323,30 +1323,41 @@ fn discussion_join_action(inner: &Rc<Inner>) -> Option<DiscussionJoin> {
 }
 
 fn scope_send_rights(inner: &Rc<Inner>, chat: &Chat) -> SendRights {
+    let rights = if inner.discussion.borrow().is_none() {
+        inner.session.store.send_rights(chat.id)
+    } else {
+        let mut status = inner.session.store.member_status(chat);
+        if let Some(group) = inner.session.store.supergroup(chat.supergroup_id) {
+            status = Some(tg_core::permissions::discussion_member_status(
+                group.status,
+                group.join_to_send_messages,
+            ));
+        }
+        tg_core::permissions::send_rights(&chat.kind, chat.permissions, status)
+    };
     // A closed topic takes messages only from a topic manager or the person
     // who opened it (`forumTopicInfo.is_closed`). Offering a message box to
-    // anybody else is offering a send that the server will refuse.
-    if let Some(scope) = inner.forum_topic.borrow().as_ref() {
-        let status = inner
-            .session
-            .store
-            .member_status(chat)
-            .unwrap_or(tg_core::types::ChatMemberStatus::Member);
-        if scope.is_closed && !scope.is_mine && !tg_core::topics::manages_topics(status) {
-            return SendRights::default();
+    // anybody else is offering a send that the server will refuse, so the
+    // box goes and the reason takes its place. Only where nothing else has
+    // already refused: a reason the user can act on — join, unblock — is the
+    // one to hear first.
+    if rights.text {
+        if let Some(scope) = inner.forum_topic.borrow().as_ref() {
+            let status = inner
+                .session
+                .store
+                .member_status(chat)
+                .unwrap_or(tg_core::types::ChatMemberStatus::Member);
+            if scope.is_closed && !scope.is_mine && !tg_core::topics::manages_topics(status) {
+                return SendRights {
+                    text: false,
+                    voice: false,
+                    restriction: Some(SendRestriction::TopicClosed),
+                };
+            }
         }
     }
-    if inner.discussion.borrow().is_none() {
-        return inner.session.store.send_rights(chat.id);
-    }
-    let mut status = inner.session.store.member_status(chat);
-    if let Some(group) = inner.session.store.supergroup(chat.supergroup_id) {
-        status = Some(tg_core::permissions::discussion_member_status(
-            group.status,
-            group.join_to_send_messages,
-        ));
-    }
-    tg_core::permissions::send_rights(&chat.kind, chat.permissions, status)
+    rights
 }
 
 fn scope_attach_rights(inner: &Rc<Inner>) -> AttachRights {

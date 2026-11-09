@@ -51,11 +51,19 @@ pub struct PlaybackModifiers {
     /// Alt, Super, Hyper or Meta. None of them is bound here, so a key held
     /// with any of them is someone else's — the window manager's, a
     /// mnemonic's — and never a bare seek or volume step.
+    ///
+    /// Not the locks: Caps Lock, Num Lock and Scroll Lock are states, not
+    /// modifiers of a press, and folding them in here would make every
+    /// playback key dead while one is on.
     pub other: bool,
 }
 
 impl PlaybackModifiers {
-    /// Exactly Control and/or Shift, as given, and nothing else held.
+    /// Exactly Control and/or Shift, as given, and nothing else held — for a
+    /// caller that knows nothing else is, such as a table of the bound keys.
+    /// A key handler builds the whole struct from the event's state instead,
+    /// so that Alt+Left reaches [`playback_command`] as `other` and is let
+    /// through rather than read as a bare seek.
     pub fn new(ctrl: bool, shift: bool) -> PlaybackModifiers {
         PlaybackModifiers {
             ctrl,
@@ -98,8 +106,12 @@ pub fn playback_command(
 }
 
 /// The volume one step above or below `volume`, clamped to the 0.0 – 1.0
-/// range every backend here understands. A non-finite value from a backend
-/// that lost its stream reads as full volume rather than silencing the step.
+/// range every backend here understands.
+///
+/// `volume` is the window's own stored level, not a reading from a backend,
+/// and is finite: it starts from the saved `media_volume`, which loading
+/// sanitizes, and changes only to what this returns. A non-finite one is
+/// read the way loading reads one, as full volume, the default.
 pub fn step_volume(volume: f64, louder: bool) -> f64 {
     let current = if volume.is_finite() {
         volume.clamp(0.0, 1.0)

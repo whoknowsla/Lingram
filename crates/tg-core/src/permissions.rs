@@ -31,6 +31,9 @@ pub enum SendRestriction {
     SecretChatPending,
     /// A secret chat that was cancelled by either side.
     SecretChatClosed,
+    /// A closed forum topic, which takes messages only from whoever opened
+    /// it and from those who manage topics (`forumTopicInfo.is_closed`).
+    TopicClosed,
     /// This peer is on the main block list. Telegram lets a blocked
     /// conversation be reopened at once, so the surface offers the unblock in
     /// place of the message box rather than only explaining itself.
@@ -38,6 +41,12 @@ pub enum SendRestriction {
 }
 
 /// What the open chat allows this user to send.
+///
+/// Its `Default` allows everything — the opposite of [`AttachRights`], whose
+/// default allows nothing. It is the state of a view with no chat in it yet,
+/// never an answer about a chat: a refusal is spelt out, `text: false` with
+/// the restriction that explains it, because a defaulted "refusal" would put
+/// a message box in front of a send the server refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendRights {
     pub text: bool,
@@ -56,13 +65,24 @@ impl Default for SendRights {
     }
 }
 
-/// Resolves the send rights for a chat.
+/// Resolves the send rights for a chat from its permissions and the user's
+/// membership — only those.
 ///
 /// `status` is `None` for private and secret chats, and also whenever the
 /// group behind a chat has not reached the store yet — an unknown group is
 /// treated as an ordinary membership rather than as a refusal, because
 /// hiding the composer on missing data would lock the user out of a chat
 /// they can write in.
+///
+/// What is not a permission is the caller's to check first, and this never
+/// answers [`SendRestriction::Blocked`], [`SendRestriction::SecretChatPending`],
+/// [`SendRestriction::SecretChatClosed`] or [`SendRestriction::TopicClosed`]:
+/// a blocked peer, a secret chat that is not `Ready` and a private chat both
+/// reach here as `status == None` and so read as writable. Ask
+/// `Store::send_rights`, which checks the block list and the secret chat's
+/// state before calling this, unless the block and the secret chat are
+/// already settled — as they are for a discussion or topic scope inside a
+/// group.
 pub fn send_rights(
     kind: &ChatKind,
     permissions: ChatPermissions,
@@ -87,6 +107,9 @@ pub fn send_rights(
         ChatMemberStatus::Restricted {
             is_member: false, ..
         } => (false, false),
+        // The member's own permissions, as Unigram reads them
+        // (`CanSendBasicMessages`); [`attach_rights`] says why they are not
+        // intersected with the chat's here.
         ChatMemberStatus::Restricted { permissions, .. } => (
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
@@ -185,6 +208,9 @@ pub fn discussion_join(
 /// what goes *into* it. Gating mirrors Unigram's attach flyout
 /// (`ChatView.xaml.cs:2010-2051`): one chat permission per entry, and polls
 /// additionally restricted by where a poll is meaningful at all.
+///
+/// Its `Default` offers nothing, which is a real answer — no Attach button —
+/// unlike [`SendRights`], whose default allows everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AttachRights {
     pub photo: bool,
@@ -227,6 +253,18 @@ pub fn attach_rights(
         ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
             ChatPermissions::ALL
         }
+        // The member's own permissions alone, as Unigram's `CanSendPhotos`
+        // and `CanSendDocuments` read them. TDLib's effective rule intersects
+        // them with the chat's (`DialogParticipantStatus::apply_restrictions`)
+        // — except for a member who boosted the group past its
+        // `unrestrict_boost_count`, whom the chat's restrictions do not bind,
+        // and this client does not track boosts. Intersecting here would
+        // take Photo and File away from such a member, who can send them;
+        // what is lost by not intersecting is an entry the server may refuse
+        // in a chat whose defaults were narrowed after this member's own
+        // restriction was set. `can_change_auto_delete` does intersect: it
+        // decides whether a settings control exists, where hiding one the
+        // server would refuse is this project's rule.
         ChatMemberStatus::Restricted { permissions, .. } => permissions,
         _ => permissions,
     };
@@ -266,6 +304,8 @@ pub fn delete_offers_revoke(
     let ChatKind::Private { user_id } = kind else {
         return false;
     };
+    // 0 is no user at all: what `ChatKind`'s parser reads a chat type with no
+    // `user_id` as. There is nobody on the other side to delete it for.
     can_be_deleted_for_all_users && *user_id != 0 && *user_id != my_id
 }
 
@@ -345,6 +385,21 @@ mod tests {
         ));
         assert!(!delete_offers_revoke(&GROUP, true, 1));
         assert!(!delete_offers_revoke(&ChatKind::BasicGroup, true, 1));
+        // A chat whose other side never parsed has nobody to delete it for.
+        assert!(!delete_offers_revoke(
+            &ChatKind::Private { user_id: 0 },
+            true,
+            1
+        ));
+    }
+
+    /// The default is the empty view's, and allows everything; a refusal is
+    /// never what a defaulted value means.
+    #[test]
+    fn the_send_default_allows_and_the_attach_default_offers_nothing() {
+        let send = SendRights::default();
+        assert!(send.text && send.voice && send.restriction.is_none());
+        assert!(!AttachRights::default().any());
     }
 
     #[test]

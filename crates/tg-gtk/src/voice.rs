@@ -624,8 +624,12 @@ impl Recorder {
             return Err(t!("voice-recording-unavailable"));
         }
         // Owner-only: these are recordings of the user's own voice, and they
-        // sit in the cache for a day after they are sent.
-        tg_core::private_files::create_dir_all(directory)
+        // sit in the cache for a day after they are sent. The directory is
+        // narrowed if an older version left it wider, not merely created
+        // narrow: `filesink` writes each recording with the umask's mode,
+        // and until `finish` restricts the finished file, the directory is
+        // what keeps it from other users.
+        tg_core::private_files::ensure_private_dir(directory)
             .map_err(|e| t!("voice-recording-folder-failed", error = e.to_string()))?;
         sweep_old_recordings(directory);
         let path = recording_path(directory);

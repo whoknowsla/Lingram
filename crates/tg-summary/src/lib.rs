@@ -1238,6 +1238,7 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> String {
         SendRestriction::NotMember => t!("content-restricted-not-member"),
         SendRestriction::SecretChatPending => t!("content-restricted-secret-pending"),
         SendRestriction::SecretChatClosed => t!("content-restricted-secret-closed"),
+        SendRestriction::TopicClosed => t!("content-restricted-topic-closed"),
         SendRestriction::Blocked { bot: false } => t!("content-restricted-blocked-person"),
         SendRestriction::Blocked { bot: true } => t!("content-restricted-blocked-bot"),
     }
@@ -4809,6 +4810,22 @@ mod tests {
         assert!(
             send_restriction_reason(SendRestriction::Blocked { bot: true }).contains("this bot")
         );
+    }
+
+    /// A closed topic says so, in either language, rather than borrowing
+    /// another chat's reason.
+    #[test]
+    fn a_closed_topic_explains_itself() {
+        assert_eq!(
+            send_restriction_reason(SendRestriction::TopicClosed),
+            "This topic is closed"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                send_restriction_reason(SendRestriction::TopicClosed),
+                "Bu konu kapatıldı"
+            );
+        });
     }
 }
 

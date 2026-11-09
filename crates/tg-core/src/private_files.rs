@@ -50,19 +50,26 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
 /// directory's mode is all that keeps them from other users, and one left
 /// wider by an older version or by TDLib is narrowed rather than trusted. A
 /// directory somebody else owns is refused: its owner decides who reads it.
+///
+/// The directory is opened once (`O_DIRECTORY`), and its owner and mode are
+/// read and narrowed through that handle, so the directory narrowed is the
+/// one checked, not whatever the path names a moment later. A symlink at
+/// `path` is followed, as [`read_private`] follows one: the directory it
+/// reaches is the one checked, and narrowing it is all that is ever done.
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     create_dir_all(path)?;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_dir() {
-        return Err(io::Error::from(io::ErrorKind::NotADirectory));
-    }
+    // Anything but a directory — one swapped in since — fails this open.
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)?;
+    let meta = directory.metadata()?;
     // SAFETY: `getuid` is always successful and touches no memory.
     if meta.uid() != unsafe { libc::getuid() } {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
+        directory.set_permissions(Permissions::from_mode(DIR_MODE))?;
     }
     Ok(())
 }
@@ -73,12 +80,17 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 /// was already there — written world-readable by an older version, say — is
 /// narrowed before the caller writes a byte into it, and the inode narrowed
 /// is the one opened, not whatever the path names a moment later.
+///
+/// A symlink at `path` is refused (`O_NOFOLLOW`), not written through: the
+/// truncation happens at the open, before anything could look at where the
+/// link leads.
 pub fn create_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.set_permissions(Permissions::from_mode(FILE_MODE))?;
     Ok(file)
@@ -105,9 +117,20 @@ pub fn create_new_file(path: &Path) -> io::Result<File> {
 ///
 /// For files another library creates on Lingram's behalf — GStreamer's
 /// `filesink` has no mode property — where the only opportunity is after the
-/// fact.
+/// fact. Until then the file has whatever mode the umask gave it, so such a
+/// file belongs in a directory only the user can enter
+/// ([`ensure_private_dir`]): while it is being written, the directory is
+/// what keeps it from everybody else.
+///
+/// The file is opened without following a symlink and narrowed through that
+/// handle, so what is narrowed is the file at `path` — not whatever a link
+/// planted there points at, nor a file swapped in after a check.
 pub fn restrict(path: &Path) -> io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(FILE_MODE))
 }
 
 /// Whether a file is a regular file owned by the current user and not
@@ -138,28 +161,81 @@ pub fn is_private(meta: &Metadata) -> bool {
 /// checked. The directory is not checked: whoever can write it can only put
 /// a file there that they own — refused — or rearrange files the user
 /// already owns.
+///
+/// At most [`MAX_PRIVATE_READ`] bytes: a configuration file is a few lines,
+/// and one larger than that — grown by mistake, or sparse — is an
+/// `InvalidData` error rather than the whole of it read into memory.
+/// `O_NONBLOCK` stays set on the handle, which a regular file — the only
+/// kind read — ignores.
 pub fn read_private(path: &Path) -> io::Result<Option<String>> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
-    if !is_private(&file.metadata()?) {
+    let meta = file.metadata()?;
+    if !is_private(&meta) {
         return Ok(None);
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("larger than the {MAX_PRIVATE_READ} bytes a configuration file may be"),
+        )
+    };
+    if meta.len() > MAX_PRIVATE_READ {
+        return Err(too_large());
+    }
+    let mut text = String::with_capacity(meta.len() as usize);
+    // Bounded again while reading: the file can grow after the check.
+    file.take(MAX_PRIVATE_READ + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_PRIVATE_READ {
+        return Err(too_large());
+    }
     Ok(Some(text))
 }
+
+/// The most [`read_private`] reads: a megabyte, thousands of times what a
+/// `.env` holds.
+pub const MAX_PRIVATE_READ: u64 = 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    /// A test's own scratch directory, removed however the test ends — a
+    /// failed assertion included, which unwinds past any cleanup written
+    /// after it. Created on first use by the test itself.
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One per test: a tag used twice would have two tests running at once
+    /// share, and delete, one directory, so a repeat panics.
+    fn scratch(tag: &str) -> Scratch {
+        static TAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut tags = TAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !tags.iter().any(|known| known == tag),
+            "scratch tag {tag:?} used twice"
+        );
+        tags.push(tag.to_owned());
         let dir =
             std::env::temp_dir().join(format!("lingram-private-{tag}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        dir
+        Scratch(dir)
     }
 
     #[test]
@@ -172,7 +248,6 @@ mod tests {
         }
         // Recursion over a path that already exists is not an error.
         create_dir_all(&dir.join("a/b")).expect("idempotent");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn private(path: &Path) -> bool {
@@ -201,7 +276,6 @@ mod tests {
         let file = dir.join("file");
         drop(create_file(&file).expect("create file"));
         assert!(ensure_private_dir(&file).is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -213,7 +287,6 @@ mod tests {
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, FILE_MODE, "{mode:o}");
         assert!(private(&path));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -227,7 +300,6 @@ mod tests {
         assert_eq!(read_private(&path).expect("read"), None);
         restrict(&path).expect("restrict");
         assert!(private(&path));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A file that was already there, wider than it should be, is narrowed
@@ -242,7 +314,6 @@ mod tests {
         drop(create_file(&path).expect("reopen"));
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
         assert_eq!(mode & 0o777, FILE_MODE, "{mode:o}");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A file where the directory should be is an error, not a directory.
@@ -254,7 +325,6 @@ mod tests {
         std::fs::write(&path, "").expect("write");
         let refused = create_dir_all(&path).expect_err("a file is not a directory");
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Exclusive creation opens nothing that is already there — least of
@@ -273,7 +343,6 @@ mod tests {
         let fresh = dir.join("fresh");
         drop(create_new_file(&fresh).expect("create"));
         assert!(private(&fresh));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The check and the read are of one file; a FIFO does not hang it.
@@ -292,6 +361,80 @@ mod tests {
         // duration.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(read_private(&fifo).expect("open"), None);
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file far larger than any configuration — here a sparse one — is an
+    /// error, not read into memory whole.
+    #[test]
+    fn an_oversized_private_file_is_refused() {
+        let dir = scratch("oversized");
+        create_dir_all(&dir).expect("create");
+        let path = dir.join(".env");
+        let file = create_new_file(&path).expect("create");
+        file.set_len(MAX_PRIVATE_READ + 1).expect("grow");
+        let refused = read_private(&path).expect_err("too large");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+
+        file.set_len(0).expect("shrink");
+        std::io::Write::write_all(&mut &file, b"API_ID=1").expect("write");
+        assert_eq!(
+            read_private(&path).expect("read").as_deref(),
+            Some("API_ID=1")
+        );
+    }
+
+    /// Neither creating nor narrowing goes through a link planted at the
+    /// path: the file it points at is not truncated and keeps its mode.
+    #[test]
+    fn a_link_at_the_path_is_neither_truncated_nor_narrowed_through() {
+        let dir = scratch("links");
+        create_dir_all(&dir).expect("create");
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "keep").expect("write");
+        std::fs::set_permissions(&target, Permissions::from_mode(0o644)).expect("chmod");
+        let link = dir.join("recording.ogg");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        assert!(create_file(&link).is_err(), "created through a link");
+        assert!(restrict(&link).is_err(), "narrowed through a link");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "keep");
+        let mode = std::fs::metadata(&target)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "{mode:o}");
+
+        // The file itself, written wide by another library, is narrowed.
+        let recording = dir.join("voice.ogg");
+        std::fs::write(&recording, "ogg").expect("write");
+        std::fs::set_permissions(&recording, Permissions::from_mode(0o644)).expect("chmod");
+        restrict(&recording).expect("restrict");
+        let mode = std::fs::metadata(&recording)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, FILE_MODE, "{mode:o}");
+    }
+
+    /// The directory reached through a link is the one checked and
+    /// narrowed, and a file is never taken for a directory.
+    #[test]
+    fn a_private_directory_is_narrowed_through_one_handle() {
+        let dir = scratch("handle");
+        create_dir_all(&dir).expect("create");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).expect("create");
+        std::fs::set_permissions(&real, Permissions::from_mode(0o755)).expect("chmod");
+        let link = dir.join("linked");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        ensure_private_dir(&link).expect("narrow");
+        let mode = std::fs::metadata(&real).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, DIR_MODE, "{mode:o}");
+
+        let file = dir.join("file");
+        std::fs::write(&file, "").expect("write");
+        let file_link = dir.join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).expect("symlink");
+        assert!(ensure_private_dir(&file_link).is_err());
     }
 }

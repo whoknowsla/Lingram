@@ -230,6 +230,7 @@ content-restricted = Burada mesaj gönderme izniniz yok
 content-restricted-not-member = Mesaj göndermek için bu sohbete katılın
 content-restricted-secret-pending = Karşı tarafın cihazının bu gizli sohbeti kabul etmesi bekleniyor
 content-restricted-secret-closed = Bu gizli sohbet iptal edildi
+content-restricted-topic-closed = Bu konu kapatıldı
 content-restricted-blocked-person = Bu kişiyi engellediniz. Mesaj göndermek için engeli kaldırın
 content-restricted-blocked-bot = Bu botu engellediniz. Buraya yazmak için engeli kaldırın
 

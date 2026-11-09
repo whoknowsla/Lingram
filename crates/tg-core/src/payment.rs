@@ -1,15 +1,21 @@
 //! Telegram invoice/payment domain types and provider tokenization.
 //!
-//! Card details exist only in [`CardInput`] and are zeroized on drop. They are
-//! sent directly to the payment provider selected by Telegram; neither TDLib
-//! nor Lingram's logs receive the card number or security code.
+//! The card number and security code live only in buffers this module wipes
+//! when they are dropped: [`CardInput`], the validated card made from it, and
+//! the request body each provider is sent. That body is handed to the HTTP
+//! client as the same buffer, not a copy, and is wiped once the client lets
+//! go of it. The card goes directly to the payment provider selected by
+//! Telegram; neither TDLib nor Lingram's logs receive the number or the
+//! security code. What the HTTP and TLS layers copy while writing the body to
+//! the socket is beyond this crate's reach.
 
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::types::parse_int64;
+use crate::types::{parse_int32, parse_int64};
 use tg_i18n::t;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +116,7 @@ impl Invoice {
         Invoice {
             currency: text(v, "currency"),
             price_parts: price_parts(&v["price_parts"]),
-            subscription_period: v["subscription_period"].as_i64().unwrap_or(0) as i32,
+            subscription_period: parse_int32(&v["subscription_period"]),
             max_tip_amount: v["max_tip_amount"].as_i64().unwrap_or(0),
             suggested_tip_amounts: i64_list(&v["suggested_tip_amounts"]),
             recurring_terms_url: text(v, "recurring_payment_terms_of_service_url"),
@@ -269,7 +275,7 @@ impl PaymentForm {
             },
             "paymentFormTypeStarSubscription" => PaymentFormKind::StarSubscription {
                 star_count: form_type["pricing"]["star_count"].as_i64().unwrap_or(0),
-                period: form_type["pricing"]["period"].as_i64().unwrap_or(0) as i32,
+                period: parse_int32(&form_type["pricing"]["period"]),
             },
             other => PaymentFormKind::Unsupported(other.to_owned()),
         };
@@ -600,28 +606,14 @@ pub async fn tokenize_card(
 
 async fn stripe_token(key: &str, card: &ValidatedCard) -> Result<String, PaymentError> {
     let endpoint = secure_url("https://api.stripe.com/v1/tokens")?;
-    let mut form = vec![
-        ("card[number]", card.number.as_str()),
-        ("card[cvc]", card.security_code.as_str()),
-    ];
-    let expiry_month = card.expiry_month.to_string();
-    let expiry_year = card.expiry_year.to_string();
-    form.push(("card[exp_month]", &expiry_month));
-    form.push(("card[exp_year]", &expiry_year));
-    if !card.cardholder_name.is_empty() {
-        form.push(("card[name]", &card.cardholder_name));
-    }
-    if !card.country_code.is_empty() {
-        form.push(("card[address_country]", &card.country_code));
-    }
-    if !card.postal_code.is_empty() {
-        form.push(("card[address_zip]", &card.postal_code));
-    }
-
     let response = http_client()?
         .post(endpoint)
         .basic_auth(key, Some(""))
-        .form(&form)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(wiped_body(stripe_body(card)))
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
@@ -645,7 +637,7 @@ async fn smart_glocal_token(
         .post(endpoint)
         .header("X-PUBLIC-TOKEN", public_token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
+        .body(wiped_body(body))
         .send()
         .await
         .map_err(|_| PaymentError::Network)?;
@@ -663,8 +655,8 @@ async fn smart_glocal_token(
 /// Not through `json!`: that copies the number and the security code into a
 /// `Value` nobody zeroizes, and `serde_json::to_vec` grows its buffer by
 /// reallocating, freeing each outgrown copy unwiped. With the capacity
-/// reserved here the one buffer is never reallocated. Only the copy reqwest
-/// keeps of the request is out of reach from here.
+/// reserved here the one buffer is never reallocated, and [`wiped_body`]
+/// hands that same buffer to the request.
 fn smart_glocal_body(card: &ValidatedCard) -> Result<Zeroizing<Vec<u8>>, PaymentError> {
     #[derive(serde::Serialize)]
     struct Body<'a> {
@@ -697,19 +689,115 @@ fn smart_glocal_body(card: &ValidatedCard) -> Result<Zeroizing<Vec<u8>>, Payment
 /// bytes are ever written.
 const SMART_GLOCAL_BODY_CAPACITY: usize = 256;
 
+/// Stripe's form body, percent-encoded from borrowed strings straight into
+/// one wiped buffer whose exact length is worked out first, so it is never
+/// reallocated — the reason [`smart_glocal_body`] gives. reqwest's own
+/// `.form()` would serialize the number and the security code into a
+/// growing `String` and give the request that, unwiped.
+///
+/// The encoding is the one `.form()` used, so Stripe receives the same bytes
+/// as before.
+fn stripe_body(card: &ValidatedCard) -> Zeroizing<Vec<u8>> {
+    let expiry_month = card.expiry_month.to_string();
+    let expiry_year = card.expiry_year.to_string();
+    let mut fields = vec![
+        ("card[number]", card.number.as_str()),
+        ("card[cvc]", card.security_code.as_str()),
+        ("card[exp_month]", expiry_month.as_str()),
+        ("card[exp_year]", expiry_year.as_str()),
+    ];
+    if !card.cardholder_name.is_empty() {
+        fields.push(("card[name]", &card.cardholder_name));
+    }
+    if !card.country_code.is_empty() {
+        fields.push(("card[address_country]", &card.country_code));
+    }
+    if !card.postal_code.is_empty() {
+        fields.push(("card[address_zip]", &card.postal_code));
+    }
+
+    let encoded_length = |text: &str| -> usize {
+        form_urlencoded::byte_serialize(text.as_bytes())
+            .map(str::len)
+            .sum()
+    };
+    let length = fields
+        .iter()
+        .map(|(name, value)| encoded_length(name) + 1 + encoded_length(value))
+        .sum::<usize>()
+        + fields.len().saturating_sub(1);
+    let mut body = Zeroizing::new(Vec::with_capacity(length));
+    for (index, (name, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            body.push(b'&');
+        }
+        for chunk in form_urlencoded::byte_serialize(name.as_bytes()) {
+            body.extend_from_slice(chunk.as_bytes());
+        }
+        body.push(b'=');
+        for chunk in form_urlencoded::byte_serialize(value.as_bytes()) {
+            body.extend_from_slice(chunk.as_bytes());
+        }
+    }
+    body
+}
+
+/// A request body that is the wiped buffer itself. reqwest keeps the bytes
+/// it is given until the request is done; given this, what it drops is the
+/// `Zeroizing` buffer, which wipes itself, rather than a plain copy.
+fn wiped_body(buffer: Zeroizing<Vec<u8>>) -> reqwest::Body {
+    reqwest::Body::from(bytes::Bytes::from_owner(buffer))
+}
+
+/// The most of a tokenizer's answer this client reads. A token, or a
+/// refusal and its reason, is a few hundred bytes; past this it is not an
+/// answer, and an endpoint that keeps sending must not fill memory with it.
+const MAX_PROVIDER_ANSWER: usize = 64 * 1024;
+
 /// A tokenizer's answer as JSON, its HTTP status looked at first: a refusal
 /// whose body is not JSON (a proxy's error page, an outage) is still a
-/// refusal or an unreachable provider, not "an invalid response".
-async fn provider_answer(response: reqwest::Response) -> Result<Value, PaymentError> {
+/// refusal or an unreachable provider, not "an invalid response". A body
+/// larger than [`MAX_PROVIDER_ANSWER`] counts as one that is not JSON.
+async fn provider_answer(mut response: reqwest::Response) -> Result<Value, PaymentError> {
     let status = response.status();
-    let body = response.json::<Value>().await;
+    let body = read_capped(&mut response)
+        .await
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     match (status.is_success(), body) {
-        (true, Ok(body)) => Ok(body),
-        (true, Err(_)) => Err(PaymentError::InvalidProviderResponse),
-        (false, Ok(body)) => Err(PaymentError::Provider(provider_message(&body))),
-        (false, Err(_)) if status.is_server_error() => Err(PaymentError::Network),
-        (false, Err(_)) => Err(PaymentError::Provider(status.to_string())),
+        (true, Some(body)) => Ok(body),
+        (true, None) => Err(PaymentError::InvalidProviderResponse),
+        (false, Some(body)) => Err(PaymentError::Provider(provider_message(&body))),
+        (false, None) if status.is_server_error() => Err(PaymentError::Network),
+        (false, None) => Err(PaymentError::Provider(status.to_string())),
     }
+}
+
+/// The answer's body, or `None` when it cannot be read or is larger than
+/// [`MAX_PROVIDER_ANSWER`] — whether it says so up front or not.
+async fn read_capped(response: &mut reqwest::Response) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PROVIDER_ANSWER as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if !append_capped(&mut body, &chunk) {
+            return None;
+        }
+    }
+    Some(body)
+}
+
+/// Appends `chunk` unless that would take `body` past
+/// [`MAX_PROVIDER_ANSWER`]; `false`, with `body` unchanged, when it would.
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    if chunk.len() > MAX_PROVIDER_ANSWER.saturating_sub(body.len()) {
+        return false;
+    }
+    body.extend_from_slice(chunk);
+    true
 }
 
 /// The client every tokenization request goes through.
@@ -718,13 +806,24 @@ async fn provider_answer(response: reqwest::Response) -> Result<Value, PaymentEr
 /// (`secure_url`, `smart_glocal_endpoint`), and a 307 or 308 would re-send the
 /// card to a location that check never saw; no tokenizer answers a card with
 /// a redirect.
+///
+/// Built once and shared, so the system trust store is loaded once rather
+/// than for every card, and a second card after a refusal reuses the
+/// connection. A pooled connection belongs to the runtime that opened it;
+/// every tokenization runs on the tg-core runtime (`tg_core::runtime`),
+/// which is the one runtime this client is used from.
 fn http_client() -> Result<reqwest::Client, PaymentError> {
-    reqwest::Client::builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| PaymentError::Network)
+        .map_err(|_| PaymentError::Network)?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn secure_url(value: &str) -> Result<reqwest::Url, PaymentError> {
@@ -757,6 +856,11 @@ const SMART_GLOCAL_PATH: &str = "/cds/v1/tokenize/card";
 /// does the same. So the host and path are checked here, after parsing, and
 /// this client does not wait on upstream for it: tokenization exists
 /// precisely so cardholder data never reaches anybody but the tokenizer.
+///
+/// The address must also be the plain one: HTTPS's own port (an explicit
+/// `:443` parses to the same thing) and no `user:password@`. The tokenizer is
+/// reached by neither, and this check is the last thing between the card and
+/// the network, so it accepts nothing it has no reason to.
 fn smart_glocal_endpoint(value: &str) -> Result<reqwest::Url, PaymentError> {
     let url = secure_url(value)?;
     let host = url.host_str().ok_or(PaymentError::InsecureProvider)?;
@@ -764,19 +868,40 @@ fn smart_glocal_endpoint(value: &str) -> Result<reqwest::Url, PaymentError> {
         || host
             .strip_suffix(SMART_GLOCAL_DOMAIN)
             .is_some_and(|prefix| prefix.ends_with('.'));
-    if !host_matches || url.path() != SMART_GLOCAL_PATH {
+    let plain_address =
+        url.port().is_none() && url.username().is_empty() && url.password().is_none();
+    if !host_matches || url.path() != SMART_GLOCAL_PATH || !plain_address {
         tracing::warn!("refusing a SmartGlocal tokenization address outside its own domain");
         return Err(PaymentError::InsecureProvider);
     }
     Ok(url)
 }
 
+/// The longest provider reason passed on, in characters: a sentence or two.
+const MAX_PROVIDER_REASON_CHARS: usize = 200;
+
+/// The provider's reason for a refusal, in its own words — but remote text
+/// all the same, shown in the checkout window and spoken. So it is filtered
+/// as other remote strings are ([`crate::text::sanitize_spoken`]: no bidi
+/// overrides, invisible characters or stray controls), folded onto one line,
+/// and cut to [`MAX_PROVIDER_REASON_CHARS`], so a provider can neither
+/// disguise the sentence around it nor fill the window and the speech queue.
 fn provider_message(body: &Value) -> String {
-    body["error"]["message"]
+    let reason = body["error"]["message"]
         .as_str()
         .or_else(|| body["message"].as_str())
-        .filter(|message| !message.trim().is_empty())
-        .map_or_else(|| t!("core-payment-no-reason"), str::to_owned)
+        .unwrap_or("");
+    let reason = crate::text::sanitize_spoken(reason)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if reason.is_empty() {
+        return t!("core-payment-no-reason");
+    }
+    match reason.char_indices().nth(MAX_PROVIDER_REASON_CHARS) {
+        Some((cut, _)) => format!("{}…", &reason[..cut]),
+        None => reason,
+    }
 }
 
 fn parse_expiry(value: &str) -> Option<(u32, u32)> {
@@ -789,10 +914,15 @@ fn parse_expiry(value: &str) -> Option<(u32, u32)> {
     ((1..=12).contains(&month) && (2000..=2199).contains(&year)).then_some((month, year))
 }
 
+/// Whether `number`, a string of ASCII digits, passes the Luhn check. A
+/// byte that is not a digit fails it, rather than being read as one.
 fn passes_luhn(number: &str) -> bool {
     let mut sum = 0u32;
     let mut double = false;
     for digit in number.bytes().rev() {
+        if !digit.is_ascii_digit() {
+            return false;
+        }
         let mut value = u32::from(digit - b'0');
         if double {
             value *= 2;
@@ -891,9 +1021,10 @@ pub fn format_amount(amount: i64, currency: &str) -> String {
             currency = currency
         );
     }
-    let scale = 10_i64.pow(decimals);
+    let scale = 10_u64.pow(decimals);
     let sign = if amount < 0 { "-" } else { "" };
-    let absolute = amount.saturating_abs();
+    // Unsigned, so even `i64::MIN` is written as itself.
+    let absolute = amount.unsigned_abs();
     // Digits are passed as text: they are exact, and the catalog decides
     // only the separator between them.
     t!(
@@ -1049,6 +1180,113 @@ mod tests {
         );
     }
 
+    /// Stripe's form is encoded exactly as reqwest's `.form()` encoded it,
+    /// into one buffer that was never outgrown.
+    #[test]
+    fn the_stripe_body_is_the_same_form_in_one_wiped_buffer() {
+        let validated = card("4242 4242 4242 4242")
+            .validate(&stripe(), (2030, 1))
+            .unwrap();
+        let body = stripe_body(&validated);
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "card%5Bnumber%5D=4242424242424242&card%5Bcvc%5D=123\
+             &card%5Bexp_month%5D=12&card%5Bexp_year%5D=2040\
+             &card%5Bname%5D=Ada+Lovelace&card%5Baddress_country%5D=GB\
+             &card%5Baddress_zip%5D=SW1A+1AA"
+        );
+        assert_eq!(body.capacity(), body.len());
+
+        let mut accented = card("4242 4242 4242 4242");
+        accented.cardholder_name = "Zoë & Co".into();
+        accented.country_code = String::new();
+        accented.postal_code = String::new();
+        let body = stripe_body(
+            &accented
+                .validate(&stripe_without_address(), (2030, 1))
+                .unwrap(),
+        );
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .ends_with("&card%5Bname%5D=Zo%C3%AB+%26+Co"));
+        assert_eq!(body.capacity(), body.len());
+    }
+
+    fn stripe_without_address() -> PaymentProvider {
+        PaymentProvider::Stripe {
+            publishable_key: "pk_test".into(),
+            need_country: false,
+            need_postal_code: false,
+            need_cardholder_name: true,
+        }
+    }
+
+    /// An endpoint that keeps sending is cut off at the cap instead of
+    /// being read into memory whole.
+    #[test]
+    fn a_provider_answer_is_read_only_up_to_its_cap() {
+        let mut body = Vec::new();
+        assert!(append_capped(&mut body, &[b'a'; MAX_PROVIDER_ANSWER - 1]));
+        assert!(append_capped(&mut body, b"b"));
+        assert_eq!(body.len(), MAX_PROVIDER_ANSWER);
+        assert!(!append_capped(&mut body, b"c"));
+        assert_eq!(
+            body.len(),
+            MAX_PROVIDER_ANSWER,
+            "a refused chunk is not kept"
+        );
+    }
+
+    /// The provider's own words reach the user, but not its control
+    /// characters, its direction overrides, its line breaks or its length.
+    #[test]
+    fn a_provider_reason_is_filtered_folded_and_cut() {
+        assert_eq!(
+            provider_message(&json!({"error": {"message": "Your card was declined."}})),
+            "Your card was declined."
+        );
+        assert_eq!(
+            provider_message(&json!({"message": "Card\u{202E}detcelfer\n\u{1b}[2Jdeclined\t "})),
+            "Carddetcelfer [2Jdeclined"
+        );
+        let long = provider_message(&json!({"message": "x".repeat(10_000)}));
+        assert_eq!(long.chars().count(), MAX_PROVIDER_REASON_CHARS + 1);
+        assert!(long.ends_with('…'));
+        assert_eq!(
+            provider_message(&json!({"message": "\u{200B} \n"})),
+            t!("core-payment-no-reason")
+        );
+    }
+
+    #[test]
+    fn luhn_fails_anything_that_is_not_a_digit_without_panicking() {
+        assert!(passes_luhn("4242424242424242"));
+        assert!(!passes_luhn("42424242424a4242"));
+        assert!(!passes_luhn("4242 4242 4242 4242"));
+        assert!(!passes_luhn(""));
+    }
+
+    /// A period outside TDLib's `int32` is read as none, not wrapped round
+    /// onto some other term.
+    #[test]
+    fn a_subscription_period_out_of_range_is_not_wrapped() {
+        let form = PaymentForm::parse(&json!({
+            "id": "5",
+            "type": {
+                "@type": "paymentFormTypeStarSubscription",
+                "pricing": {"period": 4_294_967_296_i64 + 30, "star_count": 10}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            form.kind,
+            PaymentFormKind::StarSubscription {
+                star_count: 10,
+                period: 0
+            }
+        );
+    }
+
     #[test]
     fn mastercard_includes_its_two_series() {
         for number in ["5105105105105100", "2221000000000009", "2720990000000007"] {
@@ -1105,6 +1343,9 @@ mod tests {
             "https://smart-glocal.com.attacker.example/cds/v1/tokenize/card",
             "http://api.smart-glocal.com/cds/v1/tokenize/card",
             "https://api.smart-glocal.com/cds/v1/collect",
+            "https://api.smart-glocal.com:8443/cds/v1/tokenize/card",
+            "https://user:pass@api.smart-glocal.com/cds/v1/tokenize/card",
+            "https://user@api.smart-glocal.com/cds/v1/tokenize/card",
         ] {
             assert!(
                 matches!(
@@ -1121,6 +1362,8 @@ mod tests {
         for allowed in [
             "https://api.smart-glocal.com/cds/v1/tokenize/card",
             "https://smart-glocal.com/cds/v1/tokenize/card",
+            // HTTPS's own port, written out, is the same address.
+            "https://api.smart-glocal.com:443/cds/v1/tokenize/card",
         ] {
             assert!(smart_glocal_endpoint(allowed).is_ok(), "refused {allowed}");
         }
@@ -1131,6 +1374,9 @@ mod tests {
         assert_eq!(format_amount(149900, "try"), "1499.00 TRY");
         assert_eq!(format_amount(500, "JPY"), "500 JPY");
         assert_eq!(format_amount(-1234, "KWD"), "-1.234 KWD");
+        // Every representable amount is written as itself.
+        assert_eq!(format_amount(i64::MIN, "USD"), "-92233720368547758.08 USD");
+        assert_eq!(format_amount(i64::MIN, "JPY"), "-9223372036854775808 JPY");
     }
 
     /// Amounts keep their exact digits; only the separator is the

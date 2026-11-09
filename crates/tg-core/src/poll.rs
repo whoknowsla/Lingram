@@ -8,13 +8,21 @@
 //!
 //! The limits are Telegram's. The answer count is checked against the
 //! account's own `poll_answer_count_max` option, with [`MAX_OPTIONS`] as the
-//! fallback for an option that has not arrived (or makes no sense). TDLib
-//! publishes no option for the text lengths, so those are fixed here.
+//! fallback for an option that has not arrived. TDLib publishes no option
+//! for the text lengths, so those are fixed here, as TDLib fixes them.
 
 /// Fewer than two options is not a question, it is a statement.
 pub const MIN_OPTIONS: usize = 2;
+/// The most answers assumed allowed until the account's
+/// `poll_answer_count_max` option arrives; the option, once known, decides.
 pub const MAX_OPTIONS: usize = 10;
-pub const MAX_QUESTION_CHARS: usize = 300;
+/// The longest question a user account may send, in Unicode characters
+/// (scalar values) — TDLib's `utf8_length`, not bytes and not UTF-16 units.
+/// 255 is TDLib's limit for users; only bots may send 300
+/// (`MessageContent.cpp`, `MAX_POLL_QUESTION_LENGTH`).
+pub const MAX_QUESTION_CHARS: usize = 255;
+/// The longest answer, in Unicode characters as [`MAX_QUESTION_CHARS`] counts
+/// them (`PollOption.cpp`, `MAX_POLL_OPTION_LENGTH`).
 pub const MAX_OPTION_CHARS: usize = 100;
 
 /// Why a poll cannot be sent yet. Ordered by what the user should fix first,
@@ -65,10 +73,13 @@ impl PollDraft {
     }
 
     /// Validates the *normalized* form. `max_options` comes from TDLib's
-    /// `poll_answer_count_max` when the store has it; a value too small to
-    /// allow any poll at all is nonsense and falls back to [`MAX_OPTIONS`].
+    /// `poll_answer_count_max` when the store has it; 0, an option not known
+    /// at all, falls back to [`MAX_OPTIONS`]. Any other value stands, however
+    /// small: TDLib refuses a poll with more answers than the option it holds
+    /// (`PollOption::get_poll_options`), so a limit too small for any poll
+    /// keeps Create off rather than promising a poll that will be refused.
     pub fn validate(&self, max_options: usize) -> Result<(), PollProblem> {
-        let max_options = if max_options < MIN_OPTIONS {
+        let max_options = if max_options == 0 {
             MAX_OPTIONS
         } else {
             max_options
@@ -114,9 +125,16 @@ fn is_blank(text: &str) -> bool {
 }
 
 /// `text` as a screen reader says it, for telling answers apart: invisible
-/// characters dropped, case folded, whitespace collapsed.
+/// characters dropped, canonically equivalent spellings made one (NFC, so a
+/// precomposed `é` and `e` with a combining accent are the same letter, as
+/// they sound), lower-cased, whitespace collapsed.
+///
+/// Canonical equivalence only, not compatibility (NFKC): that would make
+/// `x²` and `x2` one answer, and they are read differently.
 fn spoken_key(text: &str) -> String {
-    crate::text::sanitize_spoken(text)
+    const NFC: icu_normalizer::ComposingNormalizerBorrowed<'static> =
+        icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    NFC.normalize(&crate::text::sanitize_spoken(text))
         .split_whitespace()
         .flat_map(|word| word.chars().flat_map(char::to_lowercase).chain([' ']))
         .collect()
@@ -182,11 +200,63 @@ mod tests {
         };
         assert_eq!(poll.validate(10), Ok(()));
         assert_eq!(poll.validate(4), Err(PollProblem::TooManyOptions));
-        // A nonsense option value falls back to the default limit rather
-        // than refusing every poll with more than two answers.
+        // An option not known at all falls back to the default limit.
         assert_eq!(poll.validate(0), Ok(()));
-        assert_eq!(poll.validate(1), Ok(()));
         assert_eq!(draft("Which?", &["a", "b"]).validate(0), Ok(()));
+        // A known limit stands however small, because TDLib holds every
+        // poll to it: Create stays off rather than sending a refused poll.
+        assert_eq!(poll.validate(1), Err(PollProblem::TooManyOptions));
+        assert_eq!(
+            draft("Which?", &["a", "b"]).validate(1),
+            Err(PollProblem::TooManyOptions)
+        );
+    }
+
+    /// A user's question may be 255 characters; 300 is the bots' limit,
+    /// and TDLib refuses a longer one from a user.
+    #[test]
+    fn the_question_limit_is_the_one_for_users() {
+        let at_limit = "q".repeat(255);
+        assert_eq!(
+            draft(&at_limit, &["Tea", "Coffee"]).validate(MAX_OPTIONS),
+            Ok(())
+        );
+        let over = "q".repeat(256);
+        assert_eq!(
+            draft(&over, &["Tea", "Coffee"]).validate(MAX_OPTIONS),
+            Err(PollProblem::QuestionTooLong)
+        );
+    }
+
+    /// Characters, as TDLib counts them, not UTF-16 units: a question of
+    /// emoji outside the Basic Multilingual Plane is as long as its count.
+    #[test]
+    fn length_is_counted_in_characters_as_tdlib_counts_it() {
+        let emoji = "😀".repeat(MAX_QUESTION_CHARS);
+        assert_eq!(
+            draft(&emoji, &["Tea", "Coffee"]).validate(MAX_OPTIONS),
+            Ok(())
+        );
+        let emoji_option = "😀".repeat(MAX_OPTION_CHARS);
+        assert_eq!(
+            draft("Which?", &["Tea", &emoji_option]).validate(MAX_OPTIONS),
+            Ok(())
+        );
+    }
+
+    /// The same letter written precomposed or with a combining accent is
+    /// one answer, because it is one sound; compatibility forms are not
+    /// merged, because they are read differently.
+    #[test]
+    fn canonically_equivalent_answers_are_duplicates() {
+        assert_eq!(
+            draft("Which?", &["Caf\u{e9}", "Cafe\u{301}"]).validate(MAX_OPTIONS),
+            Err(PollProblem::DuplicateOption)
+        );
+        assert_eq!(
+            draft("Which?", &["x\u{b2}", "x2"]).validate(MAX_OPTIONS),
+            Ok(())
+        );
     }
 
     #[test]

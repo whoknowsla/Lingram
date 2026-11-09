@@ -41,6 +41,15 @@ zeroize = "1"
 # one request per payment, answered in JSON, needs neither of the other
 # defaults: HTTP/2, or `charset`, which only `Response::text` uses.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+# Two crates reqwest already brings in, named so payment tokenization can
+# build its own request bodies: `bytes` hands the HTTP client a buffer that
+# wipes itself, and `form_urlencoded` encodes Stripe's form into it.
+bytes = "1.9"
+form_urlencoded = "1"
+# Unicode normalization, already in the tree for `url`'s IDNA support, with
+# the same compiled data and nothing more: the poll composer compares
+# answers in NFC.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # The database key's path: the Secret Service client, with RustCrypto rather
 # than OpenSSL and zbus on Tokio (`keystore.rs` explains why that matters),
 # the encoding TDLib's `bytes` fields take, and the operating system's
