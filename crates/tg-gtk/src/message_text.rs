@@ -80,6 +80,11 @@ pub fn present(
                 None
             });
         }
+        // Not durable on their own: `GtkTextView` re-derives these two from
+        // the selection and editability whenever either changes. They stay
+        // off because the `mark-set` handler below never lets a selection
+        // stand — a change to that policy re-enables the context menu's Copy
+        // and Cut, and has to close them some other way.
         text_view.action_set_enabled("clipboard.copy", false);
         text_view.action_set_enabled("clipboard.cut", false);
 

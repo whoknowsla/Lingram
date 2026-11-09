@@ -169,6 +169,13 @@ impl Api {
             }
         };
 
+        // SAFETY: `mpv_handle` and `epoxy_handle` are live `dlopen` handles,
+        // closed only below and only if this fails. Every field's declared
+        // Rust type is the C signature of the libmpv 2.x client API function
+        // it names (`client.h`, `render.h`), or — for `pointer_symbol` — the
+        // type of the libepoxy function-pointer variable it reads
+        // (`epoxy/egl.h`, `epoxy/glx.h`, `epoxy/gl.h`). The one call made
+        // here, `mpv_client_api_version`, takes nothing and touches nothing.
         let loaded = unsafe {
             (|| {
                 let api = Api {
@@ -649,7 +656,8 @@ impl Player {
                     match end.reason {
                         MPV_END_FILE_REASON_EOF => {
                             self.set_state(PlayerState::Idle);
-                            for handler in self.inner.finished_handlers.borrow().clone() {
+                            let handlers = self.inner.finished_handlers.borrow().clone();
+                            for handler in handlers {
                                 handler();
                             }
                         }
@@ -680,7 +688,12 @@ impl Player {
         if self.inner.state.replace(state) == state {
             return;
         }
-        for handler in self.inner.state_handlers.borrow().clone() {
+        // Every handler list is copied out before it is run: a `for` loop
+        // holds the `borrow()` guard of its iterator expression until the
+        // loop ends, so a handler that connected another would otherwise
+        // find its own list still borrowed.
+        let handlers = self.inner.state_handlers.borrow().clone();
+        for handler in handlers {
             handler(state);
         }
     }
@@ -691,7 +704,8 @@ impl Player {
         }
         tracing::warn!(error = %error, "libmpv playback failed");
         self.set_state(PlayerState::Idle);
-        for handler in self.inner.failure_handlers.borrow().clone() {
+        let handlers = self.inner.failure_handlers.borrow().clone();
+        for handler in handlers {
             handler(error.clone());
         }
     }
@@ -810,7 +824,10 @@ impl Player {
     }
 
     fn free_render_context(&self) {
-        if let Some(render) = self.inner.render.borrow_mut().take() {
+        // Taken out first, so the cell is not borrowed across
+        // `mpv_render_context_free`, which waits for libmpv's video output.
+        let render = self.inner.render.borrow_mut().take();
+        if let Some(render) = render {
             unsafe {
                 (self.inner.api.render_context_set_update_callback)(
                     render.as_ptr(),
@@ -896,6 +913,12 @@ unsafe extern "C" fn opengl_get_proc_address(
         if context.is_null() || name.is_null() {
             return ptr::null_mut();
         }
+        // SAFETY: `context` is the `Arc::as_ptr` of the table
+        // `create_render_context` was given, and that table is the one
+        // `Api::shared` caches in a process-wide `OnceLock` and never drops,
+        // so it outlives every render context — the deliberately leaked one
+        // in `Drop for PlayerInner` included. Dropping that cache would make
+        // this a use-after-free.
         let api = &*context.cast::<Api>();
         let name = name.cast::<u8>();
         let pointer = (api.epoxy_egl_get_proc_address)(name);
@@ -977,12 +1000,40 @@ unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String>
     crate::ffi::symbol(handle, name, NO_DL_DETAIL)
 }
 
+/// The value of an exported *variable* — not a function — as a `T`. libepoxy
+/// publishes its resolvers and its dispatching `glGetIntegerv` this way:
+/// `dlsym` gives the variable's address, and the function pointer is what is
+/// stored there.
+///
+/// `name` is one C string, NUL included, checked as [`crate::ffi::symbol`]
+/// checks it.
+///
+/// # Safety
+/// `handle` must be a live `dlopen` handle, and `name` must name a data
+/// object whose type is exactly `T` — in practice a function-pointer
+/// variable whose pointee has `T`'s signature. A function symbol, or a
+/// variable of any other type, is read as `T` regardless, which is undefined
+/// behaviour.
 unsafe fn pointer_symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    // Every `T` read here is a function pointer, the size of the variable
+    // that holds it; a wider one would read past the end of that variable.
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+    }
+    let Ok(name) = CStr::from_bytes_with_nul(name) else {
+        return Err(format!(
+            "{} is not a C string",
+            String::from_utf8_lossy(name)
+        ));
+    };
     libc::dlerror();
-    let variable = libc::dlsym(handle, name.as_ptr().cast());
+    let variable = libc::dlsym(handle, name.as_ptr());
     if variable.is_null() {
         return Err(dl_error());
     }
+    // SAFETY: `variable` is the non-null address of the exported object, so
+    // it is valid and aligned for its own type, which the caller guarantees
+    // is `T`; the size was checked above.
     Ok(*variable.cast::<T>())
 }
 

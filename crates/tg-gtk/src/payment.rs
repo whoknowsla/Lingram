@@ -139,12 +139,11 @@ async fn regular_checkout(
         return Ok(());
     }
 
-    let (order_info_id, shipping_id, shipping_amount) =
-        match collect_order(ctx, invoice, regular.saved_order_info.as_ref()).await {
-            Ok(order) => order,
-            Err(message) if message.is_empty() => return Ok(()),
-            Err(message) => return Err(message),
-        };
+    let Some((order_info_id, shipping_id, shipping_amount)) =
+        collect_order(ctx, invoice, regular.saved_order_info.as_ref()).await?
+    else {
+        return Ok(());
+    };
     // Checked, not saturated: a capped total would be reviewed as a sum the
     // server will not charge. Worked out before any card is asked for.
     let total = invoice
@@ -277,13 +276,16 @@ async fn accept_terms(ctx: &Rc<Ctx>, invoice: &Invoice) -> bool {
     dialog.choose_future(Some(&ctx.window)).await == "continue"
 }
 
+/// The order information and shipping choice: their ids and the shipping
+/// cost, `Ok(None)` when the user cancelled — which is said by nobody, unlike
+/// an `Err`, whose message is announced.
 async fn collect_order(
     ctx: &Rc<Ctx>,
     invoice: &Invoice,
     saved: Option<&OrderInfo>,
-) -> Result<(String, String, i64), String> {
+) -> Result<Option<(String, String, i64)>, String> {
     if !invoice.needs_order_info() {
-        return Ok((String::new(), String::new(), 0));
+        return Ok(Some((String::new(), String::new(), 0)));
     }
 
     let dialog = adw::AlertDialog::new(
@@ -349,10 +351,13 @@ async fn collect_order(
         .map(|row| row.downgrade());
         let invoice = (*invoice).clone();
         move || {
+            // Trimmed here, where the form becomes the request: the checks
+            // below already ignore surrounding spaces, so what is validated
+            // and what the seller's bot receives are the same text.
             let [name, phone, email, country, state, city, street1, street2, postal] =
                 rows.each_ref().map(|row| {
                     row.upgrade()
-                        .map(|row| row.text().to_string())
+                        .map(|row| row.text().trim().to_owned())
                         .unwrap_or_default()
                 });
             let entered = OrderInfo {
@@ -360,7 +365,7 @@ async fn collect_order(
                 phone_number: phone,
                 email_address: email,
                 shipping_address: Some(Address {
-                    country_code: country.trim().to_ascii_uppercase(),
+                    country_code: country.to_ascii_uppercase(),
                     state,
                     city,
                     street_line1: street1,
@@ -399,7 +404,7 @@ async fn collect_order(
     revalidate();
 
     if dialog.choose_future(Some(&ctx.window)).await != "continue" {
-        return Err(String::new());
+        return Ok(None);
     }
     let order = order();
     let validated = ctx
@@ -461,9 +466,7 @@ fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<String> {
     if invoice.need_phone_number && order.phone_number.trim().is_empty() {
         return Some(t!("payment-order-need-phone"));
     }
-    if invoice.need_email_address
-        && (!order.email_address.contains('@') || order.email_address.trim().starts_with('@'))
-    {
+    if invoice.need_email_address && !plausible_email(&order.email_address) {
         return Some(t!("payment-order-need-email"));
     }
     if let Some(address) = &order.shipping_address {
@@ -488,13 +491,30 @@ fn order_problem(order: &OrderInfo, invoice: &Invoice) -> Option<String> {
     None
 }
 
+/// Whether `address` is shaped like an e-mail address: something before the
+/// first `@`, and after it a domain with no space and no second `@`. Only
+/// the shape — the seller's bot is the judge of the rest — so that a visibly
+/// broken address (`a@`, `a@ @b`) is named here rather than refused later.
+fn plausible_email(address: &str) -> bool {
+    address
+        .trim()
+        .split_once('@')
+        .is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && !domain.chars().any(char::is_whitespace)
+        })
+}
+
+/// The shipping step of `collect_order`, with its meaning of `Ok(None)`.
 async fn choose_shipping(
     ctx: &Rc<Ctx>,
     invoice: &Invoice,
     validated: ValidatedOrderInfo,
-) -> Result<(String, String, i64), String> {
+) -> Result<Option<(String, String, i64)>, String> {
     if validated.shipping_options.is_empty() {
-        return Ok((validated.id, String::new(), 0));
+        return Ok(Some((validated.id, String::new(), 0)));
     }
     let labels: Vec<String> = validated
         .shipping_options
@@ -520,14 +540,14 @@ async fn choose_shipping(
     );
     dialog.set_extra_child(Some(&content));
     if dialog.choose_future(Some(&ctx.window)).await != "continue" {
-        return Err(String::new());
+        return Ok(None);
     }
     let index = drop_down.selected() as usize;
     let option = validated
         .shipping_options
         .get(index)
         .ok_or_else(|| t!("payment-shipping-none"))?;
-    Ok((validated.id, option.id.clone(), option.total()))
+    Ok(Some((validated.id, option.id.clone(), option.total())))
 }
 
 fn shipping_label(option: &ShippingOption, currency: &str) -> String {
@@ -599,16 +619,21 @@ struct CardForm {
 fn secret_text(editable: &impl IsA<gtk::Editable>) -> Zeroizing<String> {
     use gtk::glib::translate::ToGlibPtr;
     // SAFETY: `gtk_editable_get_text` returns the editable's own NUL-terminated
-    // UTF-8 buffer, valid until the text next changes — which cannot happen
-    // before this returns, on the main thread that owns the widget.
-    let text = unsafe {
+    // buffer, valid until the text next changes — which cannot happen before
+    // this block ends, on the main thread that owns the widget. The borrow of
+    // that buffer is copied out inside the block and never leaves it.
+    unsafe {
         let raw = gtk::ffi::gtk_editable_get_text(editable.as_ref().to_glib_none().0);
         if raw.is_null() {
             return Zeroizing::new(String::new());
         }
-        std::ffi::CStr::from_ptr(raw)
-    };
-    Zeroizing::new(text.to_str().unwrap_or_default().to_owned())
+        let bytes = std::ffi::CStr::from_ptr(raw).to_bytes();
+        // GTK keeps an editable's text in UTF-8, so this copies the bytes
+        // as they are. Were that ever broken, the replacement characters
+        // would be refused by validation as what they are — not digits —
+        // rather than the field reading as empty.
+        Zeroizing::new(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 impl CardForm {
@@ -625,10 +650,22 @@ impl CardForm {
         }
     }
 
+    /// Empties every field once the card has been read or abandoned.
+    ///
+    /// The visible fields sit on ordinary `GtkEntryBuffer`s, which overwrite
+    /// deleted and reallocated text themselves, so emptying them is enough
+    /// there. The security code's `GtkPasswordEntryBuffer` does not: it
+    /// leaves deleted bytes behind its terminator until it is freed, so it is
+    /// overwritten first, as the ownership transfer's password is.
+    ///
+    /// What GTK copies elsewhere is out of reach: the text layout and the
+    /// undo history of the visible fields hold their own copies of what was
+    /// typed, freed by GTK without being wiped, and no API offers to clear
+    /// them.
     fn clear(&self) {
         self.number.set_text("");
         self.expiry.set_text("");
-        self.security_code.set_text("");
+        crate::member_edit::wipe_password(&self.security_code);
         self.cardholder.set_text("");
         self.country.set_text("");
         self.postal.set_text("");
@@ -998,5 +1035,33 @@ mod tests {
             order_problem(&OrderInfo::default(), &invoice).as_deref(),
             Some("Enter your name")
         );
+    }
+
+    #[test]
+    fn an_e_mail_address_needs_a_local_part_and_a_domain() {
+        let invoice = invoice_needing(false, false, true, false);
+        let problem = |email: &str| {
+            order_problem(
+                &OrderInfo {
+                    email_address: email.into(),
+                    ..OrderInfo::default()
+                },
+                &invoice,
+            )
+        };
+        for broken in [
+            "",
+            "ayse",
+            "@example.com",
+            "ayse@",
+            "a@ @b",
+            "a@b@c",
+            "  @ ",
+        ] {
+            assert!(problem(broken).is_some(), "{broken:?} was accepted");
+        }
+        for fine in ["ayse@example.com", " ayse@example.com ", "a@b"] {
+            assert_eq!(problem(fine), None, "{fine:?} was refused");
+        }
     }
 }

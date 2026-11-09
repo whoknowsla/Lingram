@@ -18,7 +18,6 @@
 //! user chose while the server kept the old one.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -157,7 +156,8 @@ fn build_admin_editor(
     // enforces it either way, and a check box that cannot be ticked is worth
     // less than one that is not there.
     let mine = facts.my_status.rights();
-    let mut checks: HashMap<usize, gtk::CheckButton> = HashMap::new();
+    // In the order they are drawn, which is the order focus looks in.
+    let mut checks: Vec<gtk::CheckButton> = Vec::with_capacity(rights.len());
 
     if rights.is_empty() {
         let note = gtk::Label::builder()
@@ -167,7 +167,7 @@ fn build_admin_editor(
             .build();
         content.append(&note);
     }
-    for (index, right) in rights.iter().enumerate() {
+    for right in &rights {
         let label = tg_summary::admin_right_label(
             *right,
             facts.is_channel(),
@@ -200,7 +200,7 @@ fn build_admin_editor(
             right.set(&mut draft_check.borrow_mut(), check.is_active());
         });
         content.append(&check);
-        checks.insert(index, check);
+        checks.push(check);
     }
 
     // The custom title. A channel has none — Unigram hides the field there
@@ -423,9 +423,8 @@ fn build_admin_editor(
     // is not spent on a row of inert check boxes.
     let first = checks
         .into_iter()
-        .filter(|(_, check)| check.is_sensitive())
-        .min_by_key(|(index, _)| *index)
-        .map(|(_, check)| check.upcast::<gtk::Widget>())
+        .find(|check| check.is_sensitive())
+        .map(|check| check.upcast::<gtk::Widget>())
         .or_else(|| tag_entry.map(|entry| entry.upcast()))
         .unwrap_or_else(|| save.clone().upcast());
     first.grab_focus();
@@ -508,14 +507,21 @@ fn transfer_ownership(
 /// Lends `read` the password entry's text where it lies, in the entry's own
 /// buffer, without the `GString` copy `text()` makes — a copy freed
 /// unwiped, once per call.
+///
+/// The slice points into the entry's buffer, so `read` is bound by a
+/// contract the signature cannot state: it must not change the entry's text
+/// (`set_text`, `delete_text`, …), must not run anything that could — no
+/// main-loop iteration, no signal emission that reaches a `changed`
+/// handler — and must not keep the bytes past its return, other than by
+/// copying them into wiped memory. Every caller here only measures or copies.
 fn with_password_bytes<R>(entry: &gtk::PasswordEntry, read: impl FnOnce(&[u8]) -> R) -> R {
     use glib::translate::ToGlibPtr;
 
     let editable: &gtk::Editable = entry.upcast_ref();
     // SAFETY: `gtk_editable_get_text` returns a NUL-terminated string owned
     // by the entry's buffer, valid until the text next changes. `editable`
-    // is borrowed for the whole call and nothing here changes the text
-    // before `read` returns.
+    // is borrowed for the whole call, nothing here changes the text, and
+    // `read` is required (above) not to either before it returns.
     unsafe {
         let text = gtk::ffi::gtk_editable_get_text(editable.to_glib_none().0);
         if text.is_null() {
@@ -526,13 +532,20 @@ fn with_password_bytes<R>(entry: &gtk::PasswordEntry, read: impl FnOnce(&[u8]) -
     }
 }
 
-/// Empties a password entry so that nothing of the password stays in it.
+/// Empties a password entry, overwriting the password where it lay first.
 ///
 /// `GtkPasswordEntryBuffer` keeps the text in locked memory and wipes it only
 /// when the buffer is freed; deleting text merely moves the terminator, and
-/// the bytes behind it remain. Writing as many bytes over them first means
-/// the emptied entry really is empty.
-fn wipe_password(entry: &gtk::PasswordEntry) {
+/// the bytes behind it remain. Writing as many bytes over them first puts
+/// `x`s where the password was: the replacement is no longer than the text,
+/// so the buffer has room for it and writes it into the same block.
+///
+/// Best effort, and only for the text as it stands. Bytes an earlier, longer
+/// text left behind the current terminator — typed, then deleted — are past
+/// what this overwrites, and stay until the buffer is freed and wiped. The
+/// `x`s themselves come from an ordinary heap string, which says how long
+/// the password was and nothing else.
+pub(crate) fn wipe_password(entry: &gtk::PasswordEntry) {
     let length = with_password_bytes(entry, <[u8]>::len);
     if length > 0 {
         entry.set_text(&"x".repeat(length));
@@ -615,6 +628,14 @@ fn ask_password(
     // Set once the hand-over has gone through; until then, closing this
     // window ends the flow and frees the editor behind it to write again.
     let transferred = Rc::new(Cell::new(false));
+    // Set while `transferChatOwnership` is on its way. Closing this window
+    // then — Escape during "Transferring…" — must not free the editor behind
+    // it: a Save or Dismiss started there would race the hand-over. The
+    // guard is released when the answer comes instead.
+    let in_flight = Rc::new(Cell::new(false));
+    // Set by closing, so an answer arriving afterwards knows nobody is left
+    // in this window to retry from.
+    let closed = Rc::new(Cell::new(false));
     confirm.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
@@ -623,6 +644,9 @@ fn ask_password(
         let entry = entry.downgrade();
         let status = status.downgrade();
         let transferred = Rc::clone(&transferred);
+        let in_flight = Rc::clone(&in_flight);
+        let closed = Rc::clone(&closed);
+        let busy = Rc::clone(&busy);
         move |confirm| {
             let (Some(entry), Some(status)) = (entry.upgrade(), status.upgrade()) else {
                 return;
@@ -635,19 +659,24 @@ fn ask_password(
             }
             confirm.set_sensitive(false);
             status.set_label(&t!("member-edit-transferring"));
+            in_flight.set(true);
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
             let parent = parent.clone();
             let transferred = Rc::clone(&transferred);
+            let in_flight = Rc::clone(&in_flight);
+            let closed = Rc::clone(&closed);
+            let busy = Rc::clone(&busy);
             let name = member.name.clone();
             let chat_id = facts.chat_id;
             let user_id = member.user_id;
             glib::spawn_future_local(async move {
-                match session
+                let result = session
                     .transfer_chat_ownership(chat_id, user_id, &password)
-                    .await
-                {
+                    .await;
+                in_flight.set(false);
+                match result {
                     Ok(()) => {
                         transferred.set(true);
                         // The editor behind goes as well: it was built from
@@ -664,6 +693,15 @@ fn ask_password(
                     }
                     Err(error) => {
                         let message = t!("member-edit-transfer-failed", error = error.to_string());
+                        if closed.get() {
+                            // Closed while the request was out: the flow
+                            // ended there, and the guard it kept for the
+                            // request is the editor's again. Said all the
+                            // same, from the editor the user is back in.
+                            busy.set(false);
+                            announcer.announce(Class::Urgent, &message);
+                            return;
+                        }
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
                         // The entry was emptied when the password was read,
@@ -681,7 +719,11 @@ fn ask_password(
             if let Some(entry) = entry.upgrade() {
                 wipe_password(&entry);
             }
-            if !transferred.get() {
+            closed.set(true);
+            // A hand-over still on its way keeps the editor's guard; its
+            // answer releases it (on failure) or closes the editor (on
+            // success).
+            if !transferred.get() && !in_flight.get() {
                 busy.set(false);
             }
             glib::Propagation::Proceed
@@ -841,10 +883,7 @@ fn build_restriction_editor(
         let member = member.clone();
         move |save| {
             let chosen = *draft.borrow();
-            let picked = durations
-                .get(duration.selected() as usize)
-                .copied()
-                .unwrap_or(RestrictionDuration::Forever);
+            let picked = picked_duration(&durations, duration.selected());
             let until = picked.until(now_unix(), existing_until);
             // Membership is read back from their current status, never
             // assumed: writing `true` for a restricted non-member would
@@ -930,6 +969,21 @@ fn preselected_duration(durations: &[RestrictionDuration]) -> usize {
     at(RestrictionDuration::Unchanged)
         .or_else(|| at(RestrictionDuration::Forever))
         .unwrap_or(0)
+}
+
+/// The entry the chooser's `selected` position names. A position that names
+/// none — `GTK_INVALID_LIST_POSITION`, with nothing selected — falls back to
+/// the entry the chooser started on, never to the harshest one: Save must
+/// not quietly turn a temporary restriction into a permanent one.
+fn picked_duration(durations: &[RestrictionDuration], selected: u32) -> RestrictionDuration {
+    usize::try_from(selected)
+        .ok()
+        .and_then(|index| durations.get(index))
+        .or_else(|| durations.get(preselected_duration(durations)))
+        .copied()
+        // `options` always offers the five fresh deadlines, so this is a
+        // list with nothing in it, which no chooser here is built from.
+        .unwrap_or(RestrictionDuration::Forever)
 }
 
 /// The confirmation before a removal, and the write behind it.
@@ -1082,5 +1136,28 @@ mod tests {
     #[test]
     fn no_durations_is_no_panic() {
         assert_eq!(preselected_duration(&[]), 0);
+    }
+
+    #[test]
+    fn the_selected_duration_is_the_one_saved() {
+        let durations = RestrictionDuration::options(NOW + 3600, NOW);
+        assert_eq!(picked_duration(&durations, 2), durations[2]);
+    }
+
+    /// Nothing selected must not read as "forever": a running restriction
+    /// keeps its expiry, as the chooser started on.
+    #[test]
+    fn no_selection_keeps_the_entry_the_chooser_started_on() {
+        let invalid = u32::MAX; // GTK_INVALID_LIST_POSITION
+        let running = RestrictionDuration::options(NOW + 3600, NOW);
+        assert_eq!(
+            picked_duration(&running, invalid),
+            RestrictionDuration::Unchanged
+        );
+        let fresh = RestrictionDuration::options(0, NOW);
+        assert_eq!(
+            picked_duration(&fresh, invalid),
+            RestrictionDuration::Forever
+        );
     }
 }

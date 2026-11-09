@@ -134,8 +134,13 @@ pub fn present(
     // answer already on the server, and "Retract vote" — said, not implied —
     // when every choice of a multiple-answer poll has been cleared, because
     // that is what an empty answer does.
+    //
+    // Every widget a handler here reaches is captured weakly: each lives in
+    // this window, and a strong capture would be a cycle — the vote button
+    // holding the window that holds it — that keeps the dialog, the poll and
+    // the selection alive after it closes.
     let refresh_vote: Rc<dyn Fn()> = Rc::new(clone!(
-        #[strong]
+        #[weak]
         vote,
         #[strong]
         selected,
@@ -162,9 +167,7 @@ pub fn present(
         refresh_vote,
         #[strong]
         announcer,
-        #[strong]
-        list,
-        move |_, row| {
+        move |list, row| {
             if !can_vote {
                 return;
             }
@@ -179,7 +182,7 @@ pub fn present(
                     chosen.clear();
                     chosen.insert(index);
                 }
-                refresh_checked_rows(&list, &chosen);
+                refresh_checked_rows(list, &chosen);
                 chosen.contains(&index)
             };
             refresh_vote();
@@ -208,7 +211,7 @@ pub fn present(
         refresh_vote,
         #[strong]
         announcer,
-        #[strong]
+        #[weak]
         window,
         move |button| {
             if submitting.replace(true) {
@@ -257,11 +260,7 @@ pub fn present(
             });
         }
     ));
-    close.connect_clicked(clone!(
-        #[strong]
-        window,
-        move |_| window.close()
-    ));
+    crate::widgets::close_on_click(&close, &window);
     window.connect_close_request(move |_| {
         on_close();
         glib::Propagation::Proceed
@@ -334,6 +333,9 @@ fn poll_status(poll: &Poll, can_vote: bool) -> String {
     parts.join(", ")
 }
 
+/// The narration of `poll.options[index]`. `index` must name one of the
+/// poll's options — every caller walks `poll.options` itself — and one that
+/// does not is a mistake in this file, not something a server can send.
 fn option_label(poll: &Poll, index: usize, include_choice_text: bool) -> String {
     let option = &poll.options[index];
     let mut parts = vec![option.text.clone()];

@@ -256,9 +256,14 @@ fn return_from_submenu(popover: &gtk::PopoverMenu) -> bool {
     };
     // `GtkModelButton` is private to GTK, so the title row is reached by its
     // place in the tree. A GTK that builds the page differently must leave
-    // the key to GTK, not panic in `emit_by_name` on a widget with no
-    // `clicked` to emit.
-    if glib::subclass::signal::SignalId::lookup("clicked", title.type_()).is_none() {
+    // the key to GTK, not panic in `emit_by_name` — which it does on a widget
+    // with no `clicked` to emit, and equally on one whose `clicked` takes
+    // arguments or returns a value, so the signature is checked too.
+    let Some(clicked) = glib::subclass::signal::SignalId::lookup("clicked", title.type_()) else {
+        return false;
+    };
+    let signature = clicked.query();
+    if signature.n_params() != 0 || signature.return_type().type_() != glib::Type::UNIT {
         return false;
     }
     title.emit_by_name::<()>("clicked", &[]);
@@ -306,7 +311,13 @@ pub fn keep_focus_in_button_menu(button: &gtk::MenuButton) {
 /// class level and would otherwise answer first. A secondary click moves
 /// focus and selection to the row under the pointer before the menu opens,
 /// so the menu, the selection and what the screen reader last named are the
-/// same row.
+/// same row; a click on no row opens nothing.
+///
+/// `open` is given `None` for the keyboard and the pointer's position for a
+/// click, in `list`'s own coordinates. That is the space [`Anchor::Point`]
+/// is read in when `list` is also the `parent` handed to [`present`], as it
+/// is for every list here; a menu parented anywhere else must translate the
+/// point first (`list.compute_point(&parent, …)`).
 pub fn wire_list_context_menu(list: &gtk::ListBox, open: impl Fn(Option<(f64, f64)>) + 'static) {
     let open = Rc::new(open);
 
@@ -326,15 +337,21 @@ pub fn wire_list_context_menu(list: &gtk::ListBox, open: impl Fn(Option<(f64, f6
 
     let click = gtk::GestureClick::new();
     click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    click.connect_pressed({
-        let list = list.clone();
-        move |_, _, x, y| {
-            if let Some(row) = list.row_at_y(y as i32) {
-                row.grab_focus();
-                list.select_row(Some(&row));
-            }
-            open(Some((x, y)));
-        }
+    // The list is the gesture's own widget, reached through it rather than
+    // captured: a captured list would be held by its own controller.
+    click.connect_pressed(move |gesture, _, x, y| {
+        let Some(list) = gesture.widget().and_downcast::<gtk::ListBox>() else {
+            return;
+        };
+        // A click on no row — below the last one, say — asks about nothing.
+        // Opening anyway would act on whichever row happened to be focused
+        // or selected, which is not the one the pointer was on.
+        let Some(row) = list.row_at_y(y as i32) else {
+            return;
+        };
+        row.grab_focus();
+        list.select_row(Some(&row));
+        open(Some((x, y)));
     });
     list.add_controller(click);
 }

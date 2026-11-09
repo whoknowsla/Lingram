@@ -206,8 +206,24 @@ async fn detect_body_format() -> BodyFormat {
     let requested = std::env::var("GNOTIFICATION_BACKEND").ok();
     let gtk_server = name_has_owner(&bus, "org.gtk.Notifications").await;
     match glib_backend(requested.as_deref(), glib_uses_portal(), gtk_server) {
-        Backend::Freedesktop => body_format(&server_capabilities(&bus).await),
+        Backend::Freedesktop => freedesktop_body_format(server_capabilities(&bus).await.as_deref()),
         Backend::Portal | Backend::Gtk => BodyFormat::Plain,
+    }
+}
+
+/// The freedesktop server's reading of a body, from its `GetCapabilities`
+/// answer, or `None` when it gave none.
+///
+/// No answer fails closed. The server that did not reply in time may be one
+/// still being D-Bus activated, and it is the one `Notify` will reach — so
+/// if it parses markup, a body sent unescaped is a sender's `<a href>` in
+/// what the screen reader reads as plain text. Escaping a body nobody parses
+/// costs a literal `&amp;`; not escaping one that is parsed is the injection
+/// this module exists to prevent.
+fn freedesktop_body_format(capabilities: Option<&[String]>) -> BodyFormat {
+    match capabilities {
+        Some(capabilities) => body_format(capabilities),
+        None => BodyFormat::Markup,
     }
 }
 
@@ -276,9 +292,10 @@ async fn name_has_owner(bus: &gio::DBusConnection, name: &str) -> bool {
     }
 }
 
-/// `org.freedesktop.Notifications.GetCapabilities`; empty when no server
-/// answers, which leaves the body plain.
-async fn server_capabilities(bus: &gio::DBusConnection) -> Vec<String> {
+/// `org.freedesktop.Notifications.GetCapabilities`; `None` when no server
+/// answers or its answer cannot be read, which is not the same as a server
+/// listing no `body-markup` (see `freedesktop_body_format`).
+async fn server_capabilities(bus: &gio::DBusConnection) -> Option<Vec<String>> {
     let reply = bus
         .call_future(
             Some("org.freedesktop.Notifications"),
@@ -292,13 +309,18 @@ async fn server_capabilities(bus: &gio::DBusConnection) -> Vec<String> {
         )
         .await;
     match reply {
-        Ok(reply) => reply
-            .get::<(Vec<String>,)>()
-            .map(|(capabilities,)| capabilities)
-            .unwrap_or_default(),
+        Ok(reply) => {
+            let capabilities = reply
+                .get::<(Vec<String>,)>()
+                .map(|(capabilities,)| capabilities);
+            if capabilities.is_none() {
+                tracing::warn!("the notification server's capabilities could not be read");
+            }
+            capabilities
+        }
         Err(e) => {
             tracing::warn!("the notification server did not list its capabilities: {e}");
-            Vec::new()
+            None
         }
     }
 }
@@ -516,6 +538,17 @@ mod tests {
         assert_eq!(body_format(&markup), BodyFormat::Markup);
         assert_eq!(body_format(&plain), BodyFormat::Plain);
         assert_eq!(body_format(&[]), BodyFormat::Plain);
+    }
+
+    /// A server that did not answer may be one still starting, and parse
+    /// markup once it has: the body is escaped rather than sent as written.
+    #[test]
+    fn a_server_that_did_not_answer_has_its_body_escaped() {
+        assert_eq!(freedesktop_body_format(None), BodyFormat::Markup);
+        let plain = vec!["actions".to_owned(), "body".to_owned()];
+        assert_eq!(freedesktop_body_format(Some(&plain)), BodyFormat::Plain);
+        let markup = vec!["body-markup".to_owned()];
+        assert_eq!(freedesktop_body_format(Some(&markup)), BodyFormat::Markup);
     }
 
     #[test]

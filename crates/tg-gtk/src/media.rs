@@ -122,7 +122,11 @@ pub fn open(
     let caption = message.content.caption().to_owned();
     let chat_id = message.chat_id;
     let message_id = message.id;
-    let needs_download = file.ready_path().is_none();
+    // Existence-checked, as every other read of a cached path here is: a file
+    // TDLib still calls downloaded may have been evicted, and
+    // `ensure_local_file` below then fetches it again — a download that must
+    // hold the reservation and be announced like any other.
+    let needs_download = ready_existing_path(file).is_none();
 
     let pending_download = if needs_download {
         let Some(pending) = pending_downloads.begin(file_id) else {
@@ -177,7 +181,7 @@ pub fn open(
         }
 
         match kind {
-            MediaKind::Photo => present_photo(&parent, &announcer, &title, path, &caption),
+            MediaKind::Photo => present_photo(&parent, &announcer, &title, path, &caption).await,
             MediaKind::Video | MediaKind::Animation | MediaKind::VideoNote => {
                 present_video(&parent, &env, &title, path)
             }
@@ -802,24 +806,70 @@ fn picture_within_limits(path: &str) -> bool {
         .is_ok_and(|_| tg_core::image::within_limits(&header))
 }
 
-fn present_photo(
+/// A photo read and decoded for the viewer, or why it was not.
+enum DecodedPicture {
+    Ready(gtk::gdk::Texture),
+    /// `picture_within_limits` refused it: too large to decode here, or a
+    /// header this client cannot measure.
+    Refused,
+    /// Measured and allowed, but the decoder could not read it.
+    Unreadable,
+}
+
+/// The header check and the decode behind it, on a worker thread. Both read
+/// the file, and a large photo read and decoded on the main loop holds up the
+/// window and every announcement queued on it — the reason
+/// `resolved_type_risk` and `save` already leave it. The check still comes
+/// first: the decoder allocates for whatever the header declares, on any
+/// thread, in the one process that holds every account.
+///
+/// `gdk_texture_new_from_filename` is documented as thread-safe for exactly
+/// this, and a `GdkTexture` is immutable once made, so it crosses back to the
+/// main loop as it is.
+async fn decode_picture(path: &str) -> DecodedPicture {
+    let path = path.to_owned();
+    gio::spawn_blocking(move || {
+        if !picture_within_limits(&path) {
+            return DecodedPicture::Refused;
+        }
+        match gtk::gdk::Texture::from_filename(&path) {
+            Ok(texture) => DecodedPicture::Ready(texture),
+            Err(error) => {
+                tracing::warn!(%error, "a photo could not be decoded");
+                DecodedPicture::Unreadable
+            }
+        }
+    })
+    .await
+    .unwrap_or(DecodedPicture::Unreadable)
+}
+
+async fn present_photo(
     parent: &gtk::Window,
     announcer: &Announcer,
     title: &str,
     path: &str,
     caption: &str,
 ) {
-    if !picture_within_limits(path) {
-        // Refused rather than risked; the file stays reachable through the
-        // desktop's own viewer, a separate process, behind the same checks
-        // every downloaded file gets.
-        announcer.announce(Class::Urgent, &t!("media-picture-too-large"));
-        open_externally(Some(parent), path, announcer);
-        return;
-    }
+    let texture = match decode_picture(path).await {
+        DecodedPicture::Ready(texture) => Some(texture),
+        DecodedPicture::Refused => {
+            // Refused rather than risked; the file stays reachable through
+            // the desktop's own viewer, a separate process, behind the same
+            // checks every downloaded file gets.
+            announcer.announce(Class::Urgent, &t!("media-picture-too-large"));
+            open_externally(Some(parent), path, announcer);
+            return;
+        }
+        // What `gtk::Picture::for_filename` did with a file it could not
+        // read, which this replaces: the window opens, named, with nothing
+        // drawn in it.
+        DecodedPicture::Unreadable => None,
+    };
     let (window, content) = shell(parent, announcer, title);
 
-    let picture = gtk::Picture::for_filename(path);
+    let picture = gtk::Picture::new();
+    picture.set_paintable(texture.as_ref());
     picture.set_vexpand(true);
     picture.set_can_shrink(true);
     // The image is the content, so it carries the description; without this
@@ -912,7 +962,12 @@ impl PlayerCore {
         if self.state.replace(state) == state {
             return;
         }
-        for listener in self.listeners.borrow().clone() {
+        // Copied out first: a `for` loop keeps the `borrow()` guard of its
+        // iterator expression until the loop ends, and a listener that
+        // registers another (`connect_state`) would then find the list
+        // still borrowed.
+        let listeners = self.listeners.borrow().clone();
+        for listener in listeners {
             listener(state);
         }
     }
@@ -1038,7 +1093,10 @@ impl VideoPlayer {
 
     fn stop(&self) {
         self.next_generation();
-        if let Some(backend) = self.inner.backend.borrow_mut().take() {
+        // Taken out before it is stopped: stopping reports a state, and the
+        // borrow must not still be held when that reaches back in here.
+        let backend = self.inner.backend.borrow_mut().take();
+        if let Some(backend) = backend {
             match backend {
                 VideoBackend::Mpv(player) => player.stop(),
                 VideoBackend::Gstreamer(media) => media.pause(),
@@ -1100,7 +1158,14 @@ impl VideoPlayer {
     fn start_gstreamer(&self) {
         let generation = self.next_generation();
         let weak = Rc::downgrade(&self.inner);
-        probe_gstreamer(&self.inner.core.path, move |probe| {
+        let wanted = {
+            let weak = weak.clone();
+            move || {
+                weak.upgrade()
+                    .is_some_and(|inner| inner.core.is_current(generation))
+            }
+        };
+        probe_gstreamer(&self.inner.core.path, wanted, move |probe| {
             let Some(inner) = weak
                 .upgrade()
                 .filter(|inner| inner.core.generation.get() == generation)
@@ -1193,7 +1258,11 @@ impl VideoPlayer {
             .core
             .announcer
             .announce(Class::Info, &t!("media-mpv-video-failed"));
-        if let Some(VideoBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
+        // The generation is still this backend's, so the state `stop`
+        // reports comes straight back through `set_state`; the borrow is
+        // released before that can happen.
+        let backend = self.inner.backend.borrow_mut().take();
+        if let Some(VideoBackend::Mpv(player)) = backend {
             player.stop();
         }
         self.start_gstreamer();
@@ -1204,7 +1273,10 @@ impl VideoPlayer {
     }
 
     fn show_display(&self, widget: gtk::Widget) {
-        if let Some(old) = self.inner.display.borrow_mut().replace(widget.clone()) {
+        // Released before the old widget goes: removing it unrealizes it, and
+        // that runs the backend's own teardown handlers.
+        let old = self.inner.display.borrow_mut().replace(widget.clone());
+        if let Some(old) = old {
             self.inner.stack.remove(&old);
         }
         self.inner.stack.add_child(&widget);
@@ -1231,10 +1303,32 @@ enum GstreamerProbe {
     Unknown,
 }
 
+/// How long the discoverer may spend on one file before it gives up.
+const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often the main loop looks for the discoverer's answer.
+const DISCOVERY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long past its own timeout the discoverer is still waited for. Its
+/// answer comes from its own thread, so the poll must not give up at the
+/// moment the discoverer does, or a timed-out file reads as `Unknown` before
+/// the discoverer has said so.
+const DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+/// The polls the answer is waited for, derived from the three above so that
+/// changing the discoverer's timeout cannot leave the poll shorter than it.
+const DISCOVERY_POLLS: u32 = ((DISCOVERY_TIMEOUT.as_millis() + DISCOVERY_GRACE.as_millis())
+    / DISCOVERY_POLL.as_millis()) as u32;
+
 /// `GtkMediaFile` hides its GStreamer bus. Discovering only on the fallback
 /// path gives us the structured missing-plugin result before starting that
 /// private pipeline, without blocking GTK's main loop.
-fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) {
+///
+/// `wanted` is asked at every poll: once the player that asked has closed or
+/// moved on, the discovery is stopped there and then, rather than kept — and
+/// the main loop kept waking — until it answers for nobody.
+fn probe_gstreamer(
+    path: &str,
+    wanted: impl Fn() -> bool + 'static,
+    callback: impl FnOnce(GstreamerProbe) + 'static,
+) {
     if !crate::voice::ensure_gstreamer() {
         callback(GstreamerProbe::Unknown);
         return;
@@ -1246,7 +1340,8 @@ fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) 
             return;
         }
     };
-    let discoverer = match gstreamer_pbutils::Discoverer::new(gst::ClockTime::from_seconds(5)) {
+    let timeout = gst::ClockTime::from_mseconds(DISCOVERY_TIMEOUT.as_millis() as u64);
+    let discoverer = match gstreamer_pbutils::Discoverer::new(timeout) {
         Ok(discoverer) => discoverer,
         Err(error) => {
             tracing::debug!(error = %error, "GStreamer media discovery is unavailable");
@@ -1280,11 +1375,15 @@ fn probe_gstreamer(path: &str, callback: impl FnOnce(GstreamerProbe) + 'static) 
 
     let callback = Rc::new(RefCell::new(Some(callback)));
     let attempts = Rc::new(Cell::new(0_u32));
-    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+    glib::timeout_add_local(DISCOVERY_POLL, move || {
+        if !wanted() {
+            discoverer.stop();
+            return glib::ControlFlow::Break;
+        }
         let probe = receiver.try_recv().ok().or_else(|| {
             let next = attempts.get() + 1;
             attempts.set(next);
-            (next >= 120).then_some(GstreamerProbe::Unknown)
+            (next >= DISCOVERY_POLLS).then_some(GstreamerProbe::Unknown)
         });
         let Some(probe) = probe else {
             return glib::ControlFlow::Continue;
@@ -1550,7 +1649,9 @@ impl AudioPlayer {
         // after the window has closed must not start the GStreamer fallback,
         // or hand the file to the system player, for nobody.
         self.next_generation();
-        if let Some(backend) = self.inner.backend.borrow_mut().take() {
+        // Taken out before it is stopped, as the video player does.
+        let backend = self.inner.backend.borrow_mut().take();
+        if let Some(backend) = backend {
             match backend {
                 AudioBackend::Mpv(player) => player.stop(),
                 AudioBackend::Gstreamer(player) => player.stop(),
@@ -1640,7 +1741,9 @@ impl AudioPlayer {
             .core
             .announcer
             .announce(Class::Info, &t!("media-mpv-audio-failed"));
-        if let Some(AudioBackend::Mpv(player)) = self.inner.backend.borrow_mut().take() {
+        // Released before `stop`, whose state comes straight back here.
+        let backend = self.inner.backend.borrow_mut().take();
+        if let Some(AudioBackend::Mpv(player)) = backend {
             player.stop();
         }
         self.start_gstreamer();
@@ -2160,10 +2263,17 @@ pub(crate) fn playback_failure_message(
 mod tests {
     use super::{
         is_missing_decoder, playback_failure_message, prefers_mpv_audio, timestamp_seconds,
-        PendingDownloads,
+        PendingDownloads, DISCOVERY_POLL, DISCOVERY_POLLS, DISCOVERY_TIMEOUT,
     };
     use gstreamer as gst;
     use tg_core::types::MediaKind;
+
+    /// The poll for the discoverer's answer must outlast the discoverer's own
+    /// timeout, or a slow file reads as "unknown" before it has been judged.
+    #[test]
+    fn the_discovery_poll_outlasts_the_discoverer() {
+        assert!(DISCOVERY_POLL * DISCOVERY_POLLS > DISCOVERY_TIMEOUT);
+    }
 
     #[test]
     fn duplicate_download_activation_is_blocked_until_the_first_finishes() {

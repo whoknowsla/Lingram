@@ -45,10 +45,18 @@ enum Row {
     More,
 }
 
+/// The tab's state, owned by the `reveal` closure `build` returns — which the
+/// profile window's tab stack keeps for as long as it lives.
+///
+/// Nothing the window holds may hold this strongly, and this holds the
+/// window only weakly: the stack is inside the window, so a strong reference
+/// either way round is a cycle that keeps the whole profile window, and every
+/// member row loaded into it, alive after it closes. Every handler on one of
+/// the tab's own widgets therefore reaches the controller through a `Weak`.
 struct Controller {
     session: Arc<Session>,
     announcer: Announcer,
-    window: gtk::Window,
+    window: glib::WeakRef<gtk::Window>,
     chat_id: ChatId,
     is_channel: bool,
     list: gtk::ListBox,
@@ -208,7 +216,7 @@ pub fn build(
     let controller = Rc::new(Controller {
         session: Arc::clone(session),
         announcer: announcer.clone(),
-        window: window.clone(),
+        window: window.downgrade(),
         chat_id: chat.id,
         is_channel,
         list: list.clone(),
@@ -226,35 +234,35 @@ pub fn build(
         on_open_chat,
     });
 
+    // Weak, like the controller: the switcher holds the stack this list is
+    // in, so a strong one here would be a cycle through the window.
     focus::make_single_tab_stop(
         &list,
         {
-            let add = add.clone();
-            let close = close.clone();
-            move || {
-                Some(if add.is_visible() {
-                    add.clone().upcast()
-                } else {
-                    close.clone().upcast()
-                })
+            let add = add.downgrade();
+            let close = close.downgrade();
+            move || match add.upgrade() {
+                Some(add) if add.is_visible() => Some(add.upcast()),
+                _ => close.upgrade().map(|close| close.upcast()),
             }
         },
         {
-            let switcher = switcher.clone();
-            let chooser = chooser.clone();
-            move || {
-                Some(match &chooser {
-                    Some(drop_down) => drop_down.clone().upcast(),
-                    None => switcher.clone().upcast(),
-                })
+            let switcher = switcher.downgrade();
+            let chooser = chooser.as_ref().map(|drop_down| drop_down.downgrade());
+            move || match &chooser {
+                Some(drop_down) => drop_down.upgrade().map(|drop_down| drop_down.upcast()),
+                None => switcher.upgrade().map(|switcher| switcher.upcast()),
             }
         },
     );
     focus::ignore_horizontal_arrows(&list);
 
     if let Some(drop_down) = &chooser {
-        let controller = Rc::clone(&controller);
+        let controller = Rc::downgrade(&controller);
         drop_down.connect_selected_notify(move |drop_down| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
             let index = drop_down.selected() as usize;
             if controller.filter.replace(index) == index {
                 return;
@@ -268,8 +276,11 @@ pub fn build(
     }
 
     list.connect_row_activated({
-        let controller = Rc::clone(&controller);
+        let controller = Rc::downgrade(&controller);
         move |list, row| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
             let index = row.index().max(0) as usize;
             // The borrow is released before anything is done about it: the
             // load path writes to the same `RefCell`.
@@ -307,11 +318,46 @@ pub fn build(
     wire_context_menu(&controller);
 
     add.connect_clicked({
-        let controller = Rc::clone(&controller);
-        move |_| add_members(&controller)
+        let controller = Rc::downgrade(&controller);
+        let close = close.downgrade();
+        move |add| {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            // The button was shown for the standing this account had when
+            // the window opened. It may have been demoted since; the store
+            // says what holds now, as `facts` does for the member menu. A
+            // chat the store cannot read says nothing new, and leaves the
+            // decision to the server, whose refusals are named per person.
+            let may_invite = controller
+                .facts()
+                .is_none_or(|facts| facts.my_status.rights().can_invite_users);
+            if !may_invite {
+                // Focus moves before the button hides, so it is never left on
+                // a hidden widget: back to a row of the list the user came
+                // from, or on to Close when the list has none.
+                if controller.list.row_at_index(0).is_some() {
+                    focus::focus_list(&controller.list);
+                } else if let Some(close) = close.upgrade() {
+                    close.grab_focus();
+                }
+                add.set_visible(false);
+                controller.announcer.announce(
+                    Class::Info,
+                    &if controller.is_channel {
+                        t!("members-add-subscribers-not-allowed")
+                    } else {
+                        t!("members-add-members-not-allowed")
+                    },
+                );
+                return;
+            }
+            add_members(&controller);
+        }
     });
 
-    // Loaded when the tab is first reached, not when the window opens.
+    // Loaded when the tab is first reached, not when the window opens. The
+    // one strong reference to the controller: see `Controller`.
     let started = Cell::new(false);
     let reveal: Rc<dyn Fn()> = Rc::new({
         let controller = Rc::clone(&controller);
@@ -383,8 +429,11 @@ fn load(controller: &Rc<Controller>) {
         };
         // The trailing "Load more" row is dropped only once there is a page
         // to put after it: removing it before the answer arrives strands the
-        // list on a transient failure.
-        if let Some(row) = controller.more_row.borrow_mut().take() {
+        // list on a transient failure. Taken out of its cell first: removing
+        // a row emits selection and focus signals, and the borrow must not
+        // still be held when they run.
+        let stale_more = controller.more_row.borrow_mut().take();
+        if let Some(row) = stale_more {
             controller.list.remove(&row);
             controller.rows.borrow_mut().pop();
         }
@@ -481,8 +530,12 @@ fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
 /// label inside it is decoration.
 fn wire_context_menu(controller: &Rc<Controller>) {
     menu::wire_list_context_menu(&controller.list, {
-        let controller = Rc::clone(controller);
-        move |point| open_member_menu(&controller, point)
+        let controller = Rc::downgrade(controller);
+        move |point| {
+            if let Some(controller) = controller.upgrade() {
+                open_member_menu(&controller, point);
+            }
+        }
     });
 }
 
@@ -534,16 +587,24 @@ fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         Some((x, y)) => Anchor::Point(x, y),
         None => Anchor::Widget(row.upcast_ref()),
     };
-    let acting = Rc::clone(controller);
-    let closing = Rc::clone(controller);
+    // Weak: the menu is parented to the list.
+    let acting = Rc::downgrade(controller);
+    let closing = Rc::downgrade(controller);
     let member_for_action = member.clone();
     menu::present(
         &controller.list,
         anchor,
         lines,
         &t!("members-menu-title", name = member.name.as_str()),
-        move |id| run_member_action(&acting, id, &member_for_action, facts.clone()),
+        move |id| {
+            if let Some(acting) = acting.upgrade() {
+                run_member_action(&acting, id, &member_for_action, facts.clone());
+            }
+        },
         move || {
+            let Some(closing) = closing.upgrade() else {
+                return;
+            };
             if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
                 row.grab_focus();
             } else {
@@ -559,11 +620,16 @@ fn run_member_action(
     member: &ChatMemberEntry,
     facts: ChatFacts,
 ) {
+    // The editors are the profile window's children; without it there is
+    // nothing to hang them off, and nobody to show them to.
+    let Some(window) = controller.window.upgrade() else {
+        return;
+    };
     // Every editor reloads the list when it closes: a promotion, a
     // restriction and a removal all change the row that was acted on, and
-    // nothing else would redraw it.
+    // nothing else would redraw it. Weak, so an editor outliving the profile
+    // window does not keep its list.
     let after: Rc<dyn Fn()> = Rc::new({
-        let controller = Rc::clone(controller);
         let resume_at = controller
             .rows
             .borrow()
@@ -572,8 +638,12 @@ fn run_member_action(
                 |row| matches!(row, Row::Member(entry) if entry.member_id == member.member_id),
             )
             .unwrap_or(0);
+        let controller = Rc::downgrade(controller);
         let member_id = member.member_id;
         move || {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
             *controller.resume.borrow_mut() = Some(Resume::Member {
                 member_id,
                 index: resume_at,
@@ -586,7 +656,7 @@ fn run_member_action(
         _ if id == (MemberAction::Promote { editing: false }).id() => member_edit::present_admin(
             &controller.session,
             &controller.announcer,
-            &controller.window,
+            &window,
             facts,
             member.clone(),
             after,
@@ -595,7 +665,7 @@ fn run_member_action(
             member_edit::present_restriction(
                 &controller.session,
                 &controller.announcer,
-                &controller.window,
+                &window,
                 facts,
                 member.clone(),
                 after,
@@ -604,7 +674,7 @@ fn run_member_action(
         _ if id == MemberAction::Remove.id() => member_edit::confirm_removal(
             &controller.session,
             &controller.announcer,
-            &controller.window,
+            &window,
             facts,
             member.clone(),
             after,
@@ -630,7 +700,9 @@ fn open_member_chat(controller: &Rc<Controller>, member: &ChatMemberEntry) {
     glib::spawn_future_local(async move {
         match controller.session.private_chat_id(user_id).await {
             Ok(chat_id) => {
-                controller.window.close();
+                if let Some(window) = controller.window.upgrade() {
+                    window.close();
+                }
                 (controller.on_open_chat)(chat_id);
             }
             Err(error) => controller.announcer.announce(
@@ -652,18 +724,23 @@ fn open_member_chat(controller: &Rc<Controller>, member: &ChatMemberEntry) {
 /// reported as a whole. One request each means the announcement can name who
 /// was added and who was not.
 fn add_members(controller: &Rc<Controller>) {
-    let controller = Rc::clone(controller);
+    let Some(window) = controller.window.upgrade() else {
+        return;
+    };
+    // Strong: the picker is a window of its own, and the adds the user
+    // confirms in it must not depend on anything else still holding this.
+    let adding = Rc::clone(controller);
     crate::chat_create::pick_members(
-        &controller.session.clone(),
-        &controller.announcer.clone(),
-        &controller.window.clone(),
+        &controller.session,
+        &controller.announcer,
+        &window,
         Vec::new(),
-        &controller.picking.clone(),
+        &controller.picking,
         move |user_ids| {
             if user_ids.is_empty() {
                 return;
             }
-            let controller = Rc::clone(&controller);
+            let controller = Rc::clone(&adding);
             glib::spawn_future_local(async move {
                 let mut added = 0usize;
                 let mut refused = Vec::new();
@@ -687,6 +764,8 @@ fn add_members(controller: &Rc<Controller>) {
                         Err(error) => refused.push((name, moderation::add_member_refusal(&error))),
                     }
                 }
+                // Said whether or not the profile window is still open: these
+                // are writes the user asked for, and every outcome is reported.
                 let message =
                     tg_summary::add_members_result(added, &refused, controller.is_channel);
                 controller.announcer.announce(
@@ -697,7 +776,16 @@ fn add_members(controller: &Rc<Controller>) {
                     },
                     &message,
                 );
-                reload(&controller);
+                // Redrawn only where somebody can read it: a window closed
+                // meanwhile would only be sent requests for a list nobody
+                // sees.
+                if controller
+                    .window
+                    .upgrade()
+                    .is_some_and(|window| window.is_visible())
+                {
+                    reload(&controller);
+                }
             });
         },
     );
