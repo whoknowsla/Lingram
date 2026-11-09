@@ -74,15 +74,18 @@ impl MentionCandidate {
         {
             return true;
         }
-        // Names are not ASCII, so their case is folded in full — character
-        // by character on both sides, which allocates nothing per word and
-        // folds a final sigma the same in the name as in what was typed.
-        let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        // Names are not ASCII, so their case is folded — character by
+        // character on both sides, which allocates nothing per word. A
+        // capital sigma typed last lowercases to the medial `σ`, while the
+        // name may end in the final `ς`, so both forms fold to one, as
+        // Unicode case folding does: "ΝΊΚΟΣ" finds "Νίκος", and "ΟΔΥΣ"
+        // still finds "Οδυσσέας".
+        let query: Vec<char> = query.chars().flat_map(crate::text::fold_case).collect();
         self.first_name
             .split_whitespace()
             .chain(self.last_name.split_whitespace())
             .any(|word| {
-                let mut word = word.chars().flat_map(char::to_lowercase);
+                let mut word = word.chars().flat_map(crate::text::fold_case);
                 query.iter().all(|&expected| word.next() == Some(expected))
             })
     }
@@ -351,6 +354,12 @@ mod tests {
         candidate.first_name = "Οδυσσέας".into();
         assert!(candidate.matches_query("ΟΔΥΣ"));
         assert!(candidate.matches_query("οδυσσ"));
+        // A name ending in the final sigma, typed in capitals or as written.
+        candidate.first_name = "Νίκος".into();
+        assert!(candidate.matches_query("ΝΊΚΟΣ"));
+        assert!(candidate.matches_query("νίκος"));
+        assert!(candidate.matches_query("ΝΊΚΟ"));
+        assert!(!candidate.matches_query("ΝΊΚΟΣΑ"));
         assert!(alice(&[]).matches_query("ALI"));
         assert!(!alice(&[]).matches_query("Alicea"));
     }

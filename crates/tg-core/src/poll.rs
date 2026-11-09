@@ -127,7 +127,8 @@ fn is_blank(text: &str) -> bool {
 /// `text` as a screen reader says it, for telling answers apart: invisible
 /// characters dropped, canonically equivalent spellings made one (NFC, so a
 /// precomposed `é` and `e` with a combining accent are the same letter, as
-/// they sound), lower-cased, whitespace collapsed.
+/// they sound), lower-cased with both Greek sigmas as one, whitespace
+/// collapsed.
 ///
 /// Canonical equivalence only, not compatibility (NFKC): that would make
 /// `x²` and `x2` one answer, and they are read differently.
@@ -136,7 +137,7 @@ fn spoken_key(text: &str) -> String {
         icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
     NFC.normalize(&crate::text::sanitize_spoken(text))
         .split_whitespace()
-        .flat_map(|word| word.chars().flat_map(char::to_lowercase).chain([' ']))
+        .flat_map(|word| word.chars().flat_map(crate::text::fold_case).chain([' ']))
         .collect()
 }
 

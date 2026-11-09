@@ -314,9 +314,26 @@ fn cut_at_most(text: &str, max: usize) -> &str {
     text[..cut].trim_end()
 }
 
+/// One character's lowercase form for comparing what was typed with a name,
+/// with the Greek final sigma taken as the medial one, as Unicode case
+/// folding does. `char::to_lowercase` has no context, so a capital sigma
+/// always becomes `σ`, and a word's own final `ς` must compare equal to it.
+pub(crate) fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_sigmas_fold_to_one() {
+        let fold = |s: &str| s.chars().flat_map(fold_case).collect::<String>();
+        assert_eq!(fold("ΝΊΚΟΣ"), fold("Νίκος"));
+        assert_eq!(fold("Οδυσσέας"), "οδυσσέασ");
+        assert_eq!(fold("ALICE"), "alice");
+    }
 
     #[test]
     fn an_emoji_label_keeps_its_joiners_and_loses_its_overrides() {
