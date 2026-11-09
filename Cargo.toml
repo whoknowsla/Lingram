@@ -66,6 +66,12 @@ strip = "debuginfo"
 # once; thin LTO then works across them. This is the shipped binary, and the
 # work it does per keystroke and per TDLib update is what the user waits on.
 codegen-units = 1
+# Integer overflow wraps in the shipped binary, as Rust's release default does,
+# on purpose. A panic inside a glib callback aborts the whole app, so turning
+# the checks on would make any missed overflow a crash. Wrapping in safe Rust
+# cannot corrupt memory, and the workspace does no key-material arithmetic.
+# Where a wrong count matters, use checked or saturating operations rather
+# than relying on this. Debug builds and tests keep the checks.
 
 # Optimize dependencies even in debug builds. The crates that dominate a debug
 # session's cost are not this workspace's — they are GTK, GStreamer and
