@@ -2354,10 +2354,7 @@ impl Api {
                 }
             }
         }
-        Err(t!(
-            "call-native-library-missing",
-            errors = errors.join("; ")
-        ))
+        Err(library_missing(&errors.join("; ")))
     }
 
     /// The loaded engine's own version string.
@@ -2476,9 +2473,32 @@ impl Api {
     }
 }
 
+/// The engine's library, by the file name the loader looks for.
+const LIBRARY_FILE: &str = "libntgcalls.so";
+/// The variable that points the loader at a library anywhere else.
+const LIBRARY_VARIABLE: &str = "LINGRAM_NTGCALLS_LIB";
+/// The script that installs the call media engine, as the user types it to
+/// run it: data the sentence is given, here and in Settings > Calls, never
+/// words a translation could change.
+pub(crate) const SETUP_SCRIPT: &str = "scripts/setup-ntgcalls.sh";
+
+/// Said when no candidate loaded, and the reason calls are unavailable. The
+/// library, script and variable are what the user types to put it right, so
+/// they reach the sentence as data, never as words a translation could
+/// change; `errors` is the loader's own report for each place it looked.
+fn library_missing(errors: &str) -> String {
+    t!(
+        "call-native-library-missing",
+        library = LIBRARY_FILE,
+        script = SETUP_SCRIPT,
+        variable = LIBRARY_VARIABLE,
+        errors = errors
+    )
+}
+
 fn library_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(path) = std::env::var_os("LINGRAM_NTGCALLS_LIB") {
+    if let Some(path) = std::env::var_os(LIBRARY_VARIABLE) {
         paths.push(PathBuf::from(path));
     }
     // The build tree, and *only* in a development build.
@@ -2495,11 +2515,12 @@ fn library_candidates() -> Vec<PathBuf> {
     #[cfg(debug_assertions)]
     paths.push(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../third_party/ntgcalls/lib/libntgcalls.so"),
+            .join("../../third_party/ntgcalls/lib")
+            .join(LIBRARY_FILE),
     );
-    paths.push(PathBuf::from("libntgcalls.so"));
-    paths.push(PathBuf::from("/usr/local/lib/libntgcalls.so"));
-    paths.push(PathBuf::from("/usr/lib/libntgcalls.so"));
+    paths.push(PathBuf::from(LIBRARY_FILE));
+    paths.push(std::path::Path::new("/usr/local/lib").join(LIBRARY_FILE));
+    paths.push(std::path::Path::new("/usr/lib").join(LIBRARY_FILE));
     paths
 }
 
@@ -2592,16 +2613,30 @@ mod tests {
                 engine_error(-204, "Unsupported platform"),
                 "Yerel arama motoru hatası -204: Unsupported platform"
             );
+        });
+    }
+
+    /// The library, script and variable reach the sentence as they are
+    /// typed, in every language, and are the ones the loader really uses.
+    #[test]
+    fn the_missing_library_names_what_the_user_types() {
+        let errors = "libntgcalls.so: not found";
+        assert_eq!(
+            library_missing(errors),
+            "Calling needs libntgcalls.so. Run scripts/setup-ntgcalls.sh, or set \
+             LINGRAM_NTGCALLS_LIB. libntgcalls.so: not found"
+        );
+        tg_i18n::with_language("tr", || {
             assert_eq!(
-                t!(
-                    "call-native-library-missing",
-                    errors = "libntgcalls.so: not found"
-                ),
+                library_missing(errors),
                 "Arama yapmak için libntgcalls.so gerekiyor. scripts/setup-ntgcalls.sh \
                  betiğini çalıştırın ya da LINGRAM_NTGCALLS_LIB değişkenini ayarlayın. \
                  libntgcalls.so: not found"
             );
         });
+        let candidates = library_candidates();
+        assert!(candidates.contains(&PathBuf::from(LIBRARY_FILE)));
+        assert!(candidates.contains(&PathBuf::from("/usr/lib/libntgcalls.so")));
     }
 
     #[test]

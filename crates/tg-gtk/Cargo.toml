@@ -43,3 +43,8 @@ zeroize.workspace = true
 libc.workspace = true
 serde_json.workspace = true
 qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+# The same crate, with the private scratch directory its tests write into
+# (`tg_core::private_files::Scratch`).
+tg-core = { path = "../tg-core", features = ["test-support"] }

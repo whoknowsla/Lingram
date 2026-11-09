@@ -164,11 +164,13 @@ fn create_temporary_counting(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_files::Scratch;
 
     #[test]
     fn replacing_a_file_leaves_no_temporary_behind() {
-        let dir = std::env::temp_dir().join(format!("lingram-persist-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let scratch = Scratch::new("persist");
+        // Not there yet: the first write creates it.
+        let dir = scratch.join("data");
         let path = dir.join("settings.json");
 
         write_atomic(&path, b"{\"a\":1}").expect("first write");
@@ -186,15 +188,14 @@ mod tests {
             .filter(|name| name != "settings.json")
             .collect();
         assert!(leftovers.is_empty(), "left {leftovers:?} behind");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Two writers of one file in one process each get a temporary file of
     /// their own; whichever renames last wins whole, never a mixture.
     #[test]
     fn concurrent_writers_never_share_a_temporary_file() {
-        let dir = std::env::temp_dir().join(format!("lingram-persist-race-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let scratch = Scratch::new("persist-race");
+        let dir = scratch.join("data");
         let path = dir.join("accounts.json");
         let writers: Vec<_> = (0..8u8)
             .map(|n| {
@@ -215,7 +216,6 @@ mod tests {
         assert!(written.iter().all(|b| *b == written[0]), "a mixed file");
         let leftovers = std::fs::read_dir(&dir).expect("dir").count();
         assert_eq!(leftovers, 1, "temporary files were left behind");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A wide file sitting at a temporary name is never what the target
@@ -224,10 +224,7 @@ mod tests {
     #[test]
     fn a_file_at_a_temporary_name_is_neither_reused_nor_removed() {
         use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("lingram-persist-stale-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = Scratch::new("persist-stale");
         let stale = dir.join(format!(".settings.json.{}.0.tmp", std::process::id()));
         std::fs::write(&stale, b"somebody else's").expect("leftover");
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o666)).expect("chmod");
@@ -248,17 +245,13 @@ mod tests {
             0,
             "the other file was reused"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A directory where every name is taken is an error after a bounded
     /// number of tries, not a loop that never ends.
     #[test]
     fn running_out_of_temporary_names_is_an_error() {
-        let dir =
-            std::env::temp_dir().join(format!("lingram-persist-taken-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = Scratch::new("persist-taken");
         for n in 0..TEMPORARY_ATTEMPTS {
             let taken = dir.join(format!(".accounts.json.{}.{n}.tmp", std::process::id()));
             // A directory, which not even a remove_file could clear.
@@ -273,7 +266,6 @@ mod tests {
             TEMPORARY_ATTEMPTS,
             "something was created after all"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A path that names no file is refused before anything is written; a
@@ -295,10 +287,7 @@ mod tests {
     /// them, so their own entries can be synced too.
     #[test]
     fn the_directories_a_write_creates_are_known() {
-        let dir =
-            std::env::temp_dir().join(format!("lingram-persist-created-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = Scratch::new("persist-created");
         assert_eq!(
             missing_directories(&dir.join("a/b")),
             vec![dir.join("a/b"), dir.join("a")]
@@ -310,6 +299,5 @@ mod tests {
             std::fs::read(dir.join("a/b/settings.json")).expect("read"),
             b"{}"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

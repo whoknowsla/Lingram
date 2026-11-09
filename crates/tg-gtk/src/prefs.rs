@@ -328,14 +328,15 @@ impl Drop for Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tg_core::private_files::Scratch;
 
     /// The settings "directory" is a plain file, so nothing can be written
     /// under it: the choice must be refused, and not linger in memory for
     /// the next successful save of something else to write after all.
     #[test]
     fn a_change_that_cannot_be_saved_is_not_kept() {
-        let blocker =
-            std::env::temp_dir().join(format!("lingram-prefs-blocker-{}", std::process::id()));
+        let scratch = Scratch::new("prefs-blocker");
+        let blocker = scratch.join("settings");
         std::fs::write(&blocker, b"").expect("scratch file");
         let prefs = Prefs::load(blocker.clone());
         let heard = Rc::new(RefCell::new(Vec::new()));
@@ -350,8 +351,6 @@ mod tests {
         assert_eq!(prefs.get().language, None);
         // Listeners heard only the initial call, never the refused value.
         assert_eq!(*heard.borrow(), [None]);
-
-        std::fs::remove_file(&blocker).ok();
     }
 
     /// A save that fails must not cancel the write a recorded change is
@@ -360,8 +359,8 @@ mod tests {
     #[test]
     fn a_failed_save_leaves_a_recorded_change_waiting() {
         let _globals = crate::process_globals::lock();
-        let path = std::env::temp_dir().join(format!("lingram-prefs-retry-{}", std::process::id()));
-        std::fs::remove_dir_all(&path).ok();
+        let scratch = Scratch::new("prefs-retry");
+        let path = scratch.join("settings");
         std::fs::write(&path, b"").expect("scratch file");
         let prefs = Prefs::load(path.clone());
         let chosen = prefs.get().font_scale + 0.25;
@@ -380,8 +379,6 @@ mod tests {
         let saved = AppSettings::load(&path);
         assert_eq!(saved.font_scale, chosen);
         assert_eq!(saved.split_view, AppSettings::default().split_view);
-
-        std::fs::remove_dir_all(&path).ok();
     }
 
     /// The first listener turns split view back off whenever it is turned
@@ -461,12 +458,9 @@ mod tests {
     #[test]
     fn a_recorded_change_is_kept_by_flush_and_heard_only_when_handed_on() {
         let _globals = crate::process_globals::lock();
-        let dir = std::env::temp_dir().join(format!("lingram-prefs-record-{}", std::process::id()));
-        // A run that failed before its clean-up, under a process id since
-        // reused, must not hand this one its settings.
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("scratch directory");
-        let prefs = Prefs::load(dir.clone());
+        // Empty and this run's own, so no earlier run can hand it settings.
+        let dir = Scratch::new("prefs-record");
+        let prefs = Prefs::load(dir.to_path_buf());
         let heard = Rc::new(RefCell::new(Vec::new()));
         prefs.connect_changed({
             let heard = Rc::clone(&heard);
@@ -484,7 +478,5 @@ mod tests {
 
         prefs.notify_in_force();
         assert_eq!(*heard.borrow(), [before, chosen]);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

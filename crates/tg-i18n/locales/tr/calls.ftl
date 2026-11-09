@@ -188,9 +188,11 @@ call-native-engine-error = Yerel arama motoru hatası { $code }
 call-native-engine-error-detail = Yerel arama motoru hatası { $code }: { $message }
 call-native-timeout = Yerel arama motoru zamanında yanıt vermedi
 call-native-ended-unexpectedly = Yerel arama motoru bir işlemi beklenmedik biçimde sonlandırdı
-# Motor kitaplığı yüklenemedi, bu yüzden aramalar kullanılamıyor. $errors
-# dinamik yükleyicinin baktığı her yer için kendi raporudur. Dosya, betik ve
-# değişken adlarını olduğu gibi bırakın.
-call-native-library-missing = Arama yapmak için libntgcalls.so gerekiyor. scripts/setup-ntgcalls.sh betiğini çalıştırın ya da LINGRAM_NTGCALLS_LIB değişkenini ayarlayın. { $errors }
+# Motor kitaplığı yüklenemedi, bu yüzden aramalar kullanılamıyor. $library
+# kitaplığın dosya adı, $script onu kuran betiğin yolu, $variable ise başka bir
+# yerdeki kitaplığı gösteren ortam değişkenidir: kullanıcı üçünü de aynen yazar,
+# bu yüzden hiçbiri çevrilmez. $errors dinamik yükleyicinin baktığı her yer için
+# kendi raporudur.
+call-native-library-missing = Arama yapmak için { $library } gerekiyor. { $script } betiğini çalıştırın ya da { $variable } değişkenini ayarlayın. { $errors }
 # Yükleyici bir neden bildirmediğinde call-native-library-missing içinde kullanılır.
 call-native-no-loader-detail = bilinmeyen dinamik yükleyici hatası

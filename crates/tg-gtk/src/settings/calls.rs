@@ -14,13 +14,9 @@ use tg_core::settings::DevicePreference;
 use tg_i18n::t;
 
 use crate::announcer::Class;
-use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
+use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary, SETUP_SCRIPT};
 
 use super::{action_row, category, choice_row, on_open, set_choices, Category, Ctx};
-
-/// The script that installs the call media engine, as the user types it to
-/// run it: data the sentence is given, never words a translation could change.
-const SETUP_SCRIPT: &str = "scripts/setup-ntgcalls.sh";
 
 pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
     let category = category(

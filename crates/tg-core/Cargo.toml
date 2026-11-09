@@ -29,3 +29,9 @@ libc.workspace = true
 oo7.workspace = true
 base64.workspace = true
 getrandom.workspace = true
+
+[features]
+# `private_files::Scratch`, the private scratch directory tests write into,
+# for other crates' tests. Enabled by their dev-dependency only; no build of
+# the client has it.
+test-support = []

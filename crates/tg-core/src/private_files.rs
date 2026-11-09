@@ -198,44 +198,64 @@ pub fn read_private(path: &Path) -> io::Result<Option<String>> {
 /// `.env` holds.
 pub const MAX_PRIVATE_READ: u64 = 1024 * 1024;
 
+/// A test's own scratch directory, which nobody else can have prepared: a
+/// random name in the shared temporary directory, created exclusively and
+/// owner-only. A directory or link another user planted there makes the test
+/// fail rather than take its writes, which a name built from the process id
+/// could not promise: anyone can guess that name and create it first.
+/// Removed when dropped, however the test ends — a failed assertion
+/// included, which unwinds past any cleanup written after it.
+///
+/// For tests only: this crate's, and other crates' through the
+/// `test-support` feature, which no build enables.
+#[cfg(any(test, feature = "test-support"))]
+pub struct Scratch(std::path::PathBuf);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Scratch {
+    /// `tag` goes into the name, so a directory a killed run left behind
+    /// says which test it was.
+    pub fn new(tag: &str) -> Scratch {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random bytes for a scratch name");
+        let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("lingram-{tag}-{name}"));
+        DirBuilder::new()
+            .mode(DIR_MODE)
+            .create(&path)
+            .expect("a fresh scratch directory");
+        Scratch(path)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A test's own scratch directory, removed however the test ends — a
-    /// failed assertion included, which unwinds past any cleanup written
-    /// after it. Created on first use by the test itself.
-    struct Scratch(std::path::PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// One per test: a tag used twice would have two tests running at once
-    /// share, and delete, one directory, so a repeat panics.
     fn scratch(tag: &str) -> Scratch {
-        static TAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let mut tags = TAGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            !tags.iter().any(|known| known == tag),
-            "scratch tag {tag:?} used twice"
-        );
-        tags.push(tag.to_owned());
-        let dir =
-            std::env::temp_dir().join(format!("lingram-private-{tag}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        Scratch(dir)
+        Scratch::new(&format!("private-{tag}"))
     }
 
     #[test]
@@ -281,7 +301,6 @@ mod tests {
     #[test]
     fn created_files_are_owner_only() {
         let dir = scratch("files");
-        create_dir_all(&dir).expect("create");
         let path = dir.join("secret.json");
         drop(create_file(&path).expect("create file"));
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
@@ -292,7 +311,6 @@ mod tests {
     #[test]
     fn a_group_writable_file_is_not_private() {
         let dir = scratch("group");
-        create_dir_all(&dir).expect("create");
         let path = dir.join("env");
         drop(create_file(&path).expect("create file"));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).expect("chmod");
@@ -307,7 +325,6 @@ mod tests {
     #[test]
     fn opening_an_existing_file_narrows_it() {
         let dir = scratch("narrow");
-        create_dir_all(&dir).expect("create");
         let path = dir.join("accounts.json");
         std::fs::write(&path, "old").expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
@@ -320,7 +337,6 @@ mod tests {
     #[test]
     fn a_file_in_the_way_of_a_directory_is_an_error() {
         let dir = scratch("in-the-way");
-        create_dir_all(&dir).expect("create");
         let path = dir.join("lingram");
         std::fs::write(&path, "").expect("write");
         let refused = create_dir_all(&path).expect_err("a file is not a directory");
@@ -332,7 +348,6 @@ mod tests {
     #[test]
     fn exclusive_creation_never_writes_through_a_link() {
         let dir = scratch("exclusive");
-        create_dir_all(&dir).expect("create");
         let target = dir.join("target");
         let link = dir.join(".env");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
@@ -349,7 +364,6 @@ mod tests {
     #[test]
     fn only_a_private_regular_file_is_read() {
         let dir = scratch("read");
-        create_dir_all(&dir).expect("create");
         let path = dir.join(".env");
         let mut file = create_new_file(&path).expect("create");
         std::io::Write::write_all(&mut file, b"KEY=1").expect("write");
@@ -368,7 +382,6 @@ mod tests {
     #[test]
     fn an_oversized_private_file_is_refused() {
         let dir = scratch("oversized");
-        create_dir_all(&dir).expect("create");
         let path = dir.join(".env");
         let file = create_new_file(&path).expect("create");
         file.set_len(MAX_PRIVATE_READ + 1).expect("grow");
@@ -388,7 +401,6 @@ mod tests {
     #[test]
     fn a_link_at_the_path_is_neither_truncated_nor_narrowed_through() {
         let dir = scratch("links");
-        create_dir_all(&dir).expect("create");
         let target = dir.join("elsewhere");
         std::fs::write(&target, "keep").expect("write");
         std::fs::set_permissions(&target, Permissions::from_mode(0o644)).expect("chmod");
@@ -421,7 +433,6 @@ mod tests {
     #[test]
     fn a_private_directory_is_narrowed_through_one_handle() {
         let dir = scratch("handle");
-        create_dir_all(&dir).expect("create");
         let real = dir.join("real");
         std::fs::create_dir(&real).expect("create");
         std::fs::set_permissions(&real, Permissions::from_mode(0o755)).expect("chmod");

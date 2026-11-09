@@ -198,8 +198,13 @@ pub fn open(
     });
 }
 
-/// Opens immediately with the best current preview and progressively replaces
-/// it with the full profile picture as TDLib downloads it.
+/// Opens with the best preview already at hand and progressively replaces it
+/// with the full profile picture as TDLib downloads it.
+///
+/// Every picture this viewer shows, the preview included, is measured and
+/// decoded on a worker thread first (`decode_picture`); the window is
+/// presented once the preview has been, so it opens with the preview in it,
+/// as `present_photo` opens with its photo.
 pub fn open_profile_photo(
     session: &Arc<Session>,
     announcer: &Announcer,
@@ -268,19 +273,6 @@ pub fn open_profile_photo(
         file_task: RefCell::new(None),
     });
 
-    show_profile_photo_preview(&state);
-    if !state.full_ready.get() {
-        // The small picture is still worth having when the full one was
-        // refused: it is the only one this viewer can show.
-        start_profile_thumbnail_download(&state);
-        if !state.full_refused.get() {
-            start_profile_full_download(&state, 16);
-            state
-                .announcer
-                .announce(Class::Info, &t!("media-profile-picture-opened"));
-        }
-    }
-
     {
         let weak = Rc::downgrade(&state);
         action.connect_clicked(move |_| {
@@ -305,8 +297,24 @@ pub fn open_profile_photo(
             glib::Propagation::Proceed
         });
     }
-    window.present();
-    state.picture.grab_focus();
+    // Held strongly until the window is presented: nothing can close a
+    // window that is not on screen yet.
+    glib::spawn_future_local(async move {
+        show_profile_photo_preview(&state).await;
+        if !state.full_ready.get() {
+            // The small picture is still worth having when the full one was
+            // refused: it is the only one this viewer can show.
+            start_profile_thumbnail_download(&state);
+            if !state.full_refused.get() {
+                start_profile_full_download(&state, 16);
+                state
+                    .announcer
+                    .announce(Class::Info, &t!("media-profile-picture-opened"));
+            }
+        }
+        window.present();
+        state.picture.grab_focus();
+    });
 }
 
 struct ProfilePhotoViewer {
@@ -328,21 +336,26 @@ struct ProfilePhotoViewer {
     file_task: RefCell<Option<glib::JoinHandle<()>>>,
 }
 
-fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
+/// The best picture already at hand: the full one, else the small one, else
+/// the minithumbnail the chat photo carries. Each is decoded only when the
+/// one before it is missing or refused.
+async fn show_profile_photo_preview(state: &Rc<ProfilePhotoViewer>) {
     if let Some(path) = ready_existing_path(&state.big) {
-        if show_profile_photo_file(state, path, true) {
+        if show_profile_photo(state, decode_picture(path).await, true) {
             return;
         }
         state.full_refused.set(true);
     }
     if let Some(path) = ready_existing_path(&state.small) {
-        if show_profile_photo_file(state, path, false) || state.full_refused.get() {
+        if show_profile_photo(state, decode_picture(path).await, false) || state.full_refused.get()
+        {
             return;
         }
     }
-    if !state.minithumbnail.is_empty() && tg_core::image::within_limits(&state.minithumbnail) {
-        let bytes = glib::Bytes::from_owned(state.minithumbnail.clone());
-        if let Ok(texture) = gtk::gdk::Texture::from_bytes(&bytes) {
+    if !state.minithumbnail.is_empty() {
+        if let DecodedPicture::Ready(texture) =
+            decode_picture_bytes(state.minithumbnail.clone()).await
+        {
             state.picture.set_paintable(Some(&texture));
             state
                 .status
@@ -369,18 +382,22 @@ fn start_profile_thumbnail_download(state: &Rc<ProfilePhotoViewer>) {
     let session = Arc::clone(&state.session);
     let file_id = state.small.id;
     let weak = Rc::downgrade(state);
+    // The viewer, while the small picture is still worth showing in it: not
+    // once it has closed, nor over the full picture.
+    let current = move || weak.upgrade().filter(|state| !state.full_ready.get());
     glib::spawn_future_local(async move {
         let result = session.ensure_local_file_at_priority(file_id, 1).await;
-        let Some(state) = weak.upgrade() else {
+        let Some(path) = result.as_ref().ok().and_then(ready_existing_path) else {
             return;
         };
-        if state.full_ready.get() {
+        if current().is_none() {
             return;
         }
-        if let Ok(file) = result {
-            if let Some(path) = ready_existing_path(&file) {
-                show_profile_photo_file(&state, path, false);
-            }
+        // Asked again after the decode: the window may have closed, or the
+        // full picture arrived, in the meantime.
+        let picture = decode_picture(path).await;
+        if let Some(state) = current() {
+            show_profile_photo(&state, picture, false);
         }
     });
 }
@@ -434,19 +451,30 @@ fn start_profile_full_download(state: &Rc<ProfilePhotoViewer>, priority: i64) {
     let session = Arc::clone(&state.session);
     let file_id = state.big.id;
     let weak = Rc::downgrade(state);
+    // The viewer, while this is still the download it waits for: a cancel, a
+    // later download or the window closing makes the answer stale.
+    let current = move || {
+        weak.upgrade()
+            .filter(|state| state.generation.get() == generation && state.downloading.get())
+    };
     glib::spawn_future_local(async move {
         let result = session
             .ensure_local_file_at_priority(file_id, priority)
             .await;
-        let Some(state) = weak.upgrade() else {
-            return;
-        };
-        if state.generation.get() != generation || !state.downloading.get() {
+        if current().is_none() {
             return;
         }
+        let picture = match result.as_ref().ok().and_then(ready_existing_path) {
+            Some(path) => Some(decode_picture(path).await),
+            None => None,
+        };
+        // Asked again after the decode, which a cancel may have overtaken.
+        let Some(state) = current() else {
+            return;
+        };
         match result {
-            Ok(file) => match ready_existing_path(&file) {
-                Some(path) => finish_profile_full_download(&state, path),
+            Ok(_) => match picture {
+                Some(picture) => finish_profile_full_download(&state, picture),
                 None => {
                     fail_profile_full_download(&state, &t!("media-profile-picture-unavailable"))
                 }
@@ -476,8 +504,8 @@ fn update_profile_download_progress(state: &Rc<ProfilePhotoViewer>, file: &FileR
     }
 }
 
-fn finish_profile_full_download(state: &Rc<ProfilePhotoViewer>, path: &str) {
-    let shown = show_profile_photo_file(state, path, true);
+fn finish_profile_full_download(state: &Rc<ProfilePhotoViewer>, picture: DecodedPicture) {
+    let shown = show_profile_photo(state, picture, true);
     state.downloading.set(false);
     state.progress.set_visible(false);
     state.action.set_visible(false);
@@ -527,16 +555,24 @@ fn cancel_profile_full_download(state: &Rc<ProfilePhotoViewer>) {
         .announce(Class::Info, &t!("media-profile-picture-cancelled"));
 }
 
-/// Shows the picture at `path`, or refuses it — saying so — when it is too
-/// large to decode here. Returns whether it is now on screen.
-fn show_profile_photo_file(state: &Rc<ProfilePhotoViewer>, path: &str, full: bool) -> bool {
-    if !picture_within_limits(path) {
-        let too_large = t!("media-profile-picture-too-large");
-        state.status.set_label(&too_large);
-        state.announcer.announce(Class::Urgent, &too_large);
-        return false;
-    }
-    state.picture.set_filename(Some(path));
+/// Shows a picture `decode_picture` read, or refuses it — saying so — when it
+/// was too large to decode here. Returns whether it is now on screen.
+///
+/// One the decoder could not read leaves the picture blank, which is what
+/// `gtk::Picture::set_filename` did with such a file before the decode moved
+/// off the main loop.
+fn show_profile_photo(state: &Rc<ProfilePhotoViewer>, picture: DecodedPicture, full: bool) -> bool {
+    let texture = match picture {
+        DecodedPicture::Ready(texture) => Some(texture),
+        DecodedPicture::Refused => {
+            let too_large = t!("media-profile-picture-too-large");
+            state.status.set_label(&too_large);
+            state.announcer.announce(Class::Urgent, &too_large);
+            return false;
+        }
+        DecodedPicture::Unreadable => None,
+    };
+    state.picture.set_paintable(texture.as_ref());
     state.full_ready.set(full);
     state
         .picture
@@ -806,11 +842,11 @@ fn picture_within_limits(path: &str) -> bool {
         .is_ok_and(|_| tg_core::image::within_limits(&header))
 }
 
-/// A photo read and decoded for the viewer, or why it was not.
+/// A picture read and decoded for one of the viewers, or why it was not.
 enum DecodedPicture {
     Ready(gtk::gdk::Texture),
-    /// `picture_within_limits` refused it: too large to decode here, or a
-    /// header this client cannot measure.
+    /// Its header refused it (`tg_core::image::within_limits`): too large to
+    /// decode here, or a header this client cannot measure.
     Refused,
     /// Measured and allowed, but the decoder could not read it.
     Unreadable,
@@ -838,6 +874,23 @@ async fn decode_picture(path: &str) -> DecodedPicture {
                 tracing::warn!(%error, "a photo could not be decoded");
                 DecodedPicture::Unreadable
             }
+        }
+    })
+    .await
+    .unwrap_or(DecodedPicture::Unreadable)
+}
+
+/// [`decode_picture`] for a picture already in memory: the minithumbnail a
+/// chat photo carries. Measured first like any file, because the decoder
+/// allocates for whatever its header declares, however few bytes follow.
+async fn decode_picture_bytes(bytes: Vec<u8>) -> DecodedPicture {
+    gio::spawn_blocking(move || {
+        if !tg_core::image::within_limits(&bytes) {
+            return DecodedPicture::Refused;
+        }
+        match gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+            Ok(texture) => DecodedPicture::Ready(texture),
+            Err(_) => DecodedPicture::Unreadable,
         }
     })
     .await
@@ -2456,5 +2509,19 @@ mod tests {
             );
             assert_eq!(elapsed_label(65.0, 250.0), "1:05 / 4:10");
         });
+    }
+
+    /// A minithumbnail is measured before it is decoded, like every file the
+    /// viewers open: a header declaring 65535 × 65535 never reaches the
+    /// decoder, on whichever thread it runs.
+    #[test]
+    fn an_oversized_minithumbnail_is_refused_before_it_is_decoded() {
+        use super::{decode_picture_bytes, DecodedPicture};
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&65535_u32.to_be_bytes());
+        png.extend_from_slice(&65535_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let decoded = glib::MainContext::new().block_on(decode_picture_bytes(png));
+        assert!(matches!(decoded, DecodedPicture::Refused));
     }
 }

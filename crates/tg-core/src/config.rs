@@ -381,40 +381,11 @@ mod tests {
         assert_eq!(env_value("\"abc"), Some("\"abc".to_owned()));
     }
 
-    /// A scratch directory nobody else can have prepared: a random name,
-    /// created exclusively and owner-only, so a directory or link another
-    /// user planted in the shared temporary directory makes the test fail
-    /// rather than take its writes. Removed when dropped, so a failed
-    /// assertion does not leave it behind.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Scratch {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut random = [0u8; 8];
-            getrandom::fill(&mut random).expect("random bytes for a scratch name");
-            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            let path = std::env::temp_dir().join(format!("lingram-{tag}-{name}"));
-            std::fs::DirBuilder::new()
-                .mode(crate::private_files::DIR_MODE)
-                .create(&path)
-                .expect("a fresh scratch directory");
-            Scratch(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
-
     /// The template is written once, exclusively: a file — or a link —
     /// already at the path is left as it is, and reported as not written.
     #[test]
     fn the_empty_env_file_never_replaces_anything() {
-        let scratch = Scratch::new("env");
-        let dir = &scratch.0;
+        let dir = crate::private_files::Scratch::new("env");
 
         let existing = dir.join("kept.env");
         std::fs::write(&existing, "mine").expect("write");

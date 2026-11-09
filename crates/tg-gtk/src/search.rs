@@ -233,8 +233,9 @@ fn run_query(inner: &Rc<Inner>, query: String, generation: u64) {
 
 /// Said once a query's results are in. A search that failed in part is not
 /// "no results" — saying so would claim there is nothing to find — and one
-/// that found nothing because it failed is an error the user must hear.
-fn results_announcement(query: &str, count: usize, incomplete: bool) -> (Class, String) {
+/// that found nothing because it failed is an error the user must hear. The
+/// forward picker says the two partial answers in the same words.
+pub(crate) fn results_announcement(query: &str, count: usize, incomplete: bool) -> (Class, String) {
     match (count, incomplete) {
         (0, false) => (Class::Info, t!("search-no-results", query = query)),
         (0, true) => (Class::Urgent, t!("search-failed", query = query)),

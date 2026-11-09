@@ -192,9 +192,11 @@ call-native-engine-error = Native call engine error { $code }
 call-native-engine-error-detail = Native call engine error { $code }: { $message }
 call-native-timeout = The native call engine did not answer in time
 call-native-ended-unexpectedly = The native call engine ended an operation unexpectedly
-# The engine library could not be loaded, so calls are unavailable. $errors is
-# the dynamic loader's own report for each place it looked. Keep the file,
-# script and variable names as they are.
-call-native-library-missing = Calling needs libntgcalls.so. Run scripts/setup-ntgcalls.sh, or set LINGRAM_NTGCALLS_LIB. { $errors }
+# The engine library could not be loaded, so calls are unavailable. $library
+# is the library's file name, $script the path of the script that installs it
+# and $variable the environment variable that points to a library elsewhere:
+# the user types all three exactly, so none is ever translated. $errors is the
+# dynamic loader's own report for each place it looked.
+call-native-library-missing = Calling needs { $library }. Run { $script }, or set { $variable }. { $errors }
 # Used inside call-native-library-missing when the loader gave no reason.
 call-native-no-loader-detail = unknown dynamic-loader error

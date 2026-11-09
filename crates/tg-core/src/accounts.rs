@@ -848,7 +848,6 @@ mod tests {
         assert!(!registry.sign_in_restart_pending(added));
         assert!(!Registry::load(&dir).sign_in_restart_pending(added));
         assert!(registry.begin_sign_in_restart(added).is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A restart that is not on disk could be read as a sign-out on the next
@@ -860,7 +859,6 @@ mod tests {
         std::fs::create_dir_all(Registry::path(&dir)).expect("blocker");
         assert!(registry.begin_sign_in_restart(0).is_err());
         assert!(!registry.sign_in_restart_pending(0));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A file written before the list existed has none; one naming a slot
@@ -883,7 +881,6 @@ mod tests {
         let registry = Registry::load(&dir);
         assert!(registry.sign_in_restart_pending(0));
         assert!(!registry.sign_in_restart_pending(2));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -981,7 +978,6 @@ mod tests {
             let fourth = registry.add().expect("fourth slot").id;
             assert!(fourth >= 3, "next id went backwards to {fourth}");
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A database set aside is kept — never swept, never adopted — and a
@@ -1007,7 +1003,6 @@ mod tests {
         registry.sweep_retired();
         assert!(dir.join("3.set-aside").exists(), "the sweep deleted it");
         assert!(session_directories(&dir).is_empty());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1036,7 +1031,6 @@ mod tests {
         assert_eq!(kept, dir.join("3.set-aside-3"));
         assert!(kept.is_dir());
         assert!(!path.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The retired name's time is not what makes it unique: an orphan the
@@ -1060,7 +1054,6 @@ mod tests {
             std::fs::read(orphan.join("td.binlog")).expect("kept"),
             b"old"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `"+1"` and `"01"` parse to 1, whose directory is `"1"`: adopted, the
@@ -1086,7 +1079,6 @@ mod tests {
         std::fs::create_dir_all(dir.join("01")).expect("non-canonical dir");
         std::fs::create_dir_all(dir.join("2")).expect("account dir");
         assert_eq!(session_directories(&dir), vec![2]);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A registry with no counter on disk derives the next number from the
@@ -1115,7 +1107,6 @@ mod tests {
             2,
             "a removed number came back"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1152,7 +1143,6 @@ mod tests {
         assert!(session_directories(&dir).is_empty());
         // Retiring what is not there is not an error.
         registry.retire_directory(0).expect("idempotent");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Whether this process can be refused a write by a directory's mode.
@@ -1188,7 +1178,6 @@ mod tests {
         );
         assert!(registry.directory_for(added).is_dir());
         assert!(Registry::load(&dir).get(added).is_some());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A slot whose directory could not be made would be dropped by the next
@@ -1208,7 +1197,6 @@ mod tests {
         assert_eq!(registry.len(), 1);
         let next = registry.add().expect("slot").id;
         assert_eq!(next, 2, "the refused slot's number was handed out again");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Any numeric directory is adopted, the highest possible one included;
@@ -1222,7 +1210,6 @@ mod tests {
         assert!(registry.get(u32::MAX).is_some());
         assert!(matches!(registry.add(), Err(AddError::NumbersUsedUp)));
         assert!(matches!(registry.add(), Err(AddError::NumbersUsedUp)));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1240,7 +1227,6 @@ mod tests {
             .expect_err("nothing to set aside");
         assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
         assert!(!dir.join("7.set-aside").exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1250,15 +1236,9 @@ mod tests {
         assert_eq!(resolve_active(&[], 3), 0);
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lingram-accounts-{}-{tag}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    /// A data directory of this test's own, empty and owner-only.
+    fn temp_dir(tag: &str) -> crate::private_files::Scratch {
+        crate::private_files::Scratch::new(&format!("accounts-{tag}"))
     }
 
     #[test]
@@ -1273,7 +1253,6 @@ mod tests {
         let reloaded = Registry::load(&dir);
         assert_eq!(reloaded.get(0).map(|a| a.name.as_str()), Some("Ada"));
         assert_eq!(reloaded.get(0).map(|a| a.user_id), Some(4242));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1286,7 +1265,6 @@ mod tests {
         assert_eq!(registry.len(), MAX_ACCOUNTS);
         assert!(!registry.can_add());
         assert!(matches!(registry.add(), Err(AddError::Full)));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A slot that is added but never signed in to still has to survive a
@@ -1301,7 +1279,6 @@ mod tests {
 
         let reloaded = Registry::load(&dir);
         assert!(reloaded.get(added).is_some());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1313,7 +1290,6 @@ mod tests {
         assert_eq!(registry.remove(1).expect("retired"), Some(0));
         assert_eq!(registry.active(), 0);
         assert_eq!(registry.len(), 1);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Signing out of the only account empties the slot instead of deleting
@@ -1326,7 +1302,6 @@ mod tests {
         assert!(matches!(registry.remove(0), Ok(None)));
         registry.clear_identity(0);
         assert!(!registry.get(0).expect("slot").is_authorized());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1335,6 +1310,5 @@ mod tests {
         let mut registry = Registry::load(&dir);
         assert!(!registry.set_active(9));
         assert_eq!(registry.active(), 0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

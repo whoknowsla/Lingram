@@ -1013,6 +1013,7 @@ fn sweep_old_recordings(directory: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tg_core::private_files::Scratch;
 
     /// A received HLS manifest played through GStreamer must not fetch the
     /// segment it names. A loopback listener stands in for the sender's host.
@@ -1036,7 +1037,8 @@ mod tests {
             .set_nonblocking(true)
             .expect("non-blocking listener");
         let port = listener.local_addr().expect("listener address").port();
-        let fixture = std::env::temp_dir().join(format!("lingram-hls-{}.mp3", std::process::id()));
+        let scratch = Scratch::new("hls");
+        let fixture = scratch.join("manifest.mp3");
         std::fs::write(
             &fixture,
             format!(
@@ -1056,7 +1058,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let _ = playbin.set_state(gst::State::Null);
-        let _ = std::fs::remove_file(fixture);
         assert!(
             !contacted,
             "GStreamer fetched the address a received file named"
@@ -1138,7 +1139,8 @@ mod tests {
         // proves the rest of the chain still links to an arbitrary source and
         // produces a non-empty Ogg — with a test tone, never the microphone.
         assert!(ensure_gstreamer(), "GStreamer is required for this test");
-        let path = std::env::temp_dir().join(format!("lingram-encoder-{}.ogg", std::process::id()));
+        let scratch = Scratch::new("encoder");
+        let path = scratch.join("recording.ogg");
         let location = path.to_string_lossy().into_owned();
 
         let source = gst::ElementFactory::make("audiotestsrc")
@@ -1168,7 +1170,6 @@ mod tests {
             _ => {}
         }
         let written = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        std::fs::remove_file(&path).ok();
         assert!(written > 0, "the recording is empty");
     }
 
@@ -1240,13 +1241,10 @@ mod tests {
 
     #[test]
     fn a_recording_path_is_new_and_only_recordings_are_swept() {
-        let directory =
-            std::env::temp_dir().join(format!("lingram-voice-names-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).expect("scratch directory");
+        let directory = Scratch::new("voice-names");
         let first = recording_path(&directory);
         std::fs::write(&first, b"x").expect("first recording");
         let second = recording_path(&directory);
-        let _ = std::fs::remove_dir_all(&directory);
 
         assert_ne!(first, second, "two recordings share a file");
         for path in [&first, &second] {

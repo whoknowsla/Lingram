@@ -2,11 +2,11 @@
 //! decodes it.
 //!
 //! The in-process viewers decode inside this process — the message photo
-//! viewer on a blocking worker thread, the profile-picture viewer still on
-//! the GTK main loop — and a decoder allocates for the pixel count the
-//! header *declares* wherever it runs: a few hundred bytes
-//! of PNG claiming 65535 × 65535 is a 16 GiB allocation, and the process it
-//! kills is the only one — every account and any call with it. A compressed
+//! viewer and the profile-picture viewer both on a blocking worker thread —
+//! and a decoder allocates for the pixel count the header *declares*
+//! wherever it runs: a few hundred bytes of PNG claiming 65535 × 65535 is a
+//! 16 GiB allocation, and the process it kills is the only one — every
+//! account and any call with it. A compressed
 //! file's size says nothing about that, so the header is the gate. A photo in
 //! an ordinary chat is re-encoded by the server; one in a secret chat, a
 //! profile picture of a secret-chat peer or a document shown as a picture is

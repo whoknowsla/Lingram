@@ -466,22 +466,10 @@ fn set_aside_unreadable_at(path: &Path, stamp: u64) {
 mod tests {
     use super::*;
 
-    /// An empty directory of this test's own. The name carries the test, the
-    /// process and a counter, and whatever an earlier run left under it is
-    /// removed first: a stale `settings.json` in the shared temporary
-    /// directory would otherwise decide what a test loads.
-    fn scratch(tag: &str) -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "lingram-settings-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        // `create_dir`, not `create_dir_all`: a directory that is still there
-        // is not this run's, and the test stops rather than read from it.
-        std::fs::create_dir(&dir).expect("a fresh scratch directory");
-        dir
+    /// An empty directory of this test's own, so no stale `settings.json` in
+    /// the shared temporary directory can decide what a test loads.
+    fn scratch(tag: &str) -> crate::private_files::Scratch {
+        crate::private_files::Scratch::new(&format!("settings-{tag}"))
     }
 
     /// Every preference away from its default, so a field that does not
@@ -532,7 +520,6 @@ mod tests {
         let settings = every_field_changed();
         settings.save(&dir).expect("settings saved");
         assert_eq!(AppSettings::load(&dir), settings);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `Serialize` is derived and `Deserialize` names each key by hand, so a
@@ -596,7 +583,6 @@ mod tests {
         assert!(loaded.split_view);
         assert_eq!(loaded.font_scale, 1.0);
         assert_eq!(loaded.media_volume, 1.0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -608,12 +594,10 @@ mod tests {
             AppSettings::load(&parent.join("absent")),
             AppSettings::default()
         );
-        std::fs::remove_dir_all(&parent).ok();
 
         let dir = scratch("broken");
         std::fs::write(AppSettings::path(&dir), "{ not json").expect("write");
         assert_eq!(AppSettings::load(&dir), AppSettings::default());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The next save replaces `settings.json` whole. A file that could not
@@ -641,7 +625,6 @@ mod tests {
             std::fs::read_to_string(kept[0].path()).expect("read"),
             "{ \"sound_cues\": false, oops"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Two bad starts within one second — or a clock set back — reach the
@@ -662,7 +645,6 @@ mod tests {
             "second, oops"
         );
         assert_eq!(read("settings.json.unreadable-1700000000-2"), "third, oops");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// One value this version cannot read costs that value, not the file.
@@ -743,7 +725,6 @@ mod tests {
         assert!(!loaded.sound_cues);
         assert_eq!(loaded.verbosity, Verbosity::Important);
         assert_eq!(loaded.font_scale, 1.0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -751,7 +732,6 @@ mod tests {
         let dir = scratch("scale");
         std::fs::write(AppSettings::path(&dir), r#"{"font_scale": 99.0}"#).expect("write");
         assert_eq!(AppSettings::load(&dir).font_scale, 2.0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -764,7 +744,6 @@ mod tests {
         let dir = scratch("speed");
         std::fs::write(AppSettings::path(&dir), r#"{"voice_playback_speed": 3.7}"#).expect("write");
         assert_eq!(AppSettings::load(&dir).voice_playback_speed, 2.0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -788,7 +767,6 @@ mod tests {
         assert_eq!(loaded.audio_input.id, "alsa_input.headset");
         assert_eq!(loaded.audio_output.id, "alsa_output.speakers");
         assert_eq!(loaded.call_camera.id, "/dev/video0");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -803,7 +781,6 @@ mod tests {
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.audio_output.name, "Gone");
         assert!(loaded.audio_output.follows_system());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

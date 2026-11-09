@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use glib::clone;
 use gtk::prelude::*;
-use tg_core::search::{build_rows, SearchRow};
+use tg_core::search::{build_rows, result_count, SearchRow};
 use tg_core::types::{ChatId, ChatListKey, MessageId};
 use tg_core::Session;
 use tg_i18n::t;
@@ -28,6 +28,7 @@ const RECENT: usize = 40;
 
 struct Picker {
     session: Arc<Session>,
+    announcer: Announcer,
     list: gtk::ListBox,
     /// Chat id per rendered row; `None` for section headers.
     rows: RefCell<Vec<Option<ChatId>>>,
@@ -54,6 +55,9 @@ pub fn present(
         .default_width(420)
         .default_height(520)
         .build();
+    // A search that failed in part is said while the picker is open, and
+    // must be said from the window the user is in.
+    announcer.add_root(&window);
 
     let entry = gtk::SearchEntry::builder()
         .placeholder_text(t!("forward-search-placeholder"))
@@ -91,6 +95,7 @@ pub fn present(
 
     let picker = Rc::new(Picker {
         session: Arc::clone(session),
+        announcer: announcer.clone(),
         list: list.clone(),
         rows: RefCell::new(Vec::new()),
         generation: std::cell::Cell::new(0),
@@ -286,11 +291,30 @@ fn schedule_query(picker: &Rc<Picker>, query: String, generation: u64) {
                     if picker.generation.get() != generation {
                         return;
                     }
-                    render(&picker, &build_rows(results));
+                    let incomplete = results.incomplete;
+                    let rows = build_rows(results);
+                    render(&picker, &rows);
+                    if let Some((class, said)) =
+                        partial_search_announcement(&query, result_count(&rows), incomplete)
+                    {
+                        picker.announcer.announce(class, &said);
+                    }
                 }
             ));
         },
     );
+}
+
+/// What the picker says once a search is in. A complete answer is not
+/// spoken — the list is there to arrow into — but one that failed in part
+/// is, in the sidebar search's words: a short list must not pass for all
+/// there is, and an empty one is a failure, not "no results".
+fn partial_search_announcement(
+    query: &str,
+    count: usize,
+    incomplete: bool,
+) -> Option<(Class, String)> {
+    incomplete.then(|| crate::search::results_announcement(query, count, true))
 }
 
 fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
@@ -356,6 +380,35 @@ mod tests {
             assert_eq!(forwarded(3, Some("Ada")), "3 mesaj şuraya iletildi: Ada");
             assert_eq!(forwarded(1, None), "1 mesaj sohbete iletildi");
             assert_eq!(t!("forward-title", count = 2_usize), "2 mesajı ilet");
+        });
+    }
+
+    /// A search that failed in part is said, never left to pass for all
+    /// there is; an empty one is a failure the user must hear. A complete
+    /// answer stays unspoken, as it always has in the picker.
+    #[test]
+    fn a_partial_search_says_so_and_a_complete_one_stays_quiet() {
+        assert_eq!(partial_search_announcement("Ada", 0, false), None);
+        assert_eq!(partial_search_announcement("Ada", 3, false), None);
+        assert_eq!(
+            partial_search_announcement("Ada", 0, true),
+            Some((
+                Class::Urgent,
+                "The search for Ada could not be completed".to_owned()
+            ))
+        );
+        assert_eq!(
+            partial_search_announcement("Ada", 3, true),
+            Some((
+                Class::Info,
+                "3 results; part of the search could not be completed".to_owned()
+            ))
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                partial_search_announcement("Ada", 0, true).map(|(_, said)| said),
+                Some("Ada araması tamamlanamadı".to_owned())
+            );
         });
     }
 }

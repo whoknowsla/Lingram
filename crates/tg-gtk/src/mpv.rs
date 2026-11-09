@@ -1137,10 +1137,8 @@ mod tests {
             .set_nonblocking(true)
             .expect("non-blocking listener");
         let port = listener.local_addr().expect("listener address").port();
-        let fixture = std::env::temp_dir().join(format!(
-            "lingram-libmpv-playlist-{}.mp3",
-            std::process::id()
-        ));
+        let scratch = tg_core::private_files::Scratch::new("libmpv-playlist");
+        let fixture = scratch.join("playlist.mp3");
         std::fs::write(
             &fixture,
             format!("#EXTM3U\n#EXTINF:1,x\nhttp://127.0.0.1:{port}/leak.mp3\n"),
@@ -1166,7 +1164,6 @@ mod tests {
                 contacted
             })
             .expect("thread-default test context");
-        let _ = std::fs::remove_file(fixture);
         assert!(
             !contacted,
             "libmpv fetched the address a received file named"
@@ -1182,8 +1179,8 @@ mod tests {
     }
 
     fn installed_libmpv_creates_a_gtk_opengl_renderer_on_gtk() {
-        let image =
-            std::env::temp_dir().join(format!("lingram-libmpv-render-{}.ppm", std::process::id()));
+        let scratch = tg_core::private_files::Scratch::new("libmpv-render");
+        let image = scratch.join("picture.ppm");
         std::fs::write(&image, b"P6\n1 1\n255\n\x20\x40\x80").expect("test image");
 
         let player = Player::new(true, None).expect("installed libmpv should initialize");
@@ -1227,7 +1224,6 @@ mod tests {
         }
         window.close();
         while glib::MainContext::default().iteration(false) {}
-        let _ = std::fs::remove_file(image);
         assert!(
             seen.len() == 4 && close_to(&seen[..3]),
             "the GL area shows {seen:02x?}, not the image's {expected:02x?}"

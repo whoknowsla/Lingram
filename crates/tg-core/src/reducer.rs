@@ -1395,13 +1395,14 @@ mod tests {
     /// after it, and a failure is exactly when a client is likely still open;
     /// `shutdown_global` closes any such client before it joins.
     struct Teardown {
-        directory: std::path::PathBuf,
+        /// Dropped after `drop` below has run, so the directory goes once
+        /// TDLib has let go of it.
+        directory: crate::private_files::Scratch,
     }
 
     impl Drop for Teardown {
         fn drop(&mut self) {
             TdRuntime::shutdown_global();
-            let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
 
@@ -1423,8 +1424,7 @@ mod tests {
         // Declared before the Tokio runtime so it drops after it, with no
         // task left holding a handle when the receive thread is joined.
         let teardown = Teardown {
-            directory: std::env::temp_dir()
-                .join(format!("lingram-bootstrap-{}", std::process::id())),
+            directory: crate::private_files::Scratch::new("bootstrap"),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
