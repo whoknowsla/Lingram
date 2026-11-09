@@ -391,8 +391,13 @@ screen-reader-only regression, so they are stated here explicitly.
 37. **The completion list is its own Escape rung, above closing the chat.**
     It sits over the message box without focus, so without a rung the first
     Escape after typing `/` would close the whole conversation
-    (`resolve_escape`, tested). Order: dialog → recording → completion →
-    search → selection → …
+    (`resolve_escape`, tested). Order: dialog → recording → search (while
+    focus is in it) → completion → selection → … The search comes first
+    because Ctrl+K moves focus into it without closing the list, and Escape
+    belongs to the surface the user is in; an empty search box keeps the
+    key, list included. The list stays up when focus leaves the message box
+    (Shift+Tab to Emoji), so it is reported whether or not the box has
+    focus, and still comes before closing the chat (O200, 140).
 38. **Tab completes, Enter still sends.** The completion binds only Up, Down
     and Tab, and only while it is showing; Enter, typing and every other key
     go on meaning exactly what they meant, which is what lets the list be
@@ -2477,10 +2482,17 @@ a control that already existed at one point and was bypassed at a sibling.
      `9d 01 2a`, chunk ≥ 10; VP8L: signature `0x2f`, version 0, chunk ≥ 5);
      and on an animated WebP whose chunks do not tile the RIFF body exactly.
      APNG frames are not counted: no in-process loader decodes them, and
-     `fcTL` regions lie inside the IHDR canvas. The message photo viewer
-     measures and decodes on a worker thread (`gio::spawn_blocking`;
-     `gdk_texture_new_from_filename` is thread-safe); the profile-picture
-     viewer still does both on the main loop (O557).
+     `fcTL` regions lie inside the IHDR canvas. Both in-process viewers
+     measure and decode on a worker thread (`gio::spawn_blocking`;
+     `gdk_texture_new_from_filename` and `gdk_texture_new_from_bytes` are
+     documented thread-safe), and only the finished texture reaches a widget
+     (O557): the message photo viewer (`media::decode_picture`) and the
+     profile-picture viewer, its preview, its small and full pictures and the
+     chat photo's minithumbnail (`media::decode_picture_bytes`) included.
+     Each window is presented once its first picture is decoded, so it opens
+     with it and says what it said before, in the same order. A profile
+     picture decoded after its window closed, after the full picture was
+     shown, or after its download was cancelled is dropped.
 
 111. **A camera toggle is confirmed against the confirmed state, not the
      request.** The capture description handed to the engine is built from
@@ -2814,8 +2826,12 @@ a control that already existed at one point and was bypassed at a sibling.
        or a package name the user has to type exactly reaches the sentence as
        a variable (`settings-calls-unavailable-subtitle` `$script`,
        `media-missing-plugins` `$arch_package`/`$debian_package`), so no
-       translation can alter it; `call-native-library-missing` still writes
-       its script, library and variable inline. Product names (Lingram,
+       translation can alter it; `call-native-library-missing` takes
+       `$library`, `$script` and `$variable`, filled from the loader's own
+       constants (`call_native::LIBRARY_FILE`, `LIBRARY_VARIABLE`,
+       `SETUP_SCRIPT`, the last also what Settings > Calls names), so the
+       sentence names the file the loader looks for and the variable it
+       reads. Product names (Lingram,
        Telegram, GStreamer, NTgCalls) stay in the sentence, because Turkish
        attaches suffixes to them ("Lingram'ı") that a variable cannot carry.
        Keys written out in a sentence (Up and Down, Enter, Escape, Space,
@@ -3032,7 +3048,11 @@ a control that already existed at one point and was bypassed at a sibling.
      `RawResults::incomplete` is set when `searchChats`,
      `searchChatsOnServer` or `searchPublicChats` fails, and the sidebar says
      the search could not be completed (`Urgent`) or that part of it could
-     not. *Divergence from Unigram:* Mark as read on a chat with unread
+     not. The forward picker says those two partial answers in the same
+     words (`search::results_announcement`, through
+     `forward::partial_search_announcement`) and registers its window with
+     `Announcer::add_root`, so they come from the window the user is in; a
+     complete answer stays unspoken there, as before. *Divergence from Unigram:* Mark as read on a chat with unread
      messages and no `last_message` reads the newest one (`getChatHistory`,
      limit 1) and views it, and reports a failure when there is none, so
      "Marked as read" is never said over an untouched counter (O359);
@@ -3163,6 +3183,153 @@ a control that already existed at one point and was bypassed at a sibling.
        waited on for `TEARDOWN_TIMEOUT` (3 s), not `ASYNC_TIMEOUT`;
        `ntg_destroy` still lets it finish, because `~NTgCalls` joins its
        async worker first, and the worker join in `Drop` stays (32).
+140. **Escape reads the shell's state only for a key pressed in the shell
+     window** (amends accessibility invariant 37). GTK keeps each window's
+     focus widget and visible tab while the user is in another window. In
+     split view the shell window could therefore still "have focus" in the
+     search, or show an open Settings page, after the user moved to the
+     conversation window; read for a key pressed there, Escape cleared a
+     search in a window the user was not in, did nothing at all when that
+     search box was empty, or popped the invisible Settings page, instead of
+     cancelling a reply or closing the chat. Each Escape controller in
+     `app.rs` knows which window it hears (the account surface: the shell
+     window in both hosts; the conversation window: split view only), and
+     only the shell window's controller consults `focus_in_search` and
+     `Settings::go_back`. With that, `resolve_escape` puts focus in the search
+     ahead of the completion list (O200). `completion_open` is deliberately
+     not limited to focus in the message box: the list stays up when focus
+     moves to the Emoji button, and Escape there must still close the list,
+     not the conversation.
+141. **The QR step's way back is a restarted sign-in, never a sign-out**
+     (O457; amends 33). TDLib takes no phone number at
+     `authorizationStateWaitOtherDeviceConfirmation`
+     (`AuthManager::set_phone_number`) and keeps that step across a restart
+     (`DbState::wait_qr_code_confirmation`), so the QR page's "Use a phone
+     number instead" (`AccountManager::restart_sign_in`) sends `logOut` and
+     the slot is started over, as Unigram does
+     (`Session.SetAuthenticationPhoneNumberAsync`). That log-out reports
+     `LoggingOut` like any sign-out, so the decision is
+     `tg_core::accounts::after_close`: shutdown or a deliberate close →
+     nothing; no `logged_out` → nothing; a restart recorded for the slot →
+     `RestartSignIn`; otherwise `SignedOut` (`closed_is_sign_out` is that last
+     answer). The restart is written to `accounts.json`
+     (`Registry::begin_sign_in_restart`) *before* `logOut` is sent, and
+     refused when it cannot be: TDLib finishes an interrupted key destruction
+     on the next launch (`"auth" = "destroy"` in the binlog), which a flag
+     held in memory would read as a sign-out (slot removed, account
+     switched, "signed out" said). The record ends when a client of the slot
+     reaches `WaitPhoneNumber`, or `Ready` unless this process has just sent
+     the restart's `logOut` (`accounts::sign_in_restart_ends`).
+     `RestartSignIn` empties the slot with the steps a signed-out last account
+     uses (`retire_claimed_slot`: close confirmed, directory retired, key
+     forgotten) and gives it a fresh client in the same slot. The slot keeps
+     its number and directory path, as `empty_last_slot` always has, so no
+     number is handed out again. Nothing is removed, the active account does
+     not change and nothing says "signed out"; the shell rebuilds the surface
+     (`connect_session_replaced`) and the fresh client's phone page takes
+     focus. The log-out has no timeout: it must reach the server so the old
+     QR code can authorize nothing; meanwhile the wait page says "Starting
+     sign-in again…". A refused restart (not on the QR step, busy, not
+     recorded, `logOut` refused) leaves the QR page as it was, with the
+     reason inline and said Urgent. A QR code confirmed on the phone in the
+     same instant as the restart's `logOut` is still the restart: that
+     brand-new session is logged out again. *Divergence from Unigram:*
+     Unigram keeps the phone page reachable on the QR step and logs out when
+     a number is submitted there, holding the intent in memory
+     (`_continueOnLogOut`), so a log-out interrupted by quitting is finished
+     on the next start as a real log-out. Lingram's auth pages follow TDLib's
+     state alone, so the QR page has an explicit button, and the intent is
+     kept on disk.
+142. **No catalog message joins its parts with a dash** (amends 130). From
+     Orca's "most" punctuation level up, speech-dispatcher reads U+2013 and
+     U+2014 out by name ("en dash", "em dash"; Turkish "ORTA TİRE",
+     "uzuntire": `/usr/share/speech-dispatcher/locale/{en,tr}/symbols.dic`,
+     both level `most`), while a comma, and a full stop that ends a sentence,
+     are spoken only at `all`. So no message in any language has an en dash
+     or an em dash in its value or an attribute; parts are joined with a
+     comma, a full stop between sentences, or other wording. The 34 messages
+     that used one (17 per language) were rewritten that way, and none of the
+     rewrites uses a colon, semicolon, parenthesis or quotation mark, which
+     are also named at `most`. `tests/catalogs.rs`
+     `no_message_joins_its_parts_with_a_dash_said_aloud` enforces it over
+     text, string literals (escaped or not), every selector variant,
+     attributes and terms; `the_dash_check_reads_every_part_of_a_message`
+     shows the walker reaches each. Comments and Rust documentation are never
+     spoken and keep their dashes; a user-facing Rust literal follows the same
+     rule, and none uses a dash as a connector (O071).
+143. **Tests write only into a private scratch directory.**
+     `tg_core::private_files::Scratch` (O187's helper, moved out of
+     `config.rs`): a random name in the temporary directory, created
+     exclusively with mode 0700 and removed on drop, so a name another user
+     planted makes a test fail instead of taking its writes. Every tg-core and
+     tg-gtk test that writes a file uses it. tg-gtk reaches it through
+     tg-core's `test-support` feature, which only its dev-dependency enables;
+     no build of the client has it.
+
+144. **An edit says what the message said, except what the user changed** (amends
+     130, 136).
+     - An edit starts from `composer::EditText` (`Session::edit_text`). When TDLib's
+       `getMarkdownText` of the message, cut to what the box holds (text and named
+       mentions, `box_form`), parses back through `parseMarkdown` to exactly the message
+       (entities TDLib detects itself — URL, mention, hashtag, cashtag, bot command,
+       e-mail, phone, card number, media timestamp — are no part of it), the box holds
+       those Markdown markers and the edit is the box parsed again: formatting can be
+       changed by its markers, as when a message is written. Orca reads the markers in
+       the box, as it does for Markdown being typed.
+     - Otherwise the box holds the text as it reads (with named mentions), and an edit
+       is the message with each change the user made applied separately. The changes
+       are the stretches of a character diff (Myers' O(ND) algorithm with the
+       linear-space middle snake, as diff-match-patch does it; `tg-core/src/diff.rs`),
+       so none starts or ends inside a surrogate pair; each is widened to take a named
+       mention it cuts whole, and a short equal stretch Myers leaves inside a rewritten
+       word (no longer than the changes on either side of it) joins them, unless it
+       holds a Markdown marker or the whole of one of the message's spans. Only typed
+       text is read as Markdown, each change on its own and not inside a code span;
+       text between changes never is, so marker characters there stay text however many
+       changes surround them. Whitespace around a change is kept as typed and never
+       parsed (TDLib's `parseMarkdown` empties a text of only spaces and newlines), and a
+       change the parser alters other than by taking markup out (`clean_input_string`
+       makes a tab a space) is kept as typed. The message's own formatting is mapped
+       through every change: it moves with untouched text, stretches over a change made
+       inside it (as typing in bold stays bold), keeps only the untouched part of a span
+       a change cut, and goes with text that was replaced; a custom emoji whose character
+       changed is dropped. This covers marker characters that are text (`__init__`,
+       `**`), which TDLib's Markdown cannot escape, and formatting the box cannot hold
+       (underline, custom emoji, quotes). Markdown typed around text left unchanged in
+       such a message does not format it: the markers are separate changes, and
+       formatting applies only when the user's own insertions form the markup within one
+       change (`**use**` typed over "run" does; `**` typed on both sides of an untouched
+       "run" does not).
+     - An edit that leaves the box as loaded (text and mentions compared, entity order
+       ignored) is not sent; `Session::edit_formatted_text` sends the text it is given
+       exactly, Markdown having been resolved by `Session::edited_text` (O342).
+     - When an edit ends — Escape, an unchanged submit, or a confirmed edit — the draft
+       it set aside comes back as it was, and then the chat's draft as the store now has
+       it is applied with the remote rule (`apply_draft(.., remote = true)`): it
+       replaces the put-back draft only if that one was saved (not dirty), its reply
+       header is resolved, and it is announced `chats-row-draft` (Info) like any draft
+       from another device; a cleared draft empties the box unannounced, as remote
+       clears always have. A draft arriving during the edit is still not applied while
+       the edit holds the box. Only the chat scope has a draft the store keeps current;
+       a thread's or topic's draft is read at open, so after an edit there it simply
+       comes back (O190).
+     - An edit also ends when its message is deleted (`Composer::drop_deleted_target`):
+       as a cancel ends it — the set-aside draft back in the box, then the remote rule
+       above. That is always said, assertively and whatever has focus
+       (`chat-view-edit-target-deleted`, Urgent): while editing, focus is in the box, and
+       the next Enter now sends a new message. It is said after focus has settled, in
+       place of `chat-view-message-deleted` when focus was on the deleted row, and the
+       draft that came back follows it politely (`chats-row-draft`, Info), so the second
+       waits for the first. A deleted reply target only takes the header, as before; a
+       reply of a draft set aside by an edit loses a deleted target too, so "Replying to"
+       a message that is gone never comes back when the edit ends.
+     - An edit's answer ends only the edit it was sent from: `Composer::edit_ticket`
+       is taken when `editMessageText` is sent and `Composer::finish_edit` ends that
+       edit and no other (cancelled, re-begun — even on the same message — or a second
+       answer after Enter twice), and only in the chat and scope it was sent from
+       (`scope_generation`, as history answers are checked). An answer for an abandoned
+       edit leaves the composer alone; a failure is still announced
+       (`chat-view-edit-failed`, Urgent) whatever the box holds.
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 
@@ -3308,55 +3475,93 @@ history parsing ever shows up somewhere that matters.
   page.
 - A public link that can only be bought (`checkChatUsernameResultUsernamePurchasable`)
   is reported and refused rather than purchased.
-- Deferred from the 2026-11 scanner findings, each awaiting the owner's
-  decision or an Orca pass:
-  - **O342** — an edit re-parses the message as Markdown: the composer is
-    loaded with the plain text, so an edit drops every non-mention entity
-    and turns literal markers (`__init__`, `**`) into formatting. The fix is
-    to load the Markdown source (`getMarkdownText`, as the partial-send
-    restore does), which changes what Orca reads in the box while editing.
-  - **O190** — a remote draft arriving during an edit is dropped, and the
-    set-aside draft comes back stale when the edit ends. Needs a re-read of
-    the scope's draft at the end of an edit in `chat_view.rs`, its reply
-    header and "Draft restored", then a pass on what is heard after
-    cancelling an edit.
-  - **O200** — with the `/`/`@` list showing, Ctrl+K into the shell search
-    and Escape closes the list instead of clearing the search. `app.rs`
-    computes `focus_in_search` from the main window's focus even when the
-    conversation window is active (which also lets Escape there clear a
-    search left open in the main window); the fix belongs in the producers
-    and needs a live pass in both hosts.
-  - **O226** — the keyring unlock prompt's `Completed` signal has no
-    deadline (oo7 bounds every method call at 30 s). How long an unanswered
-    prompt may stay up before the sign-in screen gives up is the owner's
-    call: a deadline could cut a screen-reader user off mid-password.
-  - **O457** — the QR page has no way back to the phone number. TDLib
-    refuses `setAuthenticationPhoneNumber` there; Unigram leaves with
-    `logOut`, which here sets the sticky `logged_out` and would be read as a
-    sign-out (database deleted). Needs a restart-sign-in path that is not a
-    sign-out.
-  - **O460, O451, O433, O434** — reference cycles keep a discarded account
-    surface alive; no single edge frees it. Needs a surface-wide lifetime
-    audit with a runtime retention check on a signed-in account. The harmful
-    part, call media outliving a surface, is fixed by O459 (139).
-  - **O009, O027** — "Lingram" is typed into every catalog. A Fluent term
-    needs Turkish case forms, a rule in `crates/tg-i18n/README.md` and term
-    checking in `tests/catalogs.rs`, in one pass over every catalog.
-  - **O071** — at Orca's "most" punctuation level speech-dispatcher says the
-    em dash aloud (also the semicolon and colon); about 18 English messages
-    use it as a spoken connector.
-  - **O759** — the accessibility and release workflows float on `stable`.
-    Pinning gives reproducibility at the cost of a manual bump; a
-    `rust-toolchain.toml` would make rustup install a second toolchain
-    locally.
-  - A closed forum topic's refused composer (73) has not had an Orca pass
-    in a forum the account does not manage.
-  - The voice recorder's end-of-stream wait is synchronous on the main loop
-    (18); making it asynchronous needs the recording state machine in
-    `chat_view.rs` and a record-and-send Orca pass.
-  - Smaller remainders: the profile-picture viewer still decodes on the main
-    loop (110); the forward picker ignores `RawResults::incomplete` and says
-    nothing of a partial search; `call-native-library-missing` writes its
-    script, library and variable inline (125); several tests still build
-    scratch paths as `/tmp/lingram-…-<pid>`, the pattern O187 removed from
-    `config.rs`.
+- Decided on 2026-11-09 for the 2026-11 scanner findings that had been
+  deferred (the owner handed these decisions over); left as they are, with
+  the reason:
+  - **O226** — the keyring unlock prompt has no deadline. oo7 bounds every
+    Secret Service call at 30 s; the only open-ended wait is the prompt a
+    person is answering, and a deadline would refuse the database as
+    "locked" while the prompt is still up, cutting a screen-reader user off
+    mid-password.
+  - **O433, O434** — the `Audio` these captures keep alive is the one
+    process-wide instance, held for the life of the application; nothing
+    leaks.
+  - **O480** — a call library that failed to load stays failed until
+    Lingram is restarted, and Settings > Calls says so. The library is
+    installed once, by the setup script; a live retry would mean rebuilding
+    every call coordinator's engine and the Settings page while a call may
+    be open.
+  - **O710** — topic re-reads stay sequential: the subscription is
+    lossless, and in-order re-reads keep an older answer from overwriting a
+    newer row.
+  - **O698** — stopping a recording waits at most 2 s on the main loop, for
+    an encoder that is stuck (milliseconds normally). An asynchronous finish
+    would rework the record-and-send state machine for a wait that is
+    already bounded.
+  - **O009, O027** — no Fluent term for "Lingram": the name is never
+    translated, and Turkish suffixes follow it in each message ("Lingram'ı",
+    see 125), so a term adds indirection and removes no work.
+  - **O745** — release builds wrap on integer overflow on purpose; the
+    reason is in the release profile in `Cargo.toml`.
+  - **O131** — the Windows library name belongs to the `cross-platform`
+    branch; `main` does not build for Windows.
+  - **O759** — the workflows float on `stable`, so new lints and compiler
+    fixes reach the gates; a `rust-toolchain.toml` would make rustup install
+    a second toolchain locally.
+- Still open from the 2026-11 scanner findings:
+  - **O460, O451** — reference cycles keep a discarded account surface,
+    sign-in pages included, alive after its account is removed; no single
+    edge frees it. Needs a surface-wide lifetime audit with a runtime
+    retention check on a signed-in account. The harmful part, call media
+    outliving a surface, is fixed by O459 (139).
+  - **O071 (remainder)** — the dashes are gone (142). At "most",
+    speech-dispatcher also names the colon, semicolon, parentheses and
+    curly quotes, and many messages still use them: roughly 190 English and
+    245 Turkish messages with a colon (mostly "Could not …: { $error }" and
+    `content-speed-*` "Speed: normal"), 40 and 56 with a semicolon, 15 each
+    with parentheses, 4 each with curly quotes. Rewording them is for after
+    an Orca pass at "most". The Settings > Account phone row still shows a
+    lone "—" until the profile is read, and when the number is empty
+    (`tg-gtk/src/settings/account.rs`): a placeholder, not a catalog
+    message, read as "em dash" at "most"; replacing it needs wording for
+    "not read yet" and "no number".
+  - The mirror of 140 in split view: a key pressed in the shell window
+    reads the conversation window's remembered focus (`focus_in_history`)
+    and its completion list, so Escape on the main window's chat list can
+    close that list or move focus in the other window, unheard, before a
+    further Escape closes the conversation. Whether the main window's Escape
+    should act on the conversation window at all needs an Orca pass; the fix
+    would pass the key's window into `chat_view::escape_context`.
+  - **Draft race at the end of an edit** (O190) — the remote-draft rule applies the
+    store's chat draft whenever the composer holds a saved draft, and the end of an
+    edit now does too. A draft flushed just before an edit began whose
+    `updateChatDraftMessage` has not reached the store when the edit ends (a
+    round trip, ~100 ms) is briefly replaced by the store's older draft, then put
+    back when the update lands: two "Draft:" announcements and a flicker, nothing
+    lost. Every `ChatUpdated` for another reason in that window has always done the
+    same. Telling an in-flight own write from another device's would need the
+    flush to be confirmed before the draft counts as saved.
+  - In a plain-text edit (144), a typed link whose label is itself
+    formatted and which is directly followed by literal marker characters
+    (`[**a**](https://example.com)**`) fails the "only markup removed"
+    check: the label's closing `**` is matched as the trailing literal ones.
+    That typed fragment is then sent as typed, Markdown visible; nothing
+    else in the message changes. Codex's last review found it; left because
+    the input is rare and the fallback keeps the text.
+  - A sign-in restart (141) interrupted by quitting is finished on the next
+    launch by TDLib's resumed log-out, and only `accounts.json` says it is a
+    restart. If that file cannot be read on that launch, `Registry::load`
+    falls back to defaults, the record is gone, and the resumed log-out is
+    read as a sign-out: the slot is removed and "signed out" is said. It
+    needs an unreadable registry, which is already rebuilt from the account
+    directories, losing the cached names and the active account.
+  - td-client's log test (`the_log_is_the_file_asked_for_or_none_at_all`)
+    still names its directory `td-client-log-<pid>`: td-client sits below
+    tg-core and cannot use `private_files::Scratch` (143).
+  - Orca passes owed: a closed forum topic's refused composer (73) in a
+    forum the account does not manage; the QR page's "Use a phone number
+    instead" in the first-account and add-account flows (141); editing a
+    formatted message and the draft heard after an edit (144); Escape with
+    the completion list and the search in both hosts (140); the
+    profile-picture viewer opening on its decoded preview (110); the
+    forward picker's partial-search announcements (135).

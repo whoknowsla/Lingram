@@ -20,6 +20,7 @@ use crate::account::{
     ScopeSettings, StickerSet, StorageStats, WebSession,
 };
 use crate::commands::BotCommand;
+use crate::composer::EditText;
 use crate::config::ApiCredentials;
 use crate::events::{EventFilter, EventHub};
 use crate::links::{ChatInvite, ChatJoin, MessageLinkTarget, TelegramLink};
@@ -1046,7 +1047,7 @@ fn cancel_file_download_request(file_id: FileId) -> Value {
 }
 
 /// Lenient markdown parse through TDLib; plain text on failure.
-fn parse_markdown(text: &FormattedText) -> FormattedText {
+pub(crate) fn parse_markdown(text: &FormattedText) -> FormattedText {
     let request = json!({
         "@type": "parseMarkdown",
         "text": text.to_json(),
@@ -1065,8 +1066,10 @@ fn parse_markdown(text: &FormattedText) -> FormattedText {
 /// markers are written back into the text, and only what Markdown cannot say
 /// stays an entity (a named mention). TDLib checks the result parses back to
 /// `text` and otherwise returns `text` unchanged, so literal markers inside
-/// code are never turned into formatting by a second parse.
-fn markdown_text(text: &FormattedText) -> FormattedText {
+/// code are never turned into formatting by a second parse. A text with no
+/// entities comes back as it is, unchecked: marker characters in it are
+/// still there to be parsed.
+pub(crate) fn markdown_text(text: &FormattedText) -> FormattedText {
     let request = json!({
         "@type": "getMarkdownText",
         "text": text.to_json(),
@@ -1078,6 +1081,12 @@ fn markdown_text(text: &FormattedText) -> FormattedText {
             text.clone()
         }
     }
+}
+
+/// What an edit of a message with `text` starts from, through TDLib's own
+/// Markdown both ways ([`EditText`]).
+fn edit_text(text: &FormattedText) -> EditText {
+    EditText::new(text, &markdown_text(text), parse_markdown)
 }
 
 impl Store {

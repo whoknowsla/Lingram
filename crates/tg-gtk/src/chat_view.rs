@@ -21,7 +21,7 @@ use tg_core::actions::{
     SelectionAction, SelectionContext,
 };
 use tg_core::commands::{self as bot_commands, BotCommand};
-use tg_core::composer::{Composer, ComposerHeader};
+use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
 use tg_core::history::Row;
 use tg_core::interaction::{EscapeAction, EscapeContext};
@@ -2390,18 +2390,18 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         .as_ref()
         .and_then(|k| inner.keys.borrow().iter().position(|key| key == k));
 
-    // Deleting the reply target flips the composer header off.
-    {
-        let mut composer = inner.composer.borrow_mut();
-        let header_target = match &composer.header {
-            ComposerHeader::Reply { message_id, .. } => Some(*message_id),
-            ComposerHeader::Edit { message_id, .. } => Some(*message_id),
-            ComposerHeader::None => None,
-        };
-        if header_target.is_some_and(|t| ids.contains(&t)) {
-            composer.cancel_header();
-            drop(composer);
+    // Deleting the reply target flips the composer header off. Deleting the
+    // message being edited ends the edit as Escape would: its draft is back
+    // in the box, so the box no longer shows text that would be saved over
+    // it. What that means is said once focus has settled (`edit_ended`).
+    let dropped = inner.composer.borrow_mut().drop_deleted_target(ids);
+    let edit_ended = dropped == Some(DroppedHeader::Edit);
+    match dropped {
+        None => {}
+        Some(DroppedHeader::Reply) => sync_header_ui(inner),
+        Some(DroppedHeader::Edit) => {
             sync_header_ui(inner);
+            sync_composer_text(inner);
         }
     }
 
@@ -2413,6 +2413,9 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
     };
     let removed = inner.loader.borrow_mut().window.remove_messages(ids);
     if !removed {
+        if edit_ended {
+            say_edit_target_deleted(inner);
+        }
         return;
     }
     if ids.contains(&inner.reaction_message_id.get()) {
@@ -2439,9 +2442,39 @@ fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
         } else {
             inner.composer_view.grab_focus();
         }
-        inner
-            .announcer
-            .announce(Class::Urgent, &t!("chat-view-message-deleted"));
+        // The edit's own announcement says the message was deleted too.
+        if !edit_ended {
+            inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-message-deleted"));
+        }
+    }
+    if edit_ended {
+        say_edit_target_deleted(inner);
+    }
+}
+
+/// The message being edited was deleted and the edit has ended. Said
+/// whatever has focus — while editing, focus is in the box, not on the row —
+/// and assertively: the next Enter now sends a new message rather than the
+/// edit the user believes they are writing. Then the draft the box holds
+/// again: a newer one from another device, applied and announced by
+/// [`apply_draft_after_edit`], or else the one the edit set aside. The
+/// assertive one first and the polite one after, so the second waits rather
+/// than interrupting it; both after focus has moved, since speaking a newly
+/// focused row interrupts what came before.
+fn say_edit_target_deleted(inner: &Rc<Inner>) {
+    inner
+        .announcer
+        .announce(Class::Urgent, &t!("chat-view-edit-target-deleted"));
+    if !apply_draft_after_edit(inner) {
+        let restored = inner.composer.borrow().draft();
+        if let Some(draft) = restored {
+            inner.announcer.announce(
+                Class::Info,
+                &tg_summary::draft_restored_announcement(&draft),
+            );
+        }
     }
 }
 
@@ -4624,6 +4657,7 @@ fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
             inner
                 .announcer
                 .announce(Class::Chatter, &t!("chat-view-header-cancelled"));
+            apply_draft_after_edit(inner);
         }
         EscapeAction::JumpBack(origin) => {
             inner.replies_stack.borrow_mut().pop();
@@ -4753,29 +4787,44 @@ fn submit_composer(inner: &Rc<Inner>) {
     match header {
         ComposerHeader::Edit {
             message_id,
-            original,
+            text: edit,
         } => {
-            if text == original.text {
+            let Some(edited) = inner.session.edited_text(&edit, &formatted) else {
                 // No-op edit: just close the header (MESSAGE_NOT_MODIFIED
                 // avoidance).
                 inner.composer.borrow_mut().clear_after_send();
                 sync_header_ui(inner);
                 sync_composer_text(inner);
+                apply_draft_after_edit(inner);
                 return;
-            }
+            };
+            // The edit this answer belongs to. By the time it comes the user
+            // may have cancelled it, begun another or left the chat or
+            // scope; the box then holds a draft the answer must not clear.
+            // A failure is said whatever the box holds now.
+            let generation = inner.scope_generation.get();
+            let ticket = inner.composer.borrow().edit_ticket();
             glib::spawn_future_local(clone!(
                 #[strong]
                 inner,
                 async move {
                     match inner
                         .session
-                        .edit_formatted_text(chat_id, message_id, &formatted)
+                        .edit_formatted_text(chat_id, message_id, &edited)
                         .await
                     {
                         Ok(()) => {
-                            inner.composer.borrow_mut().clear_after_send();
-                            sync_header_ui(&inner);
-                            sync_composer_text(&inner);
+                            let same_scope = inner.chat_id.get() == chat_id
+                                && inner.scope_generation.get() == generation;
+                            let finished = same_scope
+                                && ticket.is_some_and(|ticket| {
+                                    inner.composer.borrow_mut().finish_edit(ticket)
+                                });
+                            if finished {
+                                sync_header_ui(&inner);
+                                sync_composer_text(&inner);
+                                apply_draft_after_edit(&inner);
+                            }
                         }
                         Err(e) => {
                             inner.announcer.announce(
@@ -4888,10 +4937,10 @@ fn begin_edit_ui(inner: &Rc<Inner>, message: &Message) {
         .formatted_text()
         .cloned()
         .unwrap_or_else(|| tg_core::types::FormattedText::plain(text));
-    inner
-        .composer
-        .borrow_mut()
-        .begin_edit(message.id, formatted);
+    // The box holds the message as Markdown where that reads back exactly,
+    // otherwise as it reads; either way an unchanged edit is the message.
+    let edit = inner.session.edit_text(&formatted);
+    inner.composer.borrow_mut().begin_edit(message.id, edit);
     sync_header_ui(inner);
     sync_composer_text(inner);
     inner.composer_view.grab_focus();
@@ -4990,10 +5039,12 @@ fn sync_composer_text(inner: &Rc<Inner>) {
     inner.programmatic_edit.set(false);
 }
 
-fn apply_draft_to_ui(inner: &Rc<Inner>, draft: Option<&Draft>, remote: bool) {
+/// Returns whether the box changed (and was announced, unless the draft was
+/// cleared).
+fn apply_draft_to_ui(inner: &Rc<Inner>, draft: Option<&Draft>, remote: bool) -> bool {
     let changed = inner.composer.borrow_mut().apply_draft(draft, remote);
     if !changed {
-        return;
+        return false;
     }
     // Resolve the reply header's display strings from available data.
     let reply_id = match inner.composer.borrow().header {
@@ -5021,6 +5072,27 @@ fn apply_draft_to_ui(inner: &Rc<Inner>, draft: Option<&Draft>, remote: bool) {
             .announcer
             .announce(Class::Info, &tg_summary::draft_restored_announcement(draft));
     }
+    true
+}
+
+/// Once an edit has let go of the box: the draft it set aside is back as it
+/// was when the edit began, but another device may have saved a newer one
+/// meanwhile, which the edit kept out. The chat's draft as the store now has
+/// it is applied as that device's would have been — over a draft the server
+/// already had, never over one still unsaved — with its reply header and
+/// "Draft" announcement. Only the chat itself has a draft the store keeps
+/// current (as in the `ChatUpdated` handler); a thread's or topic's is read
+/// when it opens. After any other header change the composer is dirty, so
+/// this changes nothing. Returns whether the box changed.
+fn apply_draft_after_edit(inner: &Rc<Inner>) -> bool {
+    if current_topic(inner).is_some() {
+        return false;
+    }
+    inner
+        .session
+        .store
+        .chat(inner.chat_id.get())
+        .is_some_and(|chat| apply_draft_to_ui(inner, chat.draft.as_ref(), true))
 }
 
 fn schedule_draft_flush(inner: &Rc<Inner>) {

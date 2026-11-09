@@ -121,6 +121,7 @@ chat-view-header-cancelled = İptal edildi
 chat-view-edit-refused = Bu mesaj düzenlenemez
 chat-view-edit-too-late = Bu mesaj artık düzenlenemez
 chat-view-edit-failed = Düzenlenemedi: { $error }
+chat-view-edit-target-deleted = Düzenlediğiniz mesaj silindi, düzenleme iptal edildi
 chat-view-resending = Mesaj yeniden gönderiliyor
 chat-view-resend-failed = Yeniden gönderilemedi: { $error }
 

@@ -179,6 +179,9 @@ chat-view-header-cancelled = Cancelled
 chat-view-edit-refused = This message cannot be edited
 chat-view-edit-too-late = This message can no longer be edited
 chat-view-edit-failed = Edit failed: { $error }
+# The message being edited was deleted (here or elsewhere): the edit is over,
+# and the next Enter sends a new message.
+chat-view-edit-target-deleted = The message you were editing was deleted, so the edit was cancelled
 chat-view-resending = Resending message
 chat-view-resend-failed = Resend failed: { $error }
 

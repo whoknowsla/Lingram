@@ -325,13 +325,28 @@ impl Session {
         Ok(payment::PaymentResult::parse(&response))
     }
 
+    /// What an edit of a message with `text` starts from: what the message
+    /// box is loaded with, and how the box becomes the edit ([`EditText`]).
+    pub fn edit_text(&self, text: &FormattedText) -> EditText {
+        edit_text(text)
+    }
+
+    /// The message's new text for what the box holds at the end of an edit,
+    /// Markdown resolved; `None` when the box holds what it was loaded with,
+    /// which is no edit to send.
+    pub fn edited_text(&self, edit: &EditText, in_box: &FormattedText) -> Option<FormattedText> {
+        edit.edited(in_box, parse_markdown)
+    }
+
+    /// Replaces a message's text with `text` exactly: Markdown is resolved
+    /// before this, by [`Session::edited_text`], so the parts of a message an
+    /// edit did not touch are never read as Markdown a second time.
     pub async fn edit_formatted_text(
         &self,
         chat_id: ChatId,
         message_id: MessageId,
         text: &FormattedText,
     ) -> TdResult<()> {
-        let formatted = parse_markdown(text);
         self.handle
             .send_raw(json!({
                 "@type": "editMessageText",
@@ -339,7 +354,7 @@ impl Session {
                 "message_id": message_id,
                 "input_message_content": {
                     "@type": "inputMessageText",
-                    "text": formatted.to_json(),
+                    "text": text.to_json(),
                     "clear_draft": false,
                 },
             }))
