@@ -56,109 +56,148 @@ impl Session {
 
     /// Users offered by Unigram's `@` completion.
     ///
-    /// Mentionable members are searched only in basic groups and ordinary
-    /// supergroups. Private chats and broadcast channels can still offer the
-    /// account's recently used guest bots; secret chats offer neither.
+    /// Every chat but a secret one offers the account's recently used guest
+    /// bots; basic groups and ordinary supergroups add the members who can be
+    /// mentioned. A secret chat offers neither.
+    ///
+    /// The chat may be opened before its update reaches the store, as for
+    /// [`Session::bot_commands`], so a miss falls back to TDLib: read as "no
+    /// chat", it was announced as nobody to mention.
+    ///
+    /// The two lookups run together: this answers a keystroke. They fail
+    /// differently, on purpose. The guest bots are an extra: a failed lookup
+    /// leaves them out, and is logged so a broken connection does not just
+    /// look like no bots. The member search is the answer in a group: its
+    /// failure is this request's, so the user hears that the lookup failed
+    /// rather than a list without the group's members in it.
     pub async fn mention_candidates(
         &self,
         chat_id: ChatId,
         topic: Option<MessageTopic>,
         query: &str,
     ) -> TdResult<Vec<MentionCandidate>> {
-        let Some(chat) = self.store.chat(chat_id) else {
-            return Ok(Vec::new());
-        };
-        let mut users = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        // A failed lookup leaves a suggestion out, never the whole list — but
-        // it is logged, so a broken connection does not just look like nobody
-        // to mention. The lookups run together: this answers a keystroke.
-        if !matches!(chat.kind, ChatKind::Secret { .. }) {
-            let top = self
-                .handle
-                .send_raw(json!({
-                    "@type": "getTopChats",
-                    "category": {"@type": "topChatCategoryGuestBots"},
-                    "limit": 10,
-                }))
-                .await;
-            match top {
-                Ok(top) => {
-                    let chat_ids: Vec<ChatId> = top["chat_ids"]
-                        .as_array()
-                        .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
-                        .unwrap_or_default();
-                    let guest_chats =
-                        join_all(chat_ids.into_iter().map(|id| self.chat_or_fetch(id))).await;
-                    let mut bot_ids = Vec::new();
-                    for guest_chat in guest_chats {
-                        match guest_chat.map(|chat| chat.kind) {
-                            Ok(ChatKind::Private { user_id }) => bot_ids.push(user_id),
-                            Ok(_) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "a recent guest bot's chat could not be read");
-                            }
-                        }
-                    }
-                    for user in self.fetch_users(bot_ids, "guest bot").await {
-                        let candidate = MentionCandidate::from(&user);
-                        if candidate.is_bot
-                            && candidate.can_be_mentioned()
-                            && candidate.matches_query(query)
-                            && seen.insert(candidate.user_id)
-                        {
-                            users.push(candidate);
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "recent guest bots could not be read"),
-            }
-        }
-
-        if matches!(
+        let chat = self.chat_or_fetch(chat_id).await?;
+        let offers_guest_bots = !matches!(chat.kind, ChatKind::Secret { .. });
+        let searches_members = matches!(
             chat.kind,
             ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false }
-        ) {
-            let response = self
-                .handle
-                .send_raw(json!({
-                    "@type": "searchChatMembers",
-                    "chat_id": chat_id,
-                    "query": query,
-                    "limit": 20,
-                    "filter": {
-                        "@type": "chatMembersFilterMention",
-                        "topic_id": topic.map(MessageTopic::to_json),
-                    },
-                }))
-                .await?;
-            if let Some(members) = response["members"].as_array() {
-                let my_id = self.store.my_id();
-                let mut member_ids = Vec::new();
-                for member in members {
-                    let sender = &member["member_id"];
-                    if sender["@type"] != "messageSenderUser" {
-                        continue;
-                    }
-                    let user_id = sender["user_id"].as_i64().unwrap_or(0);
-                    if user_id == 0 || user_id == my_id || !seen.insert(user_id) {
-                        continue;
-                    }
-                    member_ids.push(user_id);
+        );
+
+        let guest_bots = async {
+            if offers_guest_bots {
+                self.recent_guest_bots(query).await
+            } else {
+                Vec::new()
+            }
+        };
+        let members = async {
+            if searches_members {
+                self.mentionable_members(chat_id, topic, query).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (guest_bots, members) = tokio::join!(guest_bots, members);
+        // Guest bots first, as before; a bot that is also a member is listed
+        // once, in that first place.
+        let mut seen = std::collections::HashSet::new();
+        Ok(guest_bots
+            .into_iter()
+            .chain(members?)
+            .filter(|candidate| seen.insert(candidate.user_id))
+            .collect())
+    }
+
+    /// The recently used guest bots matching `query`, for `@` completion. A
+    /// failed lookup is logged and leaves them out: they are an extra.
+    async fn recent_guest_bots(&self, query: &str) -> Vec<MentionCandidate> {
+        let top = self
+            .handle
+            .send_raw(json!({
+                "@type": "getTopChats",
+                "category": {"@type": "topChatCategoryGuestBots"},
+                "limit": 10,
+            }))
+            .await;
+        let top = match top {
+            Ok(top) => top,
+            Err(error) => {
+                tracing::warn!(%error, "recent guest bots could not be read");
+                return Vec::new();
+            }
+        };
+        let chat_ids: Vec<ChatId> = top["chat_ids"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        let guest_chats = join_all(chat_ids.into_iter().map(|id| self.chat_or_fetch(id))).await;
+        let mut bot_ids = Vec::new();
+        for guest_chat in guest_chats {
+            match guest_chat.map(|chat| chat.kind) {
+                Ok(ChatKind::Private { user_id }) => bot_ids.push(user_id),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "a recent guest bot's chat could not be read");
                 }
-                // Nobody without a name or a username to write the mention
-                // with (a deleted account): a row accepting would refuse.
-                users.extend(
-                    self.fetch_users(member_ids, "mentionable member")
-                        .await
-                        .iter()
-                        .map(MentionCandidate::from)
-                        .filter(MentionCandidate::can_be_mentioned),
-                );
             }
         }
-        Ok(users)
+        self.fetch_users(bot_ids, "guest bot")
+            .await
+            .iter()
+            .map(MentionCandidate::from)
+            .filter(|candidate| {
+                candidate.is_bot && candidate.can_be_mentioned() && candidate.matches_query(query)
+            })
+            .collect()
+    }
+
+    /// The members of a group who can be mentioned and match `query`, never
+    /// this account itself.
+    async fn mentionable_members(
+        &self,
+        chat_id: ChatId,
+        topic: Option<MessageTopic>,
+        query: &str,
+    ) -> TdResult<Vec<MentionCandidate>> {
+        let response = self
+            .handle
+            .send_raw(json!({
+                "@type": "searchChatMembers",
+                "chat_id": chat_id,
+                "query": query,
+                "limit": 20,
+                "filter": {
+                    "@type": "chatMembersFilterMention",
+                    "topic_id": topic.map(MessageTopic::to_json),
+                },
+            }))
+            .await?;
+        let Some(members) = response["members"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let my_id = self.store.my_id();
+        let mut listed = std::collections::HashSet::new();
+        let mut member_ids = Vec::new();
+        for member in members {
+            let sender = &member["member_id"];
+            if sender["@type"] != "messageSenderUser" {
+                continue;
+            }
+            let user_id = sender["user_id"].as_i64().unwrap_or(0);
+            if user_id == 0 || user_id == my_id || !listed.insert(user_id) {
+                continue;
+            }
+            member_ids.push(user_id);
+        }
+        // Nobody without a name or a username to write the mention with (a
+        // deleted account): a row accepting would refuse.
+        Ok(self
+            .fetch_users(member_ids, "mentionable member")
+            .await
+            .iter()
+            .map(MentionCandidate::from)
+            .filter(MentionCandidate::can_be_mentioned)
+            .collect())
     }
 
     /// Flattens TDLib's per-bot command lists, resolving each bot's username
@@ -251,35 +290,38 @@ impl Session {
                 chat_id, message_id, order_info, allow_save,
             ))
             .await?;
+        // Read leniently, an answer of any other kind would come out as an
+        // order with no id and no delivery methods: a seller's answer this
+        // one never was.
+        if response["@type"] != "validatedOrderInfo" {
+            return Err(TdError::Decode(
+                "validateOrderInfo returned no validated order".into(),
+            ));
+        }
         Ok(payment::ValidatedOrderInfo::parse(&response))
     }
 
     /// Sends the final reviewed form. A Stars form deliberately supplies no
     /// credentials; a card form supplies only the provider token, never the
     /// card number or security code.
-    #[allow(clippy::too_many_arguments)]
     pub async fn send_payment_form(
         &self,
         chat_id: ChatId,
         message_id: MessageId,
-        payment_form_id: i64,
-        order_info_id: &str,
-        shipping_option_id: &str,
-        credentials: Option<&payment::PaymentCredentials>,
-        tip_amount: i64,
+        submission: &PaymentSubmission<'_>,
     ) -> TdResult<payment::PaymentResult> {
         let response = self
             .handle
-            .send_raw(send_payment_form_request(
-                chat_id,
-                message_id,
-                payment_form_id,
-                order_info_id,
-                shipping_option_id,
-                credentials,
-                tip_amount,
-            ))
+            .send_raw(send_payment_form_request(chat_id, message_id, submission))
             .await?;
+        // Read leniently, an answer of any other kind would come out as
+        // "not completed, nothing to verify" — a decline the server never
+        // gave. Unreadable, it is reported as unreadable.
+        if response["@type"] != "paymentResult" {
+            return Err(TdError::Decode(
+                "sendPaymentForm returned no payment result".into(),
+            ));
+        }
         Ok(payment::PaymentResult::parse(&response))
     }
 

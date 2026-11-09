@@ -135,7 +135,15 @@ impl Session {
     }
 
     /// Shuts the TDLib client down and waits for it to let go of the
-    /// database, then drops its update route.
+    /// database, then drops its update route — only then.
+    ///
+    /// A client that did not confirm keeps its route. It is still alive, and
+    /// the route is what puts it in the set `TdRuntime::shutdown_global` sends
+    /// a last `close` to and waits on before joining the receive thread:
+    /// dropped here, a client that merely ran out of time was left out of
+    /// that wait, and the thread was joined under a live TDLib — the
+    /// destructor race the shutdown order exists to prevent. The receive
+    /// thread drops the route itself when `Closed` does arrive.
     ///
     /// **Resolves to whether `authorizationStateClosed` was actually
     /// observed**, and that answer is load-bearing rather than
@@ -167,15 +175,16 @@ impl Session {
         let handle = self.handle.clone();
         let mut auth = self.auth_rx.clone();
         let task = runtime().spawn(async move {
-            // However this task ends — finished, or dropped mid-wait by a
-            // runtime that is stopping — the client's update route goes with
-            // it, rather than staying registered for a client nobody reads.
-            let _unregister = UnregisterOnDrop(handle.client_id());
             let mut confirmed = true;
             if *auth.borrow_and_update() != AuthState::Closed {
                 let closed = async {
+                    // The wait goes on regardless. A refusal does not mean
+                    // `Closed` cannot come: during shutdown the runtime
+                    // refuses this request but sends its own `close`, and a
+                    // client whose state can never change ends the wait at
+                    // once below, when its reducer drops the sender.
                     if let Err(e) = handle.send_raw(json!({"@type": "close"})).await {
-                        tracing::debug!(error = %e, "close request failed");
+                        tracing::warn!(error = %e, "close request failed");
                     }
                     while *auth.borrow_and_update() != AuthState::Closed {
                         if auth.changed().await.is_err() {
@@ -194,6 +203,11 @@ impl Session {
                         false
                     }
                 };
+            }
+            if confirmed {
+                // Usually gone already: the receive thread forgets a client
+                // straight after delivering its `Closed`.
+                TdRuntime::global().unregister_client(handle.client_id());
             }
             confirmed
         });
@@ -227,14 +241,5 @@ impl Session {
             "notification_group_id": key.group_id,
             "notification_id": key.id,
         }));
-    }
-}
-
-/// Drops a client's update route when it goes out of scope.
-struct UnregisterOnDrop(i32);
-
-impl Drop for UnregisterOnDrop {
-    fn drop(&mut self) {
-        TdRuntime::global().unregister_client(self.0);
     }
 }

@@ -243,7 +243,14 @@ impl MessageAction {
             MessageAction::OpenComments => Command::OpenComments,
             MessageAction::SaveMedia => Command::SaveFile,
             MessageAction::Retry => Command::RetrySend,
-            _ => return None,
+            // Listed rather than caught: a new action has to be given a key
+            // or be named here, never left without one by default.
+            MessageAction::React
+            | MessageAction::ShowOriginal
+            | MessageAction::Pin
+            | MessageAction::Unpin
+            | MessageAction::CopyLink
+            | MessageAction::Report => return None,
         };
         keymap.chord(command).map(Chord::to_accelerator)
     }
@@ -308,7 +315,20 @@ impl ChatAction {
         let command = match self {
             ChatAction::VoiceCall | ChatAction::VideoChat => Command::VoiceCall,
             ChatAction::VideoCall => Command::VideoCall,
-            _ => return None,
+            // Listed rather than caught, as for the message menu.
+            ChatAction::Archive
+            | ChatAction::Unarchive
+            | ChatAction::Pin
+            | ChatAction::Unpin
+            | ChatAction::Mute
+            | ChatAction::Unmute
+            | ChatAction::MarkRead
+            | ChatAction::MarkUnread
+            | ChatAction::StartSecretChat
+            | ChatAction::Block { .. }
+            | ChatAction::Unblock { .. }
+            | ChatAction::Report
+            | ChatAction::Delete => return None,
         };
         keymap.chord(command).map(Chord::to_accelerator)
     }
@@ -497,7 +517,7 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     }
     groups.push(report);
 
-    flatten(groups)
+    flatten_groups(groups)
 }
 
 /// Context menu for a focused chat row. The current list decides whether
@@ -571,16 +591,23 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
     // this is the one item that sends the conversation to Telegram.
     let report = context.can_report.then_some(ChatAction::Report);
     let delete = context.can_delete.then_some(ChatAction::Delete);
-    let mut entries = flatten(vec![move_and_pin, state]);
+    let mut entries = flatten_groups(vec![move_and_pin, state]);
+    // The same rule `flatten_groups` keeps: a separator only *between* two
+    // groups, never in front of the first.
+    let separate = |entries: &mut Vec<MenuEntry<ChatAction>>| {
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+    };
     if !calls.is_empty() {
-        entries.push(MenuEntry::Separator);
+        separate(&mut entries);
         entries.push(MenuEntry::Submenu {
             label: t!("core-chat-call-submenu"),
             items: calls,
         });
     }
     for action in [secret, block, report, delete].into_iter().flatten() {
-        entries.push(MenuEntry::Separator);
+        separate(&mut entries);
         entries.push(MenuEntry::Item(action));
     }
     entries
@@ -604,7 +631,7 @@ pub fn selection_menu(context: &SelectionContext) -> Vec<MenuEntry<SelectionActi
         bulk.push(SelectionAction::DeleteAll);
     }
     let report = context.can_report_all.then_some(SelectionAction::ReportAll);
-    flatten(vec![
+    flatten_groups(vec![
         bulk,
         report.into_iter().collect(),
         vec![SelectionAction::ClearSelection],
@@ -614,11 +641,6 @@ pub fn selection_menu(context: &SelectionContext) -> Vec<MenuEntry<SelectionActi
 /// Joins non-empty groups with one separator between them. Shared with
 /// `moderation`, which builds its member menu the same way.
 pub fn flatten_groups<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
-    flatten(groups)
-}
-
-/// Joins non-empty groups with one separator between them.
-fn flatten<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
     let mut out = Vec::new();
     for group in groups.into_iter().filter(|g| !g.is_empty()) {
         if !out.is_empty() {

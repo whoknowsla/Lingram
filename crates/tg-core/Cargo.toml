@@ -21,6 +21,10 @@ reqwest.workspace = true
 bytes.workspace = true
 form_urlencoded.workspace = true
 icu_normalizer.workspace = true
+# Linux only, like the rest of this crate, so declared unconditionally: the
+# owner checks on private files (`getuid`, `private_files.rs`), `localtime_r`
+# (`localtime.rs`), and the Secret Service that holds each database key
+# (`keystore.rs`). None of those call sites has another platform's version.
 libc.workspace = true
 oo7.workspace = true
 base64.workspace = true

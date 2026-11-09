@@ -17,19 +17,23 @@ impl Session {
 
     /// The bio lives on `userFullInfo`; the username this account edits is
     /// `usernames.editable_username` on the `user` that `getMe` returns.
-    pub async fn get_my_profile(&self) -> TdResult<(User, String, String)> {
+    pub async fn get_my_profile(&self) -> TdResult<crate::account::MyProfile> {
         let raw_me = self.handle.send_raw(json!({"@type": "getMe"})).await?;
-        let me = User::parse(&raw_me);
+        let user = User::parse(&raw_me);
         let full = self
             .handle
-            .send_raw(json!({"@type": "getUserFullInfo", "user_id": me.id}))
+            .send_raw(json!({"@type": "getUserFullInfo", "user_id": user.id}))
             .await?;
         let bio = full["bio"]["text"].as_str().unwrap_or("").to_owned();
         let username = raw_me["usernames"]["editable_username"]
             .as_str()
             .unwrap_or("")
             .to_owned();
-        Ok((me, bio, username))
+        Ok(crate::account::MyProfile {
+            user,
+            bio,
+            username,
+        })
     }
 
     pub async fn set_name(&self, first_name: &str, last_name: &str) -> TdResult<()> {
@@ -76,11 +80,14 @@ impl Session {
         scope: NotificationScope,
         settings: &ScopeSettings,
     ) -> TdResult<()> {
+        let notification_settings = settings.to_json().ok_or_else(|| {
+            TdError::Decode("these notification settings were never read from TDLib".into())
+        })?;
         self.handle
             .send_raw(json!({
                 "@type": "setScopeNotificationSettings",
                 "scope": scope.to_json(),
-                "notification_settings": settings.to_json(),
+                "notification_settings": notification_settings,
             }))
             .await
             .map(drop)
@@ -149,7 +156,8 @@ impl Session {
         hint: &str,
         recovery_email: Option<&str>,
     ) -> TdResult<PasswordState> {
-        let mut request = json!({
+        // Moved into `send_secret`, which wipes every string in it.
+        let request = json!({
             "@type": "setPassword",
             "old_password": &*old_password,
             "new_password": &*new_password,
@@ -157,7 +165,7 @@ impl Session {
             "set_recovery_email_address": recovery_email.is_some(),
             "new_recovery_email_address": recovery_email.unwrap_or(""),
         });
-        let v = self.handle.send_secret(request.take()).await?;
+        let v = self.handle.send_secret(request).await?;
         Ok(PasswordState::parse(&v))
     }
 
@@ -288,7 +296,7 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getAutoDownloadSettingsPresets"}))
             .await?;
-        Ok(AutoDownload::parse(&v["medium"]))
+        parse_medium_preset(&v)
     }
 
     pub async fn set_auto_download(
@@ -296,10 +304,13 @@ impl Session {
         network: NetworkKind,
         settings: &AutoDownload,
     ) -> TdResult<()> {
+        let auto_download = settings.to_json().ok_or_else(|| {
+            TdError::Decode("this auto-download preset was never read from TDLib".into())
+        })?;
         self.handle
             .send_raw(json!({
                 "@type": "setAutoDownloadSettings",
-                "settings": settings.to_json(),
+                "settings": auto_download,
                 "type": network.to_json(),
             }))
             .await
@@ -429,6 +440,14 @@ impl Session {
                 }))
                 .await?;
             let page = BlockedPage::parse(&v);
+            if page.unreadable > 0 {
+                // Someone left off this list cannot be unblocked from it, so
+                // a short list is not left without a trace.
+                tracing::warn!(
+                    count = page.unreadable,
+                    "blocked senders that could not be read are not listed"
+                );
+            }
             offset += page.received;
             let more = page.more_after(offset);
             senders.extend(page.senders);
@@ -517,6 +536,20 @@ fn parse_auto_delete_time(v: &Value) -> TdResult<i64> {
         .ok_or_else(|| TdError::Decode("getDefaultMessageAutoDeleteTime returned no time".into()))
 }
 
+/// `autoDownloadSettingsPresets.medium`. An answer without it is an error
+/// rather than [`AutoDownload::default`] drawn as if the server had sent it:
+/// the rows would show a preset nobody chose, and the next write would send
+/// it back.
+fn parse_medium_preset(v: &Value) -> TdResult<AutoDownload> {
+    let medium = &v["medium"];
+    if !medium.is_object() {
+        return Err(TdError::Decode(
+            "getAutoDownloadSettingsPresets returned no medium preset".into(),
+        ));
+    }
+    Ok(AutoDownload::parse(medium))
+}
+
 /// `getBlockedMessageSenders`' largest page.
 const BLOCKED_PAGE: i64 = 100;
 
@@ -526,14 +559,19 @@ struct BlockedPage {
     /// Entries TDLib returned, recognised or not: the next offset counts
     /// them all.
     received: i64,
+    /// Entries [`BlockedSender::parse`] could not read, left out of
+    /// `senders`.
+    unreadable: usize,
     total_count: i64,
 }
 
 impl BlockedPage {
     fn parse(v: &Value) -> BlockedPage {
         let raw = v["senders"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let senders: Vec<BlockedSender> = raw.iter().filter_map(BlockedSender::parse).collect();
         BlockedPage {
-            senders: raw.iter().filter_map(BlockedSender::parse).collect(),
+            unreadable: raw.len() - senders.len(),
+            senders,
             received: raw.len() as i64,
             total_count: v["total_count"].as_i64().unwrap_or(0),
         }
@@ -581,6 +619,25 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_the_medium_preset_is_not_drawn_as_one() {
+        let answer = json!({
+            "@type": "autoDownloadSettingsPresets",
+            "low": {"@type": "autoDownloadSettings", "max_photo_file_size": 1},
+            "medium": {
+                "@type": "autoDownloadSettings",
+                "is_auto_download_enabled": true,
+                "max_photo_file_size": 2000,
+                "video_upload_bitrate": 42,
+            },
+        });
+        let medium = parse_medium_preset(&answer).expect("medium preset");
+        assert_eq!(medium.max_photo_size, 2000);
+        assert!(medium.to_json().is_some());
+        assert!(parse_medium_preset(&json!({"@type": "autoDownloadSettingsPresets"})).is_err());
+        assert!(parse_medium_preset(&json!({"medium": null})).is_err());
+    }
+
+    #[test]
     fn the_block_list_is_read_past_its_first_page() {
         let sender = |id: i64| json!({"@type": "messageSenderUser", "user_id": id});
         let first = BlockedPage::parse(&json!({
@@ -603,6 +660,25 @@ mod tests {
             "@type": "messageSenders", "total_count": 500, "senders": [],
         }));
         assert!(!empty.more_after(102));
+    }
+
+    /// An entry that cannot be read is counted, both towards the next offset
+    /// and as missing from the list, rather than vanishing.
+    #[test]
+    fn an_unreadable_blocked_sender_is_counted_not_dropped_silently() {
+        let page = BlockedPage::parse(&json!({
+            "@type": "messageSenders",
+            "total_count": 3,
+            "senders": [
+                {"@type": "messageSenderUser", "user_id": 4},
+                {"@type": "messageSenderUser"},
+                {"@type": "messageSenderSomethingNew", "id": 9},
+            ],
+        }));
+        assert_eq!(page.senders.len(), 1);
+        assert_eq!(page.unreadable, 2);
+        assert_eq!(page.received, 3);
+        assert!(!page.more_after(3));
     }
 
     #[test]

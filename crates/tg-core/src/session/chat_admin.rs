@@ -46,7 +46,7 @@ impl Session {
         message_auto_delete_time: i64,
     ) -> TdResult<CreatedChat> {
         if kind == NewChatKind::Channel && !members.is_empty() {
-            return Err(TdError::Decode(
+            return Err(TdError::InvalidArgument(
                 "a channel is created without members; invite them once it exists".into(),
             ));
         }

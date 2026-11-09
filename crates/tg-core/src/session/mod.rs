@@ -966,24 +966,38 @@ fn validate_order_info_request(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What [`Session::send_payment_form`] submits for an invoice, by name. Two
+/// of these are string identifiers and two are integers: passed in a row,
+/// a transposition between them compiled, and its failure would be a wrong
+/// charge rather than an error.
+#[derive(Debug, Clone, Copy)]
+pub struct PaymentSubmission<'a> {
+    /// `paymentForm.id` of the form the user reviewed.
+    pub payment_form_id: i64,
+    /// `validatedOrderInfo.order_info_id`; empty when the invoice asked for
+    /// no order information.
+    pub order_info_id: &'a str,
+    /// The chosen `shippingOption.id`; empty when nothing is shipped.
+    pub shipping_option_id: &'a str,
+    /// The provider's token for a card form; `None` for a Stars form.
+    pub credentials: Option<&'a payment::PaymentCredentials>,
+    /// The tip, in the currency's smallest units.
+    pub tip_amount: i64,
+}
+
 fn send_payment_form_request(
     chat_id: ChatId,
     message_id: MessageId,
-    payment_form_id: i64,
-    order_info_id: &str,
-    shipping_option_id: &str,
-    credentials: Option<&payment::PaymentCredentials>,
-    tip_amount: i64,
+    submission: &PaymentSubmission<'_>,
 ) -> Value {
     json!({
         "@type": "sendPaymentForm",
         "input_invoice": invoice_message(chat_id, message_id),
-        "payment_form_id": payment_form_id,
-        "order_info_id": order_info_id,
-        "shipping_option_id": shipping_option_id,
-        "credentials": credentials.map(payment::PaymentCredentials::to_json),
-        "tip_amount": tip_amount,
+        "payment_form_id": submission.payment_form_id,
+        "order_info_id": submission.order_info_id,
+        "shipping_option_id": submission.shipping_option_id,
+        "credentials": submission.credentials.map(payment::PaymentCredentials::to_json),
+        "tip_amount": submission.tip_amount,
     })
 }
 
@@ -1386,10 +1400,22 @@ mod tests {
             data: r#"{"type":"card","token":"provider-token"}"#.into(),
             allow_save: false,
         };
-        let request =
-            send_payment_form_request(12, 34, 56, "order", "shipping", Some(&credentials), 0);
+        let request = send_payment_form_request(
+            12,
+            34,
+            &PaymentSubmission {
+                payment_form_id: 56,
+                order_info_id: "order",
+                shipping_option_id: "shipping",
+                credentials: Some(&credentials),
+                tip_amount: 7,
+            },
+        );
         assert_eq!(request["@type"], "sendPaymentForm");
         assert_eq!(request["payment_form_id"], 56);
+        assert_eq!(request["order_info_id"], "order");
+        assert_eq!(request["shipping_option_id"], "shipping");
+        assert_eq!(request["tip_amount"], 7);
         assert_eq!(request["credentials"]["@type"], "inputCredentialsNew");
         assert_eq!(
             request["credentials"]["data"],

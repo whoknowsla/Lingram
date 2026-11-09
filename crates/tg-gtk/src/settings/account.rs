@@ -194,7 +194,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             if !reads.is_current(stamp) {
                 return;
             }
-            let (me, bio_text, username_text) = match read {
+            let tg_core::account::MyProfile {
+                user: me,
+                bio: bio_text,
+                username: username_text,
+            } = match read {
                 Ok(profile) => profile,
                 Err(error) => {
                     tracing::warn!(%error, "own profile read failed");

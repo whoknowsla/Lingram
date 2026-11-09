@@ -93,6 +93,12 @@ pub fn awaits_answer(is_outgoing: bool, answered: bool, state: &CallState) -> bo
 /// as the header — [`call_controls`] for a person, the group's video-chat
 /// entry ([`crate::group_call::entry`]) for a group or channel — so the menu,
 /// the keys and the header never disagree about a chat.
+///
+/// An offer says what the chat allows, not what may start now: it does not
+/// know about the call already running. It is acted on only through
+/// [`call_choices`] and [`call_shortcut`], which weigh that call; started
+/// straight from an offer, a second private call would begin during the
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallOffer {
     /// A one-to-one call with this person.
@@ -218,10 +224,10 @@ pub fn call_choices(offer: &CallOffer, running: Option<RunningCall>) -> CallChoi
             video: true,
             video_chat: false,
         },
-        CallOffer::VideoChat(_) => CallChoices {
-            video_chat: !matches!(
-                call_shortcut(CallMedia::Voice, Some(offer), running),
-                CallShortcut::Busy(_)
+        CallOffer::VideoChat(entry) => CallChoices {
+            video_chat: matches!(
+                video_chat_action(entry, running),
+                CallShortcut::VideoChat(_)
             ),
             ..CallChoices::default()
         },
@@ -244,38 +250,51 @@ pub fn call_shortcut(
     offer: Option<&CallOffer>,
     running: Option<RunningCall>,
 ) -> CallShortcut {
-    let wanted = match (offer, media) {
-        (None, _) => return CallShortcut::Refuse(CallRefusal::NoChat),
-        (Some(CallOffer::Unavailable(refusal)), _) => return CallShortcut::Refuse(*refusal),
+    match (offer, media) {
+        (None, _) => CallShortcut::Refuse(CallRefusal::NoChat),
+        (Some(CallOffer::Unavailable(refusal)), _) => CallShortcut::Refuse(*refusal),
+        // An offer `call_offer` never makes, refused with the reason it
+        // would have given rather than acted on as an entry with no control.
+        (Some(CallOffer::VideoChat(VideoChatEntry::None)), _) => {
+            CallShortcut::Refuse(CallRefusal::NoVideoChat)
+        }
         (Some(CallOffer::VideoChat(_)), CallMedia::Video) => {
-            return CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
+            CallShortcut::Refuse(CallRefusal::VideoChatHasNoCamera)
         }
-        (Some(CallOffer::Person { user_id }), media) => CallShortcut::Person {
-            user_id: *user_id,
-            video: media == CallMedia::Video,
+        (Some(CallOffer::Person { user_id }), media) => match running {
+            Some(running) => CallShortcut::Busy(running),
+            None => CallShortcut::Person {
+                user_id: *user_id,
+                video: media == CallMedia::Video,
+            },
         },
-        (Some(CallOffer::VideoChat(entry)), CallMedia::Voice) => {
-            CallShortcut::VideoChat(entry.clone())
-        }
-    };
-    let Some(running) = running else {
-        return wanted;
-    };
-    let starts_another = match &wanted {
-        CallShortcut::VideoChat(VideoChatEntry::Return { .. })
-        | CallShortcut::VideoChat(VideoChatEntry::Scheduled { .. }) => false,
-        CallShortcut::VideoChat(VideoChatEntry::Join { group_call_id, .. }) => {
+        (Some(CallOffer::VideoChat(entry)), CallMedia::Voice) => video_chat_action(entry, running),
+    }
+}
+
+/// What acting on a video chat's entry does, given the call already
+/// running: the one rule the Call submenu and the start-call keys share, so
+/// neither has to borrow the other's arguments to ask it.
+///
+/// Going back into the video chat already joined is not a second call, and
+/// neither is a scheduled one's entry, which starts it for its members or
+/// toggles a reminder without joining. Starting one, or joining any other,
+/// is.
+fn video_chat_action(entry: &VideoChatEntry, running: Option<RunningCall>) -> CallShortcut {
+    let starts_another = match entry {
+        VideoChatEntry::None => return CallShortcut::Refuse(CallRefusal::NoVideoChat),
+        VideoChatEntry::Return { .. } | VideoChatEntry::Scheduled { .. } => false,
+        VideoChatEntry::Join { group_call_id, .. } => {
             running
-                != (RunningCall::VideoChat {
+                != Some(RunningCall::VideoChat {
                     group_call_id: *group_call_id,
                 })
         }
-        _ => true,
+        VideoChatEntry::Start { .. } => true,
     };
-    if starts_another {
-        CallShortcut::Busy(running)
-    } else {
-        wanted
+    match running {
+        Some(running) if starts_another => CallShortcut::Busy(running),
+        _ => CallShortcut::VideoChat(entry.clone()),
     }
 }
 
@@ -320,10 +339,18 @@ pub struct RemoteMediaChange {
 /// can only be noticed by comparing that answer with what was *confirmed*
 /// before it. Comparing it with the request, which has already moved, finds
 /// nothing to say, and the user is never told the camera came on.
+///
+/// Whether a toggle is in flight is counted, not inferred from the two
+/// differing: two toggles before the first answer leave them equal again,
+/// and the first answer was then taken for a device push and moved the
+/// request back — so the next hotplug push turned the camera on that the
+/// user had just turned off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CameraState {
     requested: bool,
     confirmed: bool,
+    /// Toggles sent to the engine and not answered yet.
+    in_flight: u32,
 }
 
 impl CameraState {
@@ -331,6 +358,7 @@ impl CameraState {
         Self {
             requested: enabled,
             confirmed: enabled,
+            in_flight: 0,
         }
     }
 
@@ -342,6 +370,7 @@ impl CameraState {
     /// Flips the request and returns it. Nothing is confirmed yet.
     pub fn toggle(&mut self) -> bool {
         self.requested = !self.requested;
+        self.in_flight = self.in_flight.saturating_add(1);
         self.requested
     }
 
@@ -349,6 +378,7 @@ impl CameraState {
     /// nothing is transmitting, so there is nothing to wait for.
     pub fn settle(&mut self) {
         self.confirmed = self.requested;
+        self.in_flight = 0;
     }
 
     /// The engine's answer. Returns whether what the user was last told is
@@ -356,17 +386,19 @@ impl CameraState {
     /// carries the camera) stays quiet.
     ///
     /// With no toggle in flight the request follows the engine, so the next
-    /// toggle starts from what is really happening. With one in flight, an
-    /// answer that still shows the old state is a device push sent before
-    /// the toggle (the engine answers in order) and leaves the request alone:
-    /// otherwise the next push would quietly undo what the user asked for. An
-    /// engine that really kept the old state says so with `ControlFailed`
-    /// first, and [`CameraState::refused`] has already put the request back.
+    /// toggle starts from what is really happening. With one in flight, the
+    /// answer is to something sent before the latest request — a device push
+    /// or an earlier toggle (the engine answers in order) — and leaves the
+    /// request alone: otherwise the next push would quietly undo what the
+    /// user asked for. An engine that really kept the old state says so with
+    /// `ControlFailed` first, and [`CameraState::refused`] has already put
+    /// the request back.
     pub fn applied(&mut self, enabled: bool) -> bool {
         let changed = self.confirmed != enabled;
-        let in_flight = self.requested != self.confirmed;
         self.confirmed = enabled;
-        if !in_flight {
+        if self.in_flight > 0 {
+            self.in_flight -= 1;
+        } else {
             self.requested = enabled;
         }
         changed
@@ -377,6 +409,7 @@ impl CameraState {
     /// next toggle starts from what is really happening.
     pub fn refused(&mut self) {
         self.requested = self.confirmed;
+        self.in_flight = self.in_flight.saturating_sub(1);
     }
 }
 
@@ -643,6 +676,22 @@ mod tests {
         }
     }
 
+    /// An entry meaning "no control at all" was forwarded to the coordinator
+    /// as a video chat to act on, and the menu listed it.
+    #[test]
+    fn an_offer_of_no_video_chat_is_refused_and_not_listed() {
+        let nothing = CallOffer::VideoChat(VideoChatEntry::None);
+        for running in [None, Some(RunningCall::Private)] {
+            for media in [CallMedia::Voice, CallMedia::Video] {
+                assert_eq!(
+                    call_shortcut(media, Some(&nothing), running),
+                    CallShortcut::Refuse(CallRefusal::NoVideoChat)
+                );
+            }
+            assert!(!call_choices(&nothing, running).any());
+        }
+    }
+
     #[test]
     fn the_keys_start_what_the_menu_offers() {
         let person = CallOffer::Person { user_id: THEM };
@@ -803,6 +852,26 @@ mod tests {
         // The next description still asks for the camera.
         assert!(camera.requested());
         // The toggle's own answer is the change the user is told about.
+        assert!(camera.applied(true));
+        assert!(camera.requested());
+    }
+
+    /// On, then off again, before the engine answered either: the request
+    /// and the confirmed state agree again, so the first answer ("on") was
+    /// taken for a device push and moved the request to on — and the next
+    /// hotplug description turned the camera back on.
+    #[test]
+    fn a_second_toggle_before_the_first_answer_is_not_undone_by_it() {
+        let mut camera = CameraState::new(false);
+        assert!(camera.toggle());
+        assert!(!camera.toggle());
+        // The first toggle's answer is a real change, and is said…
+        assert!(camera.applied(true));
+        // …but the user's latest choice is still what the engine is asked.
+        assert!(!camera.requested());
+        assert!(camera.applied(false));
+        assert!(!camera.requested());
+        // Settled: the request follows the engine again.
         assert!(camera.applied(true));
         assert!(camera.requested());
     }

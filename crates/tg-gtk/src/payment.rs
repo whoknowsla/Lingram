@@ -9,9 +9,10 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::gio;
 use tg_core::payment::{
-    self, Address, CardInput, Invoice, OrderInfo, PaymentCredentials, PaymentForm, PaymentFormKind,
-    PaymentProvider, RegularPaymentForm, ShippingOption, TokenizedCard, ValidatedOrderInfo,
+    self, Address, CardInput, Invoice, OrderInfo, PaymentForm, PaymentFormKind, PaymentProvider,
+    RegularPaymentForm, ShippingOption, TokenizedCard, ValidatedOrderInfo,
 };
+use tg_core::session::PaymentSubmission;
 use tg_core::types::{ChatId, MessageId};
 use tg_core::Session;
 use tg_i18n::t;
@@ -97,7 +98,18 @@ async fn stars_checkout(
     if dialog.choose_future(Some(&ctx.window)).await != "pay" {
         return Ok(());
     }
-    submit(ctx, form.id, "", "", None, 0).await
+    // A Stars form: no order information, nothing shipped, no credentials.
+    submit(
+        ctx,
+        PaymentSubmission {
+            payment_form_id: form.id,
+            order_info_id: "",
+            shipping_option_id: "",
+            credentials: None,
+            tip_amount: 0,
+        },
+    )
+    .await
 }
 
 async fn regular_checkout(
@@ -168,11 +180,13 @@ async fn regular_checkout(
     }
     submit(
         ctx,
-        form.id,
-        &order_info_id,
-        &shipping_id,
-        Some(&tokenized.credentials),
-        0,
+        PaymentSubmission {
+            payment_form_id: form.id,
+            order_info_id: &order_info_id,
+            shipping_option_id: &shipping_id,
+            credentials: Some(&tokenized.credentials),
+            tip_amount: 0,
+        },
     )
     .await
 }
@@ -887,27 +901,12 @@ fn user_name(ctx: &Rc<Ctx>, user_id: i64) -> Option<String> {
         .filter(|name| !name.trim().is_empty())
 }
 
-async fn submit(
-    ctx: &Rc<Ctx>,
-    form_id: i64,
-    order_info_id: &str,
-    shipping_option_id: &str,
-    credentials: Option<&PaymentCredentials>,
-    tip_amount: i64,
-) -> Result<(), String> {
+async fn submit(ctx: &Rc<Ctx>, submission: PaymentSubmission<'_>) -> Result<(), String> {
     ctx.announcer
         .announce(Class::Info, &t!("payment-submitting"));
     let result = ctx
         .session
-        .send_payment_form(
-            ctx.chat_id,
-            ctx.message_id,
-            form_id,
-            order_info_id,
-            shipping_option_id,
-            credentials,
-            tip_amount,
-        )
+        .send_payment_form(ctx.chat_id, ctx.message_id, &submission)
         .await
         .map_err(|error| t!("payment-failed", error = error.to_string()))?;
     if result.success {

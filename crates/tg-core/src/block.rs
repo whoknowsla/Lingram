@@ -35,6 +35,11 @@ use crate::types::{BlockList, ChatKind, UserId};
 /// Messages cannot yet be told apart from another person's chat, and a block
 /// sent for one's own account is worse than an entry that appears a moment
 /// later.
+///
+/// A peer id of `0` is refused too. It is not a state that settles: TDLib
+/// always names the user of a private or secret chat, so a 0 there is an
+/// answer `ChatKind::parse` could not read, and blocking it would send
+/// `messageSenderUser { user_id: 0 }` — nobody the user chose.
 pub fn can_block(kind: &ChatKind, my_id: UserId) -> bool {
     let user_id = match kind {
         ChatKind::Private { user_id } | ChatKind::Secret { user_id, .. } => *user_id,
@@ -46,8 +51,14 @@ pub fn can_block(kind: &ChatKind, my_id: UserId) -> bool {
 /// Whether the peer's block list stops messages and calls. A stories-only
 /// block leaves the conversation alone, which is why this is not a boolean
 /// on the wire.
+///
+/// Every list is named, so a new one cannot answer "messages flow" by
+/// default: whether it stops them has to be decided where it is added.
 pub fn blocks_messaging(list: Option<BlockList>) -> bool {
-    list == Some(BlockList::Main)
+    match list {
+        Some(BlockList::Main) => true,
+        Some(BlockList::Stories) | None => false,
+    }
 }
 
 #[cfg(test)]

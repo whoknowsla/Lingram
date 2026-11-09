@@ -12,7 +12,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::types::{parse_int64, UserId};
+use crate::types::{parse_int64, User, UserId};
 use tg_i18n::t;
 
 /// The three notification scopes TDLib exposes.
@@ -94,24 +94,24 @@ impl ScopeSettings {
 
     /// Rebuilds the full TDLib object from the last response plus this
     /// client's edits.
-    pub fn to_json(&self) -> Value {
-        let mut object = match &self.raw {
-            Value::Object(_) => self.raw.clone(),
-            _ => serde_json::json!({
-                "sound_id": 0,
-                "use_default_mute_stories": true,
-                "mute_stories": false,
-                "story_sound_id": 0,
-                "show_story_poster": true,
-            }),
+    ///
+    /// `None` when there is no response to build on. TDLib replaces the
+    /// whole object, and the fields this client does not model — the
+    /// notification sound, the story settings — have no value it could
+    /// honestly make up: whatever it wrote would reset a choice made on
+    /// another device. So nothing is written until the object has been read.
+    pub fn to_json(&self) -> Option<Value> {
+        let Value::Object(_) = &self.raw else {
+            return None;
         };
+        let mut object = self.raw.clone();
         object["@type"] = Value::from("scopeNotificationSettings");
         object["mute_for"] = Value::from(self.mute_for);
         object["show_preview"] = Value::from(self.show_preview);
         object["disable_pinned_message_notifications"] =
             Value::from(self.disable_pinned_message_notifications);
         object["disable_mention_notifications"] = Value::from(self.disable_mention_notifications);
-        object
+        Some(object)
     }
 }
 
@@ -320,11 +320,12 @@ fn gained(now: &[UserId], loaded: &[UserId]) -> bool {
 /// One position in [`PrivacyRules`]' rule order.
 #[derive(Debug, Clone, PartialEq)]
 enum RuleSlot {
-    /// Where the server's always-allow list stood.
-    AllowUsers,
-    /// Where the server's never-allow list stood.
-    RestrictUsers,
-    /// Where the server's `AllowContacts` stood.
+    /// Where one of the server's always-allow rules stood, and who it named.
+    AllowUsers(Vec<UserId>),
+    /// Where one of the server's never-allow rules stood, and who it named.
+    RestrictUsers(Vec<UserId>),
+    /// Where the server's first `AllowContacts` stood. A later one never
+    /// matches anybody the first did not, so it has no place of its own.
     Contacts,
     /// A rule kind this client does not model, exactly as it arrived.
     Carried(Value),
@@ -355,18 +356,24 @@ impl PrivacyRules {
             };
             match rule["@type"].as_str().unwrap_or("") {
                 "userPrivacySettingRuleAllowUsers" => {
-                    rules.allowed_users.extend(ids("user_ids"));
-                    rules.place(RuleSlot::AllowUsers);
+                    let ids = ids("user_ids");
+                    rules.allowed_users.extend(&ids);
+                    rules.layout.push(RuleSlot::AllowUsers(ids));
                 }
                 "userPrivacySettingRuleRestrictUsers" => {
-                    rules.restricted_users.extend(ids("user_ids"));
-                    rules.place(RuleSlot::RestrictUsers);
+                    let ids = ids("user_ids");
+                    rules.restricted_users.extend(&ids);
+                    rules.layout.push(RuleSlot::RestrictUsers(ids));
                 }
                 "userPrivacySettingRuleAllowAll" => catch_all = Some(PrivacyRule::Everybody),
                 "userPrivacySettingRuleRestrictAll" => catch_all = Some(PrivacyRule::Nobody),
                 // Decides for contacts only; the rules after it still
                 // decide for everyone else.
-                "userPrivacySettingRuleAllowContacts" => rules.place(RuleSlot::Contacts),
+                "userPrivacySettingRuleAllowContacts" => {
+                    if !rules.layout.contains(&RuleSlot::Contacts) {
+                        rules.layout.push(RuleSlot::Contacts);
+                    }
+                }
                 // A rule kind with no control here. It still has to be
                 // written back, so it is kept exactly as it arrived.
                 _ if rule.is_object() => rules.layout.push(RuleSlot::Carried(rule.clone())),
@@ -386,15 +393,23 @@ impl PrivacyRules {
         rules
     }
 
-    /// Whether the always-allow list goes first rather than in its place.
+    /// Whether the always-allow list goes first, whole, rather than in its
+    /// places.
     fn allow_first(&self) -> bool {
-        !self.layout.contains(&RuleSlot::AllowUsers)
+        !self
+            .layout
+            .iter()
+            .any(|slot| matches!(slot, RuleSlot::AllowUsers(_)))
             || gained(&self.allowed_users, &self.loaded_allowed)
     }
 
-    /// Whether the never-allow list goes first rather than in its place.
+    /// Whether the never-allow list goes first, whole, rather than in its
+    /// places.
     fn restrict_first(&self) -> bool {
-        !self.layout.contains(&RuleSlot::RestrictUsers)
+        !self
+            .layout
+            .iter()
+            .any(|slot| matches!(slot, RuleSlot::RestrictUsers(_)))
             || gained(&self.restricted_users, &self.loaded_restricted)
     }
 
@@ -414,22 +429,19 @@ impl PrivacyRules {
         }
     }
 
-    /// Records where a modelled list stood. A list split over two rules is
-    /// written back as one, at the first one's place.
-    fn place(&mut self, slot: RuleSlot) {
-        if !self.layout.contains(&slot) {
-            self.layout.push(slot);
-        }
-    }
-
     /// Rebuilds the whole rule vector in the server's order: every rule
     /// before the catch-all where it stood — this client's two lists in
     /// their own places — then the broad answer, then whatever followed it.
     ///
+    /// A list split over several rules keeps every one of them, each naming
+    /// the people it named who are still on the list. Merged into the first
+    /// one's place, `[AllowUsers{7}, RestrictChatMembers{X}, AllowUsers{8}]`
+    /// let an 8 who is in X in, after an edit that never mentioned them.
+    ///
     /// A list the server did not have, or one the user has added someone
-    /// to, goes first. That is where Telegram's own clients write it, and it
-    /// is what the user just asked for: "always" or "never" for that person,
-    /// whatever any broader rule says.
+    /// to, goes first, whole. That is where Telegram's own clients write it,
+    /// and it is what the user just asked for: "always" or "never" for that
+    /// person, whatever any broader rule says.
     pub fn to_json(&self) -> Value {
         let allow = (!self.allowed_users.is_empty()).then(|| {
             serde_json::json!({
@@ -452,11 +464,30 @@ impl PrivacyRules {
             list.extend(restrict.clone());
         }
         let contacts_rule = || serde_json::json!({"@type": "userPrivacySettingRuleAllowContacts"});
+        // One rule of a list left in its places: who it named, less anyone
+        // since taken off the list. Nobody is left: no rule.
+        let in_place = |kind: &str, named: &[UserId], members: &[UserId]| {
+            let still: HashSet<UserId> = members.iter().copied().collect();
+            let user_ids: Vec<UserId> = named
+                .iter()
+                .copied()
+                .filter(|id| still.contains(id))
+                .collect();
+            (!user_ids.is_empty()).then(|| serde_json::json!({"@type": kind, "user_ids": user_ids}))
+        };
         for slot in &self.layout {
             match slot {
-                RuleSlot::AllowUsers if !allow_first => list.extend(allow.clone()),
-                RuleSlot::RestrictUsers if !restrict_first => list.extend(restrict.clone()),
-                RuleSlot::AllowUsers | RuleSlot::RestrictUsers => {}
+                RuleSlot::AllowUsers(named) if !allow_first => list.extend(in_place(
+                    "userPrivacySettingRuleAllowUsers",
+                    named,
+                    &self.allowed_users,
+                )),
+                RuleSlot::RestrictUsers(named) if !restrict_first => list.extend(in_place(
+                    "userPrivacySettingRuleRestrictUsers",
+                    named,
+                    &self.restricted_users,
+                )),
+                RuleSlot::AllowUsers(_) | RuleSlot::RestrictUsers(_) => {}
                 RuleSlot::Contacts => {
                     if self.keeps_contacts_slot() {
                         list.push(contacts_rule());
@@ -501,13 +532,31 @@ impl PrivacyRules {
     }
 }
 
+/// This account's own profile, as Settings > Account edits it
+/// (`Session::get_my_profile`). Named fields because the bio and the username
+/// are both strings: swapped in a tuple, the one would be written into the
+/// other's field and it would still compile.
+#[derive(Debug, Clone)]
+pub struct MyProfile {
+    pub user: User,
+    /// `userFullInfo.bio.text`.
+    pub bio: String,
+    /// `usernames.editable_username` — the one name this account changes.
+    pub username: String,
+}
+
 /// Two-step verification state (`getPasswordState`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PasswordState {
     pub has_password: bool,
     pub hint: String,
     pub has_recovery_email: bool,
-    pub recovery_email_pattern: String,
+    /// The masked address set up for *signing in* by email
+    /// (`login_email_address_pattern`) — not the recovery address.
+    /// `passwordState` never names the recovery address: it says only
+    /// whether one is set, and `recovery_email_address_code_info` describes
+    /// one still waiting for its confirmation code.
+    pub login_email_pattern: String,
 }
 
 impl PasswordState {
@@ -516,7 +565,7 @@ impl PasswordState {
             has_password: v["has_password"].as_bool().unwrap_or(false),
             hint: v["password_hint"].as_str().unwrap_or("").to_owned(),
             has_recovery_email: v["has_recovery_email_address"].as_bool().unwrap_or(false),
-            recovery_email_pattern: v["login_email_address_pattern"]
+            login_email_pattern: v["login_email_address_pattern"]
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
@@ -802,15 +851,15 @@ impl AutoDownload {
         }
     }
 
-    pub fn to_json(&self) -> Value {
-        let mut object = match &self.raw {
-            Value::Object(_) => self.raw.clone(),
-            _ => serde_json::json!({
-                "video_upload_bitrate": 0,
-                "preload_stories": false,
-                "use_less_data_for_calls": false,
-            }),
+    /// The full `autoDownloadSettings` to write: the preset read back plus
+    /// this client's edits. `None` without one, for the reason
+    /// [`ScopeSettings::to_json`] gives — the upload bitrate, story preload
+    /// and call data-saving have no value to make up.
+    pub fn to_json(&self) -> Option<Value> {
+        let Value::Object(_) = &self.raw else {
+            return None;
         };
+        let mut object = self.raw.clone();
         object["@type"] = Value::from("autoDownloadSettings");
         object["is_auto_download_enabled"] = Value::from(self.enabled);
         object["max_photo_file_size"] = Value::from(self.max_photo_size);
@@ -818,7 +867,7 @@ impl AutoDownload {
         object["max_other_file_size"] = Value::from(self.max_other_size);
         object["preload_large_videos"] = Value::from(self.preload_large_videos);
         object["preload_next_audio"] = Value::from(self.preload_next_audio);
-        object
+        Some(object)
     }
 }
 
@@ -939,9 +988,11 @@ impl ActiveSessions {
                 .as_array()
                 .map(|list| list.iter().map(ActiveSession::parse).collect())
                 .unwrap_or_default(),
+            // `setInactiveSessionTtl` accepts the same 1–366: a value outside
+            // it is not an answer one touch could write back.
             inactive_session_ttl_days: v["inactive_session_ttl_days"]
                 .as_i64()
-                .filter(|days| *days > 0),
+                .filter(|days| (1..=366).contains(days)),
         }
     }
 }
@@ -1019,7 +1070,9 @@ impl NetworkStats {
     }
 }
 
-/// A blocked sender, resolved to a name by the caller.
+/// A blocked sender, resolved to a name by the caller. Exactly one of the two
+/// identifiers is non-zero: [`BlockedSender::to_json`] reads a zero `user_id`
+/// as "this is a chat".
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockedSender {
     pub user_id: UserId,
@@ -1027,15 +1080,20 @@ pub struct BlockedSender {
 }
 
 impl BlockedSender {
+    /// `None` for a sender kind this client does not know, and for one whose
+    /// identifier is missing. A user read as `user_id: 0` used to be written
+    /// back as `messageSenderChat { chat_id: 0 }`: an unblock aimed at nobody
+    /// the user chose.
     pub fn parse(v: &Value) -> Option<BlockedSender> {
+        let id = |key: &str| v[key].as_i64().filter(|id| *id != 0);
         match v["@type"].as_str()? {
             "messageSenderUser" => Some(BlockedSender {
-                user_id: v["user_id"].as_i64().unwrap_or(0),
+                user_id: id("user_id")?,
                 chat_id: 0,
             }),
             "messageSenderChat" => Some(BlockedSender {
                 user_id: 0,
-                chat_id: v["chat_id"].as_i64().unwrap_or(0),
+                chat_id: id("chat_id")?,
             }),
             _ => None,
         }
@@ -1088,7 +1146,7 @@ mod tests {
         let mut settings = ScopeSettings::parse(&response);
         settings.show_preview = false;
         settings.mute_for = 3600;
-        let written = settings.to_json();
+        let written = settings.to_json().expect("read back");
         // Edited fields changed…
         assert_eq!(written["show_preview"], serde_json::json!(false));
         assert_eq!(written["mute_for"], serde_json::json!(3600));
@@ -1274,6 +1332,75 @@ mod tests {
                 "userPrivacySettingRuleRestrictUsers",
                 "userPrivacySettingRuleAllowAll",
             ]
+        );
+    }
+
+    /// A list split over two rules was written back as one, at the first
+    /// one's place. For the allow list that moved people *ahead* of the rules
+    /// between: an 8 restricted as a member of X was let in by an edit that
+    /// only changed the broad answer.
+    #[test]
+    fn a_list_split_over_two_rules_keeps_both_places() {
+        let response = serde_json::json!({
+            "rules": [
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [7]},
+                {"@type": "userPrivacySettingRuleRestrictChatMembers", "chat_ids": [-100]},
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [8]},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [1]},
+                {"@type": "userPrivacySettingRuleAllowChatMembers", "chat_ids": [-300]},
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [2]},
+                {"@type": "userPrivacySettingRuleRestrictAll"},
+            ]
+        });
+        let mut rules = PrivacyRules::parse(&response);
+        assert_eq!(rules.allowed_users, vec![7, 8]);
+        assert_eq!(rules.restricted_users, vec![1, 2]);
+        assert_eq!(rules.to_json()["rules"], response["rules"]);
+
+        rules.base = PrivacyRule::Everybody;
+        let written = rules.to_json();
+        assert_eq!(
+            rule_types(&written),
+            vec![
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowChatMembers",
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
+        assert_eq!(written["rules"][2]["user_ids"], serde_json::json!([8]));
+
+        // Someone taken off leaves their own rule; a rule left naming nobody
+        // goes, and the others stay where they were.
+        rules.allowed_users.retain(|id| *id != 7);
+        rules.restricted_users.retain(|id| *id != 2);
+        let written = rules.to_json();
+        assert_eq!(
+            rule_types(&written),
+            vec![
+                "userPrivacySettingRuleRestrictChatMembers",
+                "userPrivacySettingRuleAllowUsers",
+                "userPrivacySettingRuleRestrictUsers",
+                "userPrivacySettingRuleAllowChatMembers",
+                "userPrivacySettingRuleAllowAll",
+            ]
+        );
+        assert_eq!(written["rules"][1]["user_ids"], serde_json::json!([8]));
+        assert_eq!(written["rules"][2]["user_ids"], serde_json::json!([1]));
+
+        // Someone added: that list goes first, whole, as it always has.
+        rules.allowed_users.push(9);
+        let written = rules.to_json();
+        assert_eq!(written["rules"][0]["user_ids"], serde_json::json!([8, 9]));
+        assert_eq!(
+            rule_types(&written)
+                .iter()
+                .filter(|kind| **kind == "userPrivacySettingRuleAllowUsers")
+                .count(),
+            1
         );
     }
 
@@ -1463,13 +1590,25 @@ mod tests {
         });
         let mut settings = AutoDownload::parse(&response);
         settings.enabled = false;
-        let written = settings.to_json();
+        let written = settings.to_json().expect("read back");
         assert_eq!(
             written["is_auto_download_enabled"],
             serde_json::json!(false)
         );
         assert_eq!(written["video_upload_bitrate"], serde_json::json!(42));
         assert_eq!(written["use_less_data_for_calls"], serde_json::json!(true));
+    }
+
+    /// TDLib replaces the whole object. Without one read back there is
+    /// nothing to keep the unmodelled fields from, and the old fallback wrote
+    /// "no sound, stories unmuted, full call data" over choices made on
+    /// another device.
+    #[test]
+    fn nothing_is_written_over_an_object_never_read() {
+        assert_eq!(ScopeSettings::default().to_json(), None);
+        assert_eq!(ScopeSettings::parse(&Value::Null).to_json(), None);
+        assert_eq!(AutoDownload::default().to_json(), None);
+        assert_eq!(AutoDownload::parse(&Value::Null).to_json(), None);
     }
 
     #[test]
@@ -1490,9 +1629,24 @@ mod tests {
             has_password: true,
             hint: "pet".into(),
             has_recovery_email: false,
-            recovery_email_pattern: String::new(),
+            login_email_pattern: String::new(),
         };
         assert_eq!(on.describe(), "On, hint “pet”, no recovery email");
+    }
+
+    /// The only address pattern `passwordState` carries is the sign-in one;
+    /// it was read into a field named for the recovery address.
+    #[test]
+    fn the_email_pattern_read_is_the_sign_in_address() {
+        let state = PasswordState::parse(&serde_json::json!({
+            "@type": "passwordState",
+            "has_password": true,
+            "has_recovery_email_address": true,
+            "recovery_email_address_code_info": null,
+            "login_email_address_pattern": "a***@example.com",
+        }));
+        assert!(state.has_recovery_email);
+        assert_eq!(state.login_email_pattern, "a***@example.com");
     }
 
     #[test]
@@ -1555,6 +1709,31 @@ mod tests {
         // An answer without the limit draws none, not a default.
         let bare = ActiveSessions::parse(&serde_json::json!({"sessions": []}));
         assert_eq!(bare.inactive_session_ttl_days, None);
+        // Nor does one outside the 1–366 days TDLib documents and accepts.
+        let ttl = |days: i64| {
+            ActiveSessions::parse(&serde_json::json!({"inactive_session_ttl_days": days}))
+                .inactive_session_ttl_days
+        };
+        assert_eq!((ttl(1), ttl(366)), (Some(1), Some(366)));
+        assert_eq!((ttl(0), ttl(367), ttl(-7)), (None, None, None));
+    }
+
+    #[test]
+    fn a_blocked_sender_without_its_identifier_is_not_read_as_another_one() {
+        let user = serde_json::json!({"@type": "messageSenderUser", "user_id": 5});
+        assert_eq!(BlockedSender::parse(&user).map(|s| s.to_json()), Some(user));
+        let chat =
+            serde_json::json!({"@type": "messageSenderChat", "chat_id": -1_000_000_000_007_i64});
+        assert_eq!(BlockedSender::parse(&chat).map(|s| s.to_json()), Some(chat));
+        // Written back, either of these was `messageSenderChat { chat_id: 0 }`.
+        for unreadable in [
+            serde_json::json!({"@type": "messageSenderUser"}),
+            serde_json::json!({"@type": "messageSenderUser", "user_id": 0}),
+            serde_json::json!({"@type": "messageSenderChat", "chat_id": "x"}),
+            serde_json::json!({"@type": "messageSenderNobody", "user_id": 5}),
+        ] {
+            assert_eq!(BlockedSender::parse(&unreadable), None, "{unreadable}");
+        }
     }
 
     #[test]
@@ -1587,7 +1766,7 @@ mod tests {
             has_password: true,
             hint: "kedi".to_owned(),
             has_recovery_email: true,
-            recovery_email_pattern: String::new(),
+            login_email_pattern: String::new(),
         };
         let proxy = ProxyEntry {
             id: 1,

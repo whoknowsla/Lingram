@@ -54,6 +54,14 @@ impl Session {
                 "group_call_id": group_call_id,
             }))
             .await?;
+        // `GroupCall::parse` defaults every field, so anything else would
+        // come back as group call 0, inactive — a call to act on that the
+        // server never described.
+        if response["@type"] != "groupCall" {
+            return Err(TdError::Decode(
+                "getGroupCall returned no group call".into(),
+            ));
+        }
         Ok(GroupCall::parse(&response))
     }
 
@@ -260,6 +268,13 @@ impl Session {
             .map(drop)
     }
 
+    /// Hangs up, or declines, a private call. `duration` is in seconds; a
+    /// negative one is sent as 0, never into the server's call log.
+    ///
+    /// `connection_id` is 0, as Unigram sends it (`VoipCall.cs:360`,
+    /// `new DiscardCall(Id, false, string.Empty, Duration, IsVideo, 0)`):
+    /// NTgCalls does not say which relay connection a call used. The invite
+    /// link is empty because no call here is upgraded to a group call.
     pub async fn discard_call(
         &self,
         call_id: CallId,
@@ -273,7 +288,7 @@ impl Session {
                 "call_id": call_id,
                 "is_disconnected": disconnected,
                 "invite_link": "",
-                "duration": duration,
+                "duration": duration.max(0),
                 "is_video": is_video,
                 "connection_id": 0,
             }))
