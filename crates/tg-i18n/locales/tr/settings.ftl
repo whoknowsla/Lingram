@@ -22,7 +22,7 @@ settings-device-system-default = Sistem varsayılanı
 settings-user-fallback-name = Kullanıcı { $id }
 settings-chat-fallback-name = Sohbet { $id }
 # Hatırlanan ama şu anda takılı olmayan bir cihaz: mikrofon, hoparlör, kamera.
-settings-device-not-connected = { $device } — bağlı değil
+settings-device-not-connected = { $device }, bağlı değil
 # Telegram'dan okunamayan bir değerin ya da listenin altındaki satır;
 # $error TDLib'in bildirdiği nedendir.
 settings-read-failed = Okunamadı: { $error }
@@ -58,10 +58,10 @@ settings-account-log-out-body = Yeniden giriş yaparken giriş kodu tekrar isten
 settings-notifications-title = Bildirimler ve sesler
 settings-notifications-subtitle = Sohbet türüne göre bildirimler, gönderme ve alma sesleri
 # $scope bir sohbet türüdür: "Özel sohbetler", "Gruplar", "Kanallar".
-settings-notifications-enabled = { $scope } — bildirimler
-settings-notifications-preview = { $scope } — mesaj önizlemesi
+settings-notifications-enabled = { $scope }, bildirimler
+settings-notifications-preview = { $scope }, mesaj önizlemesi
 settings-notifications-preview-subtitle = Kimin yazdığını ve ne yazdığını göster
-settings-notifications-pinned = { $scope } — sabitlenmiş mesajlar
+settings-notifications-pinned = { $scope }, sabitlenmiş mesajlar
 settings-notifications-updated = Bildirimler güncellendi
 settings-notifications-sound-cues = Uyarı sesleri
 settings-notifications-sound-cues-subtitle = Bir mesaj gönderildiğinde ya da alındığında ses çal
@@ -73,9 +73,9 @@ settings-privacy-subtitle = Sizi kimlerin görebileceği, istisnalar, iki adıml
 settings-privacy-who = Bunu kimler görebilir
 settings-privacy-updated = Gizlilik güncellendi
 # $setting kuralın konusudur: "Profil fotoğrafı", "Telefon numarası".
-settings-privacy-always-allow-row = { $setting } — her zaman izin ver
+settings-privacy-always-allow-row = { $setting }, her zaman izin ver
 settings-privacy-always-allow-subtitle = Yukarıdaki seçim ne olursa olsun bunu görebilecek kişiler
-settings-privacy-never-allow-row = { $setting } — hiçbir zaman izin verme
+settings-privacy-never-allow-row = { $setting }, hiçbir zaman izin verme
 settings-privacy-never-allow-subtitle = Bunu hiçbir zaman göremeyecek kişiler
 settings-privacy-choose = Seç…
 settings-privacy-setting-unreadable = Bu ayar okunamadı, bu yüzden istisnalar olduğu gibi bırakıldı
@@ -301,7 +301,7 @@ settings-accessibility-mark-read-subtitle = Kapalıyken mesajlar siz bir şey g�
 
 settings-about-title = Hakkında
 # $version Lingram'ın sürüm numarasıdır.
-settings-about-version = sürüm { $version } — Linux için klavye öncelikli Telegram
+settings-about-version = sürüm { $version }, Linux için klavye öncelikli Telegram
 settings-about-settings-file = Ayarlar dosyası
 settings-about-settings-file-none = Yok: bu tercihler kaydedilmiyor, yalnızca Lingram kapanana kadar geçerli
 

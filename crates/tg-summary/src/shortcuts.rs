@@ -765,6 +765,32 @@ mod tests {
         assert!(recording_status(&changed).contains("Alt V sends it"));
     }
 
+    /// A failed message's footer follows the time in its narration, joined
+    /// by a comma: it names the retry key the user has, or, with none, where
+    /// the retry is instead.
+    #[test]
+    fn the_failed_send_footer_names_the_retry_key() {
+        let defaults = Keymap::default();
+        let mut overrides = Overrides::default();
+        overrides.assign(Command::SaveFile, chord("F5"));
+        let without = Keymap::new(&overrides);
+        assert_eq!(failed_send_footer(&defaults), "not sent, press F5 to retry");
+        assert_eq!(
+            failed_send_footer(&without),
+            "not sent, retry it from the message menu"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                failed_send_footer(&defaults),
+                "gönderilmedi, yeniden denemek için F5 kısayoluna basın"
+            );
+            assert_eq!(
+                failed_send_footer(&without),
+                "gönderilmedi, mesaj menüsünden yeniden gönderebilirsiniz"
+            );
+        });
+    }
+
     /// The English sentences, whole: every word, space and stop as they were
     /// before the wording moved into the catalog.
     #[test]
@@ -793,12 +819,12 @@ mod tests {
         assert_eq!(
             history_key_description(&defaults),
             "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
-             channel post's comments, Space selects — or plays and pauses a voice message; \
-             Shift with Left or Right changes the playback speed, Delete deletes, Control C \
-             copies, Control S saves media, Control R records a voice message, F5 retries a \
-             failed send, Control Enter opens selectable message text, Enter opens media, a \
-             poll, comments, or the quoted message, Control End jumps to the newest. The Menu \
-             key or Shift F10 opens all actions for the focused message."
+             channel post's comments, Space selects a message or plays and pauses a voice \
+             message, Shift with Left or Right changes the playback speed, Delete deletes, \
+             Control C copies, Control S saves media, Control R records a voice message, F5 \
+             retries a failed send, Control Enter opens selectable message text, Enter opens \
+             media, a poll, comments, or the quoted message, Control End jumps to the newest. \
+             The Menu key or Shift F10 opens all actions for the focused message."
         );
         assert_eq!(
             emoji_button_description(&defaults),

@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(options.last(), Some(&preference));
         assert_eq!(
             labels,
-            ["System default", "Webcam", "Studio camera — not connected"]
+            ["System default", "Webcam", "Studio camera, not connected"]
         );
     }
 

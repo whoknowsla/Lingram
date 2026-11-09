@@ -169,7 +169,7 @@ chat-view-replying-to = Replying to { $name }
 chat-view-replying-to-preview = Replying to { $name }: { $preview }
 # The message box's name while a reply is written; $header is the line above
 # the box ("Replying to Ali: hello").
-chat-view-composer-replying = { $header } — edit text
+chat-view-composer-replying = { $header }, edit text
 # The line above the message box while a message is edited.
 chat-view-editing = Editing message
 # The message box's name while a message is edited.
@@ -197,8 +197,8 @@ chat-view-voice-playing-message = Playing voice message. { $speed }
 chat-view-voice-playing-length = Playing voice message, { $length }. { $speed }
 chat-view-voice-none-playing = No voice message is playing
 # The speed could not go further; $speed is the speed it stays at.
-chat-view-voice-fastest = { $speed } — the fastest
-chat-view-voice-slowest = { $speed } — the slowest
+chat-view-voice-fastest = { $speed }, the fastest
+chat-view-voice-slowest = { $speed }, the slowest
 chat-view-voice-not-allowed = Voice messages are not allowed in this chat
 # $length is how long the recording is ("0:12").
 chat-view-voice-sending = Sending voice message, { $length }

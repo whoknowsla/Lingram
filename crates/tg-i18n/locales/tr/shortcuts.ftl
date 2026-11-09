@@ -198,7 +198,7 @@ shortcuts-history-reply = { $chord } yanıtlar
 shortcuts-history-edit = { $chord } düzenler
 shortcuts-history-forward = { $chord } iletir
 shortcuts-history-open-comments = { $chord } kanal gönderisinin yorumlarını açar
-shortcuts-history-space = Boşluk seçer — sesli mesajda ise oynatır ve duraklatır; Shift ile Sol veya Sağ ok oynatma hızını değiştirir
+shortcuts-history-space = Boşluk mesajı seçer, sesli mesajı ise oynatır ve duraklatır, Shift ile Sol veya Sağ ok oynatma hızını değiştirir
 shortcuts-history-delete = { $chord } siler
 shortcuts-history-copy-text = { $chord } kopyalar
 shortcuts-history-save-file = { $chord } medyayı kaydeder
@@ -224,8 +224,8 @@ shortcuts-comments-hint = Menü tuşu veya Shift F10, Yorumları aç komutunu li
 shortcuts-comments-hint-key = Bu gönderinin yorumlarını açmak için { $chord } kısayoluna basın. Menü tuşu veya Shift F10 da Yorumları aç komutunu listeler.
 # Gönderilemeyen bir mesajın açıklamasının sonu; saati izlediği için küçük
 # harfle başlar.
-shortcuts-failed-send = gönderilmedi — mesaj menüsünden yeniden gönderebilirsiniz
-shortcuts-failed-send-key = gönderilmedi — yeniden denemek için { $chord } kısayoluna basın
+shortcuts-failed-send = gönderilmedi, mesaj menüsünden yeniden gönderebilirsiniz
+shortcuts-failed-send-key = gönderilmedi, yeniden denemek için { $chord } kısayoluna basın
 # Esc bir aramanın penceresinden ana pencereye dönerken söylenir.
 shortcuts-call-still-running = Lingram. Arama kendi penceresinde sürüyor; Alt Tab ile aramaya dönebilirsiniz
 shortcuts-call-still-running-key = Lingram. Arama kendi penceresinde sürüyor; Alt Tab veya { $chord } ile aramaya dönebilirsiniz

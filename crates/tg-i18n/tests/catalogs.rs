@@ -257,6 +257,141 @@ fn collect_expression_variants<'a>(
     }
 }
 
+/// The en dash and the em dash. Speech-dispatcher, which Orca speaks
+/// through, says both out loud by name ("em dash", Turkish "uzuntire") from
+/// Orca's "most" punctuation level up, so a sentence that joins its parts
+/// with one is read with a word in the middle. A comma or a full stop does
+/// the same job and is said only at "all".
+const SPOKEN_DASHES: [char; 2] = ['\u{2013}', '\u{2014}'];
+
+/// The messages and terms in `source` with any of `chars` in their value or
+/// an attribute: in the text itself, in a string literal (escaped or not),
+/// and in every variant of every selector.
+fn entries_containing(source: &str, chars: &[char]) -> Vec<String> {
+    let resource = fluent_syntax::parser::parse(source)
+        .unwrap_or_else(|(_, errors)| panic!("does not parse: {errors:?}"));
+    let mut found = Vec::new();
+    for entry in &resource.body {
+        let (id, value, attributes) = match entry {
+            ast::Entry::Message(message) => (
+                message.id.name.to_owned(),
+                message.value.as_ref(),
+                &message.attributes,
+            ),
+            ast::Entry::Term(term) => (
+                format!("-{}", term.id.name),
+                Some(&term.value),
+                &term.attributes,
+            ),
+            _ => continue,
+        };
+        let has = value.is_some_and(|value| pattern_contains(value, chars))
+            || attributes
+                .iter()
+                .any(|attribute| pattern_contains(&attribute.value, chars));
+        if has {
+            found.push(id);
+        }
+    }
+    found
+}
+
+fn pattern_contains(pattern: &ast::Pattern<&str>, chars: &[char]) -> bool {
+    pattern.elements.iter().any(|element| match element {
+        ast::PatternElement::TextElement { value } => value.contains(chars),
+        ast::PatternElement::Placeable { expression } => expression_contains(expression, chars),
+    })
+}
+
+fn expression_contains(expression: &ast::Expression<&str>, chars: &[char]) -> bool {
+    match expression {
+        ast::Expression::Select { selector, variants } => {
+            inline_contains(selector, chars)
+                || variants
+                    .iter()
+                    .any(|variant| pattern_contains(&variant.value, chars))
+        }
+        ast::Expression::Inline(inline) => inline_contains(inline, chars),
+    }
+}
+
+fn inline_contains(inline: &ast::InlineExpression<&str>, chars: &[char]) -> bool {
+    match inline {
+        // `{ "—" }` is the same character as one typed in.
+        ast::InlineExpression::StringLiteral { value } => {
+            fluent_syntax::unicode::unescape_unicode_to_string(value).contains(chars)
+        }
+        ast::InlineExpression::FunctionReference { arguments, .. }
+        | ast::InlineExpression::TermReference {
+            arguments: Some(arguments),
+            ..
+        } => arguments
+            .positional
+            .iter()
+            .chain(arguments.named.iter().map(|named| &named.value))
+            .any(|argument| inline_contains(argument, chars)),
+        ast::InlineExpression::Placeable { expression } => expression_contains(expression, chars),
+        // A message or term referred to is checked as an entry of its own.
+        ast::InlineExpression::MessageReference { .. }
+        | ast::InlineExpression::TermReference {
+            arguments: None, ..
+        }
+        | ast::InlineExpression::VariableReference { .. }
+        | ast::InlineExpression::NumberLiteral { .. } => false,
+    }
+}
+
+#[test]
+fn no_message_joins_its_parts_with_a_dash_said_aloud() {
+    let mut found = Vec::new();
+    for (code, files) in tg_i18n::sources() {
+        for (name, source) in *files {
+            for id in entries_containing(source, &SPOKEN_DASHES) {
+                found.push(format!("{code}/{name}: {id}"));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "an en or em dash is read out as a word at Orca's \"most\" punctuation \
+         level; join with a comma or a full stop instead:\n{}",
+        found.join("\n")
+    );
+}
+
+/// The dash check looks wherever a dash could reach the screen reader, and
+/// not in comments, which never do.
+#[test]
+fn the_dash_check_reads_every_part_of_a_message() {
+    let source = r#"# A comment — never shown.
+plain = Nothing to see, here. Really.
+text = one — two
+en = one – two
+escaped = one { "—" } two
+selector = { $count ->
+    [one] one
+   *[other] { $count } – many
+}
+attribute = Fine
+    .label = Not — fine
+nested = { NUMBER($count, style: "—") }
+-term = A — term
+uses-term = { -term }
+"#;
+    assert_eq!(
+        entries_containing(source, &SPOKEN_DASHES),
+        [
+            "text",
+            "en",
+            "escaped",
+            "selector",
+            "attribute",
+            "nested",
+            "-term"
+        ]
+    );
+}
+
 /// A `t!` call in the source: where it is, the message, the variables given.
 #[derive(Debug)]
 struct Call {

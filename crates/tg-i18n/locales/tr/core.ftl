@@ -115,7 +115,7 @@ core-privacy-rule-nobody = Hiç kimse
 core-privacy-always-allowed = her zaman izin verilen { $count } kişi
 core-privacy-never-allowed = hiç izin verilmeyen { $count } kişi
 
-core-password-off = Kapalı — giriş kodunuzu bilen herkes giriş yapabilir
+core-password-off = Kapalı, yani giriş kodunuzu bilen herkes giriş yapabilir
 core-password-on-hint-email = Açık, ipucu “{ $hint }”, kurtarma e-postası ayarlı
 core-password-on-hint-no-email = Açık, ipucu “{ $hint }”, kurtarma e-postası yok
 core-password-on-email = Açık, kurtarma e-postası ayarlı
@@ -137,9 +137,9 @@ core-session-this-device = Bu cihaz
 
 ## Lingram'ın kendi ayarları.
 
-core-verbosity-quiet = Sessiz — yalnızca hatalar ve istediklerim
-core-verbosity-important = Önemli — yeni mesajlar, hatalar, taslaklar
-core-verbosity-verbose = Ayrıntılı — “Kopyalandı” gibi onaylar da
+core-verbosity-quiet = Sessiz, yalnızca hatalar ve istediklerim
+core-verbosity-important = Önemli, yeni mesajlar ve taslaklar da
+core-verbosity-verbose = Ayrıntılı, Kopyalandı gibi onaylar da
 core-color-scheme-system = Sistem ayarına uy
 core-color-scheme-light = Açık
 core-color-scheme-dark = Koyu

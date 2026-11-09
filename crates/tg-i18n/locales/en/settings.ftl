@@ -22,7 +22,7 @@ settings-device-system-default = System default
 settings-user-fallback-name = User { $id }
 settings-chat-fallback-name = Chat { $id }
 # A remembered device — microphone, speaker, camera — that is unplugged now.
-settings-device-not-connected = { $device } — not connected
+settings-device-not-connected = { $device }, not connected
 # The line under a value or list that could not be read from Telegram;
 # $error is the reason as TDLib gave it.
 settings-read-failed = Could not be read: { $error }
@@ -62,10 +62,10 @@ settings-account-log-out-body = You will need the login code again to come back.
 settings-notifications-title = Notifications and sounds
 settings-notifications-subtitle = Per chat type, plus the send and receive cues
 # $scope is a kind of chat: "Private chats", "Groups", "Channels".
-settings-notifications-enabled = { $scope } — notifications
-settings-notifications-preview = { $scope } — message preview
+settings-notifications-enabled = { $scope }, notifications
+settings-notifications-preview = { $scope }, message preview
 settings-notifications-preview-subtitle = Show who wrote and what they wrote
-settings-notifications-pinned = { $scope } — pinned messages
+settings-notifications-pinned = { $scope }, pinned messages
 settings-notifications-updated = Notifications updated
 settings-notifications-sound-cues = Sound cues
 settings-notifications-sound-cues-subtitle = Play a sound when a message is sent or received
@@ -77,9 +77,9 @@ settings-privacy-subtitle = Who can see you, exceptions, two-step verification, 
 settings-privacy-who = Who can see this
 settings-privacy-updated = Privacy updated
 # $setting is what the rule is about: "Profile photo", "Phone number".
-settings-privacy-always-allow-row = { $setting } — always allow
+settings-privacy-always-allow-row = { $setting }, always allow
 settings-privacy-always-allow-subtitle = People who can see it whatever the answer above says
-settings-privacy-never-allow-row = { $setting } — never allow
+settings-privacy-never-allow-row = { $setting }, never allow
 settings-privacy-never-allow-subtitle = People who can never see it
 settings-privacy-choose = Choose…
 settings-privacy-setting-unreadable = Could not read this setting, so the exceptions were left as they are
@@ -326,7 +326,7 @@ settings-accessibility-mark-read-subtitle = When off, messages stay unread until
 
 settings-about-title = About
 # $version is Lingram's version number.
-settings-about-version = version { $version } — keyboard-first Telegram for Linux
+settings-about-version = version { $version }, keyboard-first Telegram for Linux
 settings-about-settings-file = Settings file
 # Instead of a path, when the preferences are kept only in memory.
 settings-about-settings-file-none = None: these preferences are not saved, and last only until Lingram closes

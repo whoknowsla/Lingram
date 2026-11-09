@@ -608,7 +608,7 @@ mod tests {
                     "settings-privacy-never-allow-row",
                     setting = tg_core::account::PrivacySetting::Calls.label()
                 ),
-                "Aramalar — hiçbir zaman izin verme"
+                "Aramalar, hiçbir zaman izin verme"
             );
         });
     }

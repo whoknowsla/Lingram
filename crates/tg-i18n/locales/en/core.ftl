@@ -131,7 +131,7 @@ core-privacy-rule-nobody = Nobody
 core-privacy-always-allowed = { $count } always allowed
 core-privacy-never-allowed = { $count } never allowed
 
-core-password-off = Off — anyone with your login code can sign in
+core-password-off = Off, so anyone with your login code can sign in
 # $hint is the hint the user wrote for their own password.
 core-password-on-hint-email = On, hint “{ $hint }”, recovery email set
 core-password-on-hint-no-email = On, hint “{ $hint }”, no recovery email
@@ -159,9 +159,9 @@ core-session-this-device = This device
 
 ## Lingram's own settings.
 
-core-verbosity-quiet = Quiet — only errors and what I ask for
-core-verbosity-important = Important — new messages, errors, drafts
-core-verbosity-verbose = Verbose — also confirmations like “Copied”
+core-verbosity-quiet = Quiet, only errors and what I ask for
+core-verbosity-important = Important, also new messages and drafts
+core-verbosity-verbose = Verbose, also confirmations such as Copied
 
 core-color-scheme-system = Follow the system
 core-color-scheme-light = Light

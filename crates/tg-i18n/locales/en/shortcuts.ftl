@@ -192,7 +192,7 @@ shortcuts-history-reply = { $chord } replies
 shortcuts-history-edit = { $chord } edits
 shortcuts-history-forward = { $chord } forwards
 shortcuts-history-open-comments = { $chord } opens a channel post's comments
-shortcuts-history-space = Space selects — or plays and pauses a voice message; Shift with Left or Right changes the playback speed
+shortcuts-history-space = Space selects a message or plays and pauses a voice message, Shift with Left or Right changes the playback speed
 shortcuts-history-delete = { $chord } deletes
 shortcuts-history-copy-text = { $chord } copies
 shortcuts-history-save-file = { $chord } saves media
@@ -217,8 +217,8 @@ shortcuts-comments-hint = Menu or Shift F10 lists Open comments.
 shortcuts-comments-hint-key = Press { $chord } to open this post's comments. Menu or Shift F10 also lists Open comments.
 # The end of a message's description when it failed to send; it follows
 # the time, so it starts in lower case.
-shortcuts-failed-send = not sent — the message menu retries it
-shortcuts-failed-send-key = not sent — press { $chord } to retry
+shortcuts-failed-send = not sent, retry it from the message menu
+shortcuts-failed-send-key = not sent, press { $chord } to retry
 # Said when Escape leaves a call's window for the main window.
 shortcuts-call-still-running = Lingram. The call is still running in its own window; Alt Tab returns to it
 shortcuts-call-still-running-key = Lingram. The call is still running in its own window; Alt Tab or { $chord } returns to it
