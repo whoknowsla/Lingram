@@ -655,10 +655,11 @@ pub struct ChatPermissions {
     pub can_send_other_messages: bool,
     pub can_add_link_previews: bool,
     pub can_react_to_messages: bool,
-    /// Editing a Saved Messages tag. Not offered by this client's permissions
-    /// page — Unigram does not offer it either — but carried through the
-    /// round trip, because `setChatPermissions` replaces the whole object and
-    /// omitting it would revoke it.
+    /// Changing one's own member tag (TDLib: "may change the tag of self").
+    /// Not offered by this client's permissions page — Unigram's is a
+    /// checkbox there (`SupergroupPermissionsPage.xaml`, `EditOwnTags`) — but
+    /// kept through the round trip, because `setChatPermissions` replaces the
+    /// whole object and omitting it would revoke it.
     pub can_edit_tag: bool,
     pub can_change_info: bool,
     pub can_invite_users: bool,

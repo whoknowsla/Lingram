@@ -18,7 +18,7 @@ proves the new pictures never reach the screen reader.
 
 ## Building
 
-Requirements: Rust ≥ 1.92, GTK ≥ 4.14, libadwaita ≥ 1.5, GStreamer ≥ 1.20,
+Requirements: Rust ≥ 1.97, GTK ≥ 4.14, libadwaita ≥ 1.5, GStreamer ≥ 1.20,
 TDLib's `libtdjson`, and NTgCalls for private-call media. libmpv client API
 2.x is optional but recommended for broader music/video codec support. The
 media gates are currently verified with GStreamer 1.28.6 (current stable),

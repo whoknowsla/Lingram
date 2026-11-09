@@ -223,7 +223,13 @@ screen-reader-only regression, so they are stated here explicitly.
     very message the wait is for, turning a millisecond flush into the full
     timeout. And `Bus::add_watch_local` returns a guard whose `Drop` removes
     the watch: discarding it with `let _ =` silently disables every late
-    error report.
+    error report. The wait for end-of-stream also reads the `level` messages
+    the watch had not dispatched, and a voice note's duration is the sum of
+    those messages' own `duration` fields — the audio the encoder was given
+    — not the wall-clock time since `start`, which also counted the
+    microphone's start-up (the wall clock stands in only when no level
+    message came). The wait is still on the main loop, bounded at two
+    seconds (`FINISH_TIMEOUT`).
 19. **No selected chat means no conversation subtree.** A placeholder
     conversation still exposes its history, composer and recorder to Orca,
     even if its heading says that nothing is open. The split view therefore
@@ -583,7 +589,24 @@ screen-reader-only regression, so they are stated here explicitly.
     reopens at the id TDLib returned. **A partial save re-reads the state
     before Save is offered again**, or a retry after a successful upgrade
     would plan a second one against the already-upgraded chat and never reach
-    the write the user came back to fix.
+    the write the user came back to fix. **When that re-read fails too, Save
+    stays offered and reads the chat again before it plans anything**
+    (`Editor::stale`), so the draft is kept rather than lost to closing and
+    reopening. **While a save or deletion is out, the window refuses the
+    first close and says a second one leaves now**
+    (`chat-edit-saving-close-again`): TDLib holds a request until the network
+    answers it, and a modal window that refused for good held the whole
+    application; a write left running still reports its outcome. **Escape in
+    the editor belongs to a popover first**, then pops a subpage, then closes
+    — one capture controller (`wire_back_escape`), not the editor's own
+    beside `focus::wire_escape`. Titles are refused over `TITLE_MAX_LENGTH`
+    (128 characters after trimming, as TDLib's `clean_name` counts them):
+    TDLib does not refuse a longer one but cuts it and saves the rest, so the
+    limit is said instead, as `topics::topic_name_problem` does for topic
+    names (O198). `Session::create_chat` refuses a channel asked for with
+    members as `TdError::InvalidArgument`, before anything is created:
+    `createNewSupergroupChat` takes no member list, and Unigram invites a
+    channel's people as a later step (O349; no GTK path offers it).
 
 
 ## Verified against a live TDLib
@@ -1697,7 +1720,7 @@ file log verbosity 1, stderr not redirected).
     `chat.view_as_topics` kept apart from `supergroup.is_forum`, because a
     forum *can* be read as one flat history and that is the reader's choice.
 
-    Four rules the surface follows:
+    Seven rules the surface follows:
 
     - **The topic list is a rung, not a place.** It is a page in the split
       view's content slot, so the Escape ladder keeps its shape: conversation
@@ -1723,6 +1746,29 @@ file log verbosity 1, stderr not redirected).
       `can_manage_topics` — the schema says so on both requests, and treating
       it as an administrator-only action would take a control away from the
       person who opened the topic.
+    - **Delete follows `can_delete_messages`, not `can_manage_topics`.**
+      *Divergence from Unigram*, whose `ForumView.xaml.cs` gates Delete on
+      `CanManageTopics`. `deleteForumTopic` names `can_delete_messages`, and
+      TDLib refuses anyone without it before asking the server ("Not enough
+      rights to delete the topic", `ForumTopicManager::delete_forum_topic`)
+      unless they opened the topic. `topics::topic_menu` offers Delete to an
+      administrator holding the right, or to an administrator for a topic
+      they opened; members never see it (O401).
+    - **A closed topic has no message box for anybody it refuses.** A topic
+      with `forumTopicInfo.is_closed` takes messages only from whoever opened
+      it and from topic managers; for everyone else the composer is replaced
+      by `SendRestriction::TopicClosed` ("This topic is closed", Unigram's
+      `TopicClosedByAdmin`), announced like every other restriction. It
+      applies only where the membership would otherwise allow writing, so an
+      actionable reason (Join, Unblock) is still the one heard first. The
+      case used to return `SendRights::default()`, which allows everything:
+      that is the empty view's state, never a refusal.
+    - **The end of the topic list is the server's empty page**, counted
+      before the hidden-General filter: a page the filter emptied is not the
+      last. Closing the list drops everything a load in the air carried
+      (generation bumped, queued load and focus target cleared); a reload
+      keeps an opening's or a save's focus target, while a "Load more" in the
+      air gives way to where focus is now (114).
 
 74. **TDLib's JSON interface sends `int64` as a *string*, and a "null means
     all" field is not the same as an all-false object.** Two review findings,
@@ -1963,6 +2009,32 @@ file log verbosity 1, stderr not redirected).
       is stale, not "already showing". A sign-out is announced `Urgent`
       while the record can still name it, and a slot back at the phone-number
       page forgets the cached display name and phone number.
+    - `Session::close` drops a client's update route only once `Closed` is
+      confirmed. An unconfirmed client keeps it, so
+      `TdRuntime::shutdown_global` still sends it a final `close` and waits
+      before joining the receive thread; dropping it on timeout joined the
+      thread under a live TDLib (O333). At quit a stuck client now costs two
+      bounded waits of 5 s each.
+    - `Registry::remove` writes the counter before the directory moves and
+      refuses, changing nothing, when it cannot: a registry with no counter
+      on disk derives the next number from the directories, so a retirement
+      whose write failed handed the number back after a restart. Retiring and
+      setting aside share one free-name rename (`rename_to_free_name`) in
+      which anything at a name takes it, a dangling symlink included, and a
+      name taken meanwhile moves on to the next; the retired name's clock
+      stamp is not what makes it unique. Only canonical decimal names
+      (`Registry::directory`'s spelling) are account directories.
+    - A removal never leaves a slot on a closed client (O427, O428).
+      `AccountManager::removal` closes the client before it knows whether
+      the account goes. When it does not (`Removal::Kept`: no confirmed
+      close, or a directory that could not be retired) the slot gets a fresh
+      client over the old folder at once (`start_fresh_client`, as
+      `set_aside_database` does), and the shell rebuilds the surface and its
+      notification watcher through `connect_session_replaced`. An account
+      that another removal left the last one while its client was closing
+      (`Registry::remove` answers `Ok(None)`) is `Removal::BecameLast`: a
+      signed-out one is emptied like any last slot (`empty_last_slot`), a
+      cancelled add-account slot gets a fresh client from `remove`.
 
 85. **The database key lives in the platform secret store, filed by database
     directory.** (H-2.) With an empty `database_encryption_key`, `td.binlog`
@@ -1993,10 +2065,10 @@ file log verbosity 1, stderr not redirected).
     rather than letting `CString` make a copy, and takes the request by value
     so every string in it is wiped before it drops. Every request carrying a
     password, a recovery code or an ownership-transfer password goes through
-    it. The SmartGlocal card body is built the same way; only reqwest's own
-    copy is out of reach. `CardInput` and `ValidatedCard` derive no `Debug` —
-    `Zeroizing`'s delegates to the inner value — and `ProxyKind` redacts its
-    own.
+    it. The SmartGlocal card body is built the same way; only what hyper and
+    rustls copy while writing is out of reach (89). `CardInput` and
+    `ValidatedCard` derive no `Debug` — `Zeroizing`'s delegates to the inner
+    value — and `ProxyKind` redacts its own.
 
 87. **Everything this client creates on disk is private from the moment it
     exists.** (M-11.) `tg_core::private_files` creates directories `0700` and
@@ -2008,6 +2080,21 @@ file log verbosity 1, stderr not redirected).
     `filesink` has no mode property, so `Recorder::finish` narrows the
     recording itself. The `.env` loader refuses a file this user does not own
     or that anyone else can write (`is_privately_owned`).
+    The data directory and the voice-recording directory go through
+    `ensure_private_dir` even when they already exist, as every account
+    directory does: narrowed to `0700` when an older version, a restore or a
+    wide umask left them wider, and a data directory another user owns is
+    refused — Lingram exits naming it (`main.rs`, O531). Until `finish`, the
+    recording directory is what protects a recording. `ensure_private_dir`
+    checks and narrows through one `O_DIRECTORY` handle; `create_file` and
+    `restrict` refuse a symlink at the path (`O_NOFOLLOW`); `read_private`
+    reads at most 1 MiB. `persist::write_atomic` never removes a file
+    already at a temporary name (it may be a live writer's, from another PID
+    namespace) but tries the next, at most 16, and syncs the parents of
+    directories it had to create. Once the rename has succeeded a failed
+    directory sync is logged, not returned: every reader already sees the
+    new contents, and `Prefs::update_and_save` would otherwise undo in
+    memory a choice the file holds.
 
 88. **A native callback never unwinds into C.** (L-31.) NTgCalls calls back
     from its media threads with what a remote peer sent and libmpv from its
@@ -2029,7 +2116,14 @@ file log verbosity 1, stderr not redirected).
     would re-send the card past that check, and is `https_only`. reqwest uses
     `rustls-tls-native-roots`: a root the distribution or an administrator
     distrusts stops being trusted when the system updates, not when this
-    binary is next rebuilt.
+    binary is next rebuilt. The SmartGlocal address must also use HTTPS's
+    default port and carry no user information. Card number and security
+    code reach reqwest as the zeroizing buffer itself
+    (`bytes::Bytes::from_owner`), Stripe's too: its form is percent-encoded
+    by hand into one buffer instead of `.form()`. One shared client, on the
+    tg-core runtime. A provider's answer is read up to 64 KiB, and its
+    refusal reason is `sanitize_spoken`-filtered, folded onto one line and
+    cut to 200 characters before it is shown and spoken.
 
 90. **The release workflow publishes what users download, so nothing in it
     runs by a name someone else can move.** (M-14.) Every action is pinned to
@@ -2041,16 +2135,40 @@ file log verbosity 1, stderr not redirected).
     job sees the credentials only in the one step that bakes them in, and has
     no write token; the one job with `contents: write` compiles and runs
     nothing of the project's. A release **never restores TDLib from the
-    Actions cache**: a tag build can restore what the accessibility workflow
-    saved on `main`, and that job compiles the whole crate tree before the
-    cache is saved, so one compromised build script could rewrite the
-    `libtdjson.so` that ships in the tarball. `cargo audit --deny warnings`
-    gates the release and runs weekly against an unchanged lockfile. Its
-    only exceptions are in `.cargo/audit.toml`, each informational, with no
-    fix available, a reason and a condition for removal; a vulnerability is
-    fixed in `Cargo.lock`, never ignored. The first (2026-10-21, owner's
+    Actions cache**: a tag build can restore any cache written on the
+    default branch, and code running in a job there can write one. The
+    accessibility workflow saves its entry straight after building TDLib,
+    before any crate's build script or procedural macro runs, so what that
+    job compiles later cannot replace the entry under its key (O761); but
+    every build script in `Cargo.lock` still runs in a default-branch job,
+    and a cache entry one of them wrote would ship its `libtdjson.so` in the
+    tarball. `cargo audit --deny warnings` gates the release and runs
+    weekly against an unchanged lockfile. Its only exceptions are in
+    `.cargo/audit.toml`, each informational, with no fix available, a
+    reason and a condition for removal; a vulnerability is fixed in
+    `Cargo.lock`, never ignored. The first (2026-10-21, owner's
     decision): zbus 5's zvariant, zbus_names and zvariant_derive,
     unmaintained since zbus 6 absorbed them, until an oo7 release on zbus 6.
+    An ignore is only as permanent as the crate it names: each entry ends in
+    a comment naming its crate (`"RUSTSEC-…", # crate`), and the audit
+    workflow's "Every ignored advisory still applies" step fails when that
+    crate has left `Cargo.lock` or an entry names none, because `cargo audit`
+    never reports an ignore that has stopped matching. The zbus-family
+    ignores therefore leave in the change that drops their crates.
+    `audit.yml` runs cargo-audit on a pinned toolchain (1.99.1, bumped with
+    cargo-audit); the project's own workflows still float on the newest
+    stable. The release also checks what it builds: the tag must equal the
+    `tg-gtk` crate version, checked before the build, because the binary
+    reports that version in Settings and to Telegram; the credentials build
+    must differ by digest from the one built without them, which proves cargo
+    recompiled the `option_env!` reads; `libtdjson.so` carries no search
+    path beyond `$ORIGIN` (99), like the binary; and the tarball carries
+    `LICENSE` (GPL-3.0), a missing one failing the build. `rust-version`
+    (`[workspace.package]`, inherited by every member; 1.97) is the toolchain
+    the workspace is built and tested with locally: CI's newer clippy then
+    refuses standard-library items that toolchain lacks
+    (`incompatible_msrv`), and a dependency that needs a newer Rust raises it
+    in the same change.
 
 91. **Nothing sent before `setTdlibParameters` may be awaited before it.**
     Until the parameters arrive TDLib answers only a few test requests;
@@ -2346,6 +2464,23 @@ a control that already existed at one point and was bypassed at a sibling.
      Separately, `settings::action_row` sets `use_markup(false)`, because
      its titles are remote names and Pango markup blanked an `&` and made
      an `<a href>` a link outside `uri_policy`.
+     The gate reads a header the way its decoder does, or not at all.
+     Beyond 131 it fails closed on a TIFF width or length entry whose count
+     is not 1 (libtiff's `TIFFReadDirEntryLong` answers `ErrCount`; with
+     more values the field is an offset); on a JPEG `FF 00` pair or a second
+     SOI before the frame header (libjpeg's `next_marker` discards `FF 00`
+     and scans on, so taking it for a segment jumped over a frame header
+     libjpeg would find) and on a segment length below 2; on a BMP whose DIB
+     header size gdk-pixbuf does not know (12, the OS/2 core header, has
+     16-bit sizes; 40, 52, 56, 64, 108 and 124 have 32-bit ones); on a simple
+     WebP without libwebp's own checks (VP8: a shown keyframe, start code
+     `9d 01 2a`, chunk ≥ 10; VP8L: signature `0x2f`, version 0, chunk ≥ 5);
+     and on an animated WebP whose chunks do not tile the RIFF body exactly.
+     APNG frames are not counted: no in-process loader decodes them, and
+     `fcTL` regions lie inside the IHDR canvas. The message photo viewer
+     measures and decodes on a worker thread (`gio::spawn_blocking`;
+     `gdk_texture_new_from_filename` is thread-safe); the profile-picture
+     viewer still does both on the main loop (O557).
 
 111. **A camera toggle is confirmed against the confirmed state, not the
      request.** The capture description handed to the engine is built from
@@ -2357,7 +2492,11 @@ a control that already existed at one point and was bypassed at a sibling.
      reports a change against the last confirmed state, `refused` (on a
      failed `Devices` control) puts the request back so a hotplug push does
      not repeat it, and the camera button's accessible name now moves with
-     its visible label.
+     its visible label. Whether a toggle is in flight is counted
+     (`in_flight`), not inferred from request ≠ confirmed: two toggles before
+     the first answer left the two equal, the first answer was taken for a
+     device push and moved the request back, and the next hotplug push
+     re-enabled a camera the user had turned off (O182).
 
 112. **Protected text cannot be selected.** On X11 a selection *is* a copy:
      GtkTextBuffer publishes every selection to the PRIMARY clipboard, where
@@ -2419,7 +2558,11 @@ a control that already existed at one point and was bypassed at a sibling.
 118. **A background account's sign-in screen moves no focus.** Its state
      watcher focuses the page's input only while the surface is mapped
      (the rule invariant 23's other watchers follow); switching to an account
-     that is not signed in focuses that input instead.
+     that is not signed in focuses that input instead. A late answer to a
+     submit moves focus only onto the page still showing: every handler that
+     re-focuses after its `await` asks `auth::on_screen` (surface mapped,
+     stack still on the page the request was made from), because
+     `gtk_widget_grab_focus` does not check mapping (O454).
 
 119. **A refusal says its own cause.** Adding people to a chat classifies
      each `addChatMember` failure (`moderation::add_member_refusal`, after
@@ -2534,7 +2677,10 @@ a control that already existed at one point and was bypassed at a sibling.
      changing the number** returns there. While the number is being
      corrected the state watcher leaves the phone page up; sending a number
      clears that *before* the request, because TDLib's next step can arrive
-     before its answer and must be shown, and a refused number puts it back.
+     before its answer and must be shown, and a refused number puts it back
+     — only when no state has been routed since the request (`routed`,
+     counting Keep too): put back after a newer step was shown, it made the
+     watcher skip every later step (O453).
      Escape is unchanged: it still cancels adding an account. Verified on the
      test data centre through AT-SPI — code page, back, back again, and a
      different number reaching a fresh code page.
@@ -2576,10 +2722,15 @@ a control that already existed at one point and was bypassed at a sibling.
        colours, the wall) come from a palette reloaded on the style manager's
        `dark` and `high-contrast` signals. High contrast adds a real edge to
        every bubble, field and card and removes all dimming. Sender names are
-       tested to reach 4.5:1 against their bubble in both modes. Focus rings
-       are never removed: a focused message gets a ring round its bubble in
-       addition to the row's own, and the accent-filled selected chat row
-       draws its ring in the accent's foreground so it does not vanish.
+       tested to reach 4.5:1 against their bubble in both modes, and so is
+       the reaction badge's white glyph on its red (`lg_reaction_fg`); the
+       settings tiles' white symbolic icons reach a graphic's 3:1 and turn
+       black — 4.5:1 or better on every tile — in high contrast, as the
+       avatar initials do. Focus rings are never removed: a focused message
+       gets a ring round its bubble in addition to the row's own, drawn
+       beside the bubble's elevation rather than instead of it, and the
+       accent-filled selected chat row draws its ring in the accent's
+       foreground so it does not vanish.
      - **Colour is Telegram's.** `tg_core::appearance` gives a peer TDLib's
        default accent colour, `id % 7` counted from the user, basic-group or
        channel id (td `AccentColorId`), so an avatar here is the colour it is
@@ -2659,6 +2810,17 @@ a control that already existed at one point and was bypassed at a sibling.
        sliced (Turkish `I`/`İ`; a month name cut at three bytes). In Turkish
        a name never takes a case ending, because the ending follows vowels
        the catalog cannot know: "{ $name } adlı kişiyi engelle".
+     - **What the user types is data, names are wording.** A path, a command
+       or a package name the user has to type exactly reaches the sentence as
+       a variable (`settings-calls-unavailable-subtitle` `$script`,
+       `media-missing-plugins` `$arch_package`/`$debian_package`), so no
+       translation can alter it; `call-native-library-missing` still writes
+       its script, library and variable inline. Product names (Lingram,
+       Telegram, GStreamer, NTgCalls) stay in the sentence, because Turkish
+       attaches suffixes to them ("Lingram'ı") that a variable cannot carry.
+       Keys written out in a sentence (Up and Down, Enter, Escape, Space,
+       Menu, Shift F10) are ones `shortcuts::accepts` never gives a shortcut;
+       a key the user can change always comes in as `$chord`.
 
 126. **The 2026-10-30 review: what every answer from TDLib is allowed to
      mean.** The owner's review (`ocr_findings.txt`, 474 findings) was
@@ -2682,9 +2844,10 @@ a control that already existed at one point and was bypassed at a sibling.
        place, so the count forwarded is what is announced. A long message
        refused part-way returns what did not go (`SendFailure::unsent`), and
        only that is put back in the message box.
-     - **Events that only say "re-read" are coalesced.** `FileUpdated` and
-       `CallSignalingData` keep at most one unread event per file or call id
-       per subscriber (`events::Subscription`); signaling is drained with
+     - **Events that only say "re-read" are coalesced.** `FileUpdated`,
+       `CallSignalingData` and `GroupCallParticipantsChanged` keep at most one
+       unread event per file, call or group-call id per subscriber
+       (`events::Subscription`, O208); signaling is drained with
        `call_signals_after` from the consumer's own cursor. Chat folders come
        only from `updateChatFolders` (`Store::chat_folders`): TDLib has no
        request that lists them. `NotificationsSynchronized` carries its
@@ -2719,6 +2882,16 @@ a control that already existed at one point and was bypassed at a sibling.
      used. A dialog allows one write in flight, guarded by a flag rather than
      insensitive buttons so focus stays put, and closes before it announces
      its outcome: `Announcer::target` never picks a hidden window.
+     A whole-object write is refused until the object was read:
+     `ScopeSettings::to_json` and `AutoDownload::to_json` answer `None`
+     without a read-back, and the setters return an error rather than invent
+     the fields this client does not model (notification sound, story
+     settings, upload bitrate, call data saving). The auto-download preset is
+     read only from an answer carrying `medium`. A privacy exception list
+     split over several server rules keeps every rule in its place, each
+     naming the people it named who are still on the list; merging them at
+     the first place let a later always-allow person ahead of the rules
+     between (O148).
 
 128. **Rights, as TDLib itself reads them.**
      - `can_manage_chat` has no check box but is carried through an edit,
@@ -2813,6 +2986,183 @@ a control that already existed at one point and was bypassed at a sibling.
      (select and unselect all) stay a text field's; Control Shift A, which
      GTK also binds to unselect-all, is deliberately left to Attach and
      Answer.
+
+134. **Settings: a failed read is said, and a write waits its turn**
+     (amends 127, 133). A failed read of a server setting always writes its
+     failure line (`settings-read-failed`) on the row, not only while the
+     control has never been answered, unless a newer change is queued (that
+     change's write decides); when it was the read-back after a refused
+     write it is also announced `Urgent` (`settings::read_back_failed`),
+     because the control still shows the refused value. A control that has
+     been answered is never turned insensitive again: one turned insensitive
+     under the reading cursor drops focus. `setInactiveSessionTtl` and the
+     `getActiveSessions` read that carries the limit share one
+     `settings::Serial` (`Serial::answer` awaits a queued read), so a reload
+     cannot draw the old limit over a just-chosen one, and an answer without
+     `inactive_session_ttl_days` says so on the row. Removing a proxy is
+     confirmed first (Unigram's `DeleteProxyConfirm`), like logging out other
+     devices and disconnecting all websites. Settings > Account refuses a
+     username or bio change, like a name change, until this visit's profile
+     read has landed. The Language and Shortcuts pages' `Prefs` listeners
+     use `connect_changed_until` and go with their page (one leaked per
+     discarded surface before, the shortcuts one holding `Prefs` inside
+     `Prefs`); the shortcuts listener rewrites rows only when
+     `AppSettings::shortcuts` changed. `Prefs::record` is a debounce: every
+     step that changes something restarts the 500 ms wait
+     (`timers::debounce`), and a failed save of another preference leaves
+     that timer waiting, so it — or `flush()` at shutdown — still writes the
+     recorded change.
+
+135. **Requests, answers and the reducer** (amends 126).
+     `TdError::InvalidArgument` is a request refused before it was sent
+     (nothing reached TDLib); `TdError::Timeout` is an answer or a promised
+     update that did not arrive in time, after which the request may still
+     have taken effect. Reducer arms whose event is keyed only by the
+     update's own ids (forum topic, chat action, pinned message, interaction
+     info, content, edits, deletions) drop an update whose id is missing or
+     zero, with a warning (`reducer::event_key`), rather than publish news
+     about chat, message or topic 0. A closed client forgets its message
+     cache with its store (`reducer::forget_mirrors`): the cache holds whole
+     messages, secret-chat bodies included. A secret chat the server created
+     is never reported as not started: when only the wait for the reducer
+     fails, `SecretChatFailure.created` carries the id and the chat list says
+     it was created but could not be opened. `tg_core::shutdown` is final
+     even before first use, so no later `runtime()` builds a runtime nobody
+     joins. A chat search that failed is never "no results":
+     `RawResults::incomplete` is set when `searchChats`,
+     `searchChatsOnServer` or `searchPublicChats` fails, and the sidebar says
+     the search could not be completed (`Urgent`) or that part of it could
+     not. *Divergence from Unigram:* Mark as read on a chat with unread
+     messages and no `last_message` reads the newest one (`getChatHistory`,
+     limit 1) and views it, and reports a failure when there is none, so
+     "Marked as read" is never said over an untouched counter (O359);
+     Unigram's `MarkChatAsRead` sends nothing then.
+
+136. **History, composer and keyboards** (amends 77, 130).
+     - A date separator ends a sender group: `history::normalize` attaches
+       two messages only on the same local day as well as within 900 s, as
+       Unigram's `MessageCollection` does (`UpdateAttach(null, prev)`), so
+       the first message of a new day names its sender.
+     - One id, one history row: `HistoryWindow::insert_in_order` replaces a
+       row with the same id rather than adding a second (a send-succeeded
+       rename onto a server id a newer page already brought in), and
+       `reset_initial` trims an over-cap slice at its oldest end, clearing
+       `oldest_loaded`. tg-gtk reads both edges through `oldest_loaded()` and
+       `newest_loaded()`.
+     - An empty first initial answer is repeated, not believed, while the
+       scope names a newest message (`INITIAL_MAX_ATTEMPTS`, like the
+       continuation): accepting it latched both edges on an empty window, and
+       a populated chat stayed empty until reopened. A scope naming no newest
+       message is empty and settles on its first answer, and the continuation
+       never re-anchors at `from_message_id: 0`. The initial anchor is an
+       enum (`InitialAnchor::{Newest, Unread}`), so "at the read marker with
+       no known newest message" cannot be represented.
+     - `Composer::begin_reply` for the message the header already names
+       changes only display strings and leaves the composer clean: that is
+       how a restored draft's header is filled in, and the dirty flag it set
+       made every later remote draft be ignored (O189). It returns whether it
+       started a reply; while editing it does not, and the caller says
+       `chat-view-reply-while-editing`.
+     - A reply-keyboard press sends its label verbatim. The spoken name is
+       `sanitize_spoken`'d, but `ButtonAction::SendText` carries the raw
+       `keyboardButton.text`, as Unigram sends it: the bot matches the reply
+       against the exact label, and a mark the filter dropped made the press
+       match nothing (O467).
+     - The report comment survives Back and selection mode: `ReportFlow`
+       carries the comment box's text (`comment_draft`), as Unigram's
+       `ReportChatPopup` keeps one box for the whole popup, and every comment
+       page is refilled from it, including after
+       `reportChatResultMessagesRequired` (69).
+
+137. **Rights, restrictions and polls** (amends 27, 128, 130).
+     - *Divergence from TDLib's effective rule:* `send_rights` and
+       `attach_rights` read a restricted member's own
+       `chatMemberStatusRestricted.permissions`, as Unigram's
+       `CanSendBasicMessages` and `CanSendPhotos` do. TDLib intersects them
+       with the chat's (`DialogParticipantStatus::apply_restrictions`) except
+       for a member who boosted past `unrestrict_boost_count`, which this
+       client does not track, so intersecting would take the composer or
+       Photo/File from such a member. `can_change_auto_delete` does
+       intersect, because it decides whether a settings control exists.
+     - A restriction that takes nothing the chat grants away is not a
+       restriction: `moderation::restriction_status` collapses to Member or
+       Left when the draft keeps every permission the chat grants, not only
+       when it equals the chat's permissions field for field. The editor
+       shows a box only for a permission the chat grants, so one withdrawn
+       chat-wide since can sit in the draft unseen; when a restriction
+       remains, that hidden value is written back unchanged (TDLib applies
+       the chat's permissions on top, so it grants nothing now).
+       `RestrictionDuration::Unchanged` keeps an expiry of 0 as 0, forever,
+       never `now + 31`.
+     - A poll question is at most 255 characters, TDLib's limit for users
+       (300 is bots' only), and question and answers are counted in Unicode
+       scalar values, as TDLib's `utf8_length` counts them. A known
+       `poll_answer_count_max` stands however small; only 0, unknown, falls
+       back to `MAX_OPTIONS`. Duplicate answers are compared after NFC
+       (canonical equivalents are one sound), deliberately not NFKC (`x²` and
+       `x2` are read differently).
+
+138. **Launches, spoken text and the environment** (amends 81, 106, 130,
+     131).
+     - No scheme is not proof of a host. `launch::uri_policy` opens
+       schemeless text as `https` without a question only when it is shaped
+       like a host (`starts_with_host`: something before the first `/`, `\`,
+       `?` or `#`, past any user information, more than a port, and no
+       whitespace or control character anywhere — `str::trim` removes them
+       only at the edges). Anything else without a scheme — empty, a
+       `//path`, a space or line break inside — is still sent as `https`
+       (never schemeless, which `gio` resolves as a path), but only after the
+       whole address has been heard and agreed to. `launch::web_url` applies
+       the same test after the `//` and refuses anything else. The
+       grammar-ambiguous `com.vendor.app:1234` is settled toward the browser.
+     - A file is judged by the name the user hears: `launch::file_risk` drops
+       control and `text::is_invisible_formatting` characters trailing the
+       name or inside the extension and folds case fully, so `update.desktop`
+       followed by U+200B or U+202E is confirmed like `update.desktop`.
+       `image/svg+xml-compressed` (`*.svg.gz`) and
+       `application/x-python-bytecode` (`.pyc`, `.pyo`) are risky types too.
+       `.msix`, `.appx` and `.appinstaller` are deliberately not listed as
+       executable: nothing on this platform runs them.
+     - `text::sanitize_emoji` shares `sanitize_spoken`'s framing — tag
+       characters only inside a subdivision flag, a joiner only between
+       pictographs, judged by the next character the filter keeps — because
+       a custom emoji's text is its uploader's. The script format controls
+       that draw nothing (U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A) are in
+       the invisible set (O419, O420, O422).
+     - The environment changes only before any thread exists, and the
+       workspace enforces it: `clippy.toml` disallows `std::env::set_var` and
+       `std::env::remove_var`, and the one sanctioned write (`LANGUAGE`, in
+       `main.rs`'s `choose_language`) carries the only `allow`. A write after
+       threads exist races every `getenv`, glibc's `localtime_r` reading `TZ`
+       among them (`tg-core/src/localtime.rs`).
+
+139. **Lifetimes of windows and engines** (amends 32, 133).
+     - `focus::make_single_tab_stop`'s `next` and `previous` closures live as
+       long as the widget they are attached to, so they hold weakly any
+       target that would make a cycle — the widget itself, an ancestor, an
+       owner, or a neighbour whose own tab stop points back; sibling buttons
+       that hold nothing of the widget may be held strongly (O508). The
+       profile window (its lists, Media filter and `adw::ViewSwitcher`), the
+       Members tab, Settings > Shortcuts and the event log's filter window
+       follow this.
+     - The event log's `Controller` is owned by its window's close-request
+       handler and the Members tab's by its `reveal` closure; each holds its
+       window weakly and is reached weakly from every widget handler (O539,
+       O570). The event log's search waits 300 ms after GTK's own search
+       delay before reloading, as the other server searches do (O538).
+     - Surface teardown is one path: `Shell::discard_view` runs
+       `SessionUi::shutdown` — draft flush, both call coordinators stopped,
+       conversation window destroyed — as application shutdown does (O459).
+     - Every out-parameter NTgCalls may still write lives on the heap for the
+       wait (`wait_async_output`): `ntg_create` and `ntg_init_presentation`
+       capture their `char**`, and `ntg_get_state` its state pointer, in the
+       completion, so a timed-out wait leaks them with the error cells rather
+       than leaving a late promise writing into a dead frame. Inputs need
+       nothing: every binding copies them before it returns (ntgcalls 2.2.5
+       `bindings/ntgcalls.cpp`). A dropped engine's final `ntg_stop` is
+       waited on for `TEARDOWN_TIMEOUT` (3 s), not `ASYNC_TIMEOUT`;
+       `ntg_destroy` still lets it finish, because `~NTgCalls` joins its
+       async worker first, and the worker join in `Drop` stays (32).
 
 ## What TgCalls (the Rust crate) would and would not have given this client
 
@@ -2958,3 +3308,55 @@ history parsing ever shows up somewhere that matters.
   page.
 - A public link that can only be bought (`checkChatUsernameResultUsernamePurchasable`)
   is reported and refused rather than purchased.
+- Deferred from the 2026-11 scanner findings, each awaiting the owner's
+  decision or an Orca pass:
+  - **O342** — an edit re-parses the message as Markdown: the composer is
+    loaded with the plain text, so an edit drops every non-mention entity
+    and turns literal markers (`__init__`, `**`) into formatting. The fix is
+    to load the Markdown source (`getMarkdownText`, as the partial-send
+    restore does), which changes what Orca reads in the box while editing.
+  - **O190** — a remote draft arriving during an edit is dropped, and the
+    set-aside draft comes back stale when the edit ends. Needs a re-read of
+    the scope's draft at the end of an edit in `chat_view.rs`, its reply
+    header and "Draft restored", then a pass on what is heard after
+    cancelling an edit.
+  - **O200** — with the `/`/`@` list showing, Ctrl+K into the shell search
+    and Escape closes the list instead of clearing the search. `app.rs`
+    computes `focus_in_search` from the main window's focus even when the
+    conversation window is active (which also lets Escape there clear a
+    search left open in the main window); the fix belongs in the producers
+    and needs a live pass in both hosts.
+  - **O226** — the keyring unlock prompt's `Completed` signal has no
+    deadline (oo7 bounds every method call at 30 s). How long an unanswered
+    prompt may stay up before the sign-in screen gives up is the owner's
+    call: a deadline could cut a screen-reader user off mid-password.
+  - **O457** — the QR page has no way back to the phone number. TDLib
+    refuses `setAuthenticationPhoneNumber` there; Unigram leaves with
+    `logOut`, which here sets the sticky `logged_out` and would be read as a
+    sign-out (database deleted). Needs a restart-sign-in path that is not a
+    sign-out.
+  - **O460, O451, O433, O434** — reference cycles keep a discarded account
+    surface alive; no single edge frees it. Needs a surface-wide lifetime
+    audit with a runtime retention check on a signed-in account. The harmful
+    part, call media outliving a surface, is fixed by O459 (139).
+  - **O009, O027** — "Lingram" is typed into every catalog. A Fluent term
+    needs Turkish case forms, a rule in `crates/tg-i18n/README.md` and term
+    checking in `tests/catalogs.rs`, in one pass over every catalog.
+  - **O071** — at Orca's "most" punctuation level speech-dispatcher says the
+    em dash aloud (also the semicolon and colon); about 18 English messages
+    use it as a spoken connector.
+  - **O759** — the accessibility and release workflows float on `stable`.
+    Pinning gives reproducibility at the cost of a manual bump; a
+    `rust-toolchain.toml` would make rustup install a second toolchain
+    locally.
+  - A closed forum topic's refused composer (73) has not had an Orca pass
+    in a forum the account does not manage.
+  - The voice recorder's end-of-stream wait is synchronous on the main loop
+    (18); making it asynchronous needs the recording state machine in
+    `chat_view.rs` and a record-and-send Orca pass.
+  - Smaller remainders: the profile-picture viewer still decodes on the main
+    loop (110); the forward picker ignores `RawResults::incomplete` and says
+    nothing of a partial search; `call-native-library-missing` writes its
+    script, library and variable inline (125); several tests still build
+    scratch paths as `/tmp/lingram-…-<pid>`, the pattern O187 removed from
+    `config.rs`.
