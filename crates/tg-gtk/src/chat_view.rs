@@ -4912,10 +4912,18 @@ fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
     }
     let sender = inner.session.store.sender_name(message);
     let preview = tg_summary::content_summary(&message.content);
-    inner
+    let started = inner
         .composer
         .borrow_mut()
         .begin_reply(message.id, sender.clone(), preview);
+    // An edit holds the composer, and stays: saying "Replying to" here
+    // would describe a header the box does not have.
+    if !started {
+        inner
+            .announcer
+            .announce(Class::Info, &t!("chat-view-reply-while-editing"));
+        return;
+    }
     sync_header_ui(inner);
     inner.composer_view.grab_focus();
     let text = if sender.is_empty() {

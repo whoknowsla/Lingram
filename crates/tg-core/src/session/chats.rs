@@ -110,15 +110,12 @@ impl Session {
         // Scanning the store the moment the response resolves therefore races
         // the reducer and silently offers a short list.
         let events = self.subscribe(EventFilter::ChatList);
-        tokio::join!(
-            self.ensure_chat_list(ChatListKey::Main, SCAN),
-            self.ensure_chat_list(ChatListKey::Archive, SCAN),
-        );
+        join_all(LISTS.map(|list| self.ensure_chat_list(list, SCAN))).await;
         self.await_chat_lists(events, LISTS.to_vec(), SCAN).await;
 
         let mut recent_ids: Vec<UserId> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for list in [ChatListKey::Main, ChatListKey::Archive] {
+        for list in LISTS {
             for chat_id in self.store.with_chat_list(list, |idx| idx.range(0, SCAN)) {
                 let user_id = match self.store.with_chat(chat_id, |chat| chat.kind) {
                     Some(ChatKind::Private { user_id })
@@ -191,20 +188,17 @@ impl Session {
     /// `updateNewChat` before the response, but the update travels through
     /// the reducer's queue while the response resolves here, so a store miss
     /// is expected rather than exceptional — fall back to `getChat`.
+    ///
+    /// The misses are fetched together, in the order TDLib ranked them, so
+    /// a page of fifty costs one round trip rather than fifty, and one that
+    /// cannot be read is left out and logged, as `fetch_users` does.
     async fn resolve_chats(&self, response: &Value) -> Vec<Chat> {
         let ids: Vec<ChatId> = response["chat_ids"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_i64).collect())
             .unwrap_or_default();
-        let mut chats = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(chat) = self.store.chat(id) {
-                chats.push(chat);
-            } else if let Ok(chat) = self.get_chat(id).await {
-                chats.push(chat);
-            }
-        }
-        chats
+        let resolved = join_all(ids.into_iter().map(|id| self.chat_or_fetch(id))).await;
+        found_or_logged(resolved, "chat search result")
     }
 
     pub async fn get_chat(&self, chat_id: ChatId) -> TdResult<Chat> {
@@ -383,6 +377,12 @@ impl Session {
     /// The counters are independent, so their requests go out together and
     /// one refusal does not leave the others uncleared; the first failure is
     /// what is reported.
+    ///
+    /// The unread counter is cleared by viewing the newest message, and
+    /// `chat.last_message` "may be null if none or unknown". Unigram simply
+    /// sends nothing then; here the newest message is asked for instead, so
+    /// "marked as read" is never said over a counter nothing touched. When
+    /// there is none to view, that is the failure reported.
     pub async fn toggle_chat_read(&self, chat: &Chat) -> TdResult<()> {
         let has_counters = chat.unread_count > 0
             || chat.unread_mention_count > 0
@@ -398,7 +398,30 @@ impl Session {
                 .await
                 .map(drop);
         }
-        self.send_all(chat_read_requests(chat)).await
+        let (newest, lookup) = match (chat.unread_count > 0, &chat.last_message) {
+            (false, _) => (None, Ok(())),
+            (true, Some(last)) => (Some(last.id), Ok(())),
+            (true, None) => match self.newest_message_id(chat.id).await {
+                Ok(id) => (Some(id), Ok(())),
+                Err(error) => (None, Err(error)),
+            },
+        };
+        let sent = self.send_all(chat_read_requests(chat, newest)).await;
+        lookup.and(sent)
+    }
+
+    /// The id of the newest message in a chat, read from TDLib.
+    async fn newest_message_id(&self, chat_id: ChatId) -> TdResult<MessageId> {
+        let newest = HistoryRequest {
+            from_message_id: 0,
+            offset: 0,
+            limit: 1,
+        };
+        self.fetch_history(chat_id, None, &newest)
+            .await?
+            .first()
+            .map(|message| message.id)
+            .ok_or_else(|| TdError::Decode("getChatHistory returned no message to read".into()))
     }
 
     /// Delete/leave semantics ported from Unigram's `DeleteChat`: groups and
@@ -654,12 +677,20 @@ impl Session {
     /// The members of a group or channel.
     ///
     /// A basic group hands its whole membership over inside
-    /// `basicGroupFullInfo`, so its first page is always the complete one;
-    /// `filter` and `offset` are applied to it here ([`basic_group_page`]),
-    /// since TDLib has no request that filters a basic group. A supergroup or channel is paged through
+    /// `basicGroupFullInfo`, so its first page is always the complete one,
+    /// whatever `limit` asked for; `filter` and `offset` are applied to it
+    /// here ([`basic_group_page`]), since TDLib has no request that filters
+    /// a basic group. A supergroup or channel is paged through
     /// `getSupergroupMembers`, which TDLib refuses unless
     /// `supergroupFullInfo.can_get_members` — `profile::profile_tabs`
-    /// consults the same flag so this is not reached where it would fail.
+    /// consults the same flag so this is not reached where it would fail —
+    /// and which returns at most 200 a page, so a larger `limit` is cut to
+    /// that.
+    ///
+    /// A page may therefore hold more or fewer members than `limit`: the next
+    /// `offset` is this one plus `members.len()`, never plus `limit`.
+    /// `total_count` is the size of the list `filter` selects, as TDLib's own
+    /// `chatMembers.total_count` is — not of the whole membership.
     pub async fn chat_members(
         &self,
         chat_id: ChatId,
@@ -678,12 +709,11 @@ impl Session {
                         "basic_group_id": chat.basic_group_id,
                     }))
                     .await?;
-                let members = basic_group_page(
+                let (members, total) = basic_group_page(
                     full["members"].as_array().cloned().unwrap_or_default(),
                     filter,
                     offset,
                 );
-                let total = members.len() as i64;
                 (members, total, false)
             }
             ChatKind::Supergroup { .. } => {
@@ -745,7 +775,7 @@ impl Session {
                         user_id,
                         member_id: MessageSender::User(user_id),
                         inviter_user_id,
-                        tag: tag.clone(),
+                        tag,
                         name: user
                             .as_ref()
                             .map(User::full_name)
@@ -765,7 +795,7 @@ impl Session {
                     user_id: 0,
                     member_id: MessageSender::Chat(sender_chat_id),
                     inviter_user_id,
-                    tag: tag.clone(),
+                    tag,
                     name: self
                         .store
                         .with_chat(sender_chat_id, |chat| chat.title.clone())
@@ -789,23 +819,22 @@ impl Session {
     }
 }
 
-/// One page of a basic group's members, which TDLib hands over whole.
+/// One page of a basic group's members, which TDLib hands over whole, and
+/// the size of the list `filter` selects.
 ///
 /// The membership arrives in one piece, so any page after the first is
-/// empty — paging past it must not repeat it. The filters are answered from
-/// each member's status: administrators are the owner and the admins, and
-/// the restricted and removed lists are empty because a basic group's full
-/// info lists only the people who are in it.
+/// empty — paging past it must not repeat it — while the count stays the
+/// list's, on every page. The filters are answered from each member's
+/// status: administrators are the owner and the admins, and the restricted
+/// and removed lists are empty because a basic group's full info lists only
+/// the people who are in it.
 fn basic_group_page(
     members: Vec<Value>,
     filter: crate::moderation::MemberFilter,
     offset: i64,
-) -> Vec<Value> {
+) -> (Vec<Value>, i64) {
     use crate::moderation::MemberFilter;
-    if offset > 0 {
-        return Vec::new();
-    }
-    match filter {
+    let selected: Vec<Value> = match filter {
         MemberFilter::Recent => members,
         MemberFilter::Administrators => members
             .into_iter()
@@ -817,19 +846,24 @@ fn basic_group_page(
             })
             .collect(),
         MemberFilter::Restricted | MemberFilter::Banned => Vec::new(),
-    }
+    };
+    let total = selected.len() as i64;
+    let page = if offset > 0 { Vec::new() } else { selected };
+    (page, total)
 }
 
 /// The requests that clear a chat's real unread counters, one per counter
-/// that is set.
-fn chat_read_requests(chat: &Chat) -> Vec<Value> {
+/// that is set. `newest` is the message whose viewing clears the unread
+/// count — the chat's last message, or the one read from TDLib when the
+/// chat did not carry it.
+fn chat_read_requests(chat: &Chat, newest: Option<MessageId>) -> Vec<Value> {
     let mut requests = Vec::new();
     if chat.unread_count > 0 {
-        if let Some(last) = &chat.last_message {
+        if let Some(newest) = newest {
             requests.push(json!({
                 "@type": "viewMessages",
                 "chat_id": chat.id,
-                "message_ids": [last.id],
+                "message_ids": [newest],
                 "source": {"@type": "messageSourceChatList"},
                 "force_read": true,
             }));
@@ -974,7 +1008,7 @@ mod tests {
             member(2, "chatMemberStatusMember"),
             member(3, "chatMemberStatusAdministrator"),
         ];
-        let ids = |page: Vec<Value>| -> Vec<i64> {
+        let ids = |(page, _): (Vec<Value>, i64)| -> Vec<i64> {
             page.iter()
                 .map(|m| m["member_id"]["user_id"].as_i64().unwrap_or(0))
                 .collect()
@@ -991,10 +1025,45 @@ mod tests {
             )),
             [1, 3]
         );
-        assert!(basic_group_page(members.clone(), MemberFilter::Banned, 0).is_empty());
-        assert!(basic_group_page(members.clone(), MemberFilter::Restricted, 0).is_empty());
+        assert!(ids(basic_group_page(members.clone(), MemberFilter::Banned, 0)).is_empty());
+        assert!(ids(basic_group_page(
+            members.clone(),
+            MemberFilter::Restricted,
+            0
+        ))
+        .is_empty());
         // The whole membership was the first page; a second repeats nothing.
-        assert!(basic_group_page(members, MemberFilter::Recent, 3).is_empty());
+        assert!(ids(basic_group_page(members, MemberFilter::Recent, 3)).is_empty());
+    }
+
+    /// The count is the selected list's, as `chatMembers.total_count` is
+    /// for a supergroup — and it stays that list's on a page past the first,
+    /// which is empty because the first held everyone.
+    #[test]
+    fn a_basic_group_counts_the_selected_list_on_every_page() {
+        use crate::moderation::MemberFilter;
+        let member = |user_id: i64, status: &str| {
+            json!({
+                "member_id": {"@type": "messageSenderUser", "user_id": user_id},
+                "status": {"@type": status},
+            })
+        };
+        let members = vec![
+            member(1, "chatMemberStatusCreator"),
+            member(2, "chatMemberStatusMember"),
+            member(3, "chatMemberStatusAdministrator"),
+        ];
+        assert_eq!(
+            basic_group_page(members.clone(), MemberFilter::Recent, 0).1,
+            3
+        );
+        assert_eq!(
+            basic_group_page(members.clone(), MemberFilter::Administrators, 0).1,
+            2
+        );
+        let (later, total) = basic_group_page(members, MemberFilter::Recent, 3);
+        assert!(later.is_empty());
+        assert_eq!(total, 3);
     }
 
     #[test]
@@ -1006,7 +1075,7 @@ mod tests {
             "unread_reaction_count": 2,
             "last_message": {"@type": "message", "id": 900, "chat_id": 42},
         }));
-        let requests = chat_read_requests(&busy);
+        let requests = chat_read_requests(&busy, Some(900));
         assert_eq!(
             types(&requests),
             [
@@ -1019,6 +1088,23 @@ mod tests {
         assert_eq!(requests[0]["force_read"], json!(true));
 
         let quiet = chat(json!({"type": {"@type": "chatTypePrivate", "user_id": 5}}));
-        assert!(chat_read_requests(&quiet).is_empty());
+        assert!(chat_read_requests(&quiet, None).is_empty());
+    }
+
+    /// A chat whose last message the snapshot does not carry is read up to
+    /// the newest message TDLib names instead — the counter is never left
+    /// standing behind an empty request list reported as success.
+    #[test]
+    fn the_unread_count_is_cleared_through_whichever_message_is_newest() {
+        let unknown_last = chat(json!({
+            "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "unread_count": 3,
+        }));
+        assert!(unknown_last.last_message.is_none());
+        let requests = chat_read_requests(&unknown_last, Some(77));
+        assert_eq!(types(&requests), ["viewMessages"]);
+        assert_eq!(requests[0]["message_ids"], json!([77]));
+        // Without one, nothing is sent: the caller reports the failed lookup.
+        assert!(chat_read_requests(&unknown_last, None).is_empty());
     }
 }

@@ -99,12 +99,17 @@ pub struct CommandCompletion {
 /// first pressing space — while Enter still sends immediately, trailing space
 /// and all, because TDLib trims it. A caret inside the command word finishes
 /// the whole word (see [`crate::completion::splice`]).
+///
+/// An `@bot` qualifier already attached to that word (`/ki|ck@bot`) is part
+/// of the command being replaced, not text after it: the accepted command
+/// brings its own qualifier, or none, and leaving the old one behind would
+/// read `/kick@moderator @bot`.
 pub fn complete(
     text: &str,
     query: &CommandQuery,
     command: &BotCommand,
 ) -> Option<CommandCompletion> {
-    let splice = crate::completion::splice(
+    let mut splice = crate::completion::splice(
         text,
         query.start,
         &query.prefix,
@@ -112,14 +117,41 @@ pub fn complete(
         is_command_char,
         &command.command,
     )?;
+    absorb_qualifier(text, &mut splice);
     let inserted = format!("{} ", command.typed());
-    let caret = query.start + inserted.chars().count();
+    let caret = splice.replaced.start + inserted.chars().count();
     Some(CommandCompletion {
         text: format!("{}{inserted}{}", splice.head, splice.tail),
         caret,
         replaced: splice.replaced,
         inserted,
     })
+}
+
+/// Widens `splice` over an `@username` qualifier that directly follows the
+/// command word it replaces, and the one space after it.
+///
+/// Only when the replaced range ends on a command character, so the `@` is
+/// glued to the word: after a space it begins a mention of its own, and
+/// after a bare `/` there is no command word for it to qualify.
+fn absorb_qualifier(text: &str, splice: &mut crate::completion::Splice) {
+    let chars: Vec<char> = text.chars().collect();
+    let end = splice.replaced.end;
+    let glued = end > splice.replaced.start + 1
+        && chars.get(end - 1).copied().is_some_and(is_command_char)
+        && chars.get(end) == Some(&'@');
+    if !glued {
+        return;
+    }
+    let mut qualified = end + 1;
+    while chars.get(qualified).copied().is_some_and(is_command_char) {
+        qualified += 1;
+    }
+    if chars.get(qualified) == Some(&' ') {
+        qualified += 1;
+    }
+    splice.replaced.end = qualified;
+    splice.tail = chars[qualified..].iter().collect();
 }
 
 #[cfg(test)]
@@ -269,6 +301,49 @@ mod tests {
         let completed = complete("/ki", &query, &moderator).expect("completion");
         assert_eq!(completed.text, "/kick@moderator ");
         assert_eq!(completed.caret, 16);
+    }
+
+    /// Arrowing back into a command that already names its bot replaces the
+    /// qualifier with the accepted one's, rather than leaving `@bot` behind
+    /// as a mention of its own.
+    #[test]
+    fn an_existing_qualifier_is_replaced_with_the_command() {
+        let moderator = BotCommand {
+            command: "kick".into(),
+            description: String::new(),
+            bot_username: "moderator".into(),
+        };
+        let accept_as = |text: &str, caret: usize, command: &BotCommand| {
+            let query = active_query(text, caret).expect("query");
+            let completed = complete(text, &query, command).expect("completion");
+            let mut edited: Vec<char> = text.chars().collect();
+            edited.splice(completed.replaced.clone(), completed.inserted.chars());
+            assert_eq!(edited.into_iter().collect::<String>(), completed.text);
+            (completed.text, completed.caret)
+        };
+        assert_eq!(
+            accept_as("/kick@bot someone", 3, &moderator),
+            ("/kick@moderator someone".into(), 16)
+        );
+        assert_eq!(
+            accept_as("/ki@bot", 3, &moderator),
+            ("/kick@moderator ".into(), 16)
+        );
+        // A command that needs no qualifier drops the old one.
+        assert_eq!(
+            accept_as("/kick@bot someone", 3, &command("kick", "")),
+            ("/kick someone".into(), 6)
+        );
+        // After a space the `@` starts a mention, which stays.
+        assert_eq!(
+            accept_as("/ki @bot", 3, &moderator),
+            ("/kick@moderator @bot".into(), 16)
+        );
+        // Text the command does not contain is still not the command's.
+        assert_eq!(
+            accept_as("/kix@bot", 3, &command("kick", "")),
+            ("/kick x@bot".into(), 6)
+        );
     }
 
     /// Completion is character-based, so a caret past a multi-byte character

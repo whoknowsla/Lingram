@@ -3,14 +3,21 @@
 //! (re)subscribes performs a snapshot rebuild first, then applies events, so
 //! gaps cannot occur (subscribe-then-snapshot ordering).
 //!
-//! Delivery is lossless and unbounded, and the two high-rate streams are
+//! Delivery is lossless and unbounded, and the high-rate streams are
 //! coalesced per subscriber (`rust-architecture.md`, "Backpressure"): while a
 //! [`SemanticEvent::FileUpdated`] for a file — or a
-//! [`SemanticEvent::CallSignalingData`] for a call — is still waiting in a
-//! subscriber's queue, another one for the same id is not queued behind it.
-//! Both only say "re-read the store", and the one already waiting will.
-//! Without that a consumer that falls behind a download's progress ticks
-//! queues every one of them.
+//! [`SemanticEvent::CallSignalingData`] for a call, or a
+//! [`SemanticEvent::GroupCallParticipantsChanged`] for a group call — is
+//! still waiting in a subscriber's queue, another one for the same id is not
+//! queued behind it. All three carry nothing but the id and only say
+//! "re-read the store", and the one already waiting will. Without that a
+//! consumer that falls behind a download's progress ticks, or a busy video
+//! chat's participant updates, queues every one of them.
+//!
+//! Nothing else is coalesced, deliberately: a history change carries the
+//! change itself (which message was sent, replaced or deleted), and a
+//! notification change whether it was a removal, so dropping a later one
+//! would lose what it says.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -224,6 +231,7 @@ impl EventFilter {
 enum Coalesced {
     File(FileId),
     CallSignals(CallId),
+    GroupCallParticipants(GroupCallId),
 }
 
 impl Coalesced {
@@ -232,6 +240,9 @@ impl Coalesced {
             SemanticEvent::FileUpdated { file_id } => Some(Coalesced::File(*file_id)),
             SemanticEvent::CallSignalingData { call_id, .. } => {
                 Some(Coalesced::CallSignals(*call_id))
+            }
+            SemanticEvent::GroupCallParticipantsChanged { group_call_id } => {
+                Some(Coalesced::GroupCallParticipants(*group_call_id))
             }
             _ => None,
         }
@@ -433,6 +444,50 @@ mod tests {
         // Taken, so the next change is announced again.
         hub.publish(SemanticEvent::FileUpdated { file_id: 12 });
         assert!(file_rx.try_recv().is_ok());
+    }
+
+    /// A busy video chat's participant updates wait once per call, like
+    /// file progress: the one queued re-reads every change behind it, and
+    /// taking it lets the next one through. Another call is its own key.
+    #[test]
+    fn participant_changes_wait_once_per_group_call() {
+        let hub = EventHub::default();
+        let mut rx = hub.subscribe(EventFilter::Calls);
+        for group_call_id in [5, 5, 6, 5, 6] {
+            hub.publish(SemanticEvent::GroupCallParticipantsChanged { group_call_id });
+        }
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            SemanticEvent::GroupCallParticipantsChanged { group_call_id: 5 }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            SemanticEvent::GroupCallParticipantsChanged { group_call_id: 6 }
+        );
+        assert!(rx.try_recv().is_err(), "a duplicate was queued");
+
+        hub.publish(SemanticEvent::GroupCallParticipantsChanged { group_call_id: 5 });
+        assert!(rx.try_recv().is_ok());
+    }
+
+    /// History changes carry the change itself, so none is ever merged into
+    /// another: each one a lagging consumer has not taken is still there.
+    #[test]
+    fn history_changes_are_never_coalesced() {
+        let hub = EventHub::default();
+        let mut rx = hub.subscribe(EventFilter::Chat(7));
+        for change in [
+            HistoryChange::NewMessage(1),
+            HistoryChange::NewMessage(1),
+            HistoryChange::Deleted(vec![1]),
+        ] {
+            hub.publish(SemanticEvent::HistoryChanged { chat_id: 7, change });
+        }
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 3);
     }
 
     /// Coalescing is per key and per subscriber: another call's packets and

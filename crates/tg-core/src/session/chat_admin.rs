@@ -25,6 +25,16 @@ impl Session {
     /// grows. A channel has no basic form and is always a supergroup with
     /// `is_channel` set.
     ///
+    /// `members` are invited by `createNewBasicGroupChat` itself.
+    /// `createNewSupergroupChat` takes no member list — Unigram's channel
+    /// flow invites people afterwards, as a step of its own — so a channel
+    /// asked for with members is refused before anything is created, rather
+    /// than created without them and reported as made.
+    ///
+    /// The title is TDLib's to judge: it refuses an empty one itself ("Title
+    /// must be non-empty", after stripping the invisible characters a
+    /// `trim` here would keep), and that answer is the true one to report.
+    ///
     /// The returned id is only handed back once the reducer has seen the
     /// chat, so the caller may open it immediately.
     pub async fn create_chat(
@@ -35,10 +45,12 @@ impl Session {
         members: &[UserId],
         message_auto_delete_time: i64,
     ) -> TdResult<CreatedChat> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(TdError::Decode("a chat needs a name".into()));
+        if kind == NewChatKind::Channel && !members.is_empty() {
+            return Err(TdError::Decode(
+                "a channel is created without members; invite them once it exists".into(),
+            ));
         }
+        let title = title.trim();
         // Trimmed once, so a group and a channel keep the same text.
         let description = description.trim();
         let events = self.subscribe(EventFilter::ChatList);
@@ -61,7 +73,10 @@ impl Session {
                             .collect()
                     })
                     .unwrap_or_default();
-                (response["chat_id"].as_i64().unwrap_or(0), failed)
+                (
+                    created_chat_id(&response, "chat_id", "createNewBasicGroupChat")?,
+                    failed,
+                )
             }
             NewChatKind::Channel => {
                 let response = self
@@ -76,7 +91,10 @@ impl Session {
                         "for_import": false,
                     }))
                     .await?;
-                (response["id"].as_i64().unwrap_or(0), Vec::new())
+                (
+                    created_chat_id(&response, "id", "createNewSupergroupChat")?,
+                    Vec::new(),
+                )
             }
         };
         self.wait_for_chat(chat_id, events).await?;
@@ -86,7 +104,7 @@ impl Session {
         let mut description_error = None;
         if kind == NewChatKind::Group && !description.is_empty() {
             if let Err(error) = self.set_chat_description(chat_id, description).await {
-                description_error = Some(error.to_string());
+                description_error = Some(error);
             }
         }
         Ok(CreatedChat {
@@ -250,7 +268,7 @@ impl Session {
                 "chat_id": chat_id,
             }))
             .await?;
-        let upgraded = response["id"].as_i64().unwrap_or(0);
+        let upgraded = created_chat_id(&response, "id", "upgradeBasicGroupChatToSupergroupChat")?;
         self.wait_for_chat(upgraded, events).await?;
         Ok(upgraded)
     }
@@ -415,4 +433,36 @@ impl Session {
 /// by, which is a different question from which one this client may edit.
 fn parse_active_usernames(usernames: &Value) -> Vec<String> {
     parse_string_list(&usernames["active_usernames"])
+}
+
+/// The id of the chat a creating request made, named after that request
+/// when it is missing. A made-up 0 would only be refused later, by
+/// `wait_for_chat`, with nothing to say which request failed to answer.
+fn created_chat_id(response: &Value, field: &str, request: &str) -> TdResult<ChatId> {
+    response[field]
+        .as_i64()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| TdError::Decode(format!("{request} returned no chat identifier")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_created_chat_without_an_id_names_the_request() {
+        let created = json!({"@type": "chat", "id": 42});
+        assert_eq!(
+            created_chat_id(&created, "id", "createNewSupergroupChat").ok(),
+            Some(42)
+        );
+        for missing in [json!({"@type": "chat"}), json!({"@type": "chat", "id": 0})] {
+            let error = created_chat_id(&missing, "id", "createNewSupergroupChat")
+                .expect_err("no id is not an id");
+            assert!(
+                error.to_string().contains("createNewSupergroupChat"),
+                "{error}"
+            );
+        }
+    }
 }

@@ -109,6 +109,7 @@ chat-view-could-not-send = Gönderilemedi: { $error }
 ## Yanıtlamak ve düzenlemek
 
 chat-view-reply-not-allowed = Burada mesaj gönderemediğiniz için yanıt da veremezsiniz
+chat-view-reply-while-editing = Bir mesajı düzenliyorsunuz. Yanıtlamak için düzenlemeyi bitirin ya da iptal edin
 chat-view-reply-refused = Bu mesaja yanıt verilemez
 chat-view-replying-to-message = Mesaj yanıtlanıyor
 chat-view-replying-to = { $name } yanıtlanıyor

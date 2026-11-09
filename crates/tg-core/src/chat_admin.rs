@@ -23,6 +23,11 @@ use crate::types::{ChatKind, ChatMemberStatus, ChatPermissions};
 pub const USERNAME_MIN_LENGTH: usize = 5;
 pub const USERNAME_MAX_LENGTH: usize = 32;
 
+/// The longest chat title, in characters: "1-128 characters" in TDLib's
+/// schema for `createNewBasicGroupChat`, `createNewSupergroupChat` and
+/// `setChatTitle` (`ChatManager::MAX_TITLE_LENGTH`).
+pub const TITLE_MAX_LENGTH: usize = 128;
+
 /// Which of the two things the "new chat" flow is creating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewChatKind {
@@ -44,12 +49,23 @@ impl NewChatKind {
 pub enum TitleProblem {
     /// Unigram's `CanCreate => !string.IsNullOrWhiteSpace(Title)`.
     Empty,
+    /// Longer than [`TITLE_MAX_LENGTH`]. TDLib does not refuse such a title:
+    /// `clean_name` cuts it to the limit and saves the rest, so the chat
+    /// would carry a name the user never typed and was never told about.
+    TooLong,
 }
 
 /// Whether the title a new or edited chat was given is usable.
+///
+/// Counted in characters after trimming, as TDLib counts it (`clean_name`
+/// trims, then truncates to that many code points), so a title in a
+/// non-Latin script is not refused a quarter of the way in.
 pub fn title_problem(title: &str) -> Option<TitleProblem> {
-    if title.trim().is_empty() {
+    let title = title.trim();
+    if title.is_empty() {
         Some(TitleProblem::Empty)
+    } else if title.chars().count() > TITLE_MAX_LENGTH {
+        Some(TitleProblem::TooLong)
     } else {
         None
     }
@@ -149,7 +165,7 @@ impl UsernameAvailability {
 }
 
 /// A group or channel that was just created.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CreatedChat {
     pub chat_id: crate::types::ChatId,
     /// People whose privacy settings refused the invitation. Unigram shows
@@ -159,8 +175,10 @@ pub struct CreatedChat {
     /// created. `createNewBasicGroupChat` has no room for one, so a group's
     /// description is a second request that can fail on its own — and a
     /// created chat must not be reported as a failure, nor a lost
-    /// description as a success.
-    pub description_error: Option<String>,
+    /// description as a success. Kept as TDLib's error, not its text, so a
+    /// caller can still tell a refusal from a flood wait; it becomes words
+    /// only where it is said.
+    pub description_error: Option<crate::TdError>,
 }
 
 /// The server-owned state an edit surface is built from.
@@ -263,13 +281,24 @@ pub fn edit_rights(permissions: ChatPermissions, status: ChatMemberStatus) -> Ed
             can_restrict_members: false,
         },
         ChatMemberStatus::Restricted {
-            permissions: own, ..
+            is_member: true,
+            permissions: own,
+            ..
         } => EditRights {
             can_change_info: own.can_change_info,
             can_invite_users: own.can_invite_users,
             can_restrict_members: false,
         },
-        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => EditRights::default(),
+        // Restricted and then gone is not in the chat at all, exactly like
+        // `Left` (`permissions::send_rights` reads it the same way): the
+        // permissions it still carries are what applies if they come back,
+        // and offering the name or invite rows on them would only plan
+        // writes the server refuses.
+        ChatMemberStatus::Restricted {
+            is_member: false, ..
+        }
+        | ChatMemberStatus::Left
+        | ChatMemberStatus::Banned { .. } => EditRights::default(),
     }
 }
 
@@ -358,11 +387,13 @@ pub fn edit_sections(state: &ChatEditState) -> EditSections {
 
 pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
     let rights = edit_rights(facts.permissions, facts.status);
-    let is_channel = facts.kind.is_channel();
     let creator = facts.status.is_creator();
 
-    if matches!(facts.kind, ChatKind::BasicGroup) {
-        return EditSections {
+    // Every kind is named: a kind added later has to be given its sections
+    // here, rather than silently inheriting a supergroup's — `delete` and
+    // `permissions` included.
+    match facts.kind {
+        ChatKind::BasicGroup => EditSections {
             name: rights.can_change_info,
             chat_type: creator,
             history: creator,
@@ -378,30 +409,25 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // A basic group is not a supergroup, and Telegram does not offer
             // the conversion in one step.
             topics: false,
-        };
-    }
-    if matches!(
-        facts.kind,
-        ChatKind::Private { .. } | ChatKind::Secret { .. }
-    ) {
-        return EditSections::default();
-    }
-
-    EditSections {
-        name: rights.can_change_info,
-        chat_type: creator,
-        history: rights.can_change_info
-            && !facts.is_public
-            && !is_channel
-            && !facts.has_linked_chat,
-        permissions: !is_channel && rights.can_restrict_members,
-        sign_messages: is_channel && rights.can_change_info,
-        invite_link: rights.can_invite_users && !facts.is_public,
-        delete: creator,
-        moderation: !is_channel && rights.can_restrict_members,
-        // Owner only, as TDLib requires, and never on a discussion group:
-        // "Discussion supergroups can't be converted to forums".
-        topics: !is_channel && creator && !facts.has_linked_chat,
+        },
+        // A one-to-one chat has nothing this surface edits.
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => EditSections::default(),
+        ChatKind::Supergroup { is_channel } => EditSections {
+            name: rights.can_change_info,
+            chat_type: creator,
+            history: rights.can_change_info
+                && !facts.is_public
+                && !is_channel
+                && !facts.has_linked_chat,
+            permissions: !is_channel && rights.can_restrict_members,
+            sign_messages: is_channel && rights.can_change_info,
+            invite_link: rights.can_invite_users && !facts.is_public,
+            delete: creator,
+            moderation: !is_channel && rights.can_restrict_members,
+            // Owner only, as TDLib requires, and never on a discussion group:
+            // "Discussion supergroups can't be converted to forums".
+            topics: !is_channel && creator && !facts.has_linked_chat,
+        },
     }
 }
 
@@ -430,6 +456,15 @@ pub enum PermissionFlag {
 }
 
 /// Unigram's `SupergroupPermissionsPage` order.
+///
+/// Two `ChatPermissions` fields are deliberately not rows here:
+/// `can_edit_tag` and `can_create_topics`. They are not lost by a save
+/// either: `setChatPermissions` replaces the whole object, and the draft
+/// starts as a copy of the server's ([`ChatEditDraft::from_state`]), so
+/// both go back exactly as they came. The test
+/// `the_rows_cover_every_permission_but_the_two_carried_through` keeps this
+/// list honest: a new `ChatPermissions` field fails it until it is given a
+/// row or named as carried through.
 pub const PERMISSION_FLAGS: [PermissionFlag; 14] = [
     PermissionFlag::SendBasicMessages,
     PermissionFlag::SendPhotos,
@@ -587,9 +622,13 @@ pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange>
     // A malformed link is never written, and above all never upgrades a
     // basic group for a write that is bound to be refused; the surface says
     // what is wrong with it before saving. Clearing the link is always fine.
+    // Both sides trimmed, as the title is: this flag is what upgrades a basic
+    // group, and stray whitespace on the server's copy must not read as a
+    // change. Case is compared exactly — a link whose capitals changed is a
+    // real edit, and Telegram keeps the capitals it is given.
     let username = draft.username.trim().to_owned();
     let wants_username = sections.chat_type
-        && username != state.username
+        && username != state.username.trim()
         && (username.is_empty() || username_problem(&username).is_none());
     let wants_history =
         sections.history && draft.is_all_history_available != state.is_all_history_available;
@@ -925,6 +964,103 @@ mod tests {
         draft.title = "   ".into();
         assert!(plan(&state, &draft).is_empty());
         assert_eq!(title_problem("   "), Some(TitleProblem::Empty));
+    }
+
+    /// TDLib cuts a longer title to 128 characters and saves the rest, so
+    /// one over the limit is a problem to report, not a title to send.
+    /// Counted in characters after trimming, as TDLib counts it.
+    #[test]
+    fn a_title_past_the_limit_is_a_problem_not_a_truncation() {
+        assert_eq!(title_problem(&"a".repeat(TITLE_MAX_LENGTH)), None);
+        assert_eq!(
+            title_problem(&"a".repeat(TITLE_MAX_LENGTH + 1)),
+            Some(TitleProblem::TooLong)
+        );
+        assert_eq!(title_problem(&"é".repeat(TITLE_MAX_LENGTH)), None);
+        assert_eq!(
+            title_problem(&format!("  {}  ", "a".repeat(TITLE_MAX_LENGTH))),
+            None
+        );
+    }
+
+    /// Stray whitespace on the server's copy of the link is not a change:
+    /// it would write the link again, and on a basic group upgrade it.
+    #[test]
+    fn untouched_whitespace_around_the_link_is_not_a_change() {
+        let mut state = supergroup(false);
+        state.username = "lingram_test ".into();
+        state.active_usernames = vec!["lingram_test".into()];
+        assert!(plan(&state, &ChatEditDraft::from_state(&state)).is_empty());
+
+        // A changed capital is a real edit, and is written.
+        let mut draft = ChatEditDraft::from_state(&state);
+        draft.username = "Lingram_test".into();
+        assert_eq!(
+            plan(&state, &draft),
+            vec![ChatEditChange::Username("Lingram_test".into())]
+        );
+    }
+
+    /// Restricted and then gone is outside the chat, like `Left`: the
+    /// permissions it still carries are not rights to edit with.
+    #[test]
+    fn a_restricted_user_who_left_has_no_edit_rights() {
+        let mut own = ChatPermissions::NONE;
+        own.can_change_info = true;
+        own.can_invite_users = true;
+        let restricted = |is_member| ChatMemberStatus::Restricted {
+            is_member,
+            restricted_until_date: 0,
+            permissions: own,
+        };
+        assert_eq!(
+            edit_rights(ChatPermissions::default(), restricted(true)),
+            EditRights {
+                can_change_info: true,
+                can_invite_users: true,
+                can_restrict_members: false,
+            }
+        );
+        assert_eq!(
+            edit_rights(ChatPermissions::default(), restricted(false)),
+            EditRights::default()
+        );
+        assert!(!edit_sections_for(SectionFacts {
+            kind: ChatKind::Supergroup { is_channel: false },
+            is_public: false,
+            has_linked_chat: false,
+            permissions: ChatPermissions::default(),
+            status: restricted(false),
+        })
+        .any());
+    }
+
+    /// Every row is one `ChatPermissions` field, no field has two rows, and
+    /// the only fields without one are the two the page carries through
+    /// untouched. A field added to `ChatPermissions` fails this until it is
+    /// given a row or named here.
+    #[test]
+    fn the_rows_cover_every_permission_but_the_two_carried_through() {
+        let mut covered = ChatPermissions::NONE;
+        for (index, flag) in PERMISSION_FLAGS.iter().enumerate() {
+            assert!(
+                !PERMISSION_FLAGS[..index].contains(flag),
+                "{flag:?} is listed twice"
+            );
+            let before = covered;
+            flag.set(&mut covered, true);
+            assert_ne!(covered, before, "{flag:?} shares a field with another row");
+            assert!(flag.get(&covered));
+        }
+        assert_eq!(
+            covered,
+            ChatPermissions {
+                can_edit_tag: false,
+                can_create_topics: false,
+                ..ChatPermissions::ALL
+            }
+        );
+        assert_eq!(granted_permission_count(&ChatPermissions::ALL), 14);
     }
 
     /// A section the user cannot reach must not be written either: the plan

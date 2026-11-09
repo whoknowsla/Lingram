@@ -309,22 +309,7 @@ impl Session {
     /// connection would otherwise look.
     async fn fetch_users(&self, ids: Vec<UserId>, purpose: &str) -> Vec<User> {
         let fetched = join_all(ids.into_iter().map(|id| self.fetch_user(id))).await;
-        let mut users = Vec::with_capacity(fetched.len());
-        let mut skipped = 0usize;
-        let mut first_error = None;
-        for user in fetched {
-            match user {
-                Ok(user) => users.push(user),
-                Err(error) => {
-                    skipped += 1;
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            tracing::warn!(skipped, %error, "{purpose}: some users could not be fetched and were left out");
-        }
-        users
+        found_or_logged(fetched, purpose)
     }
 
     /// One chat, from the store when it is there and from TDLib when it is
@@ -550,6 +535,28 @@ impl<T> Drop for RuntimeTask<T> {
         // A no-op for work that already finished.
         self.0.abort();
     }
+}
+
+/// What a batch of lookups found, in the order asked for. One that failed is
+/// left out and named in the log with `purpose` — a short list with no trace
+/// of why is how a broken connection would otherwise look.
+fn found_or_logged<T>(fetched: Vec<TdResult<T>>, purpose: &str) -> Vec<T> {
+    let mut found = Vec::with_capacity(fetched.len());
+    let mut skipped = 0usize;
+    let mut first_error = None;
+    for item in fetched {
+        match item {
+            Ok(item) => found.push(item),
+            Err(error) => {
+                skipped += 1;
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        tracing::warn!(skipped, %error, "{purpose}: some could not be fetched and were left out");
+    }
+    found
 }
 
 /// Awaits every future together and returns their outputs in order.

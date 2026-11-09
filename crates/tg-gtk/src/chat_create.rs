@@ -180,8 +180,14 @@ pub fn present(
             let problem = chat_admin::title_problem(&name.text());
             create.set_sensitive(problem.is_none());
             status.set_label(&match problem {
-                Some(_) if is_channel => t!("chat-create-status-channel-name"),
-                Some(_) => t!("chat-create-status-group-name"),
+                Some(chat_admin::TitleProblem::TooLong) => t!(
+                    "chat-create-status-name-too-long",
+                    max = chat_admin::TITLE_MAX_LENGTH
+                ),
+                Some(chat_admin::TitleProblem::Empty) if is_channel => {
+                    t!("chat-create-status-channel-name")
+                }
+                Some(chat_admin::TitleProblem::Empty) => t!("chat-create-status-group-name"),
                 None if is_channel => t!("chat-create-status-channel-ready"),
                 None => t!("chat-create-status-group-ready"),
             });

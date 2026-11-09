@@ -5,6 +5,7 @@
 
 chat-create-status-group-name = Bir grup adı girin.
 chat-create-status-channel-name = Bir kanal adı girin.
+chat-create-status-name-too-long = Ad en fazla { $max } karakter olabilir.
 chat-create-status-group-ready = Grup oluşturulmaya hazır.
 chat-create-status-channel-ready = Kanal oluşturulmaya hazır.
 chat-create-description = Açıklama
@@ -67,6 +68,7 @@ chat-edit-checking-link = Bağlantı kontrol ediliyor…
 chat-edit-link-check-failed = Bağlantı kontrol edilemedi: { $error }
 chat-edit-link-not-checked = Bağlantı henüz kontrol edilmedi.
 chat-edit-name-empty = Bu sohbet için bir ad girin.
+chat-edit-name-too-long = Ad en fazla { $max } karakter olabilir.
 chat-edit-saving = Kaydediliyor…
 chat-edit-saving-close-again = Kaydediliyor… Hemen çıkmak için yeniden kapatın; sonuç yine de duyurulacak
 chat-edit-partial = { $count ->

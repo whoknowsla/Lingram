@@ -1019,6 +1019,12 @@ impl Editor {
                 self.saving.end();
                 self.report(&match problem {
                     chat_admin::TitleProblem::Empty => t!("chat-edit-name-empty"),
+                    chat_admin::TitleProblem::TooLong => {
+                        t!(
+                            "chat-edit-name-too-long",
+                            max = chat_admin::TITLE_MAX_LENGTH
+                        )
+                    }
                 });
                 return;
             }

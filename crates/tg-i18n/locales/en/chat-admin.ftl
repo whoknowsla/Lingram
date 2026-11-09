@@ -5,6 +5,8 @@
 
 chat-create-status-group-name = Enter a group name.
 chat-create-status-channel-name = Enter a channel name.
+# { $max } is the longest a chat's name may be, in characters (128).
+chat-create-status-name-too-long = A name can be at most { $max } characters.
 chat-create-status-group-ready = Ready to create the group.
 chat-create-status-channel-ready = Ready to create the channel.
 chat-create-description = Description
@@ -71,6 +73,8 @@ chat-edit-checking-link = Checking the link…
 chat-edit-link-check-failed = The link could not be checked: { $error }
 chat-edit-link-not-checked = The link has not been checked yet.
 chat-edit-name-empty = Enter a name for this chat.
+# { $max } is the longest a chat's name may be, in characters (128).
+chat-edit-name-too-long = A name can be at most { $max } characters.
 chat-edit-saving = Saving…
 # Said when the window is asked to close while a save or deletion is still
 # waiting for Telegram. A second close does close it.

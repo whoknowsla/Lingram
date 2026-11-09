@@ -28,7 +28,12 @@ pub struct Composer {
     /// Entities mirrored from rich spans in the GTK buffer. Named mentions
     /// must survive draft round-trips and edits even though the visible text
     /// is just the person's name.
-    pub entities: serde_json::Value,
+    ///
+    /// Raw TDLib entities, as [`FormattedText`] carries them everywhere.
+    /// Private, so they only ever arrive with the text they belong to — a
+    /// whole `FormattedText` from the widget, a draft or an edit — and are
+    /// read the same way, through [`Composer::formatted_text`].
+    entities: serde_json::Value,
     pub header: ComposerHeader,
     /// True once the user typed since the last draft application/flush;
     /// remote drafts are ignored while dirty (last-writer-wins with local
@@ -108,17 +113,28 @@ impl Composer {
         }
     }
 
-    pub fn begin_reply(&mut self, message_id: MessageId, sender: String, preview: String) {
-        // Reply replaces an existing reply header; edit state is exclusive
-        // and must be cancelled explicitly first.
-        if !self.is_editing() {
-            self.header = ComposerHeader::Reply {
-                message_id,
-                sender,
-                preview,
-            };
-            self.dirty = true;
+    /// Starts replying to `message_id`, and says whether it did.
+    ///
+    /// A reply replaces an existing reply header; edit state is exclusive
+    /// and must be cancelled explicitly first, so while editing nothing
+    /// changes and this returns false — the caller must not then announce a
+    /// reply the composer never took.
+    ///
+    /// Naming the message already replied to changes only what the header
+    /// says, not the draft — which is how the reply header of an applied
+    /// draft is filled in — so it leaves the composer as clean as it was.
+    pub fn begin_reply(&mut self, message_id: MessageId, sender: String, preview: String) -> bool {
+        if self.is_editing() {
+            return false;
         }
+        let retargeted = self.reply_to() != Some(message_id);
+        self.header = ComposerHeader::Reply {
+            message_id,
+            sender,
+            preview,
+        };
+        self.dirty |= retargeted;
+        true
     }
 
     /// Enters edit mode. The draft being written is set aside, not saved or
@@ -209,6 +225,10 @@ impl Composer {
         };
         let current_reply = self.reply_to();
         if self.text == new_text && self.entities == new_entities && current_reply == new_reply {
+            // Nothing to show, but the composer now holds what the server
+            // holds: it is clean, and the next flush has nothing to send.
+            self.dirty = false;
+            self.last_saved = self.snapshot();
             return false;
         }
         self.text = new_text;
@@ -227,7 +247,10 @@ impl Composer {
             };
         }
         self.dirty = false;
-        self.last_saved = draft.cloned();
+        // In the composer's own normal form, which `draft_to_flush` compares
+        // against: a blank draft is "no draft", and recording it as one
+        // would have the next flush clear it on the server for nothing.
+        self.last_saved = self.snapshot();
         true
     }
 
@@ -503,6 +526,82 @@ mod tests {
             &c.header,
             ComposerHeader::Reply { message_id: 78, sender, .. } if sender.is_empty()
         ));
+    }
+
+    /// A draft that matches what the composer already holds changes nothing
+    /// on screen, but it does say the server has that text: the composer is
+    /// clean again, so the next remote draft is not ignored, and the next
+    /// flush has nothing to send.
+    #[test]
+    fn a_draft_equal_to_the_composer_leaves_it_in_sync() {
+        let mut c = Composer::new();
+        c.set_text_from_user("same".into());
+        let same = Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("same"),
+        };
+        assert!(!c.apply_draft(Some(&same), false));
+        assert_eq!(c.draft_to_flush(), None, "the server already has it");
+
+        let newer = Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("from another device"),
+        };
+        assert!(c.apply_draft(Some(&newer), true));
+        assert_eq!(c.text, "from another device");
+    }
+
+    /// Filling in the sender and preview of a restored draft's reply header
+    /// is not an edit: the composer stays clean, so a newer draft from
+    /// another device still applies. A different target is an edit.
+    #[test]
+    fn naming_the_same_reply_target_does_not_dirty_the_composer() {
+        let mut c = Composer::new();
+        let restored = Draft {
+            reply_to_message_id: Some(77),
+            text: FormattedText::plain("answer"),
+        };
+        assert!(c.apply_draft(Some(&restored), false));
+        assert!(c.begin_reply(77, "Alice".into(), "hi".into()));
+        assert_eq!(c.draft_to_flush(), None);
+        let newer = Draft {
+            reply_to_message_id: Some(77),
+            text: FormattedText::plain("answer, revised"),
+        };
+        assert!(c.apply_draft(Some(&newer), true));
+        assert_eq!(c.text, "answer, revised");
+
+        assert!(c.begin_reply(78, "Bob".into(), String::new()));
+        let flushed = c.draft_to_flush().expect("a new target is a change");
+        assert_eq!(flushed.unwrap().reply_to_message_id, Some(78));
+    }
+
+    /// A blank draft is no draft: recorded as itself, the next flush would
+    /// clear it on the server although nobody touched the composer.
+    #[test]
+    fn a_blank_draft_is_not_cleared_again_on_the_next_flush() {
+        let mut c = Composer::new();
+        let blank = Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("  "),
+        };
+        assert!(c.apply_draft(Some(&blank), false));
+        assert_eq!(c.draft_to_flush(), None);
+    }
+
+    /// While an edit holds the composer a reply cannot start, and the caller
+    /// is told so rather than left to announce one.
+    #[test]
+    fn a_reply_is_refused_while_editing() {
+        let mut c = Composer::new();
+        c.begin_edit(9, FormattedText::plain("original"));
+        assert!(!c.begin_reply(77, "Alice".into(), "hi".into()));
+        assert!(c.is_editing());
+        assert_eq!(c.reply_to(), None);
+
+        assert!(c.cancel_header());
+        assert!(c.begin_reply(77, "Alice".into(), "hi".into()));
+        assert_eq!(c.reply_to(), Some(77));
     }
 
     #[test]

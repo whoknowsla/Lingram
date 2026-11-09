@@ -8,7 +8,17 @@
 //! 3. A `.env` file at one of a *fixed* set of locations (see
 //!    [`env_file_candidates`]). When none exists an empty one is created at
 //!    the XDG configuration path, mode `0600`, and loading fails with
-//!    [`ConfigError::Missing`] naming it.
+//!    [`ConfigError::Missing`] naming it; when one is there but gave nothing
+//!    usable, with [`ConfigError::Unusable`] instead.
+//!
+//! The first step that has both values wins, and nothing later can override
+//! it. In particular a binary built with credentials baked in always uses
+//! them: neither `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` in the environment nor
+//! `LINGRAM_ENV_FILE` can point a release build at another application. That
+//! is deliberate — which application a user's traffic is attributed to is
+//! the build's decision, not something whoever launches the process may
+//! change. A value that is blank once trimmed counts as absent at every
+//! step, exactly like an empty one.
 //!
 //! Two rules the third step follows, both learned from a security review:
 //!
@@ -70,6 +80,19 @@ pub enum ConfigError {
          https://my.telegram.org/apps and put its api_id and api_hash in {0}"
     )]
     Missing(PathBuf),
+    /// The XDG `.env` is already there — an earlier run's empty template,
+    /// or a file that was refused — and still no step gave credentials.
+    /// Told apart from [`ConfigError::Missing`] so the user is not sent to
+    /// fill in a file they already filled in without being told why it did
+    /// not count.
+    #[error(
+        "Telegram credentials not found. {0} exists but gave no usable \
+         api_id and api_hash: both must be filled in, and the file must be a \
+         regular file that only you own and only you can write (the log says \
+         why a file was refused). Register an application at \
+         https://my.telegram.org/apps if you have none"
+    )]
+    Unusable(PathBuf),
     #[error("cannot create {path}: {source}")]
     Io {
         path: PathBuf,
@@ -83,38 +106,56 @@ impl ApiCredentials {
     /// Loads credentials following the module-level resolution order.
     pub fn load() -> Result<Self, ConfigError> {
         if let (Some(id), Some(hash)) = (BAKED_API_ID, BAKED_API_HASH) {
-            if !id.is_empty() && !hash.is_empty() {
-                return Self::parse(id, hash);
+            if let Some(credentials) = Self::from_pair(id, hash) {
+                return credentials;
             }
         }
         if let (Ok(id), Ok(hash)) = (
             std::env::var("TELEGRAM_API_ID"),
             std::env::var("TELEGRAM_API_HASH"),
         ) {
-            if !id.is_empty() && !hash.is_empty() {
-                return Self::parse(&id, &hash);
+            if let Some(credentials) = Self::from_pair(&id, &hash) {
+                return credentials;
             }
         }
         for candidate in env_file_candidates() {
             let Some(content) = read_trusted(&candidate) else {
                 continue;
             };
-            if let Some((id, hash)) = parse_env_file(&content) {
-                return Self::parse(&id, &hash);
+            if let Some(credentials) =
+                parse_env_file(&content).and_then(|(id, hash)| Self::from_pair(&id, &hash))
+            {
+                return credentials;
             }
         }
         // Nothing anywhere. Leave the user a file to fill in rather than a
-        // path they have to guess, and say which one it is.
+        // path they have to guess, and say which one it is — or, when a file
+        // is already there, that it is the one that did not count.
         let path = config_env_path()?;
-        create_empty_env_file(&path)?;
-        Err(ConfigError::Missing(path))
+        if create_empty_env_file(&path)? {
+            Err(ConfigError::Missing(path))
+        } else {
+            Err(ConfigError::Unusable(path))
+        }
     }
 
-    fn parse(id: &str, hash: &str) -> Result<Self, ConfigError> {
-        Ok(Self {
-            api_id: id.trim().parse().map_err(|_| ConfigError::BadApiId)?,
-            api_hash: hash.trim().to_owned(),
-        })
+    /// One step's pair, or `None` when either value is blank once trimmed,
+    /// so the next step is tried — the one place that decides what counts as
+    /// set. A quoted `"   "` used to pass an emptiness check made before
+    /// trimming and reach TDLib as an empty `api_hash`.
+    fn from_pair(id: &str, hash: &str) -> Option<Result<Self, ConfigError>> {
+        let (id, hash) = (id.trim(), hash.trim());
+        if id.is_empty() || hash.is_empty() {
+            return None;
+        }
+        Some(
+            id.parse()
+                .map(|api_id| Self {
+                    api_id,
+                    api_hash: hash.to_owned(),
+                })
+                .map_err(|_| ConfigError::BadApiId),
+        )
     }
 }
 
@@ -203,6 +244,11 @@ fn read_trusted(path: &Path) -> Option<String> {
 /// number", a quoted hash as TDLib refusing the application: an `export `
 /// prefix, spaces around `=`, a value in matching single or double quotes
 /// (taken literally), and a ` # comment` after an unquoted value.
+///
+/// A quoted value followed by anything but a comment (`"abc"def`) is not a
+/// shape any of those tools agree on, and taking the quoted part would turn
+/// a typo into a credential that is silently wrong. Such a key is left unset
+/// and the line is logged by key, never by value.
 fn parse_env_file(content: &str) -> Option<(String, String)> {
     let (mut id, mut hash) = (None, None);
     for line in content.lines() {
@@ -214,10 +260,17 @@ fn parse_env_file(content: &str) -> Option<(String, String)> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        match key.trim_end() {
-            "TELEGRAM_API_ID" => id = Some(env_value(value)),
-            "TELEGRAM_API_HASH" => hash = Some(env_value(value)),
-            _ => {}
+        let slot = match key.trim_end() {
+            "TELEGRAM_API_ID" => &mut id,
+            "TELEGRAM_API_HASH" => &mut hash,
+            _ => continue,
+        };
+        *slot = env_value(value);
+        if slot.is_none() {
+            tracing::warn!(
+                key = key.trim_end(),
+                "ignoring a .env value with text after its closing quote"
+            );
         }
     }
     match (id, hash) {
@@ -227,13 +280,16 @@ fn parse_env_file(content: &str) -> Option<(String, String)> {
 }
 
 /// One `.env` value: the inside of matching quotes, or the bare text up to a
-/// `#` that follows whitespace.
-fn env_value(raw: &str) -> String {
+/// `#` that follows whitespace. `None` when a closing quote is followed by
+/// anything other than whitespace or a `#` comment.
+fn env_value(raw: &str) -> Option<String> {
     let raw = raw.trim();
     for quote in ['"', '\''] {
         if let Some(rest) = raw.strip_prefix(quote) {
             if let Some(end) = rest.find(quote) {
-                return rest[..end].to_owned();
+                let after = rest[end + quote.len_utf8()..].trim_start();
+                return (after.is_empty() || after.starts_with('#'))
+                    .then(|| rest[..end].to_owned());
             }
         }
     }
@@ -241,7 +297,7 @@ fn env_value(raw: &str) -> String {
         .char_indices()
         .find(|&(i, c)| c == '#' && raw[..i].ends_with(char::is_whitespace))
         .map_or(raw.len(), |(i, _)| i);
-    raw[..end].trim_end().to_owned()
+    Some(raw[..end].trim_end().to_owned())
 }
 
 /// Writes a `.env` with the keys and no values, mode `0600`. Anything already
@@ -253,7 +309,11 @@ fn env_value(raw: &str) -> String {
 /// checked first: a check followed by a create could truncate a file that
 /// appeared in between, and `exists()` is false for a dangling symlink,
 /// which a plain create then writes through to wherever it points.
-fn create_empty_env_file(path: &Path) -> Result<(), ConfigError> {
+///
+/// True when the template was written, false when something was already
+/// there — which tells "fill in this new file" from "the file there did not
+/// count" ([`ConfigError::Missing`] against [`ConfigError::Unusable`]).
+fn create_empty_env_file(path: &Path) -> Result<bool, ConfigError> {
     let io = |source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -263,12 +323,12 @@ fn create_empty_env_file(path: &Path) -> Result<(), ConfigError> {
     }
     let mut file = match crate::private_files::create_new_file(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(io(e)),
     };
     file.write_all(EMPTY_ENV_FILE.as_bytes()).map_err(io)?;
     tracing::info!(path = %path.display(), "created an empty .env; fill in your own credentials");
-    Ok(())
+    Ok(true)
 }
 
 /// XDG data directory for session databases: `~/.local/share/lingram`.
@@ -315,38 +375,114 @@ mod tests {
             assert_eq!(parse_env_file(content), pair(), "{content:?}");
         }
         // Inside quotes a `#` is the value's own.
-        assert_eq!(env_value("\"a # b\""), "a # b");
-        assert_eq!(env_value("a#b"), "a#b");
+        assert_eq!(env_value("\"a # b\""), Some("a # b".to_owned()));
+        assert_eq!(env_value("a#b"), Some("a#b".to_owned()));
         // A quote that is never closed is not stripped.
-        assert_eq!(env_value("\"abc"), "\"abc");
+        assert_eq!(env_value("\"abc"), Some("\"abc".to_owned()));
+    }
+
+    /// A scratch directory nobody else can have prepared: a random name,
+    /// created exclusively and owner-only, so a directory or link another
+    /// user planted in the shared temporary directory makes the test fail
+    /// rather than take its writes. Removed when dropped, so a failed
+    /// assertion does not leave it behind.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).expect("random bytes for a scratch name");
+            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("lingram-{tag}-{name}"));
+            std::fs::DirBuilder::new()
+                .mode(crate::private_files::DIR_MODE)
+                .create(&path)
+                .expect("a fresh scratch directory");
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
     }
 
     /// The template is written once, exclusively: a file — or a link —
-    /// already at the path is left as it is.
+    /// already at the path is left as it is, and reported as not written.
     #[test]
     fn the_empty_env_file_never_replaces_anything() {
-        let dir = std::env::temp_dir().join(format!("lingram-env-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let scratch = Scratch::new("env");
+        let dir = &scratch.0;
 
         let existing = dir.join("kept.env");
         std::fs::write(&existing, "mine").expect("write");
-        create_empty_env_file(&existing).expect("an existing file is fine");
+        assert!(!create_empty_env_file(&existing).expect("an existing file is fine"));
         assert_eq!(std::fs::read_to_string(&existing).expect("read"), "mine");
 
         let target = dir.join("elsewhere");
         let link = dir.join("dangling.env");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        create_empty_env_file(&link).expect("a link is left alone");
+        assert!(!create_empty_env_file(&link).expect("a link is left alone"));
         assert!(!target.exists(), "wrote through a dangling link");
 
         let fresh = dir.join("lingram").join(".env");
-        create_empty_env_file(&fresh).expect("created");
+        assert!(create_empty_env_file(&fresh).expect("created"));
         assert_eq!(
             parse_env_file(&std::fs::read_to_string(&fresh).expect("read")),
             None
         );
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The two "not found" answers say different things: a file that was
+    /// just written is to be filled in, one already there did not count.
+    #[test]
+    fn a_file_already_there_is_not_reported_as_missing() {
+        let path = PathBuf::from("/home/someone/.config/lingram/.env");
+        let missing = ConfigError::Missing(path.clone()).to_string();
+        let unusable = ConfigError::Unusable(path).to_string();
+        assert!(missing.contains("put its api_id and api_hash in"));
+        assert!(unusable.contains("exists but gave no usable"));
+        assert_ne!(missing, unusable);
+    }
+
+    /// A value that is blank once trimmed is not set, at every step: it
+    /// falls through to the next source instead of reaching TDLib empty.
+    #[test]
+    fn a_blank_value_is_not_a_credential() {
+        assert!(ApiCredentials::from_pair("123", "   ").is_none());
+        assert!(ApiCredentials::from_pair(" \t", "abcdef").is_none());
+        assert!(ApiCredentials::from_pair("", "").is_none());
+        let found = ApiCredentials::from_pair(" 123 ", " abcdef\n")
+            .expect("both set")
+            .expect("a number");
+        assert_eq!(found.api_id, 123);
+        assert_eq!(found.api_hash, "abcdef");
+        assert!(matches!(
+            ApiCredentials::from_pair("abc", "abcdef"),
+            Some(Err(ConfigError::BadApiId))
+        ));
+        // A quoted blank in a `.env` is caught the same way.
+        let (id, hash) =
+            parse_env_file("TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=\"   \"\n").expect("both keys");
+        assert!(ApiCredentials::from_pair(&id, &hash).is_none());
+    }
+
+    /// Text after a closing quote is a typo, not part of a comment: the key
+    /// is left unset rather than read as the quoted part alone.
+    #[test]
+    fn text_after_a_closing_quote_unsets_the_key() {
+        assert_eq!(env_value("\"abc\"def"), None);
+        assert_eq!(env_value("'abc' garbage"), None);
+        assert_eq!(env_value("\"abc\""), Some("abc".to_owned()));
+        assert_eq!(env_value("\"abc\"  "), Some("abc".to_owned()));
+        assert_eq!(env_value("\"abc\" # mine"), Some("abc".to_owned()));
+        assert_eq!(env_value("\"abc\"# mine"), Some("abc".to_owned()));
+        assert_eq!(
+            parse_env_file("TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=\"abcdef\"x\n"),
+            None
+        );
     }
 
     /// The shape `.env.example` ships and the one a fresh install creates:

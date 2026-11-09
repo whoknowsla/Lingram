@@ -5,36 +5,52 @@
 //! word started by the trigger character, and what does the text become when
 //! one is accepted. Only the trigger and the set of characters a word may
 //! hold differ, so both live here and neither can drift from the other.
+//!
+//! Every position here — a caret, a trigger's index, a replaced range — is
+//! counted in `char`s (Unicode scalar values) from the start of the text,
+//! which is what GTK's text iterators report as an offset. It is never a
+//! byte offset into the `str`, nor a UTF-16 one: a caret given in bytes
+//! after a non-ASCII character names the wrong word, and nothing here can
+//! tell.
 
 use std::ops::Range;
 
-/// The trigger's index and what has been typed after it, or `None` when the
-/// caret is not inside such a word.
-///
-/// The trigger only counts at the start of the text or straight after
-/// whitespace, which is Unigram's rule for an autocomplete entity: it keeps
+/// Whether a trigger preceded by `previous` (`None` at the start of the
+/// text) may begin a completion: only at the start or straight after
+/// whitespace, which is Unigram's rule for an autocomplete entity. It keeps
 /// `http://x/y` and `name@example.com` out of the popup.
+fn may_precede_trigger(previous: Option<char>) -> bool {
+    previous.is_none_or(char::is_whitespace)
+}
+
+/// The trigger's char index and what has been typed after it, or `None`
+/// when the caret is not inside such a word.
+///
+/// `caret` is a char index into `text` (see the module note); one past the
+/// end is read as the end. The trigger only counts where
+/// [`may_precede_trigger`] allows it.
+///
+/// This runs on every keystroke, so it scans back from the caret over the
+/// text as it is rather than copying the whole message first.
 pub(crate) fn trigger_query(
     text: &str,
     caret: usize,
     trigger: char,
     is_word_char: fn(char) -> bool,
 ) -> Option<(usize, String)> {
-    let chars: Vec<char> = text.chars().collect();
-    let caret = caret.min(chars.len());
-    // Walk back over the word characters to find the trigger.
-    let mut index = caret;
-    while index > 0 && is_word_char(chars[index - 1]) {
-        index -= 1;
-    }
-    if index == 0 || chars[index - 1] != trigger {
+    let caret_byte = text
+        .char_indices()
+        .nth(caret)
+        .map_or(text.len(), |(i, _)| i);
+    let before = &text[..caret_byte];
+    // Back over the word characters to the trigger.
+    let word_byte = before.trim_end_matches(is_word_char).len();
+    let mut back = before[..word_byte].chars().rev();
+    if back.next() != Some(trigger) || !may_precede_trigger(back.next()) {
         return None;
     }
-    let start = index - 1;
-    if start > 0 && !chars[start - 1].is_whitespace() {
-        return None;
-    }
-    Some((start, chars[index..caret].iter().collect()))
+    let start = before[..word_byte].chars().count() - 1;
+    Some((start, before[word_byte..].to_owned()))
 }
 
 /// Where an accepted completion goes in the composer text.
@@ -48,10 +64,14 @@ pub(crate) struct Splice {
     pub tail: String,
 }
 
-/// Places a completion of `completed` over the word a query found at
-/// `start`, or `None` when the text no longer holds that query there — a
-/// query kept while the text changed under it must not cut the wrong span,
-/// or index past the end of a buffer that shrank.
+/// Places a completion of `completed` over the word a query found at char
+/// index `start`, or `None` when the text no longer holds that query there
+/// — a query kept while the text changed under it must not cut the wrong
+/// span, or index past the end of a buffer that shrank. "Holds" is the
+/// whole of what [`trigger_query`] checked: the trigger at `start`, the
+/// typed prefix after it, and a start where a trigger may begin a word, so
+/// text typed straight before a held `@al` (`x@al`) is not completed into
+/// `x@alice`.
 ///
 /// The replaced range runs from the trigger through what was typed after it.
 /// When the caret sat inside a word (`/ki|ck`), the rest of the word after
@@ -71,6 +91,10 @@ pub(crate) fn splice(
 ) -> Option<Splice> {
     let chars: Vec<char> = text.chars().collect();
     if chars.get(start) != Some(&trigger) {
+        return None;
+    }
+    let previous = start.checked_sub(1).map(|index| chars[index]);
+    if !may_precede_trigger(previous) {
         return None;
     }
     let typed_from = start + 1;
@@ -104,6 +128,12 @@ pub(crate) fn splice(
 /// Whether `text` begins with `prefix`, ignoring ASCII case. Usernames and
 /// bot commands are ASCII, so this answers the popup's matching question
 /// without lowercasing a copy of every candidate on every keystroke.
+///
+/// Only ASCII letters are folded; any other character must match exactly.
+/// That is the precondition: `text` is an identifier Telegram restricts to
+/// ASCII (a username, a command), so a non-ASCII `prefix` cannot match one
+/// in any case. A person's *name* is not such a text, and is matched with
+/// Unicode lowercasing instead ([`crate::mentions::MentionCandidate::matches_query`]).
 pub(crate) fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
     text.as_bytes()
         .get(..prefix.len())
@@ -126,6 +156,38 @@ mod tests {
         assert_eq!(splice("hello", 0, "", '@', word, "alice"), None);
         assert_eq!(splice("@bo", 0, "al", '@', word, "alice"), None);
         assert_eq!(splice("@a", 0, "al", '@', word, "alice"), None);
+    }
+
+    /// A held query whose trigger is no longer where a word may start —
+    /// text was typed straight in front of it — is refused, exactly as
+    /// `trigger_query` would never have produced it.
+    #[test]
+    fn a_trigger_glued_to_a_word_is_not_completed() {
+        assert_eq!(trigger_query("x@al", 4, '@', word), None);
+        assert_eq!(splice("x@al", 1, "al", '@', word, "alice"), None);
+        assert!(splice(" @al", 1, "al", '@', word, "alice").is_some());
+        assert!(splice("\n@al", 1, "al", '@', word, "alice").is_some());
+    }
+
+    /// The caret is a char index, so a word after multi-byte text is still
+    /// the one found, and a caret past the end reads as the end.
+    #[test]
+    fn the_caret_is_counted_in_characters() {
+        assert_eq!(
+            trigger_query("çağ @al", 7, '@', word),
+            Some((4, "al".to_owned()))
+        );
+        assert_eq!(
+            trigger_query("çağ @alice", 7, '@', word),
+            Some((4, "al".to_owned()))
+        );
+        assert_eq!(
+            trigger_query("@al", 99, '@', word),
+            Some((0, "al".to_owned()))
+        );
+        assert_eq!(trigger_query("@", 1, '@', word), Some((0, String::new())));
+        assert_eq!(trigger_query("", 0, '@', word), None);
+        assert_eq!(trigger_query("al", 2, '@', word), None);
     }
 
     #[test]

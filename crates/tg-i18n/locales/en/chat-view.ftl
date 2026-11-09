@@ -158,6 +158,8 @@ chat-view-could-not-send = Could not send: { $error }
 ## Replying and editing
 
 chat-view-reply-not-allowed = You cannot send messages here, so you cannot reply
+# Reply was chosen while the message box is editing a message.
+chat-view-reply-while-editing = You are editing a message. Finish or cancel the edit to reply
 chat-view-reply-refused = This message cannot be replied to
 # The reply has no sender to name.
 chat-view-replying-to-message = Replying to message
