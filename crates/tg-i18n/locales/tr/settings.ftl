@@ -2,16 +2,29 @@
 # sayfaların açtığı düzenleyiciler. Dil kategorisi language.ftl dosyasındadır.
 
 ## Sekme ve kategori listesi.
+##
+## Bu dosyadaki liste açıklamalarında adı geçen tuşlar (Yukarı ve Aşağı oklar,
+## Enter, Esc, Tab) listelerin kendi tuşlarıdır ve hiçbir klavye kısayoluna
+## verilemez (Ayarlar > Klavye kısayolları bunları reddeder); bu yüzden
+## metnin parçasıdırlar. Kullanıcının değiştirebileceği bir tuş hiçbir
+## zaman cümleye yazılmaz, $chord olarak gelir (shortcuts.ftl).
 
 settings-title = Ayarlar
 settings-categories-label = Ayar kategorileri
 settings-categories-description = Yukarı ve Aşağı oklar kategoriler arasında gezinir, Enter birini açar, Esc geri döner
+# Kategori listesinin bir satırı, ekran okuyucunun okuduğu biçimiyle:
+# kategorinin adı, ardından altındaki satır.
 settings-category-row = { $title }. { $subtitle }
 settings-category-row-description = Enter bu kategoriyi açar
+# Cihaz seçicinin ilk seçeneği: masaüstü hangi cihazı kullanıyorsa o.
 settings-device-system-default = Sistem varsayılanı
+# Gösterilecek adı olmayan bir kişi ya da sohbet; $id onun numarasıdır.
 settings-user-fallback-name = Kullanıcı { $id }
 settings-chat-fallback-name = Sohbet { $id }
+# Hatırlanan ama şu anda takılı olmayan bir cihaz: mikrofon, hoparlör, kamera.
 settings-device-not-connected = { $device } — bağlı değil
+# Telegram'dan okunamayan bir değerin ya da listenin altındaki satır;
+# $error TDLib'in bildirdiği nedendir.
 settings-read-failed = Okunamadı: { $error }
 
 ## Hesap.
@@ -26,8 +39,12 @@ settings-account-phone = Telefon numarası
 settings-account-name-updated = Ad güncellendi
 settings-account-username-updated = Kullanıcı adı güncellendi
 settings-account-bio-updated = Biyografi güncellendi
+# Bu ziyaretteki profil okuması tamamlanmadan ad uygulanmak istendiğinde
+# söylenir: henüz okunmamış yarısı boş gönderilmiş olurdu.
 settings-account-name-not-read = Ad değiştirilmedi: profiliniz henüz Telegram'dan okunmadı
+# $error TDLib'in bildirdiği nedendir.
 settings-account-profile-unreadable = Profiliniz okunamadı: { $error }
+# Satırın başlığı, düğmesi ve onu onaylayan düğme.
 settings-account-log-out = Çıkış yap
 settings-account-log-out-subtitle = Bu oturumu sonlandırır ve yerel veritabanını siler
 settings-account-log-out-heading = Çıkış yapılsın mı?
@@ -37,6 +54,7 @@ settings-account-log-out-body = Yeniden giriş yaparken giriş kodu tekrar isten
 
 settings-notifications-title = Bildirimler ve sesler
 settings-notifications-subtitle = Sohbet türüne göre bildirimler, gönderme ve alma sesleri
+# $scope bir sohbet türüdür: "Özel sohbetler", "Gruplar", "Kanallar".
 settings-notifications-enabled = { $scope } — bildirimler
 settings-notifications-preview = { $scope } — mesaj önizlemesi
 settings-notifications-preview-subtitle = Kimin yazdığını ve ne yazdığını göster
@@ -51,6 +69,7 @@ settings-privacy-title = Gizlilik ve güvenlik
 settings-privacy-subtitle = Sizi kimlerin görebileceği, istisnalar, iki adımlı doğrulama, engellenen kullanıcılar
 settings-privacy-who = Bunu kimler görebilir
 settings-privacy-updated = Gizlilik güncellendi
+# $setting kuralın konusudur: "Profil fotoğrafı", "Telefon numarası".
 settings-privacy-always-allow-row = { $setting } — her zaman izin ver
 settings-privacy-always-allow-subtitle = Yukarıdaki seçim ne olursa olsun bunu görebilecek kişiler
 settings-privacy-never-allow-row = { $setting } — hiçbir zaman izin verme
@@ -58,6 +77,7 @@ settings-privacy-never-allow-subtitle = Bunu hiçbir zaman göremeyecek kişiler
 settings-privacy-choose = Seç…
 settings-privacy-setting-unreadable = Bu ayar okunamadı, bu yüzden istisnalar olduğu gibi bırakıldı
 settings-privacy-contacts-unreadable = Kişileriniz okunamadı, bu yüzden istisnalar olduğu gibi bırakıldı
+# Bir istisna listesindeki kişileri seçen pencerenin başlıkları.
 settings-privacy-always-allow = Her zaman izin ver
 settings-privacy-never-allow = Hiçbir zaman izin verme
 settings-privacy-exceptions-updated = İstisnalar güncellendi
@@ -69,6 +89,7 @@ settings-privacy-blocked-count = { $count ->
     [0] Engellenen kimse yok
    *[other] { $count } kullanıcı
 }
+# Engellenen bir kişinin adının altındaki satır.
 settings-privacy-blocked-row = Engellendi
 settings-privacy-unblock = Engeli kaldır
 settings-privacy-unblocked = Engel kaldırıldı
@@ -87,11 +108,15 @@ settings-two-step-email-optional = Kurtarma e-posta adresi, isteğe bağlı
 settings-two-step-mismatch = Girdiğiniz iki yeni şifre aynı değil
 settings-two-step-turned-off = İki adımlı doğrulama kapatıldı
 settings-two-step-updated = İki adımlı doğrulama güncellendi
+# Hangi formun açılacağı bir şifrenin ayarlı olup olmadığına bağlıdır;
+# $error TDLib'in bildirdiği nedendir.
 settings-two-step-unreadable = Şifre ayarlı olup olmadığı okunamadı, bu yüzden hiçbir şey açılmadı: { $error }
 
 ## Kişi ya da sohbet seçmek.
 
 settings-pick-nothing = Seçilecek bir şey yok
+# Uzun bir sohbet ya da kişi listesinin son satırı; $count henüz
+# gösterilmeyenlerin sayısıdır.
 settings-pick-more = { $count } tane daha göster
 
 ## Veri ve depolama.
@@ -101,16 +126,19 @@ settings-data-subtitle = Önbellek, ağ kullanımı, otomatik indirme, klasörle
 settings-data-storage = Kullanılan depolama alanı
 settings-data-clear-cache = Önbelleği temizle
 settings-data-cache-cleared = Önbellek temizlendi
+# $files_size ve $database_size boyutlardır ("12,5 MB"); $count dosya sayısıdır.
 settings-data-storage-summary = { $count } dosyada toplam { $files_size }, veritabanı { $database_size }
 settings-data-network = Kullanılan ağ verisi
 settings-data-reset-statistics = İstatistikleri sıfırla
 settings-data-statistics-reset = İstatistikler sıfırlandı
+# $received ve $sent boyutlardır ("12,5 MB").
 settings-data-network-summary = { $received } alındı, { $sent } gönderildi
 settings-data-auto-download-wifi = Otomatik indirme: Wi-Fi
 settings-data-auto-download-mobile = Otomatik indirme: mobil veri
 settings-data-auto-download-other = Otomatik indirme: diğer bağlantılar
 settings-data-auto-download-subtitle = Fotoğrafları ve küçük dosyaları sormadan indir
 settings-data-auto-download-updated = Otomatik indirme güncellendi
+# $error TDLib'in bildirdiği nedendir.
 settings-data-auto-download-failed = Otomatik indirme değiştirilmedi: { $error }
 settings-data-auto-delete = Yeni mesajlar için otomatik silme
 settings-data-auto-delete-subtitle = Bundan sonra başlattığınız sohbetlere uygulanır
@@ -119,7 +147,9 @@ settings-data-folders = Sohbet klasörleri
 settings-data-new-folder = Yeni klasör…
 settings-data-folder-count = { $count } klasör
 settings-data-no-folders = Klasör yok
+# Bir klasörün adının altındaki satır.
 settings-data-folder = Klasör
+# $title klasörün adıdır.
 settings-data-delete-folder-heading = “{ $title }” klasörü silinsin mi?
 settings-data-delete-folder-body = İçindeki sohbetler silinmez.
 settings-data-folder-deleted = Klasör silindi
@@ -146,6 +176,7 @@ settings-audio-subtitle = Her yerde kullanılan mikrofon ve hoparlör: aramalar,
 settings-audio-microphone = Mikrofon
 settings-audio-microphone-subtitle = Sesli mesajlarda ve aramalarda sesinizi alır
 settings-audio-microphone-follows-system = Mikrofon sistem varsayılanını kullanıyor
+# $device cihazın ses sisteminin verdiği adıdır.
 settings-audio-microphone-set = Mikrofon { $device } olarak ayarlandı
 settings-audio-speaker = Hoparlör
 settings-audio-speaker-subtitle = Sesli mesajları, medyayı, uyarı seslerini ve aramaları çalar
@@ -158,11 +189,14 @@ settings-calls-title = Aramalar
 settings-calls-subtitle = Görüntülü aramalarda kullanılan kamera ve arama medya motoru
 settings-calls-camera-description = Yeni görüntülü aramalarda kullanılan kamera
 settings-calls-unavailable = Arama medyası kullanılamıyor
-settings-calls-unavailable-subtitle = scripts/setup-ntgcalls.sh betiğini çalıştırın, ardından Lingram'ı yeniden başlatın
+# $script motoru kuran betiğin yoludur; kullanıcı onu çalıştırmak için bu
+# yolu yazar, bu yüzden hiç çevrilmez.
+settings-calls-unavailable-subtitle = { $script } betiğini çalıştırın, ardından Lingram'ı yeniden başlatın
 settings-calls-engine = Arama medya motoru
 settings-calls-engine-no-version = NTgCalls, sürüm bildirilmedi
 settings-calls-camera = Kamera
 settings-calls-camera-follows-system = Kamera sistem varsayılanını kullanıyor
+# $device kameranın sistemin verdiği adıdır.
 settings-calls-camera-set = Kamera { $device } olarak ayarlandı
 
 ## Cihazlar ve bağlantılar.
@@ -173,6 +207,7 @@ settings-devices-other = Diğer cihazlar
 settings-devices-log-out-others = Diğer tüm cihazlardan çıkış yap
 settings-devices-log-out-others-heading = Diğer tüm cihazlardan çıkış yapılsın mı?
 settings-devices-log-out-others-body = Bu hesapla giriş yapılmış diğer tüm cihazlardan çıkış yapılacak.
+# Onu onaylayan düğme ve tek bir cihazın yanındaki düğme.
 settings-devices-log-out = Çıkış yap
 settings-devices-others-logged-out = Diğer cihazlardan çıkış yapıldı
 settings-devices-other-count = { $count ->
@@ -185,8 +220,10 @@ settings-devices-ttl-week = 1 hafta sonra
 settings-devices-ttl-month = 1 ay sonra
 settings-devices-ttl-three-months = 3 ay sonra
 settings-devices-ttl-six-months = 6 ay sonra
+# Başka bir cihazda ayarlanmış, yukarıdaki dördünden hiçbiri olmayan bir süre.
 settings-devices-ttl-days = { $count } gün sonra
-settings-devices-ttl-updated = Güncellendi
+# Yeni süre kaydedildiğinde söylenir.
+settings-devices-ttl-updated = Otomatik çıkış süresi güncellendi
 settings-devices-unknown-application = Bilinmeyen uygulama
 settings-devices-device-logged-out = Cihazdan çıkış yapıldı
 settings-devices-websites = Bağlı web siteleri
@@ -200,7 +237,9 @@ settings-devices-disconnect = Bağlantıyı kes
 settings-devices-website-disconnected = Web sitesinin bağlantısı kesildi
 settings-devices-proxies = Proxy'ler
 settings-devices-add-proxy = Proxy ekle…
+# $server ve $port proxy'nin adresidir.
 settings-devices-proxy-using = Kullanılan: { $server }:{ $port }
+# $count proxy ayarlı ve hiçbiri kullanılmıyor.
 settings-devices-proxy-none-in-use = { $count } proxy ayarlı, hiçbiri kullanılmıyor
 settings-devices-no-proxies = Ayarlı proxy yok
 settings-devices-proxy-in-use-button = Kullanımda
@@ -246,6 +285,7 @@ settings-accessibility-title = Erişilebilirlik ve davranış
 settings-accessibility-subtitle = Ne kadar seslendirileceği, hangi tuşun gönderdiği, sesli mesaj hızı, okundu bilgisi
 settings-accessibility-announcements = Sesli duyurular
 settings-accessibility-announcements-subtitle = Uygulamanın kendiliğinden ne kadar konuşacağı
+# Düzey değiştiğinde söylenir; $level seçilen düzeydir.
 settings-accessibility-announcements-changed = Duyurular: { $level }
 settings-accessibility-enter-sends = Enter mesajı gönderir
 settings-accessibility-enter-sends-subtitle = Kapalıyken Enter yeni satıra geçer, Ctrl+Enter gönderir
@@ -257,6 +297,7 @@ settings-accessibility-mark-read-subtitle = Kapalıyken mesajlar siz bir şey g�
 ## Hakkında.
 
 settings-about-title = Hakkında
+# $version Lingram'ın sürüm numarasıdır.
 settings-about-version = sürüm { $version } — Linux için klavye öncelikli Telegram
 settings-about-settings-file = Ayarlar dosyası
 
@@ -268,11 +309,16 @@ settings-shortcuts-categories-label = Kısayol kategorileri
 settings-shortcuts-categories-description = Yukarı ve Aşağı oklar kategoriler arasında gezinir, Enter birini açar, Tab ile Tüm kısayolları sıfırla düğmesine geçilir
 settings-shortcuts-reset-all = Tüm kısayolları sıfırla
 settings-shortcuts-reset-all-description = Tüm klavye kısayollarını varsayılanlarına döndürür
+# Tüm kısayolları sıfırla işlemini onaylayan düğme.
 settings-shortcuts-reset = Sıfırla
+# Bir kategorinin sayfası; $category onun adıdır: "Genel", "Aramalar".
 settings-shortcuts-category-title = Kısayollar: { $category }
 settings-shortcuts-list-description = Yukarı ve Aşağı oklar kısayollar arasında gezinir, Enter odaktaki kısayolu değiştirir, Esc geri döner
 settings-shortcuts-row-description = Enter bu kısayolu değiştirir
+# Bir komutun ekranda gösterilen satırı; $command komutun adı, $chord
+# tuşları ya da "Kısayol yok".
 settings-shortcuts-row = { $command }: { $chord }
+# Düzenleyici penceresinin başlığı; $command komutun adıdır.
 settings-shortcuts-editor-title = Kısayolu değiştir: { $command }
 settings-shortcuts-current = Mevcut kısayol: { $chord }
 settings-shortcuts-press = Yeni kısayola basın

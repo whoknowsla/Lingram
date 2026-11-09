@@ -66,7 +66,9 @@ media-profile-picture-opened = Profile picture preview opened; downloading the f
 media-profile-picture-low-resolution = Showing a low-resolution preview; downloading full picture
 media-profile-picture-downloading = Downloading profile picture…
 media-profile-picture-downloading-full = Downloading full profile picture
-# $percent is a whole number from 0 to 100.
+# $percent is how much has arrived: a whole number from 0 to 100, already
+# written out in digits. The percent sign is the sentence's, placed as the
+# language writes it ("57%"; Turkish "%57").
 media-profile-picture-downloading-percent = Downloading full profile picture, { $percent }%
 media-profile-picture-downloading-full-resolution = Downloading the full-resolution profile picture…
 media-profile-picture-unavailable = The full profile picture is unavailable
@@ -134,7 +136,9 @@ media-missing-decoders = { $count ->
 media-missing-decoder-unknown = an audio or video decoder
 # $detail is what is missing: media-missing-decoders, media-missing-decoder-unknown,
 # or GStreamer's own names for the missing parts, separated by commas.
-media-missing-plugins = This file needs { $detail }, which GStreamer does not have. Install the GStreamer libav codec package: gst-libav on Arch, or gstreamer1.0-libav on Debian and Ubuntu. Opening it in your media player instead.
+# $arch_package and $debian_package are the codec package's names on those
+# systems, which the user types to install it: they are never translated.
+media-missing-plugins = This file needs { $detail }, which GStreamer does not have. Install the GStreamer libav codec package: { $arch_package } on Arch, or { $debian_package } on Debian and Ubuntu. Opening it in your media player instead.
 media-cannot-play = This app cannot play that file. Opening it in your media player instead.
 
 ## The voice message player and recorder.

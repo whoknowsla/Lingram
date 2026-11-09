@@ -69,7 +69,11 @@ pub fn chord_spoken(chord: &Chord) -> String {
     words.join(" ")
 }
 
-/// How a chord is shown on screen: "Ctrl+Shift+A".
+/// How a chord is shown on screen: "Ctrl+Shift+A". Only the modifiers are
+/// written differently from [`chord_spoken`]; the key is named the same way
+/// in both, in the language in force ("Ctrl+Left", "Ctrl+Page Up", Turkish
+/// "Ctrl+Sol ok"), because GDK's own spelling of it ("Page_Up",
+/// "parenleft") is not what the keycap shows either.
 pub fn chord_visible(chord: &Chord) -> String {
     let mut parts: Vec<String> = Vec::new();
     if chord.control {
@@ -85,7 +89,8 @@ pub fn chord_visible(chord: &Chord) -> String {
     parts.join("+")
 }
 
-/// A GDK key name as a person would say it.
+/// A GDK key name as a person would say it, which is also the key half of
+/// the chord shown on screen ([`chord_visible`]).
 fn key_spoken(key: &str) -> String {
     if let Some(name) = key_name(key) {
         return name;
@@ -173,15 +178,20 @@ fn key_name(key: &str) -> Option<String> {
         "i" => t!("shortcuts-key-i"),
         // Letters outside ASCII reach this as GDK's names for them, which no
         // one would recognise read aloud. These are the Turkish Q letters and
-        // the commonest Western European ones. A letter is the same in every
-        // language, so these are not wording.
+        // the commonest Western European ones. Unlike `i` above, each is
+        // written the same way in every language, so none of them is
+        // wording. Each is the capital printed on the keycap, except two:
         "ccedilla" => "Ç".to_owned(),
         "gbreve" => "Ğ".to_owned(),
+        // The dotless ı stays small: its capital is I, which outside Turkish
+        // names the `i` key beside it.
         "idotless" => "ı".to_owned(),
         "odiaeresis" => "Ö".to_owned(),
         "scedilla" => "Ş".to_owned(),
         "udiaeresis" => "Ü".to_owned(),
         "adiaeresis" => "Ä".to_owned(),
+        // ß stays small, as on the German keycap: its capital is usually
+        // written SS, which reads as two keys.
         "ssharp" => "ß".to_owned(),
         "eacute" => "É".to_owned(),
         "egrave" => "È".to_owned(),
@@ -361,7 +371,15 @@ pub fn shortcuts_reset_all_done(changed_anything: bool) -> String {
 }
 
 /// "Reply, Edit and Forward": command names as one list.
+///
+/// Every sentence that takes the list names at least one command, so a
+/// caller decides what to say when there is none (usually nothing) before it
+/// asks: an empty list would leave a sentence that names nothing.
 fn join_labels(commands: &[Command]) -> String {
+    debug_assert!(
+        !commands.is_empty(),
+        "join_labels: a sentence needs at least one command to name"
+    );
     let labels: Vec<String> = commands
         .iter()
         .map(|command| shortcut_command_label(*command))
@@ -712,7 +730,7 @@ mod tests {
         );
         assert_eq!(
             shortcut_restored(Command::Reply, &[Command::Forward]),
-            "Reply is back to R. Forward has no shortcut now"
+            "Reply is back to R. Forward has no shortcut now."
         );
     }
 
@@ -868,7 +886,7 @@ mod tests {
             );
             assert_eq!(
                 shortcut_restored(Command::Reply, &[Command::Forward]),
-                "Yanıtla kısayolu varsayılana döndü: R. Artık kısayolu yok: İlet"
+                "Yanıtla kısayolu varsayılana döndü: R. Artık kısayolu yok: İlet."
             );
             assert_eq!(
                 shortcut_held(&keymap, Command::Reply, &chord("<Control>k")),

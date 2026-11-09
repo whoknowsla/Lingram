@@ -2,6 +2,12 @@
 # editors those pages open. The Language category is in language.ftl.
 
 ## The tab and its list of categories.
+##
+## The keys the list descriptions in this file name (Up and Down, Enter,
+## Escape, Tab) are the lists' own, which no keyboard shortcut can be given
+## (Settings > Keyboard shortcuts refuses them), so they are wording. A key
+## the user can change is never written into a sentence: it comes in as
+## $chord (shortcuts.ftl).
 
 settings-title = Settings
 settings-categories-label = Settings categories
@@ -195,7 +201,9 @@ settings-calls-title = Calls
 settings-calls-subtitle = The camera for video calls, and the call media engine
 settings-calls-camera-description = The camera new video calls use
 settings-calls-unavailable = Call media unavailable
-settings-calls-unavailable-subtitle = Run scripts/setup-ntgcalls.sh, then restart Lingram
+# $script is the path of the script that installs the engine, which the
+# user types to run it: it is never translated.
+settings-calls-unavailable-subtitle = Run { $script }, then restart Lingram
 settings-calls-engine = Call media engine
 settings-calls-engine-no-version = NTgCalls, version not reported
 settings-calls-camera = Camera
@@ -230,7 +238,8 @@ settings-devices-ttl-days = { $count ->
     [one] After 1 day
    *[other] After { $count } days
 }
-settings-devices-ttl-updated = Updated
+# Said once a new limit is saved.
+settings-devices-ttl-updated = Idle device logout updated
 settings-devices-unknown-application = Unknown application
 settings-devices-device-logged-out = Device logged out
 settings-devices-websites = Connected websites

@@ -5702,16 +5702,7 @@ pub fn delete_extras_announcement(swept: bool, banned: bool, reported: bool) -> 
 /// before the count because "closed" changes what the topic *is*, and a
 /// closed topic with three unread messages is still closed.
 pub fn topic_row_label(topic: &ForumTopic) -> String {
-    // TDLib leaves the General topic's name to the client in some versions;
-    // naming it here means the first row is never blank.
-    let name = topic.info.name.trim();
-    let label = if !name.is_empty() {
-        name.to_owned()
-    } else if topic.info.is_general {
-        t!("admin-topic-general")
-    } else {
-        t!("admin-topic-untitled")
-    };
+    let label = topic_name(topic);
 
     let mut parts: Vec<String> = Vec::new();
     if topic.info.is_closed {
@@ -5754,6 +5745,23 @@ pub fn topic_row_label(topic: &ForumTopic) -> String {
         return label;
     }
     format!("{label}, {}", parts.join(", "))
+}
+
+/// A topic's name, as its row and every sentence about it say it.
+///
+/// TDLib leaves the General topic's name to the client in some versions;
+/// naming it here means neither the first row nor a sentence about it names
+/// nothing. The rest of the row (its state, counts and last message) belongs
+/// to the row alone: an announcement or an error about the topic names it.
+pub fn topic_name(topic: &ForumTopic) -> String {
+    let name = topic.info.name.trim();
+    if !name.is_empty() {
+        name.to_owned()
+    } else if topic.info.is_general {
+        t!("admin-topic-general")
+    } else {
+        t!("admin-topic-untitled")
+    }
 }
 
 /// What the topic list says about itself once a page has loaded.
@@ -5879,6 +5887,39 @@ mod topic_summary_tests {
         general.info.is_general = true;
         assert_eq!(topic_row_label(&general), "General");
         assert_eq!(topic_row_label(&topic("   ")), "Untitled topic");
+    }
+
+    /// A sentence about a topic names it, never its whole row: the state,
+    /// counts and last message are the row's, and read as nonsense inside
+    /// "… was not changed".
+    #[test]
+    fn a_topic_is_named_without_the_rest_of_its_row() {
+        let mut row = topic(" Off topic ");
+        row.is_pinned = true;
+        row.unread_count = 3;
+        assert_eq!(topic_name(&row), "Off topic");
+        assert_eq!(
+            t!(
+                "topics-change-failed",
+                name = topic_name(&row),
+                error = "boom"
+            ),
+            "Off topic was not changed: boom"
+        );
+        let mut general = topic("");
+        general.info.is_general = true;
+        general.is_muted = true;
+        assert_eq!(topic_name(&general), "General");
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                t!(
+                    "topics-change-failed",
+                    name = topic_name(&row),
+                    error = "boom"
+                ),
+                "Off topic konusu değiştirilemedi: boom"
+            );
+        });
     }
 
     #[test]

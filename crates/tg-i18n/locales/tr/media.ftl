@@ -66,7 +66,9 @@ media-profile-picture-opened = Profil fotoğrafının önizlemesi açıldı; tam
 media-profile-picture-low-resolution = Düşük çözünürlüklü önizleme gösteriliyor; tam boyutlu fotoğraf indiriliyor
 media-profile-picture-downloading = Profil fotoğrafı indiriliyor…
 media-profile-picture-downloading-full = Tam boyutlu profil fotoğrafı indiriliyor
-# $percent 0 ile 100 arasında bir tam sayıdır.
+# $percent inen kısımdır: 0 ile 100 arasında, rakamla yazılmış bir tam
+# sayı. Yüzde işareti cümlenin parçasıdır ve Türkçede sayıdan önce gelir
+# ("%57").
 media-profile-picture-downloading-percent = Tam boyutlu profil fotoğrafı indiriliyor, %{ $percent }
 media-profile-picture-downloading-full-resolution = Tam çözünürlüklü profil fotoğrafı indiriliyor…
 media-profile-picture-unavailable = Tam boyutlu profil fotoğrafı kullanılamıyor
@@ -134,7 +136,9 @@ media-missing-decoders = { $count ->
 media-missing-decoder-unknown = bir ses ya da video kod çözücüsü
 # $detail eksik olandır: media-missing-decoders, media-missing-decoder-unknown
 # ya da GStreamer'ın eksik parçalara verdiği, virgülle ayrılmış adlar.
-media-missing-plugins = GStreamer bu dosyayı oynatamıyor; eksik olan: { $detail }. GStreamer libav kodek paketini kurun: Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav. Dosya bunun yerine medya oynatıcınızda açılıyor.
+# $arch_package ve $debian_package kodek paketinin bu sistemlerdeki adlarıdır;
+# kullanıcı paketi kurmak için bunları yazar, bu yüzden hiç çevrilmezler.
+media-missing-plugins = GStreamer bu dosyayı oynatamıyor; eksik olan: { $detail }. GStreamer libav kodek paketini kurun: Arch'ta { $arch_package }, Debian ve Ubuntu'da { $debian_package }. Dosya bunun yerine medya oynatıcınızda açılıyor.
 media-cannot-play = Bu uygulama o dosyayı oynatamıyor. Dosya bunun yerine medya oynatıcınızda açılıyor.
 
 ## Sesli mesaj oynatıcısı ve kaydedicisi.
@@ -148,6 +152,7 @@ voice-recording-folder-failed = Kayıt klasörü hazırlanamadı: { $error }
 voice-no-recorder = Bu sistemde çalışan bir ses kaydedici yok
 voice-microphone-failed = Mikrofon başlatılamadı
 voice-nothing-recorded = Hiçbir şey kaydedilmedi
+# Kaydedici dosyanın sonunu hiç doğrulamadı, bu yüzden dosya oynatılamazdı.
 voice-recording-incomplete = Kayıt tamamlanamadı, bu yüzden gönderilmedi
 
 ## Ses cihazları.

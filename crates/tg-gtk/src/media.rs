@@ -2126,6 +2126,12 @@ pub(crate) fn is_missing_decoder(error: &glib::Error) -> bool {
         || message.contains("No suitable plugins found")
 }
 
+/// The GStreamer libav codec package as Arch, and as Debian and Ubuntu, name
+/// it. The user types these to install it, so they are data the sentence is
+/// given, never words a translation could change.
+const LIBAV_PACKAGE_ARCH: &str = "gst-libav";
+const LIBAV_PACKAGE_DEBIAN: &str = "gstreamer1.0-libav";
+
 /// Keep GStreamer's implementation details out of screen-reader speech while
 /// still telling the user how to resolve the common missing-decoder case.
 pub(crate) fn playback_failure_message(
@@ -2140,7 +2146,12 @@ pub(crate) fn playback_failure_message(
         } else {
             missing_plugins.join(", ")
         };
-        return t!("media-missing-plugins", detail = detail);
+        return t!(
+            "media-missing-plugins",
+            detail = detail,
+            arch_package = LIBAV_PACKAGE_ARCH,
+            debian_package = LIBAV_PACKAGE_DEBIAN
+        );
     }
     t!("media-cannot-play")
 }
@@ -2200,7 +2211,10 @@ mod tests {
             "The file is corrupt at gstdecodebin.c:719"
         )));
         let message = playback_failure_message(true, &[]);
-        assert!(message.contains("gst-libav"));
+        assert!(
+            message.contains("gst-libav on Arch, or gstreamer1.0-libav on Debian and Ubuntu"),
+            "{message}"
+        );
         assert!(message.contains("Opening it in your media player instead"));
     }
 
@@ -2252,6 +2266,41 @@ mod tests {
         });
     }
 
+    /// `kind_key` names every kind (its match is exhaustive); this checks
+    /// that every language answers each name with a variant of its own. A
+    /// name a selector did not know would fall through to the default
+    /// variant and be said as another kind, so no two kinds may read alike.
+    #[test]
+    fn every_kind_has_its_own_download_sentences() {
+        use super::kind_key;
+        use std::collections::BTreeSet;
+        use tg_i18n::t;
+        let kinds = [
+            MediaKind::Photo,
+            MediaKind::Video,
+            MediaKind::Animation,
+            MediaKind::Audio,
+            MediaKind::Voice,
+            MediaKind::VideoNote,
+            MediaKind::Document,
+        ];
+        let sentences: [fn(MediaKind) -> String; 5] = [
+            |kind| t!("media-download-in-progress", kind = kind_key(kind)),
+            |kind| t!("media-downloading", kind = kind_key(kind)),
+            |kind| t!("media-download-failed", kind = kind_key(kind)),
+            |kind| t!("media-unavailable", kind = kind_key(kind)),
+            |kind| t!("media-ready", kind = kind_key(kind)),
+        ];
+        for language in tg_i18n::languages() {
+            tg_i18n::with_language(language.code, || {
+                for sentence in sentences {
+                    let read: BTreeSet<String> = kinds.iter().map(|kind| sentence(*kind)).collect();
+                    assert_eq!(read.len(), kinds.len(), "{}: {read:?}", language.code);
+                }
+            });
+        }
+    }
+
     #[test]
     fn play_button_says_what_it_plays() {
         use super::{play_button_text, PlayerKind};
@@ -2291,7 +2340,10 @@ mod tests {
                 message.contains("eksik olan: 3 gerekli kod çözücü."),
                 "{message}"
             );
-            assert!(message.contains("gst-libav"));
+            assert!(
+                message.contains("Arch'ta gst-libav, Debian ve Ubuntu'da gstreamer1.0-libav"),
+                "{message}"
+            );
             assert_eq!(elapsed_label(65.0, 250.0), "1:05 / 4:10");
         });
     }

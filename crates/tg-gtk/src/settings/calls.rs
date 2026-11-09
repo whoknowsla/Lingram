@@ -18,6 +18,10 @@ use crate::call_native::{DeviceKind, MediaDevice, NativeLibrary};
 
 use super::{action_row, category, choice_row, on_open, set_choices, Category, Ctx};
 
+/// The script that installs the call media engine, as the user types it to
+/// run it: data the sentence is given, never words a translation could change.
+const SETUP_SCRIPT: &str = "scripts/setup-ntgcalls.sh";
+
 pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
     let category = category(
         "calls",
@@ -28,7 +32,7 @@ pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
     let Some(native) = native else {
         category.add_row(&action_row(
             &t!("settings-calls-unavailable"),
-            &t!("settings-calls-unavailable-subtitle"),
+            &t!("settings-calls-unavailable-subtitle", script = SETUP_SCRIPT),
         ));
         return category;
     };
@@ -196,5 +200,23 @@ mod tests {
             labels,
             ["System default", "Webcam", "Studio camera — not connected"]
         );
+    }
+
+    /// The script's path reaches the sentence as it is typed, in every
+    /// language.
+    #[test]
+    fn the_missing_engine_row_names_the_setup_script() {
+        let subtitle = || t!("settings-calls-unavailable-subtitle", script = SETUP_SCRIPT);
+        assert_eq!(
+            subtitle(),
+            "Run scripts/setup-ntgcalls.sh, then restart Lingram"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                subtitle(),
+                "scripts/setup-ntgcalls.sh betiğini çalıştırın, ardından Lingram'ı yeniden \
+                 başlatın"
+            );
+        });
     }
 }

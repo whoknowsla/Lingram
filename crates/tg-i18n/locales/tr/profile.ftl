@@ -47,7 +47,8 @@ topics-load-failed = Konular yüklenemedi
 topics-load-failed-detail = Konular yüklenemedi: { $error }
 topics-load-more = Daha fazla konu yükle
 topics-menu-title = { $name } için işlemler
-topics-change-failed = { $topic } değiştirilemedi: { $error }
+# { $name } konunun adıdır.
+topics-change-failed = { $name } konusu değiştirilemedi: { $error }
 topics-delete-heading = { $name } konusu silinsin mi?
 topics-delete = Konuyu sil
 topics-delete-failed = { $name } konusu silinemedi: { $error }
@@ -105,6 +106,7 @@ secret-timer-failed = Zamanlayıcı ayarlanamadı: { $error }
 
 report-contacting = Telegram ile iletişim kuruluyor…
 report-failed = Şikâyet gönderilemedi: { $error }
+# Sesli okunur; tuş, ekranda göründüğü gibi değil söylendiği gibi yazılır ("Alt Sol ok").
 report-back-help = Önceki soruya döner, Alt Sol ok
 report-send = Şikâyeti gönder
 report-no-options = Telegram seçilecek bir neden sunmadı. Daha sonra yeniden deneyin.

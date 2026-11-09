@@ -53,8 +53,8 @@ topics-load-failed-detail = Topics could not be loaded: { $error }
 topics-load-more = Load more topics
 # The name of the menu of things to do about one topic.
 topics-menu-title = Actions for { $name }
-# { $topic } is the topic's whole row as read in the list.
-topics-change-failed = { $topic } was not changed: { $error }
+# { $name } is the topic's name.
+topics-change-failed = { $name } was not changed: { $error }
 topics-delete-heading = Delete { $name }?
 topics-delete = Delete topic
 topics-delete-failed = { $name } was not deleted: { $error }
@@ -120,7 +120,8 @@ secret-timer-failed = The timer could not be set: { $error }
 
 report-contacting = Contacting Telegram…
 report-failed = The report could not be sent: { $error }
-report-back-help = Returns to the previous question, Alt+Left
+# Spoken, so the key is named as it is said ("Alt Left"), not as shown.
+report-back-help = Returns to the previous question, Alt Left
 report-send = Send report
 report-no-options = Telegram offered no reasons to choose from. Try again later.
 report-reasons = Reasons

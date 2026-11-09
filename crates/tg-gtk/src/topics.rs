@@ -790,17 +790,19 @@ impl Controller {
                 }
                 _ => return,
             };
-            let name = tg_summary::topic_row_label(&topic);
+            // The outcome names the topic, whichever way it went: the row's
+            // state, counts and last message are the row's own.
+            let name = tg_summary::topic_name(&topic);
             match result {
                 Ok(()) => controller.announcer.announce(
                     Class::Info,
-                    &tg_summary::topic_action_announcement(&topic.info.name, action),
+                    &tg_summary::topic_action_announcement(&name, action),
                 ),
                 Err(error) => controller.announcer.announce(
                     Class::Urgent,
                     &t!(
                         "topics-change-failed",
-                        topic = name,
+                        name = name.as_str(),
                         error = error.to_string()
                     ),
                 ),

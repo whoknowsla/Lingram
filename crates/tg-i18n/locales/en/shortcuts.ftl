@@ -6,6 +6,12 @@
 # key names below: "Control Shift A", "Alt V", "F5", "R".
 # $command is the name of a shortcut's command (shortcuts-command-…).
 # $commands is one or more of those names as a list (shortcuts-list).
+#
+# The keys written out in a sentence (Up and Down, Enter, Escape, Space,
+# Shift with Left or Right, the Menu key, Shift F10, Alt Tab, the emoji
+# picker's Control Left and Control Right) belong to the lists, the picker
+# and the desktop, and cannot be changed in Settings, so they are wording.
+# A key the user can change is never written out: it comes in as $chord.
 
 ## The groups on the Settings page.
 
@@ -165,8 +171,8 @@ shortcuts-taken-from = { $count ->
 # Said after Enter restored a command's original key, $chord.
 shortcuts-restored = { $command } is back to { $chord }
 # The same, when that took the key from other commands; $taken is the
-# shortcuts-taken-from sentence.
-shortcuts-restored-taking = { $command } is back to { $chord }. { $taken }
+# shortcuts-taken-from sentence, which has no full stop of its own.
+shortcuts-restored-taking = { $command } is back to { $chord }. { $taken }.
 # A confirmed key the editor refused after all; nothing changed and the
 # editor is still waiting.
 shortcuts-refused = { $chord } cannot be the shortcut for { $command }. Nothing was changed; press another shortcut, or Escape to cancel.
