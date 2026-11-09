@@ -1,11 +1,22 @@
 /target
-# Credentials, in any directory and under any suffix; only the empty
-# template is tracked.
+# Credentials, in any directory: `.env` and its suffixed variants
+# (`.env.local`), any `*.env` that LINGRAM_ENV_FILE may name, and direnv's
+# `.envrc`, which exports into the process environment the config module
+# reads. Only the empty template is tracked.
 .env
 .env.*
+*.env
+.envrc
 !.env.example
 /third_party/
 *.log
+# Nothing writes here by default (account databases live in
+# $XDG_DATA_HOME/lingram); kept so a TDLib database made or copied into the
+# checkout, whose binlog holds the account's authorization key, is never
+# committed.
 /sessions/
 /.codegraph/
 /.cursor/
+# A local PulseAudio sink-input dump (pactl's JSON) from debugging audio
+# routing. It names this machine, its user, session and processes.
+/si.json

@@ -1,9 +1,17 @@
-# Keeps the SHA-pinned actions in .github/workflows current. Dependabot reads
-# the version from each pin's trailing comment and rewrites both together.
+# Keeps the SHA-pinned actions in .github/workflows current, and the crates in
+# Cargo.lock. Dependabot reads an action's version from its pin's trailing
+# comment and rewrites both together.
 #
-# The cooldown holds a fresh release back for a week: a compromised action
-# release is usually found and pulled within days, and the release workflow
-# holds the credentials and publishes what users download.
+# The cooldown holds a fresh release back for a week: a compromised release is
+# usually found and pulled within days, and the release workflow holds the
+# credentials and publishes what users download.
+#
+# Minor and patch updates arrive together, one pull request per ecosystem.
+# Semver-major updates arrive one per pull request, so one that needs work of
+# its own does not hold the routine ones back.
+#
+# `cargo audit` (.github/workflows/audit.yml) already fails on a crate with a
+# published advisory; the cargo entry brings in the fixes nobody filed one for.
 
 version: 2
 updates:
@@ -17,3 +25,20 @@ updates:
       actions:
         patterns:
           - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

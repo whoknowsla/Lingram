@@ -16,7 +16,8 @@ fail() {
 # The archive holds one Linux x86_64 build; anywhere else it would install a
 # library that cannot load, and Lingram would only find out at its first call.
 host="$(uname -s) $(uname -m)"
-[[ "${host}" == "Linux x86_64" ]] || fail "only Linux x86_64 is supported, not ${host}"
+[[ "${host}" == "Linux x86_64" ]] ||
+  fail "this pinned build is for Linux x86_64, not ${host}; build NTgCalls (https://github.com/pytgcalls/ntgcalls) for this machine, then install libntgcalls.so in /usr/local/lib or point LINGRAM_NTGCALLS_LIB at it"
 for tool in curl sha256sum unzip install; do
   command -v "${tool}" >/dev/null || fail "required tool '${tool}' not found"
 done
@@ -24,9 +25,14 @@ done
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 destination="${project_dir}/third_party/ntgcalls"
 temporary="$(mktemp -d)"
-trap 'rm -rf "${temporary}"' EXIT
+partial=""
+trap 'rm -rf "${temporary}"; [[ -z "${partial}" ]] || rm -f "${partial}"' EXIT
 
-curl --fail --location --output "${temporary}/${archive}" "${url}"
+# HTTPS for the request and for every redirect GitHub answers it with: the
+# checksum below catches a changed archive either way, but nothing is fetched
+# in the clear. Transient network failures are retried.
+curl --fail --location --proto '=https' --proto-redir '=https' \
+  --retry 3 --retry-connrefused --output "${temporary}/${archive}" "${url}"
 actual="$(sha256sum "${temporary}/${archive}")"
 actual="${actual%% *}"
 [[ "${actual}" == "${sha256}" ]] ||
@@ -36,10 +42,14 @@ library="${temporary}/unpacked/lib/libntgcalls.so"
 [[ -f "${library}" ]] || fail "${archive} has no lib/libntgcalls.so"
 
 # Copied beside its final name, then renamed over it: an interrupted copy
-# leaves a stray temporary file, never a truncated libntgcalls.so that the
-# next run of Lingram would load.
+# never leaves a truncated libntgcalls.so that the next run of Lingram would
+# load. The copy's name is this run's own, so two runs at once cannot rename
+# each other's half-written file into place, and the exit trap removes it if
+# the rename never happens.
 mkdir -p "${destination}/lib"
-install -m 0755 "${library}" "${destination}/lib/.libntgcalls.so.partial"
-mv -f "${destination}/lib/.libntgcalls.so.partial" "${destination}/lib/libntgcalls.so"
+partial="$(mktemp "${destination}/lib/.libntgcalls.so.XXXXXX")"
+install -m 0755 "${library}" "${partial}"
+mv -f "${partial}" "${destination}/lib/libntgcalls.so"
+partial=""
 
 printf 'Installed NTgCalls %s at %s\n' "${version}" "${destination}/lib/libntgcalls.so"

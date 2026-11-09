@@ -29,6 +29,16 @@ on:
   workflow_call:
   workflow_dispatch:
 
+# A newer push to the same pull request supersedes the run still going for
+# the old one. Every other run gets a group of its own, so pushes to main, the
+# schedule and the release gate are never queued behind or cancelled by
+# another. The group is not the usual `github.workflow`-ref pair: called from
+# the release, `github.workflow` names the Release workflow, and group names
+# ignore case, so that pair would be the release's own group.
+concurrency:
+  group: audit-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -47,11 +57,14 @@ jobs:
       # prebuilt binary: this job is the release's dependency gate, and a
       # cache entry can be written by any job that has run on the default
       # branch — the reason the release never restores the TDLib cache
-      # either. `--locked` holds cargo-audit to its own published lockfile.
+      # either. `--locked` holds cargo-audit to its own published lockfile,
+      # and the toolchain is pinned with it, so a new Rust release cannot fail
+      # this gate with nothing here changed. 1.99.1 is the toolchain this job
+      # last built cargo-audit 0.22.2 with; bump the two together.
       - name: Install cargo-audit
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
           cargo install cargo-audit --locked --version 0.22.2
 
       # Warnings fail the job too — yanked, unmaintained, unsound. The only

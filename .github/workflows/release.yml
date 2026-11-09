@@ -69,11 +69,12 @@ jobs:
 
       # Built from the pinned commit every time, never restored from the
       # Actions cache. A tag build can restore any cache written on the
-      # default branch, and the accessibility workflow writes this path there
-      # after compiling the whole crate tree in the same job — a build script
-      # that rewrote libtdjson.so before the cache was saved would ship inside
-      # the release tarball. Releases are rare; the build time is the price.
-      # The clone is of the pinned commit alone, not the whole history.
+      # default branch, and code running in a job there can write one: the
+      # accessibility workflow saves this path before it compiles anything,
+      # but every build script and procedural macro in Cargo.lock then runs
+      # in that same job, and a libtdjson.so one of them stored would ship
+      # inside the release tarball. Releases are rare; the build time is the
+      # price. The clone is of the pinned commit alone, not the whole history.
       - name: Build TDLib
         run: |
           git init -q third_party/td/src
@@ -139,6 +140,20 @@ jobs:
             --component rustfmt,clippy --no-self-update
           rustup default stable
 
+      # Before two hours of building, not after: the tarball is named from
+      # the tag, while the binary reports the crate's version in Settings and
+      # to Telegram's list of active sessions. A tag that does not match
+      # would publish one version under the other's name.
+      - name: Tag matches the crate version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          crate_version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "tg-gtk") | .version')"
+          echo "tag $GITHUB_REF_NAME, tg-gtk $crate_version"
+          test "$version" = "$crate_version" ||
+            { echo "::error::tag $GITHUB_REF_NAME does not match the crate version $crate_version"; exit 1; }
+
       - name: Format check
         run: cargo fmt --all --check
 
@@ -148,9 +163,13 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
-      # Everything compiled once with no secret in any environment.
+      # Everything compiled once with no secret in any environment. The
+      # binary's digest is kept, to tell the credentials build's apart.
       - name: Release build (no credentials)
-        run: cargo build --locked --release -p tg-gtk
+        run: |
+          set -eu
+          cargo build --locked --release -p tg-gtk
+          sha256sum target/release/lingram > "$RUNNER_TEMP/lingram-without-credentials.sha256"
 
       - name: Release build (credentials from secrets)
         env:
@@ -162,6 +181,20 @@ jobs:
           test -n "$TELEGRAM_API_HASH" || { echo '::error::TELEGRAM_API_HASH secret is missing'; exit 1; }
           cargo build --locked --release -p tg-gtk
 
+      # The baking rests on cargo noticing that the `option_env!` reads
+      # changed and recompiling the crates that make them. Had it kept the
+      # first build, the binary would be byte for byte the one built without
+      # credentials, and every user would be asked for API credentials of
+      # their own. Compared by digest, not by searching for the values: no
+      # secret is needed in this step, and optimisation may split a constant.
+      - name: Credentials are baked into the binary
+        run: |
+          set -euo pipefail
+          without="$(cut -d ' ' -f 1 "$RUNNER_TEMP/lingram-without-credentials.sha256")"
+          with="$(sha256sum target/release/lingram | cut -d ' ' -f 1)"
+          test -n "$without" && test "$without" != "$with" ||
+            { echo '::error::the credentials build left the binary unchanged; the credentials are not in it'; exit 1; }
+
       # A shipped search path must not leave the installation directory
       # (invariant 99): anything beyond `$ORIGIN` is a directory some other
       # local user may be able to write to.
@@ -171,6 +204,23 @@ jobs:
           runpath="$(readelf -d target/release/lingram | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')"
           echo "RUNPATH: $runpath"
           test "$runpath" = '$ORIGIN'
+
+      # The same rule for the library shipped beside it. It is copied from
+      # CMake's build tree, never installed, and needs only system libraries,
+      # so it should carry no search path at all; one would be the build
+      # tree's, an absolute path on this runner.
+      - name: libtdjson carries no search path beyond $ORIGIN
+        run: |
+          set -eu
+          for library in third_party/td/tdlib-install/lib/libtdjson.so*; do
+            [ -L "$library" ] && continue
+            paths="$(readelf -d "$library" | sed -n 's/.*(R\(UN\)\{0,1\}PATH).*\[\(.*\)\]/\2/p')"
+            echo "$library: ${paths:-no search path}"
+            case "$paths" in
+              '' | "\$ORIGIN") ;;
+              *) echo "::error::$library has a search path outside \$ORIGIN: $paths"; exit 1 ;;
+            esac
+          done
 
       - name: Assemble artifact
         id: assemble
@@ -182,11 +232,9 @@ jobs:
           cp target/release/lingram "$staging/"
           cp -P third_party/td/tdlib-install/lib/libtdjson.so* "$staging/"
           cp README.md "$staging/"
-          if [ -f LICENSE ]; then
-            cp LICENSE "$staging/"
-          else
-            echo '::warning::no LICENSE file in the repository; the tarball ships without one'
-          fi
+          # The GPL travels with every copy of the program it covers.
+          test -f LICENSE || { echo '::error::no LICENSE file in the repository; refusing to publish without it'; exit 1; }
+          cp LICENSE "$staging/"
           tar czf "$staging.tar.gz" "$staging"
           echo "artifact=$staging.tar.gz" >> "$GITHUB_OUTPUT"
 

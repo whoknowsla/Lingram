@@ -23,8 +23,21 @@ SETTLED_DESCRIPTION = "Fixture settled"
 
 
 def children(node):
-    for index in range(node.get_child_count()):
-        child = node.get_child_at_index(index)
+    """The node's children that still exist.
+
+    A transient GTK node can disappear while its parent updates, and asking
+    for it then raises. Only that node is skipped — not the siblings after
+    it, as when the failure ended the whole enumeration.
+    """
+    try:
+        count = node.get_child_count()
+    except Exception:
+        return
+    for index in range(count):
+        try:
+            child = node.get_child_at_index(index)
+        except Exception:
+            continue
         if child is not None:
             yield child
 
@@ -59,28 +72,37 @@ def walk(root):
     seen = {}
     while pending:
         node = pending.pop()
-        try:
-            identity = hash(node)
-            if identity in seen:
-                continue
-            seen[identity] = node
-            yield node
-            pending.extend(children(node))
-        except Exception:
-            # A transient GTK node can disappear while its parent updates.
+        identity = hash(node)
+        if identity in seen:
             continue
+        seen[identity] = node
+        yield node
+        pending.extend(children(node))
 
 
-def find_fixture(timeout: float = 15.0):
+def find_fixture(fixture: subprocess.Popen, timeout: float = 15.0):
+    """The fixture's window, once the fixture shows it on the bus.
+
+    A fixture that exits first is reported at once, not after the timeout;
+    the last AT-SPI error is reported with the timeout, since a bus that
+    answers nothing looks the same as a window that never came.
+    """
     deadline = time.monotonic() + timeout
+    error = None
     while time.monotonic() < deadline:
+        if fixture.poll() is not None:
+            raise AssertionError(
+                f"the fixture exited with status {fixture.returncode} "
+                f"before its window {WINDOW_NAME!r} appeared"
+            )
         desktop = Atspi.get_desktop(0)
         for node in walk(desktop):
             try:
                 if (node.get_name() or "") == WINDOW_NAME:
                     return node
-            except Exception:
-                pass
+            except Exception as exc:
+                # A node can vanish between being listed and being read.
+                error = exc
         time.sleep(0.1)
     desktop = Atspi.get_desktop(0)
     visible = []
@@ -91,8 +113,10 @@ def find_fixture(timeout: float = 15.0):
                 visible.append((node.get_role_name(), name))
         except Exception:
             pass
+    last_error = f"; last AT-SPI error: {error!r}" if error is not None else ""
     raise AssertionError(
         f"AT-SPI window {WINDOW_NAME!r} did not appear; visible nodes: {visible[:30]}"
+        f"{last_error}"
     )
 
 
@@ -113,6 +137,10 @@ def settle(root, timeout: float = 10.0) -> None:
                 "the fixture never finished its start-up menu round trip"
             )
         time.sleep(0.1)
+    # The tree gets a wait of its own: the description can arrive just
+    # before the first deadline, and a shared one would then fail without
+    # a single walk.
+    deadline = time.monotonic() + timeout
     previous = -1
     expanded = []
     while time.monotonic() < deadline:
@@ -425,7 +453,10 @@ def main() -> int:
     env = os.environ.copy()
     env["GTK_A11Y"] = "atspi"
     env["LINGRAM_ATSPI_FIXTURE"] = "1"
-    language = env.setdefault("LINGRAM_LANGUAGE", "en")
+    # Blank counts as unset: the fixture would take an empty value as no
+    # choice and follow the system locale.
+    language = env.get("LINGRAM_LANGUAGE", "").strip() or "en"
+    env["LINGRAM_LANGUAGE"] = language
     # A file, not a pipe: nothing reads a pipe until the fixture exits, and a
     # fixture that logs more than the pipe holds would block in the write,
     # main loop and AT-SPI replies with it, while the walk waited on it.
@@ -436,14 +467,16 @@ def main() -> int:
             stderr=log,
             env=env,
         )
+        passed = False
         try:
             Atspi.init()
-            fixture_root = find_fixture()
+            fixture_root = find_fixture(fixture)
             settle(fixture_root)
             if language == "en":
                 assert_tree(fixture_root)
             else:
                 assert_translated(fixture_root, language)
+            passed = True
             return 0
         finally:
             fixture.terminate()
@@ -452,7 +485,9 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 fixture.kill()
                 fixture.wait()
-            if fixture.returncode not in (0, -15):
+            # The terminate above is what ends a fixture, so its own status
+            # says little; a failed check is what makes its log worth reading.
+            if not passed or fixture.returncode not in (0, -15):
                 log.seek(0)
                 stderr = log.read()
                 if stderr:

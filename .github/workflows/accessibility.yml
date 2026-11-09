@@ -45,9 +45,9 @@ jobs:
       # commit, the runner image whose glibc and libssl it was linked
       # against (keep it equal to `runs-on`), the architecture, and the
       # build configuration below — bump `release-1` when that changes.
-      - name: Cache TDLib
+      - name: Restore TDLib
         id: tdlib-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/td/tdlib-install
           key: tdlib-${{ env.TD_COMMIT }}-ubuntu-24.04-${{ runner.arch }}-release-1
@@ -66,6 +66,17 @@ jobs:
           mkdir -p third_party/td/tdlib-install/lib
           cp -P third_party/td/build-ci/libtdjson.so* third_party/td/tdlib-install/lib/
 
+      # Saved straight after the build, before any crate's build script or
+      # procedural macro has run, rather than when the job ends: what this
+      # job compiles later cannot change the library stored under this key,
+      # since an entry, once saved, cannot be overwritten.
+      - name: Save TDLib
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/td/tdlib-install
+          key: ${{ steps.tdlib-cache.outputs.cache-primary-key }}
+
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -76,7 +87,13 @@ jobs:
 
       # The row helpers' role and activation rules, which `cargo test` skips
       # because they need a display (`#[ignore]`); `process_globals::with_gtk`
-      # runs them on one GTK thread, so they can run together.
+      # runs them on one GTK thread, so they can run together. A filter that
+      # matches nothing passes in libtest, so the step also requires that at
+      # least one test ran: a renamed module must fail here, not go quiet.
       - name: Widget role tests on a display
         run: |
-          xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets::
+          set -euo pipefail
+          log="$RUNNER_TEMP/widget-tests.log"
+          xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets:: | tee "$log"
+          passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | awk '{ total += $1 } END { print total + 0 }')"
+          test "$passed" -gt 0 || { echo '::error::no test matched the widgets filter, so nothing was checked'; exit 1; }
