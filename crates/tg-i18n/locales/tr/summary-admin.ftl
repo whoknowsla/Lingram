@@ -145,9 +145,10 @@ admin-event-member-tag-changed = { $subject_known ->
     [no] { $actor } bir üyenin etiketini { $tag } olarak değiştirdi
    *[yes] { $actor }, { $subject } adlı üyenin etiketini { $tag } olarak değiştirdi
 }
+admin-event-member-subscription-extended-own = { $actor } aboneliğini uzattı
 admin-event-member-subscription-extended = { $subject_known ->
-    [no] Bir üyenin aboneliği uzatıldı
-   *[yes] { $subject } adlı üyenin aboneliği uzatıldı
+    [no] { $actor } bir üyenin aboneliğini uzattı
+   *[yes] { $actor }, { $subject } adlı üyenin aboneliğini uzattı
 }
 
 admin-event-title-changed = { $actor } sohbetin adını { $title } olarak değiştirdi
@@ -251,7 +252,7 @@ admin-topic-untitled = Adsız konu
 admin-topic-closed = kapalı
 admin-topic-pinned = sabitlenmiş
 admin-topic-muted = sessize alınmış
-admin-topic-mentions = { $count } bahsetme
+admin-topic-mentions = sizden bahseden { $count } mesaj
 admin-topic-unread-reactions = { $count } okunmamış tepki
 admin-topic-unread-poll-votes = { $count } okunmamış anket oyu
 admin-topic-unread = { $count } okunmamış

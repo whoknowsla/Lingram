@@ -36,7 +36,7 @@ content-you = Siz
 ## Tepkiler ve emojiler
 
 content-reaction = { $emoji }: { $count } tepki
-content-reaction-chosen = { $emoji }: { $count } tepki, sizinki dahil
+content-reaction-chosen = { content-reaction }, sizinki dahil
 content-emoji-people = İfadeler ve insanlar
 content-emoji-nature = Hayvanlar ve doğa
 content-emoji-food = Yiyecek ve içecek
@@ -236,13 +236,13 @@ content-restricted-blocked-bot = Bu botu engellediniz. Buraya yazmak için engel
 ## Engelleme
 
 content-block-heading = { $name } engellensin mi?
-content-unblock-heading = { $name } adlı kullanıcının engeli kaldırılsın mı?
+content-unblock-heading = { $name } için engel kaldırılsın mı?
 content-block-body-person = { $name } size mesaj gönderemeyecek, sizi arayamayacak ve çevrimiçi olduğunuzu göremeyecek.
 content-block-body-bot = { $name } artık size mesaj göndermeyecek. Engeli istediğiniz zaman kaldırabilirsiniz.
 content-unblock-body-person = { $name } size yeniden mesaj gönderebilecek ve sizi arayabilecek.
 content-unblock-body-bot = { $name } size yeniden mesaj gönderebilecek.
 content-blocked = { $name } engellendi
-content-unblocked = { $name } adlı kullanıcının engeli kaldırıldı
+content-unblocked = { $name } için engel kaldırıldı
 
 ## Şikâyetler
 

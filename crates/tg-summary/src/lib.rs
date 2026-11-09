@@ -1437,6 +1437,7 @@ mod content_tests {
             );
         });
         assert_eq!(group(&one), "Ayşe is recording a voice message");
+        assert_eq!(group(&three[..2]), "Ayşe and Can are typing");
         assert_eq!(group(&three), "Ayşe, Can and 1 more are typing");
     }
 
@@ -1463,11 +1464,13 @@ mod content_tests {
                 "Bu mesajlar korumalı, kopyalanamaz veya kaydedilemez"
             );
         });
-        // English keeps the lowercase kind it always said.
+        // The acronym keeps its capitals inside a sentence, as the filter's
+        // own name "GIFs" does.
         assert_eq!(
             media_result_summary(MediaFilter::Animation, 0, 0),
-            "No gifs in this chat"
+            "No GIFs in this chat"
         );
+        assert_eq!(media_result_summary(MediaFilter::Animation, 1, 1), "1 GIF");
         assert_eq!(reaction_label("👍", 1, false), "👍: 1 reaction");
     }
 
@@ -1726,21 +1729,25 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         }
         SendingState::Sent => {
             let when = When::of(msg.date, now_unix);
-            parts.push(if msg.is_outgoing {
-                t!(
-                    "chats-message-sent",
-                    when = when.key(),
-                    time = when.time(),
-                    date = when.date()
-                )
-            } else {
-                t!(
-                    "chats-message-received",
-                    when = when.key(),
-                    time = when.time(),
-                    date = when.date()
-                )
-            });
+            // Without a time there is no time phrase: a bare "sent" is true
+            // of every message that is not sending or failed.
+            if !matches!(when, When::Unknown) {
+                parts.push(if msg.is_outgoing {
+                    t!(
+                        "chats-message-sent",
+                        when = when.key(),
+                        time = when.time(),
+                        date = when.date()
+                    )
+                } else {
+                    t!(
+                        "chats-message-received",
+                        when = when.key(),
+                        time = when.time(),
+                        date = when.date()
+                    )
+                });
+            }
             // Delivery state comes last, after the text and the time.
             // Unigram instead announces "Unread" up front, before the
             // message itself (`MessageBubble.xaml.cs:402`), which puts
@@ -1776,66 +1783,74 @@ pub fn date_separator_label(day: i64, now_unix: i64) -> String {
 
 /// Human short time for a same-day timestamp, or a date otherwise.
 pub fn relative_time(unix: i64, now_unix: i64) -> String {
-    if unix <= 0 {
-        return String::new();
-    }
     match When::of(unix, now_unix) {
+        When::Unknown => String::new(),
         When::Today(time) => t!("chats-time-today", time = time),
         When::Yesterday(time) => t!("chats-time-yesterday", time = time),
-        When::Date(date) => date,
+        When::Date { date, .. } => date,
     }
 }
 
-/// Which of `relative_time`'s three cases a moment falls in, with what that
-/// case says: the clock today and yesterday, the full date before that.
+/// Which of `relative_time`'s cases a moment falls in, with what that case
+/// says: the clock today and yesterday, the full date before or after that.
 ///
 /// A sentence that carries the time inside it (a message row's "sent at …", a
 /// scheduled video chat) takes the case as a Fluent selector, so each language
-/// words all three as whole phrases. An unknown moment (`unix <= 0`) is the
-/// date case with an empty date, which is what those sentences always said
-/// for it.
+/// words every case as a whole phrase. The date case keeps the clock too: a
+/// message row says only the date, but a scheduled video chat needs the hour
+/// it starts at, as Unigram's `GetStartsAt` (`DateAt`) gives it.
 enum When {
+    /// `unix <= 0`: TDLib gave no time. A message row leaves its time out
+    /// rather than say "sent" and nothing.
+    Unknown,
     Today(String),
     Yesterday(String),
-    Date(String),
+    Date {
+        date: String,
+        time: String,
+    },
 }
 
 impl When {
     fn of(unix: i64, now_unix: i64) -> When {
         if unix <= 0 {
-            return When::Date(String::new());
+            return When::Unknown;
         }
         let day = tg_core::history::local_day(unix);
         let today = tg_core::history::local_day(now_unix);
         match today - day {
             0 => When::Today(format_clock(unix)),
             1 => When::Yesterday(format_clock(unix)),
-            _ => When::Date(format_day(day)),
+            _ => When::Date {
+                date: format_day(day),
+                time: format_clock(unix),
+            },
         }
     }
 
-    /// The selector value: `today`, `yesterday` or `date`.
+    /// The selector value: `unknown`, `today`, `yesterday` or `date`.
     fn key(&self) -> &'static str {
         match self {
+            When::Unknown => "unknown",
             When::Today(_) => "today",
             When::Yesterday(_) => "yesterday",
-            When::Date(_) => "date",
+            When::Date { .. } => "date",
         }
     }
 
-    /// The clock, for today and yesterday; empty otherwise.
+    /// The clock, for every known moment.
     fn time(&self) -> String {
         match self {
-            When::Today(time) | When::Yesterday(time) => time.clone(),
-            When::Date(_) => String::new(),
+            When::Today(time) | When::Yesterday(time) | When::Date { time, .. } => time.clone(),
+            When::Unknown => String::new(),
         }
     }
 
-    /// The full date, before yesterday; empty otherwise.
+    /// The full date, before yesterday or after today; empty otherwise.
     fn date(&self) -> String {
         match self {
-            When::Date(date) => date.clone(),
-            When::Today(_) | When::Yesterday(_) => String::new(),
+            When::Date { date, .. } => date.clone(),
+            When::Unknown | When::Today(_) | When::Yesterday(_) => String::new(),
         }
     }
 }
@@ -4022,6 +4037,21 @@ mod tests {
         assert!(!label.contains("Not seen"));
     }
 
+    /// A message TDLib gave no time for once read "…, sent , Not seen": the
+    /// date case of the time phrase, with an empty date in it.
+    #[test]
+    fn a_message_without_a_time_has_no_time_phrase() {
+        let mut m = text_message(10, "undated", true);
+        m.date = 0;
+        let label = message_row_label(&m, &MessageRowFacts::default(), NOW);
+        assert_eq!(label, "undated, Not seen");
+
+        let mut incoming = text_message(11, "undated", false);
+        incoming.date = 0;
+        let label = message_row_label(&incoming, &MessageRowFacts::default(), NOW);
+        assert_eq!(label, "undated");
+    }
+
     /// Incoming messages and channel posts have no delivery state to report.
     #[test]
     fn incoming_and_channel_posts_have_no_delivery_state() {
@@ -4586,6 +4616,42 @@ mod tests {
         assert!(member.contains("you will be notified"), "{member}");
     }
 
+    /// A chat scheduled for a later day once said only that day, never the
+    /// hour it starts at. Unigram's `GetStartsAt` keeps the clock (`DateAt`).
+    #[test]
+    fn a_scheduled_video_chat_on_another_day_still_says_its_hour() {
+        let scheduled = |start_date| VideoChatEntry::Scheduled {
+            group_call_id: 1,
+            start_date,
+            can_start: false,
+            notification_enabled: false,
+        };
+        let start = NOW + 3 * 86_400;
+        assert_eq!(
+            video_chat_entry_label(&scheduled(start), NOW).unwrap(),
+            format!(
+                "Video chat scheduled for {} at {}, get notified",
+                format_day(tg_core::history::local_day(start)),
+                format_clock(start)
+            )
+        );
+        // Not a "scheduled for  at" with nothing in it.
+        assert_eq!(
+            video_chat_entry_label(&scheduled(0), NOW).unwrap(),
+            "Video chat scheduled, get notified"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                video_chat_entry_label(&scheduled(start), NOW).unwrap(),
+                format!(
+                    "Görüntülü sohbet {} saat {} için planlandı, başlayınca haber alın",
+                    format_day(tg_core::history::local_day(start)),
+                    format_clock(start)
+                )
+            );
+        });
+    }
+
     #[test]
     fn a_participant_row_reads_who_then_what_they_are_doing() {
         let mut participant = call_participant(false);
@@ -4692,6 +4758,18 @@ mod tests {
         assert!(!block_confirmation_body("Helper", true, true).contains("call"));
         assert_eq!(block_announcement("Alice", true), "Alice blocked");
         assert_eq!(block_announcement("Alice", false), "Alice unblocked");
+        // The heading and the announcement serve a bot as well as a person,
+        // so the Turkish ones once wrongly called a bot "the user".
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                block_confirmation_heading("Yardımcı", false),
+                "Yardımcı için engel kaldırılsın mı?"
+            );
+            assert_eq!(
+                block_announcement("Yardımcı", false),
+                "Yardımcı için engel kaldırıldı"
+            );
+        });
     }
 
     #[test]
@@ -5036,8 +5114,20 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
             subject_known = subject_known,
             tag = new_tag.as_str()
         ),
+        // TDLib's own description: a member extended *their* subscription,
+        // so whoever did it is normally the member it names, and the
+        // sentence says so once rather than name them twice.
+        ChatEventAction::MemberSubscriptionExtended { user_id }
+            if event.member_id == Some(MessageSender::User(*user_id)) =>
+        {
+            t!(
+                "admin-event-member-subscription-extended-own",
+                actor = actor
+            )
+        }
         ChatEventAction::MemberSubscriptionExtended { .. } => t!(
             "admin-event-member-subscription-extended",
+            actor = actor,
             subject = subject,
             subject_known = subject_known
         ),
@@ -5493,6 +5583,27 @@ mod moderation_summary_tests {
         assert_eq!(line, "Someone joined");
     }
 
+    /// The row once had no actor, so an unnamed member started it with a
+    /// lowercase "someone's", and it alone left out who acted.
+    #[test]
+    fn a_subscription_renewal_says_who_renewed_it() {
+        // `event` is performed by user 7.
+        let own = event(ChatEventAction::MemberSubscriptionExtended { user_id: 7 });
+        assert_eq!(
+            chat_event_sentence(&own, "Ada", "Ada"),
+            "Ada extended their subscription"
+        );
+        assert_eq!(
+            chat_event_sentence(&own, "", ""),
+            "Someone extended their subscription"
+        );
+        let other = event(ChatEventAction::MemberSubscriptionExtended { user_id: 9 });
+        assert_eq!(
+            chat_event_sentence(&other, "Ada", "Bob"),
+            "Ada extended Bob's subscription"
+        );
+    }
+
     #[test]
     fn the_second_person_is_resolved_from_the_action_that_names_one() {
         assert_eq!(
@@ -5834,6 +5945,16 @@ mod admin_turkish_tests {
                 chat_event_sentence(&approved, "Ada", ""),
                 "Ada, katılma isteğini biri onaylayınca katıldı"
             );
+            let own = event(ChatEventAction::MemberSubscriptionExtended { user_id: 7 });
+            assert_eq!(
+                chat_event_sentence(&own, "Ada", "Ada"),
+                "Ada aboneliğini uzattı"
+            );
+            let other = event(ChatEventAction::MemberSubscriptionExtended { user_id: 9 });
+            assert_eq!(
+                chat_event_sentence(&other, "Ada", ""),
+                "Ada bir üyenin aboneliğini uzattı"
+            );
         });
     }
 
@@ -5948,7 +6069,7 @@ mod admin_turkish_tests {
             };
             assert_eq!(
                 topic_row_label(&row),
-                "Genel, kapalı, 2 bahsetme, 4 okunmamış"
+                "Genel, kapalı, sizden bahseden 2 mesaj, 4 okunmamış"
             );
             row.info.is_general = false;
             row.info.is_closed = false;

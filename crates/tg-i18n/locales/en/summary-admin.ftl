@@ -115,8 +115,10 @@ admin-wait-days = { $count ->
 ## names: a name, or admin-event-unknown-subject. { $subject_known } is "yes"
 ## when { $subject } is a name and "no" when it is only the word for
 ## "someone", so a language that puts case endings on names can choose a
-## different sentence for the unnamed case. { $preview } is a short summary
-## of the message the action was about.
+## different sentence for the unnamed case. English needs no such choice and
+## never reads { $subject_known }, but the code still gives it to every
+## sentence that names { $subject }: keep it there for the languages that
+## do. { $preview } is a short summary of the message the action was about.
 
 admin-event-unknown-actor = Someone
 admin-event-unknown-subject = someone
@@ -150,7 +152,11 @@ admin-event-member-rights-changed = { $actor } changed { $subject }'s rights
 admin-event-member-tag-removed = { $actor } removed { $subject }'s tag
 # { $tag } is the member's new tag, as written.
 admin-event-member-tag-changed = { $actor } changed { $subject }'s tag to { $tag }
-admin-event-member-subscription-extended = { $subject }'s subscription was extended
+# A member renewed their own paid subscription, which is what Telegram
+# reports: { $actor } is that member.
+admin-event-member-subscription-extended-own = { $actor } extended their subscription
+# The same when whoever did it is not the member whose subscription it is.
+admin-event-member-subscription-extended = { $actor } extended { $subject }'s subscription
 
 # { $title } is the chat's new name.
 admin-event-title-changed = { $actor } changed the title to { $title }
@@ -236,7 +242,9 @@ admin-event-unsupported = { $actor } changed something in this chat
 
 ## Moderator check boxes in the delete dialog. With one sender { $name } is
 ## that sender's name; with several, { $count } (always 2 or more) counts
-## them.
+## them. They are only ever offered in a group: a channel's delete dialog
+## has none of them (tg_core::moderation::delete_extras), so "the group" is
+## always right.
 
 admin-delete-extra-sweep-one = Also delete everything else { $name } posted here
 admin-delete-extra-sweep-many = Also delete everything else { $count } senders posted here
@@ -294,7 +302,8 @@ admin-topic-list-all = { $count ->
 admin-topic-list-truncated = { $summary }. This is as far as the list goes
 
 # Said once the server has done what was asked; { $name } is the topic's
-# name.
+# name. Two of them are easy to confuse: -opened is going into a topic to
+# read it, -reopened is reopening a topic that was closed.
 admin-topic-opened = { $name } opened
 admin-topic-saved = { $name } saved
 admin-topic-now-pinned = { $name } pinned

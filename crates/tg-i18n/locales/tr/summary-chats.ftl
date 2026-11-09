@@ -4,6 +4,11 @@
 #
 # Satırlar tek cümle olarak okunur: kod bu parçaları sabit bir sırayla ", "
 # ile birleştirir; her parça virgüller arasında tek başına anlamlı olmalı.
+#
+# Büyük harf tek bir kurala uyar: her parça bir liste öğesi gibi büyük
+# harfle başlar ("Sabitlendi", "Görüldü", "Çevrimiçi"); yalnızca zaman
+# parçası ("gönderildi, saat 14:05", "bugün saat 14:05") önceki parçanın ne
+# zaman olduğunu söylediği için küçük harfle başlar.
 
 ## Sohbet listesi satırları
 
@@ -14,7 +19,7 @@ chats-row-channel = Kanal, { $title }
 chats-row-online = Çevrimiçi
 chats-row-unread = { $count } yeni mesaj
 chats-row-marked-unread = Okunmadı olarak işaretlendi
-chats-row-mentions = { $count } bahsetme
+chats-row-mentions = sizden bahseden { $count } mesaj
 chats-row-new-reactions = Yeni tepkiler
 chats-row-muted = Bildirimler sessize alındı
 chats-row-draft = Taslak: { $text }
@@ -182,17 +187,20 @@ chats-video-chat-join-count = Görüntülü sohbete katıl, { $count } katılım
 chats-video-chat-scheduled-start = { $when ->
     [today] Görüntülü sohbet bugün saat { $time } için planlandı, şimdi başlatın
     [yesterday] Görüntülü sohbet dün saat { $time } için planlandı, şimdi başlatın
-   *[date] Görüntülü sohbet { $date } için planlandı, şimdi başlatın
+    [unknown] Görüntülü sohbet planlandı, şimdi başlatın
+   *[date] Görüntülü sohbet { $date } saat { $time } için planlandı, şimdi başlatın
 }
 chats-video-chat-scheduled-notified = { $when ->
     [today] Görüntülü sohbet bugün saat { $time } için planlandı, size haber verilecek
     [yesterday] Görüntülü sohbet dün saat { $time } için planlandı, size haber verilecek
-   *[date] Görüntülü sohbet { $date } için planlandı, size haber verilecek
+    [unknown] Görüntülü sohbet planlandı, size haber verilecek
+   *[date] Görüntülü sohbet { $date } saat { $time } için planlandı, size haber verilecek
 }
 chats-video-chat-scheduled-notify = { $when ->
     [today] Görüntülü sohbet bugün saat { $time } için planlandı, başlayınca haber alın
     [yesterday] Görüntülü sohbet dün saat { $time } için planlandı, başlayınca haber alın
-   *[date] Görüntülü sohbet { $date } için planlandı, başlayınca haber alın
+    [unknown] Görüntülü sohbet planlandı, başlayınca haber alın
+   *[date] Görüntülü sohbet { $date } saat { $time } için planlandı, başlayınca haber alın
 }
 chats-video-chat-return = Görüntülü sohbete dön
 chats-participants = { $count } katılımcı
@@ -214,7 +222,7 @@ chats-microphone-off = Mikrofon kapalı
 chats-muted-by-administrator = Bir yönetici sesinizi kapattı
 chats-hand-raised = El kaldırdınız
 chats-call-control-mute-failed = Mikrofon değiştirilemedi. Arama hâlâ bağlı
-chats-call-control-devices-failed = Arama ses cihazını değiştiremedi. Arama hâlâ bağlı
+chats-call-control-devices-failed = Ses cihazı değiştirilemedi. Arama hâlâ bağlı
 chats-call-control-signaling-failed = Bir arama bağlantı mesajı iletilemedi
 chats-call-control-share-failed = Ekran paylaşılamadı. Arama hâlâ bağlı
 chats-call-control-stop-share-failed = Ekran paylaşımı durmamış olabilir. Ekranınız hâlâ paylaşılıyor olabilir; emin olmak için aramadan ayrılın

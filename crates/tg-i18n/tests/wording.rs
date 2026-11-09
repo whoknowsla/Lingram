@@ -14,6 +14,11 @@ fn one_result_is_singular() {
         t!("search-messages-shown-of-total", shown = 20, total = 135),
         "20 of 135 results"
     );
+    // A search that found nothing, which is what is heard most often.
+    assert_eq!(
+        t!("search-messages-shown-of-total", shown = 0, total = 0),
+        "0 of 0 results"
+    );
     with_language("tr", || {
         assert_eq!(
             t!("search-messages-shown-of-total", shown = 1, total = 1),
@@ -32,6 +37,16 @@ fn one_character_over_is_singular() {
         t!("report-comment-too-long", over = 30, max = 512),
         "The comment is 30 characters over the 512 allowed."
     );
+    with_language("tr", || {
+        assert_eq!(
+            t!("report-comment-too-long", over = 1, max = 512),
+            "Yorum, izin verilen 512 karakteri 1 karakter aşıyor."
+        );
+        assert_eq!(
+            t!("report-comment-too-long", over = 30, max = 512),
+            "Yorum, izin verilen 512 karakteri 30 karakter aşıyor."
+        );
+    });
 }
 
 /// A save that failed at its first write saved nothing, and says so rather
@@ -50,13 +65,24 @@ fn a_partial_save_counts_what_was_saved() {
         t!("chat-edit-partial", count = 3, error = "FLOOD_WAIT"),
         "3 changes were saved, but the rest could not be: FLOOD_WAIT"
     );
-    assert!(t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT")
-        .starts_with("Nothing was saved: TIMEOUT. The chat's current settings"));
-    // The stale form includes the partial one, which reads the same count.
+    // The stale form adds what to do next, which is the part a listener
+    // acts on, so it is checked whole and in each of its forms.
+    assert_eq!(
+        t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT"),
+        "Nothing was saved: TIMEOUT. The chat's current settings could not be re-read \
+         either, so close this window and open it again before retrying"
+    );
     assert_eq!(
         t!("chat-edit-partial-stale", count = 1, error = "TIMEOUT"),
-        "1 change was saved, but the rest could not be: TIMEOUT. The chat's current settings \
-         could not be re-read either, so close this window and open it again before retrying"
+        "1 change was saved, but the rest could not be: TIMEOUT. The chat's current \
+         settings could not be re-read either, so close this window and open it again \
+         before retrying"
+    );
+    assert_eq!(
+        t!("chat-edit-partial-stale", count = 3, error = "TIMEOUT"),
+        "3 changes were saved, but the rest could not be: TIMEOUT. The chat's current \
+         settings could not be re-read either, so close this window and open it again \
+         before retrying"
     );
     with_language("tr", || {
         assert!(t!("chat-edit-partial-stale", count = 2, error = "TIMEOUT").starts_with(
@@ -69,6 +95,11 @@ fn a_partial_save_counts_what_was_saved() {
         assert_eq!(
             t!("chat-edit-partial", count = 2, error = "TIMEOUT"),
             "2 değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: TIMEOUT"
+        );
+        assert_eq!(
+            t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT"),
+            "Hiçbir değişiklik kaydedilemedi: TIMEOUT. Sohbetin güncel ayarları da yeniden \
+             okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın"
         );
     });
 }

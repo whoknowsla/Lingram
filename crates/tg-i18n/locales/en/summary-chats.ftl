@@ -5,6 +5,17 @@
 # Rows are read aloud as one sentence: the code joins these phrases with
 # ", " in a fixed order (who, reply, forward, content, pinned, edited, time,
 # delivery), so each one must make sense on its own between commas.
+#
+# Capitals follow one rule: a phrase starts with a capital, as an item of a
+# list does ("Pinned", "Seen", "Online"), except a time phrase ("sent at
+# 14:05", "at 14:05"), which starts lowercase because it says when the
+# phrase before it happened: "Photo, Edited, sent at 14:05, Seen".
+#
+# Some sentences below take a reason that is not Lingram's own wording:
+# Telegram's, TDLib's or the system's text, which is in English whatever the
+# language, normally has no full stop of its own, and is put in exactly as
+# given. Each such message says where its reason comes from; keep the
+# reason where a quoted reason reads well, after a colon.
 
 ## Chat list rows
 
@@ -14,12 +25,13 @@ chats-row-bot = Bot, { $title }
 chats-row-group = Group, { $title }
 chats-row-channel = Channel, { $title }
 chats-row-online = Online
+# Never 0: a chat with nothing unread leaves this phrase out.
 chats-row-unread = { $count ->
     [one] { $count } new message
    *[other] { $count } new messages
 }
 chats-row-marked-unread = Marked unread
-# Unread messages that mention the user.
+# Unread messages that mention the user; never 0, like chats-row-unread.
 chats-row-mentions = { $count ->
     [one] { $count } mention
    *[other] { $count } mentions
@@ -55,11 +67,13 @@ chats-message-pinned = Pinned
 chats-message-edited = Edited
 chats-message-sending = Sending…
 chats-message-failed = Not sent, retry available
-# $error is the reason, as Telegram gave it.
+# $error is the reason, as Telegram gave it ("Message is too long"): see the
+# note at the top about such reasons.
 chats-message-failed-error = Not sent: { $error }, retry available
 # When the user's own message was sent. $when chooses the case: today and
 # yesterday give the clock in $time ("14:05"), anything older gives the full
-# date in $date ("12 March 2026").
+# date in $date ("12 March 2026"). A message whose time is not known has no
+# time phrase at all.
 chats-message-sent = { $when ->
     [today] sent at { $time }
     [yesterday] sent yesterday at { $time }
@@ -159,7 +173,8 @@ chats-command-popup = { $count ->
     [one] { $count } command, Tab completes it
    *[other] { $count } commands, Up and Down to choose, Tab completes
 }
-# A bot replaced its button menu; $focused is the button now under the cursor.
+# A bot replaced its button menu; $count is how many buttons the menu now
+# has, and $focused is the button now under the cursor.
 chats-menu-updated = Menu updated, { $count ->
     [one] { $count } button
    *[other] { $count } buttons
@@ -198,7 +213,9 @@ chats-account-files-kept-unnamed = The messages and files of this account could 
 # Whether the account's message database is encrypted on disk.
 chats-storage-checking = Checking…
 chats-storage-encrypted = Encrypted with a key kept in your password store
-# $reason says why it could not be encrypted.
+# $reason says why it could not be encrypted: one of Lingram's own
+# core-keystore-* clauses, which start lowercase and end without a full stop
+# so that they fit after "because" as well as after a colon.
 chats-storage-unencrypted = Not encrypted: { $reason }
 chats-storage-unprotected = Your messages are stored on this device without encryption, because { $reason }. Anyone who can read the files can use this account. Settings, Privacy and security says the same.
 # The description of the sign-in screens' Change phone number button.
@@ -215,6 +232,8 @@ chats-database-failed = This account's message database cannot be opened: { $err
 chats-database-set-aside-description = Keeps the old database folder under a new name and starts this account over. After you sign in, your chats come back from Telegram; secret chats and downloaded files stay in the old folder
 # $path is the folder the old database was moved to.
 chats-database-set-aside-done = The old database is kept in { $path }. Sign in to start this account again
+# $reason is one of Lingram's accounts-* clauses (lowercase, no full stop)
+# or the system's own text for why the folder could not be renamed.
 chats-database-set-aside-failed = The database could not be set aside: { $reason }. Nothing was changed
 # The account limit was reached; $count is the limit.
 chats-accounts-full = This is the limit of { $count } accounts. Log out of one from its Settings tab before adding another.
@@ -239,29 +258,36 @@ chats-uri-detail = This is not a web address. It opens with whatever application
 chats-video-chat-start-stream = Start live stream
 chats-video-chat-start = Start video chat
 chats-video-chat-join = Join video chat
+# Never 0: a call whose count is not known yet says chats-video-chat-join.
 chats-video-chat-join-count = Join video chat, { $count ->
     [one] { $count } participant
    *[other] { $count } participants
 }
-# A scheduled video chat. $when chooses the case: today and yesterday give
-# the clock in $time, anything else the full date in $date.
+# A scheduled video chat. $when chooses the case: $time is always the clock
+# ("18:00"), and any day but today and yesterday also gives the full date in
+# $date. Yesterday is a chat whose start time has passed but that nobody has
+# started yet. "unknown" is a chat whose start time Telegram did not give.
 chats-video-chat-scheduled-start = { $when ->
     [today] Video chat scheduled for today at { $time }, start it now
     [yesterday] Video chat scheduled for yesterday at { $time }, start it now
-   *[date] Video chat scheduled for { $date }, start it now
+    [unknown] Video chat scheduled, start it now
+   *[date] Video chat scheduled for { $date } at { $time }, start it now
 }
 chats-video-chat-scheduled-notified = { $when ->
     [today] Video chat scheduled for today at { $time }, you will be notified
     [yesterday] Video chat scheduled for yesterday at { $time }, you will be notified
-   *[date] Video chat scheduled for { $date }, you will be notified
+    [unknown] Video chat scheduled, you will be notified
+   *[date] Video chat scheduled for { $date } at { $time }, you will be notified
 }
 # The control turns on a reminder for the scheduled video chat.
 chats-video-chat-scheduled-notify = { $when ->
     [today] Video chat scheduled for today at { $time }, get notified
     [yesterday] Video chat scheduled for yesterday at { $time }, get notified
-   *[date] Video chat scheduled for { $date }, get notified
+    [unknown] Video chat scheduled, get notified
+   *[date] Video chat scheduled for { $date } at { $time }, get notified
 }
 chats-video-chat-return = Return to video chat
+# Can be 0 while a call is still connecting: "0 participants".
 chats-participants = { $count ->
     [one] { $count } participant
    *[other] { $count } participants
@@ -371,7 +397,8 @@ chats-add-refused-full-channel = { $names } could not be added because this chan
 chats-add-refused-limited = { $names } could not be added: Telegram is limiting invitations from this account for now
 chats-add-refused-not-allowed-group = { $names } cannot be added to this group
 chats-add-refused-not-allowed-channel = { $names } cannot be added to this channel
-# $detail is Telegram's own reason.
+# $detail is Telegram's own reason, often an error code such as
+# USER_CHANNELS_TOO_MUCH.
 chats-add-refused-other = { $names } could not be added: { $detail }
 chats-edit-channel = Edit channel
 chats-edit-group = Edit group
@@ -388,6 +415,8 @@ chats-history-visible = Visible
 chats-history-hidden = Hidden
 chats-history-visible-description = New members will see messages that were sent before they joined.
 chats-history-hidden-description = New members will not see earlier messages.
+# $granted is how many of the permissions below members have now, $total
+# how many there are in the list.
 chats-permissions-row = Permissions: { $granted } of { $total } allowed
 # What members of a group may do; Telegram's own names for them.
 chats-permission-send-messages = Send Messages

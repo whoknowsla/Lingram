@@ -49,11 +49,9 @@ content-reaction = { $emoji }: { $count ->
     [one] { $count } reaction
    *[other] { $count } reactions
 }
-# The same, for a reaction the user chose too.
-content-reaction-chosen = { $emoji }: { $count ->
-    [one] { $count } reaction
-   *[other] { $count } reactions
-}, you reacted
+# The same, for a reaction the user chose too; it repeats content-reaction
+# itself, so the two cannot drift apart.
+content-reaction-chosen = { content-reaction }, you reacted
 content-emoji-people = Smileys and people
 content-emoji-nature = Animals and nature
 content-emoji-food = Food and drink
@@ -126,8 +124,8 @@ content-media-kind-videos = { $count ->
    *[other] videos
 }
 content-media-kind-gifs = { $count ->
-    [one] gif
-   *[other] gifs
+    [one] GIF
+   *[other] GIFs
 }
 content-media-kind-music = { $count ->
     [one] music file
@@ -301,7 +299,7 @@ content-action-sending-video-message-by = { $name } is sending a video message
 content-action-watching-emoji-by = { $name } is watching { $emoji } animations
 content-action-watching-by = { $name } is watching an animation
 # Two people of a group at once; { $first } and { $second } are names.
-content-action-two-typing = { $first }, { $second } are typing
+content-action-two-typing = { $first } and { $second } are typing
 # More than two: { $count } is how many beyond the two named.
 content-action-many-typing = { $first }, { $second } and { $count } more are typing
 
@@ -367,10 +365,13 @@ content-report-choose-messages = Choose the messages to report with the space ba
 
 ## Sizes
 
-# { $size } is a number with one decimal: "1.5".
+# { $size } is a number with one decimal, already written in the language's
+# own way: "1.5", "1,5".
 content-size-gb = { $size } GB
 content-size-mb = { $size } MB
 content-size-kb = { $size } KB
+# Bytes are a whole number, so this one is given { $count } rather than
+# { $size }, for its plural to choose on.
 content-size-bytes = { $count ->
     [one] { $count } byte
    *[other] { $count } bytes
