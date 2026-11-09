@@ -17,10 +17,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tg_core::accounts::{closed_is_sign_out, AccountRecord, ClientClosed, Registry};
+use tg_core::accounts::{
+    after_close, sign_in_restart_ends, AccountRecord, AfterClose, ClientClosed, Registry,
+};
 use tg_core::config::ApiCredentials;
 use tg_core::types::AuthState;
-use tg_core::Session;
+use tg_core::{Session, TdError};
 
 pub struct AccountManager {
     credentials: ApiCredentials,
@@ -37,6 +39,11 @@ pub struct AccountManager {
     /// runs, so its directory is never retired or set aside before the next
     /// launch, whatever a later client says.
     unconfirmed: RefCell<HashSet<u32>>,
+    /// Slots whose sign-in restart this process sent the `logOut` for and
+    /// has not yet given a fresh client. Only what
+    /// `tg_core::accounts::sign_in_restart_ends` needs: the restart itself
+    /// is recorded on disk, in the registry.
+    restart_log_outs: RefCell<HashSet<u32>>,
     started: Cell<bool>,
     shutting_down: Cell<bool>,
     // `Rc` rather than `Box` so a notification can clone the list, drop the
@@ -67,6 +74,7 @@ impl AccountManager {
             sessions: RefCell::new(HashMap::new()),
             closing: RefCell::new(HashSet::new()),
             unconfirmed: RefCell::new(HashSet::new()),
+            restart_log_outs: RefCell::new(HashSet::new()),
             started: Cell::new(false),
             shutting_down: Cell::new(false),
             list_changed: RefCell::new(Vec::new()),
@@ -404,6 +412,88 @@ impl AccountManager {
         outcome
     }
 
+    /// Starts a slot's sign-in over at the phone number: the way back from
+    /// the QR step, which TDLib leaves only through `logOut`
+    /// (`AuthState::restarts_for_phone_number`). `Ok` means TDLib took the
+    /// `logOut`; the rest follows from the client's own states.
+    ///
+    /// The restart is recorded on disk first
+    /// (`Registry::begin_sign_in_restart`), and that record is what makes the
+    /// `Closed` the log-out ends in a restart rather than a sign-out
+    /// (`tg_core::accounts::after_close`). The watcher then empties the slot
+    /// exactly as it empties a signed-out last account and gives it a fresh
+    /// client in the same slot — never removing it, never switching account,
+    /// never saying "signed out" — and the shell rebuilds the surface, whose
+    /// fresh client starts at the phone number. Nothing here waits for
+    /// `Closed`: TDLib has to tell the server to forget the session's keys
+    /// first, as it does for any log-out, and a launch that finds that
+    /// unfinished continues it and reaches the same watcher.
+    ///
+    /// Every `Err` leaves the client where it was, on its QR step unless it
+    /// has moved on by itself.
+    pub async fn restart_sign_in(self: Rc<Self>, id: u32) -> Result<(), RestartSignInError> {
+        let Some(session) = self.sessions.borrow().get(&id).cloned() else {
+            return Err(RestartSignInError::Gone);
+        };
+        if self.closing.borrow().contains(&id) || self.restart_log_outs.borrow().contains(&id) {
+            return Err(RestartSignInError::Busy);
+        }
+        // Read as late as possible: a QR code confirmed on the phone meanwhile
+        // has signed the slot in, and a signed-in session is never logged out
+        // from here.
+        let restartable = session.auth_state().borrow().restarts_for_phone_number();
+        if !restartable {
+            return Err(RestartSignInError::MovedOn);
+        }
+        let recorded = self.registry.borrow_mut().begin_sign_in_restart(id);
+        if let Err(error) = recorded {
+            tracing::warn!(account = id, %error, "could not record the sign-in restart");
+            return Err(RestartSignInError::NotRecorded(error));
+        }
+        self.restart_log_outs.borrow_mut().insert(id);
+        match session.logout().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // TDLib refuses `logOut` only before it starts one, so the
+                // client is still on the step it was.
+                self.restart_log_outs.borrow_mut().remove(&id);
+                self.registry.borrow_mut().end_sign_in_restart(id);
+                Err(RestartSignInError::LogOut(error))
+            }
+        }
+    }
+
+    /// The end of a sign-in restart, once its log-out has closed the client:
+    /// the slot is emptied the way a signed-out last account is
+    /// ([`AccountManager::retire_claimed_slot`]) and gets a fresh client.
+    /// The restart stays recorded until that client reaches the phone number,
+    /// so a client that has to finish the log-out over a folder that could
+    /// not be emptied comes back here instead of being read as a sign-out.
+    fn finish_sign_in_restart(self: &Rc<Self>, id: u32) {
+        let manager = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            if !manager.claim(id) {
+                // A removal is letting go of the slot meanwhile: it gives it a
+                // client or forgets it.
+                return;
+            }
+            // Signed in on the phone as the `logOut` went out: the name and
+            // number belong to a session that log-out has just ended.
+            manager.forget_identity(id);
+            if let Err(error) = manager.retire_claimed_slot(id).await {
+                // Nothing was promised about these files; a fresh client
+                // over them still starts at the phone number, or finishes
+                // the log-out and comes back here.
+                tracing::warn!(
+                    account = id, %error,
+                    "the restarted sign-in's old files could not be removed"
+                );
+            }
+            manager.closing.borrow_mut().remove(&id);
+            manager.start_fresh_client(id);
+        });
+    }
+
     /// Gives a slot a new client over its directory, creating the directory
     /// when it is not there, and tells the shell its surface is stale.
     fn start_fresh_client(self: &Rc<Self>, id: u32) {
@@ -413,6 +503,8 @@ impl AccountManager {
         if let Err(error) = tg_core::private_files::create_dir_all(&directory) {
             tracing::warn!(account = id, %error, "could not recreate the account directory");
         }
+        // A restart's `logOut` went to the client this one replaces.
+        self.restart_log_outs.borrow_mut().remove(&id);
         // A new client starts the authorization state machine over.
         let session = Session::start(&self.credentials, directory);
         self.sessions.borrow_mut().insert(id, Arc::clone(&session));
@@ -525,6 +617,10 @@ impl AccountManager {
                 let Some(manager) = manager.upgrade() else {
                     return;
                 };
+                let log_out_sent_here = manager.restart_log_outs.borrow().contains(&id);
+                if sign_in_restart_ends(&state, log_out_sent_here) {
+                    manager.registry.borrow_mut().end_sign_in_restart(id);
+                }
                 match state {
                     AuthState::Ready => manager.cache_identity(id, &session).await,
                     // A slot back at the phone-number page is signed out,
@@ -536,24 +632,35 @@ impl AccountManager {
                     // now sign in to.
                     AuthState::WaitPhoneNumber => manager.forget_identity(id),
                     AuthState::Closed => {
-                        // `Closed` alone says nothing: a sign-out, a client
-                        // this type is retiring and the application stopping
-                        // all end here. Forgetting an account deletes its
-                        // database, so the decision is made from the
-                        // surrounding facts, never from the state.
-                        if closed_is_sign_out(ClientClosed {
+                        // `Closed` alone says nothing: a sign-out, a sign-in
+                        // started over, a client this type is retiring and
+                        // the application stopping all end here. Forgetting
+                        // an account deletes its database, so the decision is
+                        // made from the surrounding facts, never from the
+                        // state.
+                        let context = ClientClosed {
                             app_shutting_down: manager.shutting_down.get(),
                             deliberately_closing: manager.closing.borrow().contains(&id),
+                            restarting_sign_in: manager
+                                .registry
+                                .borrow()
+                                .sign_in_restart_pending(id),
                             logged_out: session.logged_out(),
-                        }) {
-                            // Said before the removal runs, so the record is
-                            // still there to name. A session revoked from
-                            // another device removes an account and retires
-                            // its database with no other perceivable signal.
-                            if let Some(record) = manager.record(id) {
-                                manager.notify_signed_out(record);
+                        };
+                        match after_close(context) {
+                            AfterClose::SignedOut => {
+                                // Said before the removal runs, so the record
+                                // is still there to name. A session revoked
+                                // from another device removes an account and
+                                // retires its database with no other
+                                // perceivable signal.
+                                if let Some(record) = manager.record(id) {
+                                    manager.notify_signed_out(record);
+                                }
+                                manager.handle_signed_out(id);
                             }
-                            manager.handle_signed_out(id);
+                            AfterClose::RestartSignIn => manager.finish_sign_in_restart(id),
+                            AfterClose::Nothing => {}
                         }
                         return;
                     }
@@ -657,26 +764,13 @@ impl AccountManager {
             return;
         }
         self.registry.borrow_mut().clear_identity(id);
-        let closed = self.close_client(id).await;
-        let directory = self.registry.borrow().directory_for(id);
-        // Deleting under a client that has not confirmed it closed is the
-        // hazard `remove` refuses; the files are kept and that is said.
-        let retired = if closed {
-            let retired = self.registry.borrow().retire_directory(id);
-            retired.map_err(|e| e.to_string())
-        } else {
-            Err("TDLib did not confirm it closed".to_owned())
-        };
-        match retired {
-            Ok(()) => tg_core::keystore::forget(&directory).await,
-            Err(error) => {
-                tracing::warn!(
-                    account = id, %error,
-                    "the signed-out account's files could not be removed"
-                );
-                if let Some(record) = record {
-                    self.notify_files_kept(record);
-                }
+        if let Err(error) = self.retire_claimed_slot(id).await {
+            tracing::warn!(
+                account = id, %error,
+                "the signed-out account's files could not be removed"
+            );
+            if let Some(record) = record {
+                self.notify_files_kept(record);
             }
         }
         self.closing.borrow_mut().remove(&id);
@@ -686,6 +780,65 @@ impl AccountManager {
         // refuse the database rather than share it — which the sign-in screen
         // shows, with Try again.
         self.start_fresh_client(id);
+    }
+
+    /// Empties a claimed slot that stays: its client closed and the close
+    /// confirmed, then its directory retired and the directory's database key
+    /// forgotten, so whoever signs in to the slot next starts with an empty
+    /// folder and a key of their own. `Err` says why the files stay, and the
+    /// key with them. The claim and the slot's next client are the caller's.
+    ///
+    /// The one way a slot is emptied in place, shared by a signed-out last
+    /// account and a sign-in started over.
+    async fn retire_claimed_slot(&self, id: u32) -> Result<(), String> {
+        let closed = self.close_client(id).await;
+        let directory = self.registry.borrow().directory_for(id);
+        // Deleting under a client that has not confirmed it closed is the
+        // hazard `remove` refuses.
+        let retired = if closed {
+            let retired = self.registry.borrow().retire_directory(id);
+            retired.map_err(|e| e.to_string())
+        } else {
+            Err("TDLib did not confirm it closed".to_owned())
+        };
+        if retired.is_ok() {
+            tg_core::keystore::forget(&directory).await;
+        }
+        retired
+    }
+}
+
+/// Why [`AccountManager::restart_sign_in`] did not start the sign-in over.
+/// Each leaves the client where it was.
+#[derive(Debug)]
+pub enum RestartSignInError {
+    /// The account is no longer registered, or has no client.
+    Gone,
+    /// The slot's client is already being closed, or already restarting.
+    Busy,
+    /// TDLib is no longer on the QR step: the code was confirmed meanwhile,
+    /// or the sign-in moved on some other way.
+    MovedOn,
+    /// The restart could not be written down first
+    /// (`Registry::begin_sign_in_restart`), so no `logOut` was sent.
+    NotRecorded(std::io::Error),
+    /// TDLib refused the `logOut`.
+    LogOut(TdError),
+}
+
+impl RestartSignInError {
+    /// The reason, worded to complete "Could not go back to the phone
+    /// number: …" (`auth-restart-failed`).
+    pub fn reason(&self) -> String {
+        match self {
+            RestartSignInError::Gone => tg_i18n::t!("accounts-gone"),
+            RestartSignInError::Busy => tg_i18n::t!("accounts-busy"),
+            RestartSignInError::MovedOn => tg_i18n::t!("accounts-sign-in-moved-on"),
+            RestartSignInError::NotRecorded(error) => {
+                tg_i18n::t!("accounts-list-not-saved", error = error.to_string())
+            }
+            RestartSignInError::LogOut(error) => tg_core::describe_auth_error(error),
+        }
     }
 }
 

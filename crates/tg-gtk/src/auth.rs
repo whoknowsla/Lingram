@@ -6,6 +6,8 @@
 //! without moving focus.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,6 +30,13 @@ pub struct Cancel {
     pub label: String,
     pub run: Rc<dyn Fn()>,
 }
+
+/// Starts this account's sign-in over at the phone number
+/// (`AccountManager::restart_sign_in`): the way back from the QR step. A
+/// success is followed by the surface being rebuilt around the fresh client,
+/// so it carries nothing; a refusal carries the reason that completes
+/// `auth-restart-failed`, and the page stays where it was.
+pub type RestartSignIn = Rc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>>>>>;
 
 pub struct AuthView {
     pub root: gtk::Widget,
@@ -130,11 +139,13 @@ async fn confirm_password_removal(parent: &impl IsA<gtk::Widget>) -> bool {
 
 /// `set_aside` starts this account over with an empty database, keeping the
 /// old one: the way out when the message database cannot be opened.
+/// `restart_sign_in` is the QR page's way back to the phone number.
 pub fn build(
     session: &Arc<Session>,
     announcer: &Announcer,
     cancel: Option<Cancel>,
     set_aside: Rc<dyn Fn()>,
+    restart_sign_in: RestartSignIn,
 ) -> AuthView {
     let session = Arc::clone(session);
     let announcer = announcer.clone();
@@ -220,6 +231,20 @@ pub fn build(
     qr_copy_button.update_property(&[gtk::accessible::Property::Description(&t!(
         "auth-qr-copy-description"
     ))]);
+    // The QR step's way back to the phone number. The other steps' "Change
+    // phone number" only shows the phone page, because TDLib takes a new
+    // number there; it takes none here, so this one starts the sign-in over
+    // and the phone page comes from the fresh client. A button like theirs,
+    // and like theirs on no key: Escape is Cancel while an account is being
+    // added, and leaving the QR code cannot be undone.
+    let qr_use_phone_button = gtk::Button::with_label(&t!("auth-qr-use-phone"));
+    qr_use_phone_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "auth-qr-use-phone-description"
+    ))]);
+    qr_page.root.append(&qr_use_phone_button);
+    // Set while a restart is under way, so the wait page its log-out passes
+    // through says what is happening rather than "Connecting".
+    let restarting = Rc::new(Cell::new(false));
 
     // -- Code -------------------------------------------------------------
     let code_entry = gtk::Entry::builder()
@@ -477,6 +502,51 @@ pub fn build(
                 qr_link.clipboard().set_text(&link);
                 announcer.announce(Class::Info, &t!("auth-qr-copied"));
             }
+        }
+    ));
+    qr_use_phone_button.connect_clicked(clone!(
+        #[strong]
+        announcer,
+        #[strong(rename_to = error_label)]
+        qr_page.error,
+        #[strong]
+        stack,
+        #[strong]
+        restarting,
+        move |button| {
+            if restarting.replace(true) {
+                return;
+            }
+            button.set_sensitive(false);
+            let button = button.clone();
+            let announcer = announcer.clone();
+            let error_label = error_label.clone();
+            let stack = stack.clone();
+            let restarting = Rc::clone(&restarting);
+            let restart = restart_sign_in();
+            glib::spawn_future_local(async move {
+                match restart.await {
+                    // The log-out is under way; the page it passes through
+                    // and the fresh client's phone page follow from TDLib.
+                    // Said because the wait in between has nothing to focus.
+                    Ok(()) => {
+                        error_label.set_label("");
+                        announcer.announce(Class::Info, &t!("auth-restarting"));
+                    }
+                    // Nothing was logged out: the page stays usable, and the
+                    // reason is shown and said.
+                    Err(reason) => {
+                        restarting.set(false);
+                        let text = t!("auth-restart-failed", reason = reason);
+                        error_label.set_label(&text);
+                        announcer.announce(Class::Urgent, &text);
+                        button.set_sensitive(true);
+                        if on_screen(&stack, "qr") {
+                            button.grab_focus();
+                        }
+                    }
+                }
+            });
         }
     ));
 
@@ -1149,6 +1219,7 @@ pub fn build(
     let keep_button_for_route = keep_number_button.clone();
     let phone_entry_for_route = phone_entry.clone();
     let routed_for_route = Rc::clone(&routed);
+    let restarting_for_route = Rc::clone(&restarting);
     let route: Rc<dyn Fn(&AuthState)> = Rc::new(move |state| {
         routed_for_route.set(routed_for_route.get().wrapping_add(1));
         keep_button_for_route.set_visible(false);
@@ -1291,7 +1362,14 @@ pub fn build(
             | AuthState::LoggingOut
             | AuthState::Closing
             | AuthState::Closed => {
-                wait_label_watch.set_label(&t!("auth-connecting"));
+                // A restart's log-out ends this client; the next one gets a
+                // surface of its own.
+                let text = if restarting_for_route.get() {
+                    t!("auth-restarting")
+                } else {
+                    t!("auth-connecting")
+                };
+                wait_label_watch.set_label(&text);
                 stack_for_watch.set_visible_child_name("wait");
             }
             AuthState::Ready => {}

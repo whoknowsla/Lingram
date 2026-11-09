@@ -216,6 +216,19 @@ impl AuthState {
         )
     }
 
+    /// Whether the way back from here to the phone number is starting the
+    /// sign-in over. The QR step is the one TDLib will not take a number at
+    /// (`AuthManager::set_phone_number` refuses
+    /// `authorizationStateWaitOtherDeviceConfirmation`), and it keeps that
+    /// step across a restart (`DbState::wait_qr_code_confirmation`), so the
+    /// only way off it is `logOut` and a fresh client — what Unigram does
+    /// (`Session.SetAuthenticationPhoneNumberAsync`, `_continueOnLogOut`).
+    /// Never true where [`AuthState::can_change_phone_number`] is: a state
+    /// that takes a number keeps what the sign-in has done so far.
+    pub fn restarts_for_phone_number(&self) -> bool {
+        matches!(self, AuthState::WaitOtherDeviceConfirmation { .. })
+    }
+
     pub fn parse(state: &Value) -> AuthState {
         match state["@type"].as_str().unwrap_or("") {
             "authorizationStateWaitTdlibParameters" => AuthState::WaitTdlibParameters,
@@ -3452,6 +3465,45 @@ mod tests {
             AuthState::Closing,
         ] {
             assert!(!state.can_change_phone_number(), "{state:?}");
+        }
+    }
+
+    /// The QR wait, and only it, goes back to the phone number by starting
+    /// over: everywhere else a number is either taken as it is or would be
+    /// pointless (signed in, closing). Starting over there would throw away
+    /// a code, a password step or a signed-in session.
+    #[test]
+    fn only_the_qr_wait_starts_over_for_a_phone_number() {
+        let qr = AuthState::WaitOtherDeviceConfirmation {
+            link: "tg://login?token=x".to_owned(),
+        };
+        assert!(qr.restarts_for_phone_number());
+        assert!(!qr.can_change_phone_number());
+        for state in [
+            AuthState::WaitTdlibParameters,
+            AuthState::WaitPhoneNumber,
+            AuthState::WaitCode(CodeInfo {
+                length: 5,
+                via: "SMS".to_owned(),
+                phone_number: String::new(),
+            }),
+            AuthState::WaitEmailAddress {
+                allow_apple_id: false,
+                allow_google_id: false,
+            },
+            AuthState::WaitPassword {
+                hint: String::new(),
+                has_recovery_email_address: false,
+                recovery_pattern: String::new(),
+            },
+            AuthState::WaitRegistration,
+            AuthState::Ready,
+            AuthState::LoggingOut,
+            AuthState::Closing,
+            AuthState::Closed,
+            AuthState::Unknown("authorizationStateWaitPremiumPurchase".to_owned()),
+        ] {
+            assert!(!state.restarts_for_phone_number(), "{state:?}");
         }
     }
 

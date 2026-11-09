@@ -20,6 +20,10 @@ auth-qr-copy = Giriş bağlantısını kopyala
 auth-qr-copy-description = QR kodunu telefonunuzdaki Telegram'da Ayarlar, Cihazlar, Masaüstü Cihazı Bağla bölümünden tarayın
 auth-qr-copied = Giriş bağlantısı kopyalandı
 auth-qr-not-drawn = QR kodu çizilemedi. Bunun yerine giriş bağlantısını kopyalayın.
+auth-qr-use-phone = Bunun yerine telefon numarası kullan
+auth-qr-use-phone-description = Bu QR kodu artık çalışmaz ve giriş telefon numarasından yeniden başlar
+auth-restarting = Giriş yeniden başlatılıyor…
+auth-restart-failed = Telefon numarasına dönülemedi: { $reason }
 
 ## Giriş: kod
 

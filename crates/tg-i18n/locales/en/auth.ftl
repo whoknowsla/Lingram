@@ -27,6 +27,16 @@ auth-qr-copy = Copy sign-in link
 auth-qr-copy-description = Scan the QR code from Settings, Devices, Link Desktop Device in Telegram on your phone
 auth-qr-copied = Sign-in link copied
 auth-qr-not-drawn = The QR code could not be drawn. Copy the sign-in link instead.
+# The way back from the QR code to the phone number. Telegram takes no number
+# at this step, so the sign-in is started over; the description says what
+# that costs.
+auth-qr-use-phone = Use a phone number instead
+auth-qr-use-phone-description = This QR code stops working and sign-in starts again from the phone number
+# Shown, and said, while the sign-in is being started over.
+auth-restarting = Starting sign-in again…
+# $reason says why, completing the sentence: accounts-busy and the messages
+# beside it, or Telegram's own error.
+auth-restart-failed = Could not go back to the phone number: { $reason }
 
 ## Sign-in: the code
 

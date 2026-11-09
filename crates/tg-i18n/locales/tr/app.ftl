@@ -46,7 +46,11 @@ app-connection-ready = Bağlandı
 # (chats-database-set-aside-failed) tamamlar.
 accounts-gone = hesap artık yok
 accounts-not-closed = TDLib kapandığını doğrulamadı
+# Bu ve accounts-gone, sonraki ikisi gibi "Telefon numarasına dönülemedi: …"
+# cümlesini (auth-restart-failed) de tamamlar.
 accounts-busy = bu hesap zaten kapatılıyor
+accounts-sign-in-moved-on = giriş QR kodu adımını zaten geçti
+accounts-list-not-saved = hesap listesi kaydedilemedi ({ $error })
 # Aşağıdaki "Hesap eklenemedi: …" cümlesini tamamlar.
 accounts-numbers-used-up = tüm hesap numaraları kullanıldı
 # Hesap eklenemedi; $reason nedenini söyler. Hiçbir şey eklenmedi.

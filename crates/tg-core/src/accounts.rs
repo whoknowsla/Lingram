@@ -80,22 +80,81 @@ pub struct ClientClosed {
     /// This particular client is being retired deliberately (an account being
     /// removed, or a slot being restarted).
     pub deliberately_closing: bool,
+    /// The user chose to start this slot's sign-in over from the phone
+    /// number, and no client of the slot has reached it yet
+    /// ([`Registry::sign_in_restart_pending`]). The QR step is left only
+    /// through `logOut` ([`crate::types::AuthState::restarts_for_phone_number`]),
+    /// so that log-out is what closes the client: it reports
+    /// `authorizationStateLoggingOut` exactly as a sign-out does.
+    pub restarting_sign_in: bool,
     /// TDLib reported `authorizationStateLoggingOut` for this client before
     /// it closed — the only positive evidence that a sign-out happened.
     pub logged_out: bool,
 }
 
-/// Whether a `Closed` client means the user signed out of that account.
+/// What a `Closed` client means for its slot. [`after_close`] decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterClose {
+    /// Nothing for the slot's watcher to do: the application is stopping,
+    /// whoever closed the client deliberately decides what comes next, or
+    /// nothing says the client logged out.
+    Nothing,
+    /// The log-out of a sign-in started over has finished. Nobody signed out:
+    /// the slot is emptied and given a fresh client, which starts at the
+    /// phone number, and it stays where it is in the account list.
+    RestartSignIn,
+    /// The user signed out of the account (or it was signed out from another
+    /// device): the account is forgotten and its files leave this device.
+    SignedOut,
+}
+
+/// Reads a `Closed` client from the facts around it.
 ///
 /// Deliberately conservative: anything that is not *known* to be a sign-out is
 /// treated as an ordinary close. The asymmetry is not stylistic — answering
 /// "yes" wrongly deletes a signed-in account's message database, while
 /// answering "no" wrongly costs nothing but a stale row until the next start.
-pub fn closed_is_sign_out(context: ClientClosed) -> bool {
-    if context.app_shutting_down || context.deliberately_closing {
-        return false;
+///
+/// A restarted sign-in needs the same positive evidence, a log-out, and is
+/// only told apart from a sign-out by the restart the user asked for. The
+/// application stopping and a deliberate close outrank both, as they always
+/// have: a restart interrupted by quitting is finished on the next launch,
+/// when TDLib finishes the log-out it was in the middle of
+/// (`AuthManager` constructor and `start_up`, `"destroy"`) and this is asked again.
+pub fn after_close(context: ClientClosed) -> AfterClose {
+    if context.app_shutting_down || context.deliberately_closing || !context.logged_out {
+        return AfterClose::Nothing;
     }
-    context.logged_out
+    if context.restarting_sign_in {
+        AfterClose::RestartSignIn
+    } else {
+        AfterClose::SignedOut
+    }
+}
+
+/// Whether a `Closed` client means the user signed out of that account
+/// ([`after_close`] says [`AfterClose::SignedOut`]).
+pub fn closed_is_sign_out(context: ClientClosed) -> bool {
+    after_close(context) == AfterClose::SignedOut
+}
+
+/// Whether a slot's pending sign-in restart is over once one of its clients
+/// reports `state`. `log_out_sent_here` is whether this process sent the
+/// restart's `logOut` and has not yet given the slot its fresh client.
+///
+/// Over at the phone number, which is where it was going. Over too once the
+/// slot is signed in, but only by a client this process did not just log
+/// out: a restart left pending by a crash before its `logOut` was sent
+/// reopens on the QR step, and once that sign-in is completed a later
+/// sign-out must be read as one — while the QR code being confirmed on the
+/// phone in the same moment as the restart's `logOut` is still that
+/// restart, whose log-out then signs the brand-new session out again.
+pub fn sign_in_restart_ends(state: &crate::types::AuthState, log_out_sent_here: bool) -> bool {
+    match state {
+        crate::types::AuthState::WaitPhoneNumber => true,
+        crate::types::AuthState::Ready => !log_out_sent_here,
+        _ => false,
+    }
 }
 
 /// Why [`Registry::add`] gave no new slot. The messages are for logs; what
@@ -130,6 +189,11 @@ struct Persisted {
     /// overflow: it is the state in which [`Registry::add`] refuses.
     #[serde(default)]
     next_id: u64,
+    /// Slots whose sign-in the user chose to start over and which have not
+    /// reached the phone number since ([`Registry::begin_sign_in_restart`]).
+    /// Absent, and so empty, in files written before this existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restarting_sign_in: Vec<u32>,
 }
 
 /// The registry, backed by `accounts.json` in the data directory.
@@ -139,6 +203,7 @@ pub struct Registry {
     accounts: Vec<AccountRecord>,
     active: u32,
     next_id: u64,
+    restarting_sign_in: Vec<u32>,
 }
 
 impl Registry {
@@ -169,11 +234,17 @@ impl Registry {
         let accounts = reconcile(persisted.accounts, &session_directories(data_dir));
         let active = resolve_active(&accounts, persisted.active);
         let next_id = next_id(persisted.next_id, &accounts);
+        // A restart of a slot that is no longer there is nobody's.
+        let mut restarting_sign_in = persisted.restarting_sign_in;
+        restarting_sign_in.retain(|id| accounts.iter().any(|a| a.id == *id));
+        restarting_sign_in.sort_unstable();
+        restarting_sign_in.dedup();
         let registry = Registry {
             data_dir: data_dir.to_path_buf(),
             accounts,
             active,
             next_id,
+            restarting_sign_in,
         };
         // A database that was renamed out of the way but could not be
         // deleted last time is deleted now. It is already unreachable —
@@ -274,6 +345,7 @@ impl Registry {
         self.save()?;
         self.retire_directory(id)?;
         self.accounts.retain(|a| a.id != id);
+        self.restarting_sign_in.retain(|pending| *pending != id);
         self.active = resolve_active(&self.accounts, self.active);
         // The number is already spent on disk, and a record left behind
         // names a directory that is gone, which the next `load` drops.
@@ -448,6 +520,57 @@ impl Registry {
         }
     }
 
+    /// Records, on disk, that the user chose to start this slot's sign-in
+    /// over — before the `logOut` that does it is sent, so that log-out is
+    /// never read as a sign-out ([`ClientClosed::restarting_sign_in`]).
+    ///
+    /// On disk because TDLib keeps a log-out it was interrupted in: a client
+    /// closed before its auth keys were destroyed writes `"destroy"` to its
+    /// binlog, and the next launch's client continues from there, through
+    /// `authorizationStateLoggingOut` to `Closed`, with nothing in this
+    /// process to say why. A restart that cannot be recorded is refused
+    /// (`Err`, and nothing changed): read as a sign-out, that resumed
+    /// log-out would remove a slot being added and say it was signed out.
+    ///
+    /// The slot keeps its number and its directory. That is not a number
+    /// reused for someone else: no account is forgotten, and the slot is
+    /// emptied the way a signed-out last account is, which has always
+    /// retired its directory and opened a fresh one under the same number.
+    pub fn begin_sign_in_restart(&mut self, id: u32) -> std::io::Result<()> {
+        if self.get(id).is_none() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        if self.restarting_sign_in.contains(&id) {
+            return Ok(());
+        }
+        self.restarting_sign_in.push(id);
+        if let Err(e) = self.save() {
+            self.restarting_sign_in.retain(|pending| *pending != id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether a sign-in restart of this slot was asked for and no client of
+    /// the slot has reached the phone number since.
+    pub fn sign_in_restart_pending(&self, id: u32) -> bool {
+        self.restarting_sign_in.contains(&id)
+    }
+
+    /// Forgets a sign-in restart ([`sign_in_restart_ends`], or a `logOut`
+    /// that was refused). A failed write leaves the entry on disk for the
+    /// next launch, where the slot's next client clears it again on reaching
+    /// the phone number or signing in. Until then a sign-out of the slot
+    /// would be read as a restart: the slot emptied and back at the phone
+    /// number, without being removed or announced. The failure is logged.
+    pub fn end_sign_in_restart(&mut self, id: u32) {
+        if !self.restarting_sign_in.contains(&id) {
+            return;
+        }
+        self.restarting_sign_in.retain(|pending| *pending != id);
+        self.save_logged();
+    }
+
     /// Writes `accounts.json`, the only place the next account number is
     /// kept between runs.
     fn save(&self) -> std::io::Result<()> {
@@ -455,6 +578,7 @@ impl Registry {
             active: self.active,
             accounts: self.accounts.clone(),
             next_id: self.next_id,
+            restarting_sign_in: self.restarting_sign_in.clone(),
         };
         let text = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -603,8 +727,163 @@ mod tests {
         assert!(!closed_is_sign_out(ClientClosed {
             app_shutting_down: true,
             logged_out: true,
-            deliberately_closing: false,
+            ..Default::default()
         }));
+    }
+
+    /// The QR step is left through `logOut`, which reports the same
+    /// `LoggingOut` a sign-out does. Read as one, it deleted the slot's
+    /// database, removed a slot being added, switched to another account and
+    /// said "signed out" of an account nobody had signed in to.
+    #[test]
+    fn a_restarted_sign_in_is_not_a_sign_out() {
+        let restart = ClientClosed {
+            restarting_sign_in: true,
+            logged_out: true,
+            ..Default::default()
+        };
+        assert_eq!(after_close(restart), AfterClose::RestartSignIn);
+        assert!(!closed_is_sign_out(restart));
+    }
+
+    /// A real sign-out is still one with no restart pending.
+    #[test]
+    fn a_sign_out_is_still_a_sign_out_beside_the_restart() {
+        let sign_out = ClientClosed {
+            logged_out: true,
+            ..Default::default()
+        };
+        assert_eq!(after_close(sign_out), AfterClose::SignedOut);
+    }
+
+    /// Quitting mid-restart leaves the restart to the next launch, where
+    /// TDLib finishes the log-out; a slot being removed is the removal's.
+    #[test]
+    fn a_restart_closed_by_someone_else_is_left_to_them() {
+        for context in [
+            ClientClosed {
+                app_shutting_down: true,
+                restarting_sign_in: true,
+                logged_out: true,
+                ..Default::default()
+            },
+            ClientClosed {
+                deliberately_closing: true,
+                restarting_sign_in: true,
+                logged_out: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(after_close(context), AfterClose::Nothing, "{context:?}");
+        }
+    }
+
+    /// The restart needs the same positive evidence a sign-out does: a
+    /// client that closed without logging out has not started anything over,
+    /// and its directory is not emptied on the strength of a pending flag.
+    #[test]
+    fn a_bare_close_during_a_restart_is_nothing() {
+        let bare = ClientClosed {
+            restarting_sign_in: true,
+            ..Default::default()
+        };
+        assert_eq!(after_close(bare), AfterClose::Nothing);
+        assert_eq!(after_close(ClientClosed::default()), AfterClose::Nothing);
+    }
+
+    #[test]
+    fn a_restart_ends_at_the_phone_number_or_a_sign_in_it_did_not_log_out() {
+        use crate::types::AuthState;
+        let qr = AuthState::WaitOtherDeviceConfirmation {
+            link: String::new(),
+        };
+        for log_out_sent_here in [false, true] {
+            assert!(sign_in_restart_ends(
+                &AuthState::WaitPhoneNumber,
+                log_out_sent_here
+            ));
+            for state in [
+                &qr,
+                &AuthState::WaitTdlibParameters,
+                &AuthState::LoggingOut,
+                &AuthState::Closing,
+                &AuthState::Closed,
+            ] {
+                assert!(!sign_in_restart_ends(state, log_out_sent_here), "{state:?}");
+            }
+        }
+        // Left pending by a crash before the `logOut`, then signed in with
+        // the QR code: a later sign-out must be heard as one.
+        assert!(sign_in_restart_ends(&AuthState::Ready, false));
+        // Confirmed on the phone as the restart's `logOut` went out: that
+        // log-out signs the new session out again and is still the restart.
+        assert!(!sign_in_restart_ends(&AuthState::Ready, true));
+    }
+
+    /// The restart is on disk before the `logOut` goes, so a launch that
+    /// finds TDLib finishing that log-out reads it as the restart; the
+    /// record lasts until it is ended, and goes with a removed slot.
+    #[test]
+    fn a_sign_in_restart_survives_a_restart_of_the_app_until_it_ends() {
+        let dir = temp_dir("restart-sign-in");
+        std::fs::create_dir_all(dir.join("0")).expect("first account dir");
+        let mut registry = Registry::load(&dir);
+        let added = registry.add().expect("slot").id;
+        registry.begin_sign_in_restart(added).expect("recorded");
+        registry.begin_sign_in_restart(added).expect("idempotent");
+        assert!(registry.sign_in_restart_pending(added));
+        assert!(!registry.sign_in_restart_pending(0));
+
+        let mut reloaded = Registry::load(&dir);
+        assert!(reloaded.sign_in_restart_pending(added));
+        // The slot is the same one, under the same number.
+        assert!(reloaded.get(added).is_some());
+        reloaded.end_sign_in_restart(added);
+        assert!(!reloaded.sign_in_restart_pending(added));
+        assert!(!Registry::load(&dir).sign_in_restart_pending(added));
+
+        let mut registry = Registry::load(&dir);
+        registry.begin_sign_in_restart(added).expect("recorded");
+        registry.remove(added).expect("retired");
+        assert!(!registry.sign_in_restart_pending(added));
+        assert!(!Registry::load(&dir).sign_in_restart_pending(added));
+        assert!(registry.begin_sign_in_restart(added).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A restart that is not on disk could be read as a sign-out on the next
+    /// launch, so one that cannot be written is refused and leaves nothing.
+    #[test]
+    fn a_restart_that_cannot_be_recorded_is_refused() {
+        let dir = temp_dir("restart-unsaved");
+        let mut registry = Registry::load(&dir);
+        std::fs::create_dir_all(Registry::path(&dir)).expect("blocker");
+        assert!(registry.begin_sign_in_restart(0).is_err());
+        assert!(!registry.sign_in_restart_pending(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file written before the list existed has none; one naming a slot
+    /// that is gone keeps no restart for it.
+    #[test]
+    fn a_restart_list_is_read_from_older_and_damaged_files() {
+        let dir = temp_dir("restart-files");
+        std::fs::create_dir_all(dir.join("0")).expect("account dir");
+        std::fs::write(
+            Registry::path(&dir),
+            br#"{"active":0,"accounts":[{"id":0}],"next_id":1}"#,
+        )
+        .expect("old file");
+        assert!(!Registry::load(&dir).sign_in_restart_pending(0));
+        std::fs::write(
+            Registry::path(&dir),
+            br#"{"active":0,"accounts":[{"id":0}],"next_id":3,"restarting_sign_in":[0,0,2]}"#,
+        )
+        .expect("file");
+        let registry = Registry::load(&dir);
+        assert!(registry.sign_in_restart_pending(0));
+        assert!(!registry.sign_in_restart_pending(2));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

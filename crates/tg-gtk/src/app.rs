@@ -1361,7 +1361,23 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             });
         }
     });
-    let auth_view = auth::build(session, &announcer, cancel, set_aside);
+    // The QR page's way back to the phone number. The surface is rebuilt
+    // around the fresh client the same way; only a refusal comes back, to
+    // the page, which stays and says it. The manager outlives every surface,
+    // so it is held here rather than reached through the shell.
+    let restart_sign_in: auth::RestartSignIn = Rc::new({
+        let accounts = Rc::clone(&shell.accounts);
+        move || {
+            let accounts = Rc::clone(&accounts);
+            Box::pin(async move {
+                accounts
+                    .restart_sign_in(id)
+                    .await
+                    .map_err(|error| error.reason())
+            })
+        }
+    });
+    let auth_view = auth::build(session, &announcer, cancel, set_aside, restart_sign_in);
     let outer = gtk::Stack::new();
     outer.add_named(&auth_view.root, Some("auth"));
     outer.add_named(&tabbed, Some("main"));

@@ -61,7 +61,12 @@ app-connection-ready = Connected
 # aside: …" (chats-database-set-aside-failed).
 accounts-gone = the account no longer exists
 accounts-not-closed = TDLib did not confirm it closed
+# This and accounts-gone also complete "Could not go back to the phone
+# number: …" (auth-restart-failed), as the next two do.
 accounts-busy = this account is already being closed
+accounts-sign-in-moved-on = the sign-in has already moved past the QR code
+# $error is the system's own reason, as it gave it.
+accounts-list-not-saved = the list of accounts could not be saved ({ $error })
 # Completes "The account could not be added: …" below.
 accounts-numbers-used-up = every account number has been used
 # Adding an account failed; $reason says why. Nothing was added.
