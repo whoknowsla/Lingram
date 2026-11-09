@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
@@ -911,7 +911,7 @@ unsafe fn run_group_engine(
             GroupCommand::Stop => break,
         }
     }
-    let _ = wait_async(|future| (api.stop)(ptr, key, future));
+    let _ = wait_teardown(|future| (api.stop)(ptr, key, future));
     Ok(())
 }
 
@@ -938,8 +938,11 @@ unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(Strin
     let init = api
         .init_presentation
         .ok_or("This media engine cannot share a screen")?;
-    let mut buffer: *mut c_char = ptr::null_mut();
-    wait_async(|future| init(ptr, key, &mut buffer, future))?;
+    let buffer = wait_async_output(
+        ASYNC_TIMEOUT,
+        ptr::null_mut::<c_char>(),
+        |buffer, future| init(ptr, key, buffer, future),
+    )?;
     let payload = api
         .take_string(buffer)
         .ok_or("The media engine produced no screen sharing payload")?;
@@ -951,8 +954,11 @@ unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(Strin
 /// Creates the connection and returns its join payload. The string is
 /// allocated by the library, so it is copied out and freed here.
 unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, String> {
-    let mut buffer: *mut c_char = ptr::null_mut();
-    wait_async(|future| (api.create_group)(ptr, key, &mut buffer, future))?;
+    let buffer = wait_async_output(
+        ASYNC_TIMEOUT,
+        ptr::null_mut::<c_char>(),
+        |buffer, future| (api.create_group)(ptr, key, buffer, future),
+    )?;
     let payload = api
         .take_string(buffer)
         .ok_or_else(|| t!("call-native-no-join-payload"))?;
@@ -960,11 +966,21 @@ unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, S
 }
 
 /// The `ssrc` TDLib wants as `groupCallJoinParameters.audio_source_id`.
-/// tgcalls writes it as a signed 32-bit value inside the join payload, and it
-/// is the only place the client can learn it.
+/// tgcalls writes it as a signed 32-bit value inside the join payload
+/// (`GroupJoinInternalPayload::serialize`), and it is the only place the
+/// client can learn it.
+///
+/// An RTP synchronization source is an unsigned 32-bit number, and TDLib's
+/// `int32` carries the same 32 bits, so the unsigned spelling of one is
+/// accepted too and reinterpreted, not converted. Anything outside both
+/// ranges is no source at all: wrapping it would hand TDLib a different
+/// number and fail the join with nothing pointing back here.
 fn join_payload_source(payload: &str) -> Option<i32> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    value["ssrc"].as_i64().map(|ssrc| ssrc as i32)
+    let ssrc = value["ssrc"].as_i64()?;
+    i32::try_from(ssrc)
+        .ok()
+        .or_else(|| u32::try_from(ssrc).ok().map(|ssrc| ssrc as i32))
 }
 
 /// Audio-only media description for a group call.
@@ -1332,7 +1348,7 @@ unsafe fn run_engine(
             Command::Stop => break,
         }
     }
-    let _ = wait_async(|future| (api.stop)(ptr, config.user_id, future));
+    let _ = wait_teardown(|future| (api.stop)(ptr, config.user_id, future));
     Ok(())
 }
 
@@ -1488,8 +1504,10 @@ unsafe fn apply_media_control(
 /// query — callers then fall back to the request they made, never past it.
 unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
     let get_state = api.get_state?;
-    let mut state = NtgMediaState::default();
-    wait_async(|future| get_state(ptr, key, &mut state, future)).ok()?;
+    let state = wait_async_output(ASYNC_TIMEOUT, NtgMediaState::default(), |state, future| {
+        get_state(ptr, key, state, future)
+    })
+    .ok()?;
     Some(EngineMedia {
         muted: state.muted,
         // An audio-only call reports its video stopped, so this reads false
@@ -1750,6 +1768,19 @@ fn c_string(value: &str) -> Result<CString, String> {
 /// failed rather than waited on. See [`wait_async`].
 const ASYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long the final `ntg_stop` of an engine being dropped is waited on.
+///
+/// That wait runs while `Engine::drop` / `GroupEngine::drop` hold the GTK
+/// main thread, after whatever step was already in flight has had its own
+/// [`ASYNC_TIMEOUT`]; a full second timeout there doubled the longest freeze
+/// a struggling engine could cause on closing a call. A healthy stop answers
+/// in milliseconds. Giving up early is safe for the same reason any timeout
+/// is (see [`wait_async_output`]), and it does not let the instance go before
+/// the stop does: `ntg_destroy` first stops NTgCalls' own async worker, which
+/// finishes the operation it is running before it returns (`~NTgCalls`,
+/// `DESTROY_ASYNC`, ntgcalls 2.2.5).
+const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 unsafe extern "C" fn async_callback(user_data: *mut c_void) {
     crate::ffi::guard("async_callback", (), || {
         let sender = Box::from_raw(user_data.cast::<mpsc::Sender<()>>());
@@ -1758,6 +1789,20 @@ unsafe extern "C" fn async_callback(user_data: *mut c_void) {
 }
 
 /// Runs one NTgCalls operation and waits for its promise.
+///
+/// For an operation with nothing to hand back; see [`wait_async_output`].
+unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
+    wait_async_output(ASYNC_TIMEOUT, (), |_, future| invoke(future))
+}
+
+/// The engine's final stop, waited on for [`TEARDOWN_TIMEOUT`] only.
+unsafe fn wait_teardown(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
+    wait_async_output(TEARDOWN_TIMEOUT, (), |_, future| invoke(future))
+}
+
+/// Runs one NTgCalls operation that answers through an out-parameter, waits
+/// for its promise, and returns what the engine wrote there (`output` itself
+/// when it wrote nothing).
 ///
 /// The wait is **bounded**, and everything the engine can still write to is
 /// heap-allocated because of it. This is reached from `Engine::drop` and
@@ -1768,52 +1813,69 @@ unsafe extern "C" fn async_callback(user_data: *mut c_void) {
 ///
 /// Giving up on a wait is not the same as the operation being over, and that
 /// is what shapes the allocation. NTgCalls holds `user_data`, `error_code`
-/// and `error_message` for as long as the operation is outstanding, so if
-/// they were stack locals a late promise would write through them after this
-/// frame had gone — trading a frozen window for corrupted stack, which is
-/// worse. They are boxed instead, and a timeout leaks all three deliberately:
-/// three small allocations, once, on a path that is already reporting the
-/// engine as broken.
-unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
+/// and `error_message` for as long as the operation is outstanding — and the
+/// out-parameter too: `ntg_create` and `ntg_init_presentation` capture their
+/// `char**` and `ntg_get_state` its state pointer in the completion, and write
+/// through them only when the promise fires (`bindings/ntgcalls.cpp`,
+/// ntgcalls 2.2.5). Were any of them a stack local, a late promise would
+/// write through it after this frame had gone — trading a frozen window for
+/// corrupted stack, which is worse. They are boxed instead, and a timeout
+/// leaks all four deliberately: small allocations, once, on a path that is
+/// already reporting the engine as broken.
+///
+/// The operations' *inputs* need none of this. Every binding copies what it
+/// is given — strings into `std::string`, signaling bytes, media
+/// descriptions, servers and versions — while it evaluates its arguments,
+/// before it returns, so they may be freed as soon as `invoke` has.
+unsafe fn wait_async_output<T>(
+    timeout: std::time::Duration,
+    output: T,
+    invoke: impl FnOnce(*mut T, NtgAsync) -> c_int,
+) -> Result<T, String> {
     let (tx, rx) = mpsc::channel();
     let user_data = Box::into_raw(Box::new(tx));
     let error_code = Box::into_raw(Box::new(-4 as c_int));
     let error_message = Box::into_raw(Box::new(ptr::null_mut::<c_char>()));
-    // Reclaims all three. Only ever called once the engine can no longer
-    // write through them.
-    let reclaim = |code: *mut c_int, message: *mut *mut c_char| {
+    let output = Box::into_raw(Box::new(output));
+    // Reclaims everything but the sender. Only ever called once the engine
+    // can no longer write through any of it.
+    let reclaim = |code: *mut c_int, message: *mut *mut c_char, output: *mut T| {
         let code = *Box::from_raw(code);
         let message = *Box::from_raw(message);
-        (code, message)
+        let output = *Box::from_raw(output);
+        (code, message, output)
     };
 
-    let immediate = invoke(NtgAsync {
-        user_data: user_data.cast(),
-        error_code,
-        error_message,
-        promise: async_callback,
-    });
+    let immediate = invoke(
+        output,
+        NtgAsync {
+            user_data: user_data.cast(),
+            error_code,
+            error_message,
+            promise: async_callback,
+        },
+    );
     if immediate != 0 {
         // A non-zero return means the operation never started, so nothing
         // will be written and nothing will call the promise.
         drop(Box::from_raw(user_data));
-        reclaim(error_code, error_message);
+        reclaim(error_code, error_message, output);
         return Err(engine_error(immediate, ""));
     }
-    match rx.recv_timeout(ASYNC_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok(()) => {}
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // The operation is still outstanding: the sender inside NTgCalls
-            // owns `user_data`, and the engine may still write both
-            // out-parameters. Everything stays allocated.
+            // owns `user_data`, and the engine may still write the error
+            // out-parameters and `output`. Everything stays allocated.
             return Err(t!("call-native-timeout"));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(t!("call-native-ended-unexpectedly"));
         }
     }
-    // The promise fired, so the engine is done with all three.
-    let (error_code, error_message) = reclaim(error_code, error_message);
+    // The promise fired, so the engine is done with all of it.
+    let (error_code, error_message, output) = reclaim(error_code, error_message, output);
     let message = if error_message.is_null() {
         String::new()
     } else {
@@ -1825,7 +1887,7 @@ unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), Strin
         message
     };
     if error_code == 0 {
-        Ok(())
+        Ok(output)
     } else {
         Err(engine_error(error_code, &message))
     }
@@ -2405,7 +2467,8 @@ fn library_candidates() -> Vec<PathBuf> {
     // rpath, and `LINGRAM_NTGCALLS_LIB` covers anything else.
     #[cfg(debug_assertions)]
     paths.push(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/ntgcalls/lib/libntgcalls.so"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../third_party/ntgcalls/lib/libntgcalls.so"),
     );
     paths.push(PathBuf::from("libntgcalls.so"));
     paths.push(PathBuf::from("/usr/local/lib/libntgcalls.so"));
@@ -2512,6 +2575,26 @@ mod tests {
                  libntgcalls.so: not found"
             );
         });
+    }
+
+    #[test]
+    fn a_join_payload_source_keeps_its_32_bits() {
+        // tgcalls' own spelling: the bits of an unsigned source as `int32`.
+        assert_eq!(
+            join_payload_source(r#"{"ssrc":-1294967296,"ufrag":"a"}"#),
+            Some(-1_294_967_296)
+        );
+        assert_eq!(join_payload_source(r#"{"ssrc":1234}"#), Some(1234));
+        // The same source written unsigned is the same 32 bits.
+        assert_eq!(
+            join_payload_source(r#"{"ssrc":3000000000}"#),
+            Some(3_000_000_000_u32 as i32)
+        );
+        // No 32-bit source at all: refused, never wrapped into another one.
+        assert_eq!(join_payload_source(r#"{"ssrc":4294967296}"#), None);
+        assert_eq!(join_payload_source(r#"{"ssrc":-2147483649}"#), None);
+        assert_eq!(join_payload_source(r#"{"ufrag":"a"}"#), None);
+        assert_eq!(join_payload_source("not json"), None);
     }
 
     fn microphone(id: &str) -> MediaDevice {

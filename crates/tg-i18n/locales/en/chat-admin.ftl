@@ -72,6 +72,9 @@ chat-edit-link-check-failed = The link could not be checked: { $error }
 chat-edit-link-not-checked = The link has not been checked yet.
 chat-edit-name-empty = Enter a name for this chat.
 chat-edit-saving = Saving…
+# Said when the window is asked to close while a save or deletion is still
+# waiting for Telegram. A second close does close it.
+chat-edit-saving-close-again = Saving… Close again to leave now; the result will still be announced
 # A change failed after { $count } others were saved, which may be none;
 # { $error } is the server's reason it failed.
 chat-edit-partial = { $count ->
@@ -81,7 +84,11 @@ chat-edit-partial = { $count ->
 }
 # The same, when the chat's settings could not be read again afterwards. It
 # includes chat-edit-partial, which is given the same $count and $error.
-chat-edit-partial-stale = { chat-edit-partial }. The chat's current settings could not be re-read either, so close this window and open it again before retrying
+# Pressing Save again reads them first, then retries.
+chat-edit-partial-stale = { chat-edit-partial }. The chat's current settings could not be re-read either; Save reads them again before retrying
+# Save was pressed after that, and the settings still could not be read, so
+# nothing was sent. { $error } is the server's reason.
+chat-edit-reread-failed = The chat's current settings could not be read, so nothing was saved: { $error }
 chat-edit-invite-failed = The invite link could not be created: { $error }
 chat-edit-no-invite = This chat has no invite link
 chat-edit-invite-copied = Invite link copied

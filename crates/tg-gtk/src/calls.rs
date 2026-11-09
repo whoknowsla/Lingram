@@ -40,6 +40,11 @@ struct Inner {
     session: Arc<Session>,
     announcer: Announcer,
     prefs: Prefs,
+    /// The application's devices, which a running call follows
+    /// ([`Coordinator::follow_audio_devices`]). Held here rather than by the
+    /// listener registered on it: `Audio` keeps its listeners, so a listener
+    /// holding the `Audio` would be a cycle.
+    audio: crate::audio::Audio,
     native: Result<NativeLibrary, String>,
     sounds: CallSounds,
     active: RefCell<Option<ActiveCall>>,
@@ -175,6 +180,7 @@ impl Coordinator {
                 session: Arc::clone(session),
                 announcer: announcer.clone(),
                 prefs: prefs.clone(),
+                audio: audio.clone(),
                 native,
                 sounds: CallSounds::new(audio),
                 active: RefCell::new(None),
@@ -188,7 +194,7 @@ impl Coordinator {
             }),
         });
         coordinator.subscribe();
-        coordinator.follow_audio_devices(audio);
+        coordinator.follow_audio_devices();
         coordinator
     }
 
@@ -220,19 +226,20 @@ impl Coordinator {
     /// id into the running instance for exactly this reason
     /// (`calls_call.cpp`, `Call::setupMediaDevices`) instead of waiting for
     /// the next call.
-    fn follow_audio_devices(self: &Rc<Self>, audio: &crate::audio::Audio) {
+    fn follow_audio_devices(self: &Rc<Self>) {
+        // Only the coordinator, and weakly: the listener outlives it in
+        // `Audio`'s list, and must hold nothing once it is gone.
         let weak = Rc::downgrade(self);
-        let audio = audio.clone();
-        let listener_audio = audio.clone();
-        audio.connect_changed(move || {
+        self.inner.audio.connect_changed(move || {
             let Some(coordinator) = weak.upgrade() else {
                 return;
             };
-            coordinator.reapply_devices(&listener_audio);
+            coordinator.reapply_devices();
         });
     }
 
-    fn reapply_devices(&self, audio: &crate::audio::Audio) {
+    fn reapply_devices(&self) {
+        let audio = &self.inner.audio;
         if self.inner.active.borrow().is_none() {
             return;
         }
@@ -470,12 +477,38 @@ impl Coordinator {
 
     /// Hangs up a call this client created for nobody, and keeps its
     /// updates away from the call in hand until it is gone.
-    fn abandon_call(&self, call_id: CallId, is_video: bool) {
+    ///
+    /// The entry stays even when the hang-up fails. It goes with the call's
+    /// terminal update, which TDLib delivers for every call — the server ends
+    /// one nobody answers — and until then the call must not be mistaken for
+    /// a later attempt to the same person (`is_pending_outgoing` in
+    /// [`Coordinator::apply_call`]).
+    fn abandon_call(self: &Rc<Self>, call_id: CallId, is_video: bool) {
         self.inner.abandoned_calls.borrow_mut().insert(call_id);
         let session = Arc::clone(&self.inner.session);
+        let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            if let Err(error) = session.discard_call(call_id, false, 0, is_video).await {
-                tracing::warn!(error = %error, "abandoned call could not be discarded");
+            let Err(error) = session.discard_call(call_id, false, 0, is_video).await else {
+                return;
+            };
+            tracing::warn!(error = %error, "abandoned call could not be discarded");
+            let Some(coordinator) = weak.upgrade() else {
+                return;
+            };
+            // A call that is over anyway — the usual reason a hang-up is
+            // refused — needs no word. One still live is ringing on the other
+            // end after the user hung up, and nothing else here says so.
+            let live = coordinator
+                .inner
+                .session
+                .store
+                .call(call_id)
+                .is_some_and(|call| !call.state.is_terminal());
+            if live {
+                coordinator.inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("calls-abandon-failed", error = error.to_string()),
+                );
             }
         });
     }
@@ -1369,7 +1402,12 @@ impl Coordinator {
     }
 
     fn mark_terminal_and_close(self: &Rc<Self>) {
-        let call_id = {
+        // The call's id alone does not name it: every outgoing attempt that
+        // ended before `createCall` answered has id 0, so a later attempt
+        // closed the same way would match this timer and be torn down early.
+        // The attempt number is unique to each outgoing attempt, and 0 for
+        // an incoming call, whose id is its own.
+        let (call_id, attempt) = {
             let mut active_ref = self.inner.active.borrow_mut();
             let Some(active) = active_ref.as_mut() else {
                 return;
@@ -1379,7 +1417,7 @@ impl Coordinator {
             }
             active.terminal = true;
             active.engine.take();
-            active.id
+            (active.id, active.attempt)
         };
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_millis(1800), move || {
@@ -1389,7 +1427,9 @@ impl Coordinator {
                     .active
                     .borrow()
                     .as_ref()
-                    .is_some_and(|active| active.id == call_id && active.terminal);
+                    .is_some_and(|active| {
+                        active.id == call_id && active.attempt == attempt && active.terminal
+                    });
                 if still_same {
                     coordinator.close();
                 }

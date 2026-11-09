@@ -206,7 +206,14 @@ pub fn present(
     let on_open_message: Rc<dyn Fn(MessageId)> = Rc::new(on_open_message);
     let on_open_chat: Rc<dyn Fn(ChatId)> = Rc::new(on_open_chat);
     glib::spawn_future_local(async move {
-        match session.chat_profile(chat_id).await {
+        let result = session.chat_profile(chat_id).await;
+        // Closed while the profile loaded: nothing is left to build tabs
+        // into, focus or announce from — the failure included, which would
+        // otherwise be said about a window the user has already left.
+        if !window.is_visible() {
+            return;
+        }
+        match result {
             Ok(profile) => {
                 let is_channel = profile.kind.is_channel();
                 // A page loads when its tab is first reached. `reveal` is
@@ -247,6 +254,10 @@ pub fn present(
                                     })
                                     .ok(),
                             };
+                            // The same question after this wait.
+                            if !window.is_visible() {
+                                return;
+                            }
                             let Some(chat) = chat else {
                                 continue;
                             };
@@ -511,37 +522,34 @@ fn information_page(
     actions.append(&report_button);
     page.append(&actions);
 
+    // Every neighbour is held weakly, as in the media page below: the
+    // switcher holds the stack that holds this page and its list, so a
+    // strong edge from the list's own key handler back to it would be a
+    // cycle that outlives the window.
     focus::make_single_tab_stop(
         &list,
         {
-            let close = close.clone();
-            let edit_button = edit_button.clone();
-            let timer_button = timer_button.clone();
-            let key_button = key_button.clone();
-            let block_button = block_button.clone();
-            let log_button = log_button.clone();
-            let report_button = report_button.clone();
+            let close = close.downgrade();
+            // In the order the actions row shows them.
+            let buttons = [
+                edit_button.downgrade(),
+                log_button.downgrade(),
+                timer_button.downgrade(),
+                key_button.downgrade(),
+                block_button.downgrade(),
+                report_button.downgrade(),
+            ];
             move || {
-                Some(if edit_button.is_visible() {
-                    edit_button.clone().upcast()
-                } else if log_button.is_visible() {
-                    log_button.clone().upcast()
-                } else if timer_button.is_visible() {
-                    timer_button.clone().upcast()
-                } else if key_button.is_visible() {
-                    key_button.clone().upcast()
-                } else if block_button.is_visible() {
-                    block_button.clone().upcast()
-                } else if report_button.is_visible() {
-                    report_button.clone().upcast()
-                } else {
-                    close.clone().upcast()
-                })
+                buttons
+                    .iter()
+                    .find_map(|button| button.upgrade().filter(|button| button.is_visible()))
+                    .or_else(|| close.upgrade())
+                    .map(Cast::upcast)
             }
         },
         {
-            let switcher = switcher.clone();
-            move || Some(switcher.clone().upcast())
+            let switcher = switcher.downgrade();
+            move || switcher.upgrade().map(Cast::upcast)
         },
     );
 
@@ -662,6 +670,12 @@ fn information_page(
             let Some(window_log) = window_log.upgrade() else {
                 return;
             };
+            // As the block button does: one of this window's dialogs at a
+            // time, or the first to close would clear the flag under the
+            // other.
+            if dialog_open_log.get() {
+                return;
+            }
             dialog_open_log.set(true);
             let closing = Rc::clone(&dialog_open_log);
             crate::event_log::present(
@@ -687,6 +701,12 @@ fn information_page(
             let Some(window_report) = window_report.upgrade() else {
                 return;
             };
+            // The report walk asks its first question before any window is
+            // up, and the button stays live meanwhile: without this a second
+            // press started a second walk sharing the one flag.
+            if dialog_open_report.get() {
+                return;
+            }
             dialog_open_report.set(true);
             let closing = Rc::clone(&dialog_open_report);
             crate::report::present(
@@ -903,38 +923,40 @@ fn media_page(
 
     let (list, scroller) = paged_list(&t!("profile-media-list"), &t!("profile-media-help"));
     page.append(&scroller);
+    // Each neighbour is held weakly. The list and the chooser name each
+    // other, and two siblings holding each other strongly from their own key
+    // handlers would never be freed (`settings::shortcuts` draws the same
+    // line); the switcher holds the stack that holds both.
     focus::make_single_tab_stop(
         &list,
         {
-            let close = close.clone();
-            move || Some(close.clone().upcast())
+            let close = close.downgrade();
+            move || close.upgrade().map(Cast::upcast)
         },
         {
-            let chooser = chooser.clone();
-            move || Some(chooser.clone().upcast())
+            let chooser = chooser.downgrade();
+            move || chooser.upgrade().map(Cast::upcast)
         },
     );
     focus::make_single_tab_stop(
         &chooser,
         {
-            let list = list.clone();
-            let close = close.clone();
+            let list = list.downgrade();
+            let close = close.downgrade();
             // Never aim a tab stop at an empty list. `focus::list_focus_widget`
             // falls back to the `ListBox` itself when it has no rows, and
             // focusing the box rather than a row is exactly what the project
             // forbids: there is no cursor row, so the arrows have nothing to
             // move from. A filter with no matches — or one still loading —
             // therefore hands Tab straight to Close.
-            move || {
-                Some(match list.row_at_index(0) {
-                    Some(_) => focus::list_focus_widget(&list),
-                    None => close.clone().upcast(),
-                })
+            move || match list.upgrade().filter(|list| list.row_at_index(0).is_some()) {
+                Some(list) => Some(focus::list_focus_widget(&list)),
+                None => close.upgrade().map(Cast::upcast),
             }
         },
         {
-            let switcher = switcher.clone();
-            move || Some(switcher.clone().upcast())
+            let switcher = switcher.downgrade();
+            move || switcher.upgrade().map(Cast::upcast)
         },
     );
 
@@ -1020,7 +1042,13 @@ fn media_page(
                         // loader for why.
                         take_more_row(&list, &rows, &more_row);
                         let now = now_unix();
-                        for message in &page.messages {
+                        // Clamped before anything is drawn, so the cap is the
+                        // list's bound: TDLib's pages run short, and a page
+                        // appended whole to a list just under the cap would
+                        // carry it most of a page past it.
+                        let room = MAX_ROWS.saturating_sub(shown.get());
+                        let kept = page.messages.len().min(room);
+                        for message in &page.messages[..kept] {
                             let sender = session.store.sender_name(message);
                             let narration =
                                 tg_summary::message_search_result_label(message, &sender, now);
@@ -1029,10 +1057,13 @@ fn media_page(
                             );
                             rows.borrow_mut().push(PagedRow::Message(message.id));
                         }
-                        shown.set(shown.get() + page.messages.len());
+                        shown.set(shown.get() + kept);
                         *next.borrow_mut() = page.next;
                         let capped = shown.get() >= MAX_ROWS;
-                        let more = next.borrow().is_some() && !page.messages.is_empty();
+                        // Messages left out by the clamp are more, as much as
+                        // a further page would be.
+                        let more = kept < page.messages.len()
+                            || (next.borrow().is_some() && !page.messages.is_empty());
                         if more && !capped {
                             let more_label = t!("profile-load-more");
                             *more_row.borrow_mut() = Some(crate::widgets::append_labelled_row(

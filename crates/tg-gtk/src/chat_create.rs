@@ -84,8 +84,15 @@ pub fn present(
     ));
 
     // The auto-delete timer Unigram offers on the create form, from the same
-    // list an existing chat uses so the two cannot drift apart.
-    let ttl_options = self_destruct_options_for(&ChatKind::BasicGroup, 0);
+    // list an existing chat uses so the two cannot drift apart — and asked
+    // for the kind of chat this form makes: a group starts as a basic group,
+    // a channel is a broadcast supergroup from the start.
+    let ttl_kind = if is_channel {
+        ChatKind::Supergroup { is_channel: true }
+    } else {
+        ChatKind::BasicGroup
+    };
+    let ttl_options = self_destruct_options_for(&ttl_kind, 0);
     let ttl_labels: Vec<String> = ttl_options
         .iter()
         .map(|seconds| tg_summary::self_destruct_timer_label(*seconds))
@@ -398,8 +405,11 @@ pub(crate) fn pick_members(
             gtk::accessible::Property::Label(&t!("chat-create-people")),
             gtk::accessible::Property::Description(&t!("chat-create-people-help")),
         ]);
+        // A set, because the candidates can run to thousands — every private
+        // chat and the whole address book — and each one is looked up here.
+        let selected: std::collections::HashSet<UserId> = selected.into_iter().collect();
         let checks: Rc<RefCell<Vec<(UserId, gtk::CheckButton)>>> =
-            Rc::new(RefCell::new(Vec::new()));
+            Rc::new(RefCell::new(Vec::with_capacity(candidates.len())));
         for candidate in &candidates {
             // The check box is the row's only node, so its label has to carry
             // everything that tells two people apart.

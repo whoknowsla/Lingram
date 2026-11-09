@@ -68,11 +68,13 @@ chat-edit-link-check-failed = Bağlantı kontrol edilemedi: { $error }
 chat-edit-link-not-checked = Bağlantı henüz kontrol edilmedi.
 chat-edit-name-empty = Bu sohbet için bir ad girin.
 chat-edit-saving = Kaydediliyor…
+chat-edit-saving-close-again = Kaydediliyor… Hemen çıkmak için yeniden kapatın; sonuç yine de duyurulacak
 chat-edit-partial = { $count ->
     [0] Hiçbir değişiklik kaydedilemedi: { $error }
    *[other] { $count } değişiklik kaydedildi, ancak geri kalanı kaydedilemedi: { $error }
 }
-chat-edit-partial-stale = { chat-edit-partial }. Sohbetin güncel ayarları da yeniden okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın
+chat-edit-partial-stale = { chat-edit-partial }. Sohbetin güncel ayarları da yeniden okunamadı; Kaydet, yeniden denemeden önce onları tekrar okur
+chat-edit-reread-failed = Sohbetin güncel ayarları okunamadı, bu yüzden hiçbir şey kaydedilmedi: { $error }
 chat-edit-invite-failed = Davet bağlantısı oluşturulamadı: { $error }
 chat-edit-no-invite = Bu sohbetin davet bağlantısı yok
 chat-edit-invite-copied = Davet bağlantısı kopyalandı

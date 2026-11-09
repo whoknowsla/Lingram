@@ -60,19 +60,61 @@ struct Editor {
     checked: RefCell<Option<(String, UsernameAvailability)>>,
     /// Bumped on every keystroke so a late check for an old link is dropped.
     check_generation: Cell<u64>,
+    /// The pending link check, so each keystroke replaces the last one
+    /// rather than leaving it to fire (`timers::debounce`).
+    username_check: RefCell<Option<glib::SourceId>>,
     /// Whether the user chose "public" on the type page. Kept apart from the
     /// draft's link, because an empty link means "private" to the plan: a
     /// chat switched to public with no link typed, or a public chat whose
     /// link was cleared, would otherwise quietly save as private.
     wants_public: Cell<bool>,
     /// A write is out — the save plan or the deletion. Shared with the
-    /// window's close-request handler, which refuses to close until it has
-    /// answered: the outcome has nowhere else to be reported, and a partial
-    /// save's retry lives in this window.
-    saving: Rc<Cell<bool>>,
+    /// window's close-request handler, which refuses the first close until it
+    /// has answered: a partial save's retry lives in this window.
+    saving: Rc<WriteState>,
+    /// A partial save failed and the chat could not be re-read after it, so
+    /// `state` may predate writes that landed. The next Save reads it again
+    /// before planning; planned against the old baseline, a retry could
+    /// redo a write that already happened — a second upgrade of a group
+    /// that is a supergroup by now.
+    stale: Cell<bool>,
     /// Told when an upgrade replaced the chat with a different one, so the
     /// surfaces behind this window stop addressing a deactivated id.
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
+}
+
+/// Whether a write — the save plan or the deletion — is out, as both the
+/// editor and the window's close-request handler see it.
+#[derive(Default)]
+struct WriteState {
+    out: Cell<bool>,
+    /// The window has already refused to close once during this write.
+    close_refused: Cell<bool>,
+}
+
+impl WriteState {
+    /// Starts a write. False when one is already out.
+    fn begin(&self) -> bool {
+        if self.out.replace(true) {
+            return false;
+        }
+        self.close_refused.set(false);
+        true
+    }
+
+    fn end(&self) {
+        self.out.set(false);
+    }
+
+    fn is_out(&self) -> bool {
+        self.out.get()
+    }
+
+    /// Whether this request to close is refused: only the first one while a
+    /// write is out.
+    fn refuse_close(&self) -> bool {
+        self.out.get() && !self.close_refused.replace(true)
+    }
 }
 
 /// Opens the edit window for `chat_id`.
@@ -103,21 +145,25 @@ pub fn present(
         .build();
     loading.set_accessible_role(gtk::AccessibleRole::Status);
     window.set_child(Some(&loading));
-    crate::focus::wire_escape(&window);
+    wire_back_escape(&window);
     // This window does most of its talking through the announcer — status,
     // page names, save results — so it has to be the node they come from.
     announcer.add_root(&window);
     // Escape, Cancel and the window's own close button all come through
-    // here. While a write is out the window stays: closed, it would leave a
-    // partial save with no place to say which changes landed, and take the
-    // retry with it.
-    let saving = Rc::new(Cell::new(false));
+    // here. While a write is out the window stays the first time it is
+    // asked to close: closed, it would take a partial save's retry with it.
+    // Not the second time. TDLib holds a request until the network answers
+    // it, so a write can stay out for as long as the connection is down —
+    // and this window is modal, so refusing for good would hold the whole
+    // application with it. A write left running still reports its outcome,
+    // from the window the user goes back to.
+    let saving = Rc::new(WriteState::default());
     window.connect_close_request({
         let saving = Rc::clone(&saving);
         let announcer = announcer.clone();
         move |_| {
-            if saving.get() {
-                announcer.announce(Class::Info, &t!("chat-edit-saving"));
+            if saving.refuse_close() {
+                announcer.announce(Class::Info, &t!("chat-edit-saving-close-again"));
                 return glib::Propagation::Stop;
             }
             on_close();
@@ -163,7 +209,7 @@ fn build(
     window: &gtk::Window,
     chat_id: ChatId,
     state: ChatEditState,
-    saving: Rc<Cell<bool>>,
+    saving: Rc<WriteState>,
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
 ) {
     let sections = chat_admin::edit_sections(&state);
@@ -190,8 +236,10 @@ fn build(
         state: RefCell::new(state.clone()),
         checked: RefCell::new(None),
         check_generation: Cell::new(0),
+        username_check: RefCell::new(None),
         wants_public: Cell::new(state.is_public()),
         saving,
+        stale: Cell::new(false),
         on_chat_replaced,
     });
 
@@ -202,6 +250,21 @@ fn build(
     column.set_margin_start(12);
     column.set_margin_end(12);
     column.append(&status);
+
+    // On the view before any subpage: `NavigationView::add` pushes the first
+    // page it is given onto an empty stack, so a subpage added first would be
+    // the page the window was on until something replaced it.
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&column)
+        .vexpand(true)
+        .build();
+    let root_page = adw::NavigationPage::builder()
+        .child(&page_shell(&scroller, title_text))
+        .title(title_text)
+        .tag("edit")
+        .build();
+    view.add(&root_page);
 
     let mut first_field: Option<gtk::Widget> = None;
     if sections.name {
@@ -448,19 +511,6 @@ fn build(
         move |button| editor.save(button)
     });
 
-    let scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&column)
-        .vexpand(true)
-        .build();
-    let root_page = adw::NavigationPage::builder()
-        .child(&page_shell(&scroller, title_text))
-        .title(title_text)
-        .tag("edit")
-        .build();
-    view.add(&root_page);
-    view.replace(&[root_page]);
-
     // A subpage says its own name on arrival: focus moves inside it, and
     // nothing else tells a screen reader the surface changed.
     view.connect_visible_page_notify({
@@ -472,28 +522,8 @@ fn build(
         }
     });
 
-    // Escape leaves a subpage before it leaves the window, so Back and
-    // Escape agree. Capture phase, because the pages hold lists that bind
-    // keys of their own.
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let editor = Rc::clone(&editor);
-        move |_, key, _, _| {
-            if key != gtk::gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
-            let popped = editor.view.upgrade().is_some_and(|view| view.pop());
-            if !popped {
-                if let Some(window) = editor.window() {
-                    window.close();
-                }
-            }
-            glib::Propagation::Stop
-        }
-    });
-    window.add_controller(keys);
-
+    // Escape is `wire_back_escape`'s, installed when the window opened: it pops a
+    // subpage before it closes the window, now that there is a view to pop.
     window.set_child(Some(&view));
     editor.set_status(&t!("chat-edit-loaded"));
     // Focus starts on the first thing there is to change; Save is the last
@@ -507,6 +537,40 @@ fn build(
             save.grab_focus();
         }
     }
+}
+
+/// Escape leaves a subpage before it leaves the window, so Back and Escape
+/// agree — and belongs to a popup before either, as it does under
+/// `focus::wire_escape`: a drop-down's list is a popover inside this window,
+/// and its Escape closes the list, not the page behind it (invariant 62).
+///
+/// One controller for all three, installed while the window still shows its
+/// loading line, so the outcome never rests on which of two capture-phase
+/// controllers GTK happens to run first. Capture phase, because the pages
+/// hold lists that bind keys of their own.
+fn wire_back_escape(window: &gtk::Window) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape || focus::focus_is_inside_popover(&window) {
+                return glib::Propagation::Proceed;
+            }
+            let popped = window
+                .child()
+                .and_downcast::<adw::NavigationView>()
+                .is_some_and(|view| view.pop());
+            if !popped {
+                window.close();
+            }
+            glib::Propagation::Stop
+        }
+    ));
+    window.add_controller(keys);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,41 +873,59 @@ impl Editor {
         *self.checked.borrow_mut() = None;
 
         if let Some(problem) = chat_admin::username_problem(&username) {
+            // Nothing to ask the server about, so a check still waiting for
+            // an earlier spelling goes too.
+            if let Some(pending) = self.username_check.borrow_mut().take() {
+                pending.remove();
+            }
             status.set_label(&tg_summary::username_problem_message(problem));
             return;
         }
         status.set_label(&t!("chat-edit-checking-link"));
 
-        let editor = Rc::clone(self);
-        let status = status.clone();
-        glib::timeout_add_local_once(USERNAME_CHECK_DELAY, move || {
-            if editor.check_generation.get() != generation {
-                return;
-            }
-            let chat_id = editor.chat_id.get();
-            let editor = Rc::clone(&editor);
-            glib::spawn_future_local(async move {
-                let result = editor.session.check_chat_username(chat_id, &username).await;
-                if editor.check_generation.get() != generation {
+        // Each keystroke replaces the waiting check instead of queueing
+        // another, and the check holds the editor and its status line only
+        // weakly: one that comes due after the window has closed asks the
+        // server about nothing.
+        let status = status.downgrade();
+        crate::timers::debounce(
+            self,
+            |editor| &editor.username_check,
+            USERNAME_CHECK_DELAY,
+            move |editor| {
+                if editor.check_generation.get() != generation
+                    || !editor.window().is_some_and(|window| window.is_visible())
+                {
                     return;
                 }
-                match result {
-                    Ok(availability) => {
-                        status.set_label(&tg_summary::username_availability_message(
-                            availability,
-                            &username,
-                        ));
-                        *editor.checked.borrow_mut() = Some((username, availability));
+                let chat_id = editor.chat_id.get();
+                let editor = Rc::clone(editor);
+                glib::spawn_future_local(async move {
+                    let result = editor.session.check_chat_username(chat_id, &username).await;
+                    if editor.check_generation.get() != generation {
+                        return;
                     }
-                    Err(error) => {
-                        status.set_label(&t!(
-                            "chat-edit-link-check-failed",
-                            error = error.to_string()
-                        ));
+                    let Some(status) = status.upgrade() else {
+                        return;
+                    };
+                    match result {
+                        Ok(availability) => {
+                            status.set_label(&tg_summary::username_availability_message(
+                                availability,
+                                &username,
+                            ));
+                            *editor.checked.borrow_mut() = Some((username, availability));
+                        }
+                        Err(error) => {
+                            status.set_label(&t!(
+                                "chat-edit-link-check-failed",
+                                error = error.to_string()
+                            ));
+                        }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
     }
 
     /// Whether the draft's public link may be sent.
@@ -873,7 +955,7 @@ impl Editor {
             return Ok(());
         }
         if let Some(problem) = chat_admin::username_problem(&username) {
-            return Err(tg_summary::username_problem_message(problem).to_owned());
+            return Err(tg_summary::username_problem_message(problem));
         }
         match self.checked.borrow().as_ref() {
             Some((checked, availability))
@@ -893,16 +975,48 @@ impl Editor {
     /// Sequential rather than concurrent on purpose: the upgrade in the
     /// middle changes which chat the rest of the plan is about.
     fn save(self: &Rc<Self>, button: &gtk::Button) {
-        if self.saving.replace(true) {
+        // Save stays sensitive while a deletion is out, so this is reachable;
+        // a press that does nothing must still say why.
+        if !self.saving.begin() {
+            self.report(&t!("chat-edit-saving"));
             return;
         }
+        if !self.stale.get() {
+            self.save_planned(button);
+            return;
+        }
+        // The chat is read again before anything is planned against it (see
+        // `stale`), inside the same write, so nothing can start under it.
+        button.set_sensitive(false);
+        self.set_status(&t!("chat-edit-saving"));
+        let editor = Rc::clone(self);
+        let button = button.clone();
+        glib::spawn_future_local(async move {
+            match editor.reload_state().await {
+                Ok(()) => {
+                    editor.stale.set(false);
+                    button.set_sensitive(true);
+                    editor.save_planned(&button);
+                }
+                Err(error) => {
+                    editor.saving.end();
+                    button.set_sensitive(true);
+                    editor.report(&t!("chat-edit-reread-failed", error = error));
+                }
+            }
+        });
+    }
+
+    /// The rest of [`Editor::save`], against a baseline that is current.
+    /// Called with the write already begun; every way out ends it.
+    fn save_planned(self: &Rc<Self>, button: &gtk::Button) {
         // A cleared name is a rejected rename, not an absent one. `plan`
         // simply omits a blank title, so without this the window would close
         // saying "Nothing was changed" — or save the other changes — while
         // the rename the user asked for was silently dropped.
         if chat_admin::edit_sections(&self.state.borrow()).name {
             if let Some(problem) = chat_admin::title_problem(&self.draft.borrow().title) {
-                self.saving.set(false);
+                self.saving.end();
                 self.report(&match problem {
                     chat_admin::TitleProblem::Empty => t!("chat-edit-name-empty"),
                 });
@@ -910,13 +1024,13 @@ impl Editor {
             }
         }
         if let Err(problem) = self.username_ready() {
-            self.saving.set(false);
+            self.saving.end();
             self.report(&problem);
             return;
         }
         let changes = chat_admin::plan(&self.state.borrow(), &self.draft.borrow());
         if changes.is_empty() {
-            self.saving.set(false);
+            self.saving.end();
             self.close();
             self.announcer
                 .announce(Class::Info, &tg_summary::chat_edit_saved_announcement(0));
@@ -958,7 +1072,7 @@ impl Editor {
                     // write is out. Closed before it is said, so the
                     // announcement comes from the window the user is back in
                     // rather than from this one as it is torn down.
-                    editor.saving.set(false);
+                    editor.saving.end();
                     editor.close();
                     editor.announcer.announce(
                         Class::Info,
@@ -974,8 +1088,12 @@ impl Editor {
                     // `UpgradeToSupergroup` against the already-upgraded chat
                     // and never reach the write the user came back to fix, so
                     // the state is re-read from the server before Save is
-                    // offered again.
-                    let reloaded = editor.reload_state().await;
+                    // offered again — and when that read fails too, before
+                    // the next Save plans anything (`stale`), so the draft
+                    // survives a transient failure instead of being lost to
+                    // closing and reopening the window.
+                    let reloaded = editor.reload_state().await.is_ok();
+                    editor.stale.set(!reloaded);
                     // The count, not a sentence about it: the catalog
                     // words the case where the first write failed.
                     let message = if reloaded {
@@ -984,8 +1102,8 @@ impl Editor {
                         t!("chat-edit-partial-stale", count = applied, error = error)
                     };
                     editor.report(&message);
-                    editor.saving.set(false);
-                    button.set_sensitive(reloaded);
+                    editor.saving.end();
+                    button.set_sensitive(true);
                 }
             }
         });
@@ -996,7 +1114,7 @@ impl Editor {
     ///
     /// The draft is deliberately left alone: it is what the user asked for,
     /// and a retry should still ask for it. Only the baseline moves.
-    async fn reload_state(&self) -> bool {
+    async fn reload_state(&self) -> Result<(), String> {
         match self.session.chat_edit_state(self.chat_id.get()).await {
             Ok(state) => {
                 // A link that is now live is no longer a link to check.
@@ -1004,11 +1122,11 @@ impl Editor {
                     *self.checked.borrow_mut() = None;
                 }
                 *self.state.borrow_mut() = state;
-                true
+                Ok(())
             }
             Err(error) => {
-                tracing::warn!(%error, "re-reading chat settings after a partial save failed");
-                false
+                tracing::warn!(%error, "re-reading chat settings failed");
+                Err(error.to_string())
             }
         }
     }
@@ -1052,7 +1170,7 @@ impl Editor {
         // Not while the save plan runs: the delete could address the basic
         // group an upgrade is about to replace, and the plan's remaining
         // writes would then fail against a chat that is gone.
-        if self.saving.get() {
+        if self.saving.is_out() {
             self.report(&t!("chat-edit-saving"));
             return;
         }
@@ -1081,7 +1199,7 @@ impl Editor {
             }
             // The question was modal, but a save may have been started
             // before it was asked; and Save must not start under the delete.
-            if editor.saving.replace(true) {
+            if !editor.saving.begin() {
                 editor.report(&t!("chat-edit-saving"));
                 return;
             }
@@ -1089,7 +1207,7 @@ impl Editor {
                 .session
                 .delete_chat_for_all(editor.chat_id.get())
                 .await;
-            editor.saving.set(false);
+            editor.saving.end();
             match result {
                 Ok(()) => {
                     editor.close();

@@ -287,9 +287,22 @@ fn request_page(
             if inner.generation.get() != generation || inner.query.borrow().as_str() != query {
                 return;
             }
-            inner.loading.set(false);
             match result {
+                // TDLib drops a found message it cannot load from the page
+                // and still moves the cursor past it
+                // (`get_found_chat_messages_object`), so a page can arrive
+                // empty with more behind it. Shown as it is, that reads "No
+                // results" above a "Load more" row. Nothing has changed on
+                // screen yet, so the next page is asked for in its place —
+                // for as long as the cursor moves, which it does towards
+                // older messages until it runs out.
+                Ok(page)
+                    if page.messages.is_empty() && page.next.is_some() && page.next != next =>
+                {
+                    request_page(&inner, query, generation, page.next, append);
+                }
                 Ok(page) => {
+                    inner.loading.set(false);
                     if append {
                         remove_more_row(&inner);
                     } else {
@@ -328,6 +341,7 @@ fn request_page(
                     }
                 }
                 Err(error) => {
+                    inner.loading.set(false);
                     tracing::warn!(%error, "message search failed");
                     inner.status.set_label(&t!("search-messages-failed"));
                     inner.announcer.announce(

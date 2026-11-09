@@ -23,6 +23,10 @@ calls-exchanging-keys = Exchanging encryption keys
 calls-connecting = Connecting
 calls-ending = Ending call
 calls-canceling = Cancelling call
+# A call the user hung up before it was answered could not be taken back,
+# so the other person's phone may still ring. $error is Telegram's own
+# description of the failure.
+calls-abandon-failed = The call could not be cancelled and may still be ringing: { $error }
 calls-failed = The call failed
 # $error is Telegram's own description of the failure.
 calls-failed-detail = The call failed: { $error }

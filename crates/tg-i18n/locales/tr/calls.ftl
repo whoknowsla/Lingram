@@ -23,6 +23,8 @@ calls-exchanging-keys = Şifreleme anahtarları değiş tokuş ediliyor
 calls-connecting = Bağlanıyor
 calls-ending = Arama bitiriliyor
 calls-canceling = Arama iptal ediliyor
+# $error Telegram'ın hataya dair kendi açıklamasıdır.
+calls-abandon-failed = Arama iptal edilemedi, karşı tarafta hâlâ çalıyor olabilir: { $error }
 calls-failed = Arama başarısız oldu
 # $error Telegram'ın hataya dair kendi açıklamasıdır.
 calls-failed-detail = Arama başarısız oldu: { $error }

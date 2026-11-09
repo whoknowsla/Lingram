@@ -70,19 +70,17 @@ fn a_partial_save_counts_what_was_saved() {
     assert_eq!(
         t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT"),
         "Nothing was saved: TIMEOUT. The chat's current settings could not be re-read \
-         either, so close this window and open it again before retrying"
+         either; Save reads them again before retrying"
     );
     assert_eq!(
         t!("chat-edit-partial-stale", count = 1, error = "TIMEOUT"),
         "1 change was saved, but the rest could not be: TIMEOUT. The chat's current \
-         settings could not be re-read either, so close this window and open it again \
-         before retrying"
+         settings could not be re-read either; Save reads them again before retrying"
     );
     assert_eq!(
         t!("chat-edit-partial-stale", count = 3, error = "TIMEOUT"),
         "3 changes were saved, but the rest could not be: TIMEOUT. The chat's current \
-         settings could not be re-read either, so close this window and open it again \
-         before retrying"
+         settings could not be re-read either; Save reads them again before retrying"
     );
     with_language("tr", || {
         assert!(t!("chat-edit-partial-stale", count = 2, error = "TIMEOUT").starts_with(
@@ -99,7 +97,7 @@ fn a_partial_save_counts_what_was_saved() {
         assert_eq!(
             t!("chat-edit-partial-stale", count = 0, error = "TIMEOUT"),
             "Hiçbir değişiklik kaydedilemedi: TIMEOUT. Sohbetin güncel ayarları da yeniden \
-             okunamadı; yeniden denemeden önce bu pencereyi kapatıp yeniden açın"
+             okunamadı; Kaydet, yeniden denemeden önce onları tekrar okur"
         );
     });
 }

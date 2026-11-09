@@ -131,7 +131,11 @@ struct Controller {
 impl Controller {
     /// Announces a dialog of this list's own opening or closing.
     fn set_modal(&self, open: bool) {
-        if let Some(handler) = self.on_modal.borrow().clone() {
+        // Cloned out first, as `notify_populated` does: in an `if let` the
+        // borrow would last through the call, and a handler that replaced
+        // itself would find the cell still borrowed.
+        let handler = self.on_modal.borrow().clone();
+        if let Some(handler) = handler {
             handler(open);
         }
     }
@@ -140,7 +144,8 @@ impl Controller {
         if chat_id == 0 {
             return;
         }
-        if let Some(handler) = self.on_open.borrow().clone() {
+        let handler = self.on_open.borrow().clone();
+        if let Some(handler) = handler {
             handler(chat_id);
         }
     }
@@ -484,7 +489,8 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
             } else {
                 CallMedia::Voice
             };
-            if let Some(handler) = controller.on_call.borrow().clone() {
+            let handler = controller.on_call.borrow().clone();
+            if let Some(handler) = handler {
                 handler(media, chat.id);
             }
         }
@@ -703,7 +709,8 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
                         t!("chat-list-deleted")
                     },
                 );
-                if let Some(handler) = controller.on_deleted.borrow().clone() {
+                let handler = controller.on_deleted.borrow().clone();
+                if let Some(handler) = handler {
                     handler(chat.id);
                 }
             }
@@ -834,11 +841,15 @@ impl Controller {
         // finds no row left to move focus from.
         let focused_index = focused_row.and_then(|row| usize::try_from(row.index()).ok());
         if let Some(focused) = focused {
+            // Known to the store as well as listed, like every other id in
+            // `desired`: a row cannot be built for a chat the store no longer
+            // holds.
             let still_listed = self
                 .session
                 .store
                 .with_chat_list(list, |idx| idx.position_of(focused))
-                .is_some();
+                .is_some()
+                && self.session.store.with_chat(focused, |_| ()).is_some();
             if still_listed && !desired.contains(&focused) {
                 desired.push(focused);
             }
@@ -849,11 +860,20 @@ impl Controller {
             return;
         }
         let selected = self.list.selected_row().map(|row| row_chat_id(&row));
+        // Set when a chat went from the store between building `desired` and
+        // placing it — a client that closed clears the store from the
+        // reducer's thread. The ops were computed as one sequence, each
+        // against the order the ones before it leave, so skipping one would
+        // put every later row one place off and the mirror out of step with
+        // the list for good. The ops already applied kept the two in step,
+        // so stopping here and comparing again is exact.
+        let mut resync = false;
         for op in ops {
             match op {
                 WindowOp::Place { id, from, to } => {
                     let Some(chat) = self.session.store.chat(id) else {
-                        continue;
+                        resync = true;
+                        break;
                     };
                     let had_focus = from.and_then(|from| {
                         let row = self.list.row_at_index(from as i32)?;
@@ -879,6 +899,12 @@ impl Controller {
                     }
                 }
             }
+        }
+        if resync {
+            // Against the store as it is now, which no longer lists the
+            // missing chat. The selection and focus below are still this
+            // call's: they were read before any row moved.
+            self.fill();
         }
         // Selection follows the chat, not the index.
         if let Some(selected) = selected {
