@@ -20,7 +20,9 @@ pub(super) struct DownloadLocks {
 
 impl DownloadLocks {
     fn for_file(&self, file_id: FileId) -> Arc<AsyncMutex<()>> {
-        let mut by_file = self.by_file.lock().expect("download lock map poisoned");
+        // A plain map of weak gates: a panic elsewhere leaves nothing half
+        // written in it, so a poisoned lock must not end every download.
+        let mut by_file = self.by_file.lock_unpoisoned();
         by_file.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = by_file.get(&file_id).and_then(Weak::upgrade) {
             return lock;
@@ -142,5 +144,22 @@ mod tests {
         assert!(second.try_lock().is_ok());
 
         drop(first_guard);
+    }
+
+    /// A panic while the map was held must not leave the session unable to
+    /// download anything for the rest of its life.
+    #[test]
+    fn a_poisoned_gate_map_still_hands_out_gates() {
+        let locks = DownloadLocks::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = locks.by_file.lock_unpoisoned();
+            panic!("poison the gate map");
+        }));
+        assert!(poisoned.is_err());
+        assert!(locks.by_file.is_poisoned());
+
+        let gate = locks.for_file(7);
+        assert!(gate.try_lock().is_ok());
+        assert!(Arc::ptr_eq(&gate, &locks.for_file(7)));
     }
 }

@@ -61,7 +61,7 @@ impl Session {
                 "message_id": message_id,
             }))
             .await?;
-        let message = Message::parse(&v);
+        let message = message_answer(&v)?;
         self.messages.lock_unpoisoned().insert(message.clone());
         Ok(message)
     }
@@ -113,7 +113,7 @@ impl Session {
                 "@type": "getMessageAvailableReactions",
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "row_size": 8,
+                "row_size": REACTION_ROW_SIZE,
             }))
             .await?;
         let mut reactions = parse_available_reactions(&v);
@@ -150,7 +150,7 @@ impl Session {
             // label; logged, because those are reactions a reader cannot
             // tell apart.
             let labels = self
-                .custom_emoji_labels(custom_ids)
+                .custom_emoji_labels(&custom_ids)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "custom reaction names could not be read");
@@ -171,7 +171,7 @@ impl Session {
     /// TDLib stores on their stickers.
     pub async fn custom_emoji_labels(
         &self,
-        custom_emoji_ids: Vec<i64>,
+        custom_emoji_ids: &[i64],
     ) -> TdResult<std::collections::HashMap<i64, String>> {
         if custom_emoji_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
@@ -183,16 +183,20 @@ impl Session {
                 "custom_emoji_ids": custom_emoji_ids,
             }))
             .await?;
-        let mut labels = std::collections::HashMap::new();
-        if let Some(stickers) = response["stickers"].as_array() {
-            for sticker in stickers {
-                let id = parse_int64(&sticker["full_type"]["custom_emoji_id"]);
-                if id != 0 {
-                    // The uploader's text, spoken as the reaction's name.
-                    let emoji = sticker["emoji"].as_str().unwrap_or("");
-                    labels.insert(id, crate::text::sanitize_emoji(emoji));
-                }
-            }
+        let labels = custom_emoji_labels_from(&response, custom_emoji_ids.len());
+        // A reaction left without its name keeps the generic label, which a
+        // reader cannot tell from the others; say so, as the caller does when
+        // the whole request fails. Counts only: the names are remote text.
+        let unnamed = custom_emoji_ids
+            .iter()
+            .filter(|id| labels.get(id).is_none_or(String::is_empty))
+            .count();
+        if unnamed > 0 {
+            tracing::warn!(
+                unnamed,
+                requested = custom_emoji_ids.len(),
+                "custom emoji came back without a usable name"
+            );
         }
         Ok(labels)
     }
@@ -244,5 +248,80 @@ impl Session {
 
     pub fn close_chat(&self, chat_id: ChatId) {
         self.spawn_send(json!({"@type": "closeChat", "chat_id": chat_id}));
+    }
+}
+
+/// Reactions per row asked of `getMessageAvailableReactions`. TDLib keeps at
+/// most two rows of top reactions (`ReactionManager.cpp`, `2 * row_size`) and
+/// accepts 5–25; 8 is both its own fallback and what Unigram asks
+/// (`ChatView.xaml.cs`). The picker here is a single arrow list, so the width
+/// only decides how many top reactions lead it.
+const REACTION_ROW_SIZE: i32 = 8;
+
+/// `getMessage`'s answer as a message, or why it is not one.
+///
+/// [`Message::parse`] cannot fail — every missing field has a default — so
+/// anything but a `message` would come back as a message with id 0 and be
+/// cached and acted on as one. A made-up message is worse than an error.
+fn message_answer(answer: &Value) -> TdResult<Message> {
+    if answer["@type"].as_str() != Some("message") {
+        return Err(TdError::Decode("getMessage returned no message".into()));
+    }
+    Ok(Message::parse(answer))
+}
+
+/// The names `getCustomEmojiStickers` gives, by custom emoji id. A sticker
+/// without an id is not a custom emoji and is skipped; one without its
+/// alternative text keeps the caller's generic label.
+fn custom_emoji_labels_from(
+    response: &Value,
+    requested: usize,
+) -> std::collections::HashMap<i64, String> {
+    let mut labels = std::collections::HashMap::with_capacity(requested);
+    for sticker in response["stickers"].as_array().into_iter().flatten() {
+        let id = parse_int64(&sticker["full_type"]["custom_emoji_id"]);
+        if id != 0 {
+            // The uploader's text, spoken as the reaction's name.
+            let emoji = sticker["emoji"].as_str().unwrap_or("");
+            labels.insert(id, crate::text::sanitize_emoji(emoji));
+        }
+    }
+    labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_message_is_taken_as_the_answer_to_get_message() {
+        let message = message_answer(&json!({
+            "@type": "message",
+            "id": 1_048_576,
+            "chat_id": 7,
+        }))
+        .expect("a message is a message");
+        assert_eq!(message.id, 1_048_576);
+        assert_eq!(message.chat_id, 7);
+
+        // Anything else would have parsed as a message with id 0.
+        for answer in [json!({"@type": "ok"}), json!({}), Value::Null] {
+            assert!(matches!(message_answer(&answer), Err(TdError::Decode(_))));
+        }
+    }
+
+    #[test]
+    fn custom_emoji_names_are_read_by_their_own_id() {
+        let response = json!({
+            "@type": "stickers",
+            "stickers": [
+                {"emoji": "👍", "full_type": {"@type": "stickerFullTypeCustomEmoji", "custom_emoji_id": "5368324170671202286"}},
+                {"emoji": "🙂", "full_type": {"@type": "stickerFullTypeRegular"}},
+            ],
+        });
+        let labels = custom_emoji_labels_from(&response, 2);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[&5_368_324_170_671_202_286], "👍");
+        assert!(custom_emoji_labels_from(&json!({}), 1).is_empty());
     }
 }

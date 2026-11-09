@@ -104,10 +104,18 @@ pub enum KeySource {
 /// TDLib's answer to a key that does not decrypt the binlog
 /// (`TdDb.cpp`, `Binlog::Error::WrongPassword`). The empty key on an
 /// encrypted database gets the same answer.
+///
+/// TDLib's text is "Wrong database encryption key". It is matched by its
+/// subject rather than verbatim, ignoring case, so that a rewording in a
+/// TDLib upgrade does not quietly turn every wrong key into an unexplained
+/// failure and stop the interrupted-migration retry. The code alone is not
+/// enough: TDLib also answers 401 "Unauthorized", before sign-in and while
+/// the client is being destroyed (`Td.cpp`).
 pub fn is_wrong_key(error: &td_client::TdError) -> bool {
     matches!(
         error,
-        td_client::TdError::Api { code: 401, message } if message == "Wrong database encryption key"
+        td_client::TdError::Api { code: 401, message }
+            if message.to_ascii_lowercase().contains("database encryption key")
     )
 }
 
@@ -297,9 +305,16 @@ type StoredSecret = Result<Zeroizing<Vec<u8>>, (StoreProblem, String)>;
 /// *different* keys was filed by something else. The first readable one is
 /// still tried — TDLib says plainly when it is the wrong key — but the
 /// disagreement goes to the log, because which one comes first is the
-/// store's choice, not this client's.
+/// store's choice, not this client's. So does a readable key tried while
+/// other items could not be read: should TDLib refuse it, the screen says
+/// the key is wrong, and the log is where the unread items are on record.
+///
+/// With no readable key, the reason given is the most useful of the items'
+/// own: a locked one if any item was locked — unlocking is the one thing the
+/// user can do about it — otherwise the first.
 fn settle(secrets: Vec<StoredSecret>) -> Lookup {
-    let mut unreadable = None;
+    let mut unreadable: Option<(StoreProblem, String)> = None;
+    let mut unread_items = 0usize;
     let mut keys: Vec<DatabaseKey> = Vec::new();
     for secret in secrets {
         match secret {
@@ -310,7 +325,16 @@ fn settle(secrets: Vec<StoredSecret>) -> Lookup {
                     }
                 }
             }
-            Err(error) => unreadable = Some(error),
+            Err(error) => {
+                unread_items += 1;
+                let locked_over_other = error.0 == StoreProblem::Locked
+                    && unreadable
+                        .as_ref()
+                        .is_some_and(|(kept, _)| *kept != StoreProblem::Locked);
+                if unreadable.is_none() || locked_over_other {
+                    unreadable = Some(error);
+                }
+            }
         }
     }
     if keys.len() > 1 {
@@ -320,6 +344,12 @@ fn settle(secrets: Vec<StoredSecret>) -> Lookup {
         );
     }
     if let Some(key) = keys.into_iter().next() {
+        if unread_items > 0 {
+            tracing::warn!(
+                unread_items,
+                "the password store has items for this database it could not read; trying the readable key"
+            );
+        }
         return Lookup::Found(key);
     }
     match unreadable {
@@ -499,6 +529,29 @@ mod tests {
         ));
     }
 
+    /// Several items that could not be read give one reason, and a locked
+    /// store is the one worth naming whichever order the store listed them
+    /// in: it is the one the user can do something about.
+    #[test]
+    fn a_locked_item_is_the_reason_given_among_unreadable_ones() {
+        let locked = || Err::<Zeroizing<Vec<u8>>, _>((StoreProblem::Locked, "locked".to_owned()));
+        let broken = || Err((StoreProblem::Unreadable, "D-Bus went away".to_owned()));
+        for secrets in [vec![broken(), locked()], vec![locked(), broken()]] {
+            assert!(matches!(
+                settle(secrets),
+                Lookup::Unavailable(StoreProblem::Locked, _)
+            ));
+        }
+        // Otherwise the first item's own reason is the one kept.
+        let first = Err((StoreProblem::Unreadable, "first".to_owned()));
+        let second = Err((StoreProblem::Unreadable, "second".to_owned()));
+        let Lookup::Unavailable(StoreProblem::Unreadable, reason) = settle(vec![first, second])
+        else {
+            panic!("two unreadable items are an unreadable store");
+        };
+        assert!(reason.contains("first"), "{reason}");
+    }
+
     #[test]
     fn a_refused_open_says_what_the_store_held() {
         let wrong = td_client::TdError::Api {
@@ -532,6 +585,16 @@ mod tests {
         assert!(!is_wrong_key(&td_client::TdError::Api {
             code: 401,
             message: "Unauthorized".to_owned(),
+        }));
+        // The same answer reworded is still the wrong key…
+        assert!(is_wrong_key(&td_client::TdError::Api {
+            code: 401,
+            message: "Invalid Database Encryption Key".to_owned(),
+        }));
+        // …but not under any other code.
+        assert!(!is_wrong_key(&td_client::TdError::Api {
+            code: 400,
+            message: "Wrong database encryption key".to_owned(),
         }));
     }
 

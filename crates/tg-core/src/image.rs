@@ -77,9 +77,8 @@ fn declared(header: &[u8]) -> Option<Declared> {
         return gif(header);
     }
     if header.starts_with(b"BM") {
-        let width = i32::from_le_bytes(bytes_at(header, 18)?);
-        let height = i32::from_le_bytes(bytes_at(header, 22)?);
-        return Some(Declared::still(width.unsigned_abs(), height.unsigned_abs()));
+        let (width, height) = bmp_dimensions(header)?;
+        return Some(Declared::still(width, height));
     }
     if header.starts_with(b"RIFF") && header.get(8..12)? == b"WEBP" {
         return webp(header);
@@ -155,14 +154,59 @@ fn skip_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
+/// The bitmap's size, read from the layout its DIB header size names, the
+/// way gdk-pixbuf's BMP loader reads it. The OS/2 1.x core header keeps
+/// 16-bit fields where every later one keeps 32-bit ones, so reading the
+/// later layout from a core header measures bytes that are not the size at
+/// all; a header size this client does not know is not measured.
+fn bmp_dimensions(header: &[u8]) -> Option<(u32, u32)> {
+    match u32::from_le_bytes(bytes_at(header, 14)?) {
+        // BITMAPCOREHEADER: unsigned 16-bit width and height.
+        12 => Some((u32::from(le16(header, 18)?), u32::from(le16(header, 20)?))),
+        // BITMAPINFOHEADER and its successors (V2, V3, OS/2 2.x, V4, V5):
+        // signed 32-bit, a negative height meaning top-down rows.
+        40 | 52 | 56 | 64 | 108 | 124 => {
+            let width = i32::from_le_bytes(bytes_at(header, 18)?);
+            let height = i32::from_le_bytes(bytes_at(header, 22)?);
+            Some((width.unsigned_abs(), height.unsigned_abs()))
+        }
+        _ => None,
+    }
+}
+
+/// A WebP's canvas. A simple-format file's one frame is measured only when
+/// its stream carries what libwebp checks before it reads the size
+/// (`VP8GetInfo`, `VP8LGetInfo`): a shown lossy keyframe with its start code,
+/// or a lossless stream with its signature and version, in a chunk long
+/// enough to hold that header. Without them the bytes at those offsets need
+/// not be a size at all.
 fn webp(header: &[u8]) -> Option<Declared> {
+    let chunk = || usize::try_from(u32::from_le_bytes(bytes_at(header, 16)?)).ok();
     match header.get(12..16)? {
-        b"VP8 " => Some(Declared::still(
-            u32::from(le16(header, 26)? & 0x3fff),
-            u32::from(le16(header, 28)? & 0x3fff),
-        )),
+        b"VP8 " => {
+            // Frame tag, start code, then the two 14-bit dimensions.
+            const HEADER: usize = 10;
+            const START_CODE: &[u8] = &[0x9d, 0x01, 0x2a];
+            let tag = le24(header, 20)?;
+            let keyframe = tag & 1 == 0;
+            let shown = (tag >> 4) & 1 == 1;
+            if chunk()? < HEADER || !keyframe || !shown || header.get(23..26)? != START_CODE {
+                return None;
+            }
+            Some(Declared::still(
+                u32::from(le16(header, 26)? & 0x3fff),
+                u32::from(le16(header, 28)? & 0x3fff),
+            ))
+        }
         b"VP8L" => {
+            // Signature byte, then 14-bit width and height less one, an alpha
+            // bit and a three-bit version that must be zero.
+            const HEADER: usize = 5;
+            const SIGNATURE: u8 = 0x2f;
             let bits = u32::from_le_bytes(bytes_at(header, 21)?);
+            if chunk()? < HEADER || *header.get(20)? != SIGNATURE || bits >> 29 != 0 {
+                return None;
+            }
             Some(Declared::still(
                 (bits & 0x3fff) + 1,
                 ((bits >> 14) & 0x3fff) + 1,
@@ -182,7 +226,10 @@ fn webp(header: &[u8]) -> Option<Declared> {
 }
 
 /// The `ANMF` chunks of an animated WebP. Counted over the whole RIFF body,
-/// which therefore has to be inside the probe.
+/// which therefore has to be inside the probe, and the chunks have to tile it
+/// exactly: one whose declared length runs past the end would otherwise stop
+/// the count early and leave every frame behind it unmeasured. libwebp's
+/// demuxer refuses such a file too, but the budget does not lean on that.
 fn webp_frames(header: &[u8]) -> Option<u64> {
     let size = usize::try_from(u32::from_le_bytes(bytes_at(header, 4)?)).ok()?;
     let end = size.checked_add(8)?;
@@ -202,34 +249,52 @@ fn webp_frames(header: &[u8]) -> Option<u64> {
             .checked_add(length)?
             .checked_add(length & 1)?;
     }
-    Some(frames.max(1))
+    (at == body.len()).then_some(frames.max(1))
 }
 
+/// The first frame header's size, found by walking the marker segments.
+///
+/// Every step is one libjpeg takes the same way, or the walk stops. An
+/// `FF 00` pair is not a marker — libjpeg's `next_marker` discards it and
+/// scans on for the next `FF` — and a second SOI is a fatal error to it;
+/// reading either as a segment would take the next two bytes for a length
+/// and jump — over a large frame header libjpeg would find in the bytes
+/// skipped, onto a small one planted beyond it. A length below 2 cannot even
+/// cover itself. All three fail closed.
 fn jpeg_dimensions(header: &[u8]) -> Option<(u32, u32)> {
-    let mut at = 2;
+    let mut at: usize = 2;
     loop {
         // Markers may be padded with any number of 0xFF fill bytes.
-        while *header.get(at)? == 0xff && *header.get(at + 1)? == 0xff {
-            at += 1;
+        while *header.get(at)? == 0xff && *header.get(at.checked_add(1)?)? == 0xff {
+            at = at.checked_add(1)?;
         }
         if *header.get(at)? != 0xff {
             return None;
         }
-        let marker = *header.get(at + 1)?;
-        at += 2;
+        let marker = *header.get(at.checked_add(1)?)?;
+        at = at.checked_add(2)?;
         match marker {
             // Stand-alone markers carry no length.
             0x01 | 0xd0..=0xd7 => continue,
             // Start of scan or end of image before any frame header.
             0xd9 | 0xda => return None,
+            // Not a segment: a stuffed zero byte, or a second start of image.
+            0x00 | 0xd8 => return None,
             // Every start-of-frame marker except DHT, JPG and DAC.
             0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
                 return Some((
-                    u32::from(be16(header, at + 5)?),
-                    u32::from(be16(header, at + 3)?),
+                    u32::from(be16(header, at.checked_add(5)?)?),
+                    u32::from(be16(header, at.checked_add(3)?)?),
                 ));
             }
-            _ => at += usize::from(be16(header, at)?),
+            _ => {
+                // The length counts its own two bytes.
+                let length = usize::from(be16(header, at)?);
+                if length < 2 {
+                    return None;
+                }
+                at = at.checked_add(length)?;
+            }
         }
     }
 }
@@ -239,7 +304,11 @@ fn jpeg_dimensions(header: &[u8]) -> Option<(u32, u32)> {
 /// duplicated tags and ignores the rest, and accepts these two in more types
 /// than SHORT and LONG; a parser that kept the last copy, or skipped an entry
 /// in a type it does not read, would measure a different picture than the
-/// one decoded. So a duplicate or an unread type fails closed.
+/// one decoded. So a duplicate or an unread type fails closed. So does a
+/// count other than one: libtiff reads these tags only as a single value
+/// (`TIFFReadDirEntryLong` answers anything else with `ErrCount`), and with
+/// more values the field read here is no longer the value but where the
+/// values are.
 fn tiff_dimensions(header: &[u8]) -> Option<(u32, u32)> {
     let little = header.starts_with(b"II");
     let u16_at = |at: usize| {
@@ -270,6 +339,9 @@ fn tiff_dimensions(header: &[u8]) -> Option<(u32, u32)> {
             257 => &mut height,
             _ => continue,
         };
+        if u32_at(entry.checked_add(4)?)? != 1 {
+            return None;
+        }
         let value = match u16_at(entry.checked_add(2)?)? {
             3 => u32::from(u16_at(entry.checked_add(8)?)?),
             4 => u32_at(entry.checked_add(8)?)?,
@@ -388,11 +460,7 @@ mod tests {
             Some((16, 32))
         );
 
-        let mut bmp = b"BM".to_vec();
-        bmp.resize(18, 0);
-        bmp.extend_from_slice(&100i32.to_le_bytes());
-        bmp.extend_from_slice(&(-50i32).to_le_bytes());
-        assert_eq!(declared_dimensions(&bmp), Some((100, 50)));
+        assert_eq!(declared_dimensions(&bmp(40, 100, -50)), Some((100, 50)));
 
         let mut webp = b"RIFF\0\0\0\0WEBPVP8X".to_vec();
         webp.resize(24, 0);
@@ -439,18 +507,166 @@ mod tests {
         assert!(!within_limits(&webp[..webp.len() - 1]));
     }
 
+    /// A BMP file header and a DIB header of `size` bytes declaring `width`
+    /// by `height`, in the layout that size names.
+    fn bmp(size: u32, width: i32, height: i32) -> Vec<u8> {
+        let mut bytes = b"BM".to_vec();
+        bytes.resize(14, 0);
+        bytes.extend_from_slice(&size.to_le_bytes());
+        if size == 12 {
+            bytes.extend_from_slice(&(width as u16).to_le_bytes());
+            bytes.extend_from_slice(&(height as u16).to_le_bytes());
+            // Planes, then bits per pixel.
+            bytes.extend_from_slice(&[1, 0, 24, 0]);
+        } else {
+            bytes.extend_from_slice(&width.to_le_bytes());
+            bytes.extend_from_slice(&height.to_le_bytes());
+            bytes.extend_from_slice(&[1, 0, 24, 0]);
+        }
+        bytes
+    }
+
+    /// The OS/2 core header keeps 16-bit sizes; read as the later layout,
+    /// its height and bit depth came out as a "size" of billions.
+    #[test]
+    fn a_bmp_is_measured_in_the_layout_its_header_size_names() {
+        assert_eq!(declared_dimensions(&bmp(12, 640, 480)), Some((640, 480)));
+        assert!(within_limits(&bmp(12, 640, 480)));
+        for size in [40, 52, 56, 64, 108, 124] {
+            assert_eq!(declared_dimensions(&bmp(size, 640, 480)), Some((640, 480)));
+        }
+        // A header size gdk-pixbuf does not know is not measured.
+        assert_eq!(declared_dimensions(&bmp(0, 640, 480)), None);
+        assert_eq!(declared_dimensions(&bmp(20, 640, 480)), None);
+    }
+
+    /// A simple lossy WebP: one `VP8 ` chunk whose frame tag is `tag`, with
+    /// the keyframe start code and the given 14-bit dimensions.
+    fn lossy_webp(tag: [u8; 3], start_code: [u8; 3], width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&tag);
+        bytes.extend_from_slice(&start_code);
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    /// A simple lossless WebP: one `VP8L` chunk with `signature` and the
+    /// packed size, alpha and version bits.
+    fn lossless_webp(signature: u8, width: u32, height: u32, version: u32) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8L".to_vec();
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.push(signature);
+        let bits = (width - 1) | (height - 1) << 14 | version << 29;
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    /// Fixed offsets hold a size only in a stream libwebp would read one
+    /// from; a frame that is not a shown keyframe, or a missing signature,
+    /// leaves bytes that are not one.
+    #[test]
+    fn a_simple_webp_is_measured_only_from_a_stream_that_declares_a_size() {
+        const KEYFRAME: [u8; 3] = [0x10, 0x00, 0x00];
+        const START: [u8; 3] = [0x9d, 0x01, 0x2a];
+        assert_eq!(
+            declared_dimensions(&lossy_webp(KEYFRAME, START, 800, 600)),
+            Some((800, 600))
+        );
+        // An interframe, a hidden frame, and a stream without the start code.
+        assert_eq!(
+            declared_dimensions(&lossy_webp([0x11, 0, 0], START, 8, 8)),
+            None
+        );
+        assert_eq!(
+            declared_dimensions(&lossy_webp([0x00, 0, 0], START, 8, 8)),
+            None
+        );
+        assert_eq!(
+            declared_dimensions(&lossy_webp(KEYFRAME, [0, 0, 0], 8, 8)),
+            None
+        );
+
+        assert_eq!(
+            declared_dimensions(&lossless_webp(0x2f, 800, 600, 0)),
+            Some((800, 600))
+        );
+        assert_eq!(declared_dimensions(&lossless_webp(0x2e, 8, 8, 0)), None);
+        assert_eq!(declared_dimensions(&lossless_webp(0x2f, 8, 8, 1)), None);
+
+        // A chunk too short to hold the header it is read from.
+        let mut short = lossy_webp(KEYFRAME, START, 800, 600);
+        short[16..20].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(declared_dimensions(&short), None);
+    }
+
+    /// A chunk that claims more than the body holds would end the count
+    /// early, leaving the frames after it unmeasured.
+    #[test]
+    fn an_animated_webp_whose_chunks_overrun_the_body_is_not_measured() {
+        let mut webp = animated_webp(100, 100, 3);
+        // The first ANMF chunk, after the 30 bytes up to the end of VP8X,
+        // now claims to run far past the end of the file.
+        webp[34..38].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        assert_eq!(declared_dimensions(&webp), None);
+        assert!(!within_limits(&webp));
+    }
+
+    /// Bytes that are not a segment are not walked as one: libjpeg reads
+    /// past them differently, and could find a frame header this did not.
+    #[test]
+    fn a_jpeg_marker_walk_stops_where_libjpeg_would_read_differently() {
+        let sof = [0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20];
+        for not_a_segment in [[0xff, 0x00, 0x00, 0x04], [0xff, 0xd8, 0x00, 0x04]] {
+            let mut jpeg = vec![0xff, 0xd8];
+            jpeg.extend_from_slice(&not_a_segment);
+            jpeg.extend_from_slice(&[0, 0]);
+            jpeg.extend_from_slice(&sof);
+            assert_eq!(declared_dimensions(&jpeg), None);
+        }
+        // A segment length that does not cover its own two bytes.
+        for length in [0u8, 1] {
+            let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, length];
+            jpeg.extend_from_slice(&sof);
+            assert_eq!(declared_dimensions(&jpeg), None);
+        }
+    }
+
     /// A little-endian TIFF with one directory at offset 8 holding `entries`
-    /// of `(tag, type, value)`.
+    /// of `(tag, type, value)`, each a single value.
     fn tiff(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let counted: Vec<_> = entries
+            .iter()
+            .map(|&(tag, kind, value)| (tag, kind, 1, value))
+            .collect();
+        tiff_with_counts(&counted)
+    }
+
+    /// The same, with each entry's value count given: `(tag, type, count,
+    /// value)`.
+    fn tiff_with_counts(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
         let mut bytes = b"II*\0\x08\0\0\0".to_vec();
         bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for &(tag, kind, value) in entries {
+        for &(tag, kind, count, value) in entries {
             bytes.extend_from_slice(&tag.to_le_bytes());
             bytes.extend_from_slice(&kind.to_le_bytes());
-            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
+    }
+
+    /// libtiff reads ImageWidth and ImageLength as one value only; with any
+    /// other count the field holds an offset, not the size.
+    #[test]
+    fn a_tiff_size_with_other_than_one_value_is_refused() {
+        for count in [0, 2, 1000] {
+            let counted = tiff_with_counts(&[(256, 3, count, 1), (257, 3, 1, 1)]);
+            assert_eq!(declared_dimensions(&counted), None, "count {count}");
+            let counted = tiff_with_counts(&[(256, 4, 1, 1), (257, 4, count, 1)]);
+            assert_eq!(declared_dimensions(&counted), None, "count {count}");
+        }
     }
 
     /// libtiff keeps the first of duplicated tags and reads these two in

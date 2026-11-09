@@ -2304,7 +2304,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         }
     }
     let is_own = message.is_outgoing;
-    let newest_loaded = inner.loader.borrow().window.newest_loaded;
+    let newest_loaded = inner.loader.borrow().window.newest_loaded();
 
     // Incoming cue for the chat on screen, skipped for muted chats and while
     // the window is in the background (Unigram's PlaySound conditions).
@@ -4286,7 +4286,7 @@ fn resolve_custom_reaction_labels(inner: &Rc<Inner>, message: &Message) {
         #[strong]
         inner,
         async move {
-            let result = inner.session.custom_emoji_labels(ids.clone()).await;
+            let result = inner.session.custom_emoji_labels(&ids).await;
             for id in &ids {
                 inner.custom_emoji_pending.borrow_mut().remove(id);
             }
@@ -7264,7 +7264,7 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
 }
 
 fn jump_to_present_bottom(inner: &Rc<Inner>) {
-    let newest_loaded = inner.loader.borrow().window.newest_loaded;
+    let newest_loaded = inner.loader.borrow().window.newest_loaded();
     if newest_loaded {
         scroll_to_bottom(inner);
         let last = inner.keys.borrow().len().saturating_sub(1);

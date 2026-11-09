@@ -10,12 +10,14 @@ use crate::types::MessageId;
 /// conversation is a full surface rather than a pane inside a shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
-    /// Throw away the voice message being recorded. Innermost of all: a
-    /// recording is running equipment, and Escape is the only key a user
-    /// reaches for to stop something they did not mean to start.
+    /// Throw away the voice message being recorded. Innermost of every rung
+    /// this client resolves — only a modal dialog, which is on top of it and
+    /// owns Escape, comes first: a recording is running equipment, and Escape
+    /// is the only key a user reaches for to stop something they did not mean
+    /// to start.
     CancelRecording,
-    /// Close the bot-command completion list without touching the text that
-    /// is being typed.
+    /// Close the composer's `/` or `@` completion list without touching the
+    /// text that is being typed.
     CloseCompletion,
     /// Clear the search query and leave the results.
     ClearSearch,
@@ -66,6 +68,27 @@ pub struct EscapeContext {
     pub composer_present: bool,
 }
 
+/// What one press of Escape does, given the state the surfaces report.
+///
+/// Innermost first, and the first rung that applies is the whole answer:
+///
+/// 1. a modal dialog → [`Propagate`](EscapeAction::Propagate): it is on top
+///    and handles Escape itself;
+/// 2. a recording → [`CancelRecording`](EscapeAction::CancelRecording);
+/// 3. the composer's completion list →
+///    [`CloseCompletion`](EscapeAction::CloseCompletion);
+/// 4. focus in the search entry or its results →
+///    [`ClearSearch`](EscapeAction::ClearSearch) when a query is entered,
+///    otherwise `Propagate`: an empty box has nothing to abandon, and the
+///    key must not reach past the search to the conversation behind it;
+/// 5. no conversation open → `Propagate`;
+/// 6. multi-select → [`ClearSelection`](EscapeAction::ClearSelection);
+/// 7. a reply or edit header → [`CancelHeader`](EscapeAction::CancelHeader);
+/// 8. focus in the history → [`JumpBack`](EscapeAction::JumpBack) while the
+///    jump stack holds an origin, else
+///    [`FocusComposer`](EscapeAction::FocusComposer), or
+///    [`CloseChat`](EscapeAction::CloseChat) in a chat with no message box;
+/// 9. anywhere else in the conversation → `CloseChat`.
 pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     if context.dialog_open {
         return EscapeAction::Propagate;
@@ -157,6 +180,9 @@ pub struct ConversationOpen {
     pub present_window: bool,
 }
 
+/// How a chat being opened is shown in `host`: the inline page is attached
+/// only when the conversation lives beside the chat list, the window is
+/// presented only when it lives in a window of its own — never both.
 pub fn open_conversation(host: ConversationHost) -> ConversationOpen {
     ConversationOpen {
         attach_inline_page: host == ConversationHost::Inline,
@@ -174,6 +200,8 @@ pub struct ConversationClose {
     pub focus_chat_list: bool,
 }
 
+/// How the open chat is put away in `host`: the mirror of
+/// [`open_conversation`], and focus goes back to the chat list from either.
 pub fn close_conversation(host: ConversationHost) -> ConversationClose {
     ConversationClose {
         detach_inline_page: host == ConversationHost::Inline,
@@ -195,6 +223,11 @@ pub struct ConversationRelocation {
     pub reopen: bool,
 }
 
+/// Whether a preference change moves the conversation widget, and whether
+/// the chat that was open has to be shown again in its new host. `None`
+/// when `from` and `to` are the same host. Moving the widget — out of the
+/// old host and into the new one — is the caller's single placement step;
+/// this only says where it goes and whether to reopen.
 pub fn relocate_conversation(
     from: ConversationHost,
     to: ConversationHost,
@@ -224,6 +257,8 @@ pub enum PickerReturn {
     Anchor,
 }
 
+/// Where Escape from the emoji picker leaves focus: the message box whenever
+/// the chat has one, however the picker was opened.
 pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
     if message_box_available {
         PickerReturn::MessageBox

@@ -118,7 +118,11 @@ pub fn entry(
         return VideoChatEntry::Scheduled {
             group_call_id,
             start_date: call.scheduled_start_date,
-            can_start: manage || call.can_be_managed,
+            // The call's own flag, not the chat right: `startScheduledVideoChat`
+            // is refused unless `can_be_managed` is set
+            // (`GroupCallManager::start_scheduled_group_call`), and Unigram's
+            // `GroupCallPage.Audio_Click` asks the same flag.
+            can_start: call.can_be_managed,
             notification_enabled: call.enabled_start_notification,
         };
     }
@@ -148,6 +152,14 @@ pub enum SelfMuteState {
 }
 
 /// Resolves the mute button from the current user's participant record.
+///
+/// `me` is the record TDLib marks `is_current_user`, as
+/// `Store::group_call_self` finds it. Any other record is deliberately not
+/// read for the administrator's mute — someone else being silenced says
+/// nothing about this button — so a caller that matched the record some
+/// other way would get [`SelfMuteState::Unmuted`]/[`SelfMuteState::Muted`]
+/// from `local_muted` alone. Resolve it through that flag, which is also what
+/// [`must_force_mute`] and the engine go by.
 ///
 /// `local_muted` is the engine's own microphone state, which leads while
 /// TDLib has not yet echoed a change back; the participant record is
@@ -298,9 +310,16 @@ pub enum MuteShortcut {
 
 /// Ctrl+M on a participant row.
 ///
-/// Derived from the same facts as [`participant_actions`], so the shortcut
-/// and the menu can never offer different things: whichever of "mute for
-/// everyone" and "allow to speak" TDLib says is possible is the one it does.
+/// On anyone else's row it is derived from the same facts as
+/// [`participant_actions`], so the shortcut and the menu cannot disagree:
+/// whichever of "mute for everyone" and "allow to speak" TDLib says is
+/// possible is the one it does, and nothing when the menu offers neither.
+///
+/// Your own row is the deliberate exception. The shortcut there is always
+/// [`MuteShortcut::ToggleSelf`] — the mute button's own action — while the
+/// menu lists only the raised hand, and only under an administrator's mute:
+/// muting yourself is the button's job, not a menu entry. Do not "align" the
+/// two: that would take your own microphone off Ctrl+M on your own row.
 pub fn mute_shortcut(participant: &GroupCallParticipant, can_manage: bool) -> MuteShortcut {
     if participant.is_current_user {
         return MuteShortcut::ToggleSelf;
@@ -327,20 +346,32 @@ pub fn merge_participant(
     participants: &[GroupCallParticipant],
     incoming: GroupCallParticipant,
 ) -> Vec<GroupCallParticipant> {
-    let mut next: Vec<GroupCallParticipant> = participants
-        .iter()
-        .filter(|existing| existing.participant_id != incoming.participant_id)
-        .cloned()
-        .collect();
+    // Sized up front: a filter's size hint starts at nothing, and a large
+    // call's list would otherwise be regrown several times per update.
+    let mut next: Vec<GroupCallParticipant> = Vec::with_capacity(participants.len() + 1);
+    next.extend(
+        participants
+            .iter()
+            .filter(|existing| existing.participant_id != incoming.participant_id)
+            .cloned(),
+    );
     if incoming.is_listed() {
         next.push(incoming);
     }
+    // The rest is already in order, so this stable sort is one linear pass
+    // over that run plus the new entry's place.
     sort_participants(&mut next);
     next
 }
 
 /// TDLib's participant order: `order` descending as a string, ties broken by
 /// the identifier so the sequence is stable between updates.
+///
+/// This only orders. It does not apply TDLib's departure rule — an empty
+/// `order` means the participant has left — because it cannot remove
+/// anything from a slice: a list from anywhere but [`merge_participant`] has
+/// to drop the entries that fail [`GroupCallParticipant::is_listed`] first,
+/// or someone who left is still read out.
 pub fn sort_participants(participants: &mut [GroupCallParticipant]) {
     participants.sort_by(|left, right| {
         right
@@ -623,10 +654,28 @@ mod tests {
                 notification_enabled: true,
             }
         );
+        scheduled.can_be_managed = true;
         assert!(matches!(
             entry(&GROUP, admin(true), video_chat(9), Some(&scheduled)),
             VideoChatEntry::Scheduled {
                 can_start: true,
+                ..
+            }
+        ));
+    }
+
+    /// TDLib refuses `startScheduledVideoChat` without the call's own
+    /// `can_be_managed`, whatever the chat right says, so "start now" follows
+    /// the call and anyone else is offered the start notification.
+    #[test]
+    fn starting_a_scheduled_call_follows_the_call_not_the_chat_right() {
+        let mut scheduled = call(9);
+        scheduled.scheduled_start_date = 1_800_000_000;
+        scheduled.can_be_managed = false;
+        assert!(matches!(
+            entry(&GROUP, admin(true), video_chat(9), Some(&scheduled)),
+            VideoChatEntry::Scheduled {
+                can_start: false,
                 ..
             }
         ));
@@ -723,8 +772,9 @@ mod tests {
             .all(|item| item.participant_id != MessageSender::User(3)));
     }
 
-    /// The shortcut and the menu are derived from the same TDLib facts, so
-    /// one can never offer what the other refuses.
+    /// On someone else's row the shortcut and the menu are derived from the
+    /// same TDLib facts, so one can never offer what the other refuses; on
+    /// your own row the shortcut is your microphone.
     #[test]
     fn the_mute_shortcut_never_offers_what_the_menu_would_not() {
         let mut participant = participant(1, "1");

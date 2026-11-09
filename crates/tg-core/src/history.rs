@@ -6,7 +6,8 @@
 //! Invariants maintained after every mutation:
 //! - messages ascending by id; no duplicates;
 //! - a `DateSeparator` precedes the first message of each local day;
-//! - `is_first`/`is_last` attach flags follow the 900-second same-sender rule;
+//! - `is_first`/`is_last` attach flags follow the 900-second same-sender
+//!   rule, and a date separator always ends a group;
 //! - at most one `UnreadDivider`, never trailing;
 //! - at most `MAX_WINDOW` messages; trimming clears the far-end "loaded" flag.
 //!
@@ -106,8 +107,14 @@ fn fresh_row(message: Message) -> Row {
 #[derive(Default)]
 pub struct HistoryWindow {
     rows: Vec<Row>,
-    pub oldest_loaded: bool,
-    pub newest_loaded: bool,
+    /// The oldest message of the scope is in the window. Kept by the load
+    /// and trim paths; within tg-core the loader also reads it to decide
+    /// what to ask for next.
+    pub(crate) oldest_loaded: bool,
+    /// The scope's newest message is in the window, which is what lets
+    /// [`push_live`](Self::push_live) append without leaving a gap. Same
+    /// ownership as `oldest_loaded`.
+    pub(crate) newest_loaded: bool,
 }
 
 impl HistoryWindow {
@@ -117,6 +124,19 @@ impl HistoryWindow {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// Whether the window reaches the oldest message of its scope. Read-only
+    /// outside tg-core: flipping it would stop or repeat paging.
+    pub fn oldest_loaded(&self) -> bool {
+        self.oldest_loaded
+    }
+
+    /// Whether the window reaches the newest message of its scope — the gate
+    /// on live insertion. Read-only outside tg-core: setting it on a window
+    /// that is not at the tail would let live messages in across a gap.
+    pub fn newest_loaded(&self) -> bool {
+        self.newest_loaded
     }
 
     pub fn message_count(&self) -> usize {
@@ -192,6 +212,14 @@ impl HistoryWindow {
         }
         self.oldest_loaded = oldest_loaded;
         self.newest_loaded = newest_loaded;
+        // Every caller hands over one TDLib page, far below the cap, but the
+        // cap is this window's invariant rather than its callers'. A slice
+        // over it loses its oldest end, as a load of newer messages would:
+        // the present stays reachable, a target at the middle of a slice up
+        // to twice the cap stays in it, and `oldest_loaded` is cleared so
+        // paging back still works. The divider survives exactly when its
+        // first unread message does.
+        self.trim(LoadDirection::Newer);
         self.normalize();
     }
 
@@ -281,10 +309,18 @@ impl HistoryWindow {
     /// (messages almost always arrive newest-last, mirroring Unigram's
     /// `NextIndexOf`). Rows before the insertion point that are separators
     /// belong to the previous block.
+    ///
+    /// A message whose id is already in the window replaces that row rather
+    /// than standing beside it: one id, one row, or every lookup by id finds
+    /// only the first copy and the other can never be updated or removed.
     fn insert_in_order(&mut self, message: Message) {
         let mut at = self.rows.len();
         while at > 0 {
             if let Some(id) = self.rows[at - 1].message_id() {
+                if id == message.id {
+                    self.rows[at - 1] = fresh_row(message);
+                    return;
+                }
                 if id < message.id {
                     break;
                 }
@@ -324,6 +360,10 @@ impl HistoryWindow {
     }
 
     /// Replaces a provisional message id after send success/failure.
+    ///
+    /// The server's copy may already be in the window — a page fetched while
+    /// the send was finishing carries it under its new id — and then it is
+    /// that row which takes the message, so the provisional row simply goes.
     pub fn replace_message(&mut self, old_id: MessageId, message: Message) -> bool {
         let Some(at) = self.index_of(old_id) else {
             return false;
@@ -420,13 +460,19 @@ impl HistoryWindow {
             })
             .collect();
 
-        // 2. Rebuild with date separators + attach flags.
+        // 2. Rebuild with date separators + attach flags. A date separator
+        // ends a sender group, as Unigram's does (`UpdateAttach(null, prev)`
+        // when `UpdateSeparatorOnInsert` adds one): two messages a minute
+        // apart across midnight are two groups, so the first message of the
+        // new day names its sender instead of reading as a continuation of a
+        // group the separator has already interrupted.
         let mut entries: Vec<MessageEntry> = messages;
         let len = entries.len();
+        let attached =
+            |a: &Message, b: &Message| are_together(a, b) && local_day(a.date) == local_day(b.date);
         for i in 0..len {
-            let attach_prev = i > 0 && are_together(&entries[i - 1].message, &entries[i].message);
-            let attach_next =
-                i + 1 < len && are_together(&entries[i].message, &entries[i + 1].message);
+            let attach_prev = i > 0 && attached(&entries[i - 1].message, &entries[i].message);
+            let attach_next = i + 1 < len && attached(&entries[i].message, &entries[i + 1].message);
             entries[i].is_first = !attach_prev;
             entries[i].is_last = !attach_next;
         }
@@ -640,6 +686,46 @@ mod tests {
         assert!(delta.structural);
     }
 
+    /// The cap holds from the first slice on, not only once something is
+    /// loaded on top of it: the oldest end goes, and with it the claim that
+    /// the oldest message is loaded.
+    #[test]
+    fn an_initial_slice_over_the_cap_is_trimmed_at_its_oldest_end() {
+        let mut w = HistoryWindow::new();
+        let slice: Vec<Message> = (1000..1250)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        w.reset_initial(slice, 0, true, true);
+        assert_eq!(w.message_count(), MAX_WINDOW);
+        assert_eq!(w.first_message_id(), Some(1050));
+        assert_eq!(w.last_message_id(), Some(1249));
+        assert!(
+            !w.oldest_loaded(),
+            "fifty older messages are no longer shown"
+        );
+        assert!(w.newest_loaded(), "the present is still in the window");
+        assert!(matches!(w.rows()[0], Row::DateSeparator(_)));
+
+        // The divider stays with its first unread message when that is kept…
+        let slice: Vec<Message> = (1000..1250)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        w.reset_initial(slice, 1100, false, true);
+        let divider = w
+            .rows()
+            .iter()
+            .position(|r| *r == Row::UnreadDivider)
+            .expect("the divider is kept");
+        assert_eq!(w.rows()[divider + 1].message_id(), Some(1101));
+
+        // …and goes with it when that message is trimmed away.
+        let slice: Vec<Message> = (1000..1250)
+            .map(|i| msg(i, noon(3) + i, 5, false))
+            .collect();
+        w.reset_initial(slice, 1010, false, true);
+        assert!(w.rows().iter().all(|r| *r != Row::UnreadDivider));
+    }
+
     #[test]
     fn a_capped_newer_page_still_reports_what_it_appended() {
         let mut w = HistoryWindow::new();
@@ -691,6 +777,58 @@ mod tests {
         assert!(w.replace_message(server(10) + 1, confirmed));
         let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
         assert_eq!(ids, vec![server(10), server(11)]);
+    }
+
+    /// A newer page fetched while a send was finishing can bring the server's
+    /// copy in under its new id before the provisional row is renamed. The
+    /// rename must then leave one row, not two with the same id.
+    #[test]
+    fn a_rename_onto_an_id_already_shown_leaves_one_row() {
+        let mut w = HistoryWindow::new();
+        w.reset_initial(vec![msg(server(10), noon(1), 5, false)], 0, true, true);
+        let mut pending = msg(server(10) + 1, noon(1) + 5, 9, true);
+        pending.sending_state = SendingState::Pending;
+        assert!(w.push_live(pending));
+        w.append_newer(vec![msg(server(11), noon(1) + 5, 9, true)], true);
+
+        let confirmed = msg(server(11), noon(1) + 5, 9, true);
+        assert!(w.replace_message(server(10) + 1, confirmed));
+        let ids: Vec<MessageId> = w.rows().iter().filter_map(Row::message_id).collect();
+        assert_eq!(ids, vec![server(10), server(11)]);
+        assert!(w.remove_messages(&[server(11)]));
+        assert!(!w.contains(server(11)), "no second copy is left behind");
+    }
+
+    /// A date separator ends a sender group even inside the 900-second
+    /// window, so the first message of a new day names its sender.
+    #[test]
+    fn a_group_does_not_reach_across_midnight() {
+        // The first instant, to the minute, of the local day after day 1 —
+        // found rather than computed, so it holds in any time zone.
+        let mut midnight = noon(1);
+        while local_day(midnight) == local_day(noon(1)) {
+            midnight += 60;
+        }
+        let mut w = HistoryWindow::new();
+        w.reset_initial(
+            vec![
+                msg(1, midnight - 120, 5, false),
+                msg(2, midnight + 60, 5, false),
+            ],
+            0,
+            true,
+            true,
+        );
+        let rows: Vec<String> = w
+            .rows()
+            .iter()
+            .map(|r| match r {
+                Row::DateSeparator(_) => "date".to_owned(),
+                Row::UnreadDivider => "unread".to_owned(),
+                Row::Message(e) => format!("{} {} {}", e.message.id, e.is_first, e.is_last),
+            })
+            .collect();
+        assert_eq!(rows, vec!["date", "1 true true", "date", "2 true true"]);
     }
 
     /// A message still being sent sorts where TDLib sorts it — after what it
