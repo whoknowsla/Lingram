@@ -9,7 +9,11 @@ use adw::prelude::*;
 /// A page with a header bar carrying its title.
 ///
 /// The header is what gives a page a real Back button — reachable by Tab and
-/// named by libadwaita — rather than only the Escape shortcut.
+/// named by libadwaita — rather than only the Escape shortcut. libadwaita
+/// draws that button only for a page it can go back from: the shell has to
+/// be the child of an `adw::NavigationPage` pushed onto an
+/// `adw::NavigationView` above another page, which is how every caller hosts
+/// it. Anywhere else the header has a title and no Back button.
 pub fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarView {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
@@ -22,6 +26,11 @@ pub fn page_shell(content: &impl IsA<gtk::Widget>, title: &str) -> adw::ToolbarV
 /// Appends a row that is read as one sentence: the row carries the whole
 /// narration and the label inside it is decoration, or a screen reader reads
 /// the text twice.
+///
+/// The row answers Enter — it is for a list whose `row-activated` handler
+/// acts on it. A row of plain fact is built with
+/// [`append_labelled_row`]`(list, text, text, false)` instead, so it is
+/// plainly inert rather than silently doing nothing.
 pub fn append_narration_row(list: &gtk::ListBox, narration: &str) -> gtk::ListBoxRow {
     append_labelled_row(list, narration, narration, true)
 }
@@ -66,22 +75,26 @@ pub fn append_labelled_row(
 ///
 /// `role` is fixed at construction because GTK cannot change one afterwards,
 /// and it is a promise about the keyboard: a `Button` or `Link` row answers
-/// Enter, so it must be `activatable` — `row-activated` never fires on a row
-/// that is not. `None` leaves the row with a list item's own role.
+/// Enter, so it is always `activatable` — `row-activated` never fires on a
+/// row that is not. A caller that asks for one without it is a bug a debug
+/// build stops at; a release build keeps the promise the role makes rather
+/// than ship a button Enter cannot press. `None` leaves the row with a list
+/// item's own role.
 pub fn append_compact_row(
     list: &gtk::ListBox,
     text: &str,
     role: Option<gtk::AccessibleRole>,
     activatable: bool,
 ) -> gtk::ListBoxRow {
+    let answers_enter = matches!(
+        role,
+        Some(gtk::AccessibleRole::Button | gtk::AccessibleRole::Link)
+    );
     debug_assert!(
-        activatable
-            || !matches!(
-                role,
-                Some(gtk::AccessibleRole::Button | gtk::AccessibleRole::Link)
-            ),
+        activatable || !answers_enter,
         "a row that says it is a button or a link has to answer Enter"
     );
+    let activatable = activatable || answers_enter;
     let visual = gtk::Label::builder()
         .label(text)
         .halign(gtk::Align::Start)

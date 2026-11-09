@@ -189,7 +189,11 @@ impl Player {
             1.0
         };
         self.inner.volume.set(volume);
-        if let Some(pipeline) = self.inner.pipeline.borrow().clone() {
+        // Cloned out first, like every other method here: setting the
+        // property emits `notify::volume` synchronously, and nothing that
+        // runs from it may find the pipeline still borrowed.
+        let pipeline = self.inner.pipeline.borrow().clone();
+        if let Some(pipeline) = pipeline {
             pipeline.set_property("volume", volume);
         }
     }
@@ -225,7 +229,16 @@ impl Player {
             .rate_pending
             .set((rate - 1.0).abs() > f64::EPSILON);
 
-        self.watch_bus(&pipeline);
+        // A stream nothing listens to could never say it ended or failed:
+        // it would sit "playing" while Space toggled a pipeline at its end.
+        // Refused like a pipeline that will not start, so the caller's
+        // fallback runs instead.
+        if !self.watch_bus(&pipeline) {
+            let _ = pipeline.set_state(gst::State::Null);
+            self.inner.rate_pending.set(false);
+            self.report_failure(t!("voice-could-not-play"));
+            return false;
+        }
         if pipeline.set_state(gst::State::Playing).is_err() {
             tracing::warn!("voice note pipeline refused to start");
             let _ = pipeline.set_state(gst::State::Null);
@@ -256,6 +269,12 @@ impl Player {
             return self.inner.state.get();
         }
         self.set_state(state);
+        // A rate refused after preroll waits for an `AsyncDone` that may not
+        // come until the next seek; resuming is another point the pipeline
+        // can take it.
+        if state == PlayerState::Playing {
+            retry_pending_rate(&self.inner.rate_pending, || self.apply_rate());
+        }
         state
     }
 
@@ -363,9 +382,21 @@ impl Player {
     /// go of the last `Player` without calling `stop` left the watch
     /// installed and the message playing, with nothing left that could stop
     /// it. Now the player goes, and its `Drop` takes the stream with it.
-    fn watch_bus(&self, pipeline: &gst::Element) {
+    ///
+    /// False when the bus could not be watched; the caller must not play a
+    /// stream nothing would hear end.
+    ///
+    /// The end of the stream and an error both end this watch. `stop` drops
+    /// its guard from inside its own dispatch — GLib keeps a source alive
+    /// until its callback returns — and the closure says `Break` as well, so
+    /// the intent does not rest on that alone. `stop` also runs the state
+    /// listeners, and a failure listener may start another stream before
+    /// this callback returns; that stream is a new pipeline with a bus and a
+    /// watch of its own, which `Break` here does not touch.
+    fn watch_bus(&self, pipeline: &gst::Element) -> bool {
         let Some(bus) = pipeline.bus() else {
-            return;
+            tracing::warn!("voice playback pipeline has no bus to watch");
+            return false;
         };
         let weak = Rc::downgrade(&self.inner);
         let watch = bus.add_watch_local(move |_, message| {
@@ -380,6 +411,7 @@ impl Player {
                         .inner
                         .announcer
                         .announce(Class::Info, &t!("media-finished"));
+                    return glib::ControlFlow::Break;
                 }
                 gst::MessageView::Error(error) => {
                     let error = error.error();
@@ -390,6 +422,7 @@ impl Player {
                         crate::media::is_missing_decoder(&error),
                         &missing,
                     ));
+                    return glib::ControlFlow::Break;
                 }
                 gst::MessageView::Element(_) => {
                     if let Ok(missing) = gstreamer_pbutils::MissingPluginMessage::parse(message) {
@@ -411,7 +444,16 @@ impl Player {
             }
             glib::ControlFlow::Continue
         });
-        *self.inner.watch.borrow_mut() = watch.ok();
+        match watch {
+            Ok(watch) => {
+                *self.inner.watch.borrow_mut() = Some(watch);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "voice playback bus could not be watched");
+                false
+            }
+        }
     }
 
     fn report_failure(&self, message: String) {
@@ -489,9 +531,27 @@ fn build_playbin() -> Option<gst::Element> {
         // Spend a little more CPU matching adjacent speech windows than the
         // general-purpose defaults. Voice notes are short and intelligibility
         // matters more here than minimum latency.
-        scaletempo.set_property("stride", 20u32);
-        scaletempo.set_property("overlap", 0.5f64);
-        scaletempo.set_property("search", 30u32);
+        //
+        // Tuning, not function: `set_property` panics on a property this
+        // build lacks or types differently, and a panic here — on the key
+        // press that plays a message — aborts the whole client. A filter
+        // without one of them keeps its own default and still holds pitch.
+        for (name, value) in [
+            ("stride", 20u32.to_value()),
+            ("overlap", 0.5f64.to_value()),
+            ("search", 30u32.to_value()),
+        ] {
+            let settable = scaletempo.find_property(name).is_some_and(|spec| {
+                spec.flags().contains(glib::ParamFlags::WRITABLE)
+                    && !spec.flags().contains(glib::ParamFlags::CONSTRUCT_ONLY)
+                    && value.type_().is_a(spec.value_type())
+            });
+            if settable {
+                scaletempo.set_property_from_value(name, &value);
+            } else {
+                tracing::warn!(property = name, "scaletempo lacks a tuning property");
+            }
+        }
         playbin.set_property("audio-filter", &scaletempo);
     }
     if let Ok(fakesink) = gst::ElementFactory::make("fakesink").build() {
@@ -532,7 +592,7 @@ pub struct Recorder {
     pipeline: gst::Pipeline,
     path: PathBuf,
     started: std::time::Instant,
-    levels: Rc<RefCell<Vec<f64>>>,
+    levels: Rc<RefCell<Levels>>,
     /// Held for the life of the recording; see `finish` for why it is
     /// dropped before the end-of-stream is awaited.
     watch: Option<gst::bus::BusWatchGuard>,
@@ -568,13 +628,7 @@ impl Recorder {
         tg_core::private_files::create_dir_all(directory)
             .map_err(|e| t!("voice-recording-folder-failed", error = e.to_string()))?;
         sweep_old_recordings(directory);
-        let path = directory.join(format!(
-            "voice-{}.ogg",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
+        let path = recording_path(directory);
         let location = path.to_string_lossy().into_owned();
 
         // The source is built separately from the rest of the chain so the
@@ -603,20 +657,21 @@ impl Recorder {
                 t!("voice-no-recorder")
             })?;
 
-        let levels = Rc::new(RefCell::new(Vec::new()));
+        let levels = Rc::new(RefCell::new(Levels::default()));
         let watch = pipeline.bus().and_then(|bus| {
             let levels = Rc::clone(&levels);
             bus.add_watch_local(move |_, message| {
                 if let gst::MessageView::Element(element) = message.view() {
                     if let Some(structure) = element.structure() {
-                        if structure.name() == "level" {
-                            if let Some(peak) = peak_of(structure) {
-                                levels.borrow_mut().push(peak);
-                            }
-                        }
+                        levels.borrow_mut().take(structure);
                     }
                 }
                 glib::ControlFlow::Continue
+            })
+            // Not fatal: unwatched, the `level` messages wait on the bus,
+            // and `finish` reads them all on its way to the end of stream.
+            .inspect_err(|error| {
+                tracing::warn!(%error, "recording bus could not be watched");
             })
             .ok()
         });
@@ -649,23 +704,30 @@ impl Recorder {
     ///
     /// The level watch is dropped first, deliberately: a bus can be *either*
     /// watched or polled, and a watch swallows the very message this is
-    /// waiting for. With the watch gone the wait is milliseconds; the timeout
-    /// only exists so a wedged encoder cannot freeze the window.
+    /// waiting for. With the watch gone the wait is milliseconds. It runs on
+    /// the calling thread — the main loop — so the timeout is what bounds
+    /// it: a wedged encoder holds the window for at most that long, not for
+    /// good.
     ///
     /// Only an acknowledged end-of-stream is a recording. An error, or no
     /// answer within the timeout, means the Ogg stream was never closed: the
     /// file is truncated, other clients will not play it, and it is thrown
     /// away rather than sent.
+    ///
+    /// The duration sent is the audio the encoder was given, summed from the
+    /// `level` messages — including those still queued when the watch was
+    /// dropped, which the wait reads on its way — rather than the time since
+    /// `start`, which also counts the microphone's start-up and so can
+    /// disagree with the file and its waveform. The wall clock stands in only
+    /// if no level message arrived at all.
     pub fn finish(mut self) -> Result<Recording, String> {
-        let duration = self.started.elapsed().as_secs_f64();
+        let elapsed = self.started.elapsed().as_secs_f64();
         self.watch.take();
         self.pipeline.send_event(gst::event::Eos::new());
-        let ended = self.pipeline.bus().and_then(|bus| {
-            bus.timed_pop_filtered(
-                gst::ClockTime::from_seconds(2),
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
-        });
+        let ended = self
+            .pipeline
+            .bus()
+            .and_then(|bus| wait_for_end(&bus, &self.levels));
         let _ = self.pipeline.set_state(gst::State::Null);
         match ended.as_ref().map(|message| message.view()) {
             Some(gst::MessageView::Eos(_)) => {}
@@ -679,7 +741,13 @@ impl Recorder {
             }
         }
 
-        let waveform = tg_core::waveform::pack(&self.levels.borrow());
+        let (waveform, duration) = {
+            let levels = self.levels.borrow();
+            (
+                tg_core::waveform::pack(&levels.peaks),
+                levels.recorded_seconds().unwrap_or(elapsed),
+            )
+        };
         // GStreamer's `filesink` has no mode property, so the recording is
         // created with the process umask (`0644` by default) and narrowed
         // here — the first moment the file is complete and closed.
@@ -815,6 +883,95 @@ fn peak_of(structure: &gst::StructureRef) -> Option<f64> {
     Some(((loudest + 60.0) / 60.0).clamp(0.0, 1.0))
 }
 
+/// What the `level` element has reported of a recording so far.
+#[derive(Default)]
+struct Levels {
+    /// One peak per interval, for the waveform.
+    peaks: Vec<f64>,
+    /// The audio those intervals covered, in nanoseconds, from each
+    /// message's own `duration` — every interval, the silent ones included.
+    recorded: u64,
+}
+
+impl Levels {
+    /// Takes one element message; any that is not `level`'s is ignored.
+    fn take(&mut self, structure: &gst::StructureRef) {
+        if structure.name() != "level" {
+            return;
+        }
+        if let Some(peak) = peak_of(structure) {
+            self.peaks.push(peak);
+        }
+        if let Ok(duration) = structure.get::<u64>("duration") {
+            self.recorded = self.recorded.saturating_add(duration);
+        }
+    }
+
+    /// The recorded length, or `None` when no interval was reported.
+    fn recorded_seconds(&self) -> Option<f64> {
+        (self.recorded > 0).then(|| gst::ClockTime::from_nseconds(self.recorded).seconds_f64())
+    }
+}
+
+/// How long `finish` waits for the muxer to acknowledge the end of stream.
+const FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Pops `bus` until the end of stream or an error, or until
+/// [`FINISH_TIMEOUT`] has passed, handing the `level` messages met on the way
+/// to `levels`. Messages already queued are still read once the time is up,
+/// so the last of the waveform is not lost to a slow final flush.
+fn wait_for_end(bus: &gst::Bus, levels: &RefCell<Levels>) -> Option<gst::Message> {
+    let deadline = std::time::Instant::now() + FINISH_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let message = bus.timed_pop_filtered(
+            gst::ClockTime::from_nseconds(u64::try_from(left.as_nanos()).unwrap_or(u64::MAX)),
+            &[
+                gst::MessageType::Eos,
+                gst::MessageType::Error,
+                gst::MessageType::Element,
+            ],
+        )?;
+        match message.view() {
+            gst::MessageView::Element(element) => {
+                if let Some(structure) = element.structure() {
+                    levels.borrow_mut().take(structure);
+                }
+            }
+            _ => return Some(message),
+        }
+    }
+}
+
+/// Whether a cache entry is named the way [`recording_path`] names one, the
+/// older `voice-<millis>.ogg` included. The sweep removes nothing else.
+fn is_recording_name(name: &str) -> bool {
+    name.starts_with("voice-") && name.ends_with(".ogg")
+}
+
+/// A path for a new recording that no other recording has.
+///
+/// The millisecond alone is not enough: a clock set back can repeat one,
+/// and a clock before 1970 gives every recording the same zero. `filesink`
+/// would then truncate a file TDLib may still be uploading, and the first
+/// recorder's `Drop` would delete the second's. So the name also carries this
+/// process and a count, and steps past anything already there.
+fn recording_path(directory: &std::path::Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let process = std::process::id();
+    loop {
+        let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = directory.join(format!("voice-{millis}-{process}-{count}.ogg"));
+        if std::fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+    }
+}
+
 /// Where recordings are kept until TDLib has uploaded them. Deliberately the
 /// cache directory and not a temporary file: TDLib uploads from the path
 /// given to it, so the file has to outlive the send call.
@@ -825,12 +982,20 @@ pub fn recording_directory() -> PathBuf {
 /// Sent recordings cannot be deleted straight away — TDLib may still be
 /// uploading from the path — so yesterday's are cleared when the next one
 /// starts. A day is well past any upload that is still going to succeed.
+///
+/// Only this module's own files go: regular files named as recordings are.
+/// Anything else that ends up in the folder is not a recording to sweep.
 fn sweep_old_recordings(directory: &std::path::Path) {
     const KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
+        let ours = entry.file_name().to_str().is_some_and(is_recording_name)
+            && entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !ours {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|meta| meta.modified())
@@ -845,14 +1010,6 @@ fn sweep_old_recordings(directory: &std::path::Path) {
 mod tests {
     use super::*;
 
-    /// The recording chain really links, with a path that would have broken a
-    /// launch string.
-    ///
-    /// `#[ignore]`d and holding `process_globals::lock` like the other
-    /// diagnostics here: it initialises GStreamer, which is one per process.
-    /// It builds and links elements only — no device is opened and the
-    /// pipeline is never played — so it needs the plugins installed but no
-    /// microphone.
     /// A received HLS manifest played through GStreamer must not fetch the
     /// segment it names. A loopback listener stands in for the sender's host.
     #[test]
@@ -902,6 +1059,14 @@ mod tests {
         );
     }
 
+    /// The recording chain really links, with a path that would have broken a
+    /// launch string.
+    ///
+    /// `#[ignore]`d and holding `process_globals::lock` like the other
+    /// diagnostics here: it initialises GStreamer, which is one per process.
+    /// It builds and links elements only — no device is opened and the
+    /// pipeline is never played — so it needs the plugins installed but no
+    /// microphone.
     #[test]
     #[ignore = "initialises GStreamer; run deliberately"]
     fn the_recording_chain_links_with_a_path_a_launch_string_would_break() {
@@ -1032,7 +1197,7 @@ mod tests {
         pipeline
             .set_state(gst::State::Playing)
             .expect("the chain starts");
-        let mut peak = None;
+        let mut levels = Levels::default();
         while let Some(message) = bus.timed_pop_filtered(
             gst::ClockTime::from_seconds(10),
             &[
@@ -1044,7 +1209,7 @@ mod tests {
             match message.view() {
                 gst::MessageView::Element(element) => {
                     if let Some(structure) = element.structure().filter(|s| s.name() == "level") {
-                        peak = peak_of(structure);
+                        levels.take(structure);
                         break;
                     }
                 }
@@ -1053,8 +1218,42 @@ mod tests {
             }
         }
         let _ = pipeline.set_state(gst::State::Null);
-        let peak = peak.expect("a level message carries a readable peak");
+        let peak = *levels
+            .peaks
+            .first()
+            .expect("a level message carries a readable peak");
         assert!(peak > 0.0, "a test tone read as silence: {peak}");
+        // The same message says how much audio it covered, which is what the
+        // recording's duration is summed from.
+        let seconds = levels
+            .recorded_seconds()
+            .expect("a level message carries its duration");
+        assert!(
+            seconds > 0.0 && seconds <= 0.1,
+            "one 50 ms interval read as {seconds} s"
+        );
+    }
+
+    #[test]
+    fn a_recording_path_is_new_and_only_recordings_are_swept() {
+        let directory =
+            std::env::temp_dir().join(format!("lingram-voice-names-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        let first = recording_path(&directory);
+        std::fs::write(&first, b"x").expect("first recording");
+        let second = recording_path(&directory);
+        let _ = std::fs::remove_dir_all(&directory);
+
+        assert_ne!(first, second, "two recordings share a file");
+        for path in [&first, &second] {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap();
+            assert!(is_recording_name(name), "{name} would never be swept");
+        }
+        // The older name, from before the process and count were added.
+        assert!(is_recording_name("voice-1730000000000.ogg"));
+        assert!(!is_recording_name("upload.part"));
+        assert!(!is_recording_name("voice-notes.txt"));
+        assert!(!is_recording_name("other.ogg"));
     }
 
     #[test]

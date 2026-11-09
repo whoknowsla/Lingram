@@ -84,7 +84,12 @@ struct Controller {
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     on_open: RefCell<Option<TopicHandler>>,
     on_close: RefCell<Option<CloseHandler>>,
-    dialog_open: Cell<bool>,
+    /// How many of this surface's own dialogs are up — the editor, the
+    /// delete question — so Escape is theirs until the last one goes.
+    dialogs_open: Cell<u32>,
+    /// The search entry's `search-changed` handler, blocked while `open`
+    /// empties the entry itself.
+    search_handler: RefCell<Option<glib::SignalHandlerId>>,
     /// Where the keyboard goes once the page in flight is drawn. `None`
     /// leaves focus alone — a search typed into the entry must not be pulled
     /// into the list after every keystroke's results.
@@ -204,7 +209,8 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
         events_task: RefCell::new(None),
         on_open: RefCell::new(None),
         on_close: RefCell::new(None),
-        dialog_open: Cell::new(false),
+        dialogs_open: Cell::new(0),
+        search_handler: RefCell::new(None),
         resume: RefCell::new(None),
     });
 
@@ -242,7 +248,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
             Controller::activate(&controller, index);
         }
     });
-    search.connect_search_changed({
+    let search_handler = search.connect_search_changed({
         let controller = Rc::downgrade(&controller);
         move |_| {
             if let Some(controller) = controller.upgrade() {
@@ -250,6 +256,7 @@ pub fn build(session: &Arc<Session>, announcer: &Announcer, window: &gtk::Window
             }
         }
     });
+    *controller.search_handler.borrow_mut() = Some(search_handler);
     new_button.connect_clicked({
         let controller = Rc::downgrade(&controller);
         move |_| {
@@ -284,7 +291,7 @@ impl Controller {
             focus::focus_list(&controller.list);
             return;
         }
-        controller.search.set_text("");
+        Self::clear_search_quietly(controller);
         let title = controller
             .session
             .store
@@ -299,8 +306,28 @@ impl Controller {
         // otherwise never appear.
         Self::subscribe(controller, chat_id);
         Self::update_new_button(controller);
-        Self::reload(controller);
+        // Where focus goes is settled before the load is asked for: set
+        // after, it would hold only because the answer cannot arrive before
+        // this returns, and `reload` would first record a place in the forum
+        // being left.
         *controller.resume.borrow_mut() = Some(Resume::First);
+        Self::reload(controller);
+    }
+
+    /// Empties the search entry without its `search-changed` reload. An
+    /// entry that becomes empty emits that at once rather than after its
+    /// typing delay, and `open` reloads straight afterwards anyway: the
+    /// first request would only be thrown away by the second.
+    fn clear_search_quietly(controller: &Rc<Controller>) {
+        let handler = controller.search_handler.borrow();
+        match handler.as_ref() {
+            Some(handler) => {
+                controller.search.block_signal(handler);
+                controller.search.set_text("");
+                controller.search.unblock_signal(handler);
+            }
+            None => controller.search.set_text(""),
+        }
     }
 
     fn close(controller: &Rc<Controller>) {
@@ -308,6 +335,16 @@ impl Controller {
             task.abort();
         }
         controller.chat_id.set(0);
+        // A load still in the air is stale from here, and nothing it was
+        // carrying — a place to return focus to, a load queued behind it —
+        // outlives the surface: the next `open` starts from nothing.
+        // `loading` stays: the request in the air clears it when it lands.
+        controller.generation.set(controller.generation.get() + 1);
+        controller.pending.set(false);
+        controller.resume.replace(None);
+        controller.offset.set(ForumTopicOffset::default());
+        controller.exhausted.set(false);
+        controller.total.set(0);
         controller.rows.borrow_mut().clear();
         controller.more_row.replace(None);
         while let Some(row) = controller.list.first_child() {
@@ -444,16 +481,22 @@ impl Controller {
         // The rows are about to go. If the reader is on one, keep their place
         // by topic, not by position; if they are elsewhere — typing a search,
         // or in a topic's conversation — this reload is not theirs to follow.
-        if controller.resume.borrow().is_none() {
-            let focused = Self::focus_in_list(controller)
-                .then(|| Self::focused(controller))
+        //
+        // Whoever asked for this reload may already have said where focus
+        // goes — an opening (the top) or a save (the saved topic) — and that
+        // stands. A "Load more" still in the air does not: its row goes with
+        // every other, and the reader may have left the list since pressing
+        // it. Kept, its index would pull focus onto whatever row of the fresh
+        // list has that number, or into the list mid-search.
+        let decided = matches!(
+            *controller.resume.borrow(),
+            Some(Resume::First | Resume::Topic { .. })
+        );
+        if !decided {
+            let place = Self::focus_in_list(controller)
+                .then(|| Self::focused_place(controller))
                 .flatten();
-            if let Some((row, topic)) = focused {
-                *controller.resume.borrow_mut() = Some(Resume::Topic {
-                    id: topic.info.id,
-                    index: row.index().max(0) as usize,
-                });
-            }
+            controller.resume.replace(place);
         }
         controller.offset.set(ForumTopicOffset::default());
         controller.exhausted.set(false);
@@ -533,6 +576,9 @@ impl Controller {
                 controller.list.remove(&row);
                 controller.rows.borrow_mut().pop();
             }
+            // Counted before the filter below: the end of the list is what the
+            // server says, not what is left to draw.
+            let returned = page.topics.len();
             // A hidden General topic stays for someone who can manage topics:
             // its row carries the only Unhide there is.
             let manages = controller.manages_topics();
@@ -547,14 +593,7 @@ impl Controller {
                 controller.rows.borrow_mut().push(Some(topic.clone()));
             }
             controller.total.set(page.total_count);
-            // TDLib pages this by a three-part cursor and signals the end by
-            // returning nothing, not by a flag.
-            let capped = controller.rows.borrow().len() >= MAX_ROWS;
-            if topics.is_empty() {
-                controller.exhausted.set(true);
-            } else if capped {
-                // Bounded like the other paged lists here, so the GTK and
-                // AT-SPI trees stay a size a screen reader can cross.
+            if !more_to_load(returned, controller.rows.borrow().len()) {
                 controller.exhausted.set(true);
             } else {
                 controller.offset.set(ForumTopicOffset {
@@ -658,6 +697,26 @@ impl Controller {
                 Self::load(controller);
             }
         }
+    }
+
+    /// Where the reader is in the list, as a reload should return them: by
+    /// topic on a topic's row, by position on "Load more" — whose row the
+    /// reload draws again at the end of the first page.
+    fn focused_place(controller: &Rc<Controller>) -> Option<Resume> {
+        let row = controller
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .or_else(|| controller.list.selected_row())?;
+        let index = row.index().max(0) as usize;
+        let topic = controller.rows.borrow().get(index).cloned().flatten();
+        Some(match topic {
+            Some(topic) => Resume::Topic {
+                id: topic.info.id,
+                index,
+            },
+            None => Resume::At(index),
+        })
     }
 
     fn focused(controller: &Rc<Controller>) -> Option<(gtk::ListBoxRow, ForumTopic)> {
@@ -834,9 +893,13 @@ impl Controller {
         let chat_id = controller.chat_id.get();
         let controller = Rc::clone(controller);
         glib::spawn_future_local(async move {
-            controller.dialog_open.set(true);
+            controller
+                .dialogs_open
+                .set(controller.dialogs_open.get() + 1);
             let answer = dialog.choose_future(Some(&controller.window)).await;
-            controller.dialog_open.set(false);
+            controller
+                .dialogs_open
+                .set(controller.dialogs_open.get().saturating_sub(1));
             if answer != "delete" {
                 return;
             }
@@ -1098,11 +1161,17 @@ impl Controller {
             }
         });
 
-        controller.dialog_open.set(true);
+        // Counted down on `destroy`, not `close-request`: a window can go
+        // without asking to close (its parent destroyed, `destroy()` called),
+        // and Escape must not stay dead behind it.
+        controller
+            .dialogs_open
+            .set(controller.dialogs_open.get() + 1);
         let closing = Rc::clone(controller);
-        window.connect_close_request(move |_| {
-            closing.dialog_open.set(false);
-            glib::Propagation::Proceed
+        window.connect_destroy(move |_| {
+            closing
+                .dialogs_open
+                .set(closing.dialogs_open.get().saturating_sub(1));
         });
         crate::focus::wire_escape(&window);
         window.present();
@@ -1128,7 +1197,7 @@ fn wire_keys(controller: &Rc<Controller>) {
                 Controller::open_menu(&controller, None);
                 return glib::Propagation::Stop;
             }
-            if key == gtk::gdk::Key::Escape && !controller.dialog_open.get() {
+            if key == gtk::gdk::Key::Escape && controller.dialogs_open.get() == 0 {
                 let handler = controller.on_close.borrow().clone();
                 if let Some(handler) = handler {
                     handler();
@@ -1148,14 +1217,30 @@ fn wire_keys(controller: &Rc<Controller>) {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
-            if let Some(row) = controller.list.row_at_y(y as i32) {
-                row.grab_focus();
-                controller.list.select_row(Some(&row));
-            }
+            // A click below the last row is on no topic. Opening the menu
+            // anyway would offer the focused or selected topic's actions at
+            // a place that is not that topic.
+            let Some(row) = controller.list.row_at_y(y as i32) else {
+                return;
+            };
+            row.grab_focus();
+            controller.list.select_row(Some(&row));
             Controller::open_menu(&controller, Some((x, y)));
         }
     });
     controller.list.add_controller(click);
+}
+
+/// Whether a page that just landed leaves more to load after it.
+///
+/// TDLib pages topics by a three-part cursor and signals the end by
+/// returning nothing, not by a flag — so `returned` is what the server sent,
+/// before any filtering. A page whose only topic was a hidden General is not
+/// the last one, though it adds no row. The list is also bounded like the
+/// other paged lists here, so the GTK and AT-SPI trees stay a size a screen
+/// reader can cross.
+fn more_to_load(returned: usize, rows: usize) -> bool {
+    returned > 0 && rows < MAX_ROWS
 }
 
 fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
@@ -1192,6 +1277,17 @@ mod tests {
             code,
             message: message.to_owned(),
         }
+    }
+
+    #[test]
+    fn only_an_empty_answer_or_the_row_cap_ends_the_list() {
+        // The server's empty page is the end.
+        assert!(!more_to_load(0, 12));
+        // A page the filter emptied — only the hidden General topic — is not.
+        assert!(more_to_load(1, 40));
+        assert!(more_to_load(PAGE as usize, 40));
+        // The row cap ends it whatever the server has left.
+        assert!(!more_to_load(PAGE as usize, MAX_ROWS));
     }
 
     #[test]

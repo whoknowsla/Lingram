@@ -107,7 +107,8 @@ const LIGHT: &str = "
 @define-color lg_field_border alpha(@window_fg_color, 0.18);
 @define-color lg_tick_seen @accent_color;
 @define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.70);
-@define-color lg_reaction_badge #d93f45;
+@define-color lg_reaction_badge #d8383e;
+@define-color lg_reaction_fg white;
 @define-color lg_online #22a85a;
 @define-color lg_online_ring @window_bg_color;
 ";
@@ -129,7 +130,8 @@ const DARK: &str = "
 @define-color lg_field_border alpha(@window_fg_color, 0.20);
 @define-color lg_tick_seen #9fd8ff;
 @define-color lg_muted_badge mix(@view_bg_color, @view_fg_color, 0.55);
-@define-color lg_reaction_badge #e5484d;
+@define-color lg_reaction_badge #e1292f;
+@define-color lg_reaction_fg white;
 @define-color lg_online #3ccf7a;
 @define-color lg_online_ring @window_bg_color;
 ";
@@ -147,7 +149,9 @@ const DARK_NAMES: [&str; 7] = [
 /// The avatars keep Telegram's peer colours, so a person is the colour they
 /// are on every other client; those gradients are light, and Telegram's white
 /// initials on them fall well short of legible. High contrast trades the
-/// match for black, which every gradient carries at 4.5:1 or better.
+/// match for black, which every gradient carries at 4.5:1 or better. The
+/// settings tiles' white icons reach a graphic's 3:1 and no more, so they
+/// turn black here too, which every tile carries at 4.5:1 or better.
 const HIGH_CONTRAST: &str = "
 @define-color lg_hairline alpha(@window_fg_color, 0.55);
 @define-color lg_bubble_border alpha(@window_fg_color, 0.60);
@@ -157,6 +161,7 @@ const HIGH_CONTRAST: &str = "
 .chat-time, .chat-preview, .chat-state-icon, .chat-subtitle, .meta, .delivery,
 .category-subtitle, .brand-subtitle, .content-icon { opacity: 1; }
 .lg-avatar > avatar { color: black; }
+.icon-tile { color: black; }
 ";
 
 /// The first icon of `candidates` the current icon theme has.
@@ -211,29 +216,36 @@ impl Tooltip {
     }
 }
 
-/// Shows an icon on a button in place of its words, when the theme has one.
+/// Shows an icon on a button in place of its words, when the theme has one,
+/// and says whether it did.
 ///
 /// The button's accessible name must already be set as an explicit Label
 /// property: the name GTK would otherwise compute from the child is gone
 /// once the child is a picture. Without an icon the words stay, as a
 /// decorative label, so the button never ends up blank.
-pub fn set_button_icon(button: &gtk::Button, candidates: &[&'static str], words: &str) {
+pub fn set_button_icon(button: &gtk::Button, candidates: &[&'static str], words: &str) -> bool {
     match decorative_icon(candidates, 18) {
-        Some(image) => button.set_child(Some(&image)),
-        None => button.set_child(Some(
-            &gtk::Label::builder()
-                .label(words)
-                .accessible_role(gtk::AccessibleRole::Presentation)
-                .build(),
-        )),
+        Some(image) => {
+            button.set_child(Some(&image));
+            true
+        }
+        None => {
+            button.set_child(Some(
+                &gtk::Label::builder()
+                    .label(words)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .build(),
+            ));
+            false
+        }
     }
 }
 
 /// [`set_button_icon`] plus a round shape and a paint-only tooltip with the
-/// same words.
+/// same words. Only a button that really shows the icon is made round: the
+/// shape follows the child that was set, not a second look at the theme.
 pub fn icon_button(button: &gtk::Button, candidates: &[&'static str], words: &str) -> Tooltip {
-    set_button_icon(button, candidates, words);
-    if icon_name(candidates).is_some() {
+    if set_button_icon(button, candidates, words) {
         button.add_css_class("circular");
     }
     Tooltip::attach(button, words)
@@ -268,12 +280,16 @@ pub fn set_avatar(avatar: &adw::Avatar, text: &str, color: usize) {
 ///
 /// Without either icon in the theme it shows the initials of "Saved
 /// Messages" itself. Whatever text the avatar was built or last pointed with
-/// — the user's own name, on the profile page — must not show through.
+/// — the user's own name, on the profile page — must not show through, so
+/// the text is replaced on both paths: hidden behind the icon, a stale name
+/// would still be the avatar's text, ready for anything that turned its
+/// initials back on.
 pub fn set_saved_avatar(avatar: &adw::Avatar) {
     for class in PEER_CLASSES {
         avatar.remove_css_class(class);
     }
     avatar.add_css_class("saved");
+    avatar.set_text(Some(&t!("content-saved-messages")));
     match icon_name(&["user-bookmarks-symbolic", "starred-symbolic"]) {
         Some(icon) => {
             avatar.set_show_initials(false);
@@ -281,7 +297,6 @@ pub fn set_saved_avatar(avatar: &adw::Avatar) {
         }
         None => {
             avatar.set_icon_name(None);
-            avatar.set_text(Some(&t!("content-saved-messages")));
             avatar.set_show_initials(true);
         }
     }
@@ -324,7 +339,8 @@ pub fn brand_mark(size: i32) -> gtk::DrawingArea {
         let s = f64::from(width.min(height));
         let ox = (f64::from(width) - s) / 2.0;
         let oy = (f64::from(height) - s) / 2.0;
-        let at = |x: f64, y: f64| (ox + x * s, oy + y * s);
+        let x_at = |x: f64| ox + x * s;
+        let at = |x: f64, y: f64| (x_at(x), oy + y * s);
 
         let gradient = gtk::cairo::LinearGradient::new(ox, oy, ox + s, oy + s);
         gradient.add_color_stop_rgb(0.0, 0.239, 0.616, 0.961);
@@ -341,12 +357,12 @@ pub fn brand_mark(size: i32) -> gtk::DrawingArea {
         cr.new_sub_path();
         cr.arc(x1 - r, y0 + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
         cr.arc(x1 - r, y1 - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-        let (tail_start, _) = at(0.44, 0.0);
-        cr.line_to(tail_start, y1);
+        // The tail leaves the bubble's bottom edge, dips to its point and
+        // comes back up to the same edge.
+        cr.line_to(x_at(0.44), y1);
         let (tx, ty) = at(0.27, 0.80);
         cr.line_to(tx, ty);
-        let (tail_end, _) = at(0.32, 0.0);
-        cr.line_to(tail_end, y1);
+        cr.line_to(x_at(0.32), y1);
         cr.arc(
             x0 + r,
             y1 - r,
@@ -429,10 +445,29 @@ mod tests {
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
+    /// Only the `#rrggbb` form is read. Anything else — `#abc`, a stop with a
+    /// position, `rgb()`, a named colour — is refused by name: read as hex
+    /// regardless, `#abc` would become `#000abc` and pass or fail an
+    /// assertion about a colour nobody wrote.
     fn luminance(hex: &str) -> f64 {
-        let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+        let digits = hex
+            .strip_prefix('#')
+            .filter(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| panic!("{hex:?} is not a #rrggbb colour"));
+        let v = u32::from_str_radix(digits, 16).expect("six hex digits were checked");
         let channel = |shift: u32| f64::from((v >> shift) as u8) / 255.0;
         luminance_rgb([channel(16), channel(8), channel(0)])
+    }
+
+    /// The value a palette gives `name`, as written.
+    fn defined<'a>(palette: &'a str, name: &str) -> &'a str {
+        let key = format!("@define-color {name} ");
+        let start = palette
+            .find(&key)
+            .unwrap_or_else(|| panic!("{name} is not defined"))
+            + key.len();
+        let end = start + palette[start..].find(';').expect("declaration end");
+        palette[start..end].trim()
     }
 
     fn contrast(a: f64, b: f64) -> f64 {
@@ -517,5 +552,43 @@ mod tests {
         // Seven peer colours, two stops each; Saved Messages is on its own
         // lines and not counted here.
         assert_eq!(checked, 2 * PEER_CLASSES.len());
+    }
+
+    /// The reaction badge is small bold text on a red, so its glyph needs
+    /// text contrast in both modes.
+    #[test]
+    fn the_reaction_badge_glyph_meets_text_contrast() {
+        for (mode, palette) in [("light", LIGHT), ("dark", DARK)] {
+            assert_eq!(defined(palette, "lg_reaction_fg"), "white", "{mode}");
+            let badge = defined(palette, "lg_reaction_badge");
+            let ratio = contrast(luminance(badge), luminance("#ffffff"));
+            assert!(
+                ratio >= 4.5,
+                "{mode} reaction badge {badge} is {ratio:.2}:1"
+            );
+        }
+    }
+
+    /// A settings tile carries a white symbolic icon — a graphic, so 3:1 —
+    /// and high contrast turns it black, which must then reach 4.5:1.
+    #[test]
+    fn settings_tile_icons_stay_visible_on_every_tile() {
+        assert!(HIGH_CONTRAST.contains(".icon-tile { color: black; }"));
+        let mut checked = 0;
+        for line in STYLESHEET
+            .lines()
+            .filter(|line| line.starts_with(".icon-tile.peer-"))
+        {
+            let start =
+                line.find("background-color:").expect("tile colour") + "background-color:".len();
+            let end = start + line[start..].find(';').expect("declaration end");
+            let tile = line[start..end].trim();
+            let white = contrast(luminance(tile), luminance("#ffffff"));
+            assert!(white >= 3.0, "white on {tile} is {white:.2}:1");
+            let black = contrast(luminance(tile), luminance("#000000"));
+            assert!(black >= 4.5, "black on {tile} is {black:.2}:1");
+            checked += 1;
+        }
+        assert_eq!(checked, PEER_CLASSES.len());
     }
 }

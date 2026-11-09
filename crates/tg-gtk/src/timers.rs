@@ -28,7 +28,11 @@ pub fn debounce<T: 'static>(
     delay: Duration,
     run: impl FnOnce(&Rc<T>) + 'static,
 ) {
-    if let Some(pending) = timer(owner).borrow_mut().take() {
+    // Taken into a local first, so the field is not borrowed while the
+    // source goes: removing it drops the closure it held and everything that
+    // captured, and none of that may find the field still borrowed.
+    let pending = timer(owner).borrow_mut().take();
+    if let Some(pending) = pending {
         pending.remove();
     }
     let weak = Rc::downgrade(owner);

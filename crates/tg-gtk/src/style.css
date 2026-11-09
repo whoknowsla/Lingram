@@ -136,7 +136,7 @@ list.chat-list > row:selected .chat-state-icon {
 
 .badge.reaction {
   background-color: @lg_reaction_badge;
-  color: white;
+  color: @lg_reaction_fg;
 }
 
 list.chat-list > row:selected .badge,
@@ -214,8 +214,11 @@ button.avatar-button {
   border-left: 3px solid @accent_color;
 }
 
-/* The history sits on a quiet tinted wall, as a messaging app's does. */
-.history-view {
+/* The history sits on a quiet tinted wall, as a messaging app's does, and
+ * the sign-in screen and a call sit on the same one. */
+.history-view,
+.auth,
+.call {
   background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
 }
 
@@ -239,8 +242,19 @@ list.history > row.selecting:hover {
 }
 
 /* A focused message gets a ring around its bubble as well as the row's own
- * focus ring, so the eye lands on the message rather than the row edge. */
+ * focus ring, so the eye lands on the message rather than the row edge.
+ * `box-shadow` is one property, so the bubble's elevation is repeated here
+ * or focusing a message would flatten it. The ring is drawn outside the
+ * bubble, over the wall, in libadwaita's standalone accent — the one made to
+ * stand on the window's background in each mode. */
 list.history > row:focus-visible .bubble {
+  box-shadow:
+    0 0 0 2px @accent_color,
+    0 1px 1.5px @lg_bubble_shadow;
+}
+
+/* A service message is a flat pill, focused or not. */
+list.history > row:focus-visible .bubble.service {
   box-shadow: 0 0 0 2px @accent_color;
 }
 
@@ -418,10 +432,6 @@ frame.composer-field textview > text {
 
 /* -------------------------------------------------------------- Sign-in */
 
-.auth {
-  background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
-}
-
 .brand-title {
   font-weight: 800;
   font-size: 1.8em;
@@ -438,7 +448,9 @@ frame.composer-field textview > text {
   padding: 24px 28px;
   border: 1px solid @lg_bubble_border;
   box-shadow: 0 1px 3px @lg_bubble_shadow, 0 8px 24px @lg_card_glow;
-  min-width: 340px;
+  /* In em, like everything else that holds text: the card grows with the
+   * desktop's text size instead of pinning a pixel width under it. */
+  min-width: 23em;
 }
 
 .auth-card entry {
@@ -452,20 +464,25 @@ frame.composer-field textview > text {
 }
 
 /* The secondary choices on a sign-in page read as links, not as a column
- * of equal buttons; they stay buttons, with the same names and keys. */
-.auth-card > button:not(.suggested-action),
-.auth-secondary {
+ * of equal buttons; they stay buttons, with the same names and keys.
+ * Matched by place on purpose: every button a page appends to its card
+ * that is not the page's one primary action is a secondary choice, so a new
+ * one is styled without anyone remembering a class (auth.rs appends them
+ * all directly to the card). */
+.auth-card > button:not(.suggested-action) {
   background: none;
   color: @accent_color;
 }
 
-.auth-card > button:not(.suggested-action):hover,
-.auth-secondary:hover {
+.auth-card > button:not(.suggested-action):hover {
   background-color: alpha(@accent_color, 0.1);
 }
 
 /* ------------------------------------------------------------- Settings */
 
+/* A white symbolic icon on each tile, at 3:1 or better against it (a
+ * graphic's threshold); high contrast turns it black, at 4.5:1 or better.
+ * style.rs tests both against these exact colours. */
 .icon-tile {
   min-width: 32px;
   min-height: 32px;
@@ -474,10 +491,10 @@ frame.composer-field textview > text {
 }
 
 .icon-tile.peer-0 { background-color: #ff5c5c; }
-.icon-tile.peer-1 { background-color: #f5a623; }
+.icon-tile.peer-1 { background-color: #ca8109; }
 .icon-tile.peer-2 { background-color: #a66ef0; }
-.icon-tile.peer-3 { background-color: #3fbf5f; }
-.icon-tile.peer-4 { background-color: #1fb5c4; }
+.icon-tile.peer-3 { background-color: #37a653; }
+.icon-tile.peer-4 { background-color: #1ca1ae; }
 .icon-tile.peer-5 { background-color: #2f8ff0; }
 .icon-tile.peer-6 { background-color: #f0619a; }
 
@@ -512,10 +529,6 @@ list.card-list > row {
 }
 
 /* ------------------------------------------------------------------ Calls */
-
-.call {
-  background-image: linear-gradient(170deg, @lg_wall_top, @lg_wall_bottom);
-}
 
 .call-actions > button {
   border-radius: 9999px;

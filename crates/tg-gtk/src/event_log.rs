@@ -616,7 +616,10 @@ fn append_event(
     // through it, and "when" is the second thing every line needs.
     let when = tg_summary::relative_time(event.date, now_unix());
     let narration = format!("{sentence}, {when}");
-    append_row(&controller.list, &narration);
+    // A line of the log is a fact: Enter does nothing on it (its one
+    // action, where it has one, is in its menu), so the row is inert rather
+    // than an activatable row with nothing behind it.
+    crate::widgets::append_labelled_row(&controller.list, &narration, &narration, false);
 
     let anti_spam_message = match &event.action {
         ChatEventAction::MessageDeleted {
