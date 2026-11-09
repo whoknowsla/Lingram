@@ -108,14 +108,26 @@ impl AccountManager {
         let closes: Vec<_> = self
             .sessions
             .borrow()
-            .values()
-            .map(|session| session.close())
+            .iter()
+            .map(|(id, session)| (*id, session.close()))
             .collect();
-        tg_core::runtime().block_on(async move {
-            for close in closes {
-                close.await;
+        // Every close is already running; waiting on them in turn costs no
+        // more than the slowest. A client that did not confirm may not have
+        // finished with its database, so it is logged per account and
+        // recorded, as every other unconfirmed close is.
+        let unconfirmed = tg_core::runtime().block_on(async move {
+            let mut unconfirmed = Vec::new();
+            for (id, close) in closes {
+                if !close.await {
+                    unconfirmed.push(id);
+                }
             }
+            unconfirmed
         });
+        for id in unconfirmed {
+            tracing::warn!(account = id, "TDLib did not confirm it closed at shutdown");
+            self.unconfirmed.borrow_mut().insert(id);
+        }
         self.sessions.borrow_mut().clear();
         self.closing.borrow_mut().clear();
     }
@@ -234,8 +246,14 @@ impl AccountManager {
     /// 3. Only then tell the shell, which is holding a live surface built on
     ///    the session just closed.
     pub async fn remove(self: Rc<Self>, id: u32) -> Option<u32> {
-        match self.removal(id).await {
+        match Rc::clone(&self).removal(id).await {
             Removal::Removed(active) => Some(active),
+            // Kept as the only slot, and nobody else will give it a client:
+            // this removal took its old one.
+            Removal::BecameLast => {
+                self.start_fresh_client(id);
+                None
+            }
             Removal::LastAccount | Removal::Busy | Removal::Kept => None,
         }
     }
@@ -257,7 +275,7 @@ impl AccountManager {
                 account = id,
                 "TDLib did not confirm it closed; keeping the account and its database"
             );
-            None
+            Removal::Kept
         } else {
             let directory = self.registry.borrow().directory_for(id);
             let removed = self.registry.borrow_mut().remove(id);
@@ -267,26 +285,52 @@ impl AccountManager {
                         account = id, error = %e,
                         "could not retire the account database; keeping the account"
                     );
-                    None
+                    Removal::Kept
                 }
-                Ok(None) => None,
+                // The registry keeps the last account. Nothing else forgets
+                // a claimed one, so this is the other way to get here:
+                // another account's removal finished while this client was
+                // closing, and left this one the only account.
+                Ok(None) => {
+                    debug_assert!(
+                        self.registry.borrow().get(id).is_some(),
+                        "a claimed account was forgotten by someone else"
+                    );
+                    tracing::info!(
+                        account = id,
+                        "another account was removed meanwhile; this one is now the last and keeps its slot"
+                    );
+                    Removal::BecameLast
+                }
                 Ok(Some(active)) => {
                     // The database is gone, so its key protects nothing.
                     tg_core::keystore::forget(&directory).await;
-                    Some(active)
+                    Removal::Removed(active)
                 }
             }
         };
         self.closing.borrow_mut().remove(&id);
-        let Some(active) = outcome else {
-            return Removal::Kept;
-        };
-        // The shell still has this account's chat list, conversation and
-        // composer parented and visible, built on the `Arc<Session>` that was
-        // just closed, over a database that no longer exists.
-        self.notify_account_removed(id);
-        self.notify_list();
-        Removal::Removed(active)
+        match outcome {
+            Removal::Removed(_) => {
+                // The shell still has this account's chat list, conversation
+                // and composer parented and visible, built on the
+                // `Arc<Session>` that was just closed, over a database that
+                // no longer exists.
+                self.notify_account_removed(id);
+                self.notify_list();
+            }
+            // The account stays, and its client is the one just closed and
+            // taken out of the map: without a new one the shell goes on
+            // showing a surface built on a dead session, and its
+            // notifications stop for good. Over the old folder, as
+            // `set_aside_database` does — and when that client never
+            // confirmed it closed, TDLib refuses the shared database and the
+            // database page says so, with Try again.
+            Removal::Kept => self.start_fresh_client(id),
+            // Left to the caller, who knows what the last slot keeps.
+            Removal::BecameLast | Removal::LastAccount | Removal::Busy => {}
+        }
+        outcome
     }
 
     /// Claims a slot for letting go of its client. False when another removal
@@ -328,28 +372,28 @@ impl AccountManager {
     /// TDLib locks the binlog per process and makes the new one wait for the
     /// lock, then refuse the database (`Binlog::open`), which the database
     /// page shows with Try again.
-    pub async fn set_aside_database(self: Rc<Self>, id: u32) -> Result<PathBuf, String> {
+    pub async fn set_aside_database(self: Rc<Self>, id: u32) -> Result<PathBuf, SetAsideError> {
         if self.registry.borrow().get(id).is_none() {
-            return Err(tg_i18n::t!("accounts-gone"));
+            return Err(SetAsideError::Gone);
         }
         if !self.claim(id) {
             // Another removal is closing this client and will rebuild the
             // surface itself; nothing was touched here.
-            return Err(tg_i18n::t!("accounts-not-closed"));
+            return Err(SetAsideError::Busy);
         }
         let closed = self.close_client(id).await;
         let outcome = if closed {
             let kept = self.registry.borrow().set_aside_directory(id);
             kept.map_err(|error| {
                 tracing::warn!(account = id, %error, "could not set the account database aside");
-                error.to_string()
+                SetAsideError::Moving(error)
             })
         } else {
             tracing::warn!(
                 account = id,
                 "TDLib did not confirm it closed; the database stays where it is"
             );
-            Err(tg_i18n::t!("accounts-not-closed"))
+            Err(SetAsideError::NotClosed)
         };
         self.closing.borrow_mut().remove(&id);
         if outcome.is_ok() {
@@ -577,12 +621,17 @@ impl AccountManager {
                 // Already gone, or being let go of by whoever holds the slot
                 // and will say how that went.
                 Removal::Removed(_) | Removal::Busy => {}
+                // `removal` has given the slot a client again.
                 Removal::Kept => {
                     if let Some(record) = record {
                         manager.notify_files_kept(record);
                     }
                 }
-                Removal::LastAccount => manager.empty_last_slot(id, record).await,
+                // Became the last while its client was closing: emptied like
+                // any last slot, which also gives it its new client.
+                Removal::LastAccount | Removal::BecameLast => {
+                    manager.empty_last_slot(id, record).await
+                }
             }
         });
     }
@@ -595,6 +644,16 @@ impl AccountManager {
     /// slot inherits.
     async fn empty_last_slot(self: Rc<Self>, id: u32, record: Option<AccountRecord>) {
         if !self.claim(id) {
+            // Whoever holds the slot is closing its client and gives it a new
+            // one, and decides what happens to its files. The name and number
+            // are another matter: they belong to the user who has just signed
+            // out, and the menu must not go on naming them meanwhile.
+            tracing::warn!(
+                account = id,
+                "the signed-out account is already being let go of; its files are left to that"
+            );
+            self.registry.borrow_mut().clear_identity(id);
+            self.notify_list();
             return;
         }
         self.registry.borrow_mut().clear_identity(id);
@@ -630,6 +689,32 @@ impl AccountManager {
     }
 }
 
+/// Why [`AccountManager::set_aside_database`] moved nothing.
+#[derive(Debug)]
+pub enum SetAsideError {
+    /// The account is no longer registered.
+    Gone,
+    /// Another removal or set-aside holds the slot and is closing its client.
+    Busy,
+    /// TDLib did not confirm the client closed, so its folder was not touched.
+    NotClosed,
+    /// The folder could not be renamed.
+    Moving(std::io::Error),
+}
+
+impl SetAsideError {
+    /// The reason, worded to complete "The database could not be set aside:
+    /// …" (`tg_summary::database_set_aside_failed`).
+    pub fn reason(&self) -> String {
+        match self {
+            SetAsideError::Gone => tg_i18n::t!("accounts-gone"),
+            SetAsideError::Busy => tg_i18n::t!("accounts-busy"),
+            SetAsideError::NotClosed => tg_i18n::t!("accounts-not-closed"),
+            SetAsideError::Moving(error) => error.to_string(),
+        }
+    }
+}
+
 /// How a [`AccountManager::remove`] ended.
 enum Removal {
     /// Forgotten, with this account active now.
@@ -639,8 +724,14 @@ enum Removal {
     /// Another removal of the same account is already under way.
     Busy,
     /// Its client did not confirm it closed or its database could not be
-    /// retired, so the account and its files are kept.
+    /// retired, so the account and its files are kept — and the slot has a
+    /// new client, the old one having been closed.
     Kept,
+    /// Another account's removal finished while this one's client was
+    /// closing, which left this the only account. Nothing but the client was
+    /// touched: it is closed and out of the map, and what the last slot gets
+    /// next is the caller's to decide.
+    BecameLast,
 }
 
 impl std::fmt::Debug for AccountManager {

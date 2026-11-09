@@ -218,11 +218,15 @@ impl Announcer {
     /// closes and then announces its outcome must be heard from the window
     /// the user is returned to.
     fn target(&self) -> gtk::Widget {
-        let mut roots = self.roots.borrow_mut();
-        roots.retain(|root| root.upgrade().is_some());
-        roots
-            .iter()
-            .filter_map(glib::WeakRef::upgrade)
+        // The list is borrowed for the cleanup only: a root's destroy handler
+        // (`add_root`) edits the same list, so no window is asked anything
+        // while the borrow is held.
+        let live: Vec<gtk::Widget> = {
+            let mut roots = self.roots.borrow_mut();
+            roots.retain(|root| root.upgrade().is_some());
+            roots.iter().filter_map(glib::WeakRef::upgrade).collect()
+        };
+        live.into_iter()
             .find(|root| {
                 root.root()
                     .and_downcast::<gtk::Window>()
@@ -232,9 +236,17 @@ impl Announcer {
     }
 
     /// Follows the user's verbosity preference for as long as both live.
+    ///
+    /// The setting is held weakly: the listener stays for as long as the
+    /// preferences do, which is the whole process, and must not keep this
+    /// announcer's state alive after the last clone of it is gone.
     pub fn follow(&self, prefs: &Prefs) {
-        let verbosity = Rc::clone(&self.verbosity);
-        prefs.connect_changed(move |settings| verbosity.set(settings.verbosity));
+        let verbosity = Rc::downgrade(&self.verbosity);
+        prefs.connect_changed(move |settings| {
+            if let Some(verbosity) = verbosity.upgrade() {
+                verbosity.set(settings.verbosity);
+            }
+        });
     }
 
     /// Announces unless the verbosity tier or the class's pacing applies;
@@ -283,7 +295,10 @@ impl Announcer {
     /// Drops whatever a class is holding for the end of its window, unsaid —
     /// for a change that has made it untrue, or someone else's business.
     pub fn withdraw(&self, class: Class) {
-        if let Some((_, timer)) = self.state.borrow_mut().held.remove(&class) {
+        // Out of the state before the timer goes, as in `flush`: the borrow
+        // ends here rather than across the source's teardown.
+        let held = self.state.borrow_mut().held.remove(&class);
+        if let Some((_, timer)) = held {
             timer.remove();
         }
     }

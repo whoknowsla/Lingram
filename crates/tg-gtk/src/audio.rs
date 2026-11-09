@@ -483,7 +483,14 @@ fn describe(device: gst::Device) -> Option<AudioDevice> {
     };
     let element = device.create_element(None).ok()?;
     element.find_property("device")?;
-    let id = element.property::<Option<String>>("device")?;
+    // Read untyped: a provider whose `device` is not a string is skipped like
+    // any other device without a usable name, where the typed read would
+    // panic and take the whole enumeration down with it.
+    let id = element
+        .property_value("device")
+        .get::<Option<String>>()
+        .ok()
+        .flatten()?;
     if id.is_empty() {
         return None;
     }
@@ -648,8 +655,10 @@ async fn pactl(arguments: &[&str]) -> Option<String> {
         .map_err(|e| tracing::debug!(error = %e, "pactl did not answer"))
         .ok()?;
     // `communicate_utf8_future` has already waited for the process, so the
-    // status is settled by now.
-    if process.exit_status() != 0 {
+    // outcome is settled by now. Asked as "exited, with status 0": the exit
+    // status alone is only defined for a process that exited, and asking it
+    // of one a signal ended is a GLib critical.
+    if !process.is_successful() {
         return None;
     }
     Some(stdout.map(|out| out.to_string()).unwrap_or_default())

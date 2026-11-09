@@ -61,6 +61,7 @@ app-connection-ready = Connected
 # aside: …" (chats-database-set-aside-failed).
 accounts-gone = the account no longer exists
 accounts-not-closed = TDLib did not confirm it closed
+accounts-busy = this account is already being closed
 # Completes "The account could not be added: …" below.
 accounts-numbers-used-up = every account number has been used
 # Adding an account failed; $reason says why. Nothing was added.
@@ -165,6 +166,9 @@ attach-images-filter = Images
 attach-photo-not-chosen = The photo could not be chosen: { $error }
 attach-file-not-chosen = The file could not be chosen: { $error }
 attach-no-local-file = That location has no local file this app can upload
+# Completes "The photo/file could not be chosen: …" above, for a path that
+# is not valid UTF-8 and so cannot be handed to Telegram.
+attach-path-not-unicode = its name or folder is not valid Unicode text, which Telegram requires
 attach-send-photo = Send photo
 attach-send-file = Send file
 attach-send = Send

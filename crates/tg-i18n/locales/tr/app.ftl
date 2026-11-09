@@ -46,6 +46,7 @@ app-connection-ready = Bağlandı
 # (chats-database-set-aside-failed) tamamlar.
 accounts-gone = hesap artık yok
 accounts-not-closed = TDLib kapandığını doğrulamadı
+accounts-busy = bu hesap zaten kapatılıyor
 # Aşağıdaki "Hesap eklenemedi: …" cümlesini tamamlar.
 accounts-numbers-used-up = tüm hesap numaraları kullanıldı
 # Hesap eklenemedi; $reason nedenini söyler. Hiçbir şey eklenmedi.
@@ -123,6 +124,7 @@ attach-images-filter = Görseller
 attach-photo-not-chosen = Fotoğraf seçilemedi: { $error }
 attach-file-not-chosen = Dosya seçilemedi: { $error }
 attach-no-local-file = Bu konumda bu uygulamanın yükleyebileceği yerel bir dosya yok
+attach-path-not-unicode = adı ya da bulunduğu klasörün adı geçerli bir Unicode metni değil, Telegram ise bunu gerektiriyor
 attach-send-photo = Fotoğraf gönder
 attach-send-file = Dosya gönder
 attach-send = Gönder

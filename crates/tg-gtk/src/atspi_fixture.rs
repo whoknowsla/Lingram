@@ -1,8 +1,14 @@
 //! Deterministic, account-free widget tree for automated AT-SPI assertions.
 //!
-//! This is entered only with `LINGRAM_ATSPI_FIXTURE=1`; production startup
-//! never reaches it. It deliberately contains no TDLib client and performs no
+//! This is entered whenever `LINGRAM_ATSPI_FIXTURE` is set, to any value —
+//! `main.rs` tests only that it is present, and `scripts/check_atspi.py` sets
+//! it to `1` — so ordinary startup, which leaves it unset, never reaches it.
+//! It is compiled into every build, release included; that variable is the
+//! only way in. It deliberately contains no TDLib client and performs no
 //! network I/O, which makes accessibility checks repeatable in CI.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use adw::prelude::*;
 
@@ -64,17 +70,61 @@ fn build(app: &adw::Application) {
     // and is closed, which is the state the button spends its life in.
     //
     // The window's description says when that is: the check waits for it
-    // rather than for a guess at how long the round trip takes.
+    // rather than for a guess at how long the round trip takes. Each step
+    // waits for the one before it to have happened, not for a time: the menu
+    // is opened once the button is on screen, shut once it has really been
+    // shown, and only its `closed` says "settled" — a loaded runner on which
+    // the menu never opened leaves the fixture unsettled, and the check
+    // fails saying so, rather than passing over a state that was never made.
     {
-        let navigation = navigation.clone();
-        let window = window.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
-            navigation.popup();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
-                navigation.popdown();
-                window
-                    .upcast_ref::<gtk::Widget>()
-                    .update_property(&[gtk::accessible::Property::Description(FIXTURE_SETTLED)]);
+        let round_trip = Rc::new(Cell::new(false));
+        match navigation.popover() {
+            Some(popover) => {
+                popover.connect_map({
+                    let round_trip = Rc::clone(&round_trip);
+                    move |popover| {
+                        if !round_trip.get() {
+                            return;
+                        }
+                        let popover = popover.downgrade();
+                        glib::idle_add_local_once(move || {
+                            if let Some(popover) = popover.upgrade() {
+                                popover.popdown();
+                            }
+                        });
+                    }
+                });
+                let window = window.downgrade();
+                popover.connect_closed({
+                    let round_trip = Rc::clone(&round_trip);
+                    move |_| {
+                        if !round_trip.replace(false) {
+                            return;
+                        }
+                        if let Some(window) = window.upgrade() {
+                            window.upcast_ref::<gtk::Widget>().update_property(&[
+                                gtk::accessible::Property::Description(FIXTURE_SETTLED),
+                            ]);
+                        }
+                    }
+                });
+            }
+            None => tracing::error!(
+                "the navigation button has no menu to open, so the fixture never settles"
+            ),
+        }
+        let opened = Cell::new(false);
+        navigation.connect_map(move |navigation| {
+            if opened.replace(true) {
+                return;
+            }
+            round_trip.set(true);
+            // After the map, once the button has its place to point from.
+            let navigation = navigation.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(navigation) = navigation.upgrade() {
+                    navigation.popup();
+                }
             });
         });
     }
@@ -111,17 +161,21 @@ fn build(app: &adw::Application) {
         ..Default::default()
     };
     chats.append(&chat_row(&alice, &alice_facts, now));
-    let mut group = fixture_chat(
-        -1_000_000_000_042,
-        ChatKind::Supergroup { is_channel: false },
-        "Study Group",
-        "See you at six",
-        0,
-        now,
-    );
-    group.supergroup_id = 42;
-    group.is_muted = true;
-    group.is_marked_as_unread = true;
+    // Complete when it is made: a supergroup with its id, muted and marked
+    // unread, rather than an ordinary chat patched into one afterwards.
+    let group = Chat {
+        supergroup_id: 42,
+        is_muted: true,
+        is_marked_as_unread: true,
+        ..fixture_chat(
+            -1_000_000_000_042,
+            ChatKind::Supergroup { is_channel: false },
+            "Study Group",
+            "See you at six",
+            0,
+            now,
+        )
+    };
     let group_facts = tg_summary::ChatRowFacts {
         last_sender_name: "Grace".to_owned(),
         ..Default::default()
@@ -322,11 +376,13 @@ fn build(app: &adw::Application) {
             move || Some(search.clone().upcast())
         },
     );
+    // Each list's Tab neighbour is the other list, so they name each other
+    // weakly: two strong ones are a cycle that keeps both alive.
     focus::make_single_tab_stop(
         &history,
         {
-            let poll = poll.clone();
-            move || Some(focus::list_focus_widget(&poll))
+            let poll = poll.downgrade();
+            move || poll.upgrade().map(|poll| focus::list_focus_widget(&poll))
         },
         {
             let message_search = message_search.clone();
@@ -340,8 +396,12 @@ fn build(app: &adw::Application) {
             move || Some(vote.clone().upcast())
         },
         {
-            let history = history.clone();
-            move || Some(focus::list_focus_widget(&history))
+            let history = history.downgrade();
+            move || {
+                history
+                    .upgrade()
+                    .map(|history| focus::list_focus_widget(&history))
+            }
         },
     );
 

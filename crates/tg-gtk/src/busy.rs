@@ -13,6 +13,10 @@ type Listener = Rc<dyn Fn(bool)>;
 #[derive(Default)]
 pub struct BusyBroadcast {
     busy: Cell<bool>,
+    /// Counts transitions, so a dispatch can tell that a newer one has run
+    /// inside it — including one that has come back to the same value, which
+    /// the value alone cannot show.
+    generation: Cell<u64>,
     listeners: RefCell<Vec<Listener>>,
 }
 
@@ -28,8 +32,11 @@ impl BusyBroadcast {
     /// account surface.
     pub fn connect(&self, current: bool, listener: impl Fn(bool) + 'static) {
         let listener: Listener = Rc::new(listener);
+        // Registered before its first run, so a transition that run causes
+        // reaches it as well, instead of leaving it on the state it was
+        // started with.
+        self.listeners.borrow_mut().push(Rc::clone(&listener));
         listener(current);
-        self.listeners.borrow_mut().push(listener);
     }
 
     /// Fires the listeners when — and only when — the state actually changed.
@@ -37,6 +44,8 @@ impl BusyBroadcast {
         if self.busy.replace(busy) == busy {
             return;
         }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
         // Clone before calling out: a listener rebuilds the conversation
         // header, which reads the coordinator back.
         let listeners = self.listeners.borrow().clone();
@@ -44,8 +53,9 @@ impl BusyBroadcast {
             // A listener can move the latch again, and that nested `set` has
             // already told every listener the newer value. Carrying on with
             // this one would leave the rest showing a state that is over,
-            // with no later change to correct them.
-            if self.busy.get() != busy {
+            // with no later change to correct them — or, when the nested
+            // changes ended where this one began, tell them it a second time.
+            if self.generation.get() != generation {
                 return;
             }
             listener(busy);
@@ -93,5 +103,64 @@ mod tests {
                 heard.borrow()
             );
         }
+    }
+
+    /// The first listener ends the call and starts another before the rest
+    /// have heard of the first: the latch is back where this dispatch began.
+    /// Everybody hears each transition once, in order — not the stale start
+    /// again after the newer one.
+    #[test]
+    fn a_change_that_comes_back_is_told_once() {
+        let broadcast = Rc::new(BusyBroadcast::default());
+        let heard: Rc<RefCell<Vec<(usize, bool)>>> = Rc::default();
+        let flipped = Rc::new(Cell::new(false));
+        for index in 0..3 {
+            let heard = Rc::clone(&heard);
+            let flipped = Rc::clone(&flipped);
+            let weak = Rc::downgrade(&broadcast);
+            broadcast.connect(false, move |busy| {
+                heard.borrow_mut().push((index, busy));
+                if index == 0 && busy && !flipped.replace(true) {
+                    if let Some(broadcast) = weak.upgrade() {
+                        broadcast.set(false);
+                        broadcast.set(true);
+                    }
+                }
+            });
+        }
+        heard.borrow_mut().clear();
+
+        broadcast.set(true);
+
+        for index in 1..3 {
+            let told: Vec<bool> = heard
+                .borrow()
+                .iter()
+                .filter(|(who, _)| *who == index)
+                .map(|(_, busy)| *busy)
+                .collect();
+            assert_eq!(told, [false, true], "listener {index}");
+        }
+    }
+
+    /// A listener whose first run moves the latch is already registered, so
+    /// it hears that move too and ends on the state the latch is in.
+    #[test]
+    fn a_listener_hears_what_its_own_first_run_changed() {
+        let broadcast = Rc::new(BusyBroadcast::default());
+        let heard: Rc<RefCell<Vec<bool>>> = Rc::default();
+        {
+            let heard = Rc::clone(&heard);
+            let weak = Rc::downgrade(&broadcast);
+            broadcast.connect(false, move |busy| {
+                heard.borrow_mut().push(busy);
+                if !busy {
+                    if let Some(broadcast) = weak.upgrade() {
+                        broadcast.set(true);
+                    }
+                }
+            });
+        }
+        assert_eq!(*heard.borrow(), [false, true]);
     }
 }

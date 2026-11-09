@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::gio;
-use tg_core::actions::{attach_menu, AttachAction};
+use tg_core::actions::{attach_menu, AttachAction, MenuEntry};
 use tg_core::permissions::AttachRights;
 use tg_core::poll::{PollDraft, MAX_OPTION_CHARS, MAX_QUESTION_CHARS, MIN_OPTIONS};
 use tg_core::types::{ChatId, MessageId};
@@ -66,6 +66,9 @@ pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
     if entries.is_empty() {
         return;
     }
+    // An activated id is looked up among what this menu offered, so the menu
+    // and what its items do come from the one list.
+    let offered = MenuEntry::actions(&entries);
     let lines = menu::lines(&entries, |action| MenuItem {
         id: action.id().to_owned(),
         label: action.label().to_owned(),
@@ -79,8 +82,9 @@ pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
     let on_activate = {
         let ctx = Rc::clone(&ctx);
         move |id: &str| {
-            let action = [AttachAction::Photo, AttachAction::File, AttachAction::Poll]
-                .into_iter()
+            let action = offered
+                .iter()
+                .copied()
                 .find(|candidate| candidate.id() == id);
             match action {
                 Some(AttachAction::Photo) => choose_and_send(Rc::clone(&ctx), Kind::Photo),
@@ -184,11 +188,22 @@ fn choose_and_send(ctx: Rc<Ctx>, kind: Kind) {
             (ctx.restore_focus)();
             return;
         };
-        let name = file
-            .basename()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path = path.to_string_lossy().into_owned();
+        // TDLib takes a local file by its path as a JSON string, which has to
+        // be Unicode. A lossy conversion would hand it a path that does not
+        // exist and turn the real reason into "file not found".
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            ctx.announcer.announce(
+                Class::Urgent,
+                &kind.not_chosen(&t!("attach-path-not-unicode")),
+            );
+            (ctx.restore_focus)();
+            return;
+        };
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
         confirm_and_send(Rc::clone(&ctx), kind, path, name);
     });
 }
@@ -322,6 +337,12 @@ fn create_poll(ctx: Rc<Ctx>) {
     let question = adw::EntryRow::builder()
         .title(t!("attach-poll-question"))
         .build();
+    // A width hint only, sized to the longest question a poll may have; the
+    // same goes for the answer rows below. The length itself is enforced by
+    // `PollDraft::validate`, whose problem the status line says. Deliberately
+    // not `set_max_length`: an entry that stops taking characters drops what
+    // is typed or pasted past the limit without a word, where this dialog
+    // refuses the poll and says why.
     question.set_max_width_chars(MAX_QUESTION_CHARS as i32);
     let question_group = adw::PreferencesGroup::new();
     question_group.add(&question);
@@ -370,24 +391,18 @@ fn create_poll(ctx: Rc<Ctx>) {
         let anonymous = anonymous.downgrade();
         let multiple = multiple.downgrade();
         move || {
-            Some(PollDraft {
-                question: question.upgrade()?.text().to_string(),
-                options: answer_rows
-                    .upgrade()?
-                    .borrow()
-                    .iter()
-                    .map(|row| row.text().to_string())
-                    .collect(),
-                anonymous: anonymous.upgrade()?.is_active(),
-                multiple_answers: multiple.upgrade()?.is_active(),
-            })
+            Some(poll_draft(
+                &question.upgrade()?,
+                &answer_rows.upgrade()?.borrow(),
+                &anonymous.upgrade()?,
+                &multiple.upgrade()?,
+            ))
         }
     };
 
     let revalidate: Rc<dyn Fn()> = {
         let dialog = dialog.downgrade();
         let problem_label = problem_label.downgrade();
-        let read_draft = read_draft.clone();
         Rc::new(move || {
             let (Some(dialog), Some(problem_label), Some(draft)) =
                 (dialog.upgrade(), problem_label.upgrade(), read_draft())
@@ -477,18 +492,18 @@ fn create_poll(ctx: Rc<Ctx>) {
 
     (ctx.set_modal)(true);
     glib::spawn_future_local(async move {
-        // The form's owners for as long as the dialog is up; see above.
-        let _form = (add_answer_row, answer_rows);
+        // The form's owners for as long as the dialog is up; see above. The
+        // fields are held here too, strongly — this future is on no widget —
+        // so the answer is read from what the user filled in, never from a
+        // field that might have gone, which would drop the poll unsaid.
+        let _form = add_answer_row;
         let response = dialog.choose_future(Some(&ctx.window)).await;
         (ctx.set_modal)(false);
         (ctx.restore_focus)();
         if response != "create" {
             return;
         }
-        // The dialog this future holds keeps every field alive until here.
-        let Some(draft) = read_draft() else {
-            return;
-        };
+        let draft = poll_draft(&question, &answer_rows.borrow(), &anonymous, &multiple);
         if let Err(problem) = draft.validate(max_options) {
             ctx.announcer
                 .announce(Class::Urgent, &tg_summary::poll_problem_message(problem));
@@ -507,6 +522,23 @@ fn create_poll(ctx: Rc<Ctx>) {
             );
         }
     });
+}
+
+/// The poll as the form reads now: the question, every answer row (the
+/// spare blank one included; `PollDraft::normalized` drops it) and the two
+/// switches.
+fn poll_draft(
+    question: &adw::EntryRow,
+    answers: &[adw::EntryRow],
+    anonymous: &adw::SwitchRow,
+    multiple: &adw::SwitchRow,
+) -> PollDraft {
+    PollDraft {
+        question: question.text().to_string(),
+        options: answers.iter().map(|row| row.text().to_string()).collect(),
+        anonymous: anonymous.is_active(),
+        multiple_answers: multiple.is_active(),
+    }
 }
 
 #[cfg(test)]

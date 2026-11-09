@@ -53,6 +53,15 @@ fn still_on(session: &Session, stack: &gtk::Stack, page: &str) -> bool {
     ) && stack.visible_child_name().as_deref() == Some(page)
 }
 
+/// Whether focus may go back into `page` once an answer has arrived: the
+/// user is still looking at it. By then TDLib may have moved the stack to its
+/// next step, or the user may have switched to another account, whose surface
+/// this is not — and `grab_focus` would move focus there all the same, onto a
+/// widget nobody can see.
+fn on_screen(stack: &gtk::Stack, page: &str) -> bool {
+    stack.is_mapped() && stack.visible_child_name().as_deref() == Some(page)
+}
+
 fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page, gtk::Button) {
     let root = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -325,6 +334,10 @@ pub fn build(
     // back only shows the phone page again — TDLib stays at the step it was
     // on until the new number is sent — so it can be undone.
     let editing_number = Rc::new(Cell::new(false));
+    // How many states the stack has been routed to, so an answer that comes
+    // back late can tell whether a newer step has been shown since it was
+    // asked for.
+    let routed = Rc::new(Cell::new(0_u64));
     let change_number_buttons: Vec<gtk::Button> = [
         &code_page.root,
         &email_page.root,
@@ -430,19 +443,24 @@ pub fn build(
         announcer,
         #[strong(rename_to = error_label)]
         phone_page.error,
+        #[strong]
+        stack,
         move |button| {
             button.set_sensitive(false);
             let button = button.clone();
             let session = session.clone();
             let announcer = announcer.clone();
             let error_label = error_label.clone();
+            let stack = stack.clone();
             glib::spawn_future_local(async move {
                 match session.request_qr_authentication(&[]).await {
                     Ok(()) => error_label.set_label(""),
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
                         button.set_sensitive(true);
-                        button.grab_focus();
+                        if on_screen(&stack, "phone") {
+                            button.grab_focus();
+                        }
                     }
                 }
             });
@@ -473,6 +491,10 @@ pub fn build(
         phone_page.error,
         #[strong]
         editing_number,
+        #[strong]
+        routed,
+        #[strong]
+        stack,
         move || {
             if !phone_entry.is_sensitive() {
                 return;
@@ -485,10 +507,13 @@ pub fn build(
             let entry = phone_entry.clone();
             let error_label = phone_error_label.clone();
             let announcer = announcer.clone();
+            let stack = stack.clone();
             // Cleared before the request, because TDLib's next step can
             // arrive before its answer, and has to be shown when it does.
             let was_editing = editing_number.replace(false);
             let editing_number = Rc::clone(&editing_number);
+            let routed = Rc::clone(&routed);
+            let routed_before = routed.get();
             entry.set_sensitive(false);
             glib::spawn_future_local(async move {
                 let result = session.submit_phone(&text).await;
@@ -496,10 +521,18 @@ pub fn build(
                 match result {
                     Ok(()) => error_label.set_label(""),
                     Err(e) => {
-                        // Still on the phone page, still correcting.
-                        editing_number.set(was_editing);
+                        // Still on the phone page, still correcting — unless
+                        // a newer state has been shown meanwhile, or Keep
+                        // was pressed. Correcting again then would hide
+                        // every later step behind a page the user has left,
+                        // since the watcher skips routing while it is set.
+                        if routed.get() == routed_before {
+                            editing_number.set(was_editing);
+                        }
                         report_error(&e, &error_label, &announcer);
-                        entry.grab_focus();
+                        if on_screen(&stack, "phone") {
+                            entry.grab_focus();
+                        }
                     }
                 }
             });
@@ -525,6 +558,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = code_error)]
         code_page.error,
+        #[strong]
+        stack,
         move || {
             if !code_entry.is_sensitive() {
                 return;
@@ -537,15 +572,23 @@ pub fn build(
             let entry = code_entry.clone();
             let error_label = code_error.clone();
             let announcer = announcer.clone();
+            let stack = stack.clone();
             entry.set_sensitive(false);
             glib::spawn_future_local(async move {
                 let result = session.submit_code(text).await;
                 entry.set_sensitive(true);
                 match result {
-                    Ok(()) => error_label.set_label(""),
+                    Ok(()) => {
+                        error_label.set_label("");
+                        // Spent: it is not left in the field, where a later
+                        // visit to this page — another number — would find it.
+                        entry.set_text("");
+                    }
                     Err(e) => {
                         report_error(&e, &error_label, &announcer);
-                        entry.grab_focus();
+                        if on_screen(&stack, "code") {
+                            entry.grab_focus();
+                        }
                     }
                 }
             });
@@ -598,6 +641,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = error_label)]
         email_page.error,
+        #[strong]
+        stack,
         move || {
             if !email_entry.is_sensitive() {
                 return;
@@ -611,12 +656,15 @@ pub fn build(
             let session = session.clone();
             let announcer = announcer.clone();
             let error_label = error_label.clone();
+            let stack = stack.clone();
             glib::spawn_future_local(async move {
                 let result = session.submit_email_address(&text).await;
                 entry.set_sensitive(true);
                 if let Err(error) = result {
                     report_error(&error, &error_label, &announcer);
-                    entry.grab_focus();
+                    if on_screen(&stack, "email") {
+                        entry.grab_focus();
+                    }
                 } else {
                     error_label.set_label("");
                 }
@@ -643,6 +691,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = error_label)]
         email_code_page.error,
+        #[strong]
+        stack,
         move || {
             if !email_code_entry.is_sensitive() {
                 return;
@@ -656,14 +706,19 @@ pub fn build(
             let session = session.clone();
             let announcer = announcer.clone();
             let error_label = error_label.clone();
+            let stack = stack.clone();
             glib::spawn_future_local(async move {
                 let result = session.submit_email_code(text).await;
                 entry.set_sensitive(true);
                 if let Err(error) = result {
                     report_error(&error, &error_label, &announcer);
-                    entry.grab_focus();
+                    if on_screen(&stack, "email-code") {
+                        entry.grab_focus();
+                    }
                 } else {
                     error_label.set_label("");
+                    // Spent, like the login code.
+                    entry.set_text("");
                 }
             });
         }
@@ -713,6 +768,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = password_error)]
         password_page.error,
+        #[strong]
+        stack,
         move || {
             if !password_entry.is_sensitive() {
                 return;
@@ -725,6 +782,7 @@ pub fn build(
             let entry = password_entry.clone();
             let error_label = password_error.clone();
             let announcer = announcer.clone();
+            let stack = stack.clone();
             entry.set_sensitive(false);
             glib::spawn_future_local(async move {
                 let result = session.submit_password(text).await;
@@ -736,7 +794,9 @@ pub fn build(
                     }
                     Err(e) => {
                         report_error(&e, &error_label, &announcer);
-                        entry.grab_focus();
+                        if on_screen(&stack, "password") {
+                            entry.grab_focus();
+                        }
                     }
                 }
             });
@@ -796,7 +856,9 @@ pub fn build(
                     }
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
-                        button.grab_focus();
+                        if on_screen(&stack, "password") {
+                            button.grab_focus();
+                        }
                     }
                 }
             });
@@ -857,7 +919,9 @@ pub fn build(
                     }
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
-                        entry.grab_focus();
+                        if on_screen(&stack, "recovery-code") {
+                            entry.grab_focus();
+                        }
                     }
                 }
             });
@@ -917,6 +981,8 @@ pub fn build(
         new_hint_entry,
         #[strong(rename_to = error_label)]
         reset_page.error,
+        #[strong]
+        stack,
         move || {
             if !new_password_entry.is_sensitive() {
                 return;
@@ -934,11 +1000,14 @@ pub fn build(
             let password_entry = new_password_entry.clone();
             let hint_entry = new_hint_entry.clone();
             let error_label = error_label.clone();
+            let stack = stack.clone();
             glib::spawn_future_local(async move {
                 if password.is_empty() && !confirm_password_removal(&password_entry).await {
                     password_entry.set_sensitive(true);
                     hint_entry.set_sensitive(true);
-                    password_entry.grab_focus();
+                    if on_screen(&stack, "reset-password") {
+                        password_entry.grab_focus();
+                    }
                     return;
                 }
                 let result = session.recover_password(code, password, &hint).await;
@@ -952,7 +1021,9 @@ pub fn build(
                     }
                     Err(error) => {
                         report_error(&error, &error_label, &announcer);
-                        password_entry.grab_focus();
+                        if on_screen(&stack, "reset-password") {
+                            password_entry.grab_focus();
+                        }
                     }
                 }
             });
@@ -980,6 +1051,8 @@ pub fn build(
         announcer,
         #[strong(rename_to = reg_error)]
         reg_page.error,
+        #[strong]
+        stack,
         move || {
             if !first_entry.is_sensitive() {
                 return;
@@ -997,13 +1070,16 @@ pub fn build(
             let announcer = announcer.clone();
             let first_entry = first_entry.clone();
             let last_entry = last_entry.clone();
+            let stack = stack.clone();
             glib::spawn_future_local(async move {
                 let result = session.register(&first, &last).await;
                 first_entry.set_sensitive(true);
                 last_entry.set_sensitive(true);
                 if let Err(e) = result {
                     report_error(&e, &error_label, &announcer);
-                    first_entry.grab_focus();
+                    if on_screen(&stack, "register") {
+                        first_entry.grab_focus();
+                    }
                 }
             });
         }
@@ -1072,7 +1148,9 @@ pub fn build(
     let change_buttons_for_route = change_number_buttons.clone();
     let keep_button_for_route = keep_number_button.clone();
     let phone_entry_for_route = phone_entry.clone();
+    let routed_for_route = Rc::clone(&routed);
     let route: Rc<dyn Fn(&AuthState)> = Rc::new(move |state| {
+        routed_for_route.set(routed_for_route.get().wrapping_add(1));
         keep_button_for_route.set_visible(false);
         // Password recovery belongs to the password step it was started
         // from. Anything else — signed in, or back at the phone number for
@@ -1256,7 +1334,10 @@ pub fn build(
         let editing_number = Rc::clone(&editing_number);
         move |_| {
             editing_number.set(false);
-            route(&session.auth_state().borrow().clone());
+            // Copied out first, so the channel's read lock is not held across
+            // everything routing does to the widgets.
+            let state = session.auth_state().borrow().clone();
+            route(&state);
         }
     });
 

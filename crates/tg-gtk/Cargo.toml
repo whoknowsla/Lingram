@@ -15,8 +15,18 @@ path = "src/main.rs"
 tg-core = { path = "../tg-core" }
 tg-summary = { path = "../tg-summary" }
 tg-i18n = { path = "../tg-i18n" }
+# The version features are the *system* libraries' minimums, at build time
+# (pkg-config refuses older development files) and at run time (an older
+# shared library lacks the symbols): GTK 4.14, libadwaita 1.5 and, below,
+# GStreamer 1.20 — the floor the README states; CI builds on the GTK and
+# libadwaita at exactly that floor. Raising one drops every distribution that
+# ships less, so it is a release decision, not a dependency bump.
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+# The same glib that gtk4 0.11 and gstreamer 0.25 re-export, and it has to
+# stay that one: bump all three together. A glib of another minor version is a
+# second, separate crate, whose `Object`, `Value` and `MainContext` the others
+# do not accept.
 glib = "0.22"
 # Voice messages need a playback rate and a recorder, neither of which
 # GtkMediaFile exposes; GTK already runs on GStreamer, so this is the same

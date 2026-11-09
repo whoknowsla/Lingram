@@ -443,7 +443,12 @@ impl Shell {
         let view = self.views.borrow_mut().remove(&id);
         if let Some(view) = view {
             self.prefs.disconnect(view.host_listener);
-            view.close_conversation_window();
+            // The same teardown as the application's own shutdown, so the two
+            // cannot drift apart: the draft written, a running call's native
+            // media stopped and its window closed — nothing else owns them
+            // once the surface is gone — and the conversation window
+            // destroyed.
+            view.shutdown();
             self.content.remove(&view.root);
         }
     }
@@ -608,15 +613,18 @@ impl Shell {
 
     fn sync_notification_watchers(self: &Rc<Self>) {
         let ids = self.accounts.ids();
-        self.notification_tasks.borrow_mut().retain(|id, task| {
-            if ids.contains(id) {
-                true
-            } else {
-                task.abort();
-                notifications::withdraw_account(&self.app, *id);
-                false
-            }
-        });
+        // Listed first and stopped after, so nothing outside the map runs
+        // while it is borrowed.
+        let stale: Vec<u32> = self
+            .notification_tasks
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        for id in stale {
+            self.stop_notification_watcher(id);
+        }
         for id in ids {
             if !self.notification_tasks.borrow().contains_key(&id) {
                 self.start_notification_watcher(id);
@@ -1347,7 +1355,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 let outcome = Rc::clone(&shell.accounts).set_aside_database(id).await;
                 let sentence = match outcome {
                     Ok(kept) => tg_summary::database_set_aside_done(&kept.to_string_lossy()),
-                    Err(reason) => tg_summary::database_set_aside_failed(&reason),
+                    Err(error) => tg_summary::database_set_aside_failed(&error.reason()),
                 };
                 shell.announcer.announce(Class::Urgent, &sentence);
             });
