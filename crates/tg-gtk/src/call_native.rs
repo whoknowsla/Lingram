@@ -1456,7 +1456,9 @@ impl MediaRequest {
 /// one that reports failure may have taken effect anyway; announcing both a
 /// failure and the state it failed to reach is the contradiction this avoids.
 /// Only where the engine cannot be asked — no `ntg_get_state`, or a request
-/// naming nothing it describes — does the return code decide.
+/// naming nothing it describes — does the return code decide, and for the
+/// part of a device description the read-back cannot see (the microphone and
+/// the speaker) a refused return code is reported as well.
 unsafe fn apply_media_control(
     api: &Api,
     ptr: usize,
@@ -1471,7 +1473,13 @@ unsafe fn apply_media_control(
         .as_ref()
         .is_some_and(|state| request.confirmed_by(state));
     let succeeded = requested.is_ok();
-    if !confirmed {
+    // A device description switches the microphone and the speaker as well,
+    // and the read-back describes neither: a camera that came out as asked
+    // proves nothing about them. Its refused return code is reported even
+    // then, or a headset unplugged mid video call could leave the call
+    // silent with nobody told.
+    let unobserved_failure = control == Control::Devices && !succeeded;
+    if !confirmed || unobserved_failure {
         match requested {
             Err(message) => report_control(events, control, Err(message)),
             // The engine answered "done" and then described something else.
