@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::Duration;
 
 use tg_core::settings::AppSettings;
@@ -17,7 +17,10 @@ type Listener = Rc<dyn Fn(&AppSettings)>;
 
 /// Names a listener registered with [`Prefs::connect_changed_until`], for
 /// [`Prefs::disconnect`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Ordered by registration: ids are handed out increasing, which keeps the
+/// listener list sorted by id, so a notification finds one by searching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ListenerId(u64);
 
 /// How long [`Prefs::record`] waits for the next step of a held key before it
@@ -38,6 +41,9 @@ struct Inner {
     /// The shortcuts in force, rebuilt only when the user changes one: every
     /// key handler asks for it on every key press.
     keymap: RefCell<Rc<Keymap>>,
+    /// In registration order, so sorted by id: a listener is only ever
+    /// appended, with an id higher than any before it, and a disconnect
+    /// removes without reordering.
     listeners: RefCell<Vec<(ListenerId, Listener)>>,
     next_listener: Cell<u64>,
     /// Counts notifications, so one that a listener starts from inside
@@ -77,13 +83,9 @@ impl Prefs {
     }
 
     /// Where these preferences are stored, for Settings > About to say.
-    /// Empty for preferences held only in memory.
-    pub fn file(&self) -> PathBuf {
-        self.inner
-            .dir
-            .as_deref()
-            .map(AppSettings::path)
-            .unwrap_or_default()
+    /// `None` for preferences held only in memory, which have no file.
+    pub fn file(&self) -> Option<PathBuf> {
+        self.inner.dir.as_deref().map(AppSettings::path)
     }
 
     pub fn get(&self) -> AppSettings {
@@ -104,13 +106,13 @@ impl Prefs {
     /// `edit` works on a copy, so it may read these preferences; it must not
     /// change them through another call, which its own result would undo.
     pub fn update(&self, edit: impl FnOnce(&mut AppSettings)) {
-        let Some(updated) = self.edit(edit) else {
+        if !self.edit(edit) {
             return;
-        };
+        }
         if let Err(e) = self.save() {
             tracing::warn!(error = %e, "could not save settings");
         }
-        self.notify(&updated);
+        self.notify(&self.get());
     }
 
     /// [`Prefs::update`] for a preference whose whole effect is what is
@@ -123,14 +125,14 @@ impl Prefs {
     /// all, and the user was told it was not kept.
     pub fn update_and_save(&self, edit: impl FnOnce(&mut AppSettings)) -> std::io::Result<()> {
         let before = self.get();
-        let Some(updated) = self.edit(edit) else {
+        if !self.edit(edit) {
             return Ok(());
-        };
+        }
         if let Err(error) = self.save() {
             self.replace(before);
             return Err(error);
         }
-        self.notify(&updated);
+        self.notify(&self.get());
         Ok(())
     }
 
@@ -145,24 +147,24 @@ impl Prefs {
     /// five per cent while the user is listening to something.
     ///
     /// The value is in force at once, for the next [`Prefs::get`]; the write
-    /// waits until the key has been still for [`RECORD_DELAY`], because a
-    /// synchronous, `fsync`ed save on the main thread for every key repeat is
-    /// a stutter on a slow disk. [`Prefs::flush`] writes a waiting one at once.
+    /// waits until the key has been still for [`RECORD_DELAY`] — every step
+    /// that changes something starts the wait again — because a synchronous,
+    /// `fsync`ed save on the main thread for every key repeat is a stutter on
+    /// a slow disk. [`Prefs::flush`] writes a waiting one at once.
     pub fn record(&self, edit: impl FnOnce(&mut AppSettings)) {
-        if self.edit(edit).is_none() || self.inner.pending_save.borrow().is_some() {
+        if !self.edit(edit) {
             return;
         }
-        let inner: Weak<Inner> = Rc::downgrade(&self.inner);
-        let timer = glib::timeout_add_local_once(RECORD_DELAY, move || {
-            let Some(inner) = inner.upgrade() else {
-                return;
-            };
-            inner.pending_save.borrow_mut().take();
-            if let Err(e) = inner.save() {
-                tracing::warn!(error = %e, "could not save settings");
-            }
-        });
-        *self.inner.pending_save.borrow_mut() = Some(timer);
+        crate::timers::debounce(
+            &self.inner,
+            |inner| &inner.pending_save,
+            RECORD_DELAY,
+            |inner| {
+                if let Err(e) = inner.save() {
+                    tracing::warn!(error = %e, "could not save settings");
+                }
+            },
+        );
     }
 
     /// Hands every listener what is in force, for a [`Prefs::record`]ed
@@ -186,23 +188,25 @@ impl Prefs {
     }
 
     /// Runs `edit` on a copy and, when it changed something, puts the copy in
-    /// force. Answers the new settings, or `None` when nothing changed.
+    /// force. Answers whether it changed anything; a caller that hands the
+    /// new values on reads them with [`Prefs::get`], so [`Prefs::record`],
+    /// run on every key repeat, does not copy them a third time.
     ///
     /// No borrow is held while `edit` runs, so an edit that reads these
     /// preferences reads them rather than panicking on a `RefCell`.
-    fn edit(&self, edit: impl FnOnce(&mut AppSettings)) -> Option<AppSettings> {
+    fn edit(&self, edit: impl FnOnce(&mut AppSettings)) -> bool {
         let before = self.get();
         let mut edited = before.clone();
         edit(&mut edited);
         debug_assert!(
-            self.get() == before,
+            *self.inner.settings.borrow() == before,
             "a preference edit changed the preferences it was editing"
         );
         if edited == before {
-            return None;
+            return false;
         }
-        self.replace(edited.clone());
-        Some(edited)
+        self.replace(edited);
+        true
     }
 
     /// Puts `settings` in force, rebuilding the keymap when the shortcuts
@@ -216,12 +220,21 @@ impl Prefs {
     }
 
     /// Writes everything in force, a waiting [`Prefs::record`]ed change
-    /// included — so its timer has nothing left to do.
+    /// included — so once the write succeeds its timer has nothing left to
+    /// do. A write that fails leaves the timer waiting: the recorded change
+    /// is still only in memory, and the timer (or [`Prefs::flush`] at
+    /// shutdown) is what will try to write it again.
     fn save(&self) -> std::io::Result<()> {
-        if let Some(timer) = self.inner.pending_save.borrow_mut().take() {
-            timer.remove();
+        let pending = self.inner.pending_save.borrow_mut().take();
+        let result = self.inner.save();
+        if let Some(timer) = pending {
+            if result.is_ok() {
+                timer.remove();
+            } else {
+                *self.inner.pending_save.borrow_mut() = Some(timer);
+            }
         }
-        self.inner.save()
+        result
     }
 
     fn notify(&self, updated: &AppSettings) {
@@ -236,13 +249,15 @@ impl Prefs {
             if self.inner.generation.get() != generation {
                 return;
             }
-            // One an earlier listener disconnected is gone already.
-            if !self
+            // One an earlier listener disconnected is gone already. Asked
+            // of the live list rather than of the copy, which still has it;
+            // the list is sorted by id, so this is a search, not a scan.
+            if self
                 .inner
                 .listeners
                 .borrow()
-                .iter()
-                .any(|(live, _)| *live == id)
+                .binary_search_by_key(&id, |(live, _)| *live)
+                .is_err()
             {
                 continue;
             }
@@ -332,6 +347,36 @@ mod tests {
         std::fs::remove_file(&blocker).ok();
     }
 
+    /// A save that fails must not cancel the write a recorded change is
+    /// waiting for: that change is still only in memory, and nothing else
+    /// would ever write it — not even the flush at shutdown.
+    #[test]
+    fn a_failed_save_leaves_a_recorded_change_waiting() {
+        let _globals = crate::process_globals::lock();
+        let path = std::env::temp_dir().join(format!("lingram-prefs-retry-{}", std::process::id()));
+        std::fs::remove_dir_all(&path).ok();
+        std::fs::write(&path, b"").expect("scratch file");
+        let prefs = Prefs::load(path.clone());
+        let chosen = prefs.get().font_scale + 0.25;
+
+        prefs.record(|settings| settings.font_scale = chosen);
+        assert!(prefs
+            .update_and_save(|settings| settings.split_view = !settings.split_view)
+            .is_err());
+        assert!(prefs.inner.pending_save.borrow().is_some());
+
+        // The disk takes writes again; the shutdown flush still has the
+        // recorded change to write, and the refused one stays refused.
+        std::fs::remove_file(&path).expect("scratch file");
+        std::fs::create_dir_all(&path).expect("scratch directory");
+        prefs.flush();
+        let saved = AppSettings::load(&path);
+        assert_eq!(saved.font_scale, chosen);
+        assert_eq!(saved.split_view, AppSettings::default().split_view);
+
+        std::fs::remove_dir_all(&path).ok();
+    }
+
     /// The first listener turns split view back off whenever it is turned
     /// on. The listener after it must end on what is actually in force, not
     /// on the value the outer notification started with.
@@ -396,7 +441,7 @@ mod tests {
     #[test]
     fn in_memory_preferences_are_never_written() {
         let prefs = Prefs::in_memory();
-        assert_eq!(prefs.file(), PathBuf::new());
+        assert_eq!(prefs.file(), None);
         assert!(prefs
             .update_and_save(|settings| settings.split_view = true)
             .is_ok());
@@ -410,6 +455,9 @@ mod tests {
     fn a_recorded_change_is_kept_by_flush_and_heard_only_when_handed_on() {
         let _globals = crate::process_globals::lock();
         let dir = std::env::temp_dir().join(format!("lingram-prefs-record-{}", std::process::id()));
+        // A run that failed before its clean-up, under a process id since
+        // reused, must not hand this one its settings.
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("scratch directory");
         let prefs = Prefs::load(dir.clone());
         let heard = Rc::new(RefCell::new(Vec::new()));

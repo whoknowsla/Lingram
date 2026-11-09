@@ -48,6 +48,10 @@ pub struct RawResults {
     pub on_server: Vec<Chat>,
     /// `searchPublicChats` — username matches, including strangers.
     pub public: Vec<Chat>,
+    /// At least one of the three searches failed. Its section is then empty
+    /// for want of an answer, not of a match, and a short or empty result
+    /// must not be reported as all there is.
+    pub incomplete: bool,
 }
 
 /// Flattens the sections into the displayed row list: a chat is listed once,
@@ -59,6 +63,7 @@ pub fn build_rows(results: RawResults) -> Vec<SearchRow> {
         local,
         on_server,
         public,
+        incomplete: _,
     } = results;
     let mut rows = Vec::new();
     let mut seen: HashSet<ChatId> = HashSet::new();
@@ -237,6 +242,7 @@ mod tests {
             local: vec![chat(1, "Alice")],
             on_server: vec![chat(1, "Alice"), chat(2, "Alice Cooper")],
             public: vec![chat(1, "Alice"), chat(3, "@alice_news")],
+            ..Default::default()
         };
         let rows = build_rows(results);
         assert_eq!(result_count(&rows), 3);

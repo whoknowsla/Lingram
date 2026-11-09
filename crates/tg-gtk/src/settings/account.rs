@@ -79,11 +79,23 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ));
     }
 
+    // Username and bio are one field each, so neither sends anything it does
+    // not show. They still wait for the read: before it lands — or after it
+    // failed — the field shows nothing, or what an earlier visit read, while
+    // the server may hold something else, and an apply would replace a value
+    // the user was never shown.
     username.connect_apply(clone!(
         #[strong]
         ctx,
+        #[strong]
+        profile_read,
         move |entry| {
             if ctx.syncing.get() {
+                return;
+            }
+            if !profile_read.get() {
+                ctx.announcer
+                    .announce(Class::Urgent, &t!("settings-account-username-not-read"));
                 return;
             }
             let value = entry.text().trim().trim_start_matches('@').to_owned();
@@ -97,8 +109,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     bio.connect_apply(clone!(
         #[strong]
         ctx,
+        #[strong]
+        profile_read,
         move |entry| {
             if ctx.syncing.get() {
+                return;
+            }
+            if !profile_read.get() {
+                ctx.announcer
+                    .announce(Class::Urgent, &t!("settings-account-bio-not-read"));
                 return;
             }
             let value = entry.text().to_string();
@@ -135,7 +154,11 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     // client already reported logging out, when the request
                     // only lost a race with a sign-out that is happening.
                     if let Err(error) = ctx.session.logout().await {
-                        if !ctx.session.logged_out() {
+                        if ctx.session.logged_out() {
+                            // Still written down, so the refusal is never
+                            // lost: only the announcement is spared.
+                            tracing::debug!(%error, "sign-out request refused while logging out");
+                        } else {
                             tracing::warn!(%error, "sign-out failed");
                             ctx.announcer.announce(
                                 Class::Urgent,

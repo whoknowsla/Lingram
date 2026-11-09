@@ -28,10 +28,26 @@
 //! on one thread and loads each media library once. This is a property of the
 //! harness.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+/// How long a display test's body may run before it counts as hung. Far
+/// beyond what any of them takes, even on a loaded machine: it exists so a
+/// body that never returns fails its own test instead of wedging the suite.
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+
+/// Set while a body is out on the GTK thread, cleared by that thread once
+/// the body is done. Still set when the next display test starts means the
+/// one before it gave up waiting, or the thread died under it.
+static GTK_THREAD_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Blocks until this thread may take the process-global runtime resources.
+///
+/// Not reentrant: the guard is a plain `Mutex`'s, so code that holds it —
+/// a test body, [`with_gtk`]'s body, or any helper either calls — must not
+/// call `lock` or [`with_gtk`] again. It would wait for itself forever.
 ///
 /// A poisoned lock is adopted rather than propagated: one test that panicked
 /// while holding it must not turn every later one into a failure of its own.
@@ -47,10 +63,21 @@ type Job = Box<dyn FnOnce() + Send>;
 ///
 /// A panic in `body` — a failed assertion — is caught on the GTK thread, so
 /// that thread lives on for the next test, and resumed here, so the test
-/// still fails with its own message.
+/// still fails with its own message. A body that has not answered within
+/// [`ANSWER_WITHIN`] fails its test; while it is still running, every later
+/// display test fails at once rather than queue behind it, since GTK cannot
+/// be started again on another thread.
+///
+/// Not reentrant, for the reason [`lock`] gives: `body` runs with the lock
+/// held, so it must not call `with_gtk` or [`lock`] itself.
 pub(crate) fn with_gtk<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'static) -> R {
     static GTK_THREAD: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     let _globals = lock();
+    assert!(
+        !GTK_THREAD_BUSY.load(Ordering::SeqCst),
+        "the GTK test thread is still busy with an earlier display test that \
+         timed out, or died under it; see the first display-test failure"
+    );
     let jobs = GTK_THREAD.get_or_init(|| {
         let (sender, jobs) = mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -64,18 +91,29 @@ pub(crate) fn with_gtk<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'sta
         sender
     });
     let (answer, outcome) = mpsc::sync_channel(1);
+    GTK_THREAD_BUSY.store(true, Ordering::SeqCst);
     jobs.send(Box::new(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             gtk::init().expect("GTK display");
             body()
         }));
-        // The test thread is waiting for this; it can only be gone if it was
-        // killed, and then nobody is left to tell.
+        // Cleared before answering, so the test that hears the answer, and
+        // the next one after it, find the thread free.
+        GTK_THREAD_BUSY.store(false, Ordering::SeqCst);
+        // The test thread is waiting for this, unless it gave up waiting;
+        // then nobody is left to tell.
         let _ = answer.send(result);
     }))
-    .expect("the GTK test thread is running");
-    match outcome.recv().expect("the GTK test thread answers") {
-        Ok(value) => value,
-        Err(panic) => std::panic::resume_unwind(panic),
+    .expect("the GTK test thread has died; see the first display-test failure");
+    match outcome.recv_timeout(ANSWER_WITHIN) {
+        Ok(Ok(value)) => value,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "the display test did not finish within {ANSWER_WITHIN:?}; it is \
+             still running on the GTK test thread"
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the GTK test thread died while running this display test")
+        }
     }
 }

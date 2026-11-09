@@ -29,6 +29,10 @@ const DEBOUNCE_MS: u64 = 300;
 type OpenHandler = Rc<dyn Fn(ChatId)>;
 type ActiveHandler = Rc<dyn Fn(bool)>;
 
+/// The widgets are public for the shell to place and to wire focus through
+/// (Tab neighbours, "is focus in here"). The rows are this module's: each
+/// list child's index is its entry in `Inner::rows`, which activation and
+/// Down from the entry both read, so nothing else adds or removes them.
 pub struct Search {
     pub entry: gtk::SearchEntry,
     pub results: gtk::Widget,
@@ -203,30 +207,39 @@ fn schedule_query(inner: &Rc<Inner>, query: String, generation: u64) {
 /// `generation` is the edit this query was typed in; any later edit has
 /// already moved past it.
 fn run_query(inner: &Rc<Inner>, query: String, generation: u64) {
-    glib::spawn_future_local(clone!(
-        #[strong]
-        inner,
-        async move {
-            let results = inner.session.search_chats(&query).await;
-            // A newer query started while this one was in flight.
-            if inner.generation.get() != generation {
-                return;
-            }
-            let rows = build_rows(results);
-            let count = result_count(&rows);
-            render(&inner, &rows);
-            inner
-                .announcer
-                .announce(Class::Info, &results_announcement(&query, count));
+    // Held weakly across the round trips, so a surface thrown away meanwhile
+    // is neither kept alive by its own search nor drawn into and spoken for
+    // afterwards. Upgraded only once the answer is in: `clone!`'s `#[weak]`
+    // would upgrade as the future starts and hold it across the awaits.
+    let session = Arc::clone(&inner.session);
+    let inner = Rc::downgrade(inner);
+    glib::spawn_future_local(async move {
+        let results = session.search_chats(&query).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        // A newer query started while this one was in flight.
+        if inner.generation.get() != generation {
+            return;
         }
-    ));
+        let incomplete = results.incomplete;
+        let rows = build_rows(results);
+        let count = result_count(&rows);
+        render(&inner, &rows);
+        let (class, said) = results_announcement(&query, count, incomplete);
+        inner.announcer.announce(class, &said);
+    });
 }
 
-/// Said once a query's results are in.
-fn results_announcement(query: &str, count: usize) -> String {
-    match count {
-        0 => t!("search-no-results", query = query),
-        n => t!("search-result-count", count = n),
+/// Said once a query's results are in. A search that failed in part is not
+/// "no results" — saying so would claim there is nothing to find — and one
+/// that found nothing because it failed is an error the user must hear.
+fn results_announcement(query: &str, count: usize, incomplete: bool) -> (Class, String) {
+    match (count, incomplete) {
+        (0, false) => (Class::Info, t!("search-no-results", query = query)),
+        (0, true) => (Class::Urgent, t!("search-failed", query = query)),
+        (n, false) => (Class::Info, t!("search-result-count", count = n)),
+        (n, true) => (Class::Info, t!("search-result-count-partial", count = n)),
     }
 }
 
@@ -239,7 +252,7 @@ fn clear_results(inner: &Rc<Inner>) {
 
 fn first_result_row(inner: &Rc<Inner>) -> Option<gtk::ListBoxRow> {
     let index = inner.rows.borrow().iter().position(Option::is_some)?;
-    inner.list.row_at_index(index as i32)
+    inner.list.row_at_index(i32::try_from(index).ok()?)
 }
 
 fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
@@ -254,6 +267,8 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
         .is_some_and(|window| focus::is_within(&window, &[inner.list.clone().upcast()]));
     clear_results(inner);
     let now = now_unix();
+    // Built beside the list and put in place once, when every child is in.
+    let mut ids = Vec::with_capacity(rows.len());
     for row in rows {
         match row {
             SearchRow::Header(section) => {
@@ -273,7 +288,7 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                     .build();
                 widget_row.update_property(&[gtk::accessible::Property::Label(&section.title())]);
                 inner.list.append(&widget_row);
-                inner.rows.borrow_mut().push(None);
+                ids.push(None);
             }
             SearchRow::Chat(chat) => {
                 let facts = crate::chat_list::peer_facts(&inner.session, chat);
@@ -286,10 +301,11 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
                     &tg_summary::chat_row_label(chat, &facts, now),
                 )]);
                 inner.list.append(&widget_row);
-                inner.rows.borrow_mut().push(Some(chat.id));
+                ids.push(Some(chat.id));
             }
         }
     }
+    *inner.rows.borrow_mut() = ids;
     if focus_in_list {
         match first_result_row(inner) {
             Some(row) => {
@@ -305,23 +321,55 @@ fn render(inner: &Rc<Inner>, rows: &[SearchRow]) {
 #[cfg(test)]
 mod tests {
     use super::results_announcement;
+    use crate::announcer::Class;
+
+    fn said(query: &str, count: usize, incomplete: bool) -> String {
+        results_announcement(query, count, incomplete).1
+    }
 
     #[test]
     fn the_announcement_counts_results() {
-        assert_eq!(results_announcement("@ali", 0), "No results for @ali");
-        assert_eq!(results_announcement("@ali", 1), "1 result");
-        assert_eq!(results_announcement("@ali", 4), "4 results");
+        assert_eq!(said("@ali", 0, false), "No results for @ali");
+        assert_eq!(said("@ali", 1, false), "1 result");
+        assert_eq!(said("@ali", 4, false), "4 results");
+        assert_eq!(results_announcement("@ali", 0, false).0, Class::Info);
+    }
+
+    /// A failed search is never "no results": the user would conclude there
+    /// is nobody to find.
+    #[test]
+    fn a_failed_search_says_it_failed() {
+        assert_eq!(
+            results_announcement("@ali", 0, true),
+            (
+                Class::Urgent,
+                "The search for @ali could not be completed".to_owned()
+            )
+        );
+        assert_eq!(
+            results_announcement("@ali", 1, true),
+            (
+                Class::Info,
+                "1 result; part of the search could not be completed".to_owned()
+            )
+        );
+        assert_eq!(
+            said("@ali", 4, true),
+            "4 results; part of the search could not be completed"
+        );
     }
 
     #[test]
     fn the_announcement_reads_in_turkish() {
         tg_i18n::with_language("tr", || {
+            assert_eq!(said("@ali", 0, false), "@ali için sonuç bulunamadı");
+            assert_eq!(said("@ali", 1, false), "1 sonuç");
+            assert_eq!(said("@ali", 4, false), "4 sonuç");
+            assert_eq!(said("@ali", 0, true), "@ali araması tamamlanamadı");
             assert_eq!(
-                results_announcement("@ali", 0),
-                "@ali için sonuç bulunamadı"
+                said("@ali", 4, true),
+                "4 sonuç; aramanın bir bölümü tamamlanamadı"
             );
-            assert_eq!(results_announcement("@ali", 1), "1 sonuç");
-            assert_eq!(results_announcement("@ali", 4), "4 sonuç");
         });
     }
 }

@@ -348,6 +348,14 @@ search-result-count = { $count ->
     [one] { $count } result
    *[other] { $count } results
 }
+# A search of which some part failed (no connection, or the server refused
+# it) and that found nothing in the rest. $query is what the user typed.
+search-failed = The search for { $query } could not be completed
+# Results found while some part of the search failed, so more may exist.
+search-result-count-partial = { $count ->
+    [one] { $count } result; part of the search could not be completed
+   *[other] { $count } results; part of the search could not be completed
+}
 
 ## Searching messages in one conversation
 

@@ -201,6 +201,12 @@ pub struct ReportFlow {
     pending_heading: String,
     current: Option<Step>,
     history: Vec<Step>,
+    /// What the user has written in the comment box, whichever page is on
+    /// screen. Unigram keeps one text box for the whole popup and only hides
+    /// it between comment pages, so a comment survives Back and a return to
+    /// the same page; this is that box's text, carried with the walk so it
+    /// also survives the trip through selection mode.
+    comment_draft: String,
 }
 
 impl ReportFlow {
@@ -217,6 +223,7 @@ impl ReportFlow {
             pending_heading: t!("core-report-heading"),
             current: None,
             history: Vec::new(),
+            comment_draft: String::new(),
         }
     }
 
@@ -329,7 +336,24 @@ impl ReportFlow {
             ..base
         };
         self.pending_heading = self.heading().to_owned();
+        self.set_comment_draft(text);
         true
+    }
+
+    /// What the comment box should hold when a comment page is shown: what
+    /// the user last wrote in it, on this page or an earlier visit to one.
+    /// A page re-shown by Back, or reached again from the same option, must
+    /// not come back empty — the words would be lost, and an optional
+    /// comment page would offer to send nothing in their place.
+    pub fn comment_draft(&self) -> &str {
+        &self.comment_draft
+    }
+
+    /// Keeps what is in the comment box now, as the user types it.
+    pub fn set_comment_draft(&mut self, text: &str) {
+        if self.comment_draft != text {
+            text.clone_into(&mut self.comment_draft);
+        }
     }
 
     /// The user chose the messages the server asked for. The walk resumes
@@ -568,6 +592,49 @@ mod tests {
         // second option can be chosen from it.
         assert!(flow.request().option_id.is_empty());
         assert!(!flow.can_go_back());
+    }
+
+    /// A comment page shown again — by Back, or reached again through the
+    /// same option — holds what the user wrote there, sent or not.
+    #[test]
+    fn a_comment_page_shown_again_keeps_what_was_written() {
+        let spam = ReportOption {
+            id: vec![1],
+            text: "Spam".to_owned(),
+        };
+        let mut flow = ReportFlow::new(Vec::new());
+        assert_eq!(flow.comment_draft(), "");
+        flow.accept(ReportChatResult::OptionRequired {
+            title: String::new(),
+            options: vec![spam.clone()],
+        });
+        flow.choose(&spam);
+        flow.accept(ReportChatResult::TextRequired {
+            option_id: vec![2],
+            is_optional: true,
+        });
+
+        // Typed, then Back to the options and the same option again.
+        flow.set_comment_draft("they keep messaging me");
+        assert!(matches!(
+            flow.back(),
+            Some(ReportPrompt::ChooseOption { .. })
+        ));
+        flow.choose(&spam);
+        flow.accept(ReportChatResult::TextRequired {
+            option_id: vec![2],
+            is_optional: true,
+        });
+        assert_eq!(flow.comment_draft(), "they keep messaging me");
+
+        // Sent, answered with a further page, then Back to the comment.
+        assert!(flow.comment("they keep messaging me, daily"));
+        flow.accept(ReportChatResult::OptionRequired {
+            title: "More".to_owned(),
+            options: vec![spam.clone()],
+        });
+        assert!(matches!(flow.back(), Some(ReportPrompt::EnterText { .. })));
+        assert_eq!(flow.comment_draft(), "they keep messaging me, daily");
     }
 
     #[test]

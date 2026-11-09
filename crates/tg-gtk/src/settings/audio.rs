@@ -1,9 +1,10 @@
 //! The microphone and speaker the whole application uses.
 //!
-//! One choice, not one per feature: see `audio.rs` for why, and for how the
-//! same id reaches GStreamer, NTgCalls and the sound server. The list is
-//! rebuilt on every visit because devices are plugged in and unplugged while
-//! the app runs — the same reason the account categories re-read the server.
+//! One choice, not one per feature: see [`crate::audio`] for why, and for
+//! how the same id reaches GStreamer, NTgCalls and the sound server. The list
+//! is rebuilt on every visit because devices are plugged in and unplugged
+//! while the app runs — the same reason the account categories re-read the
+//! server.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -91,8 +92,8 @@ fn device_row(
                 (Direction::Output, false) => t!("settings-audio-speaker-set", device = device),
             };
             ctx.prefs.update(|settings| match direction {
-                Direction::Input => settings.audio_input = chosen.clone(),
-                Direction::Output => settings.audio_output = chosen.clone(),
+                Direction::Input => settings.audio_input = chosen,
+                Direction::Output => settings.audio_output = chosen,
             });
             ctx.announcer.announce(Class::Info, &spoken);
         }
@@ -129,10 +130,20 @@ fn device_row(
                 })
                 .collect();
             let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            // Always found: "System default" is entry 0 and a remembered
+            // device was added above if it was missing. Not finding it would
+            // redraw that device as "System default" — the outcome the list
+            // is built to avoid — so it is logged rather than passed over.
             let selected = options
                 .iter()
                 .position(|option| option.id == preference.id)
-                .unwrap_or(0) as u32;
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        id = %preference.id,
+                        "the audio preference is missing from its own option list"
+                    );
+                    0
+                }) as u32;
 
             *choices.borrow_mut() = options;
             set_choices(&ctx, &drop_down, &label_refs, selected);

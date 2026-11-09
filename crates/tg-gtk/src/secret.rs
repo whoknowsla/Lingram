@@ -67,11 +67,11 @@ pub fn present_encryption_key(
         .build();
     // A pending secret chat has no key yet. Saying so is the whole answer;
     // an empty box would read as a broken dialog.
-    view.buffer().set_text(&if key_text.is_empty() {
-        t!("secret-key-pending")
+    if key_text.is_empty() {
+        view.buffer().set_text(&t!("secret-key-pending"));
     } else {
-        key_text.clone()
-    });
+        view.buffer().set_text(&key_text);
+    }
     // The view renames itself from its own contents, so the name is set
     // explicitly and the description carries what it is for.
     view.update_property(&[

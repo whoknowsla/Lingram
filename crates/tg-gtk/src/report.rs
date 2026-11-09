@@ -62,6 +62,9 @@ struct Dialog {
     send_enabled: Cell<bool>,
     on_messages_required: Option<Rc<dyn Fn(ReportFlow)>>,
     on_close: Rc<dyn Fn()>,
+    /// The dialog's one strong reference to itself while its window is open:
+    /// every handler on its widgets holds it weakly. Let go by [`release`].
+    keeper: RefCell<Option<Rc<Dialog>>>,
 }
 
 /// Opens the report walk for `flow`, which already carries the message ids
@@ -245,12 +248,14 @@ fn build(
         send_enabled: Cell::new(false),
         on_messages_required,
         on_close,
+        keeper: RefCell::new(None),
     });
 
     // `Dialog` holds its widgets, so every handler on them holds it weakly;
     // a strong one would be a cycle that leaked the window, the session and
     // the caller's callbacks with every report. The one strong reference is
-    // this window's own, below, and it is let go when the window closes.
+    // the dialog's own keeper, let go when the window closes.
+    dialog.keeper.replace(Some(Rc::clone(&dialog)));
     crate::widgets::close_on_click(&cancel, &window);
     back.connect_clicked({
         let dialog = Rc::downgrade(&dialog);
@@ -271,19 +276,28 @@ fn build(
 
     wire_keys(&dialog);
     window.connect_close_request({
-        let keeper = RefCell::new(Some(Rc::clone(&dialog)));
+        let dialog = Rc::downgrade(&dialog);
         move |_| {
-            // Taken, so `on_close` runs once however many times the window
-            // is asked to close, and so the dialog can be freed once any
-            // request still in flight has answered.
-            if let Some(dialog) = keeper.borrow_mut().take() {
-                dialog.closed.set(true);
-                (dialog.on_close)();
+            if let Some(dialog) = dialog.upgrade() {
+                release(&dialog);
             }
             glib::Propagation::Proceed
         }
     });
     dialog
+}
+
+/// The window is going: marks the dialog closed, runs `on_close` and lets go
+/// of the keeper. Once only, however many times or ways the window is asked
+/// to go, and afterwards the dialog lives only as long as a request still in
+/// flight holds it.
+fn release(dialog: &Rc<Dialog>) {
+    let Some(kept) = dialog.keeper.take() else {
+        return;
+    };
+    dialog.closed.set(true);
+    (dialog.on_close)();
+    drop(kept);
 }
 
 /// Sends the pending request and renders whatever comes back.
@@ -362,9 +376,16 @@ fn render(dialog: &Rc<Dialog>, prompt: &ReportPrompt) {
                     // finds it there rather than moving it a second time.
                     // Hidden first, so what selection mode announces comes
                     // from a window still on screen, not from this one.
+                    //
+                    // Released and destroyed by hand rather than through
+                    // `close()`, which does nothing to a window GTK no longer
+                    // counts as realized: closing the hidden window relied on
+                    // GTK keeping it realized. The close handler would do no
+                    // more than `release` does.
                     dialog.ui.window.set_visible(false);
                     resume(flow);
-                    dialog.ui.window.close();
+                    release(dialog);
+                    dialog.ui.window.destroy();
                 }
                 None => {
                     // Reached from a chat row or a profile, where there is no
@@ -512,9 +533,9 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
     // A `GtkTextView` renames itself from its own contents, so the name comes
     // from the relation to a real label rather than from a `Label` property.
     view.update_relation(&[gtk::accessible::Relation::LabelledBy(&[label.upcast_ref()])]);
-    view.update_property(&[gtk::accessible::Property::Description(
-        &tg_summary::report_comment_info(&dialog.kind),
-    )]);
+    // Said with the box when it takes focus, and shown below it for the eye.
+    let info = tg_summary::report_comment_info(&dialog.kind);
+    view.update_property(&[gtk::accessible::Property::Description(&info)]);
     let scroller = gtk::ScrolledWindow::builder()
         .child(&view)
         .vexpand(true)
@@ -524,7 +545,7 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
     dialog.ui.body.append(&scroller);
 
     let info = gtk::Label::builder()
-        .label(tg_summary::report_comment_info(&dialog.kind))
+        .label(info)
         .wrap(true)
         .xalign(0.0)
         .build();
@@ -537,6 +558,7 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
                 return;
             };
             let text = buffer_text(buffer);
+            dialog.flow.borrow_mut().set_comment_draft(&text);
             let length = text.chars().count();
             let over = length.saturating_sub(MAX_REPORT_TEXT);
             if over > 0 {
@@ -554,6 +576,13 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
             }
         }
     });
+    // What was written here before — before Back, or before the walk went
+    // through selection mode — comes back with the page. Put in after the
+    // handler is connected, so Send and the length check follow it.
+    let draft = dialog.flow.borrow().comment_draft().to_owned();
+    if !draft.is_empty() {
+        view.buffer().set_text(&draft);
+    }
     dialog.comment_view.replace(Some(view.clone()));
 
     announce_page(dialog, name);
@@ -561,6 +590,11 @@ fn render_comment(dialog: &Rc<Dialog>, is_optional: bool) {
 }
 
 fn submit_comment(dialog: &Rc<Dialog>) {
+    // Checked before the flow is touched: `comment` rewrites the pending
+    // request, which must stay the one in flight until its answer is in.
+    if dialog.busy.get() {
+        return;
+    }
     let Some(view) = dialog.comment_view.borrow().clone() else {
         return;
     };

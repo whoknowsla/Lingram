@@ -147,7 +147,9 @@ impl Session {
     /// Runs the three chat searches Unigram issues and returns them grouped
     /// (`SearchChatsViewModel.LoadChatsAndContacts*`, `LoadGlobalSearch`).
     /// Errors in one section never blank the others — a failed global lookup
-    /// still leaves the local matches usable.
+    /// still leaves the local matches usable — but they are not hidden
+    /// either: [`RawResults::incomplete`](crate::search::RawResults::incomplete)
+    /// says one failed, so an empty answer is not reported as "no results".
     pub async fn search_chats(&self, query: &str) -> crate::search::RawResults {
         let query = crate::search::normalize_query(query);
         if query.is_empty() {
@@ -163,19 +165,22 @@ impl Session {
             self.search_call(json!({"@type": "searchPublicChats", "query": query})),
         );
         crate::search::RawResults {
-            local,
-            on_server,
-            public,
+            incomplete: local.is_none() || on_server.is_none() || public.is_none(),
+            local: local.unwrap_or_default(),
+            on_server: on_server.unwrap_or_default(),
+            public: public.unwrap_or_default(),
         }
     }
 
-    async fn search_call(&self, request: Value) -> Vec<Chat> {
+    /// One of the searches; `None` when TDLib refused it (logged), which is
+    /// not the same answer as no match.
+    async fn search_call(&self, request: Value) -> Option<Vec<Chat>> {
         let name = request["@type"].as_str().unwrap_or("?").to_owned();
         match self.handle.send_raw(request).await {
-            Ok(response) => self.resolve_chats(&response).await,
+            Ok(response) => Some(self.resolve_chats(&response).await),
             Err(e) => {
                 tracing::debug!(request = %name, error = %e, "chat search failed");
-                Vec::new()
+                None
             }
         }
     }

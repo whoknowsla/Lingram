@@ -42,6 +42,10 @@ settings-account-bio-updated = Bio updated
 # Applying the name before this visit's read of the profile has landed:
 # the half not yet read would have been sent empty.
 settings-account-name-not-read = The name was not changed: your profile has not been read from Telegram yet
+# Applying the username or the bio before this visit's read has landed, or
+# after it failed: the field may not show what Telegram holds.
+settings-account-username-not-read = The username was not changed: your profile has not been read from Telegram yet
+settings-account-bio-not-read = The bio was not changed: your profile has not been read from Telegram yet
 # $error is the reason as TDLib gave it.
 settings-account-profile-unreadable = Your profile could not be read: { $error }
 # The row's title, its button, and the button that confirms it.

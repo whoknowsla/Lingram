@@ -42,6 +42,8 @@ settings-account-bio-updated = Biyografi güncellendi
 # Bu ziyaretteki profil okuması tamamlanmadan ad uygulanmak istendiğinde
 # söylenir: henüz okunmamış yarısı boş gönderilmiş olurdu.
 settings-account-name-not-read = Ad değiştirilmedi: profiliniz henüz Telegram'dan okunmadı
+settings-account-username-not-read = Kullanıcı adı değiştirilmedi: profiliniz henüz Telegram'dan okunmadı
+settings-account-bio-not-read = Biyografi değiştirilmedi: profiliniz henüz Telegram'dan okunmadı
 # $error TDLib'in bildirdiği nedendir.
 settings-account-profile-unreadable = Profiliniz okunamadı: { $error }
 # Satırın başlığı, düğmesi ve onu onaylayan düğme.

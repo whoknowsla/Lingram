@@ -255,6 +255,8 @@ search-description = Bir ad veya @kullanıcıadı yazın. Aşağı ok sonuçlara
 search-results = Arama sonuçları
 search-no-results = { $query } için sonuç bulunamadı
 search-result-count = { $count } sonuç
+search-failed = { $query } araması tamamlanamadı
+search-result-count-partial = { $count } sonuç; aramanın bir bölümü tamamlanamadı
 
 ## Bir sohbetin mesajlarında arama
 

@@ -255,11 +255,13 @@ pub(super) fn about(ctx: &Rc<Ctx>) -> Category {
     ));
     // The file really in use, not where it usually is: the data directory
     // follows `XDG_DATA_HOME`, and the user reading this is usually about to
-    // go and look at it.
-    row.add_row(&action_row(
-        &t!("settings-about-settings-file"),
-        &ctx.prefs.file().display().to_string(),
-    ));
+    // go and look at it. Preferences held only in memory have none to name.
+    if let Some(file) = ctx.prefs.file() {
+        row.add_row(&action_row(
+            &t!("settings-about-settings-file"),
+            &file.display().to_string(),
+        ));
+    }
     row
 }
 
