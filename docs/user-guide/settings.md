@@ -1,0 +1,270 @@
+# Settings
+
+Settings is the second tab of the main window, beside Chats. It holds your
+Telegram account's settings, which Telegram keeps, and Lingram's own
+preferences, which are kept on this computer.
+
+## Opening Settings
+
+1. Press `Ctrl+2`. Lingram says "Settings" and puts focus in the list of
+   categories. You can also `Tab` to the tab switcher and choose
+   **Settings** there.
+2. The list is called "Settings categories". Move with `Up` and `Down`. Each
+   row is read as the category's name followed by a short summary of what is
+   in it.
+3. Press `Enter` to open a category. It opens as a page of its own, and
+   Lingram says the page's name. Focus moves to the start of the page.
+
+The list has twelve categories, in this order: Account, Notifications and
+sounds, Privacy and security, Data and storage, Audio, Calls, Devices and
+connections, Appearance, Language, Accessibility and behaviour, Keyboard
+shortcuts and About. Each has a section below.
+
+The category list is one `Tab` stop: `Tab` from it goes to the tab switcher.
+Inside a page, `Tab` and `Shift+Tab` move between its controls.
+
+## Going back to the list
+
+Any of these returns from a category page to the list of categories, with
+focus on the row you opened:
+
+- `Escape`;
+- `Alt+Left`;
+- the **Back** button in the page's header.
+
+Lingram says "Settings" when you are back. In Keyboard shortcuts, which has
+pages of its own inside it, each of these goes back one page.
+
+While a category page is open, `Escape` only goes back within Settings; it
+does not reach a conversation open in the Chats tab.
+
+## Values come from Telegram each time
+
+Account, notification, privacy, data and device settings belong to your
+Telegram account, and another device can change them at any moment. Lingram
+therefore reads them from Telegram each time you open the category, and
+writes each change straight back. A control stays unavailable until its
+value has been read, so it never shows a value that is not really in force.
+
+If a value could not be read, the row says "Could not be read" with the
+reason. If Telegram refuses a change, Lingram says so and shows the value
+Telegram still holds.
+
+The audio and camera lists are refreshed each time you open their category,
+so a device you have just plugged in is listed. The other categories are
+Lingram's own preferences; they take effect immediately.
+
+## Account
+
+Your name, username, bio and phone number.
+
+- **First name**, **Last name**, **Username** and **Bio**: text fields. Type
+  the new value and press `Enter`, or the apply button that appears, to save
+  it. Lingram says "Name updated", "Username updated" or "Bio updated".
+- **Phone number**: shown, not changeable here.
+- **Log out**: "Ends this session and erases the local database". Lingram
+  asks "Log out?" and warns "You will need the login code again to come
+  back." The question's default button is **Cancel**.
+
+## Notifications and sounds
+
+Notifications per chat type, plus the send and receive cues.
+
+For each of **Private chats**, **Groups** and **Channels** there are three
+switches:
+
+- "notifications": whether chats of this type notify you at all;
+- "message preview": "Show who wrote and what they wrote" in the
+  notification;
+- "pinned messages": whether a pinned message notifies you.
+
+The rows are named with the chat type first, for example "Groups, message
+preview". Individual chats can still be muted from their own menu.
+
+**Sound cues** ("Play a sound when a message is sent or received") is
+Lingram's own setting. When it is on, a short sound plays when a message you
+sent is delivered to Telegram, and when a message arrives in the open
+conversation, as long as the window is active and the chat is not muted. The
+sounds of calls are not affected by it.
+
+## Privacy and security
+
+Who can see you, exceptions, two-step verification and blocked people.
+
+For each of these eight settings, a drop-down **Who can see this** chooses
+**Everybody**, **My contacts** or **Nobody**:
+
+- Last seen and online
+- Profile photo
+- Phone number
+- Forwarded messages link back to me
+- Calls
+- Group and channel invites
+- Finding me by phone number
+- Voice messages
+
+Below each one are two rows for exceptions, for example "Calls, always
+allow" ("People who can see it whatever the answer above says") and "Calls,
+never allow" ("People who can never see it"). Their **Choose…** button opens
+a list of people to tick.
+
+The page also has:
+
+- **Messages stored on this device**: whether this account's message
+  database is encrypted with a key kept in your desktop's password store,
+  and why not if it is not. This is read-only.
+- **Two-step verification**: **Change…** opens a dialog to set, change or
+  remove the password that Telegram asks for in addition to the login code.
+- **Blocked people**: everyone you have blocked, each with an **Unblock**
+  button. People are blocked from their chat's menu; see
+  [Chats, groups and channels](chats.md).
+
+## Data and storage
+
+Cache, network use, auto-download, folders and stickers.
+
+- **Storage used**: how much space Telegram's files and database take on
+  this computer. **Clear cache** deletes the downloaded files.
+- **Network used**: how much has been received and sent. **Reset
+  statistics** starts the count again.
+- **Auto-download on wi-fi**, **Auto-download on mobile data** and
+  **Auto-download on other connections**: switches that let Telegram
+  "Download photos and small files without asking" on each kind of network.
+- **Delete new messages after**: the auto-delete timer for chats you start
+  from now on: **Off**, **After 1 day**, **After 1 week** or **After 1
+  month**.
+- **Chat folders**: your folders, with **New folder…** to create one (a
+  name and at least one chat) and **Delete** on each folder. The chats in a
+  deleted folder are not deleted.
+- **Sticker sets**: your installed sticker sets, each with **Remove**.
+
+## Audio
+
+The microphone and speaker used everywhere: calls, voice messages, media
+playback and sounds.
+
+- **Microphone** ("Records voice messages and calls").
+- **Speaker** ("Plays voice messages, media, sound cues and calls").
+
+Each is a drop-down. The first choice, **System default**, follows whatever
+the system is using. A device you chose that is now unplugged stays in the
+list as its name followed by "not connected"; meanwhile Lingram uses the
+system default, and it goes back to your device when it returns. Lingram
+says the change, for example "Speaker set to" and the device's name.
+
+A private call that is already running follows a change made here. To change
+a device for the current call only, use the call window's own menus; see
+[Calls](calls.md#audio-and-camera-devices).
+
+## Calls
+
+The camera for video calls, and the call media engine.
+
+- **Camera**: the camera that new video calls use, with **System default**
+  first. An unplugged camera is listed as "not connected", as above.
+- **Call media engine**: the version of the installed call library.
+
+If the call library is not installed, the page shows only **Call media
+unavailable** with the instruction to run the setup script and restart
+Lingram; see [Troubleshooting](troubleshooting.md#calls-do-not-work).
+
+## Devices and connections
+
+Logged-in devices, connected websites and proxies.
+
+- **Other devices**: every other device signed in to this account, each with
+  **Log out**, and **Log out everywhere else**, which asks first.
+- **Log out idle devices**: devices you have not used for this long are
+  signed out: **After 1 week**, **After 1 month**, **After 3 months** or
+  **After 6 months**.
+- **Connected websites**: websites you logged in to with Telegram, each with
+  **Disconnect**, and **Disconnect all**, which asks first.
+- **Proxies**: the proxies you have added, with **Use** and **Remove** on
+  each. **Add a proxy…** opens a form with **Server**, **Port**, **Type**
+  (SOCKS5, HTTP or MTProto), **Username, optional**, **Password, optional**
+  and **MTProto secret**, and the button **Add and use**. **Connect directly**
+  with its button **Use no proxy** stops using any proxy.
+
+## Appearance
+
+Theme, message text size, and where conversations open.
+
+- **Theme**: **Follow the system**, **Light** or **Dark**.
+- **Message text size**: a number that multiplies the size of the
+  conversation's text, from 0.8 to 2. Use `Up` and `Down` to change it.
+- **Split view: conversations in their own window**: when on, opening a chat
+  opens a separate window holding only that conversation. `Tab` stays inside
+  it, and `Escape` closes it and returns to the chat list. See
+  [Split view](navigation.md#split-view-a-conversation-in-its-own-window).
+
+## Language
+
+The language Lingram is shown and spoken in.
+
+- **Language**: a drop-down listing every language Lingram is available in,
+  each under its own name: currently English and Türkçe (Turkish).
+- **Restart Lingram**, with its button **Restart now**: shown only while the
+  language you chose is not yet the one in use.
+
+Until you choose a language, Lingram follows your system's language, and
+uses English if your system's language is not available. Once you choose
+one, your choice is used from then on.
+
+Menus, labels and announcements use the chosen language, and Telegram is
+told it too, so bots and service messages can answer in it. A change takes
+effect when Lingram restarts: Lingram says, for example, "Türkçe will be used
+when Lingram restarts", and the line under the drop-down says which language
+is in use now and which one comes after the restart. **Restart now** closes Lingram and opens it again in the new
+language; drafts are kept. During a call it refuses and says to restart after
+the call.
+
+## Accessibility and behaviour
+
+How much is spoken, which key sends, voice message speed and read receipts.
+
+- **Spoken announcements** ("How much the app says on its own"):
+  - **Quiet, only errors and what I ask for**
+  - **Important, also new messages and drafts** (the default)
+  - **Verbose, also confirmations such as Copied**
+
+  What each level lets through is described in the
+  [Accessibility guide](accessibility.md#how-lingram-speaks).
+- **Enter sends the message** (on by default): "When off, Enter starts a new
+  line and Ctrl+Enter sends". `Shift+Enter` always starts a new line.
+- **Voice message speed**: the speed every voice message starts at, from
+  0.25× to 2× in steps of 0.25; normal is 1×. `Shift+Left` and `Shift+Right`
+  still change the speed of the one playing.
+- **Mark messages as read while reading** (on by default): "When off,
+  messages stay unread until you send something".
+
+## Keyboard shortcuts
+
+Change the keys for search, attaching, message actions and calls.
+
+The page lists the four shortcut categories (General, Conversation, Message
+history and Calls), each with its number of shortcuts, and the button
+**Reset all shortcuts**. `Enter` on a category opens its list; `Enter` on a
+shortcut opens the window that captures a new key. The procedure, the keys
+that are not allowed and what happens when a key is taken are in
+[Keyboard shortcuts](keyboard-shortcuts.md#changing-a-shortcut).
+
+## About
+
+Lingram's version, and **Settings file**, which shows where Lingram's own
+preferences are saved.
+
+## Where preferences are kept
+
+Lingram's own preferences (sound cues, the audio and camera choices,
+appearance, language, announcements, the send key, voice message speed,
+reading behaviour, media volume and your keyboard shortcuts) are saved in one
+file shared by all your accounts:
+
+`~/.local/share/lingram/settings.json`
+
+If the `XDG_DATA_HOME` environment variable is set, the file is
+`$XDG_DATA_HOME/lingram/settings.json` instead. Settings > About shows the
+exact path. If Lingram cannot save there, About says "None: these
+preferences are not saved, and last only until Lingram closes".
+
+Telegram account settings are not in this file; they are kept by Telegram.

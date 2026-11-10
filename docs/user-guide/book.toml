@@ -1,0 +1,25 @@
+# mdBook configuration. Pages are the Markdown files beside this one, so
+# links between the two books are the same on GitHub and in the built HTML
+# (see docs/README.md). Build with `mdbook build` from this directory; the
+# output goes to target/book/user-guide at the repository root.
+
+[book]
+title = "Lingram User Guide"
+description = "How to install and use Lingram, a keyboard-first, screen-reader-first Telegram client for Linux."
+authors = ["The Lingram contributors"]
+language = "en"
+src = "."
+
+[build]
+build-dir = "../../target/book/user-guide"
+# A SUMMARY.md entry without its page is an error, never a blank page.
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/whoknowsla/Lingram"
+# Chapter numbers are noise when every heading is read aloud.
+no-section-label = true
+additional-js = ["../shared/keyboard.js"]
+
+[output.html.search]
+enable = true

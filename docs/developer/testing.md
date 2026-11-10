@@ -1,0 +1,244 @@
+# Testing
+
+This page describes how Lingram is tested: where the tests are, how to run
+all of them or one, the diagnostics that are ignored by default and why they
+take a process-wide lock, the display tests, the deterministic accessibility
+check, what CI runs, how to use Telegram's test data centre, and what no
+automated test can prove.
+
+## Where the tests are
+
+- **Unit tests** sit in a `#[cfg(test)] mod tests` at the bottom of the
+  module they test, in every crate. This is where nearly all of them are:
+  the pure decision functions in `tg-core` (`interaction.rs`, `actions.rs`,
+  `loader.rs`, `history.rs`, `permissions.rs`, `group_call.rs` and the rest),
+  the narrations in `tg-summary`, the TDLib routing in `td-client`, and the
+  helpers in `tg-gtk` that can be tested without a display.
+- **Integration tests** are in `crates/*/tests/`:
+  - `crates/td-client/tests/shutdown.rs`: the TDLib receive thread can be
+    joined.
+  - `crates/tg-core/tests/shutdown.rs` and
+    `crates/tg-core/tests/shutdown_before_start.rs`: process-wide teardown,
+    including a runtime nothing had started.
+  - `crates/tg-i18n/tests/catalogs.rs` and `crates/tg-i18n/tests/wording.rs`:
+    the catalog checks described in
+    [localization](localization.md#what-the-tests-enforce).
+
+Each shutdown test is the only test in its binary, and must stay so: the
+TDLib runtime and the tg-core runtime are process-wide and never start again
+after shutdown, and Cargo runs the tests of one binary in parallel, so a
+second test there would fail at random.
+
+Tests that need private scratch files use `tg_core::private_files::Scratch`,
+an owner-only directory with a random name that is removed when dropped.
+Other crates' tests get it through `tg-core`'s `test-support` feature, which
+`tg-gtk` enables only as a dev-dependency.
+
+## Running tests
+
+The headless suite needs TDLib (the `td-client` tests and the shutdown
+tests create clients and use `td_execute`), but no display, no GTK session
+and no network:
+
+```sh
+cargo test --workspace                 # everything that is not ignored
+cargo test -p tg-core                  # one crate
+cargo test -p tg-core attach_flags_follow_900s_rule   # tests whose name contains this
+cargo test -p tg-gtk -- --ignored widgets::           # ignored tests matching a filter
+```
+
+The filter is a substring of the test's path, such as
+`history::tests::attach_flags_follow_900s_rule`; a module name followed by
+`::` selects that module's tests.
+
+## Ignored diagnostics and process globals
+
+Some tests are marked `#[ignore]` with a reason, and run only when asked for
+with `--ignored`. They fall into four groups:
+
+- **Display tests** (`"requires a display"`), in `crates/tg-gtk/src/widgets.rs`,
+  `menu.rs` and `keymap.rs`.
+- **Optional runtime tests** that need libmpv (`mpv.rs`, one of them also a
+  display) or initialise GStreamer (`voice.rs`).
+- **Native media diagnostics** that initialise the installed NTgCalls engine
+  or print this machine's real call devices (`call_native.rs`).
+- **Measurements** that time something rather than check it: native-callback
+  polling cost (`calls.rs`), binding NTgCalls or libmpv once versus each time
+  (`call_native.rs`, `mpv.rs`), and parsing a message page by hand versus with
+  serde (`crates/tg-core/src/types.rs`).
+
+Every test that touches a process-global resource takes
+`process_globals::lock()` first (`crates/tg-gtk/src/process_globals.rs`).
+The Rust test harness runs every test in one process on a thread of its own,
+even with `--test-threads=1`, and two of the things these tests use exist
+once per process:
+
+- **GTK and the default main context.** gtk-rs records the thread that first
+  calls `gtk::init` and panics if any other thread calls it, and `gtk::init`
+  acquires the default main context for good, so no other thread can acquire
+  it afterwards.
+- **The dynamically loaded media libraries.** One measurement really unloads
+  libmpv, which breaks any player another test holds open; NTgCalls carries
+  its own GLib and is opened with `RTLD_DEEPBIND`, so opening it while libmpv
+  is starting a player breaks the player.
+
+Overlapping either pair fails whichever test loses the race, and the failure
+moves between tests like flakiness. `lock` is a plain mutex, not reentrant:
+code holding it must not call `lock` or `with_gtk` again. A poisoned lock is
+adopted, so one failed test does not fail every later one.
+
+For the same reason, code under test must not depend on the process-default
+main context: player timers attach to the thread-default context instead
+(`attach_tick` in `crates/tg-gtk/src/mpv.rs`).
+
+## Display tests
+
+A test that needs GTK runs its body through `process_globals::with_gtk`,
+which sends it to the process's one long-lived GTK thread, initialises GTK
+there and holds the lock while it runs:
+
+- A panic in the body (a failed assertion) is caught on the GTK thread, so
+  the thread survives for the next test, and re-raised on the test's own
+  thread, so the test still fails with its own message.
+- A body that has not answered within 120 seconds fails its test, and every
+  later display test then fails at once rather than queue behind it, since
+  GTK cannot be started again on another thread.
+
+Display tests need a display and an accessibility bus. Run them as CI does:
+
+```sh
+xvfb-run -a dbus-run-session -- cargo test -p tg-gtk -- --ignored widgets::
+```
+
+## The deterministic AT-SPI fixture
+
+Unit tests cannot prove what the accessibility tree looks like. The fixture
+does, without a Telegram account and without network access.
+
+- **`crates/tg-gtk/src/atspi_fixture.rs`** builds a fixed window titled
+  "Lingram Accessibility Fixture", with sample chats, a message history, a
+  poll, a payment form, video and audio players, the composer and the
+  keyboard shortcut settings, using the real builders where it can. It
+  creates no TDLib client. It is entered when `LINGRAM_ATSPI_FIXTURE` is set
+  to any value (`crates/tg-gtk/src/main.rs`); ordinary start-up never reaches
+  it. Its language comes from `LINGRAM_LANGUAGE`, defaulting to English.
+- **`scripts/check-atspi.sh`** checks its tools first (`cargo`, `xvfb-run`,
+  `dbus-run-session`, `python3`, `timeout`, and Python's AT-SPI bindings),
+  builds `lingram` and takes the executable's path from Cargo's own messages,
+  so a stale binary elsewhere is never checked. It then runs the check under
+  `xvfb-run -a dbus-run-session`, once with `LINGRAM_LANGUAGE=en` and once with
+  `tr`, each limited to 180 seconds, and says which language failed.
+- **`scripts/check_atspi.py`** starts the binary with `GTK_A11Y=atspi` and
+  `LINGRAM_ATSPI_FIXTURE=1`, finds the fixture window, waits until the tree
+  settles, and walks it.
+
+What the check asserts in every language:
+
+- the tree is bounded (at most 220 nodes);
+- every focusable node has an accessible name, unless it is inside a named
+  composite control;
+- nothing but a real combo box is expandable, because Orca appends
+  "collapsed" to any expandable node.
+
+In English it also asserts:
+
+- the required nodes exist by name, among them **Navigation menu**,
+  **Search chats**, **Chat list**, **Search messages**, **Message history**,
+  **Poll answers**, **Vote**, the card fields, the player controls,
+  **Attach**, **Emoji picker**, **Message**, **Shortcut categories** and
+  **Reset all shortcuts**;
+- the inactive account surface does not leak into the tree;
+- each row narration is a single node, and decorative row content does not
+  appear in the tree;
+- the poll exposes two radio buttons whose checked state matches the chosen
+  answer;
+- the card validation problem is a live status;
+- lists and controls describe their keys: the one-tab-stop instruction, the
+  message search shortcut, the emoji picker's category keys, the comments
+  key on a channel post, the playback and player keys;
+- the playback speed control is a combo box;
+- the language chooser is one combo box named **Language** whose
+  description says a change applies when Lingram restarts.
+
+In Turkish it asserts that none of a list of names the real builders give in
+English survives, and that the language chooser is one combo box named
+**Dil** showing **Türkçe**.
+
+The check never injects keyboard events. It reads roles, names, states and
+descriptions only.
+
+## Tests in CI
+
+- **`.github/workflows/accessibility.yml`**, on pushes to `main` and on pull
+  requests, runs `scripts/check-atspi.sh` and the display tests in
+  `widgets::` under Xvfb, and fails if no display test ran.
+- **`.github/workflows/release.yml`** runs `cargo fmt --all --check`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` and
+  `cargo test --locked --workspace` before every release build.
+
+No workflow runs the full headless suite or Clippy on pull requests, so run
+them yourself before pushing. The other ignored tests are never run in CI;
+run the ones related to your change by hand. Details are in
+[CI and releases](ci-and-releases.md).
+
+## The Telegram test data centre
+
+Set `LINGRAM_TEST_DC` to any value to create every client with TDLib's
+`use_test_dc` parameter, which connects to Telegram's test servers instead of
+production (`crates/tg-core/src/session/mod.rs`, `Session::start`). Test
+accounts are separate from real ones and can be created and thrown away for
+manual testing. Use a separate data directory as well, for example by
+setting `XDG_DATA_HOME` to a scratch directory, so test accounts never share
+`accounts.json` or database directories with your real ones.
+
+## Checking a live build
+
+To confirm what a change looks like to a screen reader in the real
+application, inspect the running Lingram's accessibility tree read-only with
+Python's AT-SPI bindings:
+
+```python
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+desktop = Atspi.get_desktop(0)
+for i in range(desktop.get_child_count()):
+    app = desktop.get_child_at_index(i)
+    if app and app.get_name() == "lingram":
+        print(app.get_role_name(), app.get_child_count())
+```
+
+From the application node, walk the children and check roles, names,
+descriptions and states such as `FOCUSABLE`, `EXPANDABLE` and `CHECKED`; that
+no row's text is duplicated in its children; and that focus lands where it
+should, for example on a chat row at start-up. Reading the tree this way does
+not move focus or disturb the user.
+
+## What automated tests cannot prove
+
+The unit tests prove decisions, the catalog tests prove wording, and the
+fixture proves the shape of one fixed tree. None of them proves:
+
+- **What Orca actually says**, in which order, and whether an announcement is
+  heard or cut off. GTK, AT-SPI and Orca versions differ between machines,
+  and CI runs the GTK 4.14 of Ubuntu 24.04, which may be older than yours.
+- **Behaviour with a live account**: real chats, real history paging, real
+  calls, notifications and the secret store.
+- **Keyboard behaviour end to end**: that a key reaches the handler you expect
+  in every context and that focus goes where it should afterwards.
+
+So every change to the interface needs a manual pass with Orca, keyboard
+only, on a live account, before it is merged: open the affected surface,
+reach every control with the keyboard, listen to what is said, and check that
+failures are announced. When you report on a change, say which parts you
+observed with Orca, which you only reasoned about, and which still need that
+manual pass.
+
+## No synthetic key injection
+
+Tests and checks never inject synthetic key presses or pointer events, with
+`xdotool` or anything else. Injected input steals focus from whatever the
+person at the machine is doing, and for a screen-reader user that means
+losing their place. The fixture check reads the tree only, and keyboard and
+speech behaviour are confirmed by a person using the keyboard and Orca.

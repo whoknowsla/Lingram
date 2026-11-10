@@ -1,0 +1,130 @@
+# Limitations
+
+This page lists what Lingram does not do, so you do not spend time looking
+for it. Some of it may be added later; some is left out on purpose, and then
+the reason is given. Use another Telegram app for these tasks when you need them.
+
+## Messages
+
+- Only the text of a text message can be edited. The caption of a photo,
+  file or other media cannot be changed after it is sent.
+- Messages cannot be scheduled for later, and scheduled messages are not
+  shown.
+- Lingram does not tell others that you are typing.
+- Messages cannot be translated, and voice messages cannot be turned into
+  text.
+- Stickers are read as their emoji and the word "Sticker". Stickers cannot
+  be sent, and there is no sticker picker.
+- Some kinds of message are read only as a short label naming their kind,
+  with their caption if they have one, and offer nothing more: for example
+  contacts, locations, venues, games, dice, stories, paid media and
+  giveaways. Checklists are read as an attachment.
+- Several photos or videos sent together as an album appear as separate
+  messages.
+- Typing an emoji's name does not suggest emoji. Paid reactions are not
+  available, and custom emoji cannot be browsed beyond the reactions Telegram
+  offers for each message.
+
+## Sending media and polls
+
+- The Attach menu sends photos, files and polls. Videos, music and other
+  media can be sent only as files; contacts and locations cannot be sent.
+- There is no camera capture.
+- There is no upload progress. Lingram says when an upload starts; whether it
+  was delivered is read on the message itself.
+- Polls are regular polls with fixed answers. Quizzes, polls that voters can
+  add answers to, and polls that close at a set time cannot be created.
+
+## Downloads and playback
+
+- There is no downloads screen, and downloads report no progress, except the
+  full-size profile picture.
+- A media file is opened only when it has downloaded completely; it cannot
+  be played while it is still downloading.
+
+## Bots and payments
+
+- Inline bots (typing a bot's @username followed by a query) are not
+  supported.
+- A mini app opens its address in your web browser instead of inside
+  Lingram.
+- A bot's menu button is not shown, and keyboard buttons that ask for your
+  contact, location or a poll, or that switch to an inline query, are not
+  supported. Pressing an unsupported button says "This button is not
+  supported yet".
+- Chats that need a bot's approval to join cannot be joined; Lingram says so.
+- Payment providers that need an embedded web form are not supported;
+  Lingram says "This payment provider requires an embedded web form, which
+  Lingram cannot yet complete securely". Telegram Stars and card payments
+  through the providers Lingram supports work.
+
+## Chats, contacts and accounts
+
+- Contacts cannot be added, imported or removed.
+- Chat folders can be created and deleted in Settings, but not edited, and
+  the chat list cannot be switched to show one folder. The chat list shows
+  your chats and your archived chats.
+- The blocked list in Settings > Privacy and security can unblock people but
+  not add them. People are blocked from their own chat; a group member
+  cannot be blocked from one of their messages.
+- When a stranger first writes to you, Telegram's bar offering to report,
+  add or block them is not shown.
+- Up to four accounts can be signed in at once. The account menu does not
+  show how many unread messages each account has, and the order of accounts
+  cannot be changed.
+
+## Groups, channels and topics
+
+- A group's or channel's photo cannot be set or removed.
+- A group's linked discussion chat, its sticker set, profile colours, boosts,
+  statistics and revenue cannot be managed.
+- Only the chat's primary invite link can be created and copied. Named
+  links, expiry dates, member limits, join requests and revoking links are
+  not available.
+- A public link that can only be bought is refused rather than bought.
+- A public group or channel opened from the search results cannot be joined
+  from its conversation, which only says **Join this chat to send
+  messages**. Opening the same chat from a link or an `@username` in a
+  message offers **Join**.
+- Restricting a member offers fixed durations (an hour, a day, a week, a
+  month, or forever); a custom end date cannot be entered.
+- A forum topic's icon is a colour chosen when the topic is created; it
+  cannot be changed afterwards. Pinned topics cannot be reordered, and a
+  topic's link cannot be copied.
+- Reactions, a chat's photo, sponsored messages and stories cannot be
+  reported. Chats, messages and spam can.
+
+## Calls and video chats
+
+- Private calls have no screen sharing, and a voice call cannot be switched
+  to video.
+- In video chats you take part with your voice only. On purpose, Lingram
+  does not offer what a screen reader user cannot use or what it cannot
+  carry out honestly:
+  - no camera in video chats;
+  - no video from other participants, since there is nothing to look at;
+  - no live streams, and no recording;
+  - no "mute for me" and no volume per participant, because the call
+    library offers no way to apply them.
+- A new video chat cannot be scheduled; Lingram can start or join one, and
+  start or follow one that was scheduled elsewhere.
+- Screen sharing in video chats needs an X11 session and ffmpeg; it is not
+  available under Wayland.
+- The call library is installed separately, and the provided setup script
+  installs a build for Linux on x86_64 computers only. After installing it,
+  Lingram has to be restarted.
+
+## Settings and security
+
+- There is no passcode or local lock for Lingram.
+- Telegram's themes, chat wallpapers and chat themes are not offered. The
+  Appearance settings choose light or dark and the size of message text.
+
+## Known problems
+
+- In split view, `Escape` pressed in the main window may act on the separate
+  conversation window, for example by closing its suggestion list, before a
+  further `Escape` closes the conversation.
+- Accessibility limitations, such as punctuation names at Orca's higher
+  punctuation levels, are listed in the
+  [Accessibility guide](accessibility.md#known-accessibility-limitations).
