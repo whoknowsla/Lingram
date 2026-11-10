@@ -1,0 +1,76 @@
+name: Documentation
+
+# Builds both mdBook projects under docs/ and checks their structure and
+# links. Every action is pinned to a full commit SHA with its version in a
+# trailing comment; Dependabot (.github/dependabot.yml) keeps the pins
+# current. mdBook itself is a pinned release whose archive is checked against
+# its published SHA-256 before it runs; Dependabot does not update it, so a
+# new version is taken by changing MDBOOK_VERSION and MDBOOK_SHA256 together.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/**
+      - scripts/check-docs.py
+      - .github/workflows/docs.yml
+  pull_request:
+    paths:
+      - docs/**
+      - scripts/check-docs.py
+      - .github/workflows/docs.yml
+
+# A newer push to the same pull request supersedes the run still going for
+# the old one; runs on main are each kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  MDBOOK_VERSION: 0.5.4
+  MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+
+jobs:
+  books:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mdBook
+        run: |
+          set -eu
+          archive="mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/${archive}"
+          echo "${MDBOOK_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/bin" mdbook
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Before the build: a page missing from SUMMARY.md, a SUMMARY.md entry
+      # without its page, or a link to a page or heading that does not exist.
+      - name: Check structure and links
+        run: python3 -I scripts/check-docs.py
+
+      # create-missing = false in each book.toml makes a missing chapter an
+      # error rather than a generated blank page.
+      - name: Build the books
+        run: |
+          set -eu
+          mdbook build docs/user-guide
+          mdbook build docs/developer
+
+      # The same sources and the same pinned mdBook must give the same site.
+      - name: Check the build is reproducible
+        run: |
+          set -eu
+          again="$RUNNER_TEMP/again"
+          mdbook build docs/user-guide -d "$again/user-guide"
+          mdbook build docs/developer -d "$again/developer"
+          diff -r target/book "$again"
