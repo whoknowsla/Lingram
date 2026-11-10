@@ -20,3 +20,12 @@
 # A local PulseAudio sink-input dump (pactl's JSON) from debugging audio
 # routing. It names this machine, its user, session and processes.
 /si.json
+# Internal working material: design-analysis notes, review and scanner
+# output, and coding-assistant state. None of it is project documentation
+# (that lives in docs/), and none of it is committed. Patterns without a
+# leading slash match in every directory.
+implementation_docs.md
+implementation_docs/
+ocrfindings*.txt
+CLAUDE.local.md
+/.claude/
