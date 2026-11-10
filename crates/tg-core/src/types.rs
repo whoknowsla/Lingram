@@ -1788,7 +1788,8 @@ pub struct RecentSpeaker {
 
 /// A group call, as TDLib models it. Only the fields an audio-first client
 /// acts on are kept; the recording, RTMP-stream and live-story members of
-/// `groupCall` are deliberately absent (see `IMPLEMENTATION_STATUS.md`).
+/// `groupCall` are deliberately absent (see invariant 27 in
+/// `docs/developer/design-decisions.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupCall {
     pub id: GroupCallId,

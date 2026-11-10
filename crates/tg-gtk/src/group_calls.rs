@@ -9,9 +9,9 @@
 //! honestly provide: incoming video (there is no grid to look at), RTMP
 //! streams, recording, and the local-only "mute for me" and per-participant
 //! volume, which the loaded media engine gives no way to apply — see
-//! `IMPLEMENTATION_STATUS.md`. Sharing this user's *own* screen is here,
-//! because it points outward: it shows a sighted participant what the user
-//! cannot describe.
+//! invariant 27 in `docs/developer/design-decisions.md`. Sharing this
+//! user's *own* screen is here, because it points outward: it shows a
+//! sighted participant what the user cannot describe.
 //!
 //! The decisions live in `tg_core::group_call`; this file is the surface.
 

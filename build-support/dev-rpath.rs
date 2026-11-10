@@ -6,7 +6,7 @@
 //! group-writable share) runs code inside Lingram before `main`. So every
 //! Linux profile gets `$ORIGIN`, and development builds alone also get the
 //! build tree's copy of TDLib, as an absolute path. Invariant 99 in
-//! `IMPLEMENTATION_STATUS.md`.
+//! `docs/developer/design-decisions.md`.
 //!
 //! `$ORIGIN` is ELF's, and Linux is the only system Lingram ships for, so no
 //! other target gets a self-relative entry: a Mach-O build would need

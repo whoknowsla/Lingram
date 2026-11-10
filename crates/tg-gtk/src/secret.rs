@@ -123,7 +123,7 @@ pub fn present_encryption_key(
 
 /// The self-destruct timer. A drop-down rather than a list of rows because a
 /// `GtkDropDown` keeps combobox semantics on the keyboard, which
-/// `AdwComboRow` does not (`IMPLEMENTATION_STATUS.md`).
+/// `AdwComboRow` does not (`docs/developer/accessibility-rules.md`).
 pub fn present_self_destruct_timer(
     session: &Arc<Session>,
     announcer: &Announcer,
