@@ -237,6 +237,7 @@ chat-view-link-not-opened = Açılmadı
 chat-view-recent-actions-unavailable = Son işlemler yalnızca grup ve kanal yöneticilerine açıktır
 chat-view-recent-actions-failed = Son işlemler açılamadı: { $error }
 chat-view-delete-extra-sweep-count = { $label }, yaklaşık { $count } mesaj
+link-open-mini-app-from-chat = Mini uygulamalar bir sohbetten açılır; bu bağlantıyı bir sohbetten açın
 chat-view-saved-to-saved = Kayıtlı Mesajlara kaydedildi
 chat-view-sent-again = Yeniden gönderildi
 chat-view-send-again-refused = Bu mesaj burada yeniden gönderilemez

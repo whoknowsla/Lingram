@@ -332,6 +332,7 @@ chat-view-delete-extra-sweep-count = { $count ->
     [one] { $label }, about { $count } message
    *[other] { $label }, about { $count } messages
 }
+link-open-mini-app-from-chat = Mini apps open from a conversation; open this link from a chat
 chat-view-saved-to-saved = Saved to Saved Messages
 chat-view-sent-again = Sent again
 chat-view-send-again-refused = This message cannot be sent again here

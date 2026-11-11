@@ -3822,6 +3822,7 @@ fn present_recent_actions(inner: &Rc<Inner>) {
         }
         inner.dialog_open.set(true);
         let closing = Rc::clone(&inner);
+        let opening = Rc::downgrade(&inner);
         crate::event_log::present(
             &inner.session,
             &inner.announcer,
@@ -3829,6 +3830,11 @@ fn present_recent_actions(inner: &Rc<Inner>) {
             chat_id,
             profile.supergroup_id,
             &tg_summary::profile_display_title(&profile),
+            Rc::new(move |member_chat| {
+                if let Some(inner) = opening.upgrade() {
+                    open_chat(&inner, member_chat);
+                }
+            }),
             Rc::new(move || closing.dialog_open.set(false)),
         );
     });

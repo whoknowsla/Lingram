@@ -72,6 +72,61 @@ fn open_url(ctx: &Rc<LinkContext>, url: &str) {
             Ok(TelegramLink::ChatInvite { invite_link }) => open_invite(&ctx, invite_link),
             Ok(TelegramLink::Message { url }) => open_message_chat(&ctx, url),
             Ok(TelegramLink::User { user_id }) => open_person(&ctx, user_id),
+            // A bot link opens the bot's chat; its start parameter is
+            // sent only from a conversation, where the bot's answer is read.
+            Ok(TelegramLink::BotStart { bot_username, .. }) => open_username(&ctx, bot_username),
+            Ok(TelegramLink::Invoice { name }) => {
+                let Some(window) = ctx.window.upgrade() else {
+                    return;
+                };
+                let dialog_open = Rc::clone(&ctx.dialog_open);
+                crate::payment::start_invoice(
+                    &window,
+                    &ctx.session,
+                    &ctx.announcer,
+                    tg_core::payment::InputInvoice::Name(name),
+                    Rc::new(move |open| dialog_open.set(open)),
+                    Rc::new(|| {}),
+                    None,
+                );
+            }
+            Ok(TelegramLink::PremiumFeatures) => {
+                if let Some(window) = ctx.window.upgrade() {
+                    let follow = Rc::downgrade(&ctx);
+                    crate::premium::present(
+                        &window,
+                        &ctx.session,
+                        &ctx.announcer,
+                        Rc::new(move |url| {
+                            if let Some(ctx) = follow.upgrade() {
+                                open_url(&ctx, &url);
+                            }
+                        }),
+                    );
+                }
+            }
+            Ok(TelegramLink::InstantView { url, fallback_url }) => {
+                if let Some(window) = ctx.window.upgrade() {
+                    let follow = Rc::downgrade(&ctx);
+                    crate::instant_view::open(
+                        &window,
+                        &ctx.session,
+                        &ctx.announcer,
+                        url,
+                        fallback_url,
+                        Rc::new(move |url| {
+                            if let Some(ctx) = follow.upgrade() {
+                                open_url(&ctx, &url);
+                            }
+                        }),
+                    );
+                }
+            }
+            // A mini app belongs to a conversation: it is opened in the
+            // chat it was sent to, which a profile window is not.
+            Ok(TelegramLink::WebApp { .. } | TelegramLink::MainWebApp { .. }) => ctx
+                .announcer
+                .announce(Class::Info, &t!("link-open-mini-app-from-chat")),
             Ok(TelegramLink::Unsupported { .. }) => ctx
                 .announcer
                 .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
