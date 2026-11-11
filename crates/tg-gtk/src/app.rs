@@ -773,6 +773,7 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
         Some(&t!("app-menu-saved-messages")),
         Some("nav.saved-messages"),
     );
+    places.append(Some(&t!("app-menu-read-all")), Some("nav.read-all"));
     menu.append_section(None, &places);
 
     // Creating a chat is where Telegram Desktop and Unigram both put it: in
@@ -1280,6 +1281,53 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
         navigation_actions.add_action(&action);
     }
+
+    // -- Mark all as read -----------------------------------------------------
+    //
+    // Acts on the list on screen, after a question: every unread chat in it
+    // changes at once, and nothing undoes that.
+    let read_all = gio::SimpleAction::new("read-all", None);
+    read_all.connect_activate({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let window = gtk_window.downgrade();
+        let chats_selection = chats.selection_handle();
+        move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let list = chats_selection
+                .current_list()
+                .unwrap_or(tg_core::types::ChatListKey::Main);
+            let session = Arc::clone(&session);
+            let announcer = announcer.clone();
+            glib::spawn_future_local(async move {
+                let dialog = adw::AlertDialog::new(
+                    Some(&if list == tg_core::types::ChatListKey::Archive {
+                        t!("app-read-all-archive-heading")
+                    } else {
+                        t!("app-read-all-heading")
+                    }),
+                    Some(&t!("app-read-all-body")),
+                );
+                dialog.add_response("cancel", &t!("common-cancel"));
+                dialog.add_response("read", &t!("app-read-all-confirm"));
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                if dialog.choose_future(Some(&window)).await != "read" {
+                    return;
+                }
+                match session.read_chat_list(list).await {
+                    Ok(()) => announcer.announce(Class::Info, &t!("app-read-all-done")),
+                    Err(error) => announcer.announce(
+                        Class::Urgent,
+                        &t!("app-read-all-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+    });
+    navigation_actions.add_action(&read_all);
 
     // -- Telegram Premium ----------------------------------------------------
     //
@@ -2408,7 +2456,12 @@ mod tests {
         assert_eq!(
             sections,
             vec![
-                vec!["Chats", "Archived Chats", "Saved Messages"],
+                vec![
+                    "Chats",
+                    "Archived Chats",
+                    "Saved Messages",
+                    "Mark All as Read"
+                ],
                 vec!["New Group", "New Channel"],
                 vec!["Telegram Premium"],
                 vec!["Ada", "Grace"],
@@ -2442,7 +2495,12 @@ mod tests {
         assert_eq!(
             labels(&menu),
             vec![
-                vec!["Sohbetler", "Arşivlenmiş sohbetler", "Kayıtlı Mesajlar"],
+                vec![
+                    "Sohbetler",
+                    "Arşivlenmiş sohbetler",
+                    "Kayıtlı Mesajlar",
+                    "Tümünü okundu say"
+                ],
                 vec!["Yeni grup", "Yeni kanal"],
                 vec!["Telegram Premium"],
                 vec!["Ada"],

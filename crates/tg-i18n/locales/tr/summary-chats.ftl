@@ -346,3 +346,12 @@ chats-edit-saved = { $count ->
     [0] Hiçbir şey değiştirilmedi
    *[other] { $count } değişiklik kaydedildi
 }
+
+details-message-id = Mesaj kimliği
+details-chat-id = Sohbet kimliği
+details-sent = Gönderilme
+details-edited = Düzenlenme
+details-sender = Gönderen
+details-sender-id = Gönderen kimliği
+details-forwarded-from = İletildiği yer
+details-replies = Yanıtlar

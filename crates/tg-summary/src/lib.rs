@@ -5,9 +5,11 @@
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
 mod contacts;
+mod details;
 mod premium;
 mod shortcuts;
 pub use contacts::*;
+pub use details::*;
 pub use premium::*;
 pub use shortcuts::*;
 

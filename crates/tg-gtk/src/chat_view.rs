@@ -2026,6 +2026,15 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
 }
 
 fn present_message_search(inner: &Rc<Inner>) {
+    present_narrowed_search(inner, None);
+}
+
+/// The in-chat search, narrowed to one sender or to pinned messages when
+/// `narrowing` says so.
+fn present_narrowed_search(
+    inner: &Rc<Inner>,
+    narrowing: Option<(tg_core::types::SearchNarrowing, String)>,
+) {
     let chat_id = inner.chat_id.get();
     let Some(chat) = inner.session.store.chat(chat_id) else {
         return;
@@ -2043,6 +2052,7 @@ fn present_message_search(inner: &Rc<Inner>) {
             chat_id,
             topic: current_topic(inner),
             chat_title: &title,
+            narrowing,
         },
         move |message_id| jump_to_message(&jumping, message_id, None),
         move || closing.dialog_open.set(false),
@@ -3766,6 +3776,175 @@ fn clear_bot_list(inner: &Rc<Inner>) {
 
 /// Everything activatable in a message, menu first: a bot's buttons are what
 /// the message is *for*, while its links are incidental to the text.
+/// Who sent a message, as a search can name them.
+fn message_sender(message: &Message) -> Option<tg_core::types::MessageSender> {
+    match (message.sender_user_id, message.sender_chat_id) {
+        (Some(user_id), _) => Some(tg_core::types::MessageSender::User(user_id)),
+        (None, Some(chat_id)) => Some(tg_core::types::MessageSender::Chat(chat_id)),
+        (None, None) => None,
+    }
+}
+
+/// The conversation's pinned messages in the search window.
+fn present_pinned_messages(inner: &Rc<Inner>) {
+    present_narrowed_search(
+        inner,
+        Some((
+            tg_core::types::SearchNarrowing {
+                sender: None,
+                pinned: true,
+            },
+            t!("search-messages-pinned"),
+        )),
+    );
+}
+
+/// The group's or channel's recent actions, when this account may read them.
+fn present_recent_actions(inner: &Rc<Inner>) {
+    let chat_id = inner.chat_id.get();
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let profile = match inner.session.chat_profile(chat_id).await {
+            Ok(profile) => profile,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-recent-actions-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        if !profile.can_read_event_log || inner.chat_id.get() != chat_id {
+            inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-recent-actions-unavailable"));
+            return;
+        }
+        inner.dialog_open.set(true);
+        let closing = Rc::clone(&inner);
+        crate::event_log::present(
+            &inner.session,
+            &inner.announcer,
+            &view_window(&inner),
+            chat_id,
+            profile.supergroup_id,
+            &tg_summary::profile_display_title(&profile),
+            Rc::new(move || closing.dialog_open.set(false)),
+        );
+    });
+}
+
+/// Forwards one message to Saved Messages, quoting its author as a forward
+/// does, and says where it went.
+fn save_to_saved_messages(inner: &Rc<Inner>, message_id: MessageId) {
+    let chat_id = inner.chat_id.get();
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let result = match inner.session.saved_messages_chat_id().await {
+            Ok(saved) => {
+                inner
+                    .session
+                    .forward_messages(saved, None, chat_id, vec![message_id], false, false)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(1) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-saved-to-saved")),
+            Ok(_) => inner
+                .announcer
+                .announce(Class::Urgent, &t!("forward-none", count = 1)),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("forward-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Sends this account's copy of a message to the same conversation, in the
+/// same thread or topic.
+fn send_again(inner: &Rc<Inner>, message_id: MessageId) {
+    let chat_id = inner.chat_id.get();
+    let topic = current_topic(inner);
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        match inner
+            .session
+            .forward_messages(chat_id, topic, chat_id, vec![message_id], true, false)
+            .await
+        {
+            Ok(1) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-sent-again")),
+            Ok(_) => inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-send-again-refused")),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-could-not-send", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// The message's identifiers and exact times, one per row; `Enter` copies a
+/// row's value.
+fn present_message_details(inner: &Rc<Inner>, message: &Message) {
+    let sender = inner.session.store.sender_name(message);
+    let lines = tg_summary::message_details(message, Some(sender.as_str()));
+    let parent = view_window(inner);
+    let window = gtk::Window::builder()
+        .transient_for(&parent)
+        .modal(true)
+        .title(t!("chat-view-details-title"))
+        .default_width(420)
+        .default_height(420)
+        .build();
+    inner.announcer.add_root(&window);
+    focus::wire_escape(&window);
+    let content = crate::widgets::dialog_content(12);
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["boxed-list"])
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label(&t!("chat-view-details-title")),
+        gtk::accessible::Property::Description(&t!("chat-view-details-keys")),
+    ]);
+    for (label, value) in &lines {
+        let text = t!(
+            "chat-view-details-line",
+            label = label.as_str(),
+            value = value.as_str()
+        );
+        crate::widgets::append_labelled_row(&list, &text, &text, true);
+    }
+    let values: Vec<String> = lines.into_iter().map(|(_, value)| value).collect();
+    let announcer = inner.announcer.clone();
+    list.connect_row_activated(move |list, row| {
+        let Some(value) = usize::try_from(row.index())
+            .ok()
+            .and_then(|index| values.get(index))
+        else {
+            return;
+        };
+        list.clipboard().set_text(value);
+        announcer.announce(Class::Chatter, &t!("common-copied"));
+    });
+    content.append(&list);
+    let buttons = crate::widgets::button_row();
+    let close = gtk::Button::with_label(&t!("common-close"));
+    crate::widgets::close_on_click(&close, &window);
+    buttons.append(&close);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+    window.present();
+    focus::focus_list(&list);
+}
+
 /// The first web address a message's text links to: the article its Instant
 /// View would show.
 fn first_web_link(message: &Message) -> Option<String> {
@@ -6457,6 +6636,18 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
                     picker.present();
                 }
                 glib::Propagation::Stop
+            } else if inner.chat_id.get() != 0
+                && !inner.dialog_open.get()
+                && pressed(&inner, Command::PinnedMessages, controller, key, state)
+            {
+                present_pinned_messages(&inner);
+                glib::Propagation::Stop
+            } else if inner.chat_id.get() != 0
+                && !inner.dialog_open.get()
+                && pressed(&inner, Command::RecentActions, controller, key, state)
+            {
+                present_recent_actions(&inner);
+                glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
@@ -7328,6 +7519,36 @@ fn build_delete_extras(
             &t!("chat-view-delete-extra-sweep-description"),
         )
     });
+    // How much "delete all" would remove, for one sender: Telegram's count
+    // is approximate, so it is said as "about", and left out when unknown.
+    if let (Some(check), [sender]) = (&delete_all, senders.as_slice()) {
+        let check = check.downgrade();
+        let sender = *sender;
+        let session = Arc::clone(&inner.session);
+        let topic = current_topic(inner);
+        glib::spawn_future_local(async move {
+            let narrowing = tg_core::types::SearchNarrowing {
+                sender: Some(sender),
+                pinned: false,
+            };
+            let Ok(page) = session
+                .search_chat_messages(chat_id, topic, "", None, 1, narrowing)
+                .await
+            else {
+                return;
+            };
+            if page.total_count < 0 {
+                return;
+            }
+            if let Some(check) = check.upgrade() {
+                check.set_label(Some(&t!(
+                    "chat-view-delete-extra-sweep-count",
+                    label = sweep_label.as_str(),
+                    count = page.total_count
+                )));
+            }
+        });
+    }
     let ban = allowed
         .ban
         .then(|| check(&ban_label, &t!("chat-view-delete-extra-ban-description")));
@@ -7476,6 +7697,7 @@ async fn combined_properties(
                     && properties.can_be_deleted_for_all_users,
                 can_be_replied: previous.can_be_replied && properties.can_be_replied,
                 can_be_forwarded: previous.can_be_forwarded && properties.can_be_forwarded,
+                can_be_copied: previous.can_be_copied && properties.can_be_copied,
                 can_be_pinned: previous.can_be_pinned && properties.can_be_pinned,
                 can_be_saved: previous.can_be_saved && properties.can_be_saved,
                 can_get_link: previous.can_get_link && properties.can_get_link,
@@ -7900,6 +8122,17 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                         ),
                         contact: contact_card(&inner, &message),
                         has_web_link: first_web_link(&message).is_some(),
+                        in_saved_messages: inner.session.store.chat(chat_id).is_some_and(|chat| {
+                            chat.is_saved_messages(inner.session.store.my_id())
+                        }),
+                        can_send_here: inner.rights.get().text,
+                        can_search_sender: message_sender(&message).is_some()
+                            && inner.session.store.chat(chat_id).is_some_and(|chat| {
+                                matches!(
+                                    chat.kind,
+                                    ChatKind::BasicGroup | ChatKind::Supergroup { .. }
+                                )
+                            }),
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
@@ -8003,6 +8236,24 @@ fn run_message_action(
             );
         }
         "open-poll" => open_poll(inner, message),
+        "save-to-saved" => save_to_saved_messages(inner, message.id),
+        "send-again" => send_again(inner, message.id),
+        "details" => present_message_details(inner, message),
+        "search-from-sender" => {
+            if let Some(sender) = message_sender(message) {
+                let name = inner.session.store.sender_name(message);
+                present_narrowed_search(
+                    inner,
+                    Some((
+                        tg_core::types::SearchNarrowing {
+                            sender: Some(sender),
+                            pinned: false,
+                        },
+                        t!("search-messages-from", name = name.as_str()),
+                    )),
+                );
+            }
+        }
         "instant-view" => {
             if let Some(url) = first_web_link(message) {
                 open_instant_view(inner, url, String::new());
@@ -8320,7 +8571,24 @@ fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
         inner,
         async move {
             let result = if pin {
-                inner.session.pin_message(chat_id, message_id, false).await
+                let choices = inner
+                    .session
+                    .store
+                    .chat(chat_id)
+                    .map(|chat| {
+                        tg_core::actions::pin_choices(
+                            &chat.kind,
+                            chat.is_saved_messages(inner.session.store.my_id()),
+                        )
+                    })
+                    .unwrap_or_default();
+                let Some((notify, only_for_self)) = ask_pin(&inner, choices).await else {
+                    return;
+                };
+                inner
+                    .session
+                    .pin_message(chat_id, message_id, notify, only_for_self)
+                    .await
             } else {
                 inner.session.unpin_message(chat_id, message_id).await
             };
@@ -8340,6 +8608,44 @@ fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
             }
         }
     ));
+}
+
+/// The pin question, where the chat has one to ask: whether to notify a
+/// group's members, or whether to pin only for this account in a chat with
+/// one person. `None` when the user cancelled; where nothing is asked, the
+/// message is pinned as Telegram pins it there.
+async fn ask_pin(inner: &Rc<Inner>, choices: tg_core::actions::PinChoices) -> Option<(bool, bool)> {
+    if !choices.asks_anything() {
+        return Some((false, false));
+    }
+    let dialog = adw::AlertDialog::new(Some(&t!("chat-view-pin-heading")), None);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let notify = choices.notify.then(|| {
+        let check = gtk::CheckButton::with_label(&t!("chat-view-pin-notify"));
+        check.set_active(true);
+        content.append(&check);
+        check
+    });
+    let only_for_self = choices.only_for_self.then(|| {
+        let check = gtk::CheckButton::with_label(&t!("chat-view-pin-only-for-me"));
+        content.append(&check);
+        check
+    });
+    dialog.set_extra_child(Some(&content));
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("pin", &t!("core-message-pin"));
+    dialog.set_response_appearance("pin", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("pin"));
+    dialog.set_close_response("cancel");
+    inner.dialog_open.set(true);
+    let answer = dialog.choose_future(Some(&view_window(inner))).await;
+    inner.dialog_open.set(false);
+    (answer == "pin").then(|| {
+        (
+            notify.is_some_and(|check| check.is_active()),
+            only_for_self.is_some_and(|check| check.is_active()),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -395,9 +395,12 @@ impl Session {
     /// forward with `null` in its place rather than with an error, so the
     /// request succeeding says nothing about each message; the caller says
     /// what really happened.
+    /// `topic` is the thread or forum topic the messages go to in the target
+    /// chat; `None` for the chat itself.
     pub async fn forward_messages(
         &self,
         to_chat_id: ChatId,
+        topic: Option<MessageTopic>,
         from_chat_id: ChatId,
         mut message_ids: Vec<MessageId>,
         send_copy: bool,
@@ -409,6 +412,7 @@ impl Session {
             .send_raw(json!({
                 "@type": "forwardMessages",
                 "chat_id": to_chat_id,
+                "topic_id": topic.map(MessageTopic::to_json),
                 "from_chat_id": from_chat_id,
                 "message_ids": message_ids,
                 "send_copy": send_copy,
@@ -440,6 +444,7 @@ impl Session {
         &self,
         chat_id: ChatId,
         message_id: MessageId,
+        notify: bool,
         only_for_self: bool,
     ) -> TdResult<()> {
         self.handle
@@ -447,7 +452,7 @@ impl Session {
                 "@type": "pinChatMessage",
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "disable_notification": false,
+                "disable_notification": !notify,
                 "only_for_self": only_for_self,
             }))
             .await

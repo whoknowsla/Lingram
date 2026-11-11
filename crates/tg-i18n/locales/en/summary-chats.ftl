@@ -463,3 +463,14 @@ chats-edit-saved = { $count ->
     [one] { $count } change saved
    *[other] { $count } changes saved
 }
+
+## A message's details window: one label per row, followed by its value.
+
+details-message-id = Message ID
+details-chat-id = Chat ID
+details-sent = Sent
+details-edited = Edited
+details-sender = From
+details-sender-id = Sender ID
+details-forwarded-from = Forwarded from
+details-replies = Replies

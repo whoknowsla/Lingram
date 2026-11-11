@@ -162,6 +162,9 @@ chat-view-no-public-link = Bu mesajın herkese açık bağlantısı yok
 chat-view-message-pinned = Mesaj sabitlendi
 chat-view-message-unpinned = Mesajın sabitlemesi kaldırıldı
 chat-view-pin-failed = Sabitleme değiştirilemedi: { $error }
+chat-view-pin-heading = Bu mesaj sabitlensin mi?
+chat-view-pin-notify = Tüm üyelere bildir
+chat-view-pin-only-for-me = Yalnızca benim için sabitle
 
 ## Silmek
 
@@ -231,6 +234,15 @@ chat-view-join-declined-group = Grup katılma isteğini reddetti
 chat-view-join-unsupported-channel = Kanala katılınamadı
 chat-view-join-unsupported-group = Gruba katılınamadı
 chat-view-link-not-opened = Açılmadı
+chat-view-recent-actions-unavailable = Son işlemler yalnızca grup ve kanal yöneticilerine açıktır
+chat-view-recent-actions-failed = Son işlemler açılamadı: { $error }
+chat-view-delete-extra-sweep-count = { $label }, yaklaşık { $count } mesaj
+chat-view-saved-to-saved = Kayıtlı Mesajlara kaydedildi
+chat-view-sent-again = Yeniden gönderildi
+chat-view-send-again-refused = Bu mesaj burada yeniden gönderilemez
+chat-view-details-title = Mesaj ayrıntıları
+chat-view-details-keys = Yukarı ve Aşağı ayrıntılar arasında gezinir, Enter değeri kopyalar, Escape kapatır
+chat-view-details-line = { $label }: { $value }
 chat-view-link-not-a-bot = Bağlantı bot olmayan bir hesabı gösteriyor
 chat-view-bot-started = Bot başlatıldı
 chat-view-link-opened = Açıldı: { $host }
@@ -266,6 +278,10 @@ search-result-count-partial = { $count } sonuç; aramanın bir bölümü tamamla
 ## Bir sohbetin mesajlarında arama
 
 search-messages-title = Sohbette ara: { $chat }
+search-messages-narrowed-title = { $chat } içinde { $what }
+search-messages-none-narrowed = Mesaj bulunamadı
+search-messages-from = { $name } mesajları
+search-messages-pinned = Sabitlenmiş mesajlar
 search-messages-placeholder = Mesajlarda ara
 search-messages-label = Şu sohbetin mesajlarında ara: { $chat }
 search-messages-description = Bir sözcük veya ifade yazın. Aşağı ok sonuçlara gider. Esc aramayı kapatır.

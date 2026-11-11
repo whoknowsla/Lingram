@@ -10,6 +10,13 @@ app-menu-archived-chats = Archived Chats
 app-menu-saved-messages = Saved Messages
 app-menu-new-group = New Group
 app-menu-new-channel = New Channel
+app-menu-read-all = Mark All as Read
+app-read-all-heading = Mark every chat as read?
+app-read-all-archive-heading = Mark every archived chat as read?
+app-read-all-body = Every unread message, mention and reaction in the list on screen is marked as read. This cannot be undone.
+app-read-all-confirm = Mark as read
+app-read-all-done = All chats marked as read
+app-read-all-failed = Could not mark the chats as read: { $error }
 app-menu-premium = Telegram Premium
 # The heading over the list of signed-in accounts.
 app-menu-accounts = Accounts
@@ -170,10 +177,31 @@ forward-title = { $count ->
 }
 forward-search-placeholder = Search chats or @username
 forward-search-label = Forward to
-forward-search-description = Type a name, then press Down and Enter to choose a chat.
+forward-search-description = Type a name, then press Down. Enter forwards to the focused chat; Space ticks chats to forward to several.
 # The name of the list of chats to forward to.
 forward-results = Chats
 forward-without-author = Forward without quoting the author
+forward-remove-captions = Remove captions
+# The button that forwards to every ticked chat; $chats is how many.
+forward-to-chosen = { $chats ->
+    [one] Forward to { $chats } chat
+   *[other] Forward to { $chats } chats
+}
+forward-chat-ticked = { $chats ->
+    [one] Chosen, { $chats } chat chosen
+   *[other] Chosen, { $chats } chats chosen
+}
+forward-chat-unticked = { $chats ->
+    [one] Not chosen, { $chats } chat chosen
+   *[other] Not chosen, { $chats } chats chosen
+}
+# $count is how many messages, $chats how many chats they went to.
+forward-done-many = { $count ->
+    [one] Forwarded { $count } message to { $chats } chats
+   *[other] Forwarded { $count } messages to { $chats } chats
+}
+# Said before the first problem when only some chats received the messages.
+forward-done-some = Forwarded to { $done } of { $chats } chats.
 # $title is the chat the messages went to.
 forward-done = { $count ->
     [one] Forwarded { $count } message to { $title }

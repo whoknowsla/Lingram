@@ -3115,6 +3115,21 @@ fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
     Some(MenuButton { text, action })
 }
 
+/// What narrows an in-chat search beyond its words: one sender, or the
+/// pinned messages only. With either, an empty query lists every message
+/// that matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchNarrowing {
+    pub sender: Option<MessageSender>,
+    pub pinned: bool,
+}
+
+impl SearchNarrowing {
+    pub fn is_narrowed(&self) -> bool {
+        self.sender.is_some() || self.pinned
+    }
+}
+
 /// Opaque pagination marker for one in-chat message search. Ordinary chats
 /// use a message id while secret chats use TDLib's string offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3372,6 +3387,9 @@ pub struct MessageProperties {
     pub can_be_deleted_for_all_users: bool,
     pub can_be_replied: bool,
     pub can_be_forwarded: bool,
+    /// The content may be sent again as a copy (`forwardMessages` with
+    /// `send_copy`).
+    pub can_be_copied: bool,
     pub can_be_pinned: bool,
     pub can_be_saved: bool,
     pub can_get_link: bool,
@@ -3406,6 +3424,7 @@ impl MessageProperties {
             can_report_chat: flag("can_report_chat"),
             can_report_reactions: flag("can_report_reactions"),
             can_report_supergroup_spam: flag("can_report_supergroup_spam"),
+            can_be_copied: flag("can_be_copied"),
         }
     }
 

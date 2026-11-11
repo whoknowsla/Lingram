@@ -19,6 +19,14 @@ use tg_i18n::t;
 pub enum MessageAction {
     /// Read the article a link in the message leads to, in Lingram.
     InstantView,
+    /// Forward the message to Saved Messages in one step.
+    SaveToSavedMessages,
+    /// Send a copy of the message to this same conversation.
+    SendAgain,
+    /// The message's identifier, exact times and counters, in a window.
+    Details,
+    /// Every message from this message's sender in the conversation.
+    SearchFromSender,
     Reply,
     Edit,
     React,
@@ -228,6 +236,10 @@ impl MessageAction {
             MessageAction::OpenMedia(_) => "open-media",
             MessageAction::OpenPoll => "open-poll",
             MessageAction::InstantView => "instant-view",
+            MessageAction::SaveToSavedMessages => "save-to-saved",
+            MessageAction::SendAgain => "send-again",
+            MessageAction::Details => "details",
+            MessageAction::SearchFromSender => "search-from-sender",
             MessageAction::SaveMedia => "save-media",
             MessageAction::Retry => "retry",
             MessageAction::Report => "report",
@@ -254,6 +266,10 @@ impl MessageAction {
             MessageAction::OpenMedia(kind) => kind.open_label(),
             MessageAction::OpenPoll => t!("core-message-open-poll"),
             MessageAction::InstantView => t!("core-message-instant-view"),
+            MessageAction::SaveToSavedMessages => t!("core-message-save-to-saved"),
+            MessageAction::SendAgain => t!("core-message-send-again"),
+            MessageAction::Details => t!("core-message-details"),
+            MessageAction::SearchFromSender => t!("core-message-search-from-sender"),
             MessageAction::SaveMedia => t!("core-message-save-as"),
             MessageAction::Retry => t!("core-message-retry"),
             // The ellipsis is the honest part: nothing is reported until the
@@ -276,6 +292,10 @@ impl MessageAction {
             MessageAction::OpenMedia(_)
             | MessageAction::OpenPoll
             | MessageAction::InstantView
+            | MessageAction::SaveToSavedMessages
+            | MessageAction::SendAgain
+            | MessageAction::Details
+            | MessageAction::SearchFromSender
             | MessageAction::OpenContactChat => return Some("Return".to_owned()),
             MessageAction::Select => Command::SelectMessages,
             MessageAction::Reply => Command::Reply,
@@ -442,6 +462,13 @@ pub struct MessageContext {
     pub contact: Option<ContactCard>,
     /// The text holds a web link, which may have an Instant View.
     pub has_web_link: bool,
+    /// The conversation is Saved Messages itself.
+    pub in_saved_messages: bool,
+    /// This account may send messages here.
+    pub can_send_here: bool,
+    /// A group conversation whose messages can be searched by this
+    /// message's sender (not a secret chat, and the sender is known).
+    pub can_search_sender: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -552,6 +579,14 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     let mut manage = Vec::new();
     if context.properties.can_be_forwarded {
         manage.push(MessageAction::Forward);
+        if !context.in_saved_messages {
+            manage.push(MessageAction::SaveToSavedMessages);
+        }
+    }
+    // Sent as this account's own copy, so it takes TDLib's copy gate and
+    // whatever the chat lets this account send.
+    if context.properties.can_be_copied && context.can_send_here {
+        manage.push(MessageAction::SendAgain);
     }
     if context.properties.can_be_pinned {
         manage.push(if context.is_pinned {
@@ -577,6 +612,12 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     }
     if context.properties.can_get_link {
         copy.push(MessageAction::CopyLink);
+    }
+    if context.can_search_sender {
+        copy.push(MessageAction::SearchFromSender);
+    }
+    if context.sending_state.is_none() || context.sending_state == Some(SendingState::Sent) {
+        copy.push(MessageAction::Details);
     }
     groups.push(copy);
 
@@ -711,6 +752,39 @@ pub fn selection_menu(context: &SelectionContext) -> Vec<MenuEntry<SelectionActi
     ])
 }
 
+/// What pinning a message may ask, by the kind of chat: TDLib always pins
+/// silently in channels and private chats, so only a group can choose to
+/// notify its members, and only a chat with one other person can pin for
+/// this account alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PinChoices {
+    /// Offer "Notify all members" — ticked by default, as Telegram does.
+    pub notify: bool,
+    /// Offer "Pin only for me" — unticked by default.
+    pub only_for_self: bool,
+}
+
+impl PinChoices {
+    pub fn asks_anything(self) -> bool {
+        self.notify || self.only_for_self
+    }
+}
+
+pub fn pin_choices(kind: &crate::types::ChatKind, is_saved_messages: bool) -> PinChoices {
+    use crate::types::ChatKind;
+    match kind {
+        ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => PinChoices {
+            notify: true,
+            only_for_self: false,
+        },
+        ChatKind::Private { .. } if !is_saved_messages => PinChoices {
+            notify: false,
+            only_for_self: true,
+        },
+        _ => PinChoices::default(),
+    }
+}
+
 /// Joins non-empty groups with one separator between them. Shared with
 /// `moderation`, which builds its member menu the same way.
 pub fn flatten_groups<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
@@ -727,6 +801,42 @@ pub fn flatten_groups<T: Copy>(groups: Vec<Vec<T>>) -> Vec<MenuEntry<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_and_sending_again_follow_their_gates() {
+        let mut context = MessageContext {
+            properties: MessageProperties {
+                can_be_forwarded: true,
+                can_be_copied: true,
+                ..Default::default()
+            },
+            can_send_here: true,
+            ..Default::default()
+        };
+        let actions = items(&message_menu(&context));
+        assert!(actions.contains(&MessageAction::SaveToSavedMessages));
+        assert!(actions.contains(&MessageAction::SendAgain));
+        context.in_saved_messages = true;
+        context.can_send_here = false;
+        let actions = items(&message_menu(&context));
+        assert!(!actions.contains(&MessageAction::SaveToSavedMessages));
+        assert!(!actions.contains(&MessageAction::SendAgain));
+        context.sending_state = Some(SendingState::Pending);
+        assert!(!items(&message_menu(&context)).contains(&MessageAction::Details));
+    }
+
+    #[test]
+    fn pinning_asks_only_what_the_chat_kind_allows() {
+        use crate::types::ChatKind;
+        let group = pin_choices(&ChatKind::BasicGroup, false);
+        assert!(group.notify && !group.only_for_self);
+        let supergroup = pin_choices(&ChatKind::Supergroup { is_channel: false }, false);
+        assert!(supergroup.notify);
+        let private = pin_choices(&ChatKind::Private { user_id: 7 }, false);
+        assert!(private.only_for_self && !private.notify);
+        assert!(!pin_choices(&ChatKind::Private { user_id: 7 }, true).asks_anything());
+        assert!(!pin_choices(&ChatKind::Supergroup { is_channel: true }, false).asks_anything());
+    }
 
     fn items<T: Copy>(entries: &[MenuEntry<T>]) -> Vec<T> {
         MenuEntry::actions(entries)
@@ -844,9 +954,11 @@ mod tests {
             vec![
                 MessageAction::Reply,
                 MessageAction::Forward,
+                MessageAction::SaveToSavedMessages,
                 MessageAction::Delete,
                 MessageAction::Select,
                 MessageAction::Copy,
+                MessageAction::Details,
             ]
         );
     }
@@ -856,7 +968,7 @@ mod tests {
         // Nothing permitted: only "Select" survives, because selecting is a
         // client-side state and never a server permission.
         let actions = items(&message_menu(&MessageContext::default()));
-        assert_eq!(actions, vec![MessageAction::Select]);
+        assert_eq!(actions, vec![MessageAction::Select, MessageAction::Details]);
     }
 
     #[test]
@@ -879,7 +991,9 @@ mod tests {
                 MessageAction::OpenMedia(MediaKind::Voice),
                 MessageAction::SaveMedia,
                 MessageAction::Forward,
+                MessageAction::SaveToSavedMessages,
                 MessageAction::Select,
+                MessageAction::Details,
             ]
         );
         assert_eq!(
@@ -946,7 +1060,7 @@ mod tests {
         let menu = message_menu(&context);
         // Reply | Select | Copy link — two separators, none leading/trailing.
         assert_eq!(menu.first(), Some(&MenuEntry::Item(MessageAction::Reply)));
-        assert_eq!(menu.last(), Some(&MenuEntry::Item(MessageAction::CopyLink)));
+        assert_eq!(menu.last(), Some(&MenuEntry::Item(MessageAction::Details)));
         assert_eq!(
             menu.iter()
                 .filter(|e| matches!(e, MenuEntry::Separator))
@@ -998,7 +1112,11 @@ mod tests {
         };
         assert_eq!(
             items(&message_menu(&context)),
-            vec![MessageAction::OpenComments, MessageAction::Select]
+            vec![
+                MessageAction::OpenComments,
+                MessageAction::Select,
+                MessageAction::Details
+            ]
         );
         context.comment_count = None;
         assert!(!items(&message_menu(&context)).contains(&MessageAction::OpenComments));

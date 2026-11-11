@@ -187,11 +187,25 @@ that moment, grouped in this order:
 - **Reply**, **Edit**, **React**, **Open comments**,
   **Go to the original message** (on a reply);
 - opening the attachment, for example **Open photo** or **Play voice message**,
-  **Open poll**, and **Save as…**;
-- **Forward…**, **Pin** or **Unpin**, **Try sending again**, **Delete**, and
-  **Select**;
-- **Copy text** and **Copy link**;
+  **Open poll**, **Read article in Lingram** for a message with a web link,
+  and **Save as…**;
+- **Forward…**, **Save to Saved Messages**, **Send again here**, **Pin** or
+  **Unpin**, **Try sending again**, **Delete**, and **Select**;
+- **Copy text**, **Copy link**, **Messages from this sender** (in groups and
+  channels) and **Message details**;
 - **Report…**.
+
+**Save to Saved Messages** forwards the message to your Saved Messages in one
+step. **Send again here** sends your own copy of the message to the same
+chat, in the same topic or thread, without quoting its author. **Messages
+from this sender** opens the search window with every message the sender has
+in this chat; typing narrows it.
+
+**Message details** opens a list you read with `Up` and `Down`: the message's
+ID (the number in its link), the chat's ID, the date and time it was sent and
+edited to the second, who sent it and their ID, where it was forwarded from
+and how many replies it has. `Enter` copies a row's value, and `Escape`
+closes the window.
 
 Entries that have a key show it beside the entry, and the menu follows the
 keys you have set.
@@ -207,10 +221,17 @@ keys you have set.
 4. Press `Down` to move into the **Chats** list, then `Enter` on the chat to
    forward to.
 
+To forward to several chats, press `Space` on each one instead: every chat
+row is a check box, and Lingram says how many chats are chosen. The chats
+stay chosen when you search again. `Enter`, or the **Forward to** button that
+names how many chats, then forwards to all of them, one after another.
+
 To forward without showing who wrote the messages, tick
-**Forward without quoting the author** before choosing the chat. Lingram says
-how many messages were forwarded and where, and says so if some could not be
-forwarded. `Escape` closes the window without forwarding.
+**Forward without quoting the author** before choosing. **Remove captions**,
+offered only then, leaves the captions of photos and files out of the copies.
+Lingram says how many messages were forwarded and where, and says so if some
+chats or messages could not be forwarded, with the first reason. `Escape`
+closes the window without forwarding.
 
 ## Deleting messages
 
@@ -245,6 +266,15 @@ Lingram says **This message is protected and cannot be copied or saved**.
 Choose **Pin** in a message's menu to pin it to the top of the chat, or
 **Unpin** to remove it. The entries are offered only where you may pin
 messages. A pinned message says "Pinned" when it is read.
+
+In a group, pinning first asks **Pin this message?** with a
+**Notify all members** check box, ticked by default; untick it to pin
+silently. In a chat with one person, the check box is **Pin only for me**,
+which pins the message for you alone. Channels and Saved Messages pin
+without a question.
+
+`Ctrl+Shift+P` (the **Pinned messages** shortcut) opens the search window
+with the chat's pinned messages; `Enter` on one goes to it.
 
 ## Saving files
 
@@ -322,6 +352,10 @@ its emoji, how many people reacted with it, and whether you did.
 
 Lingram says how many results it found. The last row, **Load more results**,
 fetches older results. `Escape` closes the search.
+
+Opened for one sender's messages or for the pinned messages, the window is
+titled with what it lists, focus starts on the results, and typing in the
+box narrows them.
 
 ## Channel comments
 

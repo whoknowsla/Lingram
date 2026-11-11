@@ -67,6 +67,8 @@ The menu holds, in this order:
 - **Archived Chats**: show the list of archived chats.
 - **Saved Messages**: open your Saved Messages chat, the chat with yourself.
   Lingram says **Opening Saved Messages**.
+- **Mark All as Read**: mark every chat in the list on screen as read, after
+  a question whose default is **Cancel**.
 - **New Group** and **New Channel**: open the window for creating a group or
   a channel (see [Creating a group or channel](chats.md#creating-a-group-or-channel)).
 - **Telegram Premium**: open the Telegram Premium window (see

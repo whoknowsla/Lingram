@@ -720,6 +720,7 @@ fn invite_link(v: &Value) -> String {
         .to_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chat_message_search_request(
     chat_id: ChatId,
     topic: Option<MessageTopic>,
@@ -728,12 +729,15 @@ fn chat_message_search_request(
     next: Option<&ChatMessageSearchOffset>,
     limit: i64,
     filter: Option<crate::profile::MediaFilter>,
+    narrowing: crate::types::SearchNarrowing,
 ) -> Value {
     let limit = limit.clamp(1, 100);
-    let filter = match filter {
-        Some(filter) => json!({"@type": filter.td_type()}),
-        None => Value::Null,
+    let filter = match (narrowing.pinned, filter) {
+        (true, _) => json!({"@type": "searchMessagesFilterPinned"}),
+        (false, Some(filter)) => json!({"@type": filter.td_type()}),
+        (false, None) => Value::Null,
     };
+    let sender = narrowing.sender.map(crate::types::MessageSender::to_json);
     if secret {
         let offset = match next {
             Some(ChatMessageSearchOffset::Secret(offset)) => offset.as_str(),
@@ -757,7 +761,7 @@ fn chat_message_search_request(
             "chat_id": chat_id,
             "topic_id": topic.map(MessageTopic::to_json),
             "query": query,
-            "sender_id": null,
+            "sender_id": sender,
             "from_message_id": from_message_id,
             "offset": 0,
             "limit": limit,
@@ -1576,7 +1580,16 @@ mod tests {
     fn ordinary_chat_search_uses_tdlibs_message_id_cursor() {
         let next = ChatMessageSearchOffset::MessageId(900);
         assert_eq!(
-            chat_message_search_request(42, None, "needle", false, Some(&next), 500, None),
+            chat_message_search_request(
+                42,
+                None,
+                "needle",
+                false,
+                Some(&next),
+                500,
+                None,
+                Default::default()
+            ),
             json!({
                 "@type": "searchChatMessages",
                 "chat_id": 42,
@@ -1603,6 +1616,7 @@ mod tests {
             None,
             50,
             Some(crate::profile::MediaFilter::Audio),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchChatMessages");
         assert_eq!(request["query"], "");
@@ -1620,6 +1634,7 @@ mod tests {
             Some(&next),
             50,
             Some(crate::profile::MediaFilter::PhotoAndVideo),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchSecretMessages");
         assert_eq!(request["offset"], "cursor");
@@ -1645,6 +1660,7 @@ mod tests {
             None,
             50,
             Some(crate::profile::MediaFilter::Video),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchChatMessages");
         assert_eq!(request["query"], "");
@@ -1652,8 +1668,51 @@ mod tests {
     }
 
     #[test]
+    fn a_narrowed_search_names_its_sender_or_the_pinned_filter() {
+        let request = chat_message_search_request(
+            42,
+            None,
+            "",
+            false,
+            None,
+            50,
+            None,
+            crate::types::SearchNarrowing {
+                sender: Some(crate::types::MessageSender::User(7)),
+                pinned: false,
+            },
+        );
+        assert_eq!(request["sender_id"]["@type"], "messageSenderUser");
+        assert_eq!(request["sender_id"]["user_id"], 7);
+        let request = chat_message_search_request(
+            42,
+            None,
+            "",
+            false,
+            None,
+            50,
+            Some(crate::profile::MediaFilter::Audio),
+            crate::types::SearchNarrowing {
+                sender: None,
+                pinned: true,
+            },
+        );
+        assert_eq!(request["filter"]["@type"], "searchMessagesFilterPinned");
+        assert!(request["sender_id"].is_null());
+    }
+
+    #[test]
     fn an_unfiltered_search_still_sends_a_null_filter() {
-        let request = chat_message_search_request(42, None, "needle", false, None, 50, None);
+        let request = chat_message_search_request(
+            42,
+            None,
+            "needle",
+            false,
+            None,
+            50,
+            None,
+            Default::default(),
+        );
         assert!(request["filter"].is_null());
     }
 
@@ -1672,7 +1731,16 @@ mod tests {
         assert_eq!(history["@type"], "getMessageThreadHistory");
         assert_eq!(history["message_id"], 90);
 
-        let search = chat_message_search_request(70, topic, "needle", false, None, 50, None);
+        let search = chat_message_search_request(
+            70,
+            topic,
+            "needle",
+            false,
+            None,
+            50,
+            None,
+            Default::default(),
+        );
         assert_eq!(search["topic_id"]["@type"], "messageTopicThread");
         assert_eq!(search["topic_id"]["message_thread_id"], 90);
 
@@ -1689,7 +1757,16 @@ mod tests {
     fn secret_chat_search_preserves_the_opaque_cursor() {
         let next = ChatMessageSearchOffset::Secret("opaque-next".into());
         assert_eq!(
-            chat_message_search_request(7, None, "needle", true, Some(&next), 50, None),
+            chat_message_search_request(
+                7,
+                None,
+                "needle",
+                true,
+                Some(&next),
+                50,
+                None,
+                Default::default()
+            ),
             json!({
                 "@type": "searchSecretMessages",
                 "chat_id": 7,

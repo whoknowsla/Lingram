@@ -13,7 +13,9 @@ use std::time::Duration;
 use glib::clone;
 use gtk::prelude::*;
 use tg_core::localtime::now_unix;
-use tg_core::types::{ChatId, ChatMessageSearchOffset, Message, MessageId, MessageTopic};
+use tg_core::types::{
+    ChatId, ChatMessageSearchOffset, Message, MessageId, MessageTopic, SearchNarrowing,
+};
 use tg_core::Session;
 use tg_i18n::t;
 
@@ -42,6 +44,7 @@ struct Inner {
     timer: RefCell<Option<glib::SourceId>>,
     chat_id: ChatId,
     topic: Option<MessageTopic>,
+    narrowing: SearchNarrowing,
     on_open: Rc<dyn Fn(MessageId)>,
 }
 
@@ -49,6 +52,10 @@ pub struct SearchScope<'a> {
     pub chat_id: ChatId,
     pub topic: Option<MessageTopic>,
     pub chat_title: &'a str,
+    /// One sender, or the pinned messages, with what to call them ("Messages
+    /// from Ada", "Pinned messages"): the list fills at once, and typing
+    /// narrows it further.
+    pub narrowing: Option<(SearchNarrowing, String)>,
 }
 
 pub fn present(
@@ -63,11 +70,24 @@ pub fn present(
         chat_id,
         topic,
         chat_title,
+        narrowing,
     } = scope;
+    let (narrowing, narrowed_title) = match narrowing {
+        Some((narrowing, title)) => (narrowing, Some(title)),
+        None => (SearchNarrowing::default(), None),
+    };
+    let title = match &narrowed_title {
+        Some(what) => t!(
+            "search-messages-narrowed-title",
+            what = what.as_str(),
+            chat = chat_title
+        ),
+        None => t!("search-messages-title", chat = chat_title),
+    };
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(t!("search-messages-title", chat = chat_title))
+        .title(&title)
         .default_width(620)
         .default_height(520)
         .build();
@@ -129,6 +149,7 @@ pub fn present(
         timer: RefCell::new(None),
         chat_id,
         topic,
+        narrowing,
         on_open: Rc::new(on_open),
     });
 
@@ -217,7 +238,14 @@ pub fn present(
         });
     }
     window.present();
-    entry.grab_focus();
+    if narrowing.is_narrowed() {
+        // The list is the point: it is filled at once, and the box narrows
+        // it by words.
+        schedule_query(&inner, String::new());
+        focus::focus_list(&inner.list);
+    } else {
+        entry.grab_focus();
+    }
 }
 
 fn schedule_query(inner: &Rc<Inner>, query: String) {
@@ -228,6 +256,14 @@ fn schedule_query(inner: &Rc<Inner>, query: String) {
     *inner.next.borrow_mut() = None;
     *inner.query.borrow_mut() = query.clone();
     clear_rows(inner);
+    if query.is_empty() && inner.narrowing.is_narrowed() {
+        if let Some(timer) = inner.timer.borrow_mut().take() {
+            timer.remove();
+        }
+        inner.status.set_label(&t!("search-messages-searching"));
+        request_page(inner, query, generation, None, false);
+        return;
+    }
     if query.is_empty() {
         // Nothing to search for, so the pending search is dropped rather than
         // rescheduled: `debounce` below is what cancels it on every other
@@ -282,7 +318,14 @@ fn request_page(
         async move {
             let result = inner
                 .session
-                .search_chat_messages(inner.chat_id, inner.topic, &query, next.as_ref(), PAGE_SIZE)
+                .search_chat_messages(
+                    inner.chat_id,
+                    inner.topic,
+                    &query,
+                    next.as_ref(),
+                    PAGE_SIZE,
+                    inner.narrowing,
+                )
                 .await;
             if inner.generation.get() != generation || inner.query.borrow().as_str() != query {
                 return;
@@ -359,7 +402,9 @@ fn request_page(
 /// when it does not). Always the whole list, never the page that just
 /// arrived: after "Load more", one new hit is not one result.
 fn results_status(query: &str, shown: usize, total_count: i64) -> String {
-    if shown == 0 {
+    if shown == 0 && query.is_empty() {
+        t!("search-messages-none-narrowed")
+    } else if shown == 0 {
         t!("search-no-results", query = query)
     } else if total_count >= 0 {
         t!(

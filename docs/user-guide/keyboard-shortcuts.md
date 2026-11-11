@@ -2,7 +2,7 @@
 
 This page lists every key Lingram responds to. It has two parts:
 
-- [Changeable shortcuts](#changeable-shortcuts): the 26 shortcuts you can
+- [Changeable shortcuts](#changeable-shortcuts): the 28 shortcuts you can
   give other keys in Settings. The tables show their default keys.
 - [Keys that cannot be changed](#keys-that-cannot-be-changed): the keys that
   belong to lists, text boxes, menus, dialogs, players and call windows.
@@ -55,6 +55,8 @@ conversation is open.
 | --- | --- | --- | --- |
 | Attach | `Ctrl+Shift+A` | Main window | No |
 | Emoji picker | `Ctrl+Shift+E` | Main window | No |
+| Pinned messages | `Ctrl+Shift+P` | Main window | No |
+| Recent actions | `Ctrl+Shift+R` | Main window | No |
 | Record a voice message | `Ctrl+R` | Main window | No |
 
 - **Attach** opens the Attach menu. It does nothing in a chat where you cannot
@@ -62,6 +64,11 @@ conversation is open.
   call instead (see [Call shortcuts](#call-shortcuts)).
 - **Emoji picker** opens the emoji picker, or closes it if it is open. It
   works only in chats where you can write.
+- **Pinned messages** opens the search window with the chat's pinned
+  messages.
+- **Recent actions** opens a group's or channel's recent actions, where you
+  are an administrator who may read them; elsewhere Lingram says they are
+  only for administrators.
 - **Record a voice message** starts recording; pressing it again stops and
   sends the recording. `Escape` cancels the recording.
 

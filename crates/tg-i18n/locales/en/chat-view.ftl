@@ -242,6 +242,9 @@ chat-view-no-public-link = This message has no public link
 chat-view-message-pinned = Message pinned
 chat-view-message-unpinned = Message unpinned
 chat-view-pin-failed = Could not change the pin: { $error }
+chat-view-pin-heading = Pin this message?
+chat-view-pin-notify = Notify all members
+chat-view-pin-only-for-me = Pin only for me
 
 ## Deleting
 
@@ -322,6 +325,20 @@ chat-view-join-unsupported-group = The group could not be joined
 # The user declined to open a link.
 chat-view-link-not-opened = Not opened
 # $host is the web site the link went to.
+chat-view-recent-actions-unavailable = Recent actions are available only to administrators of groups and channels
+chat-view-recent-actions-failed = Recent actions could not be opened: { $error }
+# "Delete all from Ada" with how many messages that is, approximately.
+chat-view-delete-extra-sweep-count = { $count ->
+    [one] { $label }, about { $count } message
+   *[other] { $label }, about { $count } messages
+}
+chat-view-saved-to-saved = Saved to Saved Messages
+chat-view-sent-again = Sent again
+chat-view-send-again-refused = This message cannot be sent again here
+chat-view-details-title = Message details
+chat-view-details-keys = Up and Down move between details, Enter copies the value, Escape closes
+# $label names the detail, $value is its value.
+chat-view-details-line = { $label }: { $value }
 chat-view-link-not-a-bot = The link names an account that is not a bot
 chat-view-bot-started = Bot started
 chat-view-link-opened = Opened { $host }
@@ -369,6 +386,12 @@ search-result-count-partial = { $count ->
 
 # $chat is the conversation's name.
 search-messages-title = Search in { $chat }
+# A narrowed search's window title; $what is "Messages from Ada" or "Pinned messages".
+search-messages-narrowed-title = { $what } in { $chat }
+search-messages-none-narrowed = No messages found
+# What a search for one sender's messages is called; $name is the sender.
+search-messages-from = Messages from { $name }
+search-messages-pinned = Pinned messages
 search-messages-placeholder = Search messages
 search-messages-label = Search messages in { $chat }
 search-messages-description = Type a word or phrase. Down moves to the results. Escape closes search.

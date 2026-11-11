@@ -467,6 +467,14 @@ impl Session {
         Ok(())
     }
 
+    /// Marks every chat in a list as read (`readChatList`).
+    pub async fn read_chat_list(&self, list: ChatListKey) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "readChatList", "chat_list": list.to_json()}))
+            .await
+            .map(drop)
+    }
+
     /// Removes a chat's messages for this account and keeps the chat in the
     /// list (`deleteChatHistory` with `remove_from_chat_list` false). Nothing
     /// is revoked: the other side keeps its copy.
@@ -668,6 +676,9 @@ impl Session {
     /// Searches one conversation with TDLib-owned pagination. Secret chats
     /// use their dedicated string-offset request; every other chat uses the
     /// `next_from_message_id` returned by `searchChatMessages`.
+    /// `narrowing` limits the search to one sender or to pinned messages;
+    /// with it, an empty `query` lists all of them. A sender cannot be
+    /// searched for in a secret chat, which TDLib does not support.
     pub async fn search_chat_messages(
         &self,
         chat_id: ChatId,
@@ -675,10 +686,21 @@ impl Session {
         query: &str,
         next: Option<&ChatMessageSearchOffset>,
         limit: i64,
+        narrowing: crate::types::SearchNarrowing,
     ) -> TdResult<ChatMessageSearchPage> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let secret = matches!(chat.kind, ChatKind::Secret { .. });
-        let request = chat_message_search_request(chat_id, topic, query, secret, next, limit, None);
+        let secret_chat = matches!(chat.kind, ChatKind::Secret { .. });
+        if secret_chat && narrowing.sender.is_some() {
+            return Err(TdError::Decode(
+                "a secret chat cannot be searched by sender".into(),
+            ));
+        }
+        // An empty query goes to `searchChatMessages` in every chat, as the
+        // shared-media lists do: that is the request TDLib names for it.
+        let secret = secret_chat && !query.trim().is_empty();
+        let request = chat_message_search_request(
+            chat_id, topic, query, secret, next, limit, None, narrowing,
+        );
         let response = self.handle.send_raw(request).await?;
         Ok(parse_chat_message_search_page(&response, secret))
     }
@@ -705,8 +727,16 @@ impl Session {
         // "with a non-empty query". Shared media is an empty query, so this
         // is the request for it, and routing secret chats away from it is
         // what TDLib rejects.
-        let request =
-            chat_message_search_request(chat_id, None, "", false, next, limit, Some(filter));
+        let request = chat_message_search_request(
+            chat_id,
+            None,
+            "",
+            false,
+            next,
+            limit,
+            Some(filter),
+            Default::default(),
+        );
         let response = self.handle.send_raw(request).await?;
         Ok(parse_chat_message_search_page(&response, false))
     }

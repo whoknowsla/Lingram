@@ -30,6 +30,8 @@ pub fn shortcut_command_label(command: Command) -> String {
         Command::Attach => t!("shortcuts-command-attach"),
         Command::EmojiPicker => t!("shortcuts-command-emoji-picker"),
         Command::RecordVoice => t!("shortcuts-command-record-voice"),
+        Command::PinnedMessages => t!("shortcuts-command-pinned-messages"),
+        Command::RecentActions => t!("shortcuts-command-recent-actions"),
         Command::Reply => t!("shortcuts-command-reply"),
         Command::Edit => t!("shortcuts-command-edit"),
         Command::Forward => t!("shortcuts-command-forward"),

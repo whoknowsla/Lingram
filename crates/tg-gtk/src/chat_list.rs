@@ -147,6 +147,13 @@ impl ChatListSelection {
             controller.leave_selection();
         }
     }
+
+    /// The list on screen: the main list, the archive or a folder.
+    pub fn current_list(&self) -> Option<ChatListKey> {
+        self.controller
+            .upgrade()
+            .map(|controller| controller.current_list.get())
+    }
 }
 
 struct Controller {

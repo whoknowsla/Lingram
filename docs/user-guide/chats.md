@@ -524,7 +524,8 @@ When you delete other people's messages in a group (not a channel), the
 delete dialog can offer extra check boxes:
 
 - "Also delete everything else" the sender "posted here", for moderators who
-  may delete messages and restrict members;
+  may delete messages and restrict members. For one sender, Telegram's count
+  is added once it is known, as "about" so many messages;
 - "Remove" the sender "from the group", for moderators who may restrict
   members;
 - **Report as spam to Telegram**, wherever Telegram allows the messages to be
