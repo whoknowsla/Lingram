@@ -281,8 +281,9 @@ Two rows appear only when they apply, straight after the kind of chat:
   number in it is a link row of its own, read as "In the bio" followed by the
   link's name, the same name it has in a message. `Enter` follows it the way
   it would from a message (see [Opening links](messages.md#opening-links)):
-  a chat it reaches opens in the conversation and this window closes. A link
-  to a message opens the chat it is in, and Lingram says so. The bio row
+  a chat it reaches opens in the conversation and this window closes. A
+  public group or channel you have not joined first asks "Join" and its
+  name. A link to a message opens the chat it is in, and Lingram says so. The bio row
   itself still copies the whole bio.
 
 Below the list are the buttons that apply to the chat and to what you are

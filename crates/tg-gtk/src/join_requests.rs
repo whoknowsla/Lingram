@@ -471,6 +471,9 @@ fn answer(
         };
         if outcome.answered() {
             remove_request(&controller, user_id);
+        } else {
+            // The row stays; the keyboard goes back to it from the menu.
+            focus::focus_list(&controller.list);
         }
         let class = if outcome.is_failure() {
             Class::Urgent

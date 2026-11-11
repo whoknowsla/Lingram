@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::links::{self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, TelegramLink};
-use tg_core::types::ChatId;
+use tg_core::types::{ChatId, ChatKind, ChatMemberStatus};
 use tg_core::Session;
 use tg_i18n::t;
 
@@ -83,17 +83,85 @@ fn open_url(ctx: &Rc<LinkContext>, url: &str) {
     });
 }
 
+/// A public chat by its username. A group or channel this account is not
+/// in is offered to join first, as a conversation offers it, because its
+/// conversation alone would only say that joining is needed; one this
+/// account was banned from is not opened.
 fn open_username(ctx: &Rc<LinkContext>, username: String) {
     let ctx = Rc::clone(ctx);
     glib::spawn_future_local(async move {
-        match ctx.session.search_public_chat(&username).await {
-            Ok(chat) => (ctx.open_chat)(chat.id),
-            Err(error) => ctx.announcer.announce(
-                Class::Urgent,
-                &t!("chat-view-username-failed", error = error.to_string()),
-            ),
+        let chat = match ctx.session.search_public_chat(&username).await {
+            Ok(chat) => chat,
+            Err(error) => {
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-username-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        let is_group = matches!(
+            chat.kind,
+            ChatKind::BasicGroup | ChatKind::Supergroup { .. }
+        );
+        match ctx.session.store.member_status(&chat) {
+            Some(ChatMemberStatus::Left) if is_group => offer_join(&ctx, chat).await,
+            Some(ChatMemberStatus::Banned { .. }) if is_group => ctx
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-cannot-join")),
+            _ => (ctx.open_chat)(chat.id),
         }
     });
+}
+
+/// Asks before joining a public group or channel found by its username,
+/// with what its profile says about it, and joins only on Join.
+async fn offer_join(ctx: &Rc<LinkContext>, chat: tg_core::types::Chat) {
+    let Some(window) = ctx.window.upgrade() else {
+        return;
+    };
+    let profile = ctx
+        .session
+        .chat_profile(chat.id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "loading public chat preview failed");
+            tg_core::types::ChatProfile::bare(chat.id, chat.kind, chat.title.clone())
+        });
+    let title = if profile.title.trim().is_empty() {
+        t!("chat-view-unnamed-chat")
+    } else {
+        profile.title.trim().to_owned()
+    };
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("chat-view-join-question", title = title.as_str())),
+        Some(&tg_summary::public_chat_join_preview(&profile)),
+    );
+    dialog.add_responses(&[
+        ("cancel", t!("common-cancel").as_str()),
+        ("join", t!("chat-view-join").as_str()),
+    ]);
+    dialog.set_default_response(Some("join"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
+    ctx.dialog_open.set(true);
+    let response = dialog.choose_future(Some(&window)).await;
+    ctx.dialog_open.set(false);
+    if response != "join" {
+        return;
+    }
+    let kind = if chat.kind.is_channel() {
+        InviteChatKind::Channel
+    } else {
+        InviteChatKind::Group
+    };
+    match ctx.session.join_chat(chat.id).await {
+        Ok(result) => finish_join(ctx, result, kind),
+        Err(error) => ctx.announcer.announce(
+            Class::Urgent,
+            &t!("chat-view-join-failed", error = error.to_string()),
+        ),
+    }
 }
 
 fn open_person(ctx: &Rc<LinkContext>, user_id: i64) {
