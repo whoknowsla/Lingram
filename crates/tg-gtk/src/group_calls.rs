@@ -34,7 +34,7 @@ use crate::announcer::{Announcer, Class};
 use crate::busy::BusyBroadcast;
 use crate::call_native::{
     next_devices, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
-    Unresponsive,
+    ShareEnd, Unresponsive,
 };
 use crate::prefs::Prefs;
 
@@ -122,6 +122,10 @@ struct ActiveCall {
     /// A share asked for and not yet answered, so a second press cannot start
     /// two presentations while the first is still negotiating.
     share_pending: bool,
+    /// A stop asked for and not yet confirmed by the engine. `sharing` is
+    /// cleared on the way out, so this is what remembers that the screen may
+    /// still be going out until the engine says otherwise.
+    share_stopping: bool,
     /// Which attempt the pending share belongs to.
     ///
     /// `startGroupCallScreenSharing` is awaited, and in that window the user
@@ -157,6 +161,16 @@ fn send_devices(
     engine.set_devices(microphone.clone(), speaker.clone());
     active.applied_microphone = microphone;
     active.applied_speaker = speaker;
+}
+
+/// The engine's reason a share ended, as the sentence that says it names it.
+/// A share the user stopped is said the same way as one a call took with it.
+fn summary_share_end(cause: ShareEnd) -> tg_summary::ScreenShareEnd {
+    match cause {
+        ShareEnd::Requested => tg_summary::ScreenShareEnd::Stopped,
+        ShareEnd::CaptureEnded => tg_summary::ScreenShareEnd::CaptureEnded,
+        ShareEnd::ConnectionLost => tg_summary::ScreenShareEnd::ConnectionLost,
+    }
 }
 
 impl Coordinator {
@@ -521,6 +535,7 @@ impl Coordinator {
             applied_speaker,
             sharing: false,
             share_pending: false,
+            share_stopping: false,
             share_generation: 0,
             join_generation,
             force_retried: false,
@@ -708,6 +723,13 @@ impl Coordinator {
                 // could not carry out.
                 NativeEvent::ControlFailed { control, message } => {
                     tracing::warn!(?control, %message, "video chat control failed");
+                    // The stop has its answer, and the answer is that the
+                    // screen may still be out: the sentence below says so.
+                    if control == Control::StopScreenShare {
+                        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                            active.share_stopping = false;
+                        }
+                    }
                     // A share that could not start is a share that is not
                     // happening, so the button goes back — and the server may
                     // already have accepted it, so that has to be undone too.
@@ -736,9 +758,7 @@ impl Coordinator {
                     self.refresh_controls();
                     self.announce(&tg_summary::screen_share_announcement(true), Class::Urgent);
                 }
-                NativeEvent::PresentationStopped { cause } => {
-                    tracing::debug!(?cause, "the engine confirmed a screen share is down");
-                }
+                NativeEvent::PresentationStopped { cause } => self.screen_share_stopped(cause),
                 NativeEvent::Error(error) => {
                     self.fail(&t!("group-call-media-failed", error = error.to_string()));
                 }
@@ -807,7 +827,7 @@ impl Coordinator {
                 active.muted,
                 active.microphone.clone(),
                 active.speaker.clone(),
-                active.sharing,
+                active.sharing || active.share_stopping,
                 // Out first: it holds the devices the new engine opens.
                 active.engine.take(),
             )
@@ -841,6 +861,7 @@ impl Coordinator {
             active.connected = false;
             active.sharing = false;
             active.share_pending = false;
+            active.share_stopping = false;
             active.share_generation += 1;
             active.join_generation = join_generation;
             active.force_retried = false;
@@ -1239,7 +1260,7 @@ impl Coordinator {
             .active
             .borrow()
             .as_ref()
-            .is_some_and(|active| active.sharing);
+            .is_some_and(|active| active.sharing || active.share_stopping);
         // Stopping the engine stops the media thread and the native instance,
         // and with it the screen capturer. Out of the cell first, as in
         // `shutdown`: that teardown waits for the media thread, and the cell
@@ -1507,10 +1528,13 @@ impl Coordinator {
                 engine.stop_presentation();
                 // Cleared on the way out rather than on the engine's answer:
                 // stopping must never be blocked by a stop that failed, or the
-                // screen stays shared with no way to take it back. A stop that
-                // really did fail is announced by `ControlFailed`.
+                // screen stays shared with no way to take it back. Only the
+                // sentence waits: the engine confirms the screen is out of the
+                // capture (`PresentationStopped`) or says it may not be
+                // (`ControlFailed`).
                 active.sharing = false;
                 active.share_pending = false;
+                active.share_stopping = true;
                 active.share_generation += 1;
                 Some(false)
             } else if active.share_pending {
@@ -1526,7 +1550,6 @@ impl Coordinator {
         };
         match action {
             Some(false) => {
-                self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
                 self.refresh_controls();
                 self.end_screen_sharing();
             }
@@ -1559,6 +1582,43 @@ impl Coordinator {
         };
         let me = self.inner.session.store.group_call_self(group_call_id);
         group_call::screen_share_entry(&call, me.as_ref(), connected, sharing)
+    }
+
+    /// The engine confirmed a share is down, its screen out of the capture.
+    ///
+    /// A stop the user asked for was cleared, and sent to the server, when it
+    /// was asked; all that is left is to say so. A share that ended by itself
+    /// — the capture command exited, or its connection gave up — is cleared
+    /// and ended on the server here, and the sentence names why, because
+    /// nothing the user did prompted it. Only the share the user believes is
+    /// running is: one they have stopped answers through its own stop, and a
+    /// newer attempt is not this notice's to cancel.
+    fn screen_share_stopped(self: &Rc<Self>, cause: ShareEnd) {
+        let ended_by_itself = cause != ShareEnd::Requested;
+        {
+            let mut active_ref = self.inner.active.borrow_mut();
+            let Some(active) = active_ref.as_mut() else {
+                return;
+            };
+            if ended_by_itself {
+                if !active.sharing {
+                    return;
+                }
+                active.sharing = false;
+                active.share_pending = false;
+                active.share_generation += 1;
+            } else {
+                active.share_stopping = false;
+            }
+        }
+        if ended_by_itself {
+            self.refresh_controls();
+            self.end_screen_sharing();
+        }
+        self.announce(
+            &tg_summary::screen_share_ended(summary_share_end(cause)),
+            Class::Urgent,
+        );
     }
 
     /// Tells the server the screen share is over. Always sent, even when the

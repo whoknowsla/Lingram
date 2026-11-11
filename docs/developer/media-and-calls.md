@@ -487,12 +487,35 @@ screen claims a share before the engine confirms it.
 ### Stopping a share
 
 - The state is cleared on the way out, not after the engine answers, so a
-  failed stop can never strand the screen with no way to stop it; stopping is
-  announced at `Urgent`.
+  failed stop can never strand the screen with no way to stop it.
 - The two halves of a stop are independent: the screen is taken out of the
   capture description even when `ntg_stop_presentation` refuses, so the
-  ffmpeg capturer is not left running (`GroupCommand::StopPresentation`).
-- If a stop really fails, the user is told plainly that the screen could
+  ffmpeg capturer is not left running (`stop_sharing`).
+- What is said waits for the engine. `ntg_media_state.presentation_stopped`
+  is read back after the stop, and only when it confirms that no screen
+  capture feeds the call is the stop announced, at `Urgent`
+  (`NativeEvent::PresentationStopped`). Without a read-back, the return codes
+  decide.
+- If a stop is not confirmed, the user is told plainly that the screen could
   still be shared and that leaving the call is certain
   (`chats-call-control-stop-share-failed` in
   `crates/tg-i18n/locales/en/summary-chats.ftl`).
+
+### A share that ends by itself
+
+- The capture command can exit (ffmpeg dies, the display goes away), which
+  NTgCalls reports through its stream-end callback, and the presentation's
+  own connection can fail or time out. Both reach the group worker as
+  `GroupCommand::PresentationEnded`, through its command queue, so they are
+  handled in order with what the user asked for.
+- The worker ignores the notice for a share that is already over. For a
+  capture's end it also checks the read-back, because the notice can arrive
+  late for an earlier capture; a capture still in the description means the
+  share in use is fine. Otherwise it takes the share down as a stop does.
+- The coordinator then clears the share, ends it on the server and says why
+  at `Urgent`: `chats-screen-share-capture-ended` or
+  `chats-screen-share-connection-lost` (`screen_share_stopped` in
+  `crates/tg-gtk/src/group_calls.rs`). A share the user had already stopped
+  is answered by its own stop instead.
+- A presentation connection that closes is not a cause, since closing it is
+  what stopping a share does.

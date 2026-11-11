@@ -323,6 +323,12 @@ chats-screen-share-stop = Stop sharing screen
 chats-screen-share-start = Share screen
 chats-screen-share-started = Sharing your screen with the call
 chats-screen-share-stopped = Screen sharing stopped. Your screen is no longer shared
+# Spoken when a screen share stops without the user asking, because the
+# program capturing the screen exited.
+chats-screen-share-capture-ended = Screen sharing stopped because the screen capture ended. Your screen is no longer shared
+# Spoken when a screen share stops without the user asking, because its own
+# connection to the video chat failed.
+chats-screen-share-connection-lost = Screen sharing stopped because its connection was lost. Your screen is no longer shared
 # Menu entries for a participant; $name is the participant's name.
 chats-participant-action-mute = Mute { $name } for everyone
 chats-participant-action-allow = Allow { $name } to speak

@@ -2707,6 +2707,33 @@ pub fn screen_share_announcement(sharing: bool) -> String {
     }
 }
 
+/// Spoken, `Class::Urgent` as every screen-share announcement is, once the
+/// engine confirms a share has ended, naming why when the user did not ask.
+///
+/// A share that stops by itself is the case that most needs saying: nothing
+/// the user did prompted it, and without this the button would just change
+/// back. Every cause ends the same way the plain stop does, because "your
+/// screen is no longer shared" is the question the user has open.
+pub fn screen_share_ended(cause: ScreenShareEnd) -> String {
+    match cause {
+        ScreenShareEnd::Stopped => t!("chats-screen-share-stopped"),
+        ScreenShareEnd::CaptureEnded => t!("chats-screen-share-capture-ended"),
+        ScreenShareEnd::ConnectionLost => t!("chats-screen-share-connection-lost"),
+    }
+}
+
+/// Why a screen share ended. Mirrors `tg_gtk::call_native::ShareEnd`, kept
+/// here so the sentence and the reason cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenShareEnd {
+    /// The user stopped it, or the call it belonged to ended.
+    Stopped,
+    /// The program capturing the screen exited.
+    CaptureEnded,
+    /// The share's own connection to the call failed.
+    ConnectionLost,
+}
+
 /// Which control a call refused. Mirrors `tg_gtk::call_native::Control`, kept
 /// here so the sentence and the reason cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3327,6 +3354,29 @@ mod tests {
         assert!(stopped.contains("no longer shared"), "{stopped}");
         assert_ne!(stopped, screen_share_announcement(true));
         assert_ne!(screen_share_label(true), screen_share_label(false));
+    }
+
+    #[test]
+    fn a_share_that_ends_by_itself_says_why_and_that_the_screen_is_private() {
+        let causes = [
+            ScreenShareEnd::Stopped,
+            ScreenShareEnd::CaptureEnded,
+            ScreenShareEnd::ConnectionLost,
+        ];
+        let sentences: Vec<String> = causes.into_iter().map(screen_share_ended).collect();
+        for sentence in &sentences {
+            assert!(sentence.contains("no longer shared"), "{sentence}");
+        }
+        assert_eq!(sentences[0], screen_share_announcement(false));
+        assert!(sentences[1].contains("capture ended"), "{}", sentences[1]);
+        assert!(
+            sentences[2].contains("connection was lost"),
+            "{}",
+            sentences[2]
+        );
+        for (index, sentence) in sentences.iter().enumerate() {
+            assert!(!sentences[index + 1..].contains(sentence), "{sentence}");
+        }
     }
 
     #[test]

@@ -296,7 +296,8 @@ Otherwise the **Share screen** button is not shown, and `Ctrl+Shift+S` says
    window. Lingram says "Starting screen sharing", then "Sharing your screen
    with the call" once it runs.
 2. The button becomes **Stop sharing screen**.
-3. To stop, press it or `Ctrl+Shift+S` again. Lingram says urgently "Screen
+3. To stop, press it or `Ctrl+Shift+S` again. Once the call library confirms
+   that your screen is no longer captured, Lingram says urgently "Screen
    sharing stopped. Your screen is no longer shared".
 
 The way to stop is always offered while you share, whatever happens to the
@@ -312,6 +313,16 @@ send.
 
 If sharing could not start, Lingram says "The screen could not be shared. The
 call is still connected".
+
+### If sharing stops by itself
+
+Sharing can stop without you asking: when the screen capture ends, for
+example because ffmpeg quits, or when the share's own connection to the
+video chat is lost. Lingram then says urgently "Screen sharing stopped
+because the screen capture ended. Your screen is no longer shared" or
+"Screen sharing stopped because its connection was lost. Your screen is no
+longer shared". The button becomes **Share screen** again, and you can start
+a new share.
 
 ## Audio and camera devices
 

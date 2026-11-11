@@ -231,6 +231,12 @@ chats-screen-share-stop = Ekran paylaşımını durdur
 chats-screen-share-start = Ekranı paylaş
 chats-screen-share-started = Ekranınız aramada paylaşılıyor
 chats-screen-share-stopped = Ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
+# Ekranı yakalayan program kapandığı için ekran paylaşımı kullanıcı istemeden
+# durduğunda söylenir.
+chats-screen-share-capture-ended = Ekran yakalama sona erdiği için ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
+# Ekran paylaşımının görüntülü sohbete kendi bağlantısı koptuğu için paylaşım
+# kullanıcı istemeden durduğunda söylenir.
+chats-screen-share-connection-lost = Bağlantısı koptuğu için ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
 chats-participant-action-mute = { $name } adlı katılımcının sesini herkes için kapat
 chats-participant-action-allow = { $name } adlı katılımcıya konuşma izni ver
 chats-participant-action-lower-hand = { $name } adlı katılımcının elini indir
