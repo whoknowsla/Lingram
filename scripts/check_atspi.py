@@ -196,7 +196,7 @@ def inside_named_composite_control(node) -> bool:
 
 def assert_language_independent(nodes) -> dict:
     """What holds in every interface language. Returns nodes by name."""
-    if len(nodes) > 220:
+    if len(nodes) > 240:
         raise AssertionError(f"fixture tree is unbounded: {len(nodes)} nodes")
 
     by_name = {}
@@ -341,8 +341,12 @@ def assert_tree(root) -> None:
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
+        "Ada Byron, Online",
+        "Grace, Last seen within a week",
+        "Phone number. My contacts",
+        "Last seen and online. Nobody",
         "General, 4 shortcuts",
-        "Message history, 10 shortcuts",
+        "Message history, 11 shortcuts",
         "Reply: R",
         "Copy text: Control C",
         "Account. Your name, username, bio and phone number",
@@ -362,6 +366,10 @@ def assert_tree(root) -> None:
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
+        "Ada Byron, Online",
+        "Grace, Last seen within a week",
+        "Phone number. My contacts",
+        "Last seen and online. Nobody",
         "Account. Your name, username, bio and phone number",
         "Appearance. Theme, message text size, and where conversations open",
     ]
@@ -372,6 +380,37 @@ def assert_tree(root) -> None:
             leaky[name] = leaked
     if leaky:
         raise AssertionError(f"decorative row content leaked into the tree: {leaky}")
+
+    # A message whose file is downloading holds a real progress bar under
+    # its row, and nothing else: the bubble is still decoration.
+    downloading = by_name.get("Bob, Video, Downloading, 40 percent, 4.0 MB of 10.0 MB, 10:18", [])
+    if len(downloading) != 1:
+        raise AssertionError(f"the downloading message row is not one node: {len(downloading)}")
+    row = downloading[0]
+    under = [node for node in walk(row) if hash(node) != hash(row)]
+    bars = [node for node in under if node.get_role_name() == "progress bar"]
+    if len(bars) != 1 or bars[0].get_name() != "Download progress":
+        raise AssertionError(
+            f"the downloading message holds no named progress bar: {[b.get_name() for b in bars]}"
+        )
+    # Anything else under the row would be read a second time: the bubble's
+    # text and pictures are already in the row's name.
+    leaked = [
+        node.get_role_name()
+        for node in under
+        if node.get_role_name() != "progress bar"
+        and (node.get_name() or node.get_role_name() in ("label", "image", "text"))
+    ]
+    if leaked:
+        raise AssertionError(f"the downloading message leaks more than its progress bar: {leaked}")
+    # The value is what the screen reader reports as the download moves on.
+    try:
+        value = Atspi.Value.get_current_value(bars[0])
+        maximum = Atspi.Value.get_maximum_value(bars[0])
+    except Exception as error:
+        raise AssertionError(f"the download progress bar has no value: {error}") from error
+    if maximum <= 0 or abs(value / maximum - 0.4) > 0.01:
+        raise AssertionError(f"the download progress bar reads {value} of {maximum}, not 40%")
 
     radios = [node for node in nodes if node.get_role_name() == "radio button"]
     if len(radios) != 2:

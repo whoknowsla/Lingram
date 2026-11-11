@@ -23,8 +23,8 @@ shortcuts-category-calls = Calls
 ## What each command is called in the list of shortcuts, and in sentences
 ## that name it.
 
-shortcuts-command-show-chats = Show the Chats tab
-shortcuts-command-show-settings = Show the Settings tab
+shortcuts-command-next-tab = Next tab
+shortcuts-command-previous-tab = Previous tab
 shortcuts-command-search-chats = Search chats
 shortcuts-command-search-conversation = Search this conversation
 shortcuts-command-attach = Attach
@@ -34,6 +34,7 @@ shortcuts-command-reply = Reply
 shortcuts-command-edit = Edit
 shortcuts-command-forward = Forward
 shortcuts-command-open-comments = Open comments
+shortcuts-command-select-messages = Start or end selection mode
 shortcuts-command-delete = Delete
 shortcuts-command-copy-text = Copy text
 shortcuts-command-save-file = Save file
@@ -185,6 +186,10 @@ shortcuts-reset-all-nothing = Every shortcut is already at its default
 
 # A button's description: the key that does what the button does.
 shortcuts-hint = Shortcut: { $chord }
+# Said when Space is pressed on a message with nothing to play while
+# selection mode is off.
+shortcuts-selection-hint-key = { $chord } starts selection mode, then Space selects messages
+shortcuts-selection-hint = Choose Select in the message menu to start selection mode, then Space selects messages
 # The message history's description is these clauses, joined by commas
 # (shortcuts-history-description). Each $chord does what follows it.
 shortcuts-history-move = Up and Down move between messages
@@ -192,19 +197,20 @@ shortcuts-history-reply = { $chord } replies
 shortcuts-history-edit = { $chord } edits
 shortcuts-history-forward = { $chord } forwards
 shortcuts-history-open-comments = { $chord } opens a channel post's comments
-shortcuts-history-space = Space selects a message or plays and pauses a voice message, Shift with Left or Right changes the playback speed
+shortcuts-history-space = Space plays and pauses a voice message, and selects a message in selection mode, Shift with Left or Right changes the playback speed
+shortcuts-history-select-messages = { $chord } starts or ends selection mode
 shortcuts-history-delete = { $chord } deletes
 shortcuts-history-copy-text = { $chord } copies
 shortcuts-history-save-file = { $chord } saves media
 shortcuts-history-record-voice = { $chord } records a voice message
 shortcuts-history-retry-send = { $chord } retries a failed send
 shortcuts-history-read-text = { $chord } opens selectable message text
-shortcuts-history-enter = Enter opens media, a poll, comments, or the quoted message
+shortcuts-history-enter = Enter opens media, a poll, comments, a shared contact, or the quoted message
 shortcuts-history-jump-to-newest = { $chord } jumps to the newest
 # $keys is the clauses above, joined by commas.
 shortcuts-history-description = { $keys }. The Menu key or Shift F10 opens all actions for the focused message.
-shortcuts-attach-description = Opens the attach menu: photo, file, or a new poll.
-shortcuts-attach-description-key = Opens the attach menu: photo, file, or a new poll. { $chord } opens it from anywhere in this conversation
+shortcuts-attach-description = Opens the attach menu: photo, file, a new poll, or a contact.
+shortcuts-attach-description-key = Opens the attach menu: photo, file, a new poll, or a contact. { $chord } opens it from anywhere in this conversation
 shortcuts-record-description = Starts recording; pressing it again sends the recording. Escape cancels it
 shortcuts-record-description-key = { $chord } starts recording, { $chord } again sends it, Escape cancels it
 # The status line while a voice message is being recorded.

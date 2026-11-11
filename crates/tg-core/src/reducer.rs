@@ -337,6 +337,17 @@ impl Reducer {
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
                 }
             }
+            // Shown above the conversation, so the open chat re-reads it.
+            "updateChatActionBar" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let bar = ChatActionBar::parse(&update["action_bar"]);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |chat| chat.action_bar = bar)
+                {
+                    self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
+                }
+            }
             // Blocking is a per-sender request but TDLib answers on the
             // chat, so the whole app can key off the chat it already holds.
             // Both surfaces care: the row's menu flips between Block and
@@ -417,6 +428,9 @@ impl Reducer {
                 let user_id = user.id;
                 self.writer.upsert_user(user);
                 self.publish_user_chat_updated(user_id);
+                // The contact list follows names and who is a contact from
+                // here: TDLib has no update of its own for either.
+                self.hub.publish(SemanticEvent::UserUpdated { user_id });
             }
             // Groups arrive before the chats that refer to them, and carry the
             // member status "may I post here" is decided from.
@@ -446,6 +460,7 @@ impl Reducer {
                     user.presence = presence;
                 });
                 self.publish_user_chat_updated(user_id);
+                self.hub.publish(SemanticEvent::UserUpdated { user_id });
             }
             "updateChatOnlineMemberCount" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);

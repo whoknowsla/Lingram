@@ -11,14 +11,17 @@ Settings, Keyboard shortcuts; the complete list is in
 
 ## The window and its tabs
 
-Lingram's window has two tabs, in a tab list at the top:
+Lingram's window has three tabs, in a tab list at the top:
 
 - **Chats**, which holds the chat list and the conversation you open from it;
+- **Contacts**, which holds your contacts (see [Contacts](contacts.md));
 - **Settings**, which holds the settings categories (see [Settings](settings.md)).
 
-`Ctrl+1` switches to **Chats** and `Ctrl+2` to **Settings**, from anywhere in
-the main window or in a conversation window. Lingram says the tab's name and
-moves focus into it: to the chat list, or to the list of settings categories.
+`Ctrl+Tab` moves to the next tab and `Ctrl+Shift+Tab` to the previous one,
+from anywhere in the main window or in a conversation window. The keys go
+round: `Ctrl+Tab` on the last tab returns to the first. Lingram says the tab's
+name and moves focus into it: to the chat list, the contact list, or the
+list of settings categories.
 You can also reach the tab list itself with `Shift+Tab` from the navigation
 menu button.
 
@@ -125,26 +128,30 @@ lands on something that does nothing.
    [Calls and video chats](calls.md)). They are absent while you are in a call.
 4. **Search messages**: searches this conversation (see
    [Searching in a conversation](messages.md#searching-in-a-conversation)).
-5. **Message history**: the list of messages (see [Messages](messages.md)).
-6. **Reactions to focused message**: present only when the message you were on
+5. **Suggested actions for this chat**: present only when Telegram suggests
+   something about a chat with someone new, such as adding them to your
+   contacts (see [In a conversation](contacts.md#in-a-conversation)).
+6. **Message history**: the list of messages (see [Messages](messages.md)).
+7. **Reactions to focused message**: present only when the message you were on
    has reactions.
-7. **Buttons and links in focused message**: present only when the message
+8. **Buttons and links in focused message**: present only when the message
    you were on has bot buttons or links.
-8. **Attach**: present only where you may send attachments (see
+9. **Attach**: present only where you may send attachments (see
    [Media and attachments](media.md)).
-9. **Emoji picker**.
-10. **Message**, the message box. In its place there may be a
+10. **Emoji picker**.
+11. **Message**, the message box. In its place there may be a
     **Join discussion** or **Unblock user** button, or, in a chat you cannot
     write in, a sentence saying why (see
     [Chats you cannot write in](chats.md#chats-you-cannot-write-in)).
-11. **Record voice message**: present only where voice messages are allowed.
+12. **Record voice message**: present only where voice messages are allowed.
 
 The two regions for the focused message are reached only going forward. From
 either of them, `Shift+Tab` returns to the message they belong to.
 
 Going backwards, `Shift+Tab` from the message box moves to **Emoji picker**,
 then to **Attach** where it is present, then to the last message visible in
-the history. `Shift+Tab` from the history moves to **Search messages**.
+the history. `Shift+Tab` from the history moves to the last suggested action,
+or to **Search messages** when there are none.
 
 From the message box, `Page Up` jumps to the first message visible in the
 history and `Page Down` to the last one visible.
@@ -193,9 +200,9 @@ Settings, Appearance. Lingram confirms the change with
 **Split view on: conversations open in their own window** or
 **Split view off: conversations open beside the chat list**.
 
-The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+1` and
-`Ctrl+2` work there as well: they bring the main window forward and move
-focus into it.
+The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+Tab` and
+`Ctrl+Shift+Tab` work there as well: they bring the main window forward and
+move focus into it.
 
 ## Context menus
 

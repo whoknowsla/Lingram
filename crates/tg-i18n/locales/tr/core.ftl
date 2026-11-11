@@ -6,6 +6,7 @@
 core-attach-photo = Fotoğraf…
 core-attach-file = Dosya…
 core-attach-poll = Anket oluştur…
+core-attach-contact = Kişi…
 
 ## Mesajın bağlam menüsü.
 
@@ -16,6 +17,7 @@ core-message-show-original = Asıl mesaja git
 core-message-pin = Sabitle
 core-message-unpin = Sabitlemeyi kaldır
 core-message-forward = İlet…
+core-message-copy-phone = Telefon numarasını kopyala
 core-message-select = Seç
 core-message-copy-text = Metni kopyala
 core-message-copy-link = Bağlantıyı kopyala
@@ -55,6 +57,24 @@ core-chat-unblock-bot = Botun engelini kaldır
 core-chat-report = Şikâyet et…
 core-chat-delete = Sohbeti sil
 core-chat-call-submenu = Ara
+
+## Kişiler sekmesi: sıralama ve bir kişinin menüsü.
+
+core-contacts-sort-name = Ad
+core-contacts-sort-last-seen = Son görülme
+core-contact-send-message = Mesaj gönder
+core-contact-view-profile = Profili görüntüle
+core-contact-edit = Kişiyi düzenle…
+core-contact-share = Kişiyi paylaş…
+core-contact-delete = Kişiyi sil
+
+## Yeni biriyle yapılan sohbetin üstündeki çubuk.
+
+core-action-bar-add-contact-named = { $name } kişisini kişilere ekle
+core-action-bar-add-contact = Kişilere ekle
+core-action-bar-share-phone = Telefon numaramı paylaş
+core-action-bar-report-spam = İstenmeyen ileti olarak bildir
+core-action-bar-dismiss = Kapat
 
 ## Mesajlar seçiliyken açılan menü.
 
@@ -108,12 +128,27 @@ core-privacy-calls = Aramalar
 core-privacy-chat-invites = Grup ve kanal davetleri
 core-privacy-found-by-phone = Telefon numaramla bulunma
 core-privacy-voice-messages = Sesli mesajlar
+core-privacy-bio = Biyografi
+core-privacy-birthdate = Doğum tarihi
+core-privacy-peer-to-peer = Eşler arası aramalar
+core-privacy-question-last-seen = Son çevrimiçi olduğum zamanı kimler görebilir
+core-privacy-question-profile-photo = Profil fotoğrafımı kimler görebilir
+core-privacy-question-phone-number = Telefon numaramı kimler görebilir
+core-privacy-question-bio = Biyografimi kimler görebilir
+core-privacy-question-birthdate = Doğum tarihimi kimler görebilir
+core-privacy-question-forwards = İlettiğim mesajlardan hesabıma kimler bağlantı verebilir
+core-privacy-question-calls = Beni kimler arayabilir
+core-privacy-question-peer-to-peer = Aramalarım kimlere doğrudan bağlanabilir; bu, IP adresimi onlara gösterir
+core-privacy-question-chat-invites = Beni gruplara ve kanallara kimler ekleyebilir
+core-privacy-question-found-by-phone = Beni telefon numaramla kimler bulabilir
+core-privacy-question-voice-messages = Bana kimler sesli ve görüntülü mesaj gönderebilir
 
 core-privacy-rule-everybody = Herkes
 core-privacy-rule-contacts = Kişilerim
 core-privacy-rule-nobody = Hiç kimse
 core-privacy-always-allowed = her zaman izin verilen { $count } kişi
 core-privacy-never-allowed = hiç izin verilmeyen { $count } kişi
+core-privacy-other-rules = artı başka bir Telegram uygulamasında ayarlanmış kurallar
 
 core-password-off = Kapalı, yani giriş kodunuzu bilen herkes giriş yapabilir
 core-password-on-hint-email = Açık, ipucu “{ $hint }”, kurtarma e-postası ayarlı

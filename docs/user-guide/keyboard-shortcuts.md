@@ -32,13 +32,14 @@ conversation.
 
 | Action | Default key | Works in | Only during a call |
 | --- | --- | --- | --- |
-| Show the Chats tab | `Ctrl+1` | Main window | No |
-| Show the Settings tab | `Ctrl+2` | Main window | No |
+| Next tab | `Ctrl+Tab` | Main window | No |
+| Previous tab | `Ctrl+Shift+Tab` | Main window | No |
 | Search chats | `Ctrl+K` | Main window | No |
 | Search this conversation | `Ctrl+F` | Main window | No |
 
-- **Show the Chats tab** and **Show the Settings tab** say the tab's name and
-  put focus in its list.
+- **Next tab** and **Previous tab** move along the tabs, from the last back
+  to the first and the other way round. They say the tab's name and put focus
+  in its list.
 - **Search chats** moves focus to the search box above the chat list.
 - **Search this conversation** opens the search window for the conversation
   that is open. With no conversation open, it moves to the search box, like
@@ -75,6 +76,7 @@ mode, Delete, Copy text and Forward act on all selected messages.
 | Edit | `E` | Main window | No |
 | Forward | `F` | Main window | No |
 | Open comments | `C` | Main window | No |
+| Start or end selection mode | `Ctrl+Space` | Main window | No |
 | Delete | `Delete` | Main window | No |
 | Copy text | `Ctrl+C` | Main window | No |
 | Save file | `Ctrl+S` | Main window | No |
@@ -87,6 +89,11 @@ mode, Delete, Copy text and Forward act on all selected messages.
   to" or "This message cannot be edited". Only your own messages can be
   edited.
 - **Open comments** works on a channel post that has comments.
+- **Start or end selection mode** starts selection mode with the focused
+  message selected; pressed again, it clears the selection and ends the mode.
+- **Delete** opens the delete question for the focused message, or for every
+  selected message in selection mode. On the **Contacts** tab the same key
+  deletes the focused contact.
 - **Save file** works on a message with a photo, video, file or other media.
 - **Try sending again** works on a message that failed to send.
 - **Open selectable text** opens the message's text in a read-only window
@@ -135,7 +142,6 @@ This table lists the keys that work wherever you are in the main window.
 | Key | Action |
 | --- | --- |
 | `Tab`, `Shift+Tab` | Move to the next or previous region. Each list is one stop. |
-| `Ctrl+Tab`, `Ctrl+Shift+Tab` | The same as `Tab` and `Shift+Tab` when focus is on a list. |
 | `Escape` | Go back one step: cancel, close or return, innermost first. The order is described in [Leaving a conversation with Escape](navigation.md#leaving-a-conversation-with-escape). |
 | `Menu`, `Shift+F10` | Open the context menu of the focused chat, message, topic or member. |
 
@@ -151,6 +157,20 @@ replace it while you search.
 | `Enter` | Open the chat. |
 | `Menu`, `Shift+F10` | Open the chat's context menu. |
 | `Left`, `Right` | Do nothing, so that a chat is never opened by accident. |
+
+### Contacts tab
+
+This table lists the keys of the contact list on the **Contacts** tab; see
+[Contacts](contacts.md).
+
+| Key | Action |
+| --- | --- |
+| `Up`, `Down` | Move between contacts. |
+| `Enter` | Open the conversation with the contact. |
+| `Delete` | Delete the contact, after a question. This is the **Delete** shortcut. |
+| `Menu`, `Shift+F10` | Open the contact's menu. |
+| `Down` in **Search contacts** | Move to the first contact shown. |
+| `Escape` | Clear the search; with no search, return to the **Chats** tab. |
 
 ### Search box
 
@@ -171,22 +191,23 @@ This table lists the keys that work while a message has focus.
 | `Up`, `Down` | Move between messages. |
 | `Home`, `End` | Move to the oldest or newest message loaded so far. |
 | `Page Up`, `Page Down` | Move a screenful at a time. |
-| `Enter` | Open the message's media or poll, a channel post's comments, or the message it replies to. |
-| `Space` | Play or pause a voice message; on any other message, select it. In selection mode, `Space` always selects. |
+| `Enter` | Open the message's media or poll, a channel post's comments, the conversation with a shared contact, or the message it replies to. |
+| `Space` | Play or pause a voice message. In selection mode, `Space` selects instead, on every message. |
+| `Ctrl+Space` | Start selection mode with the focused message selected, or end it. |
 | `Shift+Left`, `Shift+Right` | Make the voice message that is playing slower or faster. |
 | `Menu`, `Shift+F10` | Open all actions for the focused message, or for the selection. |
 | `Escape` | Cancel a reply or edit you are writing; otherwise, after a jump to a quoted message, go back to where you were; otherwise move to the message box, or close a chat that has no message box. |
 
 ### Selection mode
 
-Selection mode starts when you choose **Select** in a message's menu. Each
-message then has a check box.
+Selection mode starts when you press `Ctrl+Space` on a message or choose
+**Select** in its menu. Each message then has a check box.
 
 | Key | Action |
 | --- | --- |
 | `Space` | Select or deselect the focused message. |
 | `Menu`, `Shift+F10` | Open the menu of actions for all selected messages. |
-| `Escape` | Clear the selection and leave selection mode. |
+| `Escape`, `Ctrl+Space` | Clear the selection and leave selection mode. |
 
 The message history shortcuts **Delete**, **Copy text** and **Forward** act on
 all selected messages.
@@ -395,9 +416,9 @@ it; `Tab` does not move focus and no button takes `Enter`.
 
 ## Changing a shortcut
 
-1. Press `Ctrl+2` to go to the Settings tab.
+1. Press `Ctrl+Tab` until Lingram says "Settings".
 2. Move to **Keyboard shortcuts** with `Down` and press `Enter`.
-3. Choose a category, for example "Message history, 10 shortcuts", and press
+3. Choose a category, for example "Message history, 11 shortcuts", and press
    `Enter`.
 4. Move to the command, for example "Reply: R", and press `Enter`. The
    window "New shortcut for Reply" opens and Lingram says what it is waiting
@@ -428,7 +449,14 @@ These keys are refused for every command, because they already mean
 something everywhere:
 
 - a modifier key on its own (Shift, Control, Alt and the lock keys);
-- `Space`, `Backspace`, `Tab`, `Escape` and the `Menu` key;
+- `Backspace`, `Escape` and the `Menu` key;
+- `Space` and `Tab` on their own, with `Shift` or with `Alt`. With `Ctrl`
+  held, `Tab` can be a shortcut for a command that works anywhere in the
+  window, as `Ctrl+Tab` is, but not for a message history command, because
+  in a list `Ctrl+Tab` moves to the next part of the window. `Space` with
+  `Ctrl` can be a shortcut only for a message history command, as
+  `Ctrl+Space` is: anywhere you type, `Ctrl+Space` often switches the
+  keyboard's input method;
 - `Insert`, which is the screen reader's own modifier key;
 - `Shift+F10`, which opens context menus;
 - `Enter` without a modifier, which activates rows and confirms the

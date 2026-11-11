@@ -153,6 +153,7 @@ chat-view-completed = { $item } completed
 chat-view-unblock-user-description = Lets this person message and call you again
 chat-view-unblock-bot-description = Lets this bot send messages here again
 chat-view-unblock-failed = Could not unblock: { $error }
+chat-view-block-failed = Could not block: { $error }
 chat-view-could-not-send = Could not send: { $error }
 
 ## Replying and editing
@@ -384,3 +385,19 @@ search-messages-failed-error = Message search failed: { $error }
 # The last row of the results.
 search-messages-more = Load more results
 search-messages-more-label = Load more message search results
+chat-view-contact-not-on-telegram = { $name } is not on Telegram. The card's number is { $phone }
+chat-view-phone-copied = Copied { $phone }
+# The group of buttons above a conversation with someone new.
+chat-view-action-bar = Suggested actions for this chat
+# Said when the bar appears; $actions are its buttons' names.
+chat-view-action-bar-shown = This chat suggests: { $actions }
+# The same for a bar that says what it is about first; $note is that
+# sentence (a join request), $actions its buttons' names.
+chat-view-action-bar-shown-note = { $note }. Suggested actions: { $actions }
+# The bar's Unarchive moved the chat back, but its notifications, which the
+# automatic archiving turned off, could not be set back to the default.
+chat-view-unarchived-still-muted = Chat unarchived, but it is still muted: its notifications could not be set back to the default. { $error }
+attach-contact-title = Send a contact
+attach-contact-list = Your contacts
+attach-contact-list-description = Enter sends the contact to this chat
+attach-contact-none-shareable = None of your contacts can be sent: only a contact whose phone number you can see has a card to send

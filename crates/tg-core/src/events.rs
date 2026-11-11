@@ -6,13 +6,14 @@
 //! Delivery is lossless and unbounded, and the high-rate streams are
 //! coalesced per subscriber (`rust-architecture.md`, "Backpressure"): while a
 //! [`SemanticEvent::FileUpdated`] for a file — or a
-//! [`SemanticEvent::CallSignalingData`] for a call, or a
-//! [`SemanticEvent::GroupCallParticipantsChanged`] for a group call — is
-//! still waiting in a subscriber's queue, another one for the same id is not
-//! queued behind it. All three carry nothing but the id and only say
-//! "re-read the store", and the one already waiting will. Without that a
-//! consumer that falls behind a download's progress ticks, or a busy video
-//! chat's participant updates, queues every one of them.
+//! [`SemanticEvent::CallSignalingData`] for a call, a
+//! [`SemanticEvent::GroupCallParticipantsChanged`] for a group call, or a
+//! [`SemanticEvent::UserUpdated`] for a user — is still waiting in a
+//! subscriber's queue, another one for the same id is not queued behind it.
+//! All four carry nothing but the id and only say "re-read the store", and
+//! the one already waiting will. Without that a consumer that falls behind a
+//! download's progress ticks, a busy video chat's participant updates, or the
+//! status changes of a long contact list, queues every one of them.
 //!
 //! Nothing else is coalesced, deliberately: a history change carries the
 //! change itself (which message was sent, replaced or deleted), and a
@@ -26,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::types::{
     CallId, ChatId, ChatListKey, FileId, ForumTopicId, GroupCallId, MessageId, NotificationKey,
+    UserId,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +127,10 @@ pub enum SemanticEvent {
     /// The account's chat folders changed (`updateChatFolders`). Consumers
     /// re-read the list from `Store`.
     ChatFoldersChanged,
+    /// A user's record changed: their name, whether they are a contact, or
+    /// their online status (`updateUser`, `updateUserStatus`). Consumers
+    /// re-read the user from `Store`.
+    UserUpdated { user_id: UserId },
 }
 
 impl SemanticEvent {
@@ -141,7 +147,8 @@ impl SemanticEvent {
             | SemanticEvent::GroupCallParticipantsChanged { .. }
             | SemanticEvent::NotificationChanged { .. }
             | SemanticEvent::NotificationsSynchronized { .. }
-            | SemanticEvent::ChatFoldersChanged => None,
+            | SemanticEvent::ChatFoldersChanged
+            | SemanticEvent::UserUpdated { .. } => None,
         }
     }
 }
@@ -167,6 +174,9 @@ pub enum EventFilter {
     Topics(ChatId),
     /// The account's chat folder list.
     ChatFolders,
+    /// Every user change: the contact list, which shows its people's
+    /// status and follows who is a contact.
+    Users,
     /// Everything (tests, logging).
     All,
 }
@@ -221,6 +231,7 @@ impl EventFilter {
                 )
             }
             EventFilter::ChatFolders => matches!(event, SemanticEvent::ChatFoldersChanged),
+            EventFilter::Users => matches!(event, SemanticEvent::UserUpdated { .. }),
         }
     }
 }
@@ -232,6 +243,7 @@ enum Coalesced {
     File(FileId),
     CallSignals(CallId),
     GroupCallParticipants(GroupCallId),
+    User(UserId),
 }
 
 impl Coalesced {
@@ -244,6 +256,7 @@ impl Coalesced {
             SemanticEvent::GroupCallParticipantsChanged { group_call_id } => {
                 Some(Coalesced::GroupCallParticipants(*group_call_id))
             }
+            SemanticEvent::UserUpdated { user_id } => Some(Coalesced::User(*user_id)),
             _ => None,
         }
     }
@@ -444,6 +457,33 @@ mod tests {
         // Taken, so the next change is announced again.
         hub.publish(SemanticEvent::FileUpdated { file_id: 12 });
         assert!(file_rx.try_recv().is_ok());
+    }
+
+    /// A contact list hears every user change and nothing else, and a
+    /// user's status ticks wait once per user, like file progress.
+    #[test]
+    fn user_changes_reach_the_user_filter_once_per_user() {
+        let hub = EventHub::default();
+        let mut users = hub.subscribe(EventFilter::Users);
+        let mut list = hub.subscribe(EventFilter::ChatList);
+        for user_id in [5, 5, 6, 5] {
+            hub.publish(SemanticEvent::UserUpdated { user_id });
+        }
+        hub.publish(SemanticEvent::ChatUpdated { chat_id: 1 });
+        assert_eq!(
+            users.try_recv().unwrap(),
+            SemanticEvent::UserUpdated { user_id: 5 }
+        );
+        assert_eq!(
+            users.try_recv().unwrap(),
+            SemanticEvent::UserUpdated { user_id: 6 }
+        );
+        assert!(users.try_recv().is_err());
+        assert_eq!(
+            list.try_recv().unwrap(),
+            SemanticEvent::ChatUpdated { chat_id: 1 }
+        );
+        assert!(list.try_recv().is_err());
     }
 
     /// A busy video chat's participant updates wait once per call, like

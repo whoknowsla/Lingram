@@ -278,9 +278,74 @@ pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The account's tabs
+// ---------------------------------------------------------------------------
+
+/// One of the tabs along the top of an account's surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellTab {
+    Chats,
+    Contacts,
+    Settings,
+}
+
+impl ShellTab {
+    /// Every tab, in the order the tab list shows them and the tab keys
+    /// walk them.
+    pub const ALL: [ShellTab; 3] = [ShellTab::Chats, ShellTab::Contacts, ShellTab::Settings];
+
+    /// The page name the tab is registered under in the view stack.
+    pub fn id(self) -> &'static str {
+        match self {
+            ShellTab::Chats => "chats",
+            ShellTab::Contacts => "contacts",
+            ShellTab::Settings => "settings",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<ShellTab> {
+        ShellTab::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+
+    /// The tab Next tab (`forward`) or Previous tab moves to from this one.
+    /// The walk wraps, as every tabbed interface's Control Tab does: from
+    /// the last tab Next tab is the first again, so the key always moves.
+    pub fn step(self, forward: bool) -> ShellTab {
+        let count = ShellTab::ALL.len();
+        let at = ShellTab::ALL
+            .iter()
+            .position(|tab| *tab == self)
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % count
+        } else {
+            (at + count - 1) % count
+        };
+        ShellTab::ALL[next]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tab_keys_walk_every_tab_and_wrap() {
+        let mut tab = ShellTab::Chats;
+        let mut seen = vec![tab];
+        for _ in 1..ShellTab::ALL.len() {
+            tab = tab.step(true);
+            seen.push(tab);
+        }
+        assert_eq!(seen, ShellTab::ALL);
+        assert_eq!(tab.step(true), ShellTab::Chats);
+        assert_eq!(ShellTab::Chats.step(false), tab);
+        for tab in ShellTab::ALL {
+            assert_eq!(tab.step(true).step(false), tab);
+            assert_eq!(ShellTab::from_id(tab.id()), Some(tab));
+        }
+    }
 
     fn open() -> EscapeContext {
         EscapeContext {

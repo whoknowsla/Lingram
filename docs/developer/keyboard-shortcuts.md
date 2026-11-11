@@ -132,7 +132,7 @@ The handlers then ask the keymap, never compare `gdk::Key` values:
 - A group of commands: the history's key controller collects
   `Category::History.commands()` and asks `Keymap::command_among` which one the
   chord is, then runs it in `history_command`. The shell does the same for
-  `ShowChats` and `ShowSettings`, `SearchChats` and `SearchConversation`, and
+  `NextTab` and `PreviousTab`, `SearchChats` and `SearchConversation`, and
   `VoiceCall` and `VideoCall` (`crates/tg-gtk/src/app.rs`).
 - Call keys: `calls::Coordinator::handle_shell_key` and
   `group_calls::Coordinator::handle_shell_key` match `AnswerCall`,
@@ -194,8 +194,14 @@ another command holds moves it, and the other command is left with none.
 chord (invariant 97). For every command it refuses:
 
 - a modifier or lock key on its own, and dead keys;
-- `Escape`, `Tab`, `Backspace`, `Space`, the `Menu` key and `Insert` (the
-  screen reader's own modifier), whatever is held with them;
+- `Escape`, `Backspace`, the `Menu` key and `Insert` (the screen reader's own
+  modifier), whatever is held with them;
+- `Tab` and `Space` on their own, with `Shift` or with `Alt`. Held with
+  `Ctrl` (and optionally `Shift`) they type nothing, so `Ctrl+Tab` and
+  `Ctrl+Shift+Tab` may be shortcuts for a command heard anywhere in the
+  window (a list's tab stop takes them before a history command could), and
+  `Ctrl+Space` may be one for a message history command only, because
+  anywhere text is typed it switches the input method;
 - `Shift+F10`, the other context-menu key;
 - a bare `Enter`, which activates a row and confirms in the editor;
 - a chord that would not read back as itself from the settings file.
@@ -288,8 +294,9 @@ that lies.
   Control Shift M").
 - Menu accelerators come from the same keymap: `MessageAction::accelerator`
   and `ChatAction::accelerator` in `crates/tg-core/src/actions.rs` return the
-  accelerator text a menu shows. `Space` (Select) and `Enter` (open media or a
-  poll) are the row's own fixed keys.
+  accelerator text a menu shows. **Select** shows the selection-mode key
+  (`Command::SelectMessages`); `Enter` (open media or a poll) is the row's
+  own fixed key.
 
 Descriptions are rewritten when preferences change. `chat_view::describe_shortcuts`
 rewrites every description in the conversation that names a key (the history,
@@ -325,7 +332,7 @@ settings rows are rewritten by their own listener.
 6. Nothing is needed for the settings page: the command appears on its
    category's page automatically. The AT-SPI fixture asserts the category rows'
    names, including their shortcut counts ("General, 4 shortcuts",
-   "Message history, 10 shortcuts" in `scripts/check_atspi.py`), so a new
+   "Message history, 11 shortcuts" in `scripts/check_atspi.py`), so a new
    command in one of those categories means updating that expected name; run
    `scripts/check-atspi.sh` (see [the testing page](testing.md)).
 7. Add the key to the user guide's

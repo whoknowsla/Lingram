@@ -119,6 +119,8 @@ mod tests {
 
     fn user(id: UserId, first: &str, kind: UserKind) -> User {
         User {
+            is_contact: false,
+            is_mutual_contact: false,
             id,
             first_name: first.to_owned(),
             last_name: String::new(),

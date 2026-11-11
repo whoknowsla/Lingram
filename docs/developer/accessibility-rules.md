@@ -44,8 +44,12 @@ rules are added or removed.
 
 4. **A list is one tab stop.** `gtk::ListBox` puts every row in the focus
    chain, so `focus::make_single_tab_stop` intercepts `Tab` and `Shift+Tab`
-   (and `Ctrl+Tab`) and moves focus between declared regions, while the
-   arrow keys move within a list. `focus::ignore_horizontal_arrows` swallows
+   (and `Ctrl+Tab` when no shortcut has taken it first; by default Next
+   tab has, at the surface's root) and moves focus between declared regions,
+   while the arrow keys move within a list. A list that reaches no row
+   (empty, or every row filtered out) is not a place to put focus:
+   `focus::focus_list_row` says so, and the caller focuses the search or the
+   status line instead. `focus::ignore_horizontal_arrows` swallows
    `Left` and `Right` inside vertical lists: otherwise they reach
    `adw::NavigationSplitView`, which treats them as pane navigation and
    appears to open the focused chat.
@@ -148,7 +152,8 @@ rules are added or removed.
     focuses the box and leaves the cursor row unset; the first `Up` or
     `Down` then finds no cursor, `keynav-failed` fires and focus leaves the
     list. Always call `focus::focus_list`, which focuses the focused,
-    selected or first row.
+    selected or first row that is shown: a row a search has filtered out
+    cannot take focus and is never chosen.
 
 18. **Initial focus is claimed after the chat list fills.** GTK gives
     start-up focus to the first focusable widget, now the navigation menu,
@@ -210,12 +215,16 @@ rules are added or removed.
     check box. The same applies to any list that needs its own handling of
     keys the list already binds, including the context-menu key.
 
-27. **`Space` in the history has a fixed order of meanings.** On a focused
-    voice message with selection mode off it plays or pauses inline, and
-    `Shift+Left` and `Shift+Right` step the playback rate. Everywhere else,
-    and on a voice message once selection mode is on, it toggles selection,
-    because the rows are check boxes by then. Selection can be started from
-    a voice message with the context menu's **Select**.
+27. **`Space` in the history has a fixed order of meanings.** With selection
+    mode on it toggles selection, on every message, because the rows are
+    check boxes by then. With it off, on a voice message it plays or pauses
+    inline and `Shift+Left` and `Shift+Right` step the playback rate, and on
+    any other message it says how to start selecting
+    (`tg_summary::selection_mode_hint`). It never starts selection mode by
+    itself: that is the **Start or end selection mode** shortcut
+    (`Ctrl+Space`, `Command::SelectMessages`) or the context menu's
+    **Select**, so one key never means "play" on one row and "select" on
+    the next.
 
 28. **Escape is decided in one pure function.** The shell installs one
     capture-phase Escape controller on the account surface and one on the

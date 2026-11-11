@@ -12,6 +12,7 @@
 
 - [Messages](messages.md)
 - [Chats, groups and channels](chats.md)
+- [Contacts](contacts.md)
 - [Media and attachments](media.md)
 - [Calls and video chats](calls.md)
 - [Settings](settings.md)

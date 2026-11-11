@@ -69,20 +69,27 @@ settings-notifications-sound-cues-subtitle = Bir mesaj gönderildiğinde ya da a
 ## Gizlilik ve güvenlik.
 
 settings-privacy-title = Gizlilik ve güvenlik
-settings-privacy-subtitle = Sizi kimlerin görebileceği, istisnalar, iki adımlı doğrulama, engellenen kullanıcılar
-settings-privacy-who = Bunu kimler görebilir
+settings-privacy-subtitle = Sizi kimlerin görebileceği ve ulaşabileceği, engellenen kullanıcılar, iki adımlı doğrulama, kişiler
 settings-privacy-updated = Gizlilik güncellendi
-# $setting kuralın konusudur: "Profil fotoğrafı", "Telefon numarası".
-settings-privacy-always-allow-row = { $setting }, her zaman izin ver
-settings-privacy-always-allow-subtitle = Yukarıdaki seçim ne olursa olsun bunu görebilecek kişiler
-settings-privacy-never-allow-row = { $setting }, hiçbir zaman izin verme
-settings-privacy-never-allow-subtitle = Bunu hiçbir zaman göremeyecek kişiler
+settings-privacy-section-privacy = Gizlilik
+settings-privacy-section-privacy-description = Hakkınızda neyi kimlerin görebileceği ve size kimlerin ulaşabileceği. Enter bir ayarı açar.
+settings-privacy-section-security = Güvenlik
+settings-privacy-section-contacts = Kişiler
+settings-privacy-opens-page = Enter bu ayarı açar
+settings-privacy-exceptions = İstisnalar
+settings-privacy-exceptions-description = Yukarıdaki seçim ne olursa olsun onun geçerli olmadığı kişiler
+settings-privacy-always-allow = Her zaman izin ver
+settings-privacy-never-allow = Hiçbir zaman izin verme
+settings-privacy-people = { $count ->
+    [0] Hiç kimse
+   *[other] { $count } kişi
+}
+settings-privacy-people-and-other = { $people }, artı başka bir Telegram uygulamasında ayarlanmış kurallar
+settings-privacy-always-allow-title = { $setting }, her zaman izin ver
+settings-privacy-never-allow-title = { $setting }, hiçbir zaman izin verme
 settings-privacy-choose = Seç…
 settings-privacy-setting-unreadable = Bu ayar okunamadı, bu yüzden istisnalar olduğu gibi bırakıldı
 settings-privacy-contacts-unreadable = Kişileriniz okunamadı, bu yüzden istisnalar olduğu gibi bırakıldı
-# Bir istisna listesindeki kişileri seçen pencerenin başlıkları.
-settings-privacy-always-allow = Her zaman izin ver
-settings-privacy-never-allow = Hiçbir zaman izin verme
 settings-privacy-exceptions-updated = İstisnalar güncellendi
 settings-privacy-storage = Bu cihazda saklanan mesajlar
 settings-privacy-checking = Kontrol ediliyor…
@@ -92,10 +99,26 @@ settings-privacy-blocked-count = { $count ->
     [0] Engellenen kimse yok
    *[other] { $count } kullanıcı
 }
-# Engellenen bir kişinin adının altındaki satır.
 settings-privacy-blocked-row = Engellendi
 settings-privacy-unblock = Engeli kaldır
 settings-privacy-unblocked = Engel kaldırıldı
+settings-privacy-suggest = Sık yazışılan kişileri öner
+settings-privacy-suggest-subtitle = Ararken en çok yazıştığınız kişileri en üste koyar
+settings-privacy-suggest-question = Sık yazışılan kişiler önerilmesin mi?
+settings-privacy-suggest-body = Telegram en çok yazıştığınız kişiler hakkında öğrendiklerini siler.
+settings-privacy-suggest-turn-off = Kapat
+settings-privacy-suggest-on = Sık yazışılan kişiler önerilecek
+settings-privacy-suggest-off = Sık yazışılan kişiler artık önerilmeyecek
+settings-privacy-synced = Eşitlenen kişiler
+settings-privacy-synced-count = { $count ->
+    [0] Rehberlerden aktarılan numara yok
+   *[other] Rehberlerden aktarılan { $count } numara
+}
+settings-privacy-synced-delete = Sil…
+settings-privacy-synced-question = Eşitlenen kişiler silinsin mi?
+settings-privacy-synced-body = Telegram, cihazlarınızın rehberlerden aktardığı numaraları unutur. Kişileriniz olduğu gibi kalır.
+settings-privacy-synced-confirm = Sil
+settings-privacy-synced-deleted = Eşitlenen kişiler silindi
 
 ## İki adımlı doğrulama.
 

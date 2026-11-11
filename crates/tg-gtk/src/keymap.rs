@@ -98,9 +98,26 @@ mod tests {
     fn the_keypad_answers_for_the_keys_it_duplicates() {
         let keymap = Keymap::default();
         let one = chord_from(gdk::Key::KP_1, gdk::ModifierType::CONTROL_MASK).expect("chord");
-        assert!(keymap.matches(Command::ShowChats, &one));
+        assert_eq!(one, Chord::new("1", true, false, false));
         let enter = chord_from(gdk::Key::KP_Enter, gdk::ModifierType::CONTROL_MASK).expect("chord");
         assert!(keymap.matches(Command::ReadText, &enter));
+    }
+
+    /// Shift Tab arrives as its own key value; with Control held it is
+    /// Previous tab, not Next tab.
+    #[test]
+    fn control_shift_tab_is_the_previous_tab() {
+        let keymap = Keymap::default();
+        let next = chord_from(gdk::Key::Tab, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        assert!(keymap.matches(Command::NextTab, &next));
+        for key in [gdk::Key::ISO_Left_Tab, gdk::Key::Tab] {
+            let previous = chord_from(key, control_shift()).expect("chord");
+            assert!(keymap.matches(Command::PreviousTab, &previous));
+            assert!(!keymap.matches(Command::NextTab, &previous));
+        }
+        let left_tab_without_shift =
+            chord_from(gdk::Key::ISO_Left_Tab, gdk::ModifierType::CONTROL_MASK).expect("chord");
+        assert!(keymap.matches(Command::PreviousTab, &left_tab_without_shift));
     }
 
     /// The two window-crossing keys stay distinct: one mutes, the other walks

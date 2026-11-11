@@ -24,6 +24,7 @@ app-navigation-menu-description = Opens navigation options such as Saved Message
 # app-sidebar all read "Chats" in English but name three different things,
 # so each is its own message and may be worded differently.
 app-tab-chats = Chats
+app-tab-contacts = Contacts
 app-tab-settings = Settings
 # The title of the side panel that holds the chat list.
 app-sidebar = Chats

@@ -15,6 +15,9 @@ media-download-in-progress = { $kind ->
     [round] Round message download is already in progress
    *[document] Document download is already in progress
 }
+# Said when a download is asked for again while it is under way. $state
+# is the sentence above, $progress how far it has come.
+media-download-progress = { $state }. { $progress }
 media-downloading = { $kind ->
     [photo] Downloading photo
     [video] Downloading video

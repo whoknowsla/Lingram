@@ -36,9 +36,10 @@ use tg_core::selection::Selection;
 use tg_core::settings::step_playback_speed;
 use tg_core::shortcuts::{Category, Command, Keymap};
 use tg_core::types::{
-    AvailableReaction, ButtonAction, Chat, ChatId, ChatKind, ChatMemberStatus, ChatProfile, Draft,
-    FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId, MessageProperties,
-    MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic, SendingState,
+    AvailableReaction, ButtonAction, Chat, ChatActionBar, ChatId, ChatKind, ChatMemberStatus,
+    ChatProfile, Draft, FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId,
+    MessageProperties, MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic,
+    SendingState,
 };
 use tg_core::Session;
 use tg_i18n::t;
@@ -148,6 +149,10 @@ struct Inner {
     /// remedy is one keystroke away, as it is in every other Telegram
     /// client, rather than a trip to Settings.
     unblock_button: gtk::Button,
+    /// The bar TDLib asks for above a conversation with someone new
+    /// (`chat.action_bar`), and the chat and bar it was last drawn for.
+    action_bar: gtk::Box,
+    action_bar_drawn: RefCell<Option<(ChatId, ChatActionBar)>>,
 
     chat_id: Cell<ChatId>,
     /// Present while the reused chat controller is showing the discussion
@@ -172,6 +177,9 @@ struct Inner {
     /// Reconciliation compares this before touching GTK so unchanged rows
     /// keep their widget subtree, focus, and AT reading position.
     rendered_rows: RefCell<RowRenderCache>,
+    /// Files whose download this view follows, to keep their rows' progress
+    /// current (`watch_download`).
+    watched_downloads: RefCell<HashSet<tg_core::types::FileId>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     header_status_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
@@ -292,6 +300,9 @@ struct MessageRenderState {
     continued: bool,
     checked: Option<bool>,
     narration: String,
+    /// The download under way for the message's file, as its progress bar
+    /// shows it: `Some(None)` while the size is unknown.
+    download: Option<Option<u8>>,
 }
 
 /// What a message's footer says after its time.
@@ -320,6 +331,7 @@ fn content_icon(content: &MessageContent) -> Option<&'static [&'static str]> {
         MessageContent::Document { .. } => &["x-office-document-symbolic"],
         MessageContent::Sticker { .. } => &["face-smile-symbolic"],
         MessageContent::Poll(_) => &["view-list-bullet-symbolic"],
+        MessageContent::Contact(_) => &["avatar-default-symbolic"],
         _ => return None,
     })
 }
@@ -742,9 +754,24 @@ pub fn build(
     // NOTE: containers must keep their default role — the Presentation role
     // removes their entire subtree from the accessibility tree, not just the
     // node itself. It is used below only on decorative leaf labels.
+    // The bar's buttons follow the header in Tab order, before the history:
+    // what TDLib offers about a stranger is read before their messages.
+    let action_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk::Align::Center)
+        .css_classes(["chat-action-bar"])
+        .accessible_role(gtk::AccessibleRole::Group)
+        .visible(false)
+        .build();
+    action_bar.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-action-bar"
+    ))]);
+
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("conversation");
     root.append(&conversation_header);
+    root.append(&action_bar);
     root.append(&discussion_source_label);
     root.append(&scroller);
     root.append(&empty_discussion_label);
@@ -802,6 +829,8 @@ pub fn build(
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
         unblock_button: unblock_button.clone(),
+        action_bar: action_bar.clone(),
+        action_bar_drawn: RefCell::new(None),
         chat_id: Cell::new(0),
         discussion: RefCell::new(None),
         forum_topic: RefCell::new(None),
@@ -810,6 +839,7 @@ pub fn build(
         composer: RefCell::new(Composer::new()),
         keys: RefCell::new(Vec::new()),
         rendered_rows: RefCell::new(RowRenderCache::default()),
+        watched_downloads: RefCell::new(HashSet::new()),
         events_task: RefCell::new(None),
         header_status_timer: RefCell::new(None),
         read_timer: RefCell::new(None),
@@ -1007,6 +1037,33 @@ impl ChatView {
 
     pub fn first_header_widget(&self) -> gtk::Widget {
         self.profile_button_widget()
+    }
+
+    /// The first of the action bar's buttons, while the bar is shown: the
+    /// stop after the header's last button.
+    pub fn action_bar_first_widget(&self) -> Option<gtk::Widget> {
+        if !self.inner.action_bar.is_visible() {
+            return None;
+        }
+        // A join request's note comes first and takes no focus.
+        let mut child = self.inner.action_bar.first_child();
+        while let Some(widget) = child {
+            if widget.is::<gtk::Button>() {
+                return Some(widget);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    /// The last of the action bar's buttons, while the bar is shown: the stop
+    /// before the history.
+    pub fn action_bar_last_widget(&self) -> Option<gtk::Widget> {
+        self.inner
+            .action_bar
+            .is_visible()
+            .then(|| self.inner.action_bar.last_child())
+            .flatten()
     }
 
     /// The history row that last owned focus, used when Shift+Tab returns
@@ -1385,7 +1442,270 @@ fn scope_attach_rights(inner: &Rc<Inner>) -> AttachRights {
     )
 }
 
+/// Draws the chat's action bar, rebuilt only when the bar itself changed.
+/// It belongs to the chat, so a discussion or a topic opened inside it shows
+/// none. Focus that was on a button the bar no longer has goes to the first
+/// one it has now, or to the history when the bar is gone.
+fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
+    let wanted = chat
+        .action_bar
+        .clone()
+        .filter(|_| inner.discussion.borrow().is_none() && inner.forum_topic.borrow().is_none());
+    let drawn = inner.action_bar_drawn.borrow().clone();
+    let current = wanted.clone().map(|bar| (chat.id, bar));
+    if drawn == current {
+        return;
+    }
+    let had_focus = inner.action_bar.focus_child().is_some();
+    while let Some(child) = inner.action_bar.first_child() {
+        inner.action_bar.remove(&child);
+    }
+    *inner.action_bar_drawn.borrow_mut() = current;
+    let Some(bar) = wanted else {
+        inner.action_bar.set_visible(false);
+        if had_focus {
+            history_focus(inner).grab_focus();
+        }
+        return;
+    };
+    let peer = chat
+        .kind
+        .peer_user_id()
+        .filter(|id| *id != 0)
+        .and_then(|id| inner.session.store.user(id));
+    let first_name = peer
+        .as_ref()
+        .map(|user| user.first_name.clone())
+        .unwrap_or_default();
+    // The chat's kind says whether there is one person on the other side;
+    // the store only lends their first name, and may not have it yet.
+    let is_private = chat.kind.peer_user_id().is_some_and(|id| id != 0);
+    let buttons = tg_core::contacts::action_bar_buttons(&bar, is_private);
+    let mut labels = Vec::with_capacity(buttons.len());
+    // What a bar about a join request is about, said before its buttons.
+    let note = tg_summary::action_bar_note(&bar);
+    if let Some(note) = &note {
+        let label = gtk::Label::builder()
+            .label(note)
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        inner.action_bar.append(&label);
+    }
+    for kind in &buttons {
+        let label = kind.label(&first_name);
+        let button = gtk::Button::builder()
+            .label(&label)
+            .css_classes(if *kind == tg_core::contacts::ActionBarButton::Dismiss {
+                vec!["flat"]
+            } else {
+                vec!["pill"]
+            })
+            .build();
+        let weak = Rc::downgrade(inner);
+        let kind = *kind;
+        button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                run_action_bar(&inner, kind);
+            }
+        });
+        inner.action_bar.append(&button);
+        labels.push(label);
+    }
+    // Out of the bar: back to the header's search button, on to the history.
+    let first_button = {
+        let mut child = inner.action_bar.first_child();
+        while let Some(widget) = child.clone() {
+            if widget.is::<gtk::Button>() {
+                break;
+            }
+            child = widget.next_sibling();
+        }
+        child
+    };
+    if let Some(first) = first_button.clone() {
+        let search = inner.search_button.downgrade();
+        focus::make_single_tab_stop(&first, || None, move || search.upgrade().map(Cast::upcast));
+    }
+    if let Some(last) = inner.action_bar.last_child() {
+        let weak = Rc::downgrade(inner);
+        focus::make_single_tab_stop(
+            &last,
+            move || weak.upgrade().map(|inner| history_focus(&inner)),
+            || None,
+        );
+    }
+    inner.action_bar.set_visible(true);
+    if had_focus {
+        if let Some(first) = first_button {
+            first.grab_focus();
+        }
+    }
+    // Nothing else tells a screen reader the bar is there: it is above the
+    // history, where focus does not start.
+    // A note is a statement, said as one before what the bar suggests.
+    if inner.action_bar.is_mapped() {
+        let actions = labels.join(", ");
+        let shown = match note {
+            Some(note) => t!(
+                "chat-view-action-bar-shown-note",
+                note = note,
+                actions = actions
+            ),
+            None => t!("chat-view-action-bar-shown", actions = actions),
+        };
+        inner.announcer.announce(Class::Info, &shown);
+    }
+}
+
+/// The history row focus belongs on: the one that last had it, or the list's
+/// own choice in an empty history.
+fn history_focus(inner: &Inner) -> gtk::Widget {
+    inner
+        .list
+        .focus_child()
+        .unwrap_or_else(|| focus::list_focus_widget(&inner.list))
+}
+
+/// One of the action bar's buttons. Each reports its own outcome; the bar
+/// itself goes when TDLib says so (`updateChatActionBar`), never on a guess.
+fn run_action_bar(inner: &Rc<Inner>, kind: tg_core::contacts::ActionBarButton) {
+    use tg_core::contacts::ActionBarButton;
+    let chat_id = inner.chat_id.get();
+    let Some(chat) = inner.session.store.chat(chat_id) else {
+        return;
+    };
+    let peer_id = chat.kind.peer_user_id().filter(|id| *id != 0);
+    let inner = Rc::clone(inner);
+    match kind {
+        ActionBarButton::AddContact => {
+            let Some(user_id) = peer_id else {
+                return;
+            };
+            glib::spawn_future_local(async move {
+                match inner.session.fetch_user(user_id).await {
+                    Ok(user) => crate::contact_form::present_edit(
+                        &inner.session,
+                        &inner.announcer,
+                        &view_window(&inner),
+                        user,
+                        || {},
+                    ),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-details-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::SharePhoneNumber => {
+            let Some(user_id) = peer_id else {
+                return;
+            };
+            let name = display_title(&inner, &chat);
+            glib::spawn_future_local(async move {
+                match inner.session.share_phone_number(user_id).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("contacts-phone-shared", name = name)),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-phone-share-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::Block => {
+            if inner.dialog_open.get() {
+                return;
+            }
+            let title = display_title(&inner, &chat);
+            let bot = peer_id
+                .and_then(|id| inner.session.store.user(id))
+                .is_some_and(|user| user.kind == tg_core::types::UserKind::Bot);
+            let dialog = adw::AlertDialog::new(
+                Some(&tg_summary::block_confirmation_heading(&title, true)),
+                Some(&tg_summary::block_confirmation_body(&title, true, bot)),
+            );
+            dialog.add_response("cancel", &t!("common-cancel"));
+            dialog.add_response("block", &ChatAction::Block { bot }.label());
+            dialog.set_response_appearance("block", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            glib::spawn_future_local(async move {
+                inner.dialog_open.set(true);
+                let answer = dialog.choose_future(Some(&view_window(&inner))).await;
+                inner.dialog_open.set(false);
+                if answer != "block" {
+                    return;
+                }
+                match inner.session.set_chat_blocked(&chat, true).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &tg_summary::block_announcement(&title, true)),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("chat-view-block-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        // The bar is the permission: TDLib accepts a report from it whatever
+        // `chat.can_be_reported` says.
+        ActionBarButton::Report => report_flow(&inner, Vec::new()),
+        // TDLib's rule for the bar's unarchive: the move goes with the
+        // chat's notification settings set back to the default, because the
+        // automatic archiving muted the chat. A chat moved back but still
+        // muted is said, not passed off as unarchived.
+        ActionBarButton::Unarchive => {
+            glib::spawn_future_local(async move {
+                if let Err(error) = inner
+                    .session
+                    .move_chat_to_list(chat_id, tg_core::types::ChatListKey::Main)
+                    .await
+                {
+                    inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("common-error-detail", error = error.to_string()),
+                    );
+                    return;
+                }
+                match inner
+                    .session
+                    .reset_chat_notification_settings(chat_id)
+                    .await
+                {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("chat-list-unarchived")),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!(
+                            "chat-view-unarchived-still-muted",
+                            error = error.to_string()
+                        ),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::Dismiss => {
+            glib::spawn_future_local(async move {
+                match inner.session.remove_chat_action_bar(chat_id).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("contacts-bar-dismissed")),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-bar-dismiss-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+    }
+}
+
 fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
+    sync_action_bar(inner, chat);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         let title = tg_summary::comments_title(discussion.reply_count());
         let group_title = display_title(inner, chat);
@@ -2551,7 +2871,11 @@ fn row_render_state(
         }
         Row::UnreadDivider => RowRenderState::Unread,
         Row::Message(entry) => {
-            let msg = &entry.message;
+            // The file as TDLib last described it: the message was read
+            // before a download began, and `updateFile` keeps only the store
+            // current.
+            let live = live_media(inner, &entry.message);
+            let msg = live.as_ref().unwrap_or(&entry.message);
             let facts = message_facts(inner, msg, chat, entry.is_first);
             let reply_line = msg.reply_to.as_ref().map(|_| {
                 if facts.reply_sender.is_empty() {
@@ -2615,8 +2939,234 @@ fn row_render_state(
                 continued: !entry.is_first,
                 checked,
                 narration,
+                download: msg
+                    .content
+                    .media()
+                    .and_then(|(_, file)| file.download_progress())
+                    .map(|progress| progress.percent()),
             })
         }
+    }
+}
+
+/// A copy of `message` with its media file replaced by the store's, when
+/// the store holds a newer state of it.
+fn live_media(inner: &Rc<Inner>, message: &Message) -> Option<Message> {
+    let (_, file) = message.content.media()?;
+    let current = inner.session.store.file(file.id)?;
+    if current == *file {
+        return None;
+    }
+    let mut live = message.clone();
+    if let Some(slot) = live.content.media_file_mut() {
+        *slot = current;
+    }
+    Some(live)
+}
+
+/// Follows one file's download, keeping the rows of the messages carrying
+/// it current, until TDLib stops downloading it. Subscribed before the
+/// request that starts the download, so its first progress is not missed.
+fn watch_download(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
+    if file_id == 0 || !inner.watched_downloads.borrow_mut().insert(file_id) {
+        return;
+    }
+    let mut events = inner
+        .session
+        .subscribe(tg_core::events::EventFilter::File(file_id));
+    let weak = Rc::downgrade(inner);
+    glib::spawn_future_local(async move {
+        // A row that starts its watch has already read the store: a change
+        // between that read and the subscription came as no event, and a
+        // download that ended there would leave the row saying it is still
+        // under way. Brought up to the store once, now that changes arrive.
+        if let Some(inner) = weak.upgrade() {
+            refresh_download_rows(&inner, file_id);
+        }
+        let mut started = false;
+        loop {
+            // Until it begins, a download is waited for only so long: one
+            // asked for and then not made (a save dialog cancelled, a file
+            // already on disk) must not keep its subscription for good.
+            let event = if started {
+                events.recv().await
+            } else {
+                match glib::future_with_timeout(DOWNLOAD_START_WAIT, events.recv()).await {
+                    Ok(event) => event,
+                    // A download TDLib has queued may begin late: it is
+                    // waited for while TDLib still calls it under way, and
+                    // given up only when nothing is downloading it.
+                    Err(_) => {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let queued = inner
+                            .session
+                            .store
+                            .file(file_id)
+                            .is_some_and(|file| file.download_progress().is_some());
+                        if !queued {
+                            break;
+                        }
+                        started = true;
+                        continue;
+                    }
+                }
+            };
+            if event.is_none() {
+                break;
+            }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            refresh_download_rows(&inner, file_id);
+            let active = inner
+                .session
+                .store
+                .file(file_id)
+                .is_some_and(|file| file.download_progress().is_some());
+            // A download asked for but not yet begun has no progress yet;
+            // one that had and has none now is finished, paused or failed.
+            if active {
+                started = true;
+            } else if started
+                || inner
+                    .session
+                    .store
+                    .file(file_id)
+                    .is_some_and(|file| file.is_downloading_completed)
+            {
+                inner.watched_downloads.borrow_mut().remove(&file_id);
+                return;
+            }
+        }
+        if let Some(inner) = weak.upgrade() {
+            inner.watched_downloads.borrow_mut().remove(&file_id);
+        }
+    });
+}
+
+/// How long `watch_download` waits for a download to begin.
+const DOWNLOAD_START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether opening or playing `file` downloads it first: it is not on disk,
+/// or TDLib's path no longer names a file there.
+fn needs_download(file: &tg_core::types::FileRef) -> bool {
+    file.ready_path()
+        .is_none_or(|path| !std::path::Path::new(path).exists())
+}
+
+/// Redraws the rows whose message carries `file_id` against the store's
+/// copy of the file. A row whose download only moved on is updated in
+/// place: its name and its progress bar, never a new bar, so the screen
+/// reader's own pacing of progress announcements holds.
+fn refresh_download_rows(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
+    let rows: Vec<(usize, Row)> = {
+        let loader = inner.loader.borrow();
+        loader
+            .window
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match row {
+                Row::Message(entry) => entry
+                    .message
+                    .content
+                    .media()
+                    .is_some_and(|(_, file)| file.id == file_id),
+                _ => false,
+            })
+            .map(|(index, row)| (index, row.clone()))
+            .collect()
+    };
+    if rows.is_empty() {
+        return;
+    }
+    // A download that has ended is written into the history's own copy of
+    // the message, so later redraws read it from there and stop asking the
+    // store for a state the message no longer lacks.
+    if let Some(file) = inner
+        .session
+        .store
+        .file(file_id)
+        .filter(|file| file.download_progress().is_none())
+    {
+        let mut loader = inner.loader.borrow_mut();
+        for (_, row) in &rows {
+            if let Row::Message(entry) = row {
+                let mut message = entry.message.clone();
+                if let Some(slot) = message.content.media_file_mut() {
+                    *slot = file.clone();
+                }
+                loader.window.update_message(message);
+            }
+        }
+    }
+    let chat = ChatRowContext::read(inner);
+    let now = now_unix();
+    for (_, row) in rows {
+        let key = row_key(&row);
+        let Some(index) = inner.keys.borrow().iter().position(|k| *k == key) else {
+            continue;
+        };
+        let Some(widget_row) = inner.list.row_at_index(index as i32) else {
+            continue;
+        };
+        let state = row_render_state(inner, &row, chat, now);
+        let previous = inner.rendered_rows.borrow().rows.get(&key).cloned();
+        if previous.as_ref() == Some(&state) {
+            continue;
+        }
+        if !previous
+            .as_ref()
+            .is_some_and(|previous| update_download_in_place(&widget_row, previous, &state))
+        {
+            populate_row(inner, &widget_row, &row, &state);
+        }
+        inner.rendered_rows.borrow_mut().record(&key, state);
+    }
+}
+
+/// Applies a download's progress to a drawn row without rebuilding it, when
+/// that is all that changed. `false` when the row needs drawing again.
+fn update_download_in_place(
+    widget_row: &gtk::ListBoxRow,
+    previous: &RowRenderState,
+    next: &RowRenderState,
+) -> bool {
+    let (RowRenderState::Message(previous), RowRenderState::Message(next)) = (previous, next)
+    else {
+        return false;
+    };
+    let (Some(_), Some(percent)) = (previous.download, next.download) else {
+        return false;
+    };
+    let same_otherwise = MessageRenderState {
+        narration: next.narration.clone(),
+        download: next.download,
+        ..previous.clone()
+    } == *next;
+    if !same_otherwise {
+        return false;
+    }
+    let Some(bar) = widget_row
+        .child()
+        .and_then(|child| child.last_child())
+        .and_downcast::<gtk::ProgressBar>()
+    else {
+        return false;
+    };
+    set_download_bar(&bar, percent);
+    widget_row.update_property(&[gtk::accessible::Property::Label(&next.narration)]);
+    true
+}
+
+/// A download's bar: the fraction where the size is known, a pulse where it
+/// is not.
+fn set_download_bar(bar: &gtk::ProgressBar, percent: Option<u8>) {
+    match percent {
+        Some(percent) => bar.set_fraction(f64::from(percent) / 100.0),
+        None => bar.pulse(),
     }
 }
 
@@ -2702,7 +3252,13 @@ fn reconcile(inner: &Rc<Inner>, anchor: ScrollAnchor) {
             let needs_render = inner.rendered_rows.borrow().needs_render(&key, &state);
             if needs_render {
                 if let Some(widget_row) = inner.list.row_at_index(index as i32) {
-                    populate_row(inner, &widget_row, row, &state);
+                    let previous = inner.rendered_rows.borrow().rows.get(&key).cloned();
+                    let in_place = previous.as_ref().is_some_and(|previous| {
+                        update_download_in_place(&widget_row, previous, &state)
+                    });
+                    if !in_place {
+                        populate_row(inner, &widget_row, row, &state);
+                    }
                     inner.rendered_rows.borrow_mut().record(&key, state);
                 }
             }
@@ -2791,6 +3347,13 @@ fn populate_row(
         (Row::DateSeparator(_), RowRenderState::Date(text)) => render_date_row(widget_row, text),
         (Row::UnreadDivider, RowRenderState::Unread) => render_unread_row(widget_row),
         (Row::Message(entry), RowRenderState::Message(state)) => {
+            // A download begun elsewhere (another window, another view of
+            // this chat) is followed from the moment its row shows it.
+            if state.download.is_some() {
+                if let Some((_, file)) = entry.message.content.media() {
+                    watch_download(inner, file.id);
+                }
+            }
             let description = if state.comments.is_some() {
                 tg_summary::comments_hint(&inner.prefs.keymap())
             } else {
@@ -3003,7 +3566,7 @@ fn render_message_row(
         hbox.append(&check);
         vbox.set_hexpand(true);
         hbox.append(&vbox);
-        widget_row.set_child(Some(&hbox));
+        set_row_content(widget_row, &hbox, state.download);
         widget_row.add_css_class("selecting");
         if checked {
             widget_row.add_css_class("checked");
@@ -3016,7 +3579,7 @@ fn render_message_row(
             gtk::AccessibleTristate::False
         })]);
     } else {
-        widget_row.set_child(Some(&vbox));
+        set_row_content(widget_row, &vbox, state.download);
         widget_row.remove_css_class("selecting");
         widget_row.remove_css_class("checked");
     }
@@ -3026,6 +3589,36 @@ fn render_message_row(
         gtk::accessible::Property::Description(description),
     ]);
     comments_label
+}
+
+/// Puts the bubble in the row, with a download's progress bar under it while
+/// one is under way. The bubble stays decoration; the bar is a real progress
+/// bar, the one node under the row, because a list item holding one is what
+/// tells the screen reader to report the download by the bar's value at its
+/// own pace rather than read the row again each time its name changes.
+fn set_row_content(
+    widget_row: &gtk::ListBoxRow,
+    bubble: &impl IsA<gtk::Widget>,
+    download: Option<Option<u8>>,
+) {
+    let Some(percent) = download else {
+        widget_row.set_child(Some(bubble));
+        return;
+    };
+    let bar = gtk::ProgressBar::builder()
+        .css_classes(["download-progress"])
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(4)
+        .build();
+    bar.update_property(&[gtk::accessible::Property::Label(&t!(
+        "content-download-bar"
+    ))]);
+    set_download_bar(&bar, percent);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    column.append(bubble);
+    column.append(&bar);
+    widget_row.set_child(Some(&column));
 }
 
 /// Message rows for the accessibility fixture, built by the same code as the
@@ -3046,6 +3639,7 @@ pub(crate) fn accessibility_fixture_history(list: &gtk::ListBox, comments_hint: 
         continued: false,
         checked: None,
         narration: String::new(),
+        download: None,
     };
     let messages = [
         MessageRenderState {
@@ -3076,6 +3670,19 @@ pub(crate) fn accessibility_fixture_history(list: &gtk::ListBox, comments_hint: 
             time: "10:17".to_owned(),
             comments: Some("Leave a comment".to_owned()),
             narration: "News Channel, 10:17, Release notes, Leave a comment".to_owned(),
+            ..base.clone()
+        },
+        MessageRenderState {
+            body: "Video".to_owned(),
+            content_icon: content_icon(&MessageContent::Video {
+                caption: String::new(),
+                file: Default::default(),
+                duration: 0,
+                file_name: String::new(),
+            }),
+            time: "10:18".to_owned(),
+            narration: "Bob, Video, Downloading, 40 percent, 4.0 MB of 10.0 MB, 10:18".to_owned(),
+            download: Some(Some(40)),
             ..base
         },
     ];
@@ -5149,9 +5756,21 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     let needs_download = file.ready_path().is_none();
     let pending_download = if needs_download {
         let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
-            inner
-                .announcer
-                .announce(Class::Info, &t!("chat-view-voice-already-downloading"));
+            let said = t!("chat-view-voice-already-downloading");
+            let said = match inner
+                .session
+                .store
+                .file(file_id)
+                .and_then(|file| file.download_progress())
+            {
+                Some(progress) => t!(
+                    "media-download-progress",
+                    state = said,
+                    progress = tg_summary::download_progress_text(progress)
+                ),
+                None => said,
+            };
+            inner.announcer.announce(Class::Info, &said);
             return;
         };
         Some(pending)
@@ -5166,6 +5785,9 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
         inner
             .announcer
             .announce(Class::Info, &t!("chat-view-voice-downloading"));
+    }
+    if needs_download {
+        watch_download(inner, file_id);
     }
     let chat_id = inner.chat_id.get();
     let message_id = message.id;
@@ -5873,7 +6495,14 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 open_poll(&inner, &message);
                 return;
             }
-            if message.content.media().is_some() {
+            if matches!(message.content, MessageContent::Contact(_)) {
+                open_contact_chat(&inner, &message);
+                return;
+            }
+            if let Some((_, file)) = message.content.media() {
+                if needs_download(file) {
+                    watch_download(&inner, file.id);
+                }
                 media::open(
                     &inner.session,
                     &media_env(&inner),
@@ -5929,17 +6558,27 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     // left to the list.
                     clear_reaction_list(&inner);
                 }
-                Key::space | Key::KP_Space => {
+                // Space held with Control or Alt may be a shortcut (Control
+                // Space starts selection mode); it is read from the keymap
+                // below.
+                Key::space | Key::KP_Space if !control_or_alt => {
                     let Some(message) = message else {
                         return glib::Propagation::Proceed;
                     };
                     // Selection mode keeps its promise: once check boxes are
-                    // on screen, Space ticks them and nothing else.
-                    match voice_message(Some(&message)) {
-                        Some(voice) if !inner.selection.borrow().is_active() => {
-                            toggle_voice_playback(&inner, voice)
-                        }
-                        _ => toggle_selection(&inner, message.id),
+                    // on screen, Space ticks them and nothing else. Outside
+                    // it Space plays, and never starts selecting by itself:
+                    // that is the selection key's, so Space on a voice
+                    // message cannot mean two things.
+                    if inner.selection.borrow().is_active() {
+                        toggle_selection(&inner, message.id);
+                    } else if let Some(voice) = voice_message(Some(&message)) {
+                        toggle_voice_playback(&inner, voice);
+                    } else {
+                        inner.announcer.announce(
+                            Class::Info,
+                            &tg_summary::selection_mode_hint(&inner.prefs.keymap()),
+                        );
                     }
                     return glib::Propagation::Stop;
                 }
@@ -5981,6 +6620,18 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
                 return false;
             };
             present_message_text(inner, &message);
+            true
+        }
+        Command::SelectMessages => {
+            if inner.selection.borrow().is_active() {
+                leave_selection(inner);
+            } else if let Some(message) = message {
+                // Entered with the message the user is on ticked, as the
+                // menu's Select does: that is the one they meant.
+                toggle_selection(inner, message.id);
+            } else {
+                return false;
+            }
             true
         }
         Command::Delete => {
@@ -6704,6 +7355,9 @@ fn save_flow(inner: &Rc<Inner>, message: Message) {
                 .announce(Class::Info, &tg_summary::not_savable_sentence(1));
             return;
         }
+        if let Some((_, file)) = message.content.media().filter(|(_, f)| needs_download(f)) {
+            watch_download(&inner, file.id);
+        }
         media::save(
             &inner.session,
             &inner.announcer,
@@ -6923,6 +7577,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                             chat_can_be_reported(&inner, chat_id),
                             &properties,
                         ),
+                        contact: contact_card(&inner, &message),
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
@@ -7012,21 +7667,130 @@ fn run_message_action(
         "select" => toggle_selection(inner, message.id),
         "copy" => copy_flow(inner, vec![message.id], || {}),
         "copy-link" => copy_link(inner, message.id),
-        "open-media" => media::open(
-            &inner.session,
-            &media_env(inner),
-            &inner.pending_media_downloads,
-            &view_window(inner),
-            message,
-            inner.default_speed.get(),
-        ),
+        "open-media" => {
+            if let Some((_, file)) = message.content.media().filter(|(_, f)| needs_download(f)) {
+                watch_download(inner, file.id);
+            }
+            media::open(
+                &inner.session,
+                &media_env(inner),
+                &inner.pending_media_downloads,
+                &view_window(inner),
+                message,
+                inner.default_speed.get(),
+            );
+        }
         "open-poll" => open_poll(inner, message),
         "save-media" => save_flow(inner, message.clone()),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
         "report" => report_flow(inner, vec![message.id]),
+        "open-contact-chat" => open_contact_chat(inner, message),
+        "add-contact" => add_card_contact(inner, message),
+        "copy-phone-number" => copy_card_phone(inner, message),
         other => tracing::debug!(action = other, "unhandled message action"),
     }
+}
+
+/// What the menu may do with a contact card, from the store's knowledge of
+/// the person it names.
+fn contact_card(inner: &Rc<Inner>, message: &Message) -> Option<tg_core::actions::ContactCard> {
+    let MessageContent::Contact(card) = &message.content else {
+        return None;
+    };
+    let my_id = inner.session.store.my_id();
+    let can_add = card.user_id != 0
+        && inner
+            .session
+            .store
+            .user(card.user_id)
+            .is_some_and(|user| tg_core::contacts::can_add(&user, my_id));
+    Some(tg_core::actions::ContactCard {
+        on_telegram: card.user_id != 0,
+        can_add,
+        has_phone: !card.phone_number.trim().is_empty(),
+    })
+}
+
+/// Enter on a contact card: the conversation with the person it names, or,
+/// for a number nobody on Telegram has, what the card says.
+fn open_contact_chat(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    if card.user_id == 0 {
+        inner.announcer.announce(
+            Class::Info,
+            &t!(
+                "chat-view-contact-not-on-telegram",
+                name = card.full_name(),
+                phone = tg_summary::phone_number_display(&card.phone_number)
+            ),
+        );
+        return;
+    }
+    let inner = Rc::clone(inner);
+    let user_id = card.user_id;
+    glib::spawn_future_local(async move {
+        match inner.session.private_chat_id(user_id).await {
+            Ok(chat_id) => open_chat(&inner, chat_id),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("contacts-open-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Saves the person a card names, through the same form the profile uses,
+/// starting from the names the card was sent with.
+fn add_card_contact(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    let inner = Rc::clone(inner);
+    let card = card.clone();
+    glib::spawn_future_local(async move {
+        let mut user = match inner.session.fetch_user(card.user_id).await {
+            Ok(user) => user,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("contacts-details-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        if !card.first_name.trim().is_empty() {
+            user.first_name = card.first_name.clone();
+            user.last_name = card.last_name.clone();
+        }
+        let returning = Rc::downgrade(&inner);
+        crate::contact_form::present_edit(
+            &inner.session,
+            &inner.announcer,
+            &view_window(&inner),
+            user,
+            move || {
+                if let Some(inner) = returning.upgrade() {
+                    if let Some(row) = inner.list.focus_child() {
+                        row.grab_focus();
+                    }
+                }
+            },
+        );
+    });
+}
+
+fn copy_card_phone(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    let number = tg_summary::phone_number_display(&card.phone_number);
+    inner.list.clipboard().set_text(&number);
+    inner
+        .announcer
+        .announce(Class::Info, &t!("chat-view-phone-copied", phone = number));
 }
 
 fn open_poll(inner: &Rc<Inner>, message: &Message) {

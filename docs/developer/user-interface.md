@@ -48,8 +48,8 @@ when its session is replaced or its account removed, with the same teardown as
 shutdown: the draft written, calls stopped, the conversation window destroyed.
 
 Inside a surface, an inner `gtk::Stack` switches between the sign-in pages
-(`auth::build`) and the main interface, which is an `adw::ViewStack` of two
-tabs, Chats and Settings, with an `adw::ViewSwitcher` above it.
+(`auth::build`) and the main interface, which is an `adw::ViewStack` of three
+tabs, Chats, Contacts and Settings, with an `adw::ViewSwitcher` above it.
 
 ## Key bindings: per surface and global
 
@@ -62,7 +62,8 @@ are per surface:
   `nav.saved-messages`, `nav.new-group`, `nav.new-channel`), inserted on the
   surface's root and used by the navigation menu;
 - `Escape`;
-- the tab keys (by default `Ctrl+1` and `Ctrl+2`), the search keys (`Ctrl+F`,
+- the tab keys (by default `Ctrl+Tab` and `Ctrl+Shift+Tab`, which walk
+  `tg_core::interaction::ShellTab::ALL` and wrap), the search keys (`Ctrl+F`,
   `Ctrl+K`) and the start-call keys (`Alt+V`, `Alt+Shift+V`).
 
 Each of these is bound twice, on the surface and again on the conversation
@@ -161,7 +162,27 @@ focus to the row it was opened from.
 - A setting with a fixed set of answers is `settings::choice_row`, a
   `gtk::DropDown` with a persistent label, never `adw::ComboRow`.
 - Keyboard shortcuts puts its own pages on the same navigation view: a page
-  per shortcut category, one level deeper.
+  per shortcut category, one level deeper. Privacy and security does the
+  same: a page per privacy setting and one for blocked people
+  (invariant 148).
+
+## Contacts
+
+The Contacts tab (`crates/tg-gtk/src/contacts.rs`) is a search entry, the
+**Sort by** drop-down, the **Add contact…** button and the contact list, in
+that `Tab` order. The list is one stop; `Tab` from it returns to the tab
+list and `Shift+Tab` to **Add contact…**. Each row is one node named by
+`tg_summary::contact_row_label`, with the avatar and labels inside it
+decoration. `Enter` opens the conversation on the Chats tab, the history's
+**Delete** key deletes, and the menu is `tg_core::contacts::contact_menu`.
+The two forms are `crates/tg-gtk/src/contact_form.rs`; sharing a contact
+reuses the forward picker (`forward::present_contact`). How the list keeps
+up with the server is invariant 145, and what the forms write is invariant
+146.
+
+`Escape` on the tab clears a search; with none it shows the Chats tab, so it
+never reaches past the tab to close a conversation. While one of the tab's
+questions is up (`Contacts::dialog_open`) the key is left to the question.
 
 ## Tab regions
 
@@ -173,21 +194,22 @@ each region's next and previous neighbour, resolved when the key is pressed
 
 In the main window the regions run in this order:
 
-1. the tab switcher (Chats, Settings);
+1. the tab switcher (Chats, Contacts, Settings);
 2. the navigation menu;
 3. the search entry;
 4. the chat list, or the search results while a search is showing;
 5. when a conversation is open: the profile picture button, the chat name
    button, the call buttons that apply (voice and video call in a private chat,
    or the video chat button in a group), and the message search button;
-6. the message history;
-7. the reactions list or the bot buttons and links of the message the user
+6. the action bar's buttons, while the chat has one (invariant 147);
+7. the message history;
+8. the reactions list or the bot buttons and links of the message the user
    came from, when it has any;
-8. the **Attach** button, when the chat allows attachments;
-9. the **Emoji picker** button;
-10. the message box, or what stands in its place (the **Join discussion**,
+9. the **Attach** button, when the chat allows attachments;
+10. the **Emoji picker** button;
+11. the message box, or what stands in its place (the **Join discussion**,
     **Unblock user** or **Unblock bot** button);
-11. the **Record voice message** button.
+12. the **Record voice message** button.
 
 A neighbour that does not exist in the current chat is skipped, and a `Tab`
 target must never be a hidden widget: `ChatView::composer_widget` returns
@@ -202,8 +224,9 @@ one stop between the tab switcher and the page.
 
 `Escape` is bound once per surface, in the capture phase, on the surface root
 and on the conversation window. A popover that has focus, a dialog presented in
-the window, and a hand-built window each own `Escape` first. On the Settings tab
-the shell then asks `Settings::go_back`. Everything else is decided by
+the window, and a hand-built window each own `Escape` first. On the Contacts
+tab the shell asks `Contacts::escape` and otherwise shows the Chats tab. On the
+Settings tab the shell asks `Settings::go_back`. Everything else is decided by
 `tg_core::interaction::resolve_escape`, innermost first, and the first rung
 that applies is the whole answer:
 

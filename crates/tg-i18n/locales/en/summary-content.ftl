@@ -32,6 +32,13 @@ content-sticker = Sticker
 content-sticker-emoji = { $emoji } Sticker
 content-quiz = Quiz
 content-anonymous-poll = Anonymous poll
+# A download under way. $percent is a whole number, $done and $total are
+# sizes ("3.0 MB").
+content-downloading = Downloading, { $percent } percent, { $done } of { $total }
+content-downloading-unsized = Downloading, { $done } so far
+# The progress bar of a download, inside its message.
+content-download-bar = Download progress
+content-contact = Contact
 content-poll = Poll
 # A closed poll, whose results will not change any more.
 content-poll-final = Final results

@@ -248,7 +248,8 @@ More is in [Calls](calls.md).
 
 ### Changing a keyboard shortcut
 
-1. Press `Ctrl+2`, move to **Keyboard shortcuts** and press `Enter`.
+1. Press `Ctrl+Tab` until Lingram says "Settings", move to **Keyboard
+   shortcuts** and press `Enter`.
 2. Open a category with `Enter`, move to the shortcut and press `Enter`.
 3. Press the new key combination, then `Enter` to confirm.
 

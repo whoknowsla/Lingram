@@ -17,8 +17,8 @@ the reason is given. Use another Telegram app for these tasks when you need them
   be sent, and there is no sticker picker.
 - Some kinds of message are read only as a short label naming their kind,
   with their caption if they have one, and offer nothing more: for example
-  contacts, locations, venues, games, dice, stories, paid media and
-  giveaways. Checklists are read as an attachment.
+  locations, venues, games, dice, stories, paid media and giveaways.
+  Checklists are read as an attachment.
 - Several photos or videos sent together as an album appear as separate
   messages.
 - Typing an emoji's name does not suggest emoji. Paid reactions are not
@@ -27,8 +27,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## Sending media and polls
 
-- The Attach menu sends photos, files and polls. Videos, music and other
-  media can be sent only as files; contacts and locations cannot be sent.
+- The Attach menu sends photos, files, polls and contacts. Videos, music and
+  other media can be sent only as files; locations cannot be sent.
+- A contact can be sent only when you can see their phone number. Someone
+  saved by their username whose number is hidden from you cannot be shared.
 - There is no camera capture.
 - There is no upload progress. Lingram says when an upload starts; whether it
   was delivered is read on the message itself.
@@ -37,8 +39,8 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## Downloads and playback
 
-- There is no downloads screen, and downloads report no progress, except the
-  full-size profile picture.
+- There is no downloads screen. A download's progress is said on the
+  message it belongs to.
 - A media file is opened only when it has downloaded completely; it cannot
   be played while it is still downloading.
 
@@ -60,15 +62,17 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## Chats, contacts and accounts
 
-- Contacts cannot be added, imported or removed.
+- Contacts can be added, edited and deleted one at a time, but not imported
+  from an address book or a file.
+- A photo or video chosen in the Media tab of a profile opened from the
+  Contacts tab opens the conversation, not that message. The same profile
+  opened from the conversation goes to the message.
 - Chat folders can be created and deleted in Settings, but not edited, and
   the chat list cannot be switched to show one folder. The chat list shows
   your chats and your archived chats.
 - The blocked list in Settings > Privacy and security can unblock people but
   not add them. People are blocked from their own chat; a group member
   cannot be blocked from one of their messages.
-- When a stranger first writes to you, Telegram's bar offering to report,
-  add or block them is not shown.
 - Up to four accounts can be signed in at once. The account menu does not
   show how many unread messages each account has, and the order of accounts
   cannot be changed.
@@ -117,6 +121,13 @@ the reason is given. Use another Telegram app for these tasks when you need them
 ## Settings and security
 
 - There is no passcode or local lock for Lingram.
+- Who can see the music on your profile, whether gifts are saved to it and
+  who can send you messages without paying are not offered in Settings >
+  Privacy and security.
+- A privacy setting's exceptions name people only. Exceptions for the
+  members of a group, for Premium users or for bots, set in another Telegram
+  app, are kept when you change the setting and said as "plus rules set in
+  another Telegram app", but cannot be seen or changed here.
 - Telegram's themes, chat wallpapers and chat themes are not offered. The
   Appearance settings choose light or dark and the size of message text.
 

@@ -15,6 +15,7 @@ media-download-in-progress = { $kind ->
     [round] Görüntülü mesaj zaten indiriliyor
    *[document] Belge zaten indiriliyor
 }
+media-download-progress = { $state }. { $progress }
 media-downloading = { $kind ->
     [photo] Fotoğraf indiriliyor
     [video] Video indiriliyor

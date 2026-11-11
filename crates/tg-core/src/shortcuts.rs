@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 /// without saying where it belongs:
 ///
 /// * `id` — the stable name the settings file keys a change by. Never rename
-///   one: a renamed id is a user's shortcut quietly reset.
+///   one: a renamed id is a user's shortcut quietly reset. A command that is
+///   removed has its id moved to [`RETIRED_IDS`], so the change a user made
+///   to it is dropped rather than kept forever, and the id is never reused.
 /// * `category` — the group Settings > Keyboard shortcuts lists it under. The
 ///   page is built from [`Category::commands`], so the entry alone puts the
 ///   command on it, editable, with its default and a Reset.
@@ -101,18 +103,21 @@ macro_rules! commands {
 }
 
 commands! {
-    ShowChats {
-        id: "show-chats",
+    /// The next of the account's tabs (Chats, Contacts, Settings), back to
+    /// the first after the last.
+    NextTab {
+        id: "next-tab",
         category: General,
-        default: "<Control>1",
+        default: "<Control>Tab",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
     }
-    ShowSettings {
-        id: "show-settings",
+    /// The previous tab, round to the last from the first.
+    PreviousTab {
+        id: "previous-tab",
         category: General,
-        default: "<Control>2",
+        default: "<Control><Shift>Tab",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
@@ -185,6 +190,17 @@ commands! {
         id: "open-comments",
         category: History,
         default: "c",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
+    /// Starts selection mode with the focused message ticked, or ends it.
+    /// Space ticks messages only while the mode is on, so outside it Space
+    /// is free to play a voice message.
+    SelectMessages {
+        id: "select-messages",
+        category: History,
+        default: "<Control>space",
         heard_in: [Main],
         layer: Always,
         keys: ListKey,
@@ -484,12 +500,16 @@ impl Chord {
     /// A chord from a GDK key name. Letters are folded to lower case, with
     /// Shift carried as a modifier the way GTK's accelerators carry it, and
     /// the keypad is folded onto the keys it duplicates, so keypad 1 is 1.
+    ///
+    /// `ISO_Left_Tab` is the key value Shift gives Tab, so it is Tab with
+    /// Shift held, whether or not the layout reported Shift as consumed:
+    /// read without it, Control Shift Tab would be Control Tab.
     pub fn new(key: &str, control: bool, alt: bool, shift: bool) -> Chord {
         Chord {
             key: normalize_key(key),
             control,
             alt,
-            shift,
+            shift: shift || key == "ISO_Left_Tab",
         }
     }
 
@@ -690,7 +710,7 @@ fn is_navigation(key: &str) -> bool {
 /// Keys that already mean something everywhere, whatever is held with them:
 /// Escape leaves, Tab moves between regions, Space and the Menu key are what
 /// a row's role promises, Backspace edits, and Insert is the screen reader's
-/// own modifier.
+/// own modifier. Tab and Space have one exception, [`frees_reserved_key`].
 fn is_reserved_key(key: &str) -> bool {
     is_modifier_key(key)
         || key.starts_with("dead_")
@@ -698,6 +718,32 @@ fn is_reserved_key(key: &str) -> bool {
             key,
             "Escape" | "Tab" | "BackSpace" | "space" | "Menu" | "Insert" | "VoidSymbol"
         )
+}
+
+/// Whether `chord` is Tab or Space held with Control, which leaves both keys
+/// their meaning: Tab and Shift Tab still move between regions, Space still
+/// ticks and activates, and Alt Tab still belongs to the desktop. Control Tab
+/// is the tab key every tabbed interface has. Alt held as well is refused, so
+/// a chord never reaches into the window manager's Alt Tab.
+///
+/// Control Tab only for a command heard anywhere in the window: those are
+/// caught at the surface's root, before any list. A list's own tab stop
+/// (`focus::make_single_tab_stop`) takes Control Tab as GTK's second focus
+/// move, ahead of the list's own keys, so a history or contact-list command
+/// on it would never run.
+///
+/// Control Space only for a command heard in the message history: it is the
+/// input-method switch of IBus and fcitx, and a command heard while a text
+/// field has focus would take it from every message box and search field.
+fn frees_reserved_key(command: Command, chord: &Chord) -> bool {
+    if !chord.control || chord.alt {
+        return false;
+    }
+    match chord.key() {
+        "Tab" => command.policy() == Policy::Modified,
+        "space" => command.policy() == Policy::ListKey,
+        _ => false,
+    }
 }
 
 /// What a text field does with Control held: select all (Control A, and
@@ -725,7 +771,9 @@ fn is_text_editing(chord: &Chord) -> bool {
 
 /// Whether `command` may be given `chord`.
 ///
-/// Every command refuses a modifier on its own, the reserved keys, Shift+F10
+/// Every command refuses a modifier on its own, the reserved keys (Tab, and
+/// for the history Space, are allowed with Control, [`frees_reserved_key`]),
+/// Shift+F10
 /// (the context-menu key) and a bare Enter (it activates a row, and in the
 /// shortcut editor it confirms). Past that it depends on where the command is
 /// heard:
@@ -747,7 +795,7 @@ pub fn accepts(command: Command, chord: &Chord) -> bool {
         return false;
     }
     let key = chord.key();
-    if is_reserved_key(key) {
+    if is_reserved_key(key) && !frees_reserved_key(command, chord) {
         return false;
     }
     if key == "F10" && chord.shift && !chord.control && !chord.alt {
@@ -869,6 +917,13 @@ impl Keymap {
     }
 }
 
+/// The ids of commands this client no longer has. Never reused: a change a
+/// user made to one of them would otherwise bind the new command.
+///
+/// `show-chats` and `show-settings` were the Ctrl+1 and Ctrl+2 tab keys,
+/// replaced by Next tab and Previous tab, which walk every tab.
+pub const RETIRED_IDS: &[&str] = &["show-chats", "show-settings"];
+
 /// The user's changes to the defaults, as the settings file keeps them: a
 /// command's id and its chord, or `null` for a command left with no
 /// shortcut.
@@ -876,10 +931,19 @@ impl Keymap {
 /// Only what differs from a default is kept, so a default changed in a later
 /// version still reaches every command the user never touched. An id this
 /// version does not know is kept too, so going back to an older build and
-/// forward again costs nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// forward again costs nothing, except a retired one ([`RETIRED_IDS`]),
+/// which is dropped as the file is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Overrides(BTreeMap<String, Option<String>>);
+
+impl<'de> Deserialize<'de> for Overrides {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut changes = BTreeMap::<String, Option<String>>::deserialize(deserializer)?;
+        changes.retain(|id, _| !RETIRED_IDS.contains(&id.as_str()));
+        Ok(Overrides(changes))
+    }
+}
 
 impl Overrides {
     pub fn is_empty(&self) -> bool {
@@ -1143,6 +1207,11 @@ mod tests {
             chord("<Control>Return")
         );
         assert_eq!(Chord::new("ISO_Left_Tab", false, false, true).key(), "Tab");
+        // Shift is what makes the key ISO_Left_Tab, reported or not.
+        assert_eq!(
+            Chord::new("ISO_Left_Tab", true, false, false),
+            chord("<Control><Shift>Tab")
+        );
         assert_eq!(
             Chord::new("A", true, false, true),
             chord("<Control><Shift>a")
@@ -1153,23 +1222,63 @@ mod tests {
     #[test]
     fn modifiers_and_reserved_keys_are_never_a_shortcut() {
         for command in Command::ALL {
-            for key in [
-                "Control_L",
-                "Shift_R",
-                "Alt_L",
-                "BackSpace",
-                "space",
-                "Escape",
-                "Tab",
-            ] {
+            for key in ["Control_L", "Shift_R", "Alt_L", "BackSpace", "Escape"] {
                 for control in [false, true] {
                     let pressed = Chord::new(key, control, false, false);
                     assert!(!accepts(command, &pressed), "{command:?} took {key}");
                 }
             }
+            // Tab and Space keep their meaning bare, with Shift and with Alt,
+            // whatever else is held.
+            for key in ["space", "Tab"] {
+                for (control, alt, shift) in [
+                    (false, false, false),
+                    (false, false, true),
+                    (false, true, false),
+                    (false, true, true),
+                    (true, true, false),
+                    (true, true, true),
+                ] {
+                    let pressed = Chord::new(key, control, alt, shift);
+                    assert!(
+                        !accepts(command, &pressed),
+                        "{command:?} took {}",
+                        pressed.to_accelerator()
+                    );
+                }
+            }
             assert!(!accepts(command, &chord("Return")), "{command:?}");
             assert!(!accepts(command, &chord("<Shift>F10")), "{command:?}");
             assert!(!accepts(command, &chord("<Control>Menu")), "{command:?}");
+        }
+    }
+
+    /// Control Tab types nothing, and is free for a command heard anywhere
+    /// in the window; a list's tab stop takes it first, so a history command
+    /// cannot have it. Control Space is free only in the history: anywhere
+    /// text is typed it switches the input method.
+    #[test]
+    fn tab_and_space_are_free_with_control_held() {
+        for taken in ["<Control>Tab", "<Control><Shift>Tab"] {
+            assert!(accepts(Command::NextTab, &chord(taken)), "{taken}");
+            assert!(!accepts(Command::Reply, &chord(taken)), "{taken}");
+        }
+        for taken in ["<Control>space", "<Control><Shift>space"] {
+            assert!(accepts(Command::Reply, &chord(taken)), "{taken}");
+            assert!(!accepts(Command::NextTab, &chord(taken)), "{taken}");
+        }
+    }
+
+    /// A change to a command that is gone is dropped when the file is read,
+    /// and no command has a retired id.
+    #[test]
+    fn a_retired_id_is_dropped_and_never_reused() {
+        let read: Overrides =
+            serde_json::from_str(r#"{"show-chats": "<Control>1", "reply": "q"}"#).expect("read");
+        assert_eq!(read.0.len(), 1);
+        assert!(read.0.contains_key("reply"));
+        for command in Command::ALL {
+            assert!(!RETIRED_IDS.contains(&command.id()), "{command:?}");
         }
     }
 

@@ -25,8 +25,8 @@ shortcuts-category-calls = Aramalar
 
 ## Komutların kısayol listesindeki ve onları anan cümlelerdeki adları.
 
-shortcuts-command-show-chats = Sohbetler sekmesini göster
-shortcuts-command-show-settings = Ayarlar sekmesini göster
+shortcuts-command-next-tab = Sonraki sekme
+shortcuts-command-previous-tab = Önceki sekme
 shortcuts-command-search-chats = Sohbetlerde ara
 shortcuts-command-search-conversation = Bu sohbette ara
 shortcuts-command-attach = Ekle
@@ -36,6 +36,7 @@ shortcuts-command-reply = Yanıtla
 shortcuts-command-edit = Düzenle
 shortcuts-command-forward = İlet
 shortcuts-command-open-comments = Yorumları aç
+shortcuts-command-select-messages = Seçim modunu başlat veya bitir
 shortcuts-command-delete = Sil
 shortcuts-command-copy-text = Metni kopyala
 shortcuts-command-save-file = Dosyayı kaydet
@@ -191,6 +192,8 @@ shortcuts-reset-all-nothing = Tüm kısayollar zaten varsayılan durumunda
 
 # Bir düğmenin açıklaması: düğmenin yaptığını yapan tuş.
 shortcuts-hint = Kısayol: { $chord }
+shortcuts-selection-hint-key = { $chord } seçim modunu başlatır, ardından Boşluk mesajları seçer
+shortcuts-selection-hint = Seçim modunu başlatmak için mesaj menüsünden Seç'i seçin, ardından Boşluk mesajları seçer
 # Mesaj geçmişinin açıklaması bu cümleciklerin virgülle birleşmesidir
 # (shortcuts-history-description). Her $chord, ardından geleni yapar.
 shortcuts-history-move = Yukarı ve Aşağı oklar mesajlar arasında gezinir
@@ -198,19 +201,20 @@ shortcuts-history-reply = { $chord } yanıtlar
 shortcuts-history-edit = { $chord } düzenler
 shortcuts-history-forward = { $chord } iletir
 shortcuts-history-open-comments = { $chord } kanal gönderisinin yorumlarını açar
-shortcuts-history-space = Boşluk mesajı seçer, sesli mesajı ise oynatır ve duraklatır, Shift ile Sol veya Sağ ok oynatma hızını değiştirir
+shortcuts-history-space = Boşluk sesli mesajı oynatır ve duraklatır, seçim modunda mesajı seçer, Shift ile Sol veya Sağ ok oynatma hızını değiştirir
+shortcuts-history-select-messages = { $chord } seçim modunu başlatır veya bitirir
 shortcuts-history-delete = { $chord } siler
 shortcuts-history-copy-text = { $chord } kopyalar
 shortcuts-history-save-file = { $chord } medyayı kaydeder
 shortcuts-history-record-voice = { $chord } sesli mesaj kaydeder
 shortcuts-history-retry-send = { $chord } gönderilemeyen mesajı yeniden gönderir
 shortcuts-history-read-text = { $chord } mesaj metnini seçilebilir biçimde açar
-shortcuts-history-enter = Enter medyayı, anketi, yorumları ya da alıntılanan mesajı açar
+shortcuts-history-enter = Enter medyayı, anketi, yorumları, paylaşılan kişiyi ya da alıntılanan mesajı açar
 shortcuts-history-jump-to-newest = { $chord } en yeni mesaja gider
 # $keys yukarıdaki cümleciklerin virgülle birleşmiş hâlidir.
 shortcuts-history-description = { $keys }. Menü tuşu veya Shift F10, odaktaki mesajın tüm işlemlerini açar.
-shortcuts-attach-description = Ekleme menüsünü açar: fotoğraf, dosya veya yeni anket.
-shortcuts-attach-description-key = Ekleme menüsünü açar: fotoğraf, dosya veya yeni anket. { $chord } ile bu sohbetin her yerinden açılır.
+shortcuts-attach-description = Ekleme menüsünü açar: fotoğraf, dosya, yeni anket veya kişi.
+shortcuts-attach-description-key = Ekleme menüsünü açar: fotoğraf, dosya, yeni anket veya kişi. { $chord } ile bu sohbetin her yerinden açılır.
 shortcuts-record-description = Kaydı başlatır; yeniden basınca kayıt gönderilir. Esc iptal eder
 shortcuts-record-description-key = { $chord } kaydı başlatır, yeniden { $chord } kaydı gönderir, Esc iptal eder
 # Sesli mesaj kaydedilirken gösterilen durum satırı.

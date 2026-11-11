@@ -338,6 +338,28 @@ impl Session {
             .map(drop)
     }
 
+    /// Sets every one of a chat's notification settings back to the
+    /// account's default, keeping the chat's own values beside them. TDLib
+    /// asks for this together with the `addChatToList` that brings an
+    /// automatically archived chat back (`chatActionBar*.can_unarchive`):
+    /// the automatic archiving muted it.
+    pub async fn reset_chat_notification_settings(&self, chat_id: ChatId) -> TdResult<()> {
+        let chat = self
+            .handle
+            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
+            .await?;
+        let settings = notification_defaults(&chat["notification_settings"])
+            .ok_or_else(|| TdError::Decode("getChat returned no notification settings".into()))?;
+        self.handle
+            .send_raw(json!({
+                "@type": "setChatNotificationSettings",
+                "chat_id": chat_id,
+                "notification_settings": settings,
+            }))
+            .await
+            .map(drop)
+    }
+
     /// Preserves every per-chat notification flag while changing only the
     /// mute duration, as Unigram's notification service does.
     ///
@@ -888,6 +910,20 @@ fn holds_membership(status: ChatMemberStatus) -> bool {
     }
 }
 
+/// `settings` (a `chatNotificationSettings`) with every `use_default_*` flag
+/// set, and every value beside them as it was: the whole object is written
+/// back, and a field left out would not be "unchanged". `None` when it is
+/// not an object.
+fn notification_defaults(settings: &Value) -> Option<Value> {
+    let mut settings = settings.clone();
+    for (key, value) in settings.as_object_mut()? {
+        if key.starts_with("use_default_") {
+            *value = Value::Bool(true);
+        }
+    }
+    Some(settings)
+}
+
 /// What deleting a chat from this account's list sends, in order.
 ///
 /// - A **supergroup or channel** is left, and that is all. TDLib takes a
@@ -924,6 +960,37 @@ fn delete_chat_requests(chat: &Chat, still_member: bool, revoke: bool) -> Vec<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unarchiving from the action bar hands every setting back to the
+    /// default, and writes the chat's own values back as they were.
+    #[test]
+    fn notification_defaults_set_every_use_default_flag_and_keep_the_values() {
+        let muted = json!({
+            "@type": "chatNotificationSettings",
+            "use_default_mute_for": false,
+            "mute_for": 632_053_052,
+            "use_default_sound": false,
+            "sound_id": "5",
+            "use_default_show_preview": true,
+            "show_preview": false,
+            "use_default_disable_mention_notifications": false,
+            "disable_mention_notifications": true,
+        });
+        let reset = notification_defaults(&muted).expect("an object");
+        assert_eq!(reset["@type"], "chatNotificationSettings");
+        for flag in [
+            "use_default_mute_for",
+            "use_default_sound",
+            "use_default_show_preview",
+            "use_default_disable_mention_notifications",
+        ] {
+            assert_eq!(reset[flag], true, "{flag}");
+        }
+        assert_eq!(reset["mute_for"], 632_053_052);
+        assert_eq!(reset["sound_id"], "5");
+        assert_eq!(reset["disable_mention_notifications"], true);
+        assert!(notification_defaults(&Value::Null).is_none());
+    }
 
     fn chat(fields: Value) -> Chat {
         let mut raw = json!({"@type": "chat", "id": 42});

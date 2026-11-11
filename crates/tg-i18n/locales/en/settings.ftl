@@ -73,20 +73,37 @@ settings-notifications-sound-cues-subtitle = Play a sound when a message is sent
 ## Privacy and security.
 
 settings-privacy-title = Privacy and security
-settings-privacy-subtitle = Who can see you, exceptions, two-step verification, blocked people
-settings-privacy-who = Who can see this
+settings-privacy-subtitle = Who can see you and reach you, blocked people, two-step verification, contacts
 settings-privacy-updated = Privacy updated
-# $setting is what the rule is about: "Profile photo", "Phone number".
-settings-privacy-always-allow-row = { $setting }, always allow
-settings-privacy-always-allow-subtitle = People who can see it whatever the answer above says
-settings-privacy-never-allow-row = { $setting }, never allow
-settings-privacy-never-allow-subtitle = People who can never see it
+# The three sections of the page.
+settings-privacy-section-privacy = Privacy
+settings-privacy-section-privacy-description = Who can see what about you, and who can reach you. Enter opens a setting.
+settings-privacy-section-security = Security
+settings-privacy-section-contacts = Contacts
+# The description of a row that opens a page of its own.
+settings-privacy-opens-page = Enter opens this setting
+# On a setting's page: the people for whom its answer does not hold.
+settings-privacy-exceptions = Exceptions
+settings-privacy-exceptions-description = People for whom the answer above does not hold, whatever it is
+settings-privacy-always-allow = Always allow
+settings-privacy-never-allow = Never allow
+# How many people an exception list holds.
+settings-privacy-people = { $count ->
+    [0] Nobody
+    [one] 1 person
+   *[other] { $count } people
+}
+# An exception row's subtitle when rules this app has no control for (group
+# members, Premium users, bots) are on that list too. $people is
+# settings-privacy-people.
+settings-privacy-people-and-other = { $people }, plus rules set in another Telegram app
+# Titles of the window that picks the people on an exception list. $setting
+# is what the rule is about: "Profile photo", "Phone number".
+settings-privacy-always-allow-title = { $setting }, always allow
+settings-privacy-never-allow-title = { $setting }, never allow
 settings-privacy-choose = Choose…
 settings-privacy-setting-unreadable = Could not read this setting, so the exceptions were left as they are
 settings-privacy-contacts-unreadable = Could not read your contacts, so the exceptions were left as they are
-# Titles of the window that picks the people on an exception list.
-settings-privacy-always-allow = Always allow
-settings-privacy-never-allow = Never allow
 settings-privacy-exceptions-updated = Exceptions updated
 settings-privacy-storage = Messages stored on this device
 settings-privacy-checking = Checking…
@@ -101,6 +118,25 @@ settings-privacy-blocked-count = { $count ->
 settings-privacy-blocked-row = Blocked
 settings-privacy-unblock = Unblock
 settings-privacy-unblocked = Unblocked
+# Contacts: frequent contacts and the numbers imported from address books.
+settings-privacy-suggest = Suggest frequent contacts
+settings-privacy-suggest-subtitle = Puts the people you write to most at the top when you search
+settings-privacy-suggest-question = Stop suggesting frequent contacts?
+settings-privacy-suggest-body = Telegram deletes what it has learned about the people you write to most.
+settings-privacy-suggest-turn-off = Turn off
+settings-privacy-suggest-on = Frequent contacts are suggested
+settings-privacy-suggest-off = Frequent contacts are no longer suggested
+settings-privacy-synced = Synced contacts
+settings-privacy-synced-count = { $count ->
+    [0] No numbers imported from address books
+    [one] 1 number imported from address books
+   *[other] { $count } numbers imported from address books
+}
+settings-privacy-synced-delete = Delete…
+settings-privacy-synced-question = Delete synced contacts?
+settings-privacy-synced-body = Telegram forgets the numbers your devices imported from address books. Your contacts stay as they are.
+settings-privacy-synced-confirm = Delete
+settings-privacy-synced-deleted = Synced contacts deleted
 
 ## Two-step verification.
 

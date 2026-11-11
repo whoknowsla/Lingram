@@ -1133,6 +1133,57 @@ pub struct Chat {
     /// one flat history, and this is the reader's choice rather than the
     /// chat's nature.
     pub view_as_topics: bool,
+    /// The bar TDLib asks a client to show above a conversation with
+    /// someone new: add them as a contact, share the phone number, block or
+    /// report. `None` when there is none (`chat.action_bar`).
+    pub action_bar: Option<ChatActionBar>,
+}
+
+/// TDLib's `ChatActionBar`: the actions a conversation offers about the
+/// chat itself until the user takes one or dismisses the bar
+/// (`removeChatActionBar`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatActionBar {
+    /// The chat may be spam: report it, and in a group leave it.
+    ReportSpam { can_unarchive: bool },
+    /// A group the user was added to: add more members.
+    InviteMembers,
+    /// A private chat with someone who is not a contact: report and block
+    /// them, or add them as a contact.
+    ReportAddBlock { can_unarchive: bool },
+    /// A private chat with someone who is not a contact: add them.
+    AddContact,
+    /// The other side added this account as a contact without seeing its
+    /// number: share it with them.
+    SharePhoneNumber,
+    /// This account asked to join a group or channel the chat's peer
+    /// administers.
+    JoinRequest {
+        title: String,
+        is_channel: bool,
+        request_date: i64,
+    },
+}
+
+impl ChatActionBar {
+    /// The bar of a `chat.action_bar` or `updateChatActionBar.action_bar`;
+    /// `None` for null and for a kind this client does not know.
+    pub fn parse(v: &Value) -> Option<ChatActionBar> {
+        let can_unarchive = v["can_unarchive"].as_bool().unwrap_or(false);
+        Some(match v["@type"].as_str()? {
+            "chatActionBarReportSpam" => ChatActionBar::ReportSpam { can_unarchive },
+            "chatActionBarInviteMembers" => ChatActionBar::InviteMembers,
+            "chatActionBarReportAddBlock" => ChatActionBar::ReportAddBlock { can_unarchive },
+            "chatActionBarAddContact" => ChatActionBar::AddContact,
+            "chatActionBarSharePhoneNumber" => ChatActionBar::SharePhoneNumber,
+            "chatActionBarJoinRequest" => ChatActionBar::JoinRequest {
+                title: spoken(&v["title"]),
+                is_channel: v["is_channel"].as_bool().unwrap_or(false),
+                request_date: v["request_date"].as_i64().unwrap_or(0),
+            },
+            _ => return None,
+        })
+    }
 }
 
 /// TDLib's `BlockList`. Blocking someone's *stories* is a different list from
@@ -1203,6 +1254,7 @@ impl Chat {
             block_list: BlockList::parse(&v["block_list"]),
             can_be_reported: v["can_be_reported"].as_bool().unwrap_or(false),
             view_as_topics: v["view_as_topics"].as_bool().unwrap_or(false),
+            action_bar: ChatActionBar::parse(&v["action_bar"]),
         }
     }
 
@@ -1393,6 +1445,11 @@ pub struct User {
     pub is_online: bool,
     pub presence: UserPresence,
     pub is_premium: bool,
+    /// In this account's contacts (`user.is_contact`).
+    pub is_contact: bool,
+    /// In this account's contacts, and this account in theirs
+    /// (`user.is_mutual_contact`).
+    pub is_mutual_contact: bool,
 }
 
 /// A sender performing a transient action in a conversation header.
@@ -1936,6 +1993,8 @@ impl User {
             is_online: v["status"]["@type"] == "userStatusOnline",
             presence: UserPresence::parse(&v["status"]),
             is_premium: v["is_premium"].as_bool().unwrap_or(false),
+            is_contact: v["is_contact"].as_bool().unwrap_or(false),
+            is_mutual_contact: v["is_mutual_contact"].as_bool().unwrap_or(false),
         }
     }
 
@@ -2127,6 +2186,35 @@ pub struct FileRef {
     pub local_path: String,
     pub is_downloading_completed: bool,
     pub downloaded_size: i64,
+    /// TDLib is downloading the file now (`local.is_downloading_active`).
+    pub is_downloading_active: bool,
+}
+
+/// How far a download that is under way has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Bytes on disk so far.
+    pub downloaded: i64,
+    /// The file's size, or 0 while TDLib does not know it.
+    pub total: i64,
+}
+
+impl DownloadProgress {
+    /// Whole percent done, rounded down and at most 99: a download under way
+    /// is not complete even when every byte has arrived and TDLib has not yet
+    /// said so. `None` while the size is unknown.
+    pub fn percent(self) -> Option<u8> {
+        (self.total > 0).then(|| {
+            let done = self.downloaded.clamp(0, self.total);
+            u8::try_from((done.saturating_mul(100) / self.total).min(99)).unwrap_or(99)
+        })
+    }
+
+    /// Done, as a fraction between 0 and 1; `None` while the size is unknown.
+    pub fn fraction(self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.downloaded.max(0) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
 }
 
 /// Progressive chat/profile picture sources. Unigram opens the gallery with
@@ -2150,7 +2238,19 @@ impl FileRef {
                 .as_bool()
                 .unwrap_or(false),
             downloaded_size: parse_int64(&v["local"]["downloaded_size"]),
+            is_downloading_active: v["local"]["is_downloading_active"]
+                .as_bool()
+                .unwrap_or(false),
         }
+    }
+
+    /// The download under way, or `None` when TDLib is not downloading the
+    /// file: never started, finished, paused or cancelled.
+    pub fn download_progress(&self) -> Option<DownloadProgress> {
+        (self.is_downloading_active && !self.is_downloading_completed).then(|| DownloadProgress {
+            downloaded: self.downloaded_size.max(0),
+            total: self.best_size().max(0),
+        })
     }
 
     /// Best known byte size (TDLib reports `expected_size` until the real one
@@ -2341,6 +2441,8 @@ pub enum MessageContent {
         emoji: String,
     },
     Poll(Poll),
+    /// A contact card (`messageContact`).
+    Contact(SharedContact),
     /// Any content this milestone does not render. `kind` is a human label
     /// derived from the TDLib constructor ("Poll", "Contact"…), `caption` the
     /// attached caption text when present.
@@ -2352,6 +2454,37 @@ pub enum MessageContent {
     Service(String),
     /// TDLib's own "client too old" marker.
     Unsupported,
+}
+
+/// A contact card as a message carries it (`contact`). The names are the
+/// sender's, as they typed them, which need not be the person's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedContact {
+    pub first_name: String,
+    pub last_name: String,
+    pub phone_number: String,
+    /// The Telegram account behind the card; 0 when the number has none, or
+    /// none this account may know about.
+    pub user_id: UserId,
+}
+
+impl SharedContact {
+    pub fn parse(v: &Value) -> SharedContact {
+        SharedContact {
+            first_name: spoken(&v["first_name"]),
+            last_name: spoken(&v["last_name"]),
+            phone_number: spoken(&v["phone_number"]),
+            user_id: v["user_id"].as_i64().unwrap_or(0),
+        }
+    }
+
+    pub fn full_name(&self) -> String {
+        match (self.first_name.is_empty(), self.last_name.is_empty()) {
+            (false, false) => format!("{} {}", self.first_name, self.last_name),
+            (false, true) => self.first_name.clone(),
+            _ => self.last_name.clone(),
+        }
+    }
 }
 
 impl MessageContent {
@@ -2422,6 +2555,7 @@ impl MessageContent {
                 emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
+            "messageContact" => MessageContent::Contact(SharedContact::parse(&v["contact"])),
             "messageUnsupported" => MessageContent::Unsupported,
             _ if is_service_content(type_name) => {
                 MessageContent::Service(service_text(v, is_channel_post))
@@ -2457,6 +2591,21 @@ impl MessageContent {
             MessageContent::VoiceNote { file, .. } => Some((MediaKind::Voice, file)),
             MessageContent::VideoNote { file, .. } => Some((MediaKind::VideoNote, file)),
             MessageContent::Document { file, .. } => Some((MediaKind::Document, file)),
+            _ => None,
+        }
+    }
+
+    /// The media's file, to replace with a newer copy of the same file (the
+    /// store's, which `updateFile` keeps current).
+    pub fn media_file_mut(&mut self) -> Option<&mut FileRef> {
+        match self {
+            MessageContent::Photo { file, .. }
+            | MessageContent::Video { file, .. }
+            | MessageContent::Animation { file, .. }
+            | MessageContent::Audio { file, .. }
+            | MessageContent::VoiceNote { file, .. }
+            | MessageContent::VideoNote { file, .. }
+            | MessageContent::Document { file, .. } => Some(file),
             _ => None,
         }
     }
@@ -3252,6 +3401,71 @@ impl MessageProperties {
 }
 
 #[cfg(test)]
+mod download_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn file(active: bool, completed: bool, downloaded: i64, size: i64) -> FileRef {
+        FileRef::parse(&json!({
+            "id": 9,
+            "size": size,
+            "expected_size": 0,
+            "local": {
+                "path": "",
+                "is_downloading_active": active,
+                "is_downloading_completed": completed,
+                "downloaded_size": downloaded,
+            },
+        }))
+    }
+
+    #[test]
+    fn a_download_under_way_says_how_far_it_has_come() {
+        let progress = file(true, false, 512, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(progress.percent(), Some(25));
+        assert_eq!(progress.fraction(), Some(0.25));
+        // Rounded down: 100 is only ever a finished file.
+        let almost = file(true, false, 2047, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(almost.percent(), Some(99));
+        // Every byte in, completion not yet said: still under way.
+        let arrived = file(true, false, 2048, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(arrived.percent(), Some(99));
+        let no_size = file(true, false, 100, 0)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(no_size.percent(), None);
+        assert_eq!(no_size.fraction(), None);
+    }
+
+    #[test]
+    fn only_an_active_unfinished_download_has_progress() {
+        assert_eq!(file(false, false, 512, 2048).download_progress(), None);
+        assert_eq!(file(true, true, 2048, 2048).download_progress(), None);
+        assert_eq!(file(false, true, 2048, 2048).download_progress(), None);
+    }
+
+    #[test]
+    fn the_media_file_can_be_replaced_by_the_stores_copy() {
+        let mut content = MessageContent::Document {
+            caption: String::new(),
+            file: file(false, false, 0, 10),
+            file_name: "a.pdf".into(),
+        };
+        *content.media_file_mut().expect("a file") = file(true, false, 5, 10);
+        assert!(content.media().expect("a file").1.is_downloading_active);
+        assert!(MessageContent::Text(FormattedText::plain("hi"))
+            .media_file_mut()
+            .is_none());
+    }
+}
+
+#[cfg(test)]
 mod reply_markup_tests {
     use super::*;
     use serde_json::json;
@@ -3747,6 +3961,7 @@ mod tests {
             MessageContent::VoiceNote {
                 caption: String::new(),
                 file: FileRef {
+                    is_downloading_active: false,
                     id: 3,
                     size: 0,
                     expected_size: 4096,

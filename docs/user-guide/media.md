@@ -31,6 +31,10 @@ The menu shows only what this chat lets you send, in this order:
 - **Create a poll…** when you may send polls here, and the chat is a group,
   a chat with a bot, or your Saved Messages. Polls are never offered in
   channels, in one-to-one chats with a person, or in secret chats.
+- **Contact…** when you may send messages here. It opens **Send a contact**,
+  a list of your contacts with a search box above it: press `Enter` on a
+  contact to send them to this chat (see
+  [Sending a contact to a chat](contacts.md#sending-a-contact-to-a-chat)).
 
 Group owners and administrators have every right. For other members the
 group's or their own restrictions decide.
@@ -131,9 +135,24 @@ menu (for example **Open photo**, **Play video** or **Play music**).
 
 If the file is not on this computer yet, Lingram says "Downloading photo" (or
 video, music, and so on), then "Photo ready" when it has arrived, and opens
-it. If you press `Enter` again during the download, it says the download is
-already in progress. A file is opened only once it has been downloaded
-completely.
+it. A file is opened only once it has been downloaded completely.
+
+### Following a download
+
+While a file downloads, whether you are opening it, saving it or playing a
+voice message:
+
+- the message says how far the download has come, as part of what is read
+  for it: "Downloading, 45 percent, 2.3 MB of 5.1 MB". Moving onto the
+  message tells you where it stands;
+- the message holds a **Download progress** bar. Orca reports the bar's
+  percentage as it moves, as often as Orca's own progress bar settings say
+  (by default every ten seconds, and always at the end), rather than reading
+  the whole message again each time;
+- pressing `Enter` again on it says the download is already in progress, and
+  how far it has come.
+
+When the download ends, the bar goes and the message is read as before.
 
 Opening a voice message or a round video message marks it as played.
 
@@ -231,7 +250,8 @@ Every voice message starts at the speed set in Settings > Accessibility and
 behaviour > **Voice message speed**. `Shift+Left` and `Shift+Right` change the
 speed of the message playing without changing that setting.
 
-In selection mode, `Space` selects the message instead of playing it. To
+In selection mode, `Space` selects the message instead of playing it, and
+`Ctrl+Space` ends selection mode. To
 play it then, leave selection mode with `Escape` or press `Enter` to open it
 in the audio player.
 

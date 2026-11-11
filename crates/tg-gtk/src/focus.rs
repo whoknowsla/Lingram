@@ -83,13 +83,39 @@ pub fn focus_list(list: &gtk::ListBox) -> bool {
     list_focus_widget(list).grab_focus()
 }
 
+/// Moves focus onto a list's row as [`focus_list`] does, but never onto the
+/// bare list: `false` when no row is shown, so the caller can put focus
+/// somewhere that answers the keys. An empty list box still takes focus,
+/// and arrows there find no row and leave it.
+pub fn focus_list_row(list: &gtk::ListBox) -> bool {
+    let target = list_focus_widget(list);
+    target != *list.upcast_ref::<gtk::Widget>() && target.grab_focus()
+}
+
 /// Returns the concrete row that should represent a list in the Tab cycle.
-/// The list itself is only returned when it is genuinely empty.
+/// The list itself is only returned when it has no row that can be shown.
+///
+/// A row a filter has hidden (a search that excludes it) is never chosen: it
+/// cannot take focus, and naming it would leave focus where it was while the
+/// rows that are shown go unreached.
 pub fn list_focus_widget(list: &gtk::ListBox) -> gtk::Widget {
+    let shown = |row: &gtk::ListBoxRow| row.is_visible() && row.is_child_visible();
     list.focus_child()
         .and_downcast::<gtk::ListBoxRow>()
-        .or_else(|| list.selected_row())
-        .or_else(|| list.row_at_index(0))
+        .filter(shown)
+        .or_else(|| list.selected_row().filter(shown))
+        .or_else(|| {
+            let mut child = list.first_child();
+            while let Some(widget) = child {
+                if let Some(row) = widget.downcast_ref::<gtk::ListBoxRow>() {
+                    if shown(row) {
+                        return Some(row.clone());
+                    }
+                }
+                child = widget.next_sibling();
+            }
+            None
+        })
         .map(gtk::prelude::Cast::upcast)
         .unwrap_or_else(|| list.clone().upcast())
 }

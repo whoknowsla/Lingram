@@ -6,6 +6,7 @@
 core-attach-photo = Photo…
 core-attach-file = File…
 core-attach-poll = Create a poll…
+core-attach-contact = Contact…
 
 ## A message's context menu.
 
@@ -16,6 +17,7 @@ core-message-show-original = Go to the original message
 core-message-pin = Pin
 core-message-unpin = Unpin
 core-message-forward = Forward…
+core-message-copy-phone = Copy phone number
 core-message-select = Select
 core-message-copy-text = Copy text
 core-message-copy-link = Copy link
@@ -56,6 +58,25 @@ core-chat-report = Report…
 core-chat-delete = Delete chat
 # The submenu holding Voice call and Video call.
 core-chat-call-submenu = Call
+
+## The Contacts tab: its order and the menu on a contact.
+
+core-contacts-sort-name = Name
+core-contacts-sort-last-seen = Last seen
+core-contact-send-message = Send message
+core-contact-view-profile = View profile
+core-contact-edit = Edit contact…
+core-contact-share = Share contact…
+core-contact-delete = Delete contact
+
+## The bar above a conversation with someone new.
+
+# $name is the person's first name.
+core-action-bar-add-contact-named = Add { $name } to contacts
+core-action-bar-add-contact = Add to contacts
+core-action-bar-share-phone = Share my phone number
+core-action-bar-report-spam = Report spam
+core-action-bar-dismiss = Dismiss
 
 ## The menu while messages are selected; each entry counts what it acts on.
 
@@ -122,6 +143,21 @@ core-privacy-calls = Calls
 core-privacy-chat-invites = Group and channel invites
 core-privacy-found-by-phone = Finding me by phone number
 core-privacy-voice-messages = Voice messages
+core-privacy-bio = Bio
+core-privacy-birthdate = Date of birth
+core-privacy-peer-to-peer = Peer-to-peer calls
+# The question each privacy setting's drop-down answers.
+core-privacy-question-last-seen = Who can see when I was last online
+core-privacy-question-profile-photo = Who can see my profile photo
+core-privacy-question-phone-number = Who can see my phone number
+core-privacy-question-bio = Who can see my bio
+core-privacy-question-birthdate = Who can see my date of birth
+core-privacy-question-forwards = Who can link back to my account from messages I forward
+core-privacy-question-calls = Who can call me
+core-privacy-question-peer-to-peer = Who my calls may connect to directly, which shows them my IP address
+core-privacy-question-chat-invites = Who can add me to groups and channels
+core-privacy-question-found-by-phone = Who can find me by my phone number
+core-privacy-question-voice-messages = Who can send me voice and video messages
 
 core-privacy-rule-everybody = Everybody
 core-privacy-rule-contacts = My contacts
@@ -130,6 +166,9 @@ core-privacy-rule-nobody = Nobody
 # allowed, 1 never allowed". $count is a number of people.
 core-privacy-always-allowed = { $count } always allowed
 core-privacy-never-allowed = { $count } never allowed
+# Ends a privacy row's subtitle when the server holds rules this app has no
+# control for (group members, Premium users, bots), set in another app.
+core-privacy-other-rules = plus rules set in another Telegram app
 
 core-password-off = Off, so anyone with your login code can sign in
 # $hint is the hint the user wrote for their own password.
