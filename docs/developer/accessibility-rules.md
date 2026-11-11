@@ -210,12 +210,16 @@ rules are added or removed.
     check box. The same applies to any list that needs its own handling of
     keys the list already binds, including the context-menu key.
 
-27. **`Space` in the history has a fixed order of meanings.** On a focused
-    voice message with selection mode off it plays or pauses inline, and
-    `Shift+Left` and `Shift+Right` step the playback rate. Everywhere else,
-    and on a voice message once selection mode is on, it toggles selection,
-    because the rows are check boxes by then. Selection can be started from
-    a voice message with the context menu's **Select**.
+27. **`Space` in the history has a fixed order of meanings.** With selection
+    mode on it toggles selection, on every message, because the rows are
+    check boxes by then. With it off, on a voice message it plays or pauses
+    inline and `Shift+Left` and `Shift+Right` step the playback rate, and on
+    any other message it says how to start selecting
+    (`tg_summary::selection_mode_hint`). It never starts selection mode by
+    itself: that is the **Start or end selection mode** shortcut
+    (`Ctrl+Space`, `Command::SelectMessages`) or the context menu's
+    **Select**, so one key never means "play" on one row and "select" on
+    the next.
 
 28. **Escape is decided in one pure function.** The shell installs one
     capture-phase Escape controller on the account surface and one on the

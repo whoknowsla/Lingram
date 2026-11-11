@@ -270,8 +270,9 @@ Lingram says **Resending message**.
 Selection mode lets you forward, copy, delete or report several messages at
 once.
 
-1. Focus a message and press `Space`, or choose **Select** in its menu. The
-   message is selected, and every message in the history becomes a check box.
+1. Focus a message and press `Ctrl+Space`, or choose **Select** in its menu.
+   The message is selected, and every message in the history becomes a check
+   box.
 2. Move with `Up` and `Down` and press `Space` on each message to select or
    deselect it. Lingram says how many messages are selected.
 3. Act on the selection:
@@ -280,12 +281,13 @@ once.
      Each entry counts what it acts on, as in "Forward 3 messages…",
      "Copy 3 messages", "Delete 3 messages" and "Report 3 messages…", and
      the last entry is **Clear selection**.
-4. `Escape` clears the selection and leaves selection mode.
+4. `Escape` or `Ctrl+Space` clears the selection and leaves selection mode.
 
-On a voice message, `Space` plays and pauses it instead (see
-[Media and attachments](media.md)). To start a selection from a voice message,
-use **Select** in its menu; once selection mode is on, `Space` selects voice
-messages too.
+Outside selection mode `Space` never selects. On a voice message it plays and
+pauses it (see [Media and attachments](media.md)); on any other message
+Lingram says which key starts selection mode. Once selection mode is on,
+`Space` selects voice messages too. `Ctrl+Space` is the changeable
+**Start or end selection mode** shortcut.
 
 ## Reactions
 

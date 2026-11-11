@@ -76,6 +76,7 @@ mode, Delete, Copy text and Forward act on all selected messages.
 | Edit | `E` | Main window | No |
 | Forward | `F` | Main window | No |
 | Open comments | `C` | Main window | No |
+| Start or end selection mode | `Ctrl+Space` | Main window | No |
 | Delete | `Delete` | Main window | No |
 | Copy text | `Ctrl+C` | Main window | No |
 | Save file | `Ctrl+S` | Main window | No |
@@ -88,6 +89,10 @@ mode, Delete, Copy text and Forward act on all selected messages.
   to" or "This message cannot be edited". Only your own messages can be
   edited.
 - **Open comments** works on a channel post that has comments.
+- **Start or end selection mode** starts selection mode with the focused
+  message selected; pressed again, it clears the selection and ends the mode.
+- **Delete** opens the delete question for the focused message, or for every
+  selected message in selection mode.
 - **Save file** works on a message with a photo, video, file or other media.
 - **Try sending again** works on a message that failed to send.
 - **Open selectable text** opens the message's text in a read-only window
@@ -172,21 +177,22 @@ This table lists the keys that work while a message has focus.
 | `Home`, `End` | Move to the oldest or newest message loaded so far. |
 | `Page Up`, `Page Down` | Move a screenful at a time. |
 | `Enter` | Open the message's media or poll, a channel post's comments, or the message it replies to. |
-| `Space` | Play or pause a voice message; on any other message, select it. In selection mode, `Space` always selects. |
+| `Space` | Play or pause a voice message. In selection mode, `Space` selects instead, on every message. |
+| `Ctrl+Space` | Start selection mode with the focused message selected, or end it. |
 | `Shift+Left`, `Shift+Right` | Make the voice message that is playing slower or faster. |
 | `Menu`, `Shift+F10` | Open all actions for the focused message, or for the selection. |
 | `Escape` | Cancel a reply or edit you are writing; otherwise, after a jump to a quoted message, go back to where you were; otherwise move to the message box, or close a chat that has no message box. |
 
 ### Selection mode
 
-Selection mode starts when you choose **Select** in a message's menu. Each
-message then has a check box.
+Selection mode starts when you press `Ctrl+Space` on a message or choose
+**Select** in its menu. Each message then has a check box.
 
 | Key | Action |
 | --- | --- |
 | `Space` | Select or deselect the focused message. |
 | `Menu`, `Shift+F10` | Open the menu of actions for all selected messages. |
-| `Escape` | Clear the selection and leave selection mode. |
+| `Escape`, `Ctrl+Space` | Clear the selection and leave selection mode. |
 
 The message history shortcuts **Delete**, **Copy text** and **Forward** act on
 all selected messages.
@@ -397,7 +403,7 @@ it; `Tab` does not move focus and no button takes `Enter`.
 
 1. Press `Ctrl+Tab` until Lingram says "Settings".
 2. Move to **Keyboard shortcuts** with `Down` and press `Enter`.
-3. Choose a category, for example "Message history, 10 shortcuts", and press
+3. Choose a category, for example "Message history, 11 shortcuts", and press
    `Enter`.
 4. Move to the command, for example "Reply: R", and press `Enter`. The
    window "New shortcut for Reply" opens and Lingram says what it is waiting

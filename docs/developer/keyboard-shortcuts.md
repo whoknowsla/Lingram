@@ -291,8 +291,9 @@ that lies.
   Control Shift M").
 - Menu accelerators come from the same keymap: `MessageAction::accelerator`
   and `ChatAction::accelerator` in `crates/tg-core/src/actions.rs` return the
-  accelerator text a menu shows. `Space` (Select) and `Enter` (open media or a
-  poll) are the row's own fixed keys.
+  accelerator text a menu shows. **Select** shows the selection-mode key
+  (`Command::SelectMessages`); `Enter` (open media or a poll) is the row's
+  own fixed key.
 
 Descriptions are rewritten when preferences change. `chat_view::describe_shortcuts`
 rewrites every description in the conversation that names a key (the history,
@@ -328,7 +329,7 @@ settings rows are rewritten by their own listener.
 6. Nothing is needed for the settings page: the command appears on its
    category's page automatically. The AT-SPI fixture asserts the category rows'
    names, including their shortcut counts ("General, 4 shortcuts",
-   "Message history, 10 shortcuts" in `scripts/check_atspi.py`), so a new
+   "Message history, 11 shortcuts" in `scripts/check_atspi.py`), so a new
    command in one of those categories means updating that expected name; run
    `scripts/check-atspi.sh` (see [the testing page](testing.md)).
 7. Add the key to the user guide's

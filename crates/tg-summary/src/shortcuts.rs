@@ -34,6 +34,7 @@ pub fn shortcut_command_label(command: Command) -> String {
         Command::Edit => t!("shortcuts-command-edit"),
         Command::Forward => t!("shortcuts-command-forward"),
         Command::OpenComments => t!("shortcuts-command-open-comments"),
+        Command::SelectMessages => t!("shortcuts-command-select-messages"),
         Command::Delete => t!("shortcuts-command-delete"),
         Command::CopyText => t!("shortcuts-command-copy-text"),
         Command::SaveFile => t!("shortcuts-command-save-file"),
@@ -415,6 +416,8 @@ pub fn history_key_description(keymap: &Keymap) -> String {
         key(Command::OpenComments)
             .map(|chord| t!("shortcuts-history-open-comments", chord = chord)),
         Some(t!("shortcuts-history-space")),
+        key(Command::SelectMessages)
+            .map(|chord| t!("shortcuts-history-select-messages", chord = chord)),
         key(Command::Delete).map(|chord| t!("shortcuts-history-delete", chord = chord)),
         key(Command::CopyText).map(|chord| t!("shortcuts-history-copy-text", chord = chord)),
         key(Command::SaveFile).map(|chord| t!("shortcuts-history-save-file", chord = chord)),
@@ -429,6 +432,16 @@ pub fn history_key_description(keymap: &Keymap) -> String {
     .flatten()
     .collect();
     t!("shortcuts-history-description", keys = clauses.join(", "))
+}
+
+/// What Space on a message that has nothing to play says outside selection
+/// mode: how to start selecting, with the key in force, or with the menu's
+/// Select when the user has taken the key away.
+pub fn selection_mode_hint(keymap: &Keymap) -> String {
+    match spoken(keymap, Command::SelectMessages) {
+        Some(chord) => t!("shortcuts-selection-hint-key", chord = chord),
+        None => t!("shortcuts-selection-hint"),
+    }
 }
 
 /// The Attach button's description.
@@ -611,7 +624,7 @@ mod tests {
         );
         assert_eq!(
             shortcut_category_row_label(&defaults, Category::History),
-            "Message history, 10 shortcuts"
+            "Message history, 11 shortcuts"
         );
     }
 
@@ -819,8 +832,9 @@ mod tests {
         assert_eq!(
             history_key_description(&defaults),
             "Up and Down move between messages, R replies, E edits, F forwards, C opens a \
-             channel post's comments, Space selects a message or plays and pauses a voice \
-             message, Shift with Left or Right changes the playback speed, Delete deletes, \
+             channel post's comments, Space plays and pauses a voice message, and selects a \
+             message in selection mode, Shift with Left or Right changes the playback speed, \
+             Control Space starts or ends selection mode, Delete deletes, \
              Control C copies, Control S saves media, Control R records a voice message, F5 \
              retries a failed send, Control Enter opens selectable message text, Enter opens \
              media, a poll, comments, or the quoted message, Control End jumps to the newest. \
@@ -893,7 +907,7 @@ mod tests {
             );
             assert_eq!(
                 shortcut_category_row_label(&changed, Category::History),
-                "Mesaj geçmişi, 10 kısayol, 1 tanesi değiştirildi"
+                "Mesaj geçmişi, 11 kısayol, 1 tanesi değiştirildi"
             );
         });
     }

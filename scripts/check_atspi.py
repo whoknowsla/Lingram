@@ -342,7 +342,7 @@ def assert_tree(root) -> None:
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
         "General, 4 shortcuts",
-        "Message history, 10 shortcuts",
+        "Message history, 11 shortcuts",
         "Reply: R",
         "Copy text: Control C",
         "Account. Your name, username, bio and phone number",

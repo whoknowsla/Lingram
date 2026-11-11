@@ -192,6 +192,17 @@ commands! {
         layer: Always,
         keys: ListKey,
     }
+    /// Starts selection mode with the focused message ticked, or ends it.
+    /// Space ticks messages only while the mode is on, so outside it Space
+    /// is free to play a voice message.
+    SelectMessages {
+        id: "select-messages",
+        category: History,
+        default: "<Control>space",
+        heard_in: [Main],
+        layer: Always,
+        keys: ListKey,
+    }
     Delete {
         id: "delete",
         category: History,

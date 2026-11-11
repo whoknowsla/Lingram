@@ -227,14 +227,15 @@ impl MessageAction {
     /// Shortcut shown next to the item, in GTK's accelerator syntax. It is
     /// read from the keymap the history listens with, so the menu teaches the
     /// keys the user actually has — a shortcut that drifts from its menu entry
-    /// teaches something untrue. Space and Enter are the row's own keys and
-    /// cannot be changed.
+    /// teaches something untrue. Enter is the row's own key and cannot be
+    /// changed; Select shows the key that starts selection mode, since Space
+    /// ticks a message only once the mode is on.
     pub fn accelerator(self, keymap: &Keymap) -> Option<String> {
         let command = match self {
-            MessageAction::Select => return Some("space".to_owned()),
             MessageAction::OpenMedia(_) | MessageAction::OpenPoll => {
                 return Some("Return".to_owned())
             }
+            MessageAction::Select => Command::SelectMessages,
             MessageAction::Reply => Command::Reply,
             MessageAction::Edit => Command::Edit,
             MessageAction::Delete => Command::Delete,
@@ -676,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             MessageAction::Select.accelerator(&defaults).as_deref(),
-            Some("space")
+            Some("<Control>space")
         );
         assert_eq!(MessageAction::Pin.accelerator(&defaults), None);
 

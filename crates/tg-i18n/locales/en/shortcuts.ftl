@@ -34,6 +34,7 @@ shortcuts-command-reply = Reply
 shortcuts-command-edit = Edit
 shortcuts-command-forward = Forward
 shortcuts-command-open-comments = Open comments
+shortcuts-command-select-messages = Start or end selection mode
 shortcuts-command-delete = Delete
 shortcuts-command-copy-text = Copy text
 shortcuts-command-save-file = Save file
@@ -185,6 +186,10 @@ shortcuts-reset-all-nothing = Every shortcut is already at its default
 
 # A button's description: the key that does what the button does.
 shortcuts-hint = Shortcut: { $chord }
+# Said when Space is pressed on a message with nothing to play while
+# selection mode is off.
+shortcuts-selection-hint-key = { $chord } starts selection mode, then Space selects messages
+shortcuts-selection-hint = Choose Select in the message menu to start selection mode, then Space selects messages
 # The message history's description is these clauses, joined by commas
 # (shortcuts-history-description). Each $chord does what follows it.
 shortcuts-history-move = Up and Down move between messages
@@ -192,7 +197,8 @@ shortcuts-history-reply = { $chord } replies
 shortcuts-history-edit = { $chord } edits
 shortcuts-history-forward = { $chord } forwards
 shortcuts-history-open-comments = { $chord } opens a channel post's comments
-shortcuts-history-space = Space selects a message or plays and pauses a voice message, Shift with Left or Right changes the playback speed
+shortcuts-history-space = Space plays and pauses a voice message, and selects a message in selection mode, Shift with Left or Right changes the playback speed
+shortcuts-history-select-messages = { $chord } starts or ends selection mode
 shortcuts-history-delete = { $chord } deletes
 shortcuts-history-copy-text = { $chord } copies
 shortcuts-history-save-file = { $chord } saves media

@@ -231,7 +231,8 @@ Every voice message starts at the speed set in Settings > Accessibility and
 behaviour > **Voice message speed**. `Shift+Left` and `Shift+Right` change the
 speed of the message playing without changing that setting.
 
-In selection mode, `Space` selects the message instead of playing it. To
+In selection mode, `Space` selects the message instead of playing it, and
+`Ctrl+Space` ends selection mode. To
 play it then, leave selection mode with `Escape` or press `Enter` to open it
 in the audio player.
 

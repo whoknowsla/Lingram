@@ -5929,17 +5929,27 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                     // left to the list.
                     clear_reaction_list(&inner);
                 }
-                Key::space | Key::KP_Space => {
+                // Space held with Control or Alt may be a shortcut (Control
+                // Space starts selection mode); it is read from the keymap
+                // below.
+                Key::space | Key::KP_Space if !control_or_alt => {
                     let Some(message) = message else {
                         return glib::Propagation::Proceed;
                     };
                     // Selection mode keeps its promise: once check boxes are
-                    // on screen, Space ticks them and nothing else.
-                    match voice_message(Some(&message)) {
-                        Some(voice) if !inner.selection.borrow().is_active() => {
-                            toggle_voice_playback(&inner, voice)
-                        }
-                        _ => toggle_selection(&inner, message.id),
+                    // on screen, Space ticks them and nothing else. Outside
+                    // it Space plays, and never starts selecting by itself:
+                    // that is the selection key's, so Space on a voice
+                    // message cannot mean two things.
+                    if inner.selection.borrow().is_active() {
+                        toggle_selection(&inner, message.id);
+                    } else if let Some(voice) = voice_message(Some(&message)) {
+                        toggle_voice_playback(&inner, voice);
+                    } else {
+                        inner.announcer.announce(
+                            Class::Info,
+                            &tg_summary::selection_mode_hint(&inner.prefs.keymap()),
+                        );
                     }
                     return glib::Propagation::Stop;
                 }
@@ -5981,6 +5991,18 @@ fn history_command(inner: &Rc<Inner>, command: Command, message: Option<Message>
                 return false;
             };
             present_message_text(inner, &message);
+            true
+        }
+        Command::SelectMessages => {
+            if inner.selection.borrow().is_active() {
+                leave_selection(inner);
+            } else if let Some(message) = message {
+                // Entered with the message the user is on ticked, as the
+                // menu's Select does: that is the one they meant.
+                toggle_selection(inner, message.id);
+            } else {
+                return false;
+            }
             true
         }
         Command::Delete => {
