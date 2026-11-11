@@ -835,7 +835,55 @@ impl ProxyKind {
     }
 }
 
+/// What removing every proxy came to. TDLib has no request for it, so it is
+/// one `removeProxy` per proxy the server listed just before, each of which
+/// can fail on its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyRemoval {
+    pub removed: usize,
+    /// Each proxy that is still there, as "server:port", with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
+impl ProxyRemoval {
+    /// Whether anything was left behind, which is said `Urgent`.
+    pub fn is_partial(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// The one sentence the removal is reported in: how many went, and each
+    /// that did not with its reason. Never "all removed" while one is left.
+    pub fn sentence(&self) -> String {
+        let total = self.removed + self.failed.len();
+        if total == 0 {
+            return t!("core-proxies-none-to-remove");
+        }
+        if self.failed.is_empty() {
+            return t!("core-proxies-all-removed", count = total);
+        }
+        let mut parts = vec![t!(
+            "core-proxies-partly-removed",
+            removed = self.removed,
+            total = total
+        )];
+        parts.extend(self.failed.iter().map(|(proxy, error)| {
+            t!(
+                "core-proxy-not-removed",
+                proxy = proxy.as_str(),
+                error = error.as_str()
+            )
+        }));
+        parts.join(". ")
+    }
+}
+
 impl ProxyEntry {
+    /// The proxy's address, as a removal outcome names it. The port is an
+    /// address, not a quantity, so its digits are never grouped.
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.server, self.port)
+    }
+
     pub fn parse(v: &Value) -> ProxyEntry {
         ProxyEntry {
             id: v["id"].as_i64().unwrap_or(0),
@@ -1282,6 +1330,38 @@ mod tests {
         assert_eq!(written["sound_id"], serde_json::json!(12345));
         assert_eq!(written["story_sound_id"], serde_json::json!(999));
         assert!(settings.is_muted());
+    }
+
+    /// Removing every proxy is said as it went: all, none to remove, or how
+    /// many of how many, naming each that stayed and why.
+    #[test]
+    fn a_proxy_removal_says_what_is_left() {
+        assert_eq!(
+            ProxyRemoval::default().sentence(),
+            "There were no proxies to remove"
+        );
+        let all = ProxyRemoval {
+            removed: 3,
+            failed: Vec::new(),
+        };
+        assert!(!all.is_partial());
+        assert_eq!(
+            all.sentence(),
+            "All 3 proxies were removed. Lingram connects directly"
+        );
+        let partly = ProxyRemoval {
+            removed: 1,
+            failed: vec![(
+                "proxy.example:1080".into(),
+                "Unknown proxy identifier".into(),
+            )],
+        };
+        assert!(partly.is_partial());
+        assert_eq!(
+            partly.sentence(),
+            "1 of 2 proxies were removed. proxy.example:1080 was not removed: \
+             Unknown proxy identifier"
+        );
     }
 
     #[test]

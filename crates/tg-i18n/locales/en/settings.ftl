@@ -317,6 +317,11 @@ settings-devices-remove-proxy-body = Its address, port and sign-in details are d
 settings-devices-direct = Connect directly
 settings-devices-direct-subtitle = Stop using any proxy
 settings-devices-direct-button = Use no proxy
+settings-devices-remove-all-proxies = Remove all proxies
+settings-devices-remove-all-proxies-subtitle = Removes every saved proxy, and Lingram connects directly
+settings-devices-remove-all-proxies-button = Remove all…
+settings-devices-remove-all-proxies-heading = Remove all proxies?
+settings-devices-remove-all-proxies-body = Every saved proxy is removed, with its address and sign-in details, and Lingram connects to Telegram directly. This cannot be undone.
 settings-devices-connecting-directly = Connecting directly
 
 ## Adding a proxy.

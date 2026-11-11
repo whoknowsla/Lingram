@@ -226,6 +226,11 @@ Logged-in devices, connected websites and proxies.
   (SOCKS5, HTTP or MTProto), **Username, optional**, **Password, optional**
   and **MTProto secret**, and the button **Add and use**. **Connect directly**
   with its button **Use no proxy** stops using any proxy.
+- **Remove all proxies**, with its button **Remove all…**, available while
+  there is a proxy to remove. It asks "Remove all proxies?" first, with
+  **Cancel** as the default. Lingram then removes each proxy and says how it
+  went: that all of them were removed and it connects directly, or how many
+  of them were removed and, for each one that was not, its address and why.
 
 ## Appearance
 

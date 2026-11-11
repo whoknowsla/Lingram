@@ -191,6 +191,13 @@ core-password-on-no-email = Açık, kurtarma e-postası yok
 
 core-proxy-summary = { $server }:{ $port }, { $kind }
 core-proxy-summary-in-use = { $server }:{ $port }, { $kind }, kullanımda
+core-proxies-none-to-remove = Kaldırılacak proxy yoktu
+core-proxies-all-removed = { $count ->
+    [one] Proxy kaldırıldı. Lingram doğrudan bağlanıyor
+   *[other] { $count } proxy'nin tümü kaldırıldı. Lingram doğrudan bağlanıyor
+}
+core-proxies-partly-removed = { $total } proxy'den { $removed } tanesi kaldırıldı
+core-proxy-not-removed = { $proxy } kaldırılamadı: { $error }
 core-proxy-kind-unknown = bilinmeyen tür
 
 core-network-wifi = Wi-Fi

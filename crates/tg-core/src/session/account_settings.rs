@@ -210,6 +210,22 @@ impl Session {
             .map(drop)
     }
 
+    /// Removes every proxy. TDLib has no request for that, so the list is
+    /// read again — not taken from what the page showed, which another
+    /// device or an earlier press may have changed — and each proxy is
+    /// removed in turn, every outcome kept. Removing the one in use makes
+    /// TDLib connect directly (`ConnectionCreator::remove_proxy`).
+    pub async fn remove_all_proxies(&self) -> TdResult<crate::account::ProxyRemoval> {
+        let mut removal = crate::account::ProxyRemoval::default();
+        for proxy in self.proxies().await? {
+            match self.remove_proxy(proxy.id).await {
+                Ok(()) => removal.removed += 1,
+                Err(error) => removal.failed.push((proxy.address(), error.to_string())),
+            }
+        }
+        Ok(removal)
+    }
+
     // -- Chat folders ----------------------------------------------------
 
     /// The account's folders, as TDLib last reported them.

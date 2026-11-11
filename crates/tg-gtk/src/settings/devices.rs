@@ -196,6 +196,63 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         &t!("settings-devices-direct-button"),
     );
     row.add_row(&direct_row);
+    // Every proxy at once. Their addresses and sign-in details go with them
+    // and nothing here brings them back, so it is asked first, as removing
+    // one is. Offered only while there is a proxy to remove.
+    let (remove_all_row, remove_all) = super::destructive_button_row(
+        &t!("settings-devices-remove-all-proxies"),
+        &t!("settings-devices-remove-all-proxies-subtitle"),
+        &t!("settings-devices-remove-all-proxies-button"),
+    );
+    remove_all.set_sensitive(false);
+    row.add_row(&remove_all_row);
+    remove_all.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        #[strong]
+        category,
+        #[weak]
+        proxy_header,
+        move |_| {
+            let ctx = Rc::clone(&ctx);
+            let category = category.clone();
+            let landing: gtk::Widget = proxy_header.clone().upcast();
+            glib::spawn_future_local(async move {
+                if !super::confirm(
+                    &ctx,
+                    &t!("settings-devices-remove-all-proxies-heading"),
+                    &t!("settings-devices-remove-all-proxies-body"),
+                    &t!("settings-devices-remove-all-proxies-button"),
+                )
+                .await
+                {
+                    return;
+                }
+                match ctx.session.remove_all_proxies().await {
+                    Ok(removal) => {
+                        // The rows it removed are about to go; the header
+                        // stays.
+                        landing.grab_focus();
+                        let class = if removal.is_partial() {
+                            Class::Urgent
+                        } else {
+                            Class::Info
+                        };
+                        ctx.announcer.announce(class, &removal.sentence());
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "removing every proxy failed");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("common-error-detail", error = error.to_string()),
+                        );
+                    }
+                }
+                // Whatever it came to, the list shows what the server holds.
+                super::reload_category(&category);
+            });
+        }
+    ));
     let proxy_rows = Rc::new(DynamicRows::default());
     direct.connect_clicked(clone!(
         #[strong]
@@ -233,6 +290,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                 disconnect_all.clone(),
                 ttl_queue.clone(),
             );
+            let remove_all = remove_all.clone();
             let (ttl_row, ttl, ttl_options, ttl_edits) = (
                 ttl_row.clone(),
                 ttl.clone(),
@@ -368,6 +426,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                     return;
                 };
                 proxy_rows.clear(&row);
+                // Nothing to remove, nothing for the question to be about.
+                remove_all.set_sensitive(proxies.as_ref().is_ok_and(|list| !list.is_empty()));
                 match proxies {
                     Ok(proxies) if proxies.is_empty() => {
                         proxy_header.set_subtitle(&t!("settings-devices-no-proxies"));

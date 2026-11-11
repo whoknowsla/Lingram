@@ -279,6 +279,11 @@ settings-devices-remove-proxy-body = Adresi, portu ve giriş bilgileri silinir v
 settings-devices-direct = Doğrudan bağlan
 settings-devices-direct-subtitle = Hiçbir proxy kullanma
 settings-devices-direct-button = Proxy kullanma
+settings-devices-remove-all-proxies = Tüm proxy'leri kaldır
+settings-devices-remove-all-proxies-subtitle = Kayıtlı her proxy'yi kaldırır ve Lingram doğrudan bağlanır
+settings-devices-remove-all-proxies-button = Tümünü kaldır…
+settings-devices-remove-all-proxies-heading = Tüm proxy'ler kaldırılsın mı?
+settings-devices-remove-all-proxies-body = Kayıtlı her proxy, adresi ve oturum açma bilgileriyle birlikte kaldırılır ve Lingram Telegram'a doğrudan bağlanır. Bu geri alınamaz.
 settings-devices-connecting-directly = Doğrudan bağlanılıyor
 
 ## Proxy eklemek.
