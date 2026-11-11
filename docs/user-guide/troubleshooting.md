@@ -165,6 +165,11 @@ Calls need the NTgCalls library, which is installed separately.
 3. Open Settings > Calls. **Call media engine** now shows the library's
    version.
 
+If the message says the library is the wrong version, for example "this
+NTgCalls is version 2.2.5, and Lingram needs version 3", Lingram found an
+older or newer copy first. Run the setup script again, remove the other copy,
+or set `LINGRAM_NTGCALLS_LIB` to the version 3 library.
+
 If calls start but fail, Lingram says why, for example "The call connection
 failed" or "Call media could not start" with the engine's reason. Check your
 network, and that your microphone works in Settings > Audio.

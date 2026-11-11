@@ -34,6 +34,7 @@ use crate::announcer::{Announcer, Class};
 use crate::busy::BusyBroadcast;
 use crate::call_native::{
     next_devices, Control, DeviceKind, GroupEngine, MediaDevice, NativeEvent, NativeLibrary,
+    Unresponsive,
 };
 use crate::prefs::Prefs;
 
@@ -493,7 +494,13 @@ impl Coordinator {
         let inventory = native.devices();
         let applied_microphone = inventory.resolve(DeviceKind::Microphone, &microphone);
         let applied_speaker = inventory.resolve(DeviceKind::Speaker, &speaker);
-        let engine = match native.start_group(chat_id, &microphone, &speaker, true) {
+        let engine = match native.start_group(
+            chat_id,
+            &microphone,
+            &speaker,
+            true,
+            self.unresponsive_notice(),
+        ) {
             Ok(engine) => engine,
             Err(error) => {
                 self.report(&t!("group-call-start-failed", error = error.to_string()));
@@ -729,6 +736,9 @@ impl Coordinator {
                     self.refresh_controls();
                     self.announce(&tg_summary::screen_share_announcement(true), Class::Urgent);
                 }
+                NativeEvent::PresentationStopped { cause } => {
+                    tracing::debug!(?cause, "the engine confirmed a screen share is down");
+                }
                 NativeEvent::Error(error) => {
                     self.fail(&t!("group-call-media-failed", error = error.to_string()));
                 }
@@ -805,11 +815,19 @@ impl Coordinator {
         let Some((chat_id, muted, microphone, speaker, was_sharing, old_engine)) = details else {
             return;
         };
-        drop(old_engine);
+        // An engine that would not stop may still be sending the screen, and
+        // has already said so through its own notice.
+        let old_engine_stopped = old_engine.is_none_or(GroupEngine::shut_down);
         let inventory = native.devices();
         let applied_microphone = inventory.resolve(DeviceKind::Microphone, &microphone);
         let applied_speaker = inventory.resolve(DeviceKind::Speaker, &speaker);
-        let engine = match native.start_group(chat_id, &microphone, &speaker, muted) {
+        let engine = match native.start_group(
+            chat_id,
+            &microphone,
+            &speaker,
+            muted,
+            self.unresponsive_notice(),
+        ) {
             Ok(engine) => engine,
             Err(error) => {
                 self.fail(&t!("group-call-start-failed", error = error.to_string()));
@@ -830,7 +848,7 @@ impl Coordinator {
             active.applied_speaker = applied_speaker;
             active.engine = Some(engine);
         }
-        if was_sharing {
+        if was_sharing && old_engine_stopped {
             self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
         }
         self.announce(&t!("group-call-rejoining"), Class::Urgent);
@@ -1222,17 +1240,23 @@ impl Coordinator {
             .borrow()
             .as_ref()
             .is_some_and(|active| active.sharing);
-        // Dropping the engine stops the media thread and the native instance,
+        // Stopping the engine stops the media thread and the native instance,
         // and with it the screen capturer. Out of the cell first, as in
-        // `shutdown`: that teardown joins the media thread, and the cell is
-        // not held borrowed across it.
-        let active = self.inner.active.borrow_mut().take();
+        // `shutdown`: that teardown waits for the media thread, and the cell
+        // is not held borrowed across it.
+        let mut active = self.inner.active.borrow_mut().take();
+        let engine_stopped = active
+            .as_mut()
+            .and_then(|active| active.engine.take())
+            .is_none_or(GroupEngine::shut_down);
         drop(active);
         self.forget_mute_states();
         self.notify_busy();
         // A call that ends while the screen is out takes the share with it.
-        // The user has no other way to learn their screen is private again.
-        if was_sharing {
+        // The user has no other way to learn their screen is private again —
+        // unless the engine would not stop, which it has said itself, and
+        // then the screen may not be private at all.
+        if was_sharing && engine_stopped {
             self.announce(&tg_summary::screen_share_announcement(false), Class::Urgent);
         }
         self.announce(
@@ -1265,6 +1289,15 @@ impl Coordinator {
 
     fn announce(&self, message: &str, class: Class) {
         self.inner.announcer.announce(class, message);
+    }
+
+    /// How an engine that will not stop tells the user so (invariant 156).
+    /// Urgent: whatever it was sending may still be going out.
+    fn unresponsive_notice(&self) -> Unresponsive {
+        let announcer = self.inner.announcer.clone();
+        Box::new(move || {
+            announcer.announce(Class::Urgent, &t!("call-native-unresponsive"));
+        })
     }
 
     // ------------------------------------------------------------------

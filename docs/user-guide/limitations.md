@@ -122,7 +122,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
   available under Wayland.
 - The call library is installed separately, and the provided setup script
   installs a build for Linux on x86_64 computers only. After installing it,
-  Lingram has to be restarted.
+  Lingram has to be restarted. Only version 3 of the call library works.
+- If the call library stops responding when a call ends, Lingram cannot stop
+  it: it is left running in the background until you quit Lingram, and
+  Lingram says so.
 
 ## Settings and security
 

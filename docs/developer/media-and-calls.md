@@ -58,8 +58,8 @@ system default".
 
 Older settings files stored NTgCalls' opaque JSON descriptor instead; the
 deserialiser extracts the identifier from it (`{"id": …}`, or the two-item
-array NTgCalls 2.2.5 uses for Linux cameras), so upgrading does not reset a
-user's devices (`id_from_legacy_metadata`).
+array NTgCalls was seen to use for Linux cameras), so upgrading does not reset
+a user's devices (`id_from_legacy_metadata`).
 
 ### Unplugged devices
 
@@ -237,6 +237,26 @@ reads every packet after the last sequence it handled with
 `Store::call_signals_after`, rather than one packet per event
 (`crates/tg-gtk/src/calls.rs`).
 
+### Connecting the call
+
+`connect` in `crates/tg-gtk/src/call_native.rs` hands `ntg_connect_p2p` what
+`callStateReady` carries:
+
+- The servers. A field a server does not have (a WebRTC server's peer tag, a
+  reflector's user name and password) is passed as null, because NTgCalls
+  treats any server with a peer tag, even an empty one, as a Telegram
+  reflector.
+- The library versions both sides support. NTgCalls 3.0.6 offers 8.0.0,
+  9.0.0, 12.0.0 and 13.0.0 and picks the highest the other side shares, so a
+  call with a current client runs the newer signalling.
+- `custom_parameters`, the server's JSON tuning for this call (which
+  reflectors to use, whether to skip the first ping). It is passed only when
+  it is a JSON object, and nothing is passed otherwise
+  (`engine_custom_parameters`): NTgCalls parses it with no fallback and
+  later looks keys up on its own network threads, where a value that is not
+  an object throws with nothing to catch it. Without it the engine uses its
+  defaults. The text is never logged.
+
 ### Loading NTgCalls
 
 `library_candidates` in `crates/tg-gtk/src/call_native.rs` tries, in order:
@@ -255,20 +275,54 @@ setup script and the variable (`call-native-library-missing` in
 `crates/tg-i18n/locales/en/calls.ftl`). Settings > Calls shows the loaded
 engine's version (`settings-calls-engine`) when the library reports one.
 
+The binding is written against the C header of NTgCalls 3.0.6, the version
+`scripts/setup-ntgcalls.sh` installs. NTgCalls 2 exports many of the same
+function names with other signatures, so a library that lacks
+`ntg_instance_create` but has the old `ntg_init` is refused as version 2
+(`call-native-library-version-2`) rather than half-resolved, and one whose
+`ntg_get_version` reports another major version is refused as well
+(`call-native-library-version`). Either reason reaches the user inside
+`call-native-library-missing`. Every struct that crosses the boundary is
+pinned field by field against that header
+(`ntgcalls_ffi_layouts_match_the_pinned_c_header`), and so is every enum
+value the binding sends or matches
+(`ntgcalls_enum_values_match_the_pinned_c_header`).
+
+Everything the library hands over is `malloc`ed, and is released only with
+the library's own typed frees: `ntg_string_free` for the join and
+presentation payloads, `ntg_media_devices_free` for the device lists and
+`ntg_protocol_free` for the protocol. `ntg_get_version` and `ntg_last_error`
+return text the library keeps, which is copied and never freed.
+
 Symbols the binding can do without are resolved with `optional_symbol`:
-`ntg_get_state`, `ntg_get_version`, `ntg_init_presentation` and
-`ntg_stop_presentation`. An older library without them still makes calls; it
-only loses the feature (state read-back, version display, screen sharing).
+`ntg_get_state`, `ntg_get_version`, `ntg_on_stream_end_callback`,
+`ntg_init_presentation` and `ntg_stop_presentation`. A library without them
+still makes calls; it only loses the feature (state read-back, version
+display, word of a screen capture that ended, screen sharing).
 
 ### The engine worker and its callbacks
 
-Each engine runs every native command on a dedicated worker thread. NTgCalls
-calls back from its own threads; each callback copies its payload, sends it
-over a channel and never touches GTK, and its body runs inside
+Each engine runs every native command on a dedicated worker thread.
+NTgCalls 3's functions block until their work is done and answer with an
+`ntg_result`; `check` turns a failure into the engine's own words, read from
+`ntg_last_error` on the same thread straight after the call. Every callback
+is registered before the call is created, because the instance reads them
+without a lock from its own threads.
+
+NTgCalls calls back from its own threads; each callback copies its payload,
+sends it over a channel and never touches GTK, and its body runs inside
 `ffi::guard`, so a panic is logged and the event dropped instead of
 unwinding into C (`crates/tg-gtk/src/ffi.rs`). The call coordinator drains
-the channel from a GTK timer (`poll_native`). Dropping an engine sends it
-`Stop` and joins the worker.
+the channel from a GTK timer (`poll_native`). A connection-state change
+names its connection, and only the call's own
+(`NTG_CONNECTION_KIND_NORMAL`) becomes `NativeEvent::Connection`: a screen
+share's second connection closing is what stopping the share does, not the
+call ending. Failing and timing out both end a call.
+
+Dropping an engine sends it `Stop` and waits for the worker, for at most
+`WORKER_EXIT_TIMEOUT` (5 s). A worker that does not finish in that time is
+left running, and the user is told urgently that the call engine stopped
+responding (`call-native-unresponsive`; invariant 156).
 
 ### Which device goes in which audio slot
 
@@ -399,13 +453,16 @@ same decision again rather than relying on the button being hidden
 
 ### How the screen is captured
 
-The capture is NTgCalls' shell source (`NTG_SHELL`): a command whose standard
-output is raw YUV 4:2:0 frames, here
+The capture is NTgCalls' shell source (`NTG_MEDIA_SOURCE_SHELL`): a command
+whose standard output is raw YUV 4:2:0 frames, here
 `ffmpeg -v error -f x11grab -framerate 30 -i '<DISPLAY>' -an -f rawvideo -pix_fmt yuv420p -vf scale=1280:720,fps=30 pipe:1`
 (`screen_capture_command`), with `DISPLAY` single-quoted because the string
-reaches `/bin/sh -c`. The desktop source (`NTG_DESKTOP`) is not an option:
-the pinned NTgCalls build refuses it on Linux with
-`-204: Unsupported platform for desktop capture` and enumerates no screens.
+reaches `/bin/sh -c`. The desktop source (`NTG_MEDIA_SOURCE_DESKTOP`) is not
+an option: on an X11 session the pinned NTgCalls build refuses it with
+`-404: Unsupported platform for desktop capture` and enumerates no screens,
+because libwebrtc creates its desktop capturer only for a Wayland session
+with PipeWire.
+
 The shell source is the engine's primary video path, the one tgcalls builds
 its own video sources on.
 

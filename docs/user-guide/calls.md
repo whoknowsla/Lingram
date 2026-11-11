@@ -346,6 +346,16 @@ name followed by "not connected", and Lingram uses the system default
 meanwhile. When you plug it back in, Lingram uses it again. Your choice is
 never silently replaced by **System default**.
 
+## If the call engine stops responding
+
+When a call or video chat ends, Lingram waits up to five seconds for the call
+library to stop. If it does not, Lingram leaves it running in the background,
+so that Lingram itself keeps responding, and says urgently "The call engine
+stopped responding and is still running. Your microphone, or a screen you
+were sharing, may still be in use until you quit Lingram". In that case
+Lingram does not say that screen sharing stopped, because it cannot be sure.
+Quit Lingram to be certain that the microphone and the screen are released.
+
 ## When calls are unavailable
 
 Calls need the NTgCalls call library, which is installed separately (see

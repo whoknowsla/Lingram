@@ -15,9 +15,10 @@ when one is published.
 - Lingram runs on Linux only.
 - Release archives are built for 64-bit Intel and AMD processors (x86_64).
 - Voice and video calls need x86_64 as well, because the call media library
-  Lingram is set up to use, NTgCalls version 2.2.5, is a ready-made build for
+  Lingram is set up to use, NTgCalls version 3.0.6, is a ready-made build for
   that processor. On another processor Lingram itself can be built and run,
-  but calls work only if you build NTgCalls for that machine yourself.
+  but calls work only if you build NTgCalls version 3 for that machine
+  yourself.
 
 ### Libraries
 
@@ -142,8 +143,10 @@ is described in [First launch and signing in](getting-started.md).
 
 ### Adding call support to a release copy
 
-Lingram is set up for NTgCalls version 2.2.5 for Linux x86_64, which comes
-from the NTgCalls project's releases on GitHub. Lingram finds
+Lingram is set up for NTgCalls version 3.0.6 for Linux x86_64, which comes
+from the NTgCalls project's releases on GitHub. Lingram works only with
+NTgCalls version 3: a library of an older or newer version is not used, and
+calls are unavailable until the right one is installed. Lingram finds
 `libntgcalls.so` in any of these places, checked in this order:
 
 1. the file named by the environment variable `LINGRAM_NTGCALLS_LIB`;
@@ -155,9 +158,9 @@ from the NTgCalls project's releases on GitHub. Lingram finds
 To put it beside the program:
 
 1. Download
-   `https://github.com/pytgcalls/ntgcalls/releases/download/v2.2.5/ntgcalls.linux-x86_64-shared_libs.zip`.
+   `https://github.com/pytgcalls/ntgcalls/releases/download/v3.0.6/ntgcalls.linux-x86_64-shared_libs.zip`.
 2. Check the download. Its SHA-256 checksum must be
-   `35ab2eff25e6d64e79b3fc537bca970ad4d9a63f4d7ab893fb0bba7f3c1e3987`:
+   `b98b24d883f629d3285bfa9d46e5728759e5c346b05c904de06b2ffc9f3602b8`:
 
    ```sh
    sha256sum ntgcalls.linux-x86_64-shared_libs.zip

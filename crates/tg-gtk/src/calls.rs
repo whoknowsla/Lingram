@@ -779,7 +779,17 @@ impl Coordinator {
         // later hardware change knows what the call is already on and leaves
         // it alone.
         let inventory = native.devices();
-        match native.start(call, &active.microphone, &active.speaker, &active.camera) {
+        let announcer = self.inner.announcer.clone();
+        let unresponsive: crate::call_native::Unresponsive = Box::new(move || {
+            announcer.announce(Class::Urgent, &t!("call-native-unresponsive"));
+        });
+        match native.start(
+            call,
+            &active.microphone,
+            &active.speaker,
+            &active.camera,
+            unresponsive,
+        ) {
             Ok(engine) => {
                 // A microphone muted before the media engine existed was only
                 // a recorded intention; this is where it becomes true of the
@@ -956,7 +966,9 @@ impl Coordinator {
                 // presentation; a one-to-one call produces neither.
                 NativeEvent::JoinPayload { .. }
                 | NativeEvent::PresentationPayload { .. }
-                | NativeEvent::PresentationStarted => {}
+                | NativeEvent::PresentationStarted
+                | NativeEvent::PresentationStopped { .. } => {}
+
                 NativeEvent::Error(error) => {
                     self.discard(true);
                     self.fail(&t!("calls-media-failed", error = error.to_string()));
