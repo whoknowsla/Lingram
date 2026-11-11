@@ -437,9 +437,12 @@ chats-permission-send-video-messages = Send Video Messages
 chats-permission-send-polls = Send Polls
 chats-permission-embed-links = Embed Links
 chats-permission-send-reactions = Send Reactions
+# A member may change the tag shown beside their own messages.
+chats-permission-edit-tag = Change Their Own Tag
 chats-permission-add-users = Add Users
 chats-permission-pin-messages = Pin Messages
 chats-permission-change-info = Change Chat Info
+chats-permission-create-topics = Create Topics
 # A public link's name (t.me/name), checked before Telegram is asked.
 chats-username-empty = Enter a link.
 chats-username-too-short = Links must have at least 5 characters.

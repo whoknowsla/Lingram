@@ -3127,9 +3127,11 @@ pub fn permission_label(flag: PermissionFlag) -> String {
         PermissionFlag::SendPolls => t!("chats-permission-send-polls"),
         PermissionFlag::AddLinkPreviews => t!("chats-permission-embed-links"),
         PermissionFlag::ReactToMessages => t!("chats-permission-send-reactions"),
+        PermissionFlag::EditTag => t!("chats-permission-edit-tag"),
         PermissionFlag::InviteUsers => t!("chats-permission-add-users"),
         PermissionFlag::PinMessages => t!("chats-permission-pin-messages"),
         PermissionFlag::ChangeInfo => t!("chats-permission-change-info"),
+        PermissionFlag::CreateTopics => t!("chats-permission-create-topics"),
     }
 }
 

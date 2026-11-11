@@ -422,8 +422,10 @@ creating one if there is none, and says **Invite link copied**.
 The permissions row, "Permissions:" followed by how many are allowed, opens
 the **Member permissions** page: one switch for each thing everyone in the
 group may do, such as **Send Messages**, **Send Photos**, **Send Polls**,
-**Add Users** or **Pin Messages**. `Space` allows or forbids one. **Back** or
-`Escape` returns.
+**Change Their Own Tag** (the title shown beside a member's messages),
+**Add Users** or **Pin Messages**, and, in a group with topics,
+**Create Topics**. `Space` allows or forbids one. **Back** or `Escape`
+returns.
 
 **Slow mode** sets how long a member must wait between messages: **Off**, 10
 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes or 1 hour.

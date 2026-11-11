@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use tg_core::chat_admin::{
-    self, ChatEditChange, ChatEditDraft, ChatEditState, UsernameAvailability, PERMISSION_FLAGS,
+    self, ChatEditChange, ChatEditDraft, ChatEditState, UsernameAvailability,
 };
 use tg_core::types::ChatId;
 use tg_core::Session;
@@ -357,7 +357,7 @@ fn build(
 
     if sections.permissions {
         let button = gtk::Button::new();
-        set_permissions_label(&button, &state.permissions);
+        set_permissions_label(&button, &state.permissions, state.is_forum);
         button.connect_clicked({
             let editor = Rc::clone(&editor);
             move |_| {
@@ -747,7 +747,10 @@ fn type_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
 
 /// The default member permissions, as one list of check boxes.
 fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::NavigationPage {
-    let permissions = editor.state.borrow().permissions;
+    let (permissions, is_forum) = {
+        let state = editor.state.borrow();
+        (state.permissions, state.is_forum)
+    };
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["card-list"])
@@ -758,7 +761,7 @@ fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::Navigatio
     ]);
     focus::ignore_horizontal_arrows(&list);
 
-    for flag in PERMISSION_FLAGS {
+    for flag in chat_admin::permission_flags(is_forum) {
         // The check button is the row's whole content, so the row is one
         // accessible node and Space toggles it natively.
         let check = gtk::CheckButton::builder()
@@ -773,7 +776,7 @@ fn permissions_page(editor: &Rc<Editor>, opener: &gtk::Button) -> adw::Navigatio
                 flag.set(&mut draft.permissions, button.is_active());
                 let permissions = draft.permissions;
                 drop(draft);
-                set_permissions_label(&opener, &permissions);
+                set_permissions_label(&opener, &permissions, is_forum);
             }
         });
         list.append(
@@ -1309,10 +1312,14 @@ fn set_chat_type_label(button: &gtk::Button, is_channel: bool, is_public: bool) 
     ]);
 }
 
-fn set_permissions_label(button: &gtk::Button, permissions: &tg_core::types::ChatPermissions) {
+fn set_permissions_label(
+    button: &gtk::Button,
+    permissions: &tg_core::types::ChatPermissions,
+    is_forum: bool,
+) {
     let label = tg_summary::permissions_row_label(
-        chat_admin::granted_permission_count(permissions),
-        PERMISSION_FLAGS.len(),
+        chat_admin::granted_permission_count(permissions, is_forum),
+        chat_admin::permission_flags(is_forum).len(),
     );
     button.set_label(&label);
     button.update_property(&[
