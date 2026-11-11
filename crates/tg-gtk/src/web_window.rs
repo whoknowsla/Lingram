@@ -60,6 +60,11 @@ struct Inner {
     on_closed: RefCell<Vec<Box<dyn FnOnce()>>>,
     first_load_done: Cell<bool>,
     closing: Cell<bool>,
+    /// The window's own hold on itself while it is open. Its handlers hold
+    /// it weakly, so without this a caller that opened a window and let go
+    /// of the handle — an article — would leave a window whose page could
+    /// neither load nor be closed with the keyboard. Released when it closes.
+    keep_alive: RefCell<Option<Rc<Inner>>>,
 }
 
 impl WebWindow {
@@ -176,7 +181,9 @@ impl WebWindow {
             on_closed: RefCell::new(Vec::new()),
             first_load_done: Cell::new(false),
             closing: Cell::new(false),
+            keep_alive: RefCell::new(None),
         });
+        *inner.keep_alive.borrow_mut() = Some(Rc::clone(&inner));
 
         let weak = Rc::downgrade(&inner);
         back.connect_clicked({
@@ -542,6 +549,9 @@ impl Inner {
         for handler in handlers {
             handler();
         }
+        // Last: the handlers above may still reach the window.
+        let keep_alive = self.keep_alive.borrow_mut().take();
+        drop(keep_alive);
     }
 }
 
