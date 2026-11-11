@@ -62,7 +62,8 @@ are per surface:
   `nav.saved-messages`, `nav.new-group`, `nav.new-channel`), inserted on the
   surface's root and used by the navigation menu;
 - `Escape`;
-- the tab keys (by default `Ctrl+1` and `Ctrl+2`), the search keys (`Ctrl+F`,
+- the tab keys (by default `Ctrl+Tab` and `Ctrl+Shift+Tab`, which walk
+  `tg_core::interaction::ShellTab::ALL` and wrap), the search keys (`Ctrl+F`,
   `Ctrl+K`) and the start-call keys (`Alt+V`, `Alt+Shift+V`).
 
 Each of these is bound twice, on the surface and again on the conversation

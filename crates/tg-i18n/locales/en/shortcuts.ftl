@@ -23,8 +23,8 @@ shortcuts-category-calls = Calls
 ## What each command is called in the list of shortcuts, and in sentences
 ## that name it.
 
-shortcuts-command-show-chats = Show the Chats tab
-shortcuts-command-show-settings = Show the Settings tab
+shortcuts-command-next-tab = Next tab
+shortcuts-command-previous-tab = Previous tab
 shortcuts-command-search-chats = Search chats
 shortcuts-command-search-conversation = Search this conversation
 shortcuts-command-attach = Attach

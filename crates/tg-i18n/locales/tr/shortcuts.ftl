@@ -25,8 +25,8 @@ shortcuts-category-calls = Aramalar
 
 ## Komutların kısayol listesindeki ve onları anan cümlelerdeki adları.
 
-shortcuts-command-show-chats = Sohbetler sekmesini göster
-shortcuts-command-show-settings = Ayarlar sekmesini göster
+shortcuts-command-next-tab = Sonraki sekme
+shortcuts-command-previous-tab = Önceki sekme
 shortcuts-command-search-chats = Sohbetlerde ara
 shortcuts-command-search-conversation = Bu sohbette ara
 shortcuts-command-attach = Ekle

@@ -32,13 +32,14 @@ conversation.
 
 | Action | Default key | Works in | Only during a call |
 | --- | --- | --- | --- |
-| Show the Chats tab | `Ctrl+1` | Main window | No |
-| Show the Settings tab | `Ctrl+2` | Main window | No |
+| Next tab | `Ctrl+Tab` | Main window | No |
+| Previous tab | `Ctrl+Shift+Tab` | Main window | No |
 | Search chats | `Ctrl+K` | Main window | No |
 | Search this conversation | `Ctrl+F` | Main window | No |
 
-- **Show the Chats tab** and **Show the Settings tab** say the tab's name and
-  put focus in its list.
+- **Next tab** and **Previous tab** move along the tabs, from the last back
+  to the first and the other way round. They say the tab's name and put focus
+  in its list.
 - **Search chats** moves focus to the search box above the chat list.
 - **Search this conversation** opens the search window for the conversation
   that is open. With no conversation open, it moves to the search box, like
@@ -135,7 +136,6 @@ This table lists the keys that work wherever you are in the main window.
 | Key | Action |
 | --- | --- |
 | `Tab`, `Shift+Tab` | Move to the next or previous region. Each list is one stop. |
-| `Ctrl+Tab`, `Ctrl+Shift+Tab` | The same as `Tab` and `Shift+Tab` when focus is on a list. |
 | `Escape` | Go back one step: cancel, close or return, innermost first. The order is described in [Leaving a conversation with Escape](navigation.md#leaving-a-conversation-with-escape). |
 | `Menu`, `Shift+F10` | Open the context menu of the focused chat, message, topic or member. |
 
@@ -395,7 +395,7 @@ it; `Tab` does not move focus and no button takes `Enter`.
 
 ## Changing a shortcut
 
-1. Press `Ctrl+2` to go to the Settings tab.
+1. Press `Ctrl+Tab` until Lingram says "Settings".
 2. Move to **Keyboard shortcuts** with `Down` and press `Enter`.
 3. Choose a category, for example "Message history, 10 shortcuts", and press
    `Enter`.

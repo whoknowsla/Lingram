@@ -101,18 +101,21 @@ macro_rules! commands {
 }
 
 commands! {
-    ShowChats {
-        id: "show-chats",
+    /// The next of the account's tabs (Chats, Contacts, Settings), back to
+    /// the first after the last.
+    NextTab {
+        id: "next-tab",
         category: General,
-        default: "<Control>1",
+        default: "<Control>Tab",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
     }
-    ShowSettings {
-        id: "show-settings",
+    /// The previous tab, round to the last from the first.
+    PreviousTab {
+        id: "previous-tab",
         category: General,
-        default: "<Control>2",
+        default: "<Control><Shift>Tab",
         heard_in: [Main],
         layer: Always,
         keys: Modified,
@@ -484,12 +487,16 @@ impl Chord {
     /// A chord from a GDK key name. Letters are folded to lower case, with
     /// Shift carried as a modifier the way GTK's accelerators carry it, and
     /// the keypad is folded onto the keys it duplicates, so keypad 1 is 1.
+    ///
+    /// `ISO_Left_Tab` is the key value Shift gives Tab, so it is Tab with
+    /// Shift held, whether or not the layout reported Shift as consumed:
+    /// read without it, Control Shift Tab would be Control Tab.
     pub fn new(key: &str, control: bool, alt: bool, shift: bool) -> Chord {
         Chord {
             key: normalize_key(key),
             control,
             alt,
-            shift,
+            shift: shift || key == "ISO_Left_Tab",
         }
     }
 
@@ -690,7 +697,7 @@ fn is_navigation(key: &str) -> bool {
 /// Keys that already mean something everywhere, whatever is held with them:
 /// Escape leaves, Tab moves between regions, Space and the Menu key are what
 /// a row's role promises, Backspace edits, and Insert is the screen reader's
-/// own modifier.
+/// own modifier. Tab and Space have one exception, [`frees_reserved_key`].
 fn is_reserved_key(key: &str) -> bool {
     is_modifier_key(key)
         || key.starts_with("dead_")
@@ -698,6 +705,16 @@ fn is_reserved_key(key: &str) -> bool {
             key,
             "Escape" | "Tab" | "BackSpace" | "space" | "Menu" | "Insert" | "VoidSymbol"
         )
+}
+
+/// Whether `chord` is Tab or Space held with Control, which leaves both keys
+/// their meaning: Tab and Shift Tab still move between regions, Space still
+/// ticks and activates, and Alt Tab still belongs to the desktop. Control Tab
+/// is the tab key every tabbed interface has, and Control Space moves no
+/// cursor and types nothing. Alt held as well is refused, so a chord never
+/// reaches into the window manager's Alt Tab.
+fn frees_reserved_key(chord: &Chord) -> bool {
+    matches!(chord.key(), "Tab" | "space") && chord.control && !chord.alt
 }
 
 /// What a text field does with Control held: select all (Control A, and
@@ -725,7 +742,8 @@ fn is_text_editing(chord: &Chord) -> bool {
 
 /// Whether `command` may be given `chord`.
 ///
-/// Every command refuses a modifier on its own, the reserved keys, Shift+F10
+/// Every command refuses a modifier on its own, the reserved keys (Tab and
+/// Space are allowed with Control, [`frees_reserved_key`]), Shift+F10
 /// (the context-menu key) and a bare Enter (it activates a row, and in the
 /// shortcut editor it confirms). Past that it depends on where the command is
 /// heard:
@@ -747,7 +765,7 @@ pub fn accepts(command: Command, chord: &Chord) -> bool {
         return false;
     }
     let key = chord.key();
-    if is_reserved_key(key) {
+    if is_reserved_key(key) && !frees_reserved_key(chord) {
         return false;
     }
     if key == "F10" && chord.shift && !chord.control && !chord.alt {
@@ -1143,6 +1161,11 @@ mod tests {
             chord("<Control>Return")
         );
         assert_eq!(Chord::new("ISO_Left_Tab", false, false, true).key(), "Tab");
+        // Shift is what makes the key ISO_Left_Tab, reported or not.
+        assert_eq!(
+            Chord::new("ISO_Left_Tab", true, false, false),
+            chord("<Control><Shift>Tab")
+        );
         assert_eq!(
             Chord::new("A", true, false, true),
             chord("<Control><Shift>a")
@@ -1153,23 +1176,40 @@ mod tests {
     #[test]
     fn modifiers_and_reserved_keys_are_never_a_shortcut() {
         for command in Command::ALL {
-            for key in [
-                "Control_L",
-                "Shift_R",
-                "Alt_L",
-                "BackSpace",
-                "space",
-                "Escape",
-                "Tab",
-            ] {
+            for key in ["Control_L", "Shift_R", "Alt_L", "BackSpace", "Escape"] {
                 for control in [false, true] {
                     let pressed = Chord::new(key, control, false, false);
                     assert!(!accepts(command, &pressed), "{command:?} took {key}");
                 }
             }
+            // Tab and Space keep their meaning bare, with Shift and with Alt.
+            for key in ["space", "Tab"] {
+                for (alt, shift) in [(false, false), (false, true), (true, false)] {
+                    let pressed = Chord::new(key, false, alt, shift);
+                    assert!(!accepts(command, &pressed), "{command:?} took {key}");
+                }
+                let pressed = Chord::new(key, true, true, false);
+                assert!(!accepts(command, &pressed), "{command:?} took {key}");
+            }
             assert!(!accepts(command, &chord("Return")), "{command:?}");
             assert!(!accepts(command, &chord("<Shift>F10")), "{command:?}");
             assert!(!accepts(command, &chord("<Control>Menu")), "{command:?}");
+        }
+    }
+
+    /// Control Tab and Control Space move no focus and type nothing, so
+    /// they are free for a shortcut wherever it is heard.
+    #[test]
+    fn tab_and_space_are_free_with_control_held() {
+        for command in [Command::NextTab, Command::Reply] {
+            for taken in [
+                "<Control>Tab",
+                "<Control><Shift>Tab",
+                "<Control>space",
+                "<Control><Shift>space",
+            ] {
+                assert!(accepts(command, &chord(taken)), "{command:?} {taken}");
+            }
         }
     }
 

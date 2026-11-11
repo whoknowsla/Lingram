@@ -16,9 +16,11 @@ Lingram's window has two tabs, in a tab list at the top:
 - **Chats**, which holds the chat list and the conversation you open from it;
 - **Settings**, which holds the settings categories (see [Settings](settings.md)).
 
-`Ctrl+1` switches to **Chats** and `Ctrl+2` to **Settings**, from anywhere in
-the main window or in a conversation window. Lingram says the tab's name and
-moves focus into it: to the chat list, or to the list of settings categories.
+`Ctrl+Tab` moves to the next tab and `Ctrl+Shift+Tab` to the previous one,
+from anywhere in the main window or in a conversation window. The keys go
+round: `Ctrl+Tab` on the last tab returns to the first. Lingram says the tab's
+name and moves focus into it: to the chat list, or to the list of settings
+categories.
 You can also reach the tab list itself with `Shift+Tab` from the navigation
 menu button.
 
@@ -193,9 +195,9 @@ Settings, Appearance. Lingram confirms the change with
 **Split view on: conversations open in their own window** or
 **Split view off: conversations open beside the chat list**.
 
-The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+1` and
-`Ctrl+2` work there as well: they bring the main window forward and move
-focus into it.
+The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+Tab` and
+`Ctrl+Shift+Tab` work there as well: they bring the main window forward and
+move focus into it.
 
 ## Context menus
 

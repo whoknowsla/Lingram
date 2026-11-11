@@ -132,7 +132,7 @@ The handlers then ask the keymap, never compare `gdk::Key` values:
 - A group of commands: the history's key controller collects
   `Category::History.commands()` and asks `Keymap::command_among` which one the
   chord is, then runs it in `history_command`. The shell does the same for
-  `ShowChats` and `ShowSettings`, `SearchChats` and `SearchConversation`, and
+  `NextTab` and `PreviousTab`, `SearchChats` and `SearchConversation`, and
   `VoiceCall` and `VideoCall` (`crates/tg-gtk/src/app.rs`).
 - Call keys: `calls::Coordinator::handle_shell_key` and
   `group_calls::Coordinator::handle_shell_key` match `AnswerCall`,
@@ -194,8 +194,11 @@ another command holds moves it, and the other command is left with none.
 chord (invariant 97). For every command it refuses:
 
 - a modifier or lock key on its own, and dead keys;
-- `Escape`, `Tab`, `Backspace`, `Space`, the `Menu` key and `Insert` (the
-  screen reader's own modifier), whatever is held with them;
+- `Escape`, `Backspace`, the `Menu` key and `Insert` (the screen reader's own
+  modifier), whatever is held with them;
+- `Tab` and `Space` on their own, with `Shift` or with `Alt`. Held with
+  `Ctrl` (and optionally `Shift`) they move no focus and type nothing, so
+  `Ctrl+Tab`, `Ctrl+Shift+Tab` and `Ctrl+Space` may be shortcuts;
 - `Shift+F10`, the other context-menu key;
 - a bare `Enter`, which activates a row and confirms in the editor;
 - a chord that would not read back as itself from the settings file.

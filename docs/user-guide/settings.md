@@ -6,8 +6,8 @@ preferences, which are kept on this computer.
 
 ## Opening Settings
 
-1. Press `Ctrl+2`. Lingram says "Settings" and puts focus in the list of
-   categories. You can also `Tab` to the tab switcher and choose
+1. Press `Ctrl+Tab` until Lingram says "Settings", or `Ctrl+Shift+Tab` from
+   the Chats tab. Lingram puts focus in the list of categories. You can also `Tab` to the tab switcher and choose
    **Settings** there.
 2. The list is called "Settings categories". Move with `Up` and `Down`. Each
    row is read as the category's name followed by a short summary of what is

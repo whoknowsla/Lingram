@@ -23,8 +23,8 @@ pub fn shortcut_category_label(category: Category) -> String {
 /// What a command is called in the list of shortcuts.
 pub fn shortcut_command_label(command: Command) -> String {
     match command {
-        Command::ShowChats => t!("shortcuts-command-show-chats"),
-        Command::ShowSettings => t!("shortcuts-command-show-settings"),
+        Command::NextTab => t!("shortcuts-command-next-tab"),
+        Command::PreviousTab => t!("shortcuts-command-previous-tab"),
         Command::SearchChats => t!("shortcuts-command-search-chats"),
         Command::SearchConversation => t!("shortcuts-command-search-conversation"),
         Command::Attach => t!("shortcuts-command-attach"),
@@ -131,11 +131,11 @@ fn key_name(key: &str) -> Option<String> {
         "Up" => t!("shortcuts-key-up"),
         "Down" => t!("shortcuts-key-down"),
         "Print" => t!("shortcuts-key-print"),
-        // No shortcut is ever put on these (`shortcuts::accepts`), but the
-        // keypad folds onto some of them, and a chord is named here whatever
-        // key it holds.
+        // Held with Control these two are shortcuts (`shortcuts::accepts`).
         "space" => t!("shortcuts-key-space"),
         "Tab" => t!("shortcuts-key-tab"),
+        // No shortcut is ever put on these, but the keypad folds onto some
+        // of them, and a chord is named here whatever key it holds.
         "Insert" => t!("shortcuts-key-insert"),
         "BackSpace" => t!("shortcuts-key-backspace"),
         "Escape" => t!("shortcuts-key-escape"),

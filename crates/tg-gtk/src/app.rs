@@ -11,7 +11,7 @@
 //! to the conversation the user left rather than a reloaded chat list.
 //!
 //! **Why nothing per-account is bound to the window.** Key controllers and
-//! actions belong to the surface (`nav.*` action group, Escape, Ctrl+1/2,
+//! actions belong to the surface (`nav.*` action group, Escape, the tab keys,
 //! Ctrl+F) because a window-level controller from a hidden account would keep
 //! firing. Only what is genuinely global — the account switcher, Add Account,
 //! close, activation and the private-call keys, which ask every account — is
@@ -26,7 +26,7 @@ use adw::prelude::*;
 use gtk::gio;
 use tg_core::accounts::{AccountRecord, MAX_ACCOUNTS};
 use tg_core::call::{call_shortcut, CallMedia, CallShortcut, RunningCall};
-use tg_core::interaction::{ConversationHost, EscapeAction};
+use tg_core::interaction::{ConversationHost, EscapeAction, ShellTab};
 use tg_core::shortcuts::{Chord, Command};
 use tg_core::types::{AuthState, ChatId, ChatListKey, ConnectionState, NotificationItem};
 use tg_core::Session;
@@ -1278,8 +1278,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
 
     // -- Tabs: Chats | Settings -------------------------------------------
     // `adw::ViewStack` + `ViewSwitcher` give a real tab list to assistive
-    // technology (roles `tab list`/`tab`), and Ctrl+1 / Ctrl+2 reach them
-    // without hunting for the switcher.
+    // technology (roles `tab list`/`tab`), and Next tab / Previous tab
+    // (Ctrl+Tab, Ctrl+Shift+Tab) walk them without hunting for the switcher.
     let call_media = call_coordinator.native();
     let settings_view = Rc::new(settings::build(
         session,
@@ -1290,13 +1290,17 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         call_media.as_ref(),
     ));
     let tabs = adw::ViewStack::new();
-    tabs.add_titled(&split, Some("chats"), &t!("app-tab-chats"));
+    tabs.add_titled(
+        &split,
+        Some(ShellTab::Chats.id()),
+        &shell_tab_label(ShellTab::Chats),
+    );
     tabs.add_titled(
         &settings_view.root,
-        Some("settings"),
-        &t!("app-tab-settings"),
+        Some(ShellTab::Settings.id()),
+        &shell_tab_label(ShellTab::Settings),
     );
-    tabs.set_visible_child_name("chats");
+    tabs.set_visible_child_name(ShellTab::Chats.id());
 
     let switcher = adw::ViewSwitcher::builder()
         .stack(&tabs)
@@ -1396,22 +1400,29 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let main_window = window.clone();
         let prefs = prefs.clone();
         let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
-            let tabs_keys = [Command::ShowChats, Command::ShowSettings];
-            let (name, spoken) = match prefs.keymap().command_among(chord, &tabs_keys) {
-                Some(Command::ShowChats) => ("chats", t!("app-tab-chats")),
-                Some(Command::ShowSettings) => ("settings", t!("app-tab-settings")),
+            let tabs_keys = [Command::NextTab, Command::PreviousTab];
+            let forward = match prefs.keymap().command_among(chord, &tabs_keys) {
+                Some(Command::NextTab) => true,
+                Some(Command::PreviousTab) => false,
                 _ => return glib::Propagation::Proceed,
             };
+            // Counted from the tab on screen in the main window, which is
+            // where the key takes the user even from the conversation window.
+            let current = tabs
+                .visible_child_name()
+                .and_then(|name| ShellTab::from_id(&name))
+                .unwrap_or(ShellTab::Chats);
+            let tab = current.step(forward);
             main_window.present();
-            tabs.set_visible_child_name(name);
-            announcer_for_tabs.announce(Class::Urgent, &spoken);
-            // A tab is only useful once focus is inside it; the settings list
-            // needs a *row* focused, not the box (see `focus::focus_list`).
-            if name == "settings" {
-                focus::focus_list(&settings_list);
-            } else {
-                focus::focus_list(&chats_list);
-            }
+            tabs.set_visible_child_name(tab.id());
+            announcer_for_tabs.announce(Class::Urgent, &shell_tab_label(tab));
+            // A tab is only useful once focus is inside it; a list needs a
+            // *row* focused, not the box (see `focus::focus_list`).
+            let list = match tab {
+                ShellTab::Chats => &chats_list,
+                ShellTab::Settings => &settings_list,
+            };
+            focus::focus_list(list);
             glib::Propagation::Stop
         });
         for widget in [outer.clone().upcast::<gtk::Widget>(), conversation_root] {
@@ -1849,7 +1860,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             // means "back to the category list", and must not reach past the
             // tab to close a conversation waiting on the other one.
             if !in_conversation_window
-                && tabs_for_escape.visible_child_name().as_deref() == Some("settings")
+                && tabs_for_escape.visible_child_name().as_deref() == Some(ShellTab::Settings.id())
                 && settings_for_escape.go_back()
             {
                 return glib::Propagation::Stop;
@@ -2049,7 +2060,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             if ready != was_ready {
                 was_ready = ready;
                 if ready {
-                    tabs_for_auth.set_visible_child_name("chats");
+                    tabs_for_auth.set_visible_child_name(ShellTab::Chats.id());
                     outer_for_auth.set_visible_child_name("main");
                     // Signing in on a background account must not speak or
                     // steal focus from the account being read.
@@ -2176,6 +2187,14 @@ fn apply_appearance(prefs: &Prefs) {
             (settings.font_scale * 100.0).round() as i64
         ));
     });
+}
+
+/// A tab's name, on the tab and as it is said when the tab keys reach it.
+fn shell_tab_label(tab: ShellTab) -> String {
+    match tab {
+        ShellTab::Chats => t!("app-tab-chats"),
+        ShellTab::Settings => t!("app-tab-settings"),
+    }
 }
 
 #[cfg(test)]
