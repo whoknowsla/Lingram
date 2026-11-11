@@ -567,7 +567,10 @@ impl Session {
                     is_saved_messages,
                     username: primary_username(&raw_user),
                     phone_number: user.phone_number,
-                    about: full["bio"]["text"].as_str().unwrap_or("").to_owned(),
+                    // Somebody else's text, read aloud as a row of its own:
+                    // stripped of the bidi controls and invisible characters
+                    // that could make it say something other than it shows.
+                    about: crate::text::sanitize_spoken(full["bio"]["text"].as_str().unwrap_or("")),
                     presence: Some(UserPresence::parse(&raw_user["status"])),
                     is_premium: user.is_premium,
                     member_count: None,
@@ -597,7 +600,7 @@ impl Session {
                     is_saved_messages: false,
                     username: String::new(),
                     phone_number: String::new(),
-                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    about: crate::text::sanitize_spoken(full["description"].as_str().unwrap_or("")),
                     presence: None,
                     is_premium: false,
                     member_count: group["member_count"].as_i64(),
@@ -628,7 +631,7 @@ impl Session {
                     is_saved_messages: false,
                     username: primary_username(&group),
                     phone_number: String::new(),
-                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    about: crate::text::sanitize_spoken(full["description"].as_str().unwrap_or("")),
                     presence: None,
                     is_premium: false,
                     member_count: full["member_count"]
@@ -832,51 +835,16 @@ impl Session {
 
         let mut members = Vec::with_capacity(raw_members.len());
         for raw in &raw_members {
-            let status = ChatMemberStatus::parse(&raw["status"]);
-            let inviter_user_id = raw["inviter_user_id"].as_i64().unwrap_or(0);
-            let tag = raw["tag"].as_str().unwrap_or("").to_owned();
-            let entry = match MessageSender::parse(&raw["member_id"]) {
-                Some(MessageSender::User(user_id)) => {
-                    let user = users.remove(&user_id);
-                    ChatMemberEntry {
-                        user_id,
-                        member_id: MessageSender::User(user_id),
-                        inviter_user_id,
-                        tag,
-                        name: user
-                            .as_ref()
-                            .map(User::full_name)
-                            .filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                t!("core-user-fallback-name", id = user_id.to_string())
-                            }),
-                        username: user.as_ref().map(User::first_username).unwrap_or_default(),
-                        status,
-                        is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
-                    }
-                }
-                // A chat posting as itself: name it from the store if it is
-                // known, and give it no user id so nothing tries to open a
-                // private chat with a channel.
-                Some(MessageSender::Chat(sender_chat_id)) => ChatMemberEntry {
-                    user_id: 0,
-                    member_id: MessageSender::Chat(sender_chat_id),
-                    inviter_user_id,
-                    tag,
-                    name: self
-                        .store
-                        .with_chat(sender_chat_id, |chat| chat.title.clone())
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            t!("core-chat-fallback-name", id = sender_chat_id.to_string())
-                        }),
-                    username: String::new(),
-                    status,
-                    is_bot: false,
-                },
-                None => continue,
+            let user = match MessageSender::parse(&raw["member_id"]) {
+                Some(MessageSender::User(user_id)) => users.remove(&user_id),
+                _ => None,
             };
-            members.push(entry);
+            let entry = member_entry(raw, user, |chat_id| {
+                self.store.with_chat(chat_id, |chat| chat.title.clone())
+            });
+            if let Some(entry) = entry {
+                members.push(entry);
+            }
         }
         Ok(ChatMemberPage {
             total_count,
@@ -884,6 +852,54 @@ impl Session {
             has_more,
         })
     }
+}
+
+/// One `chatMember` as the Members tab and the moderation menus show it.
+///
+/// `user` is the person behind a user member, when TDLib could describe
+/// them; `chat_title` names a chat that is a member, posting as itself. A
+/// member TDLib sent no sender for is left out (`None`).
+pub(crate) fn member_entry(
+    raw: &Value,
+    user: Option<User>,
+    chat_title: impl FnOnce(ChatId) -> Option<String>,
+) -> Option<ChatMemberEntry> {
+    let status = ChatMemberStatus::parse(&raw["status"]);
+    let inviter_user_id = raw["inviter_user_id"].as_i64().unwrap_or(0);
+    // An administrator's custom title is spoken in the member's row, so it
+    // is a label like their name and is cleaned the same way.
+    let tag = crate::text::sanitize_spoken(raw["tag"].as_str().unwrap_or(""));
+    Some(match MessageSender::parse(&raw["member_id"])? {
+        MessageSender::User(user_id) => ChatMemberEntry {
+            user_id,
+            member_id: MessageSender::User(user_id),
+            inviter_user_id,
+            tag,
+            name: user
+                .as_ref()
+                .map(User::full_name)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| t!("core-user-fallback-name", id = user_id.to_string())),
+            username: user.as_ref().map(User::first_username).unwrap_or_default(),
+            status,
+            is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
+        },
+        // A chat posting as itself: named from the store if it is known, and
+        // given no user id so nothing tries to open a private chat with a
+        // channel.
+        MessageSender::Chat(sender_chat_id) => ChatMemberEntry {
+            user_id: 0,
+            member_id: MessageSender::Chat(sender_chat_id),
+            inviter_user_id,
+            tag,
+            name: chat_title(sender_chat_id)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| t!("core-chat-fallback-name", id = sender_chat_id.to_string())),
+            username: String::new(),
+            status,
+            is_bot: false,
+        },
+    })
 }
 
 /// One page of a basic group's members, which TDLib hands over whole, and
@@ -1005,6 +1021,32 @@ fn delete_chat_requests(chat: &Chat, still_member: bool, revoke: bool) -> Vec<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A custom title is spoken in the member's row, so a right-to-left
+    /// override hidden in it must not reorder what the row says.
+    #[test]
+    fn a_member_tag_is_cleaned_before_it_is_spoken() {
+        let raw = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 7},
+            "tag": "boss\u{202e}nimda",
+            "inviter_user_id": 0,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&raw, None, |_| None).expect("a user member");
+        assert_eq!(entry.tag, "bossnimda");
+        assert_eq!(entry.member_id, MessageSender::User(7));
+        // A chat posting as itself is named from the store and has no user.
+        let channel = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderChat", "chat_id": -100},
+            "tag": "",
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&channel, None, |_| Some("News".into())).expect("a chat");
+        assert_eq!((entry.user_id, entry.name.as_str()), (0, "News"));
+        assert!(member_entry(&json!({"@type": "chatMember"}), None, |_| None).is_none());
+    }
 
     /// Unarchiving from the action bar hands every setting back to the
     /// default, and writes the chat's own values back as they were.
