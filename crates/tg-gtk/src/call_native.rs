@@ -2922,6 +2922,11 @@ unsafe fn dl_error() -> String {
 mod tests {
     use super::*;
 
+    /// `NTG_MEDIA_SOURCE_DESKTOP`, the engine's own desktop capture. Only
+    /// the presentation diagnostic sends it, to pin the refusal that is the
+    /// reason this client captures through a shell command instead.
+    const NTG_MEDIA_SOURCE_DESKTOP: c_int = 5;
+
     #[test]
     fn engine_errors_wrap_the_engines_own_text() {
         assert_eq!(engine_error(-404, ""), "Native call engine error -404");
@@ -3609,6 +3614,7 @@ mod tests {
     fn ntgcalls_enum_values_match_the_pinned_c_header() {
         assert_eq!(NTG_MEDIA_SOURCE_SHELL, 2);
         assert_eq!(NTG_MEDIA_SOURCE_DEVICE, 4);
+        assert_eq!(NTG_MEDIA_SOURCE_DESKTOP, 5);
         assert_eq!(NTG_MEDIA_SOURCE_EXTERNAL, 6);
         assert_eq!((NTG_STREAM_MODE_CAPTURE, NTG_STREAM_MODE_PLAYBACK), (0, 1));
         assert_eq!(
@@ -3775,7 +3781,7 @@ mod tests {
             // than the engine's own desktop source.
             let empty = c_string("").expect("input");
             let mut desktop = NtgVideoDescription {
-                media_source: 5,
+                media_source: NTG_MEDIA_SOURCE_DESKTOP,
                 input: empty.as_ptr().cast_mut(),
                 width: SCREEN_SHARE_WIDTH,
                 height: SCREEN_SHARE_HEIGHT,
