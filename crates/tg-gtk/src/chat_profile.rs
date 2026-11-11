@@ -765,6 +765,7 @@ fn information_page(
         let title = tg_summary::profile_display_title(profile);
         let supergroup_id = profile.supergroup_id;
         let dialog_open_log = Rc::clone(&dialog_open);
+        let open_from_log = Rc::clone(&open_chat);
         log_button.connect_clicked(move |_| {
             let Some(window_log) = window_log.upgrade() else {
                 return;
@@ -784,6 +785,7 @@ fn information_page(
                 chat_id,
                 supergroup_id,
                 &title,
+                Rc::clone(&open_from_log),
                 Rc::new(move || closing.set(false)),
             );
         });

@@ -63,6 +63,39 @@ impl Session {
         })
     }
 
+    /// One member as the Members tab would list them, read from the server:
+    /// for acting on somebody met outside that list, such as on a line of
+    /// the event log. The status is read as [`Session::chat_member`] reads
+    /// it, so a menu built from this is as fresh as an editor's.
+    pub async fn chat_member_entry(
+        &self,
+        chat_id: ChatId,
+        member_id: MessageSender,
+    ) -> TdResult<ChatMemberEntry> {
+        let raw = self
+            .handle
+            .send_raw(json!({
+                "@type": "getChatMember",
+                "chat_id": chat_id,
+                "member_id": member_id.to_json(),
+            }))
+            .await?;
+        if known_member_status(&raw["status"]).is_none() {
+            return Err(TdError::Decode(format!(
+                "getChatMember returned an unknown status: {}",
+                raw["status"]["@type"].as_str().unwrap_or("none")
+            )));
+        }
+        let user = match member_id {
+            MessageSender::User(user_id) => self.fetch_user(user_id).await.ok(),
+            MessageSender::Chat(_) => None,
+        };
+        super::chats::member_entry(&raw, user, |id| {
+            self.store.with_chat(id, |chat| chat.title.clone())
+        })
+        .ok_or_else(|| TdError::Decode("getChatMember returned no member".into()))
+    }
+
     /// Adds one person to a group or channel.
     ///
     /// `addChatMember` answers `failedToAddMembers` rather than an error when

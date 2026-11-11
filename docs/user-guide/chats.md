@@ -554,8 +554,14 @@ in the last 48 hours.
 3. `Up` and `Down` read the actions. A final **Load older actions** row
    fetches earlier ones.
 4. The `Menu` key or `Shift+F10` on an action offers what can be done about
-   it. For a message that the anti-spam filter deleted, **This was not spam**
-   reports the mistake to Telegram.
+   it. Lingram first reads the person who did it from Telegram, then opens
+   "Actions for" and their name, with the same choices as in the
+   [Members tab](#moderating-members): **Open chat**, **Promote to
+   administrator…**, **Restrict…**, **Remove from group** and the others you
+   are allowed. For a message that the anti-spam filter deleted,
+   **This was not spam** comes first and reports the mistake to Telegram.
+   When nothing can be done, Lingram says so. After an editor closes, focus
+   returns to the same action.
 
 **Filters…** opens **Filter recent actions**, with a **Kinds of action** list
 and an **Administrators** list. `Space` includes or excludes one; with

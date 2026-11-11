@@ -140,6 +140,9 @@ event-log-no-actions = This action can be read but not acted on
 # The one thing that can be done about a message the anti-spam filter deleted.
 event-log-not-spam = This was not spam
 event-log-entry-actions = Actions for this entry
+# The person behind a line of the log could not be read, so their menu
+# cannot be offered.
+event-log-member-failed = The member could not be read: { $error }
 event-log-reported = Reported. Telegram will look at why this message was deleted.
 event-log-report-failed = The report was not sent: { $error }
 event-log-filter-title = Filter recent actions

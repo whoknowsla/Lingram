@@ -114,6 +114,7 @@ event-log-truncated = { $summary }. Liste daha fazlasını gösteremiyor
 event-log-no-actions = Bu kayıt okunabilir, ancak üzerinde yapılabilecek bir şey yok
 event-log-not-spam = Bu spam değildi
 event-log-entry-actions = Bu kayıt için işlemler
+event-log-member-failed = Üye okunamadı: { $error }
 event-log-reported = Telegram'a bildirildi. Telegram bu mesajın neden silindiğini inceleyecek.
 event-log-report-failed = Telegram'a bildirilemedi: { $error }
 event-log-filter-title = Son işlemleri filtrele
