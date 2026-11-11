@@ -29,6 +29,7 @@ mod focus;
 mod forward;
 mod group_calls;
 mod instant_view;
+mod join_requests;
 mod keymap;
 mod link_open;
 mod media;

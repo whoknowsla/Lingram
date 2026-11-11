@@ -300,6 +300,9 @@ allowed to do in it:
   [Contacts](contacts.md);
 - **Block user**, **Unblock user**, **Block bot** or **Unblock bot**;
 - **Recent actions…**, for administrators; see [Recent actions](#recent-actions);
+- **Join requests**, followed by how many people are waiting, for an owner
+  or an administrator who may add members, while someone is waiting; see
+  [Join requests](#join-requests);
 - **Report…**; see [Reporting chats and messages](#reporting-chats-and-messages).
 
 ### Members tab
@@ -567,6 +570,29 @@ in the last 48 hours.
 and an **Administrators** list. `Space` includes or excludes one; with
 nothing ticked, everything is shown. **Show everything** clears the filter and
 **Apply** uses it.
+
+### Join requests
+
+An invite link, or a public group or channel, can make people ask an
+administrator before they join. While someone is waiting, the chat
+information window of an owner, or of an administrator who may add members,
+has a **Join requests** button saying how many are waiting.
+
+1. Press **Join requests**. The **Join requests** window lists the people
+   asking, and a status line says how many there are.
+2. `Up` and `Down` read the requests. Each says the person's name, their
+   username, when they asked and the bio their request carries.
+3. `Enter`, the `Menu` key or `Shift+F10` on a request offers **Approve**,
+   **Decline** and, if you may ban people, **Decline and ban**, which also
+   stops them asking again.
+4. Lingram says what happened, for example that the person was let in, and
+   the request leaves the list. If the request was declined but the ban
+   failed, Lingram says so: that person can ask again.
+5. **Approve all…** and **Decline all…** answer everyone at once after
+   asking, with **Cancel** as the default.
+
+A final **Load more requests** row fetches more of a long list. When the
+window closes, the button's count is read again from Telegram.
 
 ### Moderator options when deleting messages
 

@@ -411,3 +411,14 @@ content-size-bytes = { $count ->
     [one] { $count } byte
    *[other] { $count } bytes
 }
+
+## Join requests
+
+# When a person asked to join; { $when } is "today at 14:05" or a date.
+content-join-request-asked = asked { $when }
+content-join-requests-none = Nobody is waiting to join
+content-join-requests-count = { $count ->
+    [one] { $count } request to join
+   *[other] { $count } requests to join
+}
+content-join-requests-partial = { $shown } of { $total } requests to join

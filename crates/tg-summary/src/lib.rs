@@ -720,6 +720,44 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
     label
 }
 
+/// One request to join, as a single sentence: who, when they asked, and the
+/// bio the request carries, which is all an administrator has to decide on.
+pub fn join_request_label(
+    name: &str,
+    username: &str,
+    request: &tg_core::join_requests::JoinRequest,
+    now_unix: i64,
+) -> String {
+    let mut parts = vec![tg_core::text::sanitize_spoken(name.trim())];
+    let username = username.trim().trim_start_matches('@');
+    if !username.is_empty() {
+        parts.push(format!("@{username}"));
+    }
+    let when = relative_time(request.date, now_unix);
+    if !when.is_empty() {
+        parts.push(t!("content-join-request-asked", when = when));
+    }
+    parts.push(request.bio.clone());
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
+}
+
+/// What the join request list says about itself once a page has loaded.
+pub fn join_request_summary(shown: usize, total: i64) -> String {
+    if shown == 0 {
+        return t!("content-join-requests-none");
+    }
+    if total > shown as i64 {
+        t!(
+            "content-join-requests-partial",
+            shown = shown,
+            total = total
+        )
+    } else {
+        t!("content-join-requests-count", count = shown)
+    }
+}
+
 /// What the Members list says about itself once a page has loaded.
 pub fn chat_member_summary(shown: usize, total: i64, is_channel: bool) -> String {
     if shown == 0 {
@@ -3978,6 +4016,28 @@ mod tests {
         assert_eq!(profile_tab_label(ProfileTab::Members, true), "Subscribers");
         assert_eq!(profile_tab_label(ProfileTab::Members, false), "Members");
         assert_eq!(profile_tab_label(ProfileTab::Media, true), "Media");
+    }
+
+    /// A request is one sentence: who, when, and the bio it carries.
+    #[test]
+    fn a_join_request_says_who_when_and_their_bio() {
+        let request = tg_core::join_requests::JoinRequest {
+            user_id: 5,
+            date: NOW - 60,
+            bio: "Photographer".into(),
+        };
+        let label = join_request_label("Ada", "@ada", &request, NOW);
+        assert!(label.starts_with("Ada, @ada, asked "), "{label}");
+        assert!(label.ends_with(", Photographer"), "{label}");
+        let quiet = tg_core::join_requests::JoinRequest {
+            user_id: 5,
+            date: 0,
+            bio: String::new(),
+        };
+        assert_eq!(join_request_label("Ada", "", &quiet, NOW), "Ada");
+        assert_eq!(join_request_summary(0, 0), "Nobody is waiting to join");
+        assert_eq!(join_request_summary(2, 2), "2 requests to join");
+        assert_eq!(join_request_summary(50, 80), "50 of 80 requests to join");
     }
 
     #[test]

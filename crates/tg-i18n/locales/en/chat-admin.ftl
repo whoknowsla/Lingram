@@ -260,3 +260,41 @@ members-open-chat-failed = The chat with { $name } could not be opened: { $error
 # A person whose name is unknown; { $id } is their numeric Telegram id,
 # passed as text so that its digits arrive exactly as Telegram gave them.
 members-user-fallback = User { $id }
+
+## Join requests
+
+join-requests-title = Join requests
+# { $chat } is the group's or channel's name.
+join-requests-heading = People asking to join { $chat }
+join-requests-list = Join requests
+join-requests-list-help = Up and Down read the requests. Enter or the Menu key offers Approve, Decline and, if you may ban people, Decline and ban.
+join-requests-load-failed = The join requests could not be loaded: { $error }
+join-requests-load-more = Load more requests
+join-requests-approve-all = Approve all…
+join-requests-decline-all = Decline all…
+join-requests-busy = Still answering the last request
+# The menu of one request; { $name } is the person who sent it.
+join-requests-menu-title = Request from { $name }
+join-requests-approve = Approve
+join-requests-decline = Decline
+join-requests-decline-ban = Decline and ban
+join-requests-approved = { $name } was let in
+join-requests-declined = { $name }'s request was declined
+join-requests-declined-banned = { $name }'s request was declined, and they were banned
+join-requests-declined-not-banned = { $name }'s request was declined, but they could not be banned and can ask again: { $error }
+join-requests-answer-failed = { $name }'s request could not be answered: { $error }
+join-requests-approve-all-heading = { $count ->
+    [one] Approve the request?
+   *[other] Approve all { $count } requests?
+}
+join-requests-approve-all-body = Everyone waiting to join is let in.
+join-requests-approve-all-confirm = Approve all
+join-requests-decline-all-heading = { $count ->
+    [one] Decline the request?
+   *[other] Decline all { $count } requests?
+}
+join-requests-decline-all-body = Everyone waiting to join is turned away. They can ask again.
+join-requests-decline-all-confirm = Decline all
+join-requests-all-approved = Every request was approved
+join-requests-all-declined = Every request was declined
+join-requests-all-failed = The requests could not be answered: { $error }

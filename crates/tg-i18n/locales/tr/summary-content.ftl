@@ -289,3 +289,10 @@ content-size-gb = { $size } GB
 content-size-mb = { $size } MB
 content-size-kb = { $size } KB
 content-size-bytes = { $count } bayt
+
+## Katılma istekleri
+
+content-join-request-asked = istek zamanı { $when }
+content-join-requests-none = Katılmayı bekleyen kimse yok
+content-join-requests-count = { $count } katılma isteği
+content-join-requests-partial = { $total } katılma isteğinden { $shown } tanesi

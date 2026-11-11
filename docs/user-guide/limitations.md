@@ -99,8 +99,9 @@ the reason is given. Use another Telegram app for these tasks when you need them
   be changed. A group's sticker set, profile colours, boosts, statistics and
   revenue cannot be managed.
 - Only the chat's primary invite link can be created and copied. Named
-  links, expiry dates, member limits, join requests and revoking links are
-  not available.
+  links, expiry dates, member limits and revoking links are not available.
+  Join requests can be answered, but not searched or listed by the link
+  they came through.
 - A public link that can only be bought is refused rather than bought.
 - A public group or channel opened from the search results cannot be joined
   from its conversation, which only says **Join this chat to send

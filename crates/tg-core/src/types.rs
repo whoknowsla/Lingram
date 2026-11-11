@@ -1418,9 +1418,21 @@ pub struct ChatProfile {
     /// The channel's discussion group, or the channel a group discusses
     /// (`supergroupFullInfo.linked_chat_id`); 0 when there is none.
     pub linked_chat_id: ChatId,
+    /// How many people are waiting to be let in
+    /// (`chat.pending_join_requests`), read only for someone who may answer
+    /// them (`join_requests::can_manage`); 0 otherwise.
+    pub pending_join_requests: i64,
+    /// Whether this account may answer them.
+    pub can_manage_join_requests: bool,
 }
 
 impl ChatProfile {
+    /// Whether the profile offers the join requests: only to someone who may
+    /// answer them, and only while somebody is waiting.
+    pub fn offers_join_requests(&self) -> bool {
+        self.can_manage_join_requests && self.pending_join_requests > 0
+    }
+
     /// A profile that knows only the chat's identity: every server fact
     /// absent and every entry point closed. The starting point for a profile
     /// a full read could not complete, so a surface built from it offers
@@ -1454,6 +1466,8 @@ impl ChatProfile {
             reads_all_group_messages: false,
             about_links: Vec::new(),
             linked_chat_id: 0,
+            pending_join_requests: 0,
+            can_manage_join_requests: false,
         }
     }
 }

@@ -27,7 +27,9 @@ use tg_core::contacts::{self, ContactAction};
 use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::localtime::now_unix;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
-use tg_core::types::{ChatId, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
+use tg_core::types::{
+    ChatId, ChatMemberStatus, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind,
+};
 use tg_core::Session;
 use tg_i18n::t;
 use tg_summary::ProfileRow;
@@ -560,6 +562,12 @@ fn information_page(
     log_button.update_property(&[gtk::accessible::Property::Description(&t!(
         "profile-recent-actions-help"
     ))]);
+    // The people waiting to be let in, with how many there are: the count
+    // is why the button is worth pressing.
+    let join_requests_button = gtk::Button::builder().visible(false).build();
+    join_requests_button.update_property(&[gtk::accessible::Property::Description(&t!(
+        "profile-join-requests-help"
+    ))]);
 
     // Reporting is about the chat, and it is the one control here that sends
     // something outside Telegram's own conversation, so it sits last.
@@ -576,6 +584,7 @@ fn information_page(
     actions.append(&linked_button);
     actions.append(&edit_button);
     actions.append(&log_button);
+    actions.append(&join_requests_button);
     actions.append(&timer_button);
     actions.append(&key_button);
     actions.append(&contact.add);
@@ -599,6 +608,7 @@ fn information_page(
                 linked_button.downgrade(),
                 edit_button.downgrade(),
                 log_button.downgrade(),
+                join_requests_button.downgrade(),
                 timer_button.downgrade(),
                 key_button.downgrade(),
                 contact.add.downgrade(),
@@ -790,6 +800,18 @@ fn information_page(
             );
         });
     }
+    if profile.offers_join_requests() {
+        wire_join_requests(
+            session,
+            announcer,
+            window,
+            &join_requests_button,
+            chat_id,
+            &tg_summary::profile_display_title(profile),
+            profile.pending_join_requests,
+            Rc::clone(&dialog_open),
+        );
+    }
     if profile.can_report {
         report_button.set_visible(true);
         let session_report = Arc::clone(session);
@@ -840,6 +862,7 @@ fn information_page(
             || contact.any_visible()
             || block_button.is_visible()
             || log_button.is_visible()
+            || join_requests_button.is_visible()
             || report_button.is_visible(),
     );
     page.upcast()
@@ -991,6 +1014,73 @@ impl ContactButtons {
             });
         }
     }
+}
+
+/// The profile's join requests button. Its name carries how many people are
+/// waiting, read again from TDLib when the list closes, so it never goes on
+/// claiming people the list has just let in.
+#[allow(clippy::too_many_arguments)]
+fn wire_join_requests(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    button: &gtk::Button,
+    chat_id: ChatId,
+    title: &str,
+    pending: i64,
+    dialog_open: Rc<Cell<bool>>,
+) {
+    let set_count = |button: &gtk::Button, count: i64| {
+        let label = t!("profile-join-requests", count = count);
+        button.set_label(&label);
+        button.update_property(&[gtk::accessible::Property::Label(&label)]);
+    };
+    set_count(button, pending);
+    button.set_visible(true);
+    let session = Arc::clone(session);
+    let announcer = announcer.clone();
+    let window = window.downgrade();
+    let title = title.to_owned();
+    button.connect_clicked(move |button| {
+        let Some(parent) = window.upgrade() else {
+            return;
+        };
+        // One of this window's dialogs at a time, as Recent actions does.
+        if dialog_open.get() {
+            return;
+        }
+        dialog_open.set(true);
+        // Whether a ban is offered is this account's standing now.
+        let my_status = session
+            .store
+            .chat(chat_id)
+            .and_then(|chat| session.store.member_status(&chat))
+            .unwrap_or(ChatMemberStatus::Member);
+        let closing = Rc::clone(&dialog_open);
+        let recount = Arc::clone(&session);
+        let button = button.downgrade();
+        crate::join_requests::present(
+            &session,
+            &announcer,
+            &parent,
+            chat_id,
+            &title,
+            my_status,
+            Rc::new(move || {
+                closing.set(false);
+                let recount = Arc::clone(&recount);
+                let button = button.clone();
+                glib::spawn_future_local(async move {
+                    if let (Ok(count), Some(button)) = (
+                        recount.pending_join_requests(chat_id).await,
+                        button.upgrade(),
+                    ) {
+                        set_count(&button, count);
+                    }
+                });
+            }),
+        );
+    });
 }
 
 /// The profile's block control. It carries the state itself rather than

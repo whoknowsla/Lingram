@@ -24,6 +24,7 @@ pub mod history;
 pub mod image;
 pub mod instant_view;
 pub mod interaction;
+pub mod join_requests;
 pub mod keystore;
 pub mod launch;
 pub mod links;

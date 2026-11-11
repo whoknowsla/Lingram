@@ -33,6 +33,9 @@ profile-linked-chat-failed = The linked chat could not be opened: { $error }
 # Said after a link to a message, followed from a bio, opened the chat the
 # message is in.
 profile-link-message-chat = Opened the chat the linked message is in
+# The button to the people waiting to be let in; { $count } is how many.
+profile-join-requests = Join requests, { $count } waiting…
+profile-join-requests-help = Lists the people asking to join, to approve or decline them
 profile-block-person-help = Stops this person messaging and calling you
 profile-block-bot-help = Stops this bot sending messages
 profile-unblock-person-help = Lets this person message and call you again

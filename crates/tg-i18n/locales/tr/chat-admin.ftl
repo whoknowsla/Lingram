@@ -215,3 +215,39 @@ members-nothing-to-do = Buradan { $name } için yapılabilecek bir şey yok
 members-menu-title = { $name } için işlemler
 members-open-chat-failed = { $name } ile sohbet açılamadı: { $error }
 members-user-fallback = Kullanıcı { $id }
+
+## Katılma istekleri
+
+join-requests-title = Katılma istekleri
+join-requests-heading = { $chat } için katılma isteyen kişiler
+join-requests-list = Katılma istekleri
+join-requests-list-help = Yukarı ve Aşağı istekleri okur. Enter ya da Menü tuşu Onayla, Reddet ve kişileri yasaklayabiliyorsanız Reddet ve yasakla seçeneklerini sunar.
+join-requests-load-failed = Katılma istekleri yüklenemedi: { $error }
+join-requests-load-more = Daha fazla istek yükle
+join-requests-approve-all = Tümünü onayla…
+join-requests-decline-all = Tümünü reddet…
+join-requests-busy = Son isteğe hâlâ yanıt veriliyor
+join-requests-menu-title = { $name } kişisinin isteği
+join-requests-approve = Onayla
+join-requests-decline = Reddet
+join-requests-decline-ban = Reddet ve yasakla
+join-requests-approved = { $name } içeri alındı
+join-requests-declined = { $name } kişisinin isteği reddedildi
+join-requests-declined-banned = { $name } kişisinin isteği reddedildi ve kişi yasaklandı
+join-requests-declined-not-banned = { $name } kişisinin isteği reddedildi, ancak kişi yasaklanamadı ve yeniden isteyebilir: { $error }
+join-requests-answer-failed = { $name } kişisinin isteği yanıtlanamadı: { $error }
+join-requests-approve-all-heading = { $count ->
+    [one] İstek onaylansın mı?
+   *[other] { $count } isteğin tümü onaylansın mı?
+}
+join-requests-approve-all-body = Katılmayı bekleyen herkes içeri alınır.
+join-requests-approve-all-confirm = Tümünü onayla
+join-requests-decline-all-heading = { $count ->
+    [one] İstek reddedilsin mi?
+   *[other] { $count } isteğin tümü reddedilsin mi?
+}
+join-requests-decline-all-body = Katılmayı bekleyen herkes geri çevrilir. Yeniden isteyebilirler.
+join-requests-decline-all-confirm = Tümünü reddet
+join-requests-all-approved = Tüm istekler onaylandı
+join-requests-all-declined = Tüm istekler reddedildi
+join-requests-all-failed = İstekler yanıtlanamadı: { $error }

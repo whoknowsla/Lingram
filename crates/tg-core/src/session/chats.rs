@@ -613,10 +613,15 @@ impl Session {
                     // one above.
                     about_links: crate::links::profile_links(&FormattedText::parse(&full["bio"])),
                     linked_chat_id: 0,
+                    // Nobody asks to join a one-to-one chat.
+                    pending_join_requests: 0,
+                    can_manage_join_requests: false,
                 })
             }
             ChatKind::BasicGroup => {
                 let (group, full) = self.basic_group_with_full_info(chat.basic_group_id).await?;
+                let (can_manage_join_requests, pending_join_requests) =
+                    self.join_request_facts(&chat, &group).await;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -653,10 +658,14 @@ impl Session {
                     // can be linked to a channel.
                     about_links: Vec::new(),
                     linked_chat_id: 0,
+                    pending_join_requests,
+                    can_manage_join_requests,
                 })
             }
             ChatKind::Supergroup { .. } => {
                 let (group, full) = self.supergroup_with_full_info(chat.supergroup_id).await?;
+                let (can_manage_join_requests, pending_join_requests) =
+                    self.join_request_facts(&chat, &group).await;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -687,7 +696,27 @@ impl Session {
                     reads_all_group_messages: false,
                     about_links: Vec::new(),
                     linked_chat_id: full["linked_chat_id"].as_i64().unwrap_or(0),
+                    pending_join_requests,
+                    can_manage_join_requests,
                 })
+            }
+        }
+    }
+
+    /// Whether this account may answer the chat's join requests, and how
+    /// many are waiting. The count is asked only of someone who may answer
+    /// them; a read that fails leaves the entry closed rather than the
+    /// profile unopened.
+    async fn join_request_facts(&self, chat: &Chat, group: &Value) -> (bool, i64) {
+        let status = ChatMemberStatus::parse(&group["status"]);
+        if !crate::join_requests::can_manage(chat.kind, status) {
+            return (false, 0);
+        }
+        match self.pending_join_requests(chat.id).await {
+            Ok(pending) => (true, pending),
+            Err(error) => {
+                tracing::warn!(%error, "reading the pending join requests failed");
+                (true, 0)
             }
         }
     }
