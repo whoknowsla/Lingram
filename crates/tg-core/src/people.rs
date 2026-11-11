@@ -121,6 +121,7 @@ mod tests {
         User {
             is_contact: false,
             is_mutual_contact: false,
+            reads_all_group_messages: false,
             id,
             first_name: first.to_owned(),
             last_name: String::new(),

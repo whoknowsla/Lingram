@@ -4603,27 +4603,8 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
         Err(error) => {
             tracing::warn!(%error, chat_id = chat.id, "loading public chat preview failed");
             ChatProfile {
-                title: chat.title.clone(),
-                kind: chat.kind,
-                user_kind: None,
-                is_saved_messages: false,
-                username: String::new(),
-                phone_number: String::new(),
-                about: String::new(),
-                presence: None,
-                is_premium: false,
-                member_count: None,
-                invite_link: String::new(),
                 message_auto_delete_time: chat.message_auto_delete_time,
-                can_set_auto_delete: false,
-                can_edit: false,
-                can_get_members: false,
-                secret_chat: None,
-                can_block: false,
-                is_blocked: false,
-                can_report: false,
-                can_read_event_log: false,
-                supergroup_id: 0,
+                ..ChatProfile::bare(chat.id, chat.kind, chat.title.clone())
             }
         }
     };

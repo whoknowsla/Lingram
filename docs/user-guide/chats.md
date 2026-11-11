@@ -260,12 +260,23 @@ The **Chat information** list has one row for each detail, read as the
 detail's name and its value: the kind of chat, the username, the phone
 number, the person's status, the number of members or subscribers, the
 description or bio, the invite link, and, for a secret chat, its encryption
-state and self-destruct timer, or an ordinary chat's auto-delete timer.
+state and self-destruct timer, or an ordinary chat's auto-delete timer. The
+last row is the chat's **ID**, the number bots and other Telegram apps know
+it by.
+
+Two rows appear only when they apply, straight after the kind of chat:
+
+- **Restriction**, when Telegram restricts what a person or a channel shows
+  you, with the reason Telegram gives, and "Content marked as sensitive"
+  when Telegram marks it so;
+- **Group messages**, for a bot: "Reads every message in its groups", or
+  "Reads only commands and messages addressed to it". A bot that reads every
+  message sees everything written in any group it is added to.
 
 - `Up` and `Down` read the rows.
 - Rows that say "press Enter to copy", such as the username, phone number,
-  bio and invite link, copy their value when you press `Enter`. Lingram says
-  what was copied.
+  bio, invite link and ID, copy their value when you press `Enter`. Lingram
+  says what was copied.
 
 Below the list are the buttons that apply to the chat and to what you are
 allowed to do in it:
@@ -289,7 +300,8 @@ The **Show** drop-down chooses which people are listed: **Members** (or
 
 - `Up` and `Down` move between people. Each row says the person's name and
   their role, such as creator, administrator, bot or restricted, and any
-  title they have.
+  title they have. A bot that can read every message in the group is said
+  as "bot that reads every message".
 - `Enter` copies the person's username.
 - The `Menu` key or `Shift+F10` opens what you can do about them; see
   [Moderating members](#moderating-members).

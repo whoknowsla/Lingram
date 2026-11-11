@@ -589,6 +589,10 @@ impl Session {
                     // A one-to-one chat has no administrators and no log.
                     can_read_event_log: false,
                     supergroup_id: 0,
+                    id: chat.id,
+                    restriction_reason: restriction_reason(&raw_user),
+                    has_sensitive_content: has_sensitive_content(&raw_user),
+                    reads_all_group_messages: user.reads_all_group_messages,
                 })
             }
             ChatKind::BasicGroup => {
@@ -620,6 +624,11 @@ impl Session {
                     // `getChatEventLog` is a supergroup request.
                     can_read_event_log: false,
                     supergroup_id: 0,
+                    id: chat.id,
+                    // `basicGroup` carries no restriction information.
+                    restriction_reason: String::new(),
+                    has_sensitive_content: false,
+                    reads_all_group_messages: false,
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -648,6 +657,10 @@ impl Session {
                     can_report: crate::report::can_report_chat(chat.can_be_reported, false),
                     can_read_event_log: ChatMemberStatus::parse(&group["status"]).is_privileged(),
                     supergroup_id: chat.supergroup_id,
+                    id: chat.id,
+                    restriction_reason: restriction_reason(&group),
+                    has_sensitive_content: has_sensitive_content(&group),
+                    reads_all_group_messages: false,
                 })
             }
         }
@@ -854,6 +867,24 @@ impl Session {
     }
 }
 
+/// Why Telegram restricts a user's or a supergroup's content, from its
+/// `restriction_info` (null when there is none), cleaned for speech.
+fn restriction_reason(object: &Value) -> String {
+    crate::text::sanitize_spoken(
+        object["restriction_info"]["restriction_reason"]
+            .as_str()
+            .unwrap_or("")
+            .trim(),
+    )
+}
+
+/// Whether the same `restriction_info` marks the content as sensitive.
+fn has_sensitive_content(object: &Value) -> bool {
+    object["restriction_info"]["has_sensitive_content"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
 /// One `chatMember` as the Members tab and the moderation menus show it.
 ///
 /// `user` is the person behind a user member, when TDLib could describe
@@ -882,6 +913,9 @@ pub(crate) fn member_entry(
                 .unwrap_or_else(|| t!("core-user-fallback-name", id = user_id.to_string())),
             username: user.as_ref().map(User::first_username).unwrap_or_default(),
             status,
+            reads_all_group_messages: user
+                .as_ref()
+                .is_some_and(|user| user.reads_all_group_messages),
             is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
         },
         // A chat posting as itself: named from the store if it is known, and
@@ -898,6 +932,7 @@ pub(crate) fn member_entry(
             username: String::new(),
             status,
             is_bot: false,
+            reads_all_group_messages: false,
         },
     })
 }
@@ -1046,6 +1081,51 @@ mod tests {
         let entry = member_entry(&channel, None, |_| Some("News".into())).expect("a chat");
         assert_eq!((entry.user_id, entry.name.as_str()), (0, "News"));
         assert!(member_entry(&json!({"@type": "chatMember"}), None, |_| None).is_none());
+    }
+
+    /// A restriction is a remote sentence and is cleaned like one; a null
+    /// `restriction_info`, TDLib's "none", restricts nothing.
+    #[test]
+    fn a_restriction_reason_is_read_and_cleaned() {
+        let restricted = json!({
+            "@type": "supergroup",
+            "restriction_info": {
+                "@type": "restrictionInfo",
+                "restriction_reason": " Blocked here\u{200b} ",
+                "has_sensitive_content": true,
+            },
+        });
+        assert_eq!(restriction_reason(&restricted), "Blocked here");
+        assert!(has_sensitive_content(&restricted));
+        let open = json!({"@type": "user", "restriction_info": null});
+        assert_eq!(restriction_reason(&open), "");
+        assert!(!has_sensitive_content(&open));
+    }
+
+    /// The bot's privacy fact is read from its type, and only a bot has it.
+    #[test]
+    fn a_bot_that_reads_every_message_says_so() {
+        let bot = |reads: bool| {
+            User::parse(&json!({
+                "@type": "user",
+                "id": 9,
+                "type": {"@type": "userTypeBot", "can_read_all_group_messages": reads},
+            }))
+        };
+        assert!(bot(true).reads_all_group_messages);
+        assert!(!bot(false).reads_all_group_messages);
+        let person = User::parse(&json!({
+            "@type": "user",
+            "id": 3,
+            "type": {"@type": "userTypeRegular", "can_read_all_group_messages": true},
+        }));
+        assert!(!person.reads_all_group_messages);
+        let raw = json!({
+            "member_id": {"@type": "messageSenderUser", "user_id": 9},
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&raw, Some(bot(true)), |_| None).expect("a member");
+        assert!(entry.is_bot && entry.reads_all_group_messages);
     }
 
     /// Unarchiving from the action bar hands every setting back to the

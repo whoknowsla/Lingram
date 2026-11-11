@@ -1397,6 +1397,56 @@ pub struct ChatProfile {
     /// The supergroup behind this chat, 0 for anything else. The event log
     /// and the spam reports address the supergroup, not the chat.
     pub supergroup_id: i64,
+    /// The chat's own identifier: the number TDLib, bots and other clients
+    /// address it by. A sighted user reads it off the screen; here it is a
+    /// row that can be copied.
+    pub id: ChatId,
+    /// Why Telegram restricts what this person or this channel shows,
+    /// cleaned for speech (`restrictionInfo.restriction_reason` of the user
+    /// or the supergroup). Empty when nothing is restricted.
+    pub restriction_reason: String,
+    /// The same object's `has_sensitive_content`: content Telegram marks as
+    /// sensitive, with or without a reason.
+    pub has_sensitive_content: bool,
+    /// For a bot, whether it reads every message of the groups it is in
+    /// ([`User::reads_all_group_messages`]). False for anything else.
+    pub reads_all_group_messages: bool,
+}
+
+impl ChatProfile {
+    /// A profile that knows only the chat's identity: every server fact
+    /// absent and every entry point closed. The starting point for a profile
+    /// a full read could not complete, so a surface built from it offers
+    /// nothing it was not told it may.
+    pub fn bare(id: ChatId, kind: ChatKind, title: String) -> ChatProfile {
+        ChatProfile {
+            title,
+            kind,
+            user_kind: None,
+            is_saved_messages: false,
+            username: String::new(),
+            phone_number: String::new(),
+            about: String::new(),
+            presence: None,
+            is_premium: false,
+            member_count: None,
+            invite_link: String::new(),
+            message_auto_delete_time: 0,
+            can_set_auto_delete: false,
+            can_edit: false,
+            can_get_members: false,
+            secret_chat: None,
+            can_block: false,
+            is_blocked: false,
+            can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
+            id,
+            restriction_reason: String::new(),
+            has_sensitive_content: false,
+            reads_all_group_messages: false,
+        }
+    }
 }
 
 /// One member of a group or channel, as the profile's Members tab shows them.
@@ -1422,6 +1472,9 @@ pub struct ChatMemberEntry {
     pub username: String,
     pub status: ChatMemberStatus,
     pub is_bot: bool,
+    /// A bot that reads every message here, not only what is addressed to
+    /// it ([`User::reads_all_group_messages`]): a privacy fact the row says.
+    pub reads_all_group_messages: bool,
 }
 
 /// One page of `getSupergroupMembers`, or the whole membership of a basic
@@ -1450,6 +1503,10 @@ pub struct User {
     /// In this account's contacts, and this account in theirs
     /// (`user.is_mutual_contact`).
     pub is_mutual_contact: bool,
+    /// A bot that reads every message of the groups it is in, not only the
+    /// commands and replies addressed to it
+    /// (`userTypeBot.can_read_all_group_messages`). False for a person.
+    pub reads_all_group_messages: bool,
 }
 
 /// A sender performing a transient action in a conversation header.
@@ -1995,6 +2052,10 @@ impl User {
             is_premium: v["is_premium"].as_bool().unwrap_or(false),
             is_contact: v["is_contact"].as_bool().unwrap_or(false),
             is_mutual_contact: v["is_mutual_contact"].as_bool().unwrap_or(false),
+            reads_all_group_messages: v["type"]["@type"] == "userTypeBot"
+                && v["type"]["can_read_all_group_messages"]
+                    .as_bool()
+                    .unwrap_or(false),
         }
     }
 

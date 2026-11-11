@@ -73,6 +73,12 @@ content-profile-invite-link = Davet bağlantısı
 content-profile-encryption = Şifreleme
 content-profile-self-destruct = Yok etme zamanlayıcısı
 content-profile-auto-delete = Otomatik silme
+content-profile-id = Kimlik
+content-profile-restriction = Kısıtlama
+content-profile-sensitive = İçerik hassas olarak işaretlenmiş
+content-profile-group-messages = Grup mesajları
+content-profile-bot-reads-all = Gruplarındaki her mesajı okur
+content-profile-bot-reads-addressed = Yalnızca komutları ve kendisine yazılan mesajları okur
 content-type-bot = Bot
 content-type-secret-chat = Gizli sohbet
 content-type-person = Kişi
@@ -107,6 +113,7 @@ content-media-all = { $shown } { $kind }
 ## Üyeler
 
 content-member-bot = bot
+content-member-bot-reads-all = her mesajı okuyan bot
 content-member-creator = sahip
 content-member-administrator = yönetici
 content-member-restricted = kısıtlı

@@ -997,6 +997,7 @@ pub(crate) fn accessibility_fixture() -> gtk::ListBox {
         is_premium: false,
         is_contact: true,
         is_mutual_contact: true,
+        reads_all_group_messages: false,
     };
     for user in [
         person(1, "Ada", "Byron", tg_core::types::UserPresence::Online),

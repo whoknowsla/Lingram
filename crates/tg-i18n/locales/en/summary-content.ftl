@@ -98,6 +98,15 @@ content-profile-invite-link = Invite link
 content-profile-encryption = Encryption
 content-profile-self-destruct = Self-destruct timer
 content-profile-auto-delete = Auto-delete
+# The chat's own number, as bots and other clients address it.
+content-profile-id = ID
+# Why Telegram restricts this person's or this channel's content.
+content-profile-restriction = Restriction
+content-profile-sensitive = Content marked as sensitive
+# A bot's row: what it can read in the groups it is in.
+content-profile-group-messages = Group messages
+content-profile-bot-reads-all = Reads every message in its groups
+content-profile-bot-reads-addressed = Reads only commands and messages addressed to it
 content-type-bot = Bot
 content-type-secret-chat = Secret chat
 content-type-person = Person
@@ -161,6 +170,8 @@ content-media-all = { $shown } { $kind }
 ## Members
 
 content-member-bot = bot
+# A bot that can read every message in the group, not only commands.
+content-member-bot-reads-all = bot that reads every message
 content-member-creator = creator
 content-member-administrator = administrator
 content-member-restricted = restricted

@@ -453,6 +453,36 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         }
     };
     rows.push(ProfileRow::plain(t!("content-profile-type"), type_name));
+    // Straight after the type: a restriction explains why the rest of the
+    // chat may be missing, and nothing else on the page would say so.
+    let restriction: Vec<String> = [
+        profile.restriction_reason.trim().to_owned(),
+        if profile.has_sensitive_content {
+            t!("content-profile-sensitive")
+        } else {
+            String::new()
+        },
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect();
+    if !restriction.is_empty() {
+        rows.push(ProfileRow::plain(
+            t!("content-profile-restriction"),
+            restriction.join(". "),
+        ));
+    }
+    // What a bot can see of a group is a privacy fact about everyone in it.
+    if profile.user_kind == Some(UserKind::Bot) {
+        rows.push(ProfileRow::plain(
+            t!("content-profile-group-messages"),
+            if profile.reads_all_group_messages {
+                t!("content-profile-bot-reads-all")
+            } else {
+                t!("content-profile-bot-reads-addressed")
+            },
+        ));
+    }
 
     if !profile.username.trim().is_empty() {
         let username = format!("@{}", profile.username.trim().trim_start_matches('@'));
@@ -532,6 +562,17 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         rows.push(ProfileRow::plain(
             t!("content-profile-auto-delete"),
             self_destruct_timer_label(profile.message_auto_delete_time),
+        ));
+    }
+    // Last: the number is for passing on, to a bot or another client, and
+    // the least of what a listener arrowing down the page wants first. As
+    // digits, never grouped, so what is copied is what TDLib reads.
+    if profile.id != 0 {
+        let id = profile.id.to_string();
+        rows.push(ProfileRow::copyable(
+            t!("content-profile-id"),
+            id.clone(),
+            id,
         ));
     }
     rows
@@ -632,7 +673,13 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
     // items of a list.
     if member.is_bot {
         label.push_str(", ");
-        label.push_str(&t!("content-member-bot"));
+        // A bot that reads every message is the one fact about it that
+        // concerns everybody else in the chat.
+        label.push_str(&if member.reads_all_group_messages {
+            t!("content-member-bot-reads-all")
+        } else {
+            t!("content-member-bot")
+        });
     }
     let standing = match member.status {
         ChatMemberStatus::Creator { .. } => Some(t!("content-member-creator")),
@@ -3874,6 +3921,7 @@ mod tests {
             username: String::new(),
             status,
             is_bot,
+            reads_all_group_messages: false,
         };
         assert_eq!(
             chat_member_label(&member(
@@ -3895,6 +3943,12 @@ mod tests {
         assert_eq!(
             chat_member_label(&member("Helper", ChatMemberStatus::Member, true)),
             "Helper, bot"
+        );
+        let mut reader = member("Logger", ChatMemberStatus::Member, true);
+        reader.reads_all_group_messages = true;
+        assert_eq!(
+            chat_member_label(&reader),
+            "Logger, bot that reads every message"
         );
         let mut named = member("Cleo", ChatMemberStatus::Member, false);
         named.username = "cleo".into();
@@ -3953,6 +4007,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -3992,6 +4047,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -4011,6 +4067,59 @@ mod tests {
         );
         assert_eq!(row("Type").narration(), "Type, Channel");
         assert_eq!(profile_row_copied(row("Username")), "Username copied");
+    }
+
+    /// The id is the last row and copies as plain digits; a restriction is
+    /// said right after the type; a bot says what it can read.
+    #[test]
+    fn the_id_restriction_and_bot_access_rows() {
+        let channel = ChatProfile {
+            restriction_reason: "Unavailable in your country".into(),
+            has_sensitive_content: true,
+            ..ChatProfile::bare(
+                -1_001_234_567_890,
+                ChatKind::Supergroup { is_channel: true },
+                "News".into(),
+            )
+        };
+        let rows = chat_profile_rows(&channel, NOW);
+        assert_eq!(rows[1].name, "Restriction");
+        assert_eq!(
+            rows[1].value,
+            "Unavailable in your country. Content marked as sensitive"
+        );
+        let id = rows.last().expect("an id row");
+        assert_eq!(id.copy.as_deref(), Some("-1001234567890"));
+        assert_eq!(id.narration(), "ID, -1001234567890, press Enter to copy");
+
+        let bot = |reads| ChatProfile {
+            user_kind: Some(UserKind::Bot),
+            reads_all_group_messages: reads,
+            ..ChatProfile::bare(9, ChatKind::Private { user_id: 9 }, "Helper".into())
+        };
+        let access = |profile: &ChatProfile| {
+            chat_profile_rows(profile, NOW)
+                .into_iter()
+                .find(|row| row.name == "Group messages")
+                .map(|row| row.value)
+        };
+        assert_eq!(
+            access(&bot(true)).as_deref(),
+            Some("Reads every message in its groups")
+        );
+        assert_eq!(
+            access(&bot(false)).as_deref(),
+            Some("Reads only commands and messages addressed to it")
+        );
+        let person = ChatProfile {
+            user_kind: Some(UserKind::Regular),
+            ..bot(true)
+        };
+        assert_eq!(access(&person), None);
+        // Nothing restricted, nothing said.
+        assert!(chat_profile_rows(&person, NOW)
+            .iter()
+            .all(|row| row.name != "Restriction"));
     }
 
     #[test]
@@ -4872,6 +4981,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();

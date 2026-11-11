@@ -344,6 +344,7 @@ mod tests {
             is_premium: false,
             is_contact: false,
             is_mutual_contact: false,
+            reads_all_group_messages: false,
         }
     }
 
