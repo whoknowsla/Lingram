@@ -73,7 +73,7 @@ the reason is given. Use another Telegram app for these tasks when you need them
 - The blocked list in Settings > Privacy and security can unblock people but
   not add them. People are blocked from their own chat; a group member
   cannot be blocked from one of their messages.
-- Up to four accounts can be signed in at once. The account menu does not
+- Up to ten accounts can be signed in at once. The account menu does not
   show how many unread messages each account has, and the order of accounts
   cannot be changed.
 

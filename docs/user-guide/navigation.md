@@ -73,7 +73,7 @@ The menu holds, in this order:
   entries are radio items, so your screen reader says which account is the
   current one.
 - **Add Account**: sign in to another account. It is present only while
-  fewer than four accounts are signed in.
+  fewer than ten accounts are signed in.
 
 ## Searching for chats
 
@@ -240,7 +240,7 @@ Lingram uses two kinds of secondary window.
 
 ## Several accounts
 
-Up to four Telegram accounts can be signed in at once. All of them stay
+Up to ten Telegram accounts can be signed in at once. All of them stay
 connected and receive notifications, whichever one is on screen. An account
 that is not on screen does not move focus, and its connection changes and
 sign-in progress are not announced. Activating a notification switches to the
@@ -257,7 +257,7 @@ named after the account you will return to, "Cancel and return to" followed
 by that account's name. `Escape` does the same. Cancelling removes the
 unfinished account and returns you to the other one.
 
-When four accounts are signed in, **Add Account** is no longer in the menu.
+When ten accounts are signed in, **Add Account** is no longer in the menu.
 Log out of one from its Settings tab before adding another.
 
 ### Switching accounts

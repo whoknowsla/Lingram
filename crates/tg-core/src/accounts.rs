@@ -5,10 +5,9 @@
 //! every account is a numbered directory under the data directory, every
 //! account owns its own TDLib client, and the id is allocated as
 //! `max(existing) + 1` so a removed account's number is never handed to a
-//! different person. Unigram caps the selector at four accounts
-//! (`Views/Host/RootPage.xaml.cs:459`); TDLib itself imposes no limit — one
-//! process may create as many client ids as it likes — so the cap is a
-//! product decision and [`MAX_ACCOUNTS`] is the whole of it here.
+//! different person. TDLib itself imposes no limit on accounts — one process
+//! may create as many client ids as it likes — so the cap is a product
+//! decision and [`MAX_ACCOUNTS`] is the whole of it here.
 //!
 //! Two deliberate divergences from Unigram, both in favour of not losing
 //! data:
@@ -18,7 +17,7 @@
 //!   instead. A registry file that goes missing must never cost the user
 //!   their message database.
 //! * The display name, user id and phone number of every account are cached
-//!   in the registry, so the account menu can name all four accounts before
+//!   in the registry, so the account menu can name every account before
 //!   their sessions have finished connecting. They are refreshed from
 //!   `getMe` on every sign-in, so the cache can go stale but never wrong for
 //!   long — it is a label, never an authorization decision.
@@ -27,9 +26,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// How many accounts may be signed in at once. Matches Unigram; TDLib has no
-/// limit of its own.
-pub const MAX_ACCOUNTS: usize = 4;
+/// How many accounts may be signed in at once. TDLib has no limit of its own;
+/// each account is one more TDLib client kept connected, so the cap keeps the
+/// account menu short enough to arrow through and the memory bounded.
+pub const MAX_ACCOUNTS: usize = 10;
 
 /// One known account. `user_id == 0` means "the directory exists but nobody
 /// has finished signing in to it yet" — a freshly added account, or one whose
@@ -1114,7 +1114,7 @@ mod tests {
         use std::error::Error as _;
         assert_eq!(
             AddError::Full.to_string(),
-            "4 accounts are already signed in"
+            "10 accounts are already signed in"
         );
         let refused = AddError::Directory(std::io::ErrorKind::PermissionDenied.into());
         assert_eq!(

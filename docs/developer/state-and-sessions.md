@@ -121,7 +121,7 @@ is. It is ported from Unigram's `LifetimeService`:
   display name, user identifier and phone number for each, so the account
   menu can name them before their sessions connect. The cache is refreshed
   from `getMe` on sign-in and is never used to authorise anything.
-- At most `MAX_ACCOUNTS` (4) accounts, as in Unigram; TDLib itself has no
+- At most `MAX_ACCOUNTS` (10) accounts; TDLib itself has no
   limit. `Registry::can_add` is the only place the cap is enforced.
 
 Identifiers are never reused. `next_id` is one past the highest identifier

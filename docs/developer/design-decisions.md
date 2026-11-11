@@ -124,7 +124,7 @@ Other clients paint a bot's reply keyboard permanently over the message box. Lin
 
 ### 24. The account limit of four is a product decision
 
-TDLib places no limit on how many clients one process creates; the receive thread routes answers by client ID. Unigram hides Add Account at four accounts (`Views/Host/RootPage.xaml.cs`), and `tg_core::accounts::MAX_ACCOUNTS` (4) matches it.
+TDLib places no limit on how many clients one process creates; the receive thread routes answers by client ID. Add Account is hidden once `tg_core::accounts::MAX_ACCOUNTS` (10) accounts are signed in: every account is a TDLib client that stays connected, so the cap bounds the memory and keeps the account menu short enough to arrow through.
 
 ### 25. Desktop notifications are presented by tg-gtk
 
