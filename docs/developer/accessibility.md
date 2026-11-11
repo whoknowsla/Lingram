@@ -187,7 +187,7 @@ The keyboard policy lives in `crates/tg-gtk/src/focus.rs`.
   `Ctrl+Tab` and `Ctrl+Shift+Tab` hop the same way. When the target cannot take
   focus, the key is left to GTK rather than swallowed.
 - `focus_list(list)` focuses a row: the focused child, the selected row or the
-  first row. `grab_focus` on a `gtk::ListBox` focuses the box and leaves its
+  first row, whichever is shown (a row a filter has hidden is skipped). `grab_focus` on a `gtk::ListBox` focuses the box and leaves its
   cursor unset, so the first arrow key finds no cursor and focus leaves the
   list. `list_focus_widget` returns the row that represents a list in the
   `Tab` cycle.

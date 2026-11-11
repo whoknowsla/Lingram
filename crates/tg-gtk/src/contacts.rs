@@ -68,6 +68,8 @@ struct Inner {
     search_timer: RefCell<Option<glib::SourceId>>,
     /// Whether the list has been read at least once.
     loaded: Cell<bool>,
+    /// A read of the whole list is under way.
+    reading: Cell<bool>,
     /// Set while one of the tab's questions is up over the window, which
     /// then answers Escape itself.
     dialog_open: Cell<bool>,
@@ -94,9 +96,17 @@ impl Contacts {
         }
     }
 
-    /// Redraws every row's presence, which goes stale on its own.
+    /// Redraws every row's presence, which goes stale on its own, and reads
+    /// the list again if it has never been read: the first read may have
+    /// failed.
     pub fn refresh(&self) {
         refresh_rows(&self.inner);
+        if !self.inner.loaded.get()
+            && self.inner.session.auth_state().borrow().clone() == tg_core::types::AuthState::Ready
+        {
+            let inner = Rc::clone(&self.inner);
+            glib::spawn_future_local(async move { read_contacts(&inner).await });
+        }
     }
 
     /// Whether a question of this tab's is up.
@@ -234,6 +244,7 @@ pub fn build(
         searches: Cell::new(0),
         search_timer: RefCell::new(None),
         loaded: Cell::new(false),
+        reading: Cell::new(false),
         dialog_open: Cell::new(false),
         on_open: RefCell::new(None),
         on_call: RefCell::new(None),
@@ -490,38 +501,22 @@ fn keep_description_current(inner: &Rc<Inner>) {
 }
 
 /// Subscribes, then reads: a change between the two arrives as an event
-/// and is applied over the snapshot.
+/// and is applied over the snapshot. The surface exists before the account
+/// has signed in, and TDLib refuses `getContacts` until then, so the read
+/// waits for authorization.
 fn load(inner: &Rc<Inner>) {
     let mut events = inner.session.subscribe(EventFilter::Users);
+    let mut auth = inner.session.auth_state();
     let weak = Rc::downgrade(inner);
     glib::spawn_future_local(async move {
-        let session = match weak.upgrade() {
-            Some(inner) => Arc::clone(&inner.session),
-            None => return,
-        };
-        let read = session.contacts().await;
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        match read {
-            Ok(users) => {
-                let my_id = inner.session.store.my_id();
-                for user in users {
-                    if contacts::is_listed(&user, my_id) {
-                        upsert(&inner, user);
-                    }
-                }
-                inner.loaded.set(true);
-                show_status(&inner);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "contacts could not be read");
-                inner
-                    .status
-                    .set_label(&t!("contacts-read-failed", error = error.to_string()));
+        while *auth.borrow_and_update() != tg_core::types::AuthState::Ready {
+            if auth.changed().await.is_err() {
+                return;
             }
         }
-        drop(inner);
+        if let Some(inner) = weak.upgrade() {
+            read_contacts(&inner).await;
+        }
         while let Some(event) = events.recv().await {
             let SemanticEvent::UserUpdated { user_id } = event else {
                 continue;
@@ -532,6 +527,35 @@ fn load(inner: &Rc<Inner>) {
             apply_user(&inner, user_id);
         }
     });
+}
+
+/// Reads the whole list and draws it over whatever rows there are. A read
+/// that fails says so and is tried again the next time the tab is shown.
+async fn read_contacts(inner: &Rc<Inner>) {
+    if inner.reading.replace(true) {
+        return;
+    }
+    inner.status.set_label(&t!("contacts-reading"));
+    let read = inner.session.contacts().await;
+    inner.reading.set(false);
+    match read {
+        Ok(users) => {
+            let my_id = inner.session.store.my_id();
+            for user in users {
+                if contacts::is_listed(&user, my_id) {
+                    upsert(inner, user);
+                }
+            }
+            inner.loaded.set(true);
+            show_status(inner);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "contacts could not be read");
+            inner
+                .status
+                .set_label(&t!("contacts-read-failed", error = error.to_string()));
+        }
+    }
 }
 
 /// Brings one user's row in line with the store.

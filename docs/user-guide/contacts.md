@@ -59,7 +59,10 @@ username matches, and `Down` moves from the search box into the list.
 The menu holds **Send message**, **Voice call**, **Video call**, **Start
 secret chat**, **View profile**, **Edit contact…**, **Share contact…** and
 **Delete contact**. A bot saved as a contact cannot be called and has no
-secret chats, and cannot be shared, so its menu has none of those. A deleted
+secret chats, and cannot be shared, so its menu has none of those.
+**Share contact…** is offered only for a contact whose phone number you can
+see: a contact sent to a chat carries the number and the name, and without
+the number it would name nobody. A deleted
 account's menu holds only **Delete contact**.
 
 ## Adding a contact

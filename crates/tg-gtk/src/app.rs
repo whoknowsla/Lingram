@@ -1924,7 +1924,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             if !in_conversation_window
                 && tabs_for_escape.visible_child_name().as_deref() == Some(ShellTab::Contacts.id())
             {
-                if contacts_for_escape.dialog_open() {
+                // A question, the Sort by list or a contact's menu answers
+                // the key itself.
+                if contacts_for_escape.dialog_open()
+                    || focus::focus_is_inside_popover(&shell_window)
+                {
                     return glib::Propagation::Proceed;
                 }
                 if !contacts_for_escape.escape() {

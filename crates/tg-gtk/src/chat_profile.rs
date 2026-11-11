@@ -846,9 +846,10 @@ impl ContactButtons {
                 }
             }
         };
-        show();
-
+        // Subscribed before the first drawing: a change between the two
+        // arrives as an event and is drawn over it.
         let mut events = session.subscribe(EventFilter::Users);
+        show();
         let show_on_change = show.clone();
         let following = glib::spawn_future_local(async move {
             while let Some(event) = events.recv().await {

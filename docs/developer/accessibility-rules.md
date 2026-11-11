@@ -148,7 +148,8 @@ rules are added or removed.
     focuses the box and leaves the cursor row unset; the first `Up` or
     `Down` then finds no cursor, `keynav-failed` fires and focus leaves the
     list. Always call `focus::focus_list`, which focuses the focused,
-    selected or first row.
+    selected or first row that is shown: a row a search has filtered out
+    cannot take focus and is never chosen.
 
 18. **Initial focus is claimed after the chat list fills.** GTK gives
     start-up focus to the first focusable widget, now the navigation menu,

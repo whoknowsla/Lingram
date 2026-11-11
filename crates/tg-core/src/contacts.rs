@@ -248,10 +248,12 @@ pub fn can_edit(user: &User, my_id: UserId) -> bool {
     is_listed(user, my_id)
 }
 
-/// Whether `user`'s card can be sent to a chat: a real person with an
-/// account, this one included.
+/// Whether `user`'s card can be sent to a chat: a real person whose number
+/// this account knows, this account included. A card carries the number
+/// and the names only (`inputMessageContact` has no account in it), so a
+/// card without the number would name nobody.
 pub fn can_share(user: &User) -> bool {
-    user.id != 0 && user.kind == UserKind::Regular
+    user.id != 0 && user.kind == UserKind::Regular && !user.phone_number.trim().is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -451,7 +453,7 @@ mod tests {
             id,
             first_name: first.into(),
             last_name: last.into(),
-            phone_number: String::new(),
+            phone_number: "15550100".into(),
             usernames: Vec::new(),
             kind: UserKind::Regular,
             is_online: presence == UserPresence::Online,
@@ -605,6 +607,16 @@ mod tests {
         person.is_contact = true;
         assert!(!can_add(&person, 1));
         assert!(can_edit(&person, 1));
+    }
+
+    #[test]
+    fn a_card_is_offered_only_for_a_known_number() {
+        let mut hidden = user(5, "P", "", UserPresence::Unknown);
+        hidden.phone_number.clear();
+        assert!(!can_share(&hidden));
+        assert!(!contact_menu(&hidden, 1).contains(&MenuEntry::Item(ContactAction::Share)));
+        hidden.phone_number = "447700900123".into();
+        assert!(can_share(&hidden));
     }
 
     #[test]
