@@ -15,6 +15,7 @@ pub mod commands;
 mod completion;
 pub mod composer;
 pub mod config;
+pub mod contacts;
 mod diff;
 pub mod events;
 pub mod group_call;

@@ -4,7 +4,9 @@
 //!
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
+mod contacts;
 mod shortcuts;
+pub use contacts::*;
 pub use shortcuts::*;
 
 use tg_core::accounts::AccountRecord;
@@ -457,12 +459,7 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         ));
     }
     if !profile.phone_number.trim().is_empty() {
-        let number = profile.phone_number.trim();
-        let number = if number.starts_with('+') {
-            number.to_owned()
-        } else {
-            format!("+{number}")
-        };
+        let number = phone_number_display(&profile.phone_number);
         rows.push(ProfileRow::copyable(
             t!("content-profile-phone"),
             number.clone(),
@@ -1122,6 +1119,16 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
                 parts.push(t!("content-poll-votes", count = poll.total_voter_count));
             }
         }
+        MessageContent::Contact(contact) => {
+            parts.push(t!("content-contact"));
+            let name = contact.full_name();
+            if !name.trim().is_empty() {
+                parts.push(name);
+            }
+            if details && !contact.phone_number.trim().is_empty() {
+                parts.push(phone_number_display(&contact.phone_number));
+            }
+        }
         MessageContent::Other { kind, caption } => {
             parts.push(kind.clone());
             push_caption(&mut parts, caption);
@@ -1129,6 +1136,17 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
     }
     parts.retain(|p| !p.is_empty());
     parts.join(", ")
+}
+
+/// A phone number as TDLib keeps it (digits only) written the way it is
+/// dialled from anywhere: with its leading plus.
+pub fn phone_number_display(number: &str) -> String {
+    let number = number.trim();
+    if number.is_empty() || number.starts_with('+') {
+        number.to_owned()
+    } else {
+        format!("+{number}")
+    }
 }
 
 fn push_caption(parts: &mut Vec<String>, caption: &str) {
@@ -3393,6 +3411,7 @@ mod tests {
 
     fn chat(title: &str) -> Chat {
         Chat {
+            action_bar: None,
             id: 1,
             kind: ChatKind::Private { user_id: 5 },
             supergroup_id: 0,

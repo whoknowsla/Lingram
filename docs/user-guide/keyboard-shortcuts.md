@@ -92,7 +92,8 @@ mode, Delete, Copy text and Forward act on all selected messages.
 - **Start or end selection mode** starts selection mode with the focused
   message selected; pressed again, it clears the selection and ends the mode.
 - **Delete** opens the delete question for the focused message, or for every
-  selected message in selection mode.
+  selected message in selection mode. On the **Contacts** tab the same key
+  deletes the focused contact.
 - **Save file** works on a message with a photo, video, file or other media.
 - **Try sending again** works on a message that failed to send.
 - **Open selectable text** opens the message's text in a read-only window
@@ -156,6 +157,20 @@ replace it while you search.
 | `Enter` | Open the chat. |
 | `Menu`, `Shift+F10` | Open the chat's context menu. |
 | `Left`, `Right` | Do nothing, so that a chat is never opened by accident. |
+
+### Contacts tab
+
+This table lists the keys of the contact list on the **Contacts** tab; see
+[Contacts](contacts.md).
+
+| Key | Action |
+| --- | --- |
+| `Up`, `Down` | Move between contacts. |
+| `Enter` | Open the conversation with the contact. |
+| `Delete` | Delete the contact, after a question. This is the **Delete** shortcut. |
+| `Menu`, `Shift+F10` | Open the contact's menu. |
+| `Down` in **Search contacts** | Move to the first contact shown. |
+| `Escape` | Clear the search; with no search, return to the **Chats** tab. |
 
 ### Search box
 
@@ -434,7 +449,9 @@ These keys are refused for every command, because they already mean
 something everywhere:
 
 - a modifier key on its own (Shift, Control, Alt and the lock keys);
-- `Space`, `Backspace`, `Tab`, `Escape` and the `Menu` key;
+- `Backspace`, `Escape` and the `Menu` key;
+- `Space` and `Tab` on their own, with `Shift` or with `Alt`. With `Ctrl`
+  held they can be shortcuts, as `Ctrl+Tab` and `Ctrl+Space` are;
 - `Insert`, which is the screen reader's own modifier key;
 - `Shift+F10`, which opens context menus;
 - `Enter` without a modifier, which activates rows and confirms the

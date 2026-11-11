@@ -952,7 +952,8 @@ impl Controller {
             | SemanticEvent::GroupCallParticipantsChanged { .. }
             | SemanticEvent::NotificationChanged { .. }
             | SemanticEvent::NotificationsSynchronized { .. }
-            | SemanticEvent::ChatFoldersChanged => {}
+            | SemanticEvent::ChatFoldersChanged
+            | SemanticEvent::UserUpdated { .. } => {}
         }
     }
 

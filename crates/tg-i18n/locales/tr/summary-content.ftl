@@ -28,6 +28,7 @@ content-sticker = Çıkartma
 content-sticker-emoji = { $emoji } çıkartması
 content-quiz = Test
 content-anonymous-poll = Anonim anket
+content-contact = Kişi
 content-poll = Anket
 content-poll-final = Kesin sonuçlar
 content-poll-votes = { $count } oy

@@ -345,6 +345,7 @@ fn build(app: &adw::Application) {
     shortcut_pages.set_size_request(320, -1);
     shortcut_pages.append(&crate::settings::categories_fixture());
     shortcut_pages.append(&crate::settings::language_fixture());
+    shortcut_pages.append(&crate::contacts::accessibility_fixture());
     for open in [None, Some(tg_core::shortcuts::Category::History)] {
         let view = crate::settings::shortcuts_fixture(&shortcuts_env, open);
         view.set_vexpand(true);
@@ -431,6 +432,7 @@ fn chat_row(chat: &Chat, facts: &tg_summary::ChatRowFacts, now: i64) -> gtk::Lis
 /// A chat whose last message arrived ten minutes before `now`.
 fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64, now: i64) -> Chat {
     Chat {
+        action_bar: None,
         id,
         kind,
         supergroup_id: 0,

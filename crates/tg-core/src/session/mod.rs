@@ -156,6 +156,8 @@ mod bots;
 mod calls;
 mod chat_admin;
 mod chats;
+mod contacts;
+pub use contacts::{ContactDetails, ImportOutcome};
 mod files;
 mod history;
 mod messaging;

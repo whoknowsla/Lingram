@@ -48,8 +48,8 @@ when its session is replaced or its account removed, with the same teardown as
 shutdown: the draft written, calls stopped, the conversation window destroyed.
 
 Inside a surface, an inner `gtk::Stack` switches between the sign-in pages
-(`auth::build`) and the main interface, which is an `adw::ViewStack` of two
-tabs, Chats and Settings, with an `adw::ViewSwitcher` above it.
+(`auth::build`) and the main interface, which is an `adw::ViewStack` of three
+tabs, Chats, Contacts and Settings, with an `adw::ViewSwitcher` above it.
 
 ## Key bindings: per surface and global
 
@@ -164,6 +164,24 @@ focus to the row it was opened from.
 - Keyboard shortcuts puts its own pages on the same navigation view: a page
   per shortcut category, one level deeper.
 
+## Contacts
+
+The Contacts tab (`crates/tg-gtk/src/contacts.rs`) is a search entry, the
+**Sort by** drop-down, the **Add contact…** button and the contact list, in
+that `Tab` order. The list is one stop; `Tab` from it returns to the tab
+list and `Shift+Tab` to **Add contact…**. Each row is one node named by
+`tg_summary::contact_row_label`, with the avatar and labels inside it
+decoration. `Enter` opens the conversation on the Chats tab, the history's
+**Delete** key deletes, and the menu is `tg_core::contacts::contact_menu`.
+The two forms are `crates/tg-gtk/src/contact_form.rs`; sharing a contact
+reuses the forward picker (`forward::present_contact`). How the list keeps
+up with the server is invariant 145, and what the forms write is invariant
+146.
+
+`Escape` on the tab clears a search; with none it shows the Chats tab, so it
+never reaches past the tab to close a conversation. While one of the tab's
+questions is up (`Contacts::dialog_open`) the key is left to the question.
+
 ## Tab regions
 
 Every list is one `Tab` stop: arrows move within it, `Tab` and `Shift+Tab`
@@ -203,8 +221,9 @@ one stop between the tab switcher and the page.
 
 `Escape` is bound once per surface, in the capture phase, on the surface root
 and on the conversation window. A popover that has focus, a dialog presented in
-the window, and a hand-built window each own `Escape` first. On the Settings tab
-the shell then asks `Settings::go_back`. Everything else is decided by
+the window, and a hand-built window each own `Escape` first. On the Contacts
+tab the shell asks `Contacts::escape` and otherwise shows the Chats tab. On the
+Settings tab the shell asks `Settings::go_back`. Everything else is decided by
 `tg_core::interaction::resolve_escape`, innermost first, and the first rung
 that applies is the whole answer:
 

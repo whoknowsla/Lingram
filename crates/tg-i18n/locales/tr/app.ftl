@@ -17,6 +17,7 @@ app-navigation-menu-description = Kayıtlı Mesajlar, grup ya da kanal oluşturm
 ## Sekmeler, sayfalar ve pencereler
 
 app-tab-chats = Sohbetler
+app-tab-contacts = Kişiler
 app-tab-settings = Ayarlar
 app-sidebar = Sohbetler
 app-conversation = Sohbet

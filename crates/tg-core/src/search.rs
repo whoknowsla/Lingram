@@ -194,6 +194,7 @@ mod tests {
 
     fn chat(id: ChatId, title: &str) -> Chat {
         Chat {
+            action_bar: None,
             id,
             kind: ChatKind::Private { user_id: id },
             supergroup_id: 0,

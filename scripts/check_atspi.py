@@ -341,6 +341,8 @@ def assert_tree(root) -> None:
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
+        "Ada Byron, Online",
+        "Grace, Last seen within a week",
         "General, 4 shortcuts",
         "Message history, 11 shortcuts",
         "Reply: R",
@@ -362,6 +364,8 @@ def assert_tree(root) -> None:
         "Alice, 10:15, This is a short message",
         "You, 10:16, A long message can be opened in the read-only message text dialog",
         "News Channel, 10:17, Release notes, Leave a comment",
+        "Ada Byron, Online",
+        "Grace, Last seen within a week",
         "Account. Your name, username, bio and phone number",
         "Appearance. Theme, message text size, and where conversations open",
     ]

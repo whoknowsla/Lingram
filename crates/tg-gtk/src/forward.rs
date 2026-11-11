@@ -1,4 +1,4 @@
-//! "Forward to…" chat picker.
+//! "Forward to…" chat picker, which also sends a contact's card.
 //!
 //! Unigram routes every forward through a chat chooser and then calls
 //! `forwardMessages` per target with the `send_copy` / `remove_caption`
@@ -36,6 +36,10 @@ struct Picker {
     timer: RefCell<Option<glib::SourceId>>,
 }
 
+/// What a chosen chat is handed: the session and announcer that outlive the
+/// picker, the chat, and its title when it has one.
+type OnChosen = Box<dyn Fn(Arc<Session>, Announcer, ChatId, Option<String>)>;
+
 /// Opens the picker. `message_ids` are forwarded from `from_chat_id` to
 /// whichever chat the user activates.
 pub fn present(
@@ -48,10 +52,95 @@ pub fn present(
     if message_ids.is_empty() {
         return;
     }
+    let send_copy = gtk::CheckButton::with_label(&t!("forward-without-author"));
+    send_copy.update_property(&[gtk::accessible::Property::Label(&t!(
+        "forward-without-author"
+    ))]);
+    let option = send_copy.downgrade();
+    open_picker(
+        session,
+        announcer,
+        parent,
+        &t!("forward-title", count = message_ids.len()),
+        Some(send_copy.upcast_ref()),
+        Box::new(move |session, announcer, chat_id, title| {
+            let send_copy = option.upgrade().is_some_and(|check| check.is_active());
+            forward(
+                session,
+                announcer,
+                chat_id,
+                title,
+                from_chat_id,
+                message_ids.clone(),
+                send_copy,
+            );
+        }),
+    );
+}
+
+/// Opens the picker for sending `user`'s contact card to a chat.
+pub fn present_contact(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    parent: &gtk::Window,
+    user: tg_core::types::User,
+) {
+    let name = tg_summary::contact_name(&user);
+    open_picker(
+        session,
+        announcer,
+        parent,
+        &t!("contacts-share-title", name = name.as_str()),
+        None,
+        Box::new(move |session, announcer, chat_id, title| {
+            let user = user.clone();
+            let name = name.clone();
+            glib::spawn_future_local(async move {
+                // Refused here rather than sent and refused: a chat that
+                // takes no messages says so in words the user has heard
+                // before.
+                let allowed = session.store.send_rights(chat_id).text;
+                if !allowed {
+                    announcer.announce(Class::Urgent, &t!("contacts-share-refused"));
+                    return;
+                }
+                match session.send_contact(chat_id, None, None, &user).await {
+                    Ok(()) => announcer.announce(
+                        Class::Info,
+                        &match title {
+                            Some(title) => {
+                                t!("contacts-shared", name = name.as_str(), title = title)
+                            }
+                            None => t!("contacts-shared-unnamed", name = name.as_str()),
+                        },
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, to_chat_id = chat_id, "sending a contact failed");
+                        announcer.announce(
+                            Class::Urgent,
+                            &t!("contacts-share-failed", error = error.to_string()),
+                        );
+                    }
+                }
+            });
+        }),
+    );
+}
+
+/// The chooser itself: a search over the same three searches the sidebar
+/// uses, the result list, and `option` under it when the purpose has one.
+fn open_picker(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    parent: &gtk::Window,
+    title: &str,
+    option: Option<&gtk::Widget>,
+    on_chosen: OnChosen,
+) {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(t!("forward-title", count = message_ids.len()))
+        .title(title)
         .default_width(420)
         .default_height(520)
         .build();
@@ -78,11 +167,6 @@ pub fn present(
         .vexpand(true)
         .build();
 
-    let send_copy = gtk::CheckButton::with_label(&t!("forward-without-author"));
-    send_copy.update_property(&[gtk::accessible::Property::Label(&t!(
-        "forward-without-author"
-    ))]);
-
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.set_margin_top(12);
     content.set_margin_bottom(12);
@@ -90,7 +174,9 @@ pub fn present(
     content.set_margin_end(12);
     content.append(&entry);
     content.append(&scroller);
-    content.append(&send_copy);
+    if let Some(option) = option {
+        content.append(option);
+    }
     window.set_child(Some(&content));
 
     let picker = Rc::new(Picker {
@@ -170,8 +256,6 @@ pub fn present(
         announcer,
         #[weak]
         window,
-        #[weak]
-        send_copy,
         move |_, row| {
             let Ok(index) = usize::try_from(row.index()) else {
                 return;
@@ -185,71 +269,79 @@ pub fn present(
                 .chat(chat_id)
                 .map(|c| c.title)
                 .filter(|t| !t.is_empty());
-            let send_copy = send_copy.is_active();
-            let ids = message_ids.clone();
-            let count = ids.len();
             // The session, not the picker: the picker goes with the window
-            // closed on the next line, and the request outlives both.
+            // closed below, and the request outlives both. Read before the
+            // window closes, so an option inside it still answers.
             let session = Arc::clone(&picker.session);
-            // Captions travel with the messages: the only option this picker
-            // offers is "without quoting" (`send_copy`).
-            let remove_caption = false;
+            on_chosen(session, announcer.clone(), chat_id, title);
             window.close();
-            glib::spawn_future_local(clone!(
-                #[strong]
-                announcer,
-                async move {
-                    match session
-                        .forward_messages(chat_id, from_chat_id, ids, send_copy, remove_caption)
-                        .await
-                    {
-                        Ok(sent) if sent == count => {
-                            announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
-                        }
-                        // TDLib refuses single messages with a null in the
-                        // answer, not with an error: say what really went.
-                        Ok(sent) => {
-                            tracing::warn!(
-                                to_chat_id = chat_id,
-                                from_chat_id,
-                                count,
-                                sent,
-                                "some messages could not be forwarded"
-                            );
-                            announcer.announce(
-                                Class::Urgent,
-                                &if sent == 0 {
-                                    t!("forward-none", count = count)
-                                } else {
-                                    t!("forward-partial", sent = sent, count = count)
-                                },
-                            )
-                        }
-                        Err(error) => {
-                            // The announcement carries the reason; the log
-                            // keeps what is needed to find out why. Never the
-                            // titles: those are the user's chats.
-                            tracing::warn!(
-                                %error,
-                                to_chat_id = chat_id,
-                                from_chat_id,
-                                count,
-                                "forwarding messages failed"
-                            );
-                            announcer.announce(
-                                Class::Urgent,
-                                &t!("forward-failed", error = error.to_string()),
-                            )
-                        }
-                    }
-                }
-            ));
         }
     ));
 
     focus::ignore_horizontal_arrows(&list);
     window.present();
     entry.grab_focus();
+}
+
+/// Forwards the messages and says what really went.
+fn forward(
+    session: Arc<Session>,
+    announcer: Announcer,
+    chat_id: ChatId,
+    title: Option<String>,
+    from_chat_id: ChatId,
+    ids: Vec<MessageId>,
+    send_copy: bool,
+) {
+    let count = ids.len();
+    // Captions travel with the messages: the only option this picker
+    // offers is "without quoting" (`send_copy`).
+    let remove_caption = false;
+    glib::spawn_future_local(async move {
+        match session
+            .forward_messages(chat_id, from_chat_id, ids, send_copy, remove_caption)
+            .await
+        {
+            Ok(sent) if sent == count => {
+                announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
+            }
+            // TDLib refuses single messages with a null in the
+            // answer, not with an error: say what really went.
+            Ok(sent) => {
+                tracing::warn!(
+                    to_chat_id = chat_id,
+                    from_chat_id,
+                    count,
+                    sent,
+                    "some messages could not be forwarded"
+                );
+                announcer.announce(
+                    Class::Urgent,
+                    &if sent == 0 {
+                        t!("forward-none", count = count)
+                    } else {
+                        t!("forward-partial", sent = sent, count = count)
+                    },
+                )
+            }
+            Err(error) => {
+                // The announcement carries the reason; the log keeps what is
+                // needed to find out why. Never the titles: those are the
+                // user's chats.
+                tracing::warn!(
+                    %error,
+                    to_chat_id = chat_id,
+                    from_chat_id,
+                    count,
+                    "forwarding messages failed"
+                );
+                announcer.announce(
+                    Class::Urgent,
+                    &t!("forward-failed", error = error.to_string()),
+                )
+            }
+        }
+    });
 }
 
 /// What is said once the messages have gone: how many, and where to — the

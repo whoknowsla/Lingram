@@ -20,6 +20,8 @@ mod chat_list;
 mod chat_profile;
 mod chat_search;
 mod chat_view;
+mod contact_form;
+mod contacts;
 mod emoji;
 mod event_log;
 mod ffi;

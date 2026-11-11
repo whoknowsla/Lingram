@@ -32,6 +32,7 @@ content-sticker = Sticker
 content-sticker-emoji = { $emoji } Sticker
 content-quiz = Quiz
 content-anonymous-poll = Anonymous poll
+content-contact = Contact
 content-poll = Poll
 # A closed poll, whose results will not change any more.
 content-poll-final = Final results

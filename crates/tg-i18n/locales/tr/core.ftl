@@ -56,6 +56,24 @@ core-chat-report = Şikâyet et…
 core-chat-delete = Sohbeti sil
 core-chat-call-submenu = Ara
 
+## Kişiler sekmesi: sıralama ve bir kişinin menüsü.
+
+core-contacts-sort-name = Ad
+core-contacts-sort-last-seen = Son görülme
+core-contact-send-message = Mesaj gönder
+core-contact-view-profile = Profili görüntüle
+core-contact-edit = Kişiyi düzenle…
+core-contact-share = Kişiyi paylaş…
+core-contact-delete = Kişiyi sil
+
+## Yeni biriyle yapılan sohbetin üstündeki çubuk.
+
+core-action-bar-add-contact-named = { $name } kişisini kişilere ekle
+core-action-bar-add-contact = Kişilere ekle
+core-action-bar-share-phone = Telefon numaramı paylaş
+core-action-bar-report-spam = İstenmeyen ileti olarak bildir
+core-action-bar-dismiss = Kapat
+
 ## Mesajlar seçiliyken açılan menü.
 
 core-selection-forward = { $count } mesajı ilet…

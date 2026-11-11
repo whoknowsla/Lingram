@@ -57,6 +57,25 @@ core-chat-delete = Delete chat
 # The submenu holding Voice call and Video call.
 core-chat-call-submenu = Call
 
+## The Contacts tab: its order and the menu on a contact.
+
+core-contacts-sort-name = Name
+core-contacts-sort-last-seen = Last seen
+core-contact-send-message = Send message
+core-contact-view-profile = View profile
+core-contact-edit = Edit contact…
+core-contact-share = Share contact…
+core-contact-delete = Delete contact
+
+## The bar above a conversation with someone new.
+
+# $name is the person's first name.
+core-action-bar-add-contact-named = Add { $name } to contacts
+core-action-bar-add-contact = Add to contacts
+core-action-bar-share-phone = Share my phone number
+core-action-bar-report-spam = Report spam
+core-action-bar-dismiss = Dismiss
+
 ## The menu while messages are selected; each entry counts what it acts on.
 
 core-selection-forward = { $count ->

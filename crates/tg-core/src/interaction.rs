@@ -286,18 +286,20 @@ pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellTab {
     Chats,
+    Contacts,
     Settings,
 }
 
 impl ShellTab {
     /// Every tab, in the order the tab list shows them and the tab keys
     /// walk them.
-    pub const ALL: [ShellTab; 2] = [ShellTab::Chats, ShellTab::Settings];
+    pub const ALL: [ShellTab; 3] = [ShellTab::Chats, ShellTab::Contacts, ShellTab::Settings];
 
     /// The page name the tab is registered under in the view stack.
     pub fn id(self) -> &'static str {
         match self {
             ShellTab::Chats => "chats",
+            ShellTab::Contacts => "contacts",
             ShellTab::Settings => "settings",
         }
     }

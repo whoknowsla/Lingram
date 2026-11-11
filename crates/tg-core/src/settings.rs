@@ -223,6 +223,8 @@ pub struct AppSettings {
     /// decides until then, and an explicit choice overrides it from then on
     /// (`tg_i18n::resolve`).
     pub language: Option<String>,
+    /// The order the Contacts tab lists people in.
+    pub contacts_sort: crate::contacts::ContactSort,
 }
 
 /// Each field on its own: one value this version cannot read — a colour
@@ -252,6 +254,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             shortcuts,
             auto_download,
             language,
+            contacts_sort,
         } = &mut settings;
         read_field(&fields, &["sound_cues"], sound_cues);
         read_field(&fields, &["verbosity"], verbosity);
@@ -270,6 +273,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         read_field(&fields, &["shortcuts"], shortcuts);
         read_field(&fields, &["auto_download"], auto_download);
         read_field(&fields, &["language"], language);
+        read_field(&fields, &["contacts_sort"], contacts_sort);
         Ok(settings)
     }
 }
@@ -340,6 +344,7 @@ impl Default for AppSettings {
             shortcuts: Overrides::default(),
             auto_download: AutoDownloadChoices::default(),
             language: None,
+            contacts_sort: crate::contacts::ContactSort::default(),
         }
     }
 }
@@ -511,6 +516,7 @@ mod tests {
                 choices
             },
             language: Some("tr".into()),
+            contacts_sort: crate::contacts::ContactSort::LastSeen,
         }
     }
 
