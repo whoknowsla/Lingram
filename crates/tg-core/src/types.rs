@@ -2200,12 +2200,13 @@ pub struct DownloadProgress {
 }
 
 impl DownloadProgress {
-    /// Whole percent done, rounded down so it says 100 only once the file is
-    /// complete; `None` while the size is unknown.
+    /// Whole percent done, rounded down and at most 99: a download under way
+    /// is not complete even when every byte has arrived and TDLib has not yet
+    /// said so. `None` while the size is unknown.
     pub fn percent(self) -> Option<u8> {
         (self.total > 0).then(|| {
             let done = self.downloaded.clamp(0, self.total);
-            u8::try_from((done.saturating_mul(100) / self.total).min(100)).unwrap_or(100)
+            u8::try_from((done.saturating_mul(100) / self.total).min(99)).unwrap_or(99)
         })
     }
 
@@ -3430,6 +3431,11 @@ mod download_tests {
             .download_progress()
             .expect("downloading");
         assert_eq!(almost.percent(), Some(99));
+        // Every byte in, completion not yet said: still under way.
+        let arrived = file(true, false, 2048, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(arrived.percent(), Some(99));
         let no_size = file(true, false, 100, 0)
             .download_progress()
             .expect("downloading");

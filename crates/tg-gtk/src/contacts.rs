@@ -55,6 +55,9 @@ struct Inner {
     status: gtk::Label,
     /// One row per contact shown, by user id.
     rows: RefCell<HashMap<UserId, gtk::ListBoxRow>>,
+    /// The sentence each row was last drawn with, so a redraw that would say
+    /// the same leaves the row alone.
+    drawn: RefCell<HashMap<UserId, String>>,
     /// The contacts the rows were last drawn from, which the list's sort and
     /// filter functions read.
     users: Rc<RefCell<HashMap<UserId, User>>>,
@@ -224,6 +227,7 @@ pub fn build(
         list,
         status,
         rows: RefCell::new(HashMap::new()),
+        drawn: RefCell::new(HashMap::new()),
         users: Rc::new(RefCell::new(HashMap::new())),
         order: Rc::new(Cell::new(order)),
         matches: Rc::new(RefCell::new(None)),
@@ -329,6 +333,10 @@ fn wire_search(inner: &Rc<Inner>) {
                         }
                         Err(error) => {
                             tracing::warn!(%error, "contact search failed");
+                            // The list goes back to every contact rather than
+                            // keep an older query's matches under this text.
+                            inner.matches.replace(None);
+                            inner.list.invalidate_filter();
                             let said = t!("contacts-search-failed", error = error.to_string());
                             inner.status.set_label(&said);
                             inner.announcer.announce(Class::Urgent, &said);
@@ -555,6 +563,7 @@ fn upsert(inner: &Rc<Inner>, user: User) {
             inner.users.borrow_mut().insert(user_id, user.clone());
             if changed {
                 fill_row(&row, &user, &label);
+                inner.drawn.borrow_mut().insert(user_id, label);
                 row.changed();
             }
         }
@@ -563,6 +572,7 @@ fn upsert(inner: &Rc<Inner>, user: User) {
             let row = gtk::ListBoxRow::builder().activatable(true).build();
             row.set_widget_name(&format!("u:{user_id}"));
             fill_row(&row, &user, &label);
+            inner.drawn.borrow_mut().insert(user_id, label);
             inner.list.append(&row);
             inner.rows.borrow_mut().insert(user_id, row);
         }
@@ -582,23 +592,22 @@ fn remove(inner: &Rc<Inner>, user_id: UserId) {
         return;
     };
     inner.users.borrow_mut().remove(&user_id);
+    inner.drawn.borrow_mut().remove(&user_id);
     let had_focus = row.has_focus();
     let index = row.index();
     inner.list.remove(&row);
     // Focus left on a removed row is focus nowhere: the row that took its
-    // place, or the one before it at the end, takes it instead.
+    // place, or the one before it at the end, takes it instead. Either may
+    // be filtered out by a search, and then refuses focus: the list, and
+    // failing that the search, take it.
     if had_focus {
-        let next = inner
+        let landed = inner
             .list
             .row_at_index(index)
-            .or_else(|| inner.list.row_at_index(index - 1));
-        match next {
-            Some(row) => {
-                row.grab_focus();
-            }
-            None => {
-                inner.search.grab_focus();
-            }
+            .or_else(|| inner.list.row_at_index(index - 1))
+            .is_some_and(|row| row.grab_focus());
+        if !landed && !focus::focus_list(&inner.list) {
+            inner.search.grab_focus();
         }
     }
 }
@@ -606,6 +615,7 @@ fn remove(inner: &Rc<Inner>, user_id: UserId) {
 /// Draws a row: the narration is the row's name, and everything inside it
 /// is decoration that says the same.
 fn fill_row(row: &gtk::ListBoxRow, user: &User, label: &str) {
+    let detail = tg_summary::contact_row_detail(user, now_unix());
     let name = tg_summary::contact_name(user);
     let avatar = style::avatar(&name, 40, tg_core::appearance::peer_color(user.id));
     let picture = gtk::Overlay::builder()
@@ -624,11 +634,7 @@ fn fill_row(row: &gtk::ListBoxRow, user: &User, label: &str) {
     let title = style::visual_label(&name, &["chat-title"]);
     title.set_halign(gtk::Align::Start);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let detail = label
-        .strip_prefix(name.as_str())
-        .map(|rest| rest.trim_start_matches(", "))
-        .unwrap_or("");
-    let subtitle = style::visual_label(detail, &["chat-preview"]);
+    let subtitle = style::visual_label(&detail, &["chat-preview"]);
     subtitle.set_halign(gtk::Align::Start);
     subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let text = gtk::Box::builder()
@@ -671,7 +677,13 @@ fn refresh_rows(inner: &Rc<Inner>) {
             .collect()
     };
     for (row, user) in rows {
-        fill_row(&row, &user, &tg_summary::contact_row_label(&user, now));
+        let label = tg_summary::contact_row_label(&user, now);
+        // A row that would say the same is left as it is.
+        if inner.drawn.borrow().get(&user.id) == Some(&label) {
+            continue;
+        }
+        fill_row(&row, &user, &label);
+        inner.drawn.borrow_mut().insert(user.id, label);
     }
     show_status(inner);
 }
@@ -680,18 +692,24 @@ fn refresh_rows(inner: &Rc<Inner>) {
 fn show_status(inner: &Rc<Inner>) {
     let matches = inner.matches.borrow();
     let users = inner.users.borrow();
-    let shown: Vec<User> = users
+    // Counted in place: this runs on every user change, and a copy of every
+    // contact for two numbers was a burst of allocation per presence tick.
+    let (shown, online) = users
         .values()
         .filter(|user| {
             matches
                 .as_ref()
                 .is_none_or(|matches| matches.contains(&user.id))
         })
-        .cloned()
-        .collect();
+        .fold((0, 0), |(shown, online), user| {
+            (
+                shown + 1,
+                online + usize::from(user.presence == tg_core::types::UserPresence::Online),
+            )
+        });
     inner.status.set_label(&tg_summary::contacts_status(
-        shown.len(),
-        contacts::online_count(&shown),
+        shown,
+        online,
         matches.is_some(),
     ));
 }
@@ -716,7 +734,10 @@ fn land_on(inner: &Rc<Inner>, user_id: UserId) {
             upsert(inner, user);
         }
     }
-    if let Some(row) = inner.rows.borrow().get(&user_id) {
+    // Taken out of the map first: focus signals run handlers, and none of
+    // them may find the map borrowed.
+    let row = inner.rows.borrow().get(&user_id).cloned();
+    if let Some(row) = row {
         row.grab_focus();
     }
 }
@@ -807,7 +828,8 @@ fn act(inner: &Rc<Inner>, user_id: UserId, action: ContactAction) {
                     if let Some(inner) = weak.upgrade() {
                         inner.dialog_open.set(false);
                         if !removed {
-                            if let Some(row) = inner.rows.borrow().get(&user_id) {
+                            let row = inner.rows.borrow().get(&user_id).cloned();
+                            if let Some(row) = row {
                                 row.grab_focus();
                             }
                         }

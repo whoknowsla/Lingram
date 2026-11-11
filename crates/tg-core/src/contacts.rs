@@ -64,21 +64,36 @@ impl ContactSort {
 }
 
 /// Whether `user` belongs in the contact list. The account itself never
-/// does, even when another device has saved it as a contact.
+/// does, even when another device has saved it as a contact; until the
+/// account's own id is known (`0`) nobody is listed, because the account
+/// cannot yet be told apart from anyone else.
 pub fn is_listed(user: &User, my_id: UserId) -> bool {
-    user.is_contact && user.id != 0 && user.id != my_id
+    user.is_contact && user.id != 0 && my_id != 0 && user.id != my_id
 }
 
 /// The name a contact is filed under: the first name, or the last name for
-/// someone saved without one. Folded to lower case so "alice" and "Alice"
-/// sort together.
-fn filing_name(user: &User) -> String {
-    let name = if user.first_name.trim().is_empty() {
-        &user.last_name
+/// someone saved without one.
+fn filing_name(user: &User) -> &str {
+    if user.first_name.trim().is_empty() {
+        user.last_name.trim()
     } else {
-        &user.first_name
-    };
-    name.trim().to_lowercase()
+        user.first_name.trim()
+    }
+}
+
+/// Two names in order with case folded, so "alice" and "Alice" sort
+/// together. Compared character by character: this runs inside the list's
+/// sort function, many times per sort, and allocates nothing.
+fn cmp_folded(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// The whole names, first then last, folded: the tie-break after the
+/// filing name.
+fn cmp_full_names(a: &User, b: &User) -> Ordering {
+    cmp_folded(&a.first_name, &b.first_name).then_with(|| cmp_folded(&a.last_name, &b.last_name))
 }
 
 /// How recently someone was seen, as a sort key: smaller is more recent.
@@ -102,13 +117,8 @@ fn presence_rank(presence: UserPresence) -> (u8, i64) {
 pub fn compare(a: &User, b: &User, sort: ContactSort) -> Ordering {
     let deleted = |user: &User| user.kind == UserKind::Deleted;
     let by_name = || {
-        filing_name(a)
-            .cmp(&filing_name(b))
-            .then_with(|| {
-                a.full_name()
-                    .to_lowercase()
-                    .cmp(&b.full_name().to_lowercase())
-            })
+        cmp_folded(filing_name(a), filing_name(b))
+            .then_with(|| cmp_full_names(a, b))
             .then_with(|| a.id.cmp(&b.id))
     };
     deleted(a).cmp(&deleted(b)).then_with(|| match sort {
@@ -193,9 +203,6 @@ pub fn new_contact_problem(
     if let Some(problem) = name_problem(first_name, last_name) {
         return Some(problem);
     }
-    if phone.trim().trim_start_matches('+').trim().is_empty() {
-        return Some(ContactProblem::PhoneEmpty);
-    }
     let Some(digits) = phone_digits(phone) else {
         return Some(ContactProblem::PhoneNotANumber);
     };
@@ -223,14 +230,6 @@ pub fn phone_prefill(calling_code: &str) -> String {
     } else {
         format!("+{code} ")
     }
-}
-
-/// Whether the edit form offers "Share my phone number". TDLib says whether
-/// sharing is needed at all (`userFullInfo.need_phone_number_privacy_exception`):
-/// the person cannot see the number under this account's privacy settings.
-/// Someone who can see it already is not asked.
-pub fn offers_phone_sharing(need_phone_number_privacy_exception: bool) -> bool {
-    need_phone_number_privacy_exception
 }
 
 /// Whether `user` can be saved as a new contact from their profile or a
@@ -348,13 +347,14 @@ pub fn contact_menu(user: &User, my_id: UserId) -> Vec<MenuEntry<ContactAction>>
     if user.kind == UserKind::Deleted {
         return vec![MenuEntry::Item(ContactAction::Delete)];
     }
-    let mut entries = vec![
-        MenuEntry::Item(ContactAction::SendMessage),
-        MenuEntry::Item(ContactAction::VoiceCall),
-        MenuEntry::Item(ContactAction::VideoCall),
-    ];
+    let mut entries = vec![MenuEntry::Item(ContactAction::SendMessage)];
+    // A bot can be written to, never called, and has no secret chats.
     if user.kind == UserKind::Regular {
-        entries.push(MenuEntry::Item(ContactAction::StartSecretChat));
+        entries.extend([
+            MenuEntry::Item(ContactAction::VoiceCall),
+            MenuEntry::Item(ContactAction::VideoCall),
+            MenuEntry::Item(ContactAction::StartSecretChat),
+        ]);
     }
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Item(ContactAction::ViewProfile));
@@ -558,6 +558,12 @@ mod tests {
         );
         assert_eq!(new_contact_problem("Ann", "", ""), Some(PhoneEmpty));
         assert_eq!(new_contact_problem("Ann", "", " + "), Some(PhoneEmpty));
+        // Doubled plus signs are not a number, however many digits follow.
+        assert_eq!(new_contact_problem("Ann", "", "++"), Some(PhoneNotANumber));
+        assert_eq!(
+            new_contact_problem("Ann", "", "++90"),
+            Some(PhoneNotANumber)
+        );
         // The calling code the field starts with is not yet a number.
         assert_eq!(new_contact_problem("Ann", "", "+90 "), Some(PhoneTooShort));
         assert_eq!(
@@ -616,6 +622,34 @@ mod tests {
             assert_eq!(ContactAction::from_id(action.id()), Some(action));
         }
         assert!(contact_menu(&contact, 5).is_empty());
+    }
+
+    #[test]
+    fn a_bot_contact_is_written_to_and_never_called() {
+        let mut bot = user(5, "Helper", "", UserPresence::Unknown);
+        bot.kind = UserKind::Bot;
+        let actions: Vec<ContactAction> = contact_menu(&bot, 1)
+            .iter()
+            .filter_map(|entry| match entry {
+                MenuEntry::Item(action) => Some(*action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                ContactAction::SendMessage,
+                ContactAction::ViewProfile,
+                ContactAction::Edit,
+                ContactAction::Delete
+            ]
+        );
+    }
+
+    #[test]
+    fn nobody_is_listed_before_the_account_is_known() {
+        let contact = user(5, "P", "", UserPresence::Unknown);
+        assert!(!is_listed(&contact, 0));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! the same contract the group and poll forms keep, so TDLib never refuses
 //! a form only after the window has gone.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -84,8 +84,13 @@ fn form(parent: &gtk::Window, announcer: &Announcer, title: &str, save_label: &s
 
 impl Form {
     /// Puts the buttons last, shows the window, and starts in the first
-    /// name.
-    fn present(&self) {
+    /// name. The form lives as long as its window: every handler holds it
+    /// weakly, so this is the one strong hold, dropped when the window goes.
+    fn present(self: &Rc<Self>) {
+        let keep = RefCell::new(Some(Rc::clone(self)));
+        self.window.connect_destroy(move |_| {
+            keep.borrow_mut().take();
+        });
         let buttons = button_row();
         buttons.append(&self.cancel);
         buttons.append(&self.save);
@@ -100,6 +105,19 @@ impl Form {
         self.first_name.grab_focus();
     }
 
+    /// After a refused save: the refusal stays on the status line, and Save
+    /// comes back only if what the form holds now could be saved. An edit
+    /// made while the request was out was not validated then.
+    fn after_refusal(&self, problem: Option<ContactProblem>, said: &str) {
+        match problem {
+            Some(problem) => self.show_problem(Some(problem)),
+            None => {
+                self.status.set_label(said);
+                self.save.set_sensitive(true);
+            }
+        }
+    }
+
     /// Draws the form's answer to "can this be saved": the button and the
     /// line that says why not.
     fn show_problem(&self, problem: Option<ContactProblem>) {
@@ -109,6 +127,15 @@ impl Form {
             None => t!("contacts-ready"),
         });
     }
+}
+
+/// What stops the new contact form from saving, as it reads now.
+fn problem_now(form: &Form, phone: &gtk::Entry) -> Option<ContactProblem> {
+    contacts::new_contact_problem(
+        &form.first_name.text(),
+        &form.last_name.text(),
+        &phone.text(),
+    )
 }
 
 /// Opens the new contact form. `on_added` receives the person once TDLib
@@ -231,15 +258,13 @@ pub fn present_new(
                     // a mistyped number can be corrected.
                     Ok(ImportOutcome::NotOnTelegram) => {
                         let said = t!("contacts-not-on-telegram", name = name);
-                        form.status.set_label(&said);
-                        form.save.set_sensitive(true);
+                        form.after_refusal(problem_now(&form, &phone), &said);
                         announcer.announce(Class::Urgent, &said);
                     }
                     Err(error) => {
                         tracing::warn!(%error, "importing a contact failed");
                         let said = t!("contacts-save-failed", error = error.to_string());
-                        form.status.set_label(&said);
-                        form.save.set_sensitive(true);
+                        form.after_refusal(problem_now(&form, &phone), &said);
                         announcer.announce(Class::Urgent, &said);
                     }
                 }
@@ -312,7 +337,9 @@ fn build_edit(
     } else {
         user.first_name.clone()
     };
-    let share = contacts::offers_phone_sharing(details.needs_phone_sharing).then(|| {
+    // Asked only when TDLib says the person cannot see the number now
+    // (`need_phone_number_privacy_exception`).
+    let share = details.needs_phone_sharing.then(|| {
         let share =
             gtk::CheckButton::with_label(&t!("contacts-share-phone", name = first.as_str()));
         share.update_property(&[gtk::accessible::Property::Description(&t!(
@@ -404,8 +431,13 @@ fn build_edit(
                     Err(error) => {
                         tracing::warn!(%error, "saving a contact failed");
                         let said = t!("contacts-save-failed", error = error.to_string());
-                        form.status.set_label(&said);
-                        form.save.set_sensitive(true);
+                        form.after_refusal(
+                            contacts::edit_contact_problem(
+                                &form.first_name.text(),
+                                &form.last_name.text(),
+                            ),
+                            &said,
+                        );
                         announcer.announce(Class::Urgent, &said);
                     }
                 }

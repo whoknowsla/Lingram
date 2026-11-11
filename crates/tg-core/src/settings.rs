@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::account::NetworkKind;
+use crate::contacts::ContactSort;
 use crate::shortcuts::Overrides;
 use crate::types::UserId;
 use tg_i18n::t;
@@ -224,7 +225,7 @@ pub struct AppSettings {
     /// (`tg_i18n::resolve`).
     pub language: Option<String>,
     /// The order the Contacts tab lists people in.
-    pub contacts_sort: crate::contacts::ContactSort,
+    pub contacts_sort: ContactSort,
 }
 
 /// Each field on its own: one value this version cannot read — a colour
@@ -344,7 +345,7 @@ impl Default for AppSettings {
             shortcuts: Overrides::default(),
             auto_download: AutoDownloadChoices::default(),
             language: None,
-            contacts_sort: crate::contacts::ContactSort::default(),
+            contacts_sort: ContactSort::default(),
         }
     }
 }
@@ -516,7 +517,7 @@ mod tests {
                 choices
             },
             language: Some("tr".into()),
-            contacts_sort: crate::contacts::ContactSort::LastSeen,
+            contacts_sort: ContactSort::LastSeen,
         }
     }
 

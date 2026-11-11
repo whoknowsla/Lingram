@@ -58,7 +58,9 @@ username matches, and `Down` moves from the search box into the list.
 
 The menu holds **Send message**, **Voice call**, **Video call**, **Start
 secret chat**, **View profile**, **Edit contact…**, **Share contact…** and
-**Delete contact**. A deleted account's menu holds only **Delete contact**.
+**Delete contact**. A bot saved as a contact cannot be called and has no
+secret chats, and cannot be shared, so its menu has none of those. A deleted
+account's menu holds only **Delete contact**.
 
 ## Adding a contact
 
@@ -108,8 +110,10 @@ In a chat where you cannot send messages, Lingram says "Contacts cannot be
 sent in this chat" instead.
 
 From an open conversation, choose **Contact…** in the Attach menu
-(`Ctrl+Shift+A`). **Send a contact** lists your contacts by name; type to
-narrow the list, and press `Enter` on the contact to send them to this chat.
+(`Ctrl+Shift+A`). **Send a contact** opens with focus in its search box,
+above a line counting your contacts and the list of them by name. Type to
+narrow the list (Lingram says so when nobody matches), press `Down` to move
+into it, and `Enter` on the contact to send them to this chat.
 
 ## From a person's profile
 
@@ -139,6 +143,10 @@ user, Report spam, Dismiss". The buttons can be:
 - **Report spam**: reports the chat;
 - **Unarchive**: moves the chat out of the archive;
 - **Dismiss**: removes the suggestions without doing anything.
+
+When you asked to join a group or channel that this person administers, the
+bar says so first, for example "You asked to join the group Book club, which
+this person administers", and offers only **Dismiss**.
 
 The suggestions go when Telegram says so, after you act on one or dismiss
 them.

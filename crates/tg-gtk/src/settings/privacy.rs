@@ -209,12 +209,18 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
             });
         }
         // The page starts at its question, which the visit to the category
-        // has already read and made answerable.
+        // has normally read and made answerable. Not yet read, or unreadable,
+        // it cannot take focus, and the first exception row does instead:
+        // the page never opens with focus nowhere.
         page.connect_shown({
             let combo = page_rules[0].combo.downgrade();
+            let always = page_rules[0].always.as_ref().map(|row| row.downgrade());
             move |_| {
-                if let Some(combo) = combo.upgrade() {
-                    combo.grab_focus();
+                let on_question = combo.upgrade().is_some_and(|combo| combo.grab_focus());
+                if !on_question {
+                    if let Some(always) = always.as_ref().and_then(|row| row.upgrade()) {
+                        always.grab_focus();
+                    }
                 }
             }
         });
@@ -282,9 +288,11 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
     // -- Contacts ---------------------------------------------------------
     let (contacts_section, contacts_list) = section(&t!("settings-privacy-section-contacts"), "");
     row.add_row(&contacts_section);
+    // "Reading…" until the server answers: an insensitive switch drawn off
+    // would read as a settled answer.
     let suggest = adw::SwitchRow::builder()
         .title(t!("settings-privacy-suggest"))
-        .subtitle(t!("settings-privacy-suggest-subtitle"))
+        .subtitle(t!("common-reading"))
         .sensitive(false)
         .build();
     contacts_list.append(&suggest);
@@ -295,7 +303,9 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
         &t!("settings-privacy-synced-delete"),
     );
     synced_button.add_css_class("destructive-action");
+    // Nothing to activate until the count is known.
     synced_button.set_visible(false);
+    synced_row.set_activatable(false);
     contacts_list.append(&synced_row);
     let synced_reads = Generation::default();
 

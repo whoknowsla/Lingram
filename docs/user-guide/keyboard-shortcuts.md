@@ -451,7 +451,9 @@ something everywhere:
 - a modifier key on its own (Shift, Control, Alt and the lock keys);
 - `Backspace`, `Escape` and the `Menu` key;
 - `Space` and `Tab` on their own, with `Shift` or with `Alt`. With `Ctrl`
-  held they can be shortcuts, as `Ctrl+Tab` and `Ctrl+Space` are;
+  held, `Tab` can be a shortcut for any command, as `Ctrl+Tab` is, and
+  `Space` only for a message history command, as `Ctrl+Space` is: anywhere
+  you type, `Ctrl+Space` often switches the keyboard's input method;
 - `Insert`, which is the screen reader's own modifier key;
 - `Shift+F10`, which opens context menus;
 - `Enter` without a modifier, which activates rows and confirms the

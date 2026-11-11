@@ -134,6 +134,22 @@ pub enum PrivacySetting {
 }
 
 impl PrivacySetting {
+    /// Every setting. The length makes a new variant a build break until it
+    /// is listed here, and the test below then demands it has a place.
+    pub const ALL: [PrivacySetting; 11] = [
+        PrivacySetting::LastSeen,
+        PrivacySetting::ProfilePhoto,
+        PrivacySetting::PhoneNumber,
+        PrivacySetting::Bio,
+        PrivacySetting::Birthdate,
+        PrivacySetting::Forwards,
+        PrivacySetting::Calls,
+        PrivacySetting::PeerToPeerCalls,
+        PrivacySetting::ChatInvites,
+        PrivacySetting::FoundByPhoneNumber,
+        PrivacySetting::VoiceMessages,
+    ];
+
     /// The settings with a page of their own, in the order the privacy list
     /// shows them: what others can see about you first, then what they may
     /// do to reach you.
@@ -1740,19 +1756,7 @@ mod tests {
     /// companion on another's, and never both.
     #[test]
     fn every_privacy_setting_has_exactly_one_place() {
-        let all = [
-            PrivacySetting::LastSeen,
-            PrivacySetting::ProfilePhoto,
-            PrivacySetting::PhoneNumber,
-            PrivacySetting::Bio,
-            PrivacySetting::Birthdate,
-            PrivacySetting::Forwards,
-            PrivacySetting::Calls,
-            PrivacySetting::PeerToPeerCalls,
-            PrivacySetting::ChatInvites,
-            PrivacySetting::FoundByPhoneNumber,
-            PrivacySetting::VoiceMessages,
-        ];
+        let all = PrivacySetting::ALL;
         for setting in all {
             let pages = PrivacySetting::PAGES
                 .iter()

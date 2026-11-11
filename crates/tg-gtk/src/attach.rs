@@ -542,13 +542,21 @@ fn choose_contact(ctx: Rc<Ctx>) {
             }
         };
         let my_id = ctx.session.store.my_id();
-        users.retain(|user| {
-            tg_core::contacts::is_listed(user, my_id) && tg_core::contacts::can_share(user)
-        });
+        users.retain(|user| tg_core::contacts::is_listed(user, my_id));
+        let had_contacts = !users.is_empty();
+        users.retain(tg_core::contacts::can_share);
         if users.is_empty() {
             (ctx.restore_focus)();
-            ctx.announcer
-                .announce(Class::Info, &t!("contacts-status-empty"));
+            // No contacts at all, or only ones whose card says nothing: bots
+            // and deleted accounts. The two are told apart.
+            ctx.announcer.announce(
+                Class::Info,
+                &if had_contacts {
+                    t!("attach-contact-none-shareable")
+                } else {
+                    t!("contacts-status-empty")
+                },
+            );
             return;
         }
         tg_core::contacts::sort(&mut users, tg_core::contacts::ContactSort::Name);
@@ -582,35 +590,61 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
     ]);
     let now = glib::real_time() / 1_000_000;
     let users = Rc::new(users);
+    // How many are shown, said where Contacts says it, and aloud when a
+    // search finds nobody: a list that empties in silence says nothing.
+    let status = crate::widgets::status_label(tg_summary::contacts_status(
+        users.len(),
+        tg_core::contacts::online_count(&users),
+        false,
+    ));
+    status.add_css_class("dim-label");
+    // The query as last typed, folded once per edit rather than per row.
+    let query = Rc::new(RefCell::new(String::new()));
     for user in users.iter() {
         crate::widgets::append_narration_row(&list, &tg_summary::contact_row_label(user, now));
     }
     crate::focus::ignore_horizontal_arrows(&list);
     {
         let users = Rc::clone(&users);
-        let search = search.downgrade();
+        let query = Rc::clone(&query);
         list.set_filter_func(move |row| {
-            let Some(query) = search.upgrade().map(|search| search.text().to_lowercase()) else {
-                return true;
-            };
-            let query = query.trim();
+            let query = query.borrow();
             if query.is_empty() {
                 return true;
             }
-            users.get(row.index().max(0) as usize).is_none_or(|user| {
-                user.full_name().to_lowercase().contains(query)
-                    || user
-                        .usernames
-                        .iter()
-                        .any(|name| name.to_lowercase().contains(query))
-            })
+            // A row that maps to no contact is hidden, never matched.
+            usize::try_from(row.index())
+                .ok()
+                .and_then(|index| users.get(index))
+                .is_some_and(|user| matches_query(user, &query))
         });
     }
     {
         let list = list.downgrade();
-        search.connect_search_changed(move |_| {
+        let status = status.downgrade();
+        let users = Rc::clone(&users);
+        let announcer = ctx.announcer.clone();
+        search.connect_search_changed(move |entry| {
+            let typed = entry.text().trim().to_lowercase();
+            *query.borrow_mut() = typed.clone();
             if let Some(list) = list.upgrade() {
                 list.invalidate_filter();
+            }
+            let shown: Vec<_> = users
+                .iter()
+                .filter(|user| typed.is_empty() || matches_query(user, &typed))
+                .cloned()
+                .collect();
+            let said = tg_summary::contacts_status(
+                shown.len(),
+                tg_core::contacts::online_count(&shown),
+                !typed.is_empty(),
+            );
+            if let Some(status) = status.upgrade() {
+                status.set_label(&said);
+            }
+            if !typed.is_empty() && shown.is_empty() {
+                announcer.announce(Class::Info, &said);
             }
         });
     }
@@ -637,6 +671,7 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
         .build();
     let content = crate::widgets::dialog_content(8);
     content.append(&search);
+    content.append(&status);
     content.append(&scroller);
     window.set_child(Some(&content));
 
@@ -644,7 +679,11 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
         let ctx = Rc::clone(&ctx);
         let window = window.downgrade();
         list.connect_row_activated(move |_, row| {
-            let Some(user) = users.get(row.index().max(0) as usize).cloned() else {
+            let Some(user) = usize::try_from(row.index())
+                .ok()
+                .and_then(|index| users.get(index))
+                .cloned()
+            else {
                 return;
             };
             if let Some(window) = window.upgrade() {
@@ -662,10 +701,13 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
                         Class::Info,
                         &t!("contacts-shared-unnamed", name = name.as_str()),
                     ),
-                    Err(error) => ctx.announcer.announce(
-                        Class::Urgent,
-                        &t!("contacts-share-failed", error = error.to_string()),
-                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, to_chat_id = ctx.chat_id, "sending a contact failed");
+                        ctx.announcer.announce(
+                            Class::Urgent,
+                            &t!("contacts-share-failed", error = error.to_string()),
+                        );
+                    }
                 }
             });
         });
@@ -681,7 +723,18 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
     crate::focus::wire_escape(&window);
     (ctx.set_modal)(true);
     window.present();
-    crate::focus::focus_list(&list);
+    // The search first, as in every picker: Down moves into the list.
+    search.grab_focus();
+}
+
+/// Whether a contact's name or one of their usernames holds `query`, which
+/// is already folded to lower case.
+fn matches_query(user: &tg_core::types::User, query: &str) -> bool {
+    user.full_name().to_lowercase().contains(query)
+        || user
+            .usernames
+            .iter()
+            .any(|name| name.to_lowercase().contains(query))
 }
 
 /// The poll as the form reads now: the question, every answer row (the

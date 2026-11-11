@@ -1042,11 +1042,18 @@ impl ChatView {
     /// The first of the action bar's buttons, while the bar is shown: the
     /// stop after the header's last button.
     pub fn action_bar_first_widget(&self) -> Option<gtk::Widget> {
-        self.inner
-            .action_bar
-            .is_visible()
-            .then(|| self.inner.action_bar.first_child())
-            .flatten()
+        if !self.inner.action_bar.is_visible() {
+            return None;
+        }
+        // A join request's note comes first and takes no focus.
+        let mut child = self.inner.action_bar.first_child();
+        while let Some(widget) = child {
+            if widget.is::<gtk::Button>() {
+                return Some(widget);
+            }
+            child = widget.next_sibling();
+        }
+        None
     }
 
     /// The last of the action bar's buttons, while the bar is shown: the stop
@@ -1470,8 +1477,21 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
         .as_ref()
         .map(|user| user.first_name.clone())
         .unwrap_or_default();
-    let buttons = tg_core::contacts::action_bar_buttons(&bar, peer.is_some());
-    let mut labels = Vec::with_capacity(buttons.len());
+    // The chat's kind says whether there is one person on the other side;
+    // the store only lends their first name, and may not have it yet.
+    let is_private = chat.kind.peer_user_id().is_some_and(|id| id != 0);
+    let buttons = tg_core::contacts::action_bar_buttons(&bar, is_private);
+    let mut labels = Vec::with_capacity(buttons.len() + 1);
+    // What a bar about a join request is about, said before its buttons.
+    if let Some(note) = tg_summary::action_bar_note(&bar) {
+        let label = gtk::Label::builder()
+            .label(&note)
+            .wrap(true)
+            .xalign(0.0)
+            .build();
+        inner.action_bar.append(&label);
+        labels.push(note);
+    }
     for kind in &buttons {
         let label = kind.label(&first_name);
         let button = gtk::Button::builder()
@@ -1493,7 +1513,17 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
         labels.push(label);
     }
     // Out of the bar: back to the header's search button, on to the history.
-    if let Some(first) = inner.action_bar.first_child() {
+    let first_button = {
+        let mut child = inner.action_bar.first_child();
+        while let Some(widget) = child.clone() {
+            if widget.is::<gtk::Button>() {
+                break;
+            }
+            child = widget.next_sibling();
+        }
+        child
+    };
+    if let Some(first) = first_button.clone() {
         let search = inner.search_button.downgrade();
         focus::make_single_tab_stop(&first, || None, move || search.upgrade().map(Cast::upcast));
     }
@@ -1507,7 +1537,7 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
     }
     inner.action_bar.set_visible(true);
     if had_focus {
-        if let Some(first) = inner.action_bar.first_child() {
+        if let Some(first) = first_button {
             first.grab_focus();
         }
     }
@@ -2929,10 +2959,27 @@ fn watch_download(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
             let event = if started {
                 events.recv().await
             } else {
-                glib::future_with_timeout(DOWNLOAD_START_WAIT, events.recv())
-                    .await
-                    .ok()
-                    .flatten()
+                match glib::future_with_timeout(DOWNLOAD_START_WAIT, events.recv()).await {
+                    Ok(event) => event,
+                    // A download TDLib has queued may begin late: it is
+                    // waited for while TDLib still calls it under way, and
+                    // given up only when nothing is downloading it.
+                    Err(_) => {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let queued = inner
+                            .session
+                            .store
+                            .file(file_id)
+                            .is_some_and(|file| file.download_progress().is_some());
+                        if !queued {
+                            break;
+                        }
+                        started = true;
+                        continue;
+                    }
+                }
             };
             if event.is_none() {
                 break;
@@ -3002,6 +3049,26 @@ fn refresh_download_rows(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
     };
     if rows.is_empty() {
         return;
+    }
+    // A download that has ended is written into the history's own copy of
+    // the message, so later redraws read it from there and stop asking the
+    // store for a state the message no longer lacks.
+    if let Some(file) = inner
+        .session
+        .store
+        .file(file_id)
+        .filter(|file| file.download_progress().is_none())
+    {
+        let mut loader = inner.loader.borrow_mut();
+        for (_, row) in &rows {
+            if let Row::Message(entry) = row {
+                let mut message = entry.message.clone();
+                if let Some(slot) = message.content.media_file_mut() {
+                    *slot = file.clone();
+                }
+                loader.window.update_message(message);
+            }
+        }
     }
     let chat = ChatRowContext::read(inner);
     let now = now_unix();

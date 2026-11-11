@@ -73,3 +73,5 @@ contacts-phone-shared = Telefon numaranız { $name } ile paylaşıldı
 contacts-phone-share-failed = Telefon numarası paylaşılamadı: { $error }
 contacts-bar-dismissed = Çubuk kapatıldı
 contacts-bar-dismiss-failed = Çubuk kapatılamadı: { $error }
+contacts-bar-join-request-channel = Bu kişinin yönettiği { $title } kanalına katılma isteği gönderdiniz
+contacts-bar-join-request-group = Bu kişinin yönettiği { $title } grubuna katılma isteği gönderdiniz

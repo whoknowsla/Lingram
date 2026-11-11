@@ -394,3 +394,4 @@ chat-view-action-bar-shown = This chat suggests: { $actions }
 attach-contact-title = Send a contact
 attach-contact-list = Your contacts
 attach-contact-list-description = Enter sends the contact to this chat
+attach-contact-none-shareable = None of your contacts can be sent: bots and deleted accounts have no card

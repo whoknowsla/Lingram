@@ -400,7 +400,7 @@ def assert_tree(root) -> None:
         value = Atspi.Value.get_current_value(bars[0])
         maximum = Atspi.Value.get_maximum_value(bars[0])
     except Exception as error:
-        raise AssertionError(f"the download progress bar has no value: {error}")
+        raise AssertionError(f"the download progress bar has no value: {error}") from error
     if maximum <= 0 or abs(value / maximum - 0.4) > 0.01:
         raise AssertionError(f"the download progress bar reads {value} of {maximum}, not 40%")
 

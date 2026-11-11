@@ -21,19 +21,43 @@ pub fn contact_name(user: &User) -> String {
     }
 }
 
-/// One row of the contact list, read as one sentence: the name, then how
-/// recently the person was online, as the conversation header says it.
+/// What a contact row says under the name: how recently the person was
+/// online, as the conversation header says it, or that it is a bot. Empty
+/// for a deleted account.
+pub fn contact_row_detail(user: &User, now_unix: i64) -> String {
+    match user.kind {
+        UserKind::Deleted => String::new(),
+        UserKind::Bot => t!("contacts-bot"),
+        UserKind::Regular => user_presence_label(user.presence, now_unix),
+    }
+}
+
+/// One row of the contact list, read as one sentence: the name, then
+/// [`contact_row_detail`].
 pub fn contact_row_label(user: &User, now_unix: i64) -> String {
-    if user.kind == UserKind::Deleted {
-        return contact_name(user);
-    }
-    let mut parts = vec![contact_name(user)];
-    if user.kind == UserKind::Bot {
-        parts.push(t!("contacts-bot"));
+    let name = contact_name(user);
+    let detail = contact_row_detail(user, now_unix);
+    if detail.is_empty() {
+        name
     } else {
-        parts.push(user_presence_label(user.presence, now_unix));
+        format!("{name}, {detail}")
     }
-    parts.join(", ")
+}
+
+/// What a conversation's action bar is about, said before its buttons, when
+/// its buttons alone do not say it: a bar about a request to join a group or
+/// channel this person administers.
+pub fn action_bar_note(bar: &tg_core::types::ChatActionBar) -> Option<String> {
+    match bar {
+        tg_core::types::ChatActionBar::JoinRequest {
+            title, is_channel, ..
+        } => Some(if *is_channel {
+            t!("contacts-bar-join-request-channel", title = title.as_str())
+        } else {
+            t!("contacts-bar-join-request-group", title = title.as_str())
+        }),
+        _ => None,
+    }
 }
 
 /// The list's description: what its keys do, with the delete key in force.

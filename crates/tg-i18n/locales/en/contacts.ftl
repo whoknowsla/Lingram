@@ -84,3 +84,7 @@ contacts-phone-shared = Your phone number is shared with { $name }
 contacts-phone-share-failed = The phone number could not be shared: { $error }
 contacts-bar-dismissed = Bar dismissed
 contacts-bar-dismiss-failed = The bar could not be dismissed: { $error }
+# A conversation's bar about a join request; $title is the group or
+# channel, which this chat's person administers.
+contacts-bar-join-request-channel = You asked to join the channel { $title }, which this person administers
+contacts-bar-join-request-group = You asked to join the group { $title }, which this person administers

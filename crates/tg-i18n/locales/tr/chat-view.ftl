@@ -284,3 +284,4 @@ chat-view-action-bar-shown = Bu sohbet şunları öneriyor: { $actions }
 attach-contact-title = Kişi gönder
 attach-contact-list = Kişileriniz
 attach-contact-list-description = Enter kişiyi bu sohbete gönderir
+attach-contact-none-shareable = Kişilerinizin hiçbiri gönderilemez: botların ve silinmiş hesapların kartı yoktur
