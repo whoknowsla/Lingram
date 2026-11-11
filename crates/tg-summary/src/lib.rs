@@ -1204,6 +1204,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
                 parts.push(phone_number_display(&contact.phone_number));
             }
         }
+        MessageContent::Place(place) => push_place(&mut parts, place, details),
         MessageContent::Other { kind, caption } => {
             parts.push(kind.clone());
             push_caption(&mut parts, caption);
@@ -1211,6 +1212,43 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
     }
     parts.retain(|p| !p.is_empty());
     parts.join(", ")
+}
+
+/// A place as a preview names it — its kind, and a venue's name — and as a
+/// message reads it: the venue's address, the coordinates and how exact they
+/// are. A live location that has stopped says so; while it runs no time is
+/// promised, because TDLib does not update the count it sent.
+fn push_place(parts: &mut Vec<String>, place: &tg_core::types::Place, details: bool) {
+    use tg_core::types::PlaceKind;
+    match &place.kind {
+        PlaceKind::Location => parts.push(t!("content-location")),
+        PlaceKind::LiveLocation { .. } => parts.push(t!("content-live-location")),
+        PlaceKind::Venue { title, address } => {
+            parts.push(t!("content-venue"));
+            parts.push(title.trim().to_owned());
+            if details {
+                parts.push(address.trim().to_owned());
+            }
+        }
+    }
+    if !details {
+        return;
+    }
+    if place.is_valid() {
+        let (latitude, longitude) = place.coordinates();
+        parts.push(t!(
+            "content-place-coordinates",
+            latitude = latitude,
+            longitude = longitude
+        ));
+        let metres = place.horizontal_accuracy.round() as i64;
+        if metres > 0 {
+            parts.push(t!("content-place-accuracy", metres = metres));
+        }
+    }
+    if place.kind == (PlaceKind::LiveLocation { expires_in: 0 }) {
+        parts.push(t!("content-live-location-ended"));
+    }
 }
 
 /// A phone number as TDLib keeps it (digits only) written the way it is
@@ -5061,6 +5099,47 @@ mod tests {
         profile.title = String::new();
         profile.kind = ChatKind::Supergroup { is_channel: false };
         assert_eq!(profile_display_title(&profile), "Unnamed chat");
+    }
+
+    /// A preview names the kind and a venue; the message reads the address,
+    /// the coordinates and how exact they are, and a stopped live location.
+    #[test]
+    fn a_place_is_read_in_full_and_previewed_short() {
+        use tg_core::types::{Place, PlaceKind};
+        let place = |kind| {
+            MessageContent::Place(Place {
+                latitude: 41.008_24,
+                longitude: -28.978_36,
+                horizontal_accuracy: 19.6,
+                kind,
+            })
+        };
+        let venue = place(PlaceKind::Venue {
+            title: "Old Bazaar".into(),
+            address: "Market Street 1".into(),
+        });
+        assert_eq!(content_summary(&venue), "Venue, Old Bazaar");
+        assert_eq!(
+            content_details(&venue),
+            "Venue, Old Bazaar, Market Street 1, latitude 41.00824, longitude -28.97836, \
+             accurate to 20 metres"
+        );
+        assert_eq!(content_summary(&place(PlaceKind::Location)), "Location");
+        assert_eq!(
+            content_details(&place(PlaceKind::LiveLocation { expires_in: 0 })),
+            "Live location, latitude 41.00824, longitude -28.97836, accurate to 20 metres, \
+             no longer updating"
+        );
+        assert_eq!(
+            content_details(&place(PlaceKind::LiveLocation { expires_in: 60 })),
+            "Live location, latitude 41.00824, longitude -28.97836, accurate to 20 metres"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                content_details(&place(PlaceKind::Location)),
+                "Konum, enlem 41.00824, boylam -28.97836, 20 metre hassasiyetle"
+            );
+        });
     }
 
     /// A group with topics is created from the New Group window and says

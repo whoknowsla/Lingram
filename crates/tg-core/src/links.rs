@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 
-use crate::types::FormattedText;
+use crate::types::{FormattedText, Message, MessageContent};
 
 /// What activating one of these should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +223,30 @@ pub fn link_user_id(url: &str) -> Option<i64> {
         .parse::<i64>()
         .ok()?;
     (id > 0).then_some(id)
+}
+
+/// Everything in a message that can be followed, in reading order: the
+/// links in its text, and after them, for a place, **Open in map**.
+///
+/// The map is OpenStreetMap's page for the coordinates (`Place::map_url`),
+/// an ordinary `https` link that the launch policy opens in the browser.
+/// TDLib has no address for a bare location, and asking an outside service
+/// for one would hand it where the sender is; the map is opened only when
+/// the user asks.
+pub fn message_activatables(message: &Message) -> Vec<MessageLink> {
+    let mut links = message
+        .formatted_text()
+        .map(message_links)
+        .unwrap_or_default();
+    if let MessageContent::Place(place) = &message.content {
+        if let Some(url) = place.map_url() {
+            links.push(MessageLink {
+                label: tg_i18n::t!("core-link-open-map"),
+                action: LinkAction::Open(url),
+            });
+        }
+    }
+    links
 }
 
 /// The activatable entities of a person's bio, in reading order.
@@ -936,6 +960,47 @@ mod tests {
         ] {
             assert_eq!(link_user_id(link), None, "{link}");
         }
+    }
+
+    /// A place offers its map after whatever its text links to; a text
+    /// message offers only its links; a place that is no point offers none.
+    #[test]
+    fn a_place_offers_its_map() {
+        let message =
+            |content: Value| Message::parse(&json!({"id": 5, "chat_id": 9, "content": content}));
+        let venue = message(json!({
+            "@type": "messageVenue",
+            "venue": {
+                "location": {"latitude": 51.5, "longitude": -0.125},
+                "title": "Square",
+                "address": "",
+            },
+        }));
+        assert_eq!(
+            message_activatables(&venue),
+            vec![MessageLink {
+                label: "Open in map".into(),
+                action: LinkAction::Open(
+                    "https://www.openstreetmap.org/?mlat=51.50000&mlon=-0.12500\
+                     #map=17/51.50000/-0.12500"
+                        .into()
+                ),
+            }]
+        );
+        let nowhere = message(json!({
+            "@type": "messageLocation",
+            "location": {"latitude": 123.0, "longitude": 0.0},
+        }));
+        assert!(message_activatables(&nowhere).is_empty());
+        let text = message(json!({
+            "@type": "messageText",
+            "text": {
+                "@type": "formattedText",
+                "text": "see example.com",
+                "entities": [entity(4, 11, json!({"@type": "textEntityTypeUrl"}))],
+            },
+        }));
+        assert_eq!(message_activatables(&text).len(), 1);
     }
 
     /// A bio keeps its links, mentions, mail and phone numbers, but a

@@ -2513,6 +2513,9 @@ pub enum MessageContent {
     Poll(Poll),
     /// A contact card (`messageContact`).
     Contact(SharedContact),
+    /// A place: a location, a live location or a venue (`messageLocation`,
+    /// `messageLiveLocation`, `messageVenue`).
+    Place(Place),
     /// Any content this milestone does not render. `kind` is a human label
     /// derived from the TDLib constructor ("Poll", "Contact"…), `caption` the
     /// attached caption text when present.
@@ -2554,6 +2557,81 @@ impl SharedContact {
             (false, true) => self.first_name.clone(),
             _ => self.last_name.clone(),
         }
+    }
+}
+
+/// A place a message shares (`location`, with what the kind of message adds
+/// to it). Everything in it is as the sender's device set it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub latitude: f64,
+    pub longitude: f64,
+    /// In metres; 0 when the sender's device did not say.
+    pub horizontal_accuracy: f64,
+    pub kind: PlaceKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceKind {
+    Location,
+    /// A location its sender's device keeps moving, for `expires_in` more
+    /// seconds; 0 once it can no longer change. TDLib does not send an
+    /// update as that count falls, so it is the value when the message was
+    /// last loaded.
+    LiveLocation {
+        expires_in: i64,
+    },
+    /// A named place: its name and address as the sender gave them,
+    /// cleaned for speech.
+    Venue {
+        title: String,
+        address: String,
+    },
+}
+
+impl Place {
+    fn parse(location: &Value, kind: PlaceKind) -> Place {
+        Place {
+            latitude: location["latitude"].as_f64().unwrap_or(0.0),
+            longitude: location["longitude"].as_f64().unwrap_or(0.0),
+            horizontal_accuracy: location["horizontal_accuracy"]
+                .as_f64()
+                .filter(|metres| metres.is_finite() && *metres > 0.0)
+                .unwrap_or(0.0),
+            kind,
+        }
+    }
+
+    /// Whether the coordinates are a real point on the Earth. Anything else
+    /// is a malformed message, never sent to a map.
+    pub fn is_valid(&self) -> bool {
+        self.latitude.is_finite()
+            && self.longitude.is_finite()
+            && (-90.0..=90.0).contains(&self.latitude)
+            && (-180.0..=180.0).contains(&self.longitude)
+    }
+
+    /// The coordinates as they are said and put in a map address: degrees
+    /// to five decimal places (about a metre), with a point, never grouped.
+    pub fn coordinates(&self) -> (String, String) {
+        (
+            format!("{:.5}", self.latitude),
+            format!("{:.5}", self.longitude),
+        )
+    }
+
+    /// The OpenStreetMap page that shows this place, with a marker on it.
+    /// An `https` address, so `launch::uri_policy` hands it to the browser
+    /// without asking; built only from the two numbers, so nothing the
+    /// sender wrote reaches it. `None` for coordinates that are no place.
+    pub fn map_url(&self) -> Option<String> {
+        if !self.is_valid() {
+            return None;
+        }
+        let (latitude, longitude) = self.coordinates();
+        Some(format!(
+            "https://www.openstreetmap.org/?mlat={latitude}&mlon={longitude}#map=17/{latitude}/{longitude}"
+        ))
     }
 }
 
@@ -2626,6 +2704,22 @@ impl MessageContent {
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageContact" => MessageContent::Contact(SharedContact::parse(&v["contact"])),
+            "messageLocation" => {
+                MessageContent::Place(Place::parse(&v["location"], PlaceKind::Location))
+            }
+            "messageLiveLocation" => MessageContent::Place(Place::parse(
+                &v["location"]["location"],
+                PlaceKind::LiveLocation {
+                    expires_in: v["expires_in"].as_i64().unwrap_or(0).max(0),
+                },
+            )),
+            "messageVenue" => MessageContent::Place(Place::parse(
+                &v["venue"]["location"],
+                PlaceKind::Venue {
+                    title: spoken(&v["venue"]["title"]),
+                    address: spoken(&v["venue"]["address"]),
+                },
+            )),
             "messageUnsupported" => MessageContent::Unsupported,
             _ if is_service_content(type_name) => {
                 MessageContent::Service(service_text(v, is_channel_post))
@@ -3500,6 +3594,74 @@ impl MessageProperties {
 
     pub fn can_be_deleted(&self) -> bool {
         self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn place(v: Value) -> Place {
+        match MessageContent::parse(&v) {
+            MessageContent::Place(place) => place,
+            other => panic!("not a place: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_three_kinds_of_place_are_read_with_their_details() {
+        let location = place(json!({
+            "@type": "messageLocation",
+            "location": {"latitude": 41.008_24, "longitude": 28.978_36, "horizontal_accuracy": 20.0},
+        }));
+        assert_eq!(location.kind, PlaceKind::Location);
+        assert_eq!(location.horizontal_accuracy, 20.0);
+        let live = place(json!({
+            "@type": "messageLiveLocation",
+            "location": {"location": {"latitude": 1.5, "longitude": -2.25}, "live_period": 900},
+            "expires_in": 300,
+        }));
+        assert_eq!(live.kind, PlaceKind::LiveLocation { expires_in: 300 });
+        assert_eq!((live.latitude, live.longitude), (1.5, -2.25));
+        // A venue's name and address are the sender's words, cleaned.
+        let venue = place(json!({
+            "@type": "messageVenue",
+            "venue": {
+                "location": {"latitude": 0.0, "longitude": 0.0},
+                "title": "Caf\u{202e}é",
+                "address": "1 Main Street",
+            },
+        }));
+        assert_eq!(
+            venue.kind,
+            PlaceKind::Venue {
+                title: "Café".into(),
+                address: "1 Main Street".into(),
+            }
+        );
+    }
+
+    /// The map address is built from the two numbers alone, and only for a
+    /// point that exists.
+    #[test]
+    fn a_place_opens_on_openstreetmap_only_when_it_is_one() {
+        let place = |latitude, longitude| Place {
+            latitude,
+            longitude,
+            horizontal_accuracy: 0.0,
+            kind: PlaceKind::Location,
+        };
+        assert_eq!(
+            place(41.008_24, -28.978_36).map_url().as_deref(),
+            Some(
+                "https://www.openstreetmap.org/?mlat=41.00824&mlon=-28.97836\
+                 #map=17/41.00824/-28.97836"
+            )
+        );
+        assert!(place(91.0, 0.0).map_url().is_none());
+        assert!(place(0.0, -180.5).map_url().is_none());
+        assert!(place(f64::NAN, 0.0).map_url().is_none());
     }
 }
 
@@ -5264,7 +5426,7 @@ mod i18n_tests {
         let channel =
             serde_json::json!({"@type": "messageSupergroupChatCreate", "title": "Haberler"});
         let renamed = serde_json::json!({"@type": "messageChatChangeTitle", "title": "Ekip"});
-        let unknown = serde_json::json!({"@type": "messageVenue"});
+        let unknown = serde_json::json!({"@type": "messageGame"});
         tg_i18n::with_language("tr", || {
             assert_eq!(
                 MessageContent::parse_in(&channel, true),
@@ -5276,7 +5438,7 @@ mod i18n_tests {
             );
             assert!(matches!(
                 MessageContent::parse(&unknown),
-                MessageContent::Other { kind, .. } if kind == "Mekân"
+                MessageContent::Other { kind, .. } if kind == "Oyun"
             ));
             assert_eq!(MediaKind::Voice.open_label(), "Sesli mesajı oynat");
         });

@@ -258,6 +258,7 @@ core-kind-poll = Anket
 core-kind-contact = Kişi
 core-kind-location = Konum
 core-kind-venue = Mekân
+core-link-open-map = Haritada aç
 core-kind-game = Oyun
 core-kind-invoice = Fatura
 core-kind-dice = Zar

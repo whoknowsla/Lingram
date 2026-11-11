@@ -358,6 +358,8 @@ core-kind-poll = Poll
 core-kind-contact = Contact
 core-kind-location = Location
 core-kind-venue = Venue
+# A message's place, followed in the browser at OpenStreetMap.
+core-link-open-map = Open in map
 core-kind-game = Game
 core-kind-invoice = Invoice
 core-kind-dice = Dice

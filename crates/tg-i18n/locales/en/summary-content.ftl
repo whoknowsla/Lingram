@@ -39,6 +39,19 @@ content-downloading-unsized = Downloading, { $done } so far
 # The progress bar of a download, inside its message.
 content-download-bar = Download progress
 content-contact = Contact
+content-location = Location
+content-live-location = Live location
+content-venue = Venue
+# A place's coordinates, in degrees with a point: "latitude 41.00824,
+# longitude 28.97836". Negative is south or west.
+content-place-coordinates = latitude { $latitude }, longitude { $longitude }
+# How exact the sender's device says the coordinates are.
+content-place-accuracy = { $metres ->
+    [one] accurate to { $metres } metre
+   *[other] accurate to { $metres } metres
+}
+# A live location whose sender has stopped sharing it.
+content-live-location-ended = no longer updating
 content-poll = Poll
 # A closed poll, whose results will not change any more.
 content-poll-final = Final results

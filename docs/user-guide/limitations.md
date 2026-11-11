@@ -17,8 +17,12 @@ the reason is given. Use another Telegram app for these tasks when you need them
   be sent, and there is no sticker picker.
 - Some kinds of message are read only as a short label naming their kind,
   with their caption if they have one, and offer nothing more: for example
-  locations, venues, games, dice, stories, paid media and giveaways.
-  Checklists are read as an attachment.
+  games, dice, stories, paid media and giveaways. Checklists are read as an
+  attachment.
+- A location is read as coordinates, not as an address: Telegram gives no
+  address for a bare location, and Lingram does not send where the sender
+  is to another service to find one. **Open in map** shows it in your
+  browser. How long a live location will go on updating is not said.
 - Several photos or videos sent together as an album appear as separate
   messages.
 - Typing an emoji's name does not suggest emoji. Paid reactions are not

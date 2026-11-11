@@ -21,7 +21,11 @@ come in this order, and a part that does not apply is left out:
 3. "Forwarded", or "Forwarded from" and the original sender;
 4. the content: the text, or the kind of attachment with its details, such
    as a voice message's length and "Not played", or a file's size while it is
-   not yet downloaded;
+   not yet downloaded. A location, live location or venue is read with the
+   venue's name and address, its latitude and longitude in degrees, and how
+   exact the sender's device says they are; a live location that has
+   stopped says "no longer updating". The chat list's preview names only
+   the kind and a venue's name;
 5. for a channel post with a discussion, **Leave a comment** or the number of
    comments;
 6. "Pinned", if the message is pinned;
@@ -396,6 +400,9 @@ at the most talkative announcement level; see
 
 When the focused message has bot buttons or links, `Tab` from it moves to the
 **Buttons and links in focused message** list. Buttons come first, then links.
+A location, live location or venue has one more link, **Open in map**, which
+opens the place on OpenStreetMap in your web browser. Lingram looks up
+nothing about the place by itself: the map is opened only when you ask.
 
 - `Up` and `Down` move between them, and `Enter` activates one.
 - `Shift+Tab` returns to the message.

@@ -3967,9 +3967,11 @@ fn bot_items_of(message: &Message) -> Vec<BotItem> {
         .cloned()
         .map(BotItem::Button)
         .collect();
-    if let Some(text) = message.formatted_text() {
-        items.extend(links::message_links(text).into_iter().map(BotItem::Link));
-    }
+    items.extend(
+        links::message_activatables(message)
+            .into_iter()
+            .map(BotItem::Link),
+    );
     items
 }
 
