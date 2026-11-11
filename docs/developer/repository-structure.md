@@ -151,7 +151,8 @@ Conversation logic:
 - `completion.rs` (private): what the `/` and `@` completions share.
 - `commands.rs`: bot commands and `/` completion.
 - `mentions.rs`: mention candidates and `@` completion.
-- `links.rs`: the activatable things inside a message's text.
+- `links.rs`: the activatable things inside a message's text and a bio, a
+  place's map, and the Telegram links TDLib resolves.
 - `selection.rs`: multi-message selection.
 - `interaction.rs`: what `Escape` does next, and where a conversation
   opens and closes.
@@ -170,6 +171,8 @@ Chats, people and administration:
 - `block.rs`, `secret.rs`: blocking and secret-chat decisions.
 - `chat_admin.rs`: creating and editing groups and channels.
 - `moderation.rs`: who may act on whom, and with which rights.
+- `join_requests.rs`: who may answer requests to join, and what each
+  answer came to.
 - `report.rs`: the server-driven report walk.
 - `topics.rs`: forum topic lists and topic permissions.
 - `call.rs`, `group_call.rs`: what call controls and video-chat controls
@@ -245,6 +248,9 @@ Lists and conversations:
   channels.
 - `members.rs`, `member_edit.rs`, `event_log.rs`: the Members tab, the
   rights and restriction editors, and recent actions.
+- `join_requests.rs`: the list of people asking to join.
+- `link_open.rs`: following a link from a window that is not a
+  conversation, such as a bio in the chat information window.
 
 Media and calls:
 
