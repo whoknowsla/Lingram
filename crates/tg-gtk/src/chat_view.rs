@@ -177,6 +177,9 @@ struct Inner {
     /// Reconciliation compares this before touching GTK so unchanged rows
     /// keep their widget subtree, focus, and AT reading position.
     rendered_rows: RefCell<RowRenderCache>,
+    /// Files whose download this view follows, to keep their rows' progress
+    /// current (`watch_download`).
+    watched_downloads: RefCell<HashSet<tg_core::types::FileId>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     header_status_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
@@ -297,6 +300,9 @@ struct MessageRenderState {
     continued: bool,
     checked: Option<bool>,
     narration: String,
+    /// The download under way for the message's file, as its progress bar
+    /// shows it: `Some(None)` while the size is unknown.
+    download: Option<Option<u8>>,
 }
 
 /// What a message's footer says after its time.
@@ -833,6 +839,7 @@ pub fn build(
         composer: RefCell::new(Composer::new()),
         keys: RefCell::new(Vec::new()),
         rendered_rows: RefCell::new(RowRenderCache::default()),
+        watched_downloads: RefCell::new(HashSet::new()),
         events_task: RefCell::new(None),
         header_status_timer: RefCell::new(None),
         read_timer: RefCell::new(None),
@@ -2809,7 +2816,11 @@ fn row_render_state(
         }
         Row::UnreadDivider => RowRenderState::Unread,
         Row::Message(entry) => {
-            let msg = &entry.message;
+            // The file as TDLib last described it: the message was read
+            // before a download began, and `updateFile` keeps only the store
+            // current.
+            let live = live_media(inner, &entry.message);
+            let msg = live.as_ref().unwrap_or(&entry.message);
             let facts = message_facts(inner, msg, chat, entry.is_first);
             let reply_line = msg.reply_to.as_ref().map(|_| {
                 if facts.reply_sender.is_empty() {
@@ -2873,8 +2884,190 @@ fn row_render_state(
                 continued: !entry.is_first,
                 checked,
                 narration,
+                download: msg
+                    .content
+                    .media()
+                    .and_then(|(_, file)| file.download_progress())
+                    .map(|progress| progress.percent()),
             })
         }
+    }
+}
+
+/// A copy of `message` with its media file replaced by the store's, when
+/// the store holds a newer state of it.
+fn live_media(inner: &Rc<Inner>, message: &Message) -> Option<Message> {
+    let (_, file) = message.content.media()?;
+    let current = inner.session.store.file(file.id)?;
+    if current == *file {
+        return None;
+    }
+    let mut live = message.clone();
+    if let Some(slot) = live.content.media_file_mut() {
+        *slot = current;
+    }
+    Some(live)
+}
+
+/// Follows one file's download, keeping the rows of the messages carrying
+/// it current, until TDLib stops downloading it. Subscribed before the
+/// request that starts the download, so its first progress is not missed.
+fn watch_download(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
+    if file_id == 0 || !inner.watched_downloads.borrow_mut().insert(file_id) {
+        return;
+    }
+    let mut events = inner
+        .session
+        .subscribe(tg_core::events::EventFilter::File(file_id));
+    let weak = Rc::downgrade(inner);
+    glib::spawn_future_local(async move {
+        let mut started = false;
+        loop {
+            // Until it begins, a download is waited for only so long: one
+            // asked for and then not made (a save dialog cancelled, a file
+            // already on disk) must not keep its subscription for good.
+            let event = if started {
+                events.recv().await
+            } else {
+                glib::future_with_timeout(DOWNLOAD_START_WAIT, events.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if event.is_none() {
+                break;
+            }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            refresh_download_rows(&inner, file_id);
+            let active = inner
+                .session
+                .store
+                .file(file_id)
+                .is_some_and(|file| file.download_progress().is_some());
+            // A download asked for but not yet begun has no progress yet;
+            // one that had and has none now is finished, paused or failed.
+            if active {
+                started = true;
+            } else if started
+                || inner
+                    .session
+                    .store
+                    .file(file_id)
+                    .is_some_and(|file| file.is_downloading_completed)
+            {
+                inner.watched_downloads.borrow_mut().remove(&file_id);
+                return;
+            }
+        }
+        if let Some(inner) = weak.upgrade() {
+            inner.watched_downloads.borrow_mut().remove(&file_id);
+        }
+    });
+}
+
+/// How long `watch_download` waits for a download to begin.
+const DOWNLOAD_START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether opening or playing `file` downloads it first: it is not on disk,
+/// or TDLib's path no longer names a file there.
+fn needs_download(file: &tg_core::types::FileRef) -> bool {
+    file.ready_path()
+        .is_none_or(|path| !std::path::Path::new(path).exists())
+}
+
+/// Redraws the rows whose message carries `file_id` against the store's
+/// copy of the file. A row whose download only moved on is updated in
+/// place: its name and its progress bar, never a new bar, so the screen
+/// reader's own pacing of progress announcements holds.
+fn refresh_download_rows(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
+    let rows: Vec<(usize, Row)> = {
+        let loader = inner.loader.borrow();
+        loader
+            .window
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match row {
+                Row::Message(entry) => entry
+                    .message
+                    .content
+                    .media()
+                    .is_some_and(|(_, file)| file.id == file_id),
+                _ => false,
+            })
+            .map(|(index, row)| (index, row.clone()))
+            .collect()
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let chat = ChatRowContext::read(inner);
+    let now = now_unix();
+    for (_, row) in rows {
+        let key = row_key(&row);
+        let Some(index) = inner.keys.borrow().iter().position(|k| *k == key) else {
+            continue;
+        };
+        let Some(widget_row) = inner.list.row_at_index(index as i32) else {
+            continue;
+        };
+        let state = row_render_state(inner, &row, chat, now);
+        let previous = inner.rendered_rows.borrow().rows.get(&key).cloned();
+        if previous.as_ref() == Some(&state) {
+            continue;
+        }
+        if !previous
+            .as_ref()
+            .is_some_and(|previous| update_download_in_place(&widget_row, previous, &state))
+        {
+            populate_row(inner, &widget_row, &row, &state);
+        }
+        inner.rendered_rows.borrow_mut().record(&key, state);
+    }
+}
+
+/// Applies a download's progress to a drawn row without rebuilding it, when
+/// that is all that changed. `false` when the row needs drawing again.
+fn update_download_in_place(
+    widget_row: &gtk::ListBoxRow,
+    previous: &RowRenderState,
+    next: &RowRenderState,
+) -> bool {
+    let (RowRenderState::Message(previous), RowRenderState::Message(next)) = (previous, next)
+    else {
+        return false;
+    };
+    let (Some(_), Some(percent)) = (previous.download, next.download) else {
+        return false;
+    };
+    let same_otherwise = MessageRenderState {
+        narration: next.narration.clone(),
+        download: next.download,
+        ..previous.clone()
+    } == *next;
+    if !same_otherwise {
+        return false;
+    }
+    let Some(bar) = widget_row
+        .child()
+        .and_then(|child| child.last_child())
+        .and_downcast::<gtk::ProgressBar>()
+    else {
+        return false;
+    };
+    set_download_bar(&bar, percent);
+    widget_row.update_property(&[gtk::accessible::Property::Label(&next.narration)]);
+    true
+}
+
+/// A download's bar: the fraction where the size is known, a pulse where it
+/// is not.
+fn set_download_bar(bar: &gtk::ProgressBar, percent: Option<u8>) {
+    match percent {
+        Some(percent) => bar.set_fraction(f64::from(percent) / 100.0),
+        None => bar.pulse(),
     }
 }
 
@@ -2960,7 +3153,13 @@ fn reconcile(inner: &Rc<Inner>, anchor: ScrollAnchor) {
             let needs_render = inner.rendered_rows.borrow().needs_render(&key, &state);
             if needs_render {
                 if let Some(widget_row) = inner.list.row_at_index(index as i32) {
-                    populate_row(inner, &widget_row, row, &state);
+                    let previous = inner.rendered_rows.borrow().rows.get(&key).cloned();
+                    let in_place = previous.as_ref().is_some_and(|previous| {
+                        update_download_in_place(&widget_row, previous, &state)
+                    });
+                    if !in_place {
+                        populate_row(inner, &widget_row, row, &state);
+                    }
                     inner.rendered_rows.borrow_mut().record(&key, state);
                 }
             }
@@ -3049,6 +3248,13 @@ fn populate_row(
         (Row::DateSeparator(_), RowRenderState::Date(text)) => render_date_row(widget_row, text),
         (Row::UnreadDivider, RowRenderState::Unread) => render_unread_row(widget_row),
         (Row::Message(entry), RowRenderState::Message(state)) => {
+            // A download begun elsewhere (another window, another view of
+            // this chat) is followed from the moment its row shows it.
+            if state.download.is_some() {
+                if let Some((_, file)) = entry.message.content.media() {
+                    watch_download(inner, file.id);
+                }
+            }
             let description = if state.comments.is_some() {
                 tg_summary::comments_hint(&inner.prefs.keymap())
             } else {
@@ -3261,7 +3467,7 @@ fn render_message_row(
         hbox.append(&check);
         vbox.set_hexpand(true);
         hbox.append(&vbox);
-        widget_row.set_child(Some(&hbox));
+        set_row_content(widget_row, &hbox, state.download);
         widget_row.add_css_class("selecting");
         if checked {
             widget_row.add_css_class("checked");
@@ -3274,7 +3480,7 @@ fn render_message_row(
             gtk::AccessibleTristate::False
         })]);
     } else {
-        widget_row.set_child(Some(&vbox));
+        set_row_content(widget_row, &vbox, state.download);
         widget_row.remove_css_class("selecting");
         widget_row.remove_css_class("checked");
     }
@@ -3284,6 +3490,36 @@ fn render_message_row(
         gtk::accessible::Property::Description(description),
     ]);
     comments_label
+}
+
+/// Puts the bubble in the row, with a download's progress bar under it while
+/// one is under way. The bubble stays decoration; the bar is a real progress
+/// bar, the one node under the row, because a list item holding one is what
+/// tells the screen reader to report the download by the bar's value at its
+/// own pace rather than read the row again each time its name changes.
+fn set_row_content(
+    widget_row: &gtk::ListBoxRow,
+    bubble: &impl IsA<gtk::Widget>,
+    download: Option<Option<u8>>,
+) {
+    let Some(percent) = download else {
+        widget_row.set_child(Some(bubble));
+        return;
+    };
+    let bar = gtk::ProgressBar::builder()
+        .css_classes(["download-progress"])
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(4)
+        .build();
+    bar.update_property(&[gtk::accessible::Property::Label(&t!(
+        "content-download-bar"
+    ))]);
+    set_download_bar(&bar, percent);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    column.append(bubble);
+    column.append(&bar);
+    widget_row.set_child(Some(&column));
 }
 
 /// Message rows for the accessibility fixture, built by the same code as the
@@ -3304,6 +3540,7 @@ pub(crate) fn accessibility_fixture_history(list: &gtk::ListBox, comments_hint: 
         continued: false,
         checked: None,
         narration: String::new(),
+        download: None,
     };
     let messages = [
         MessageRenderState {
@@ -3334,6 +3571,19 @@ pub(crate) fn accessibility_fixture_history(list: &gtk::ListBox, comments_hint: 
             time: "10:17".to_owned(),
             comments: Some("Leave a comment".to_owned()),
             narration: "News Channel, 10:17, Release notes, Leave a comment".to_owned(),
+            ..base.clone()
+        },
+        MessageRenderState {
+            body: "Video".to_owned(),
+            content_icon: content_icon(&MessageContent::Video {
+                caption: String::new(),
+                file: Default::default(),
+                duration: 0,
+                file_name: String::new(),
+            }),
+            time: "10:18".to_owned(),
+            narration: "Bob, Video, Downloading, 40 percent, 4.0 MB of 10.0 MB, 10:18".to_owned(),
+            download: Some(Some(40)),
             ..base
         },
     ];
@@ -5407,9 +5657,21 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     let needs_download = file.ready_path().is_none();
     let pending_download = if needs_download {
         let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
-            inner
-                .announcer
-                .announce(Class::Info, &t!("chat-view-voice-already-downloading"));
+            let said = t!("chat-view-voice-already-downloading");
+            let said = match inner
+                .session
+                .store
+                .file(file_id)
+                .and_then(|file| file.download_progress())
+            {
+                Some(progress) => t!(
+                    "media-download-progress",
+                    state = said,
+                    progress = tg_summary::download_progress_text(progress)
+                ),
+                None => said,
+            };
+            inner.announcer.announce(Class::Info, &said);
             return;
         };
         Some(pending)
@@ -5424,6 +5686,9 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
         inner
             .announcer
             .announce(Class::Info, &t!("chat-view-voice-downloading"));
+    }
+    if needs_download {
+        watch_download(inner, file_id);
     }
     let chat_id = inner.chat_id.get();
     let message_id = message.id;
@@ -6135,7 +6400,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 open_contact_chat(&inner, &message);
                 return;
             }
-            if message.content.media().is_some() {
+            if let Some((_, file)) = message.content.media() {
+                if needs_download(file) {
+                    watch_download(&inner, file.id);
+                }
                 media::open(
                     &inner.session,
                     &media_env(&inner),
@@ -6988,6 +7256,9 @@ fn save_flow(inner: &Rc<Inner>, message: Message) {
                 .announce(Class::Info, &tg_summary::not_savable_sentence(1));
             return;
         }
+        if let Some((_, file)) = message.content.media().filter(|(_, f)| needs_download(f)) {
+            watch_download(&inner, file.id);
+        }
         media::save(
             &inner.session,
             &inner.announcer,
@@ -7297,14 +7568,19 @@ fn run_message_action(
         "select" => toggle_selection(inner, message.id),
         "copy" => copy_flow(inner, vec![message.id], || {}),
         "copy-link" => copy_link(inner, message.id),
-        "open-media" => media::open(
-            &inner.session,
-            &media_env(inner),
-            &inner.pending_media_downloads,
-            &view_window(inner),
-            message,
-            inner.default_speed.get(),
-        ),
+        "open-media" => {
+            if let Some((_, file)) = message.content.media().filter(|(_, f)| needs_download(f)) {
+                watch_download(inner, file.id);
+            }
+            media::open(
+                &inner.session,
+                &media_env(inner),
+                &inner.pending_media_downloads,
+                &view_window(inner),
+                message,
+                inner.default_speed.get(),
+            );
+        }
         "open-poll" => open_poll(inner, message),
         "save-media" => save_flow(inner, message.clone()),
         "retry" => resend(inner, message.id),

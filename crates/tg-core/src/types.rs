@@ -2186,6 +2186,34 @@ pub struct FileRef {
     pub local_path: String,
     pub is_downloading_completed: bool,
     pub downloaded_size: i64,
+    /// TDLib is downloading the file now (`local.is_downloading_active`).
+    pub is_downloading_active: bool,
+}
+
+/// How far a download that is under way has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// Bytes on disk so far.
+    pub downloaded: i64,
+    /// The file's size, or 0 while TDLib does not know it.
+    pub total: i64,
+}
+
+impl DownloadProgress {
+    /// Whole percent done, rounded down so it says 100 only once the file is
+    /// complete; `None` while the size is unknown.
+    pub fn percent(self) -> Option<u8> {
+        (self.total > 0).then(|| {
+            let done = self.downloaded.clamp(0, self.total);
+            u8::try_from((done.saturating_mul(100) / self.total).min(100)).unwrap_or(100)
+        })
+    }
+
+    /// Done, as a fraction between 0 and 1; `None` while the size is unknown.
+    pub fn fraction(self) -> Option<f64> {
+        (self.total > 0)
+            .then(|| (self.downloaded.max(0) as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
 }
 
 /// Progressive chat/profile picture sources. Unigram opens the gallery with
@@ -2209,7 +2237,19 @@ impl FileRef {
                 .as_bool()
                 .unwrap_or(false),
             downloaded_size: parse_int64(&v["local"]["downloaded_size"]),
+            is_downloading_active: v["local"]["is_downloading_active"]
+                .as_bool()
+                .unwrap_or(false),
         }
+    }
+
+    /// The download under way, or `None` when TDLib is not downloading the
+    /// file: never started, finished, paused or cancelled.
+    pub fn download_progress(&self) -> Option<DownloadProgress> {
+        (self.is_downloading_active && !self.is_downloading_completed).then(|| DownloadProgress {
+            downloaded: self.downloaded_size.max(0),
+            total: self.best_size().max(0),
+        })
     }
 
     /// Best known byte size (TDLib reports `expected_size` until the real one
@@ -2550,6 +2590,21 @@ impl MessageContent {
             MessageContent::VoiceNote { file, .. } => Some((MediaKind::Voice, file)),
             MessageContent::VideoNote { file, .. } => Some((MediaKind::VideoNote, file)),
             MessageContent::Document { file, .. } => Some((MediaKind::Document, file)),
+            _ => None,
+        }
+    }
+
+    /// The media's file, to replace with a newer copy of the same file (the
+    /// store's, which `updateFile` keeps current).
+    pub fn media_file_mut(&mut self) -> Option<&mut FileRef> {
+        match self {
+            MessageContent::Photo { file, .. }
+            | MessageContent::Video { file, .. }
+            | MessageContent::Animation { file, .. }
+            | MessageContent::Audio { file, .. }
+            | MessageContent::VoiceNote { file, .. }
+            | MessageContent::VideoNote { file, .. }
+            | MessageContent::Document { file, .. } => Some(file),
             _ => None,
         }
     }
@@ -3345,6 +3400,66 @@ impl MessageProperties {
 }
 
 #[cfg(test)]
+mod download_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn file(active: bool, completed: bool, downloaded: i64, size: i64) -> FileRef {
+        FileRef::parse(&json!({
+            "id": 9,
+            "size": size,
+            "expected_size": 0,
+            "local": {
+                "path": "",
+                "is_downloading_active": active,
+                "is_downloading_completed": completed,
+                "downloaded_size": downloaded,
+            },
+        }))
+    }
+
+    #[test]
+    fn a_download_under_way_says_how_far_it_has_come() {
+        let progress = file(true, false, 512, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(progress.percent(), Some(25));
+        assert_eq!(progress.fraction(), Some(0.25));
+        // Rounded down: 100 is only ever a finished file.
+        let almost = file(true, false, 2047, 2048)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(almost.percent(), Some(99));
+        let no_size = file(true, false, 100, 0)
+            .download_progress()
+            .expect("downloading");
+        assert_eq!(no_size.percent(), None);
+        assert_eq!(no_size.fraction(), None);
+    }
+
+    #[test]
+    fn only_an_active_unfinished_download_has_progress() {
+        assert_eq!(file(false, false, 512, 2048).download_progress(), None);
+        assert_eq!(file(true, true, 2048, 2048).download_progress(), None);
+        assert_eq!(file(false, true, 2048, 2048).download_progress(), None);
+    }
+
+    #[test]
+    fn the_media_file_can_be_replaced_by_the_stores_copy() {
+        let mut content = MessageContent::Document {
+            caption: String::new(),
+            file: file(false, false, 0, 10),
+            file_name: "a.pdf".into(),
+        };
+        *content.media_file_mut().expect("a file") = file(true, false, 5, 10);
+        assert!(content.media().expect("a file").1.is_downloading_active);
+        assert!(MessageContent::Text(FormattedText::plain("hi"))
+            .media_file_mut()
+            .is_none());
+    }
+}
+
+#[cfg(test)]
 mod reply_markup_tests {
     use super::*;
     use serde_json::json;
@@ -3840,6 +3955,7 @@ mod tests {
             MessageContent::VoiceNote {
                 caption: String::new(),
                 file: FileRef {
+                    is_downloading_active: false,
                     id: 3,
                     size: 0,
                     expected_size: 4096,

@@ -1162,13 +1162,38 @@ fn push_duration(parts: &mut Vec<String>, duration: i64) {
 }
 
 /// Size is spoken only while the file is still remote — once it is on disk
-/// the number is noise (`accessibility-observations.md §2`).
+/// the number is noise (`accessibility-observations.md §2`). While it is on
+/// its way the size is how far it has come.
 fn push_size(parts: &mut Vec<String>, details: bool, file: &tg_core::types::FileRef) {
-    if details && !file.is_downloading_completed {
+    if !details {
+        return;
+    }
+    if let Some(progress) = file.download_progress() {
+        parts.push(download_progress_text(progress));
+        return;
+    }
+    if !file.is_downloading_completed {
         let size = file.best_size();
         if size > 0 {
             parts.push(format_size(size));
         }
+    }
+}
+
+/// A download under way: "Downloading, 45 percent, 2.3 MB of 5.1 MB", or,
+/// while the size is unknown, how much has arrived.
+pub fn download_progress_text(progress: tg_core::types::DownloadProgress) -> String {
+    match progress.percent() {
+        Some(percent) => t!(
+            "content-downloading",
+            percent = percent,
+            done = format_size(progress.downloaded),
+            total = format_size(progress.total)
+        ),
+        None => t!(
+            "content-downloading-unsized",
+            done = format_size(progress.downloaded)
+        ),
     }
 }
 
@@ -1375,6 +1400,38 @@ pub fn format_size(bytes: i64) -> String {
         t!("content-size-kb", size = tg_i18n::fixed(value / KB, 1))
     } else {
         t!("content-size-bytes", count = bytes.max(0))
+    }
+}
+
+#[cfg(test)]
+mod download_text_tests {
+    use super::*;
+    use tg_core::types::DownloadProgress;
+
+    #[test]
+    fn a_download_says_how_far_it_has_come_in_both_languages() {
+        let half = DownloadProgress {
+            downloaded: 3 * 1_048_576,
+            total: 6 * 1_048_576,
+        };
+        assert_eq!(
+            download_progress_text(half),
+            "Downloading, 50 percent, 3.0 MB of 6.0 MB"
+        );
+        let no_size = DownloadProgress {
+            downloaded: 2048,
+            total: 0,
+        };
+        assert_eq!(
+            download_progress_text(no_size),
+            "Downloading, 2.0 KB so far"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                download_progress_text(half),
+                "İndiriliyor, yüzde 50, 6,0 MB'ın 3,0 MB'ı"
+            );
+        });
     }
 }
 

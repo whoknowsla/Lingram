@@ -130,10 +130,21 @@ pub fn open(
 
     let pending_download = if needs_download {
         let Some(pending) = pending_downloads.begin(file_id) else {
-            announcer.announce(
-                Class::Info,
-                &t!("media-download-in-progress", kind = kind_key(kind)),
-            );
+            // Asked again while it downloads: how far it has come.
+            let said = t!("media-download-in-progress", kind = kind_key(kind));
+            let said = match session
+                .store
+                .file(file_id)
+                .and_then(|file| file.download_progress())
+            {
+                Some(progress) => t!(
+                    "media-download-progress",
+                    state = said,
+                    progress = tg_summary::download_progress_text(progress)
+                ),
+                None => said,
+            };
+            announcer.announce(Class::Info, &said);
             return;
         };
         Some(pending)
