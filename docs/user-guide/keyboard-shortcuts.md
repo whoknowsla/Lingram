@@ -364,7 +364,9 @@ conversation, a chat list or Settings.
 | `Up`, `Down`, `Enter` | React | Move between reactions and add or remove one. |
 | Arrow keys, `Shift` with arrows, `Ctrl+A`, `Ctrl+C` | Message text | Read, select and copy. Protected text cannot be selected or copied. |
 | `Escape` | Topic list | Close the topic list and return to the chat list. |
-| `Menu`, `Shift+F10` | Topic list, members list, recent actions | Open the menu for the focused row. |
+| `Menu`, `Shift+F10` | Topic list, members list, recent actions, join requests | Open the menu for the focused row. In recent actions it acts on the person who did it. |
+| `Enter` | Join requests | Open the menu for the focused request: approve, decline, or decline and ban. |
+| `Enter` | Chat information | Copy a row that says "press Enter to copy", or follow a link from the bio. |
 | `Escape` | Group or channel editing | Go back one page; on the first page, close the window. |
 | `Alt+Left` | Report | Go back to the previous question. |
 | `Escape` | Sign-in screen of an account being added | Cancel adding the account. |
