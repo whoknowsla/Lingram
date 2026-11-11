@@ -5760,25 +5760,24 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     let file_id = file.id;
     let needs_download = file.ready_path().is_none();
     let pending_download = if needs_download {
-        let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
-            let said = t!("chat-view-voice-already-downloading");
-            let said = match inner
-                .session
-                .store
-                .file(file_id)
-                .and_then(|file| file.download_progress())
-            {
-                Some(progress) => t!(
-                    "media-download-progress",
-                    state = said,
-                    progress = tg_summary::download_progress_text(progress)
-                ),
-                None => said,
-            };
-            inner.announcer.announce(Class::Info, &said);
-            return;
-        };
-        Some(pending)
+        match inner
+            .pending_media_downloads
+            .begin(file_id, media::DownloadPurpose::Play)
+        {
+            Ok(pending) => Some(pending),
+            Err(purpose) => {
+                inner.announcer.announce(
+                    Class::Info,
+                    &media::still_downloading(
+                        &inner.session,
+                        file_id,
+                        t!("chat-view-voice-already-downloading"),
+                        purpose,
+                    ),
+                );
+                return;
+            }
+        }
     } else {
         None
     };
@@ -7366,6 +7365,7 @@ fn save_flow(inner: &Rc<Inner>, message: Message) {
         media::save(
             &inner.session,
             &inner.announcer,
+            &inner.pending_media_downloads,
             &view_window(&inner),
             &message,
         );

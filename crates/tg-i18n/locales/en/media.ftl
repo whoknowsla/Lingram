@@ -18,6 +18,11 @@ media-download-in-progress = { $kind ->
 # Said when a download is asked for again while it is under way. $state
 # is the sentence above, $progress how far it has come.
 media-download-progress = { $state }. { $progress }
+# Said after media-download-in-progress or media-downloading: what the
+# download will do when it is done.
+media-download-pending-open = It opens when the download is done
+media-download-pending-save = The save dialog opens when the download is done
+media-download-pending-play = It plays when the download is done
 media-downloading = { $kind ->
     [photo] Downloading photo
     [video] Downloading video
@@ -95,6 +100,8 @@ media-no-application = No application on this system can open that file
 media-file-unavailable = The file is unavailable
 # The title of the file chooser that saves a message's media.
 media-save-as = Save as
+# Said when a file downloaded for saving is complete, before the dialog.
+media-save-choose = Choose where to save it
 media-location-not-writable = That location cannot be written to
 # $path is the whole path of the saved file.
 media-saved-as = Saved as { $path }

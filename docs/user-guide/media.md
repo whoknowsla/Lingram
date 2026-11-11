@@ -149,8 +149,13 @@ voice message:
   percentage as it moves, as often as Orca's own progress bar settings say
   (by default every ten seconds, and always at the end), rather than reading
   the whole message again each time;
-- pressing `Enter` again on it says the download is already in progress, and
-  how far it has come.
+- asking for the file again — `Enter`, **Save as…** or `Space` on a voice
+  message — says the download is already in progress, how far it has come,
+  and what will happen when it is done: "It opens when the download is
+  done", "The save dialog opens when the download is done" or "It plays when
+  the download is done". A download does only the one thing it was started
+  for, so a video being downloaded to be saved is not also played when it
+  arrives.
 
 When the download ends, the bar goes and the message is read as before.
 
@@ -282,12 +287,16 @@ To save a message's photo, video, file or audio to a folder you choose:
 1. Move to the message in the message history.
 2. Press `Ctrl+S`, or open the message menu with the `Menu` key and choose
    **Save as…**.
-3. The desktop's save dialog opens, titled **Save as**, with a file name
-   already filled in. Choose a folder, change the name if you want, and
-   save.
+3. If the file has not been downloaded yet, Lingram says "Downloading" and
+   the kind of file, and that the save dialog opens when the download is
+   done. The message shows the download's progress while you wait.
+4. The desktop's save dialog opens, titled **Save as**, with a file name
+   already filled in. When it opens after a download, Lingram first says the
+   file is ready and to choose where to save it. Choose a folder, change the
+   name if you want, and save.
 
-Lingram downloads the file first if needed. When it is saved, Lingram says
-"Saved as" followed by the whole path, so you know where it went.
+When it is saved, Lingram says "Saved as" followed by the whole path, so you
+know where it went.
 
 The suggested name is the file's own name as the sender gave it, for a file
 or a video; for music, its title. Folder separators and other characters

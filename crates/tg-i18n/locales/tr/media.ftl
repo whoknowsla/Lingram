@@ -16,6 +16,9 @@ media-download-in-progress = { $kind ->
    *[document] Belge zaten indiriliyor
 }
 media-download-progress = { $state }. { $progress }
+media-download-pending-open = İndirme bitince açılır
+media-download-pending-save = İndirme bitince kaydetme penceresi açılır
+media-download-pending-play = İndirme bitince oynatılır
 media-downloading = { $kind ->
     [photo] Fotoğraf indiriliyor
     [video] Video indiriliyor
@@ -93,6 +96,7 @@ media-no-application = Bu sistemde o dosyayı açabilecek bir uygulama yok
 media-file-unavailable = Dosya kullanılamıyor
 # Mesajın medyasını kaydeden dosya seçicinin başlığı.
 media-save-as = Farklı kaydet
+media-save-choose = Nereye kaydedileceğini seçin
 media-location-not-writable = O konuma yazılamıyor
 # $path kaydedilen dosyanın tam yoludur.
 media-saved-as = Kaydedildi: { $path }
