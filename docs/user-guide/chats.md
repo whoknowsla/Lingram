@@ -364,11 +364,18 @@ You can still read the history, and the **Attach** and
    people you have talked with and your contacts, including bots. `Space`
    adds or removes a person, and **Done** closes the list. A group can also be
    created with nobody in it.
-5. Press **Create**. It is available once the name is valid, and the status
+5. For a group, tick **With topics** to organise its messages into
+   [forum topics](#forum-topics) from the start.
+6. Press **Create**. It is available once the name is valid, and the status
    line says **Ready to create the group.** (or channel).
 
 Lingram says the group or channel was created and opens it. Subscribers for a
 new channel can be added afterwards from its **Subscribers** tab.
+
+A group with topics is created first and its members are added straight
+afterwards, one by one. Lingram says "created, with topics"; if anyone could
+not be added, it also says how many members were added and names the others
+with the reason, such as their privacy settings.
 
 ## Editing a group or channel
 

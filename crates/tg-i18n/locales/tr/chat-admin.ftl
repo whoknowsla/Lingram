@@ -18,6 +18,8 @@ chat-create-members-chosen = { $count ->
    *[other] Üyeler: { $count } kişi seçildi
 }
 chat-create-members-help = Kişilerinizin ve konuştuğunuz diğer kişilerin listesini açar. Grup, içinde kimse olmadan da oluşturulabilir.
+chat-create-with-topics = Konularla
+chat-create-with-topics-help = Grubun mesajlarını bir forum gibi konulara ayırır. Seçtiğiniz üyeler grup oluşturulduktan sonra eklenir.
 chat-create-creating = Oluşturuluyor…
 chat-create-user-fallback = Kullanıcı { $id }
 chat-create-description-failed = Açıklama ayarlanamadı: { $error }

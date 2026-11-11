@@ -34,6 +34,10 @@ pub enum NewChatKind {
     /// A group: everyone may post, and it starts as a basic group so it can
     /// be created with no members at all.
     Group,
+    /// A group with topics: a forum, which only a supergroup can be, so it
+    /// is created as one (`createNewSupergroupChat` with `is_forum` set).
+    /// That request takes no members, so they are added once it exists.
+    Forum,
     /// A channel: a broadcast supergroup, created with `is_channel` set.
     Channel,
 }
@@ -41,6 +45,17 @@ pub enum NewChatKind {
 impl NewChatKind {
     pub fn is_channel(self) -> bool {
         matches!(self, NewChatKind::Channel)
+    }
+
+    /// What the New Group window creates: a group with topics when that
+    /// box is ticked, an ordinary group otherwise. A channel has no such
+    /// choice.
+    pub fn group(with_topics: bool) -> NewChatKind {
+        if with_topics {
+            NewChatKind::Forum
+        } else {
+            NewChatKind::Group
+        }
     }
 }
 
@@ -171,6 +186,11 @@ pub struct CreatedChat {
     /// People whose privacy settings refused the invitation. Unigram shows
     /// the same list rather than pretending they joined.
     pub failed_to_add: Vec<crate::types::UserId>,
+    /// For a group with topics, whose members are added one request each
+    /// after it exists: everyone who was not, with the reason, so the
+    /// announcement can say why rather than blame their privacy for a full
+    /// chat or a dropped connection.
+    pub refused: Vec<(crate::types::UserId, crate::moderation::AddMemberRefusal)>,
     /// Why the description could not be set, when the chat itself was
     /// created. `createNewBasicGroupChat` has no room for one, so a group's
     /// description is a second request that can fail on its own — and a
@@ -913,6 +933,15 @@ mod tests {
                 ChatEditChange::Username("lingram_test".into()),
             ]
         );
+    }
+
+    /// The New Group window's check box chooses a forum; a channel is never
+    /// one.
+    #[test]
+    fn a_group_with_topics_is_created_as_a_forum() {
+        assert_eq!(NewChatKind::group(true), NewChatKind::Forum);
+        assert_eq!(NewChatKind::group(false), NewChatKind::Group);
+        assert!(!NewChatKind::Forum.is_channel());
     }
 
     /// Converting on its own is the owner's, and only a basic group has

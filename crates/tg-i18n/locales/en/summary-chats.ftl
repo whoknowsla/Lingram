@@ -380,6 +380,7 @@ chats-channel-name = Channel name
 # $title is the new chat's name.
 chats-group-created = Group { $title } created
 chats-channel-created = Channel { $title } created
+chats-forum-created = Group { $title } created, with topics
 # How many people were added to a group or channel.
 chats-members-added = { $count ->
     [0] Nobody was added

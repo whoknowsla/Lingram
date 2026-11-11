@@ -280,6 +280,7 @@ chats-group-name = Grup adı
 chats-channel-name = Kanal adı
 chats-group-created = Grup oluşturuldu: { $title }
 chats-channel-created = Kanal oluşturuldu: { $title }
+chats-forum-created = Konulu grup oluşturuldu: { $title }
 chats-members-added = { $count ->
     [0] Kimse eklenmedi
    *[other] { $count } üye eklendi

@@ -20,6 +20,8 @@ chat-create-members-chosen = { $count ->
    *[other] Members: { $count } chosen
 }
 chat-create-members-help = Opens the list of people you have talked with and your contacts. A group can also be created with nobody in it.
+chat-create-with-topics = With topics
+chat-create-with-topics-help = Organises the group's messages into topics, like a forum. The members you chose are added once the group exists.
 chat-create-creating = Creating…
 # A person whose name is unknown; { $id } is their numeric Telegram id,
 # passed as text so that its digits arrive exactly as Telegram gave them.

@@ -2971,7 +2971,7 @@ pub fn remote_media_status(microphone_muted: bool, camera_on: Option<bool>) -> S
 /// The window title of the create flow.
 pub fn new_chat_title(kind: NewChatKind) -> String {
     match kind {
-        NewChatKind::Group => t!("chats-new-group"),
+        NewChatKind::Group | NewChatKind::Forum => t!("chats-new-group"),
         NewChatKind::Channel => t!("chats-new-channel"),
     }
 }
@@ -2989,6 +2989,7 @@ pub fn chat_name_label(is_channel: bool) -> String {
 pub fn chat_created_announcement(kind: NewChatKind, title: &str) -> String {
     match kind {
         NewChatKind::Group => t!("chats-group-created", title = title),
+        NewChatKind::Forum => t!("chats-forum-created", title = title),
         NewChatKind::Channel => t!("chats-channel-created", title = title),
     }
 }
@@ -5060,6 +5061,21 @@ mod tests {
         profile.title = String::new();
         profile.kind = ChatKind::Supergroup { is_channel: false };
         assert_eq!(profile_display_title(&profile), "Unnamed chat");
+    }
+
+    /// A group with topics is created from the New Group window and says
+    /// what it became.
+    #[test]
+    fn a_forum_is_announced_as_a_group_with_topics() {
+        assert_eq!(new_chat_title(NewChatKind::Forum), "New Group");
+        assert_eq!(
+            chat_created_announcement(NewChatKind::Forum, "Team"),
+            "Group Team created, with topics"
+        );
+        assert_eq!(
+            chat_created_announcement(NewChatKind::Group, "Team"),
+            "Group Team created"
+        );
     }
 
     #[test]
