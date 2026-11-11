@@ -824,7 +824,10 @@ impl ContactButtons {
                 };
                 let my_id = session.store.my_id();
                 let user = session.store.user(user_id);
-                let had_focus = [&add, &edit, &delete].iter().any(|b| b.has_focus());
+                // The window's focus, not the active one's: the change
+                // usually arrives while the contact form or the question
+                // over this window is the active window.
+                let had_focus = [&add, &edit, &delete].iter().any(|b| b.is_focus());
                 let is_contact = user.as_ref().is_some_and(|u| contacts::can_edit(u, my_id));
                 add.set_visible(user.as_ref().is_some_and(|u| contacts::can_add(u, my_id)));
                 edit.set_visible(is_contact);
@@ -837,7 +840,7 @@ impl ContactButtons {
                 }
                 // The button pressed may just have been hidden by its own
                 // success: focus goes to the one that took its place.
-                if had_focus && ![&add, &edit, &delete].iter().any(|b| b.has_focus()) {
+                if had_focus && ![&add, &edit, &delete].iter().any(|b| b.is_focus()) {
                     if is_contact {
                         edit.grab_focus();
                     } else {

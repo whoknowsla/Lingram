@@ -62,6 +62,7 @@ pub fn present(
         announcer,
         parent,
         &t!("forward-title", count = message_ids.len()),
+        &t!("forward-search-label"),
         Some(send_copy.upcast_ref()),
         Box::new(move |session, announcer, chat_id, title| {
             let send_copy = option.upgrade().is_some_and(|check| check.is_active());
@@ -91,6 +92,7 @@ pub fn present_contact(
         announcer,
         parent,
         &t!("contacts-share-title", name = name.as_str()),
+        &t!("contacts-share-search-label", name = name.as_str()),
         None,
         Box::new(move |session, announcer, chat_id, title| {
             let user = user.clone();
@@ -129,11 +131,14 @@ pub fn present_contact(
 
 /// The chooser itself: a search over the same three searches the sidebar
 /// uses, the result list, and `option` under it when the purpose has one.
+/// `search_label` names the search field by what choosing a chat will do,
+/// since the field is where focus starts.
 fn open_picker(
     session: &Arc<Session>,
     announcer: &Announcer,
     parent: &gtk::Window,
     title: &str,
+    search_label: &str,
     option: Option<&gtk::Widget>,
     on_chosen: OnChosen,
 ) {
@@ -152,7 +157,7 @@ fn open_picker(
         .placeholder_text(t!("forward-search-placeholder"))
         .build();
     entry.update_property(&[
-        gtk::accessible::Property::Label(&t!("forward-search-label")),
+        gtk::accessible::Property::Label(search_label),
         gtk::accessible::Property::Description(&t!("forward-search-description")),
     ]);
 

@@ -44,8 +44,12 @@ rules are added or removed.
 
 4. **A list is one tab stop.** `gtk::ListBox` puts every row in the focus
    chain, so `focus::make_single_tab_stop` intercepts `Tab` and `Shift+Tab`
-   (and `Ctrl+Tab`) and moves focus between declared regions, while the
-   arrow keys move within a list. `focus::ignore_horizontal_arrows` swallows
+   (and `Ctrl+Tab` when no shortcut has taken it first; by default Next
+   tab has, at the surface's root) and moves focus between declared regions,
+   while the arrow keys move within a list. A list that reaches no row
+   (empty, or every row filtered out) is not a place to put focus:
+   `focus::focus_list_row` says so, and the caller focuses the search or the
+   status line instead. `focus::ignore_horizontal_arrows` swallows
    `Left` and `Right` inside vertical lists: otherwise they reach
    `adw::NavigationSplitView`, which treats them as pane navigation and
    appears to open the focused chat.

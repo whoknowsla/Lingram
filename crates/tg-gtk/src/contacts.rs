@@ -73,6 +73,9 @@ struct Inner {
     /// Set while one of the tab's questions is up over the window, which
     /// then answers Escape itself.
     dialog_open: Cell<bool>,
+    /// A contact just added whose row is not drawn yet: focus goes to the
+    /// row when the person's `updateUser` brings it.
+    landing: Cell<Option<UserId>>,
     on_open: RefCell<Option<OpenHandler>>,
     on_call: RefCell<Option<CallHandler>>,
 }
@@ -91,7 +94,7 @@ impl Contacts {
     /// Puts focus where the tab starts: the list, or the search when there
     /// is nothing in the list to land on.
     pub fn focus(&self) {
-        if !focus::focus_list(&self.inner.list) {
+        if !focus::focus_list_row(&self.inner.list) {
             self.inner.search.grab_focus();
         }
     }
@@ -246,6 +249,7 @@ pub fn build(
         loaded: Cell::new(false),
         reading: Cell::new(false),
         dialog_open: Cell::new(false),
+        landing: Cell::new(None),
         on_open: RefCell::new(None),
         on_call: RefCell::new(None),
     });
@@ -366,7 +370,7 @@ fn wire_search(inner: &Rc<Inner>) {
             return glib::Propagation::Proceed;
         };
         if matches!(key, gtk::gdk::Key::Down | gtk::gdk::Key::KP_Down)
-            && focus::focus_list(&inner.list)
+            && focus::focus_list_row(&inner.list)
         {
             return glib::Propagation::Stop;
         }
@@ -569,6 +573,13 @@ fn apply_user(inner: &Rc<Inner>, user_id: UserId) {
     if inner.loaded.get() {
         show_status(inner);
     }
+    if inner.landing.get() == Some(user_id) {
+        let row = inner.rows.borrow().get(&user_id).cloned();
+        if let Some(row) = row {
+            inner.landing.set(None);
+            row.grab_focus();
+        }
+    }
 }
 
 /// Adds a contact's row, or rewrites the one they have and lets the order
@@ -617,20 +628,23 @@ fn remove(inner: &Rc<Inner>, user_id: UserId) {
     };
     inner.users.borrow_mut().remove(&user_id);
     inner.drawn.borrow_mut().remove(&user_id);
-    let had_focus = row.has_focus();
+    // The window's focus, not the active one's: a contact deleted from a
+    // profile opened over this window leaves the row focused here while the
+    // profile is the active window, and the user returns to this window.
+    let had_focus = row.is_focus();
     let index = row.index();
     inner.list.remove(&row);
     // Focus left on a removed row is focus nowhere: the row that took its
     // place, or the one before it at the end, takes it instead. Either may
-    // be filtered out by a search, and then refuses focus: the list, and
-    // failing that the search, take it.
+    // be filtered out by a search, and then refuses focus: another shown
+    // row, and failing that the search, take it.
     if had_focus {
         let landed = inner
             .list
             .row_at_index(index)
             .or_else(|| inner.list.row_at_index(index - 1))
             .is_some_and(|row| row.grab_focus());
-        if !landed && !focus::focus_list(&inner.list) {
+        if !landed && !focus::focus_list_row(&inner.list) {
             inner.search.grab_focus();
         }
     }
@@ -709,7 +723,12 @@ fn refresh_rows(inner: &Rc<Inner>) {
         fill_row(&row, &user, &label);
         inner.drawn.borrow_mut().insert(user.id, label);
     }
-    show_status(inner);
+    // Before the first read has answered, the line says it is reading, or
+    // that the read failed; a count of the rows so far would claim a list
+    // that has not been read.
+    if inner.loaded.get() {
+        show_status(inner);
+    }
 }
 
 /// The line above the list, from what is shown now.
@@ -751,7 +770,9 @@ fn focused_user(inner: &Inner) -> Option<UserId> {
 }
 
 /// Puts focus on a contact's row once it is in the list: a contact just
-/// added arrives with its `updateUser`, which may come after the answer.
+/// added arrives with its `updateUser`, which the reducer may write after
+/// the answer has reached this window. Until then the id waits in
+/// `landing`, and [`apply_user`] focuses the row it draws.
 fn land_on(inner: &Rc<Inner>, user_id: UserId) {
     if let Some(user) = inner.session.store.user(user_id) {
         if contacts::is_listed(&user, inner.session.store.my_id()) {
@@ -761,8 +782,12 @@ fn land_on(inner: &Rc<Inner>, user_id: UserId) {
     // Taken out of the map first: focus signals run handlers, and none of
     // them may find the map borrowed.
     let row = inner.rows.borrow().get(&user_id).cloned();
-    if let Some(row) = row {
-        row.grab_focus();
+    match row {
+        Some(row) => {
+            inner.landing.set(None);
+            row.grab_focus();
+        }
+        None => inner.landing.set(Some(user_id)),
     }
 }
 

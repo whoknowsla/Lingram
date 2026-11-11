@@ -184,13 +184,18 @@ The keyboard policy lives in `crates/tg-gtk/src/focus.rs`.
   controller runs in the capture phase and moves focus to the neighbour the two
   closures name when the key is pressed, so a neighbour that only exists
   sometimes (the message box once a chat is open) can be resolved then.
-  `Ctrl+Tab` and `Ctrl+Shift+Tab` hop the same way. When the target cannot take
+  `Ctrl+Tab` and `Ctrl+Shift+Tab` hop the same way when no shortcut takes
+  them first; by default Next tab and Previous tab do, at the surface's root,
+  before any list sees the key. When the target cannot take
   focus, the key is left to GTK rather than swallowed.
 - `focus_list(list)` focuses a row: the focused child, the selected row or the
   first row, whichever is shown (a row a filter has hidden is skipped). `grab_focus` on a `gtk::ListBox` focuses the box and leaves its
   cursor unset, so the first arrow key finds no cursor and focus leaves the
   list. `list_focus_widget` returns the row that represents a list in the
   `Tab` cycle.
+- `focus_list_row(list)` does the same but never focuses the bare list: with
+  no row shown it returns `false`, and the caller puts focus on the search
+  field or the status line beside the list.
 - `ignore_horizontal_arrows` swallows `Left` and `Right` inside a vertical
   list; otherwise `adw::NavigationSplitView` treats them as moving between
   sidebar and content, which looked as if the focused chat had been opened.

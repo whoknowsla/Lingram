@@ -84,6 +84,7 @@ settings-privacy-people = { $count ->
     [0] Hiç kimse
    *[other] { $count } kişi
 }
+settings-privacy-people-and-other = { $people }, artı başka bir Telegram uygulamasında ayarlanmış kurallar
 settings-privacy-always-allow-title = { $setting }, her zaman izin ver
 settings-privacy-never-allow-title = { $setting }, hiçbir zaman izin verme
 settings-privacy-choose = Seç…

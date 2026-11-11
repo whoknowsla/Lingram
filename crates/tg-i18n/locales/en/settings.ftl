@@ -93,6 +93,10 @@ settings-privacy-people = { $count ->
     [one] 1 person
    *[other] { $count } people
 }
+# An exception row's subtitle when rules this app has no control for (group
+# members, Premium users, bots) are on that list too. $people is
+# settings-privacy-people.
+settings-privacy-people-and-other = { $people }, plus rules set in another Telegram app
 # Titles of the window that picks the people on an exception list. $setting
 # is what the rule is about: "Profile photo", "Phone number".
 settings-privacy-always-allow-title = { $setting }, always allow

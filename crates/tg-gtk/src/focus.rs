@@ -83,6 +83,15 @@ pub fn focus_list(list: &gtk::ListBox) -> bool {
     list_focus_widget(list).grab_focus()
 }
 
+/// Moves focus onto a list's row as [`focus_list`] does, but never onto the
+/// bare list: `false` when no row is shown, so the caller can put focus
+/// somewhere that answers the keys. An empty list box still takes focus,
+/// and arrows there find no row and leave it.
+pub fn focus_list_row(list: &gtk::ListBox) -> bool {
+    let target = list_focus_widget(list);
+    target != *list.upcast_ref::<gtk::Widget>() && target.grab_focus()
+}
+
 /// Returns the concrete row that should represent a list in the Tab cycle.
 /// The list itself is only returned when it has no row that can be shown.
 ///

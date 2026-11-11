@@ -11,8 +11,8 @@ contacts-add = Add contact…
 contacts-add-description = Saves a new contact by phone number
 contacts-list-label = Contacts
 # $chord is the delete key, said aloud.
-contacts-list-description-key = Up and Down move between contacts, Enter sends a message, { $chord } deletes the contact. The Menu key or Shift F10 opens all actions for the focused contact.
-contacts-list-description = Up and Down move between contacts, Enter sends a message. The Menu key or Shift F10 opens all actions for the focused contact.
+contacts-list-description-key = Up and Down move between contacts, Enter opens the conversation, { $chord } deletes the contact. The Menu key or Shift F10 opens all actions for the focused contact.
+contacts-list-description = Up and Down move between contacts, Enter opens the conversation. The Menu key or Shift F10 opens all actions for the focused contact.
 contacts-menu-label = Contact actions
 # A contact saved without any name.
 contacts-unnamed = Unnamed contact
@@ -76,6 +76,9 @@ contacts-delete-failed = The contact could not be deleted: { $error }
 contacts-open-failed = The chat could not be opened: { $error }
 # Sharing a contact's card. $title is the chat it is sent to.
 contacts-share-title = Share { $name } with…
+# The share picker's search field, where focus starts: what choosing a chat
+# does.
+contacts-share-search-label = Send { $name } to
 contacts-shared = { $name } sent to { $title }
 contacts-shared-unnamed = { $name } sent
 contacts-share-failed = The contact could not be sent: { $error }

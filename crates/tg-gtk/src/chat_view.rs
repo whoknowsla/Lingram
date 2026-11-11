@@ -1481,16 +1481,16 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
     // the store only lends their first name, and may not have it yet.
     let is_private = chat.kind.peer_user_id().is_some_and(|id| id != 0);
     let buttons = tg_core::contacts::action_bar_buttons(&bar, is_private);
-    let mut labels = Vec::with_capacity(buttons.len() + 1);
+    let mut labels = Vec::with_capacity(buttons.len());
     // What a bar about a join request is about, said before its buttons.
-    if let Some(note) = tg_summary::action_bar_note(&bar) {
+    let note = tg_summary::action_bar_note(&bar);
+    if let Some(note) = &note {
         let label = gtk::Label::builder()
-            .label(&note)
+            .label(note)
             .wrap(true)
             .xalign(0.0)
             .build();
         inner.action_bar.append(&label);
-        labels.push(note);
     }
     for kind in &buttons {
         let label = kind.label(&first_name);
@@ -1543,11 +1543,18 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
     }
     // Nothing else tells a screen reader the bar is there: it is above the
     // history, where focus does not start.
+    // A note is a statement, said as one before what the bar suggests.
     if inner.action_bar.is_mapped() {
-        inner.announcer.announce(
-            Class::Info,
-            &t!("chat-view-action-bar-shown", actions = labels.join(", ")),
-        );
+        let actions = labels.join(", ");
+        let shown = match note {
+            Some(note) => t!(
+                "chat-view-action-bar-shown-note",
+                note = note,
+                actions = actions
+            ),
+            None => t!("chat-view-action-bar-shown", actions = actions),
+        };
+        inner.announcer.announce(Class::Info, &shown);
     }
 }
 
@@ -1646,11 +1653,26 @@ fn run_action_bar(inner: &Rc<Inner>, kind: tg_core::contacts::ActionBarButton) {
         // The bar is the permission: TDLib accepts a report from it whatever
         // `chat.can_be_reported` says.
         ActionBarButton::Report => report_flow(&inner, Vec::new()),
+        // TDLib's rule for the bar's unarchive: the move goes with the
+        // chat's notification settings set back to the default, because the
+        // automatic archiving muted the chat. A chat moved back but still
+        // muted is said, not passed off as unarchived.
         ActionBarButton::Unarchive => {
             glib::spawn_future_local(async move {
-                match inner
+                if let Err(error) = inner
                     .session
                     .move_chat_to_list(chat_id, tg_core::types::ChatListKey::Main)
+                    .await
+                {
+                    inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("common-error-detail", error = error.to_string()),
+                    );
+                    return;
+                }
+                match inner
+                    .session
+                    .reset_chat_notification_settings(chat_id)
                     .await
                 {
                     Ok(()) => inner
@@ -1658,7 +1680,10 @@ fn run_action_bar(inner: &Rc<Inner>, kind: tg_core::contacts::ActionBarButton) {
                         .announce(Class::Info, &t!("chat-list-unarchived")),
                     Err(error) => inner.announcer.announce(
                         Class::Urgent,
-                        &t!("common-error-detail", error = error.to_string()),
+                        &t!(
+                            "chat-view-unarchived-still-muted",
+                            error = error.to_string()
+                        ),
                     ),
                 }
             });
@@ -2951,6 +2976,13 @@ fn watch_download(inner: &Rc<Inner>, file_id: tg_core::types::FileId) {
         .subscribe(tg_core::events::EventFilter::File(file_id));
     let weak = Rc::downgrade(inner);
     glib::spawn_future_local(async move {
+        // A row that starts its watch has already read the store: a change
+        // between that read and the subscription came as no event, and a
+        // download that ended there would leave the row saying it is still
+        // under way. Brought up to the store once, now that changes arrive.
+        if let Some(inner) = weak.upgrade() {
+            refresh_download_rows(&inner, file_id);
+        }
         let mut started = false;
         loop {
             // Until it begins, a download is waited for only so long: one

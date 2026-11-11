@@ -104,7 +104,8 @@ note you did not touch is left as Telegram has it.
 From the **Contacts** tab:
 
 1. Choose **Share contact…** in the contact's menu.
-2. A window like **Forward** opens. Type to search for a chat, or move into
+2. A window like **Forward** opens, with focus in its search box, named
+   for what it does: "Send Ada to". Type to search for a chat, or move into
    the list of recent chats with `Down`.
 3. Press `Enter` on the chat. Lingram sends the contact and says where it
    went.
@@ -144,12 +145,16 @@ user, Report spam, Dismiss". The buttons can be:
   number;
 - **Block user**: blocks them, after a question;
 - **Report spam**: reports the chat;
-- **Unarchive**: moves the chat out of the archive;
+- **Unarchive**: moves the chat out of the archive and turns its
+  notifications back on, since Telegram muted it when it archived it. If
+  the notifications cannot be turned back on, Lingram says the chat is
+  still muted;
 - **Dismiss**: removes the suggestions without doing anything.
 
 When you asked to join a group or channel that this person administers, the
 bar says so first, for example "You asked to join the group Book club, which
-this person administers", and offers only **Dismiss**.
+this person administers. Suggested actions: Dismiss", and offers only
+**Dismiss**.
 
 The suggestions go when Telegram says so, after you act on one or dismiss
 them.

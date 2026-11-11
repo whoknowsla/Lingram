@@ -1421,6 +1421,31 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     outer.add_named(&auth_view.root, Some("auth"));
     outer.add_named(&tabbed, Some("main"));
     outer.insert_action_group("nav", Some(&navigation_actions));
+    // The tabs exist only behind the sign-in screen until it is done: the
+    // tab keys, and the tabs' Escape rungs, belong to the screen that shows.
+    // Weak: the controllers asking are on `outer` itself.
+    let showing_tabs = {
+        let outer = outer.downgrade();
+        move || {
+            outer
+                .upgrade()
+                .is_some_and(|outer| outer.visible_child_name().as_deref() == Some("main"))
+        }
+    };
+    // The Chats tab's list in view: the search results while a search has
+    // replaced the chat list, the chat list otherwise.
+    let focus_chats_tab: Rc<dyn Fn()> = {
+        let sidebar_stack = sidebar_stack.clone();
+        let chats_list = chats.list.clone();
+        let results_list = search.list.clone();
+        Rc::new(move || {
+            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
+                focus::focus_list(&results_list);
+            } else {
+                focus::focus_list(&chats_list);
+            }
+        })
+    };
 
     // Bound on both hosts, like Search below: in split view the conversation
     // is a window of its own, and the tabs it reaches are in the shell window.
@@ -1430,12 +1455,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let conversation_root = chat_view.root.clone();
         let tabs = tabs.clone();
         let announcer_for_tabs = announcer.clone();
-        let settings_list = settings_view.list();
-        let chats_list = chats.list.clone();
+        let settings_for_tabs = Rc::clone(&settings_view);
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
+        let showing_tabs = showing_tabs.clone();
         let contacts_for_tabs = Rc::clone(&contacts_view);
         let main_window = window.clone();
         let prefs = prefs.clone();
         let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
+            if !showing_tabs() {
+                return glib::Propagation::Proceed;
+            }
             let tabs_keys = [Command::NextTab, Command::PreviousTab];
             let forward = match prefs.keymap().command_among(chord, &tabs_keys) {
                 Some(Command::NextTab) => true,
@@ -1455,13 +1484,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             // A tab is only useful once focus is inside it; a list needs a
             // *row* focused, not the box (see `focus::focus_list`).
             match tab {
-                ShellTab::Chats => {
-                    focus::focus_list(&chats_list);
-                }
+                ShellTab::Chats => focus_chats_tab(),
                 ShellTab::Contacts => contacts_for_tabs.focus(),
-                ShellTab::Settings => {
-                    focus::focus_list(&settings_list);
-                }
+                ShellTab::Settings => settings_for_tabs.focus(),
             }
             glib::Propagation::Stop
         });
@@ -1913,15 +1938,20 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let settings_for_escape = Rc::clone(&settings_view);
         let contacts_for_escape = Rc::clone(&contacts_view);
         let tabs_for_escape = tabs.clone();
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
+        let showing_tabs = showing_tabs.clone();
         let handle = Rc::new(move |key: gtk::gdk::Key, in_conversation_window: bool| {
             if key != gtk::gdk::Key::Escape {
                 return glib::Propagation::Proceed;
             }
+            // The tab rungs are asked only while the tabs are on screen: the
+            // sign-in screen in front of them has its own Escape.
+            let tab_in_view = !in_conversation_window && showing_tabs();
             // The Contacts tab owns Escape: it clears a search, and with none
             // it goes back to the Chats tab. It never reaches past the tab to
             // close a conversation waiting on the other one. A question it
             // has open over the window answers the key itself.
-            if !in_conversation_window
+            if tab_in_view
                 && tabs_for_escape.visible_child_name().as_deref() == Some(ShellTab::Contacts.id())
             {
                 // A question, the Sort by list or a contact's menu answers
@@ -1933,19 +1963,25 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 }
                 if !contacts_for_escape.escape() {
                     tabs_for_escape.set_visible_child_name(ShellTab::Chats.id());
-                    focus::focus_list(&chats_list);
+                    focus_chats_tab();
                     announcer.announce(Class::Urgent, &shell_tab_label(ShellTab::Chats));
                 }
                 return glib::Propagation::Stop;
             }
             // The Settings tab owns Escape while a category page is open: it
             // means "back to the category list", and must not reach past the
-            // tab to close a conversation waiting on the other one.
-            if !in_conversation_window
+            // tab to close a conversation waiting on the other one. A
+            // drop-down's list or a menu on the page answers the key itself
+            // (invariant 62): popping the page under it would close both.
+            if tab_in_view
                 && tabs_for_escape.visible_child_name().as_deref() == Some(ShellTab::Settings.id())
-                && settings_for_escape.go_back()
             {
-                return glib::Propagation::Stop;
+                if focus::focus_is_inside_popover(&shell_window) {
+                    return glib::Propagation::Proceed;
+                }
+                if settings_for_escape.go_back() {
+                    return glib::Propagation::Stop;
+                }
             }
             let mut context = chat_view.escape_context();
             context.focus_in_search = !in_conversation_window
@@ -2206,7 +2242,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         group_call_coordinator,
         chats_list: chats.list.clone(),
         navigation_menu,
-        open_chat: open_conversation,
+        // A notification's conversation opens on the Chats tab, where the
+        // conversation is, whichever tab was on screen.
+        open_chat: {
+            let tabs = tabs.clone();
+            Rc::new(move |chat_id| {
+                tabs.set_visible_child_name(ShellTab::Chats.id());
+                open_conversation(chat_id);
+            })
+        },
         focus_auth: Rc::clone(&auth_view.focus),
         conversation_window,
         host_listener,

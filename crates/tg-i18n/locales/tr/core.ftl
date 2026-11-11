@@ -148,6 +148,7 @@ core-privacy-rule-contacts = Kişilerim
 core-privacy-rule-nobody = Hiç kimse
 core-privacy-always-allowed = her zaman izin verilen { $count } kişi
 core-privacy-never-allowed = hiç izin verilmeyen { $count } kişi
+core-privacy-other-rules = artı başka bir Telegram uygulamasında ayarlanmış kurallar
 
 core-password-off = Kapalı, yani giriş kodunuzu bilen herkes giriş yapabilir
 core-password-on-hint-email = Açık, ipucu “{ $hint }”, kurtarma e-postası ayarlı

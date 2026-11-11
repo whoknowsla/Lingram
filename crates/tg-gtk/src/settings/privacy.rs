@@ -492,7 +492,9 @@ fn rule_section(
 /// actually holds — and a failed write puts the drop-down back to what the
 /// server still says.
 fn change_base(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, base: PrivacyRule) {
-    rule.flips.advance();
+    // A newer change on its way draws its own answer: drawn from this one,
+    // the drop-down would jump back to the older choice and then forward.
+    let at = rule.flips.advance();
     let ctx = Rc::clone(ctx);
     let weak = Rc::downgrade(rule);
     let setting = rule.setting;
@@ -509,7 +511,9 @@ fn change_base(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, base: PrivacyRule) {
         };
         match written {
             Ok(rules) => {
-                show(&ctx, &rule, &rules);
+                if rule.flips.is_current(at) {
+                    show(&ctx, &rule, &rules);
+                }
                 ctx.announcer
                     .announce(Class::Info, &t!("settings-privacy-updated"));
             }
@@ -638,6 +642,13 @@ fn read_rules(ctx: &Rc<Ctx>, rule: &Rc<RuleRow>, recovering: bool) {
                     if let Some(summary) = &rule.summary {
                         summary.set_summary(&failed);
                     }
+                    // The exception rows are focusable where the drop-down
+                    // may not be yet: they say the failure too, rather than
+                    // "Reading…" for good, or a count the read did not
+                    // confirm.
+                    for row in [&rule.always, &rule.never].into_iter().flatten() {
+                        row.set_subtitle(&failed);
+                    }
                     if recovering {
                         read_back_failed(&ctx, &error);
                     }
@@ -664,16 +675,23 @@ fn show(ctx: &Ctx, rule: &RuleRow, rules: &PrivacyRules) {
     if let Some(summary) = &rule.summary {
         summary.set_summary(&described);
     }
+    // A list the picker cannot show (group members, Premium users, bots set
+    // in another app) is said with the people, never read as "Nobody".
+    let people = |count: usize, other: bool| {
+        let people = t!("settings-privacy-people", count = count);
+        if other {
+            t!("settings-privacy-people-and-other", people = people)
+        } else {
+            people
+        }
+    };
     if let Some(always) = &rule.always {
-        always.set_subtitle(&t!(
-            "settings-privacy-people",
-            count = rules.allowed_users.len()
-        ));
+        always.set_subtitle(&people(rules.allowed_users.len(), rules.other_allowing()));
     }
     if let Some(never) = &rule.never {
-        never.set_subtitle(&t!(
-            "settings-privacy-people",
-            count = rules.restricted_users.len()
+        never.set_subtitle(&people(
+            rules.restricted_users.len(),
+            rules.other_restricting(),
         ));
     }
     rule.combo.set_sensitive(true);
@@ -919,10 +937,15 @@ impl Blocked {
             });
         }
         page.connect_shown({
-            let list = blocked.list.downgrade();
+            let weak = Rc::downgrade(&blocked);
             move |_| {
-                if let Some(list) = list.upgrade() {
-                    focus::focus_list(&list);
+                // A row, or the line above the list while it has none: an
+                // empty list box takes focus too, and arrows there find
+                // nothing and leave it.
+                if let Some(blocked) = weak.upgrade() {
+                    if !focus::focus_list_row(&blocked.list) {
+                        blocked.status.grab_focus();
+                    }
                 }
             }
         });
@@ -960,9 +983,15 @@ impl Blocked {
                         // "Show more" row would draw nothing: its read is no
                         // longer the newest. Neither stays under a line
                         // saying the list could not be read.
+                        let had_focus = blocked.list.focus_child().is_some();
                         blocked.clear();
                         blocked.status.set_label(&failed);
                         blocked.summary.set_summary(&failed);
+                        // Focus on a removed row is focus nowhere: the line
+                        // saying why the list is gone takes it.
+                        if had_focus {
+                            blocked.status.grab_focus();
+                        }
                     }
                     return;
                 }
@@ -1064,11 +1093,14 @@ impl Blocked {
         }
         if let (Some(index), 0) = (focused_at, start) {
             // The row that took the removed one's place, or the one before
-            // it at the end, or the count when nobody is left.
+            // it at the end, or the count when nobody is left. A row beyond
+            // the first page, drawn by "Show more" before the redraw, lands
+            // on the list's last row: the "Show more" that leads back to it.
             let landing = blocked
                 .list
                 .row_at_index(index)
-                .or_else(|| blocked.list.row_at_index(index - 1));
+                .or_else(|| blocked.list.row_at_index(index - 1))
+                .or_else(|| blocked.list.last_child().and_downcast::<gtk::ListBoxRow>());
             match landing {
                 Some(row) => {
                     row.grab_focus();
@@ -1077,6 +1109,10 @@ impl Blocked {
                     blocked.status.grab_focus();
                 }
             }
+        } else if start == 0 && blocked.status.is_focus() {
+            // The page opened on the line while the list was still being
+            // read: the rows it was waiting for are here now.
+            focus::focus_list_row(&blocked.list);
         }
         entries.into_iter().next()
     }

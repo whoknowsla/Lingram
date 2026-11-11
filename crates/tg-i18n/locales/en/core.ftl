@@ -166,6 +166,9 @@ core-privacy-rule-nobody = Nobody
 # allowed, 1 never allowed". $count is a number of people.
 core-privacy-always-allowed = { $count } always allowed
 core-privacy-never-allowed = { $count } never allowed
+# Ends a privacy row's subtitle when the server holds rules this app has no
+# control for (group members, Premium users, bots), set in another app.
+core-privacy-other-rules = plus rules set in another Telegram app
 
 core-password-off = Off, so anyone with your login code can sign in
 # $hint is the hint the user wrote for their own password.

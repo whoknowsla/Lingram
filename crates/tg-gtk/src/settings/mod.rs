@@ -73,6 +73,21 @@ impl Settings {
         self.inner.view.pop();
         true
     }
+
+    /// Puts focus where the tab is showing: into the open page, or on the
+    /// category list when no page is open. The list is on a page of its own
+    /// that an open page hides, and focus sent there would go nowhere.
+    pub fn focus(&self) {
+        let page_open = self.inner.open.borrow().is_some();
+        if page_open {
+            if let Some(page) = self.inner.view.visible_page() {
+                if page.child_focus(gtk::DirectionType::TabForward) {
+                    return;
+                }
+            }
+        }
+        focus::focus_list(&self.inner.list);
+    }
 }
 
 /// The navigation state of the Settings tab.

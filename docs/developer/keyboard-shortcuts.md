@@ -197,10 +197,11 @@ chord (invariant 97). For every command it refuses:
 - `Escape`, `Backspace`, the `Menu` key and `Insert` (the screen reader's own
   modifier), whatever is held with them;
 - `Tab` and `Space` on their own, with `Shift` or with `Alt`. Held with
-  `Ctrl` (and optionally `Shift`) they move no focus and type nothing, so
-  `Ctrl+Tab` and `Ctrl+Shift+Tab` may be shortcuts, and `Ctrl+Space` may be
-  one for a message history command only, because anywhere text is typed it
-  switches the input method;
+  `Ctrl` (and optionally `Shift`) they type nothing, so `Ctrl+Tab` and
+  `Ctrl+Shift+Tab` may be shortcuts for a command heard anywhere in the
+  window (a list's tab stop takes them before a history command could), and
+  `Ctrl+Space` may be one for a message history command only, because
+  anywhere text is typed it switches the input method;
 - `Shift+F10`, the other context-menu key;
 - a bare `Enter`, which activates a row and confirms in the editor;
 - a chord that would not read back as itself from the settings file.

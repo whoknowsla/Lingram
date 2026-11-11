@@ -726,6 +726,12 @@ fn is_reserved_key(key: &str) -> bool {
 /// is the tab key every tabbed interface has. Alt held as well is refused, so
 /// a chord never reaches into the window manager's Alt Tab.
 ///
+/// Control Tab only for a command heard anywhere in the window: those are
+/// caught at the surface's root, before any list. A list's own tab stop
+/// (`focus::make_single_tab_stop`) takes Control Tab as GTK's second focus
+/// move, ahead of the list's own keys, so a history or contact-list command
+/// on it would never run.
+///
 /// Control Space only for a command heard in the message history: it is the
 /// input-method switch of IBus and fcitx, and a command heard while a text
 /// field has focus would take it from every message box and search field.
@@ -734,7 +740,7 @@ fn frees_reserved_key(command: Command, chord: &Chord) -> bool {
         return false;
     }
     match chord.key() {
-        "Tab" => true,
+        "Tab" => command.policy() == Policy::Modified,
         "space" => command.policy() == Policy::ListKey,
         _ => false,
     }
@@ -1247,15 +1253,15 @@ mod tests {
         }
     }
 
-    /// Control Tab moves no focus and types nothing, so it is free for a
-    /// shortcut wherever it is heard. Control Space is free only in the
-    /// history: anywhere text is typed it switches the input method.
+    /// Control Tab types nothing, and is free for a command heard anywhere
+    /// in the window; a list's tab stop takes it first, so a history command
+    /// cannot have it. Control Space is free only in the history: anywhere
+    /// text is typed it switches the input method.
     #[test]
     fn tab_and_space_are_free_with_control_held() {
-        for command in [Command::NextTab, Command::Reply] {
-            for taken in ["<Control>Tab", "<Control><Shift>Tab"] {
-                assert!(accepts(command, &chord(taken)), "{command:?} {taken}");
-            }
+        for taken in ["<Control>Tab", "<Control><Shift>Tab"] {
+            assert!(accepts(Command::NextTab, &chord(taken)), "{taken}");
+            assert!(!accepts(Command::Reply, &chord(taken)), "{taken}");
         }
         for taken in ["<Control>space", "<Control><Shift>space"] {
             assert!(accepts(Command::Reply, &chord(taken)), "{taken}");

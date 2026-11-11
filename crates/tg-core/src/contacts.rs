@@ -81,13 +81,48 @@ fn filing_name(user: &User) -> &str {
     }
 }
 
-/// Two names in order with case folded, so "alice" and "Alice" sort
-/// together. Compared character by character: this runs inside the list's
-/// sort function, many times per sort, and allocates nothing.
+/// Two names in alphabetical order. Letters compare by their base letter
+/// first, case folded and accents set aside, so "alice" and "Alice" sort
+/// together and "Çağla", "Ömer" and "Émile" sit among the C, O and E names;
+/// comparing code points would put every accented letter after the whole
+/// unaccented alphabet, a block a listener cannot see is misplaced. Names
+/// alike on that pass are told apart by their folded letters with the
+/// accents, the plain letter first. Compared character by character: this
+/// runs inside the list's sort function, many times per sort, and allocates
+/// nothing.
 fn cmp_folded(a: &str, b: &str) -> Ordering {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
+    base_letters(a)
+        .cmp(base_letters(b))
+        .then_with(|| folded(a).cmp(folded(b)))
+}
+
+/// `name` with case folded as for searching.
+fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().flat_map(crate::text::fold_case)
+}
+
+/// `name` reduced to the letters it is filed under: canonically decomposed
+/// (NFD), the accents of the Latin, Greek and Cyrillic alphabets dropped,
+/// case folded, and the Turkish dotless `ı`, which decomposes to nothing,
+/// taken as `i`. Combining marks of other scripts are kept: there they can
+/// be part of the letter.
+fn base_letters(name: &str) -> impl Iterator<Item = char> + '_ {
+    const NFD: icu_normalizer::DecomposingNormalizerBorrowed<'static> =
+        icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+    let is_accent = |c: &char| {
+        matches!(
+            *c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+    };
+    NFD.normalize_iter(name.chars())
+        .filter(move |c| !is_accent(c))
+        .flat_map(crate::text::fold_case)
+        .map(|c| if c == 'ı' { 'i' } else { c })
 }
 
 /// The whole names, first then last, folded: the tie-break after the
@@ -408,9 +443,9 @@ impl ActionBarButton {
 
 /// The buttons a bar shows, in order. `is_private` is whether the chat has
 /// one person on the other side: blocking and adding need someone to block
-/// or add, and in a group the report is the whole bar. `can_report` is
-/// `chat.can_be_reported`, which TDLib says the bar's report ignores — the
-/// bar itself is the permission — so it is not asked here.
+/// or add, and in a group the report is the whole bar. `chat.can_be_reported`
+/// is deliberately not consulted: TDLib says the bar's report ignores it —
+/// the bar itself is the permission.
 ///
 /// The kinds about groups (members to invite, a join request) carry no
 /// contact action, and their bar is only the way to dismiss it.
@@ -478,6 +513,33 @@ mod tests {
         ];
         sort(&mut users, ContactSort::Name);
         assert_eq!(ids(&users), [2, 4, 3, 1]);
+    }
+
+    #[test]
+    fn an_accented_name_is_filed_under_its_base_letter() {
+        let mut users = vec![
+            user(1, "Zeynep", "", UserPresence::Unknown),
+            user(2, "Çağla", "", UserPresence::Unknown),
+            user(3, "Ömer", "", UserPresence::Unknown),
+            user(4, "Şule", "", UserPresence::Unknown),
+            user(5, "Ümit", "", UserPresence::Unknown),
+            user(6, "Émile", "", UserPresence::Unknown),
+            user(7, "Can", "", UserPresence::Unknown),
+            user(8, "Ozan", "", UserPresence::Unknown),
+            user(9, "Işıl", "", UserPresence::Unknown),
+            user(10, "Ilgaz", "", UserPresence::Unknown),
+        ];
+        sort(&mut users, ContactSort::Name);
+        // Çağla (cagla) before Can, Ilgaz before Işıl (isil), Ömer (omer)
+        // before Ozan; none of them after Zeynep.
+        assert_eq!(ids(&users), [2, 7, 6, 10, 9, 3, 8, 4, 5, 1]);
+    }
+
+    #[test]
+    fn names_alike_but_for_an_accent_put_the_plain_letter_first() {
+        assert_eq!(cmp_folded("Çelal", "Celal"), Ordering::Greater);
+        assert_eq!(cmp_folded("celal", "Celal"), Ordering::Equal);
+        assert_eq!(cmp_folded("ΝΊΚΟΣ", "Νίκος"), Ordering::Equal);
     }
 
     #[test]

@@ -115,9 +115,10 @@ impl ScopeSettings {
     }
 }
 
-/// Privacy keys this client offers: every one with an Everybody, My
-/// contacts or Nobody answer. Two of them belong to another's page rather
-/// than to a page of their own ([`PrivacySetting::companion`]).
+/// Privacy keys this client offers, all with an Everybody, My contacts or
+/// Nobody answer. TDLib has more (profile audio, gift saving, unpaid
+/// messages) that are not offered yet. Two of these belong to another's
+/// page rather than to a page of their own ([`PrivacySetting::companion`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivacySetting {
     LastSeen,
@@ -617,6 +618,10 @@ impl PrivacyRules {
     }
 
     /// One line for the row's subtitle: "My contacts, 2 always allowed".
+    /// Rules this client has no control for (group members, Premium users,
+    /// bots), set in another app, are said too: written back untouched, they
+    /// still decide for someone, and an answer read without them would be
+    /// wider or narrower than the one in force.
     pub fn describe(&self) -> String {
         let mut parts = vec![self.base.label()];
         if !self.allowed_users.is_empty() {
@@ -631,7 +636,27 @@ impl PrivacyRules {
                 count = self.restricted_users.len()
             ));
         }
+        if self.other_allowing() || self.other_restricting() {
+            parts.push(t!("core-privacy-other-rules"));
+        }
         parts.join(", ")
+    }
+
+    /// Whether a rule this client has no control for lets someone in.
+    pub fn other_allowing(&self) -> bool {
+        self.carried_kind("userPrivacySettingRuleAllow")
+    }
+
+    /// Whether a rule this client has no control for keeps someone out.
+    pub fn other_restricting(&self) -> bool {
+        self.carried_kind("userPrivacySettingRuleRestrict")
+    }
+
+    fn carried_kind(&self, prefix: &str) -> bool {
+        self.layout.iter().any(|slot| {
+            matches!(slot, RuleSlot::Carried(rule)
+                if rule["@type"].as_str().is_some_and(|kind| kind.starts_with(prefix)))
+        })
     }
 }
 
@@ -1344,6 +1369,13 @@ mod tests {
         );
         // And a second round trip is stable.
         assert_eq!(PrivacyRules::parse(&written).to_json(), written);
+        // The rules with no control here are said, on the side they decide.
+        assert!(rules.other_restricting());
+        assert!(!rules.other_allowing());
+        assert_eq!(
+            rules.describe(),
+            "Nobody, 1 always allowed, plus rules set in another Telegram app"
+        );
     }
 
     fn rule_types(rules: &Value) -> Vec<&str> {

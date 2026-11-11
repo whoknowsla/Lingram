@@ -391,7 +391,13 @@ chat-view-phone-copied = Copied { $phone }
 chat-view-action-bar = Suggested actions for this chat
 # Said when the bar appears; $actions are its buttons' names.
 chat-view-action-bar-shown = This chat suggests: { $actions }
+# The same for a bar that says what it is about first; $note is that
+# sentence (a join request), $actions its buttons' names.
+chat-view-action-bar-shown-note = { $note }. Suggested actions: { $actions }
+# The bar's Unarchive moved the chat back, but its notifications, which the
+# automatic archiving turned off, could not be set back to the default.
+chat-view-unarchived-still-muted = Chat unarchived, but it is still muted: its notifications could not be set back to the default. { $error }
 attach-contact-title = Send a contact
 attach-contact-list = Your contacts
 attach-contact-list-description = Enter sends the contact to this chat
-attach-contact-none-shareable = None of your contacts can be sent: bots and deleted accounts have no card
+attach-contact-none-shareable = None of your contacts can be sent: only a contact whose phone number you can see has a card to send

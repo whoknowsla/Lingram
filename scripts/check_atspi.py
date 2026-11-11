@@ -386,15 +386,23 @@ def assert_tree(root) -> None:
     downloading = by_name.get("Bob, Video, Downloading, 40 percent, 4.0 MB of 10.0 MB, 10:18", [])
     if len(downloading) != 1:
         raise AssertionError(f"the downloading message row is not one node: {len(downloading)}")
-    bars = [
-        node
-        for node in walk(downloading[0])
-        if node.get_role_name() == "progress bar"
-    ]
+    row = downloading[0]
+    under = [node for node in walk(row) if hash(node) != hash(row)]
+    bars = [node for node in under if node.get_role_name() == "progress bar"]
     if len(bars) != 1 or bars[0].get_name() != "Download progress":
         raise AssertionError(
             f"the downloading message holds no named progress bar: {[b.get_name() for b in bars]}"
         )
+    # Anything else under the row would be read a second time: the bubble's
+    # text and pictures are already in the row's name.
+    leaked = [
+        node.get_role_name()
+        for node in under
+        if node.get_role_name() != "progress bar"
+        and (node.get_name() or node.get_role_name() in ("label", "image", "text"))
+    ]
+    if leaked:
+        raise AssertionError(f"the downloading message leaks more than its progress bar: {leaked}")
     # The value is what the screen reader reports as the download moves on.
     try:
         value = Atspi.Value.get_current_value(bars[0])
