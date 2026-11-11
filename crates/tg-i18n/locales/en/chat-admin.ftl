@@ -99,6 +99,16 @@ chat-edit-invite-copied = Invite link copied
 chat-edit-channel-deleted = Channel deleted
 chat-edit-group-deleted = Group deleted
 chat-edit-delete-failed = The chat could not be deleted: { $error }
+chat-edit-upgrade = Convert to supergroup…
+chat-edit-upgrade-help = Turns this basic group into a supergroup, which can have a public link, topics and many more members. It cannot be turned back.
+chat-edit-upgrade-heading = Convert to a supergroup?
+# { $title } is the group's name.
+chat-edit-upgrade-body = { $title } becomes a supergroup. Its members and messages stay. A supergroup can have a public link, history for new members, slow mode, topics and many more members, and it cannot be turned back into a basic group.
+chat-edit-upgrade-confirm = Convert
+chat-edit-upgrade-unsaved = Save or cancel your changes before converting the group.
+chat-edit-upgrading = Converting…
+chat-edit-upgraded = { $title } is now a supergroup
+chat-edit-upgrade-failed = The group could not be converted: { $error }
 
 ## The recent actions log.
 

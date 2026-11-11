@@ -390,6 +390,7 @@ The sections are:
 - **Permissions**, **Slow mode** and **Aggressive anti-spam**, for groups;
 - **Sign messages** and **Show the author's profile**, for channels;
 - **Copy invite link**;
+- **Convert to supergroup…** (owner of a basic group only);
 - **Delete Group** or **Delete Channel** (owner only), which removes every
   member and deletes all messages after asking you to confirm.
 
@@ -397,6 +398,18 @@ In a basic group, which is Telegram's simplest kind of group, making it
 public or changing who can see its history first converts it into a
 supergroup, as Telegram requires. Lingram does this as part of saving and
 keeps the conversation open on the converted group.
+
+**Convert to supergroup…** makes the same conversion on its own, so that the
+group can then have topics, slow mode or a public link:
+
+1. Save or cancel any other changes first; Lingram refuses to convert while
+   there are changes not yet saved, and says so.
+2. Press **Convert to supergroup…**. A dialog asks "Convert to a
+   supergroup?" and says that members and messages stay and that it cannot
+   be turned back. **Cancel** is the default; press **Convert**.
+3. Lingram says the group "is now a supergroup", closes the edit window and
+   the information window, and keeps the conversation open on the converted
+   group. If Telegram refuses, Lingram says why and nothing changes.
 
 ### Type, public link and invite link
 

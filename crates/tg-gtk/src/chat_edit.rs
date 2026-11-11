@@ -494,6 +494,19 @@ fn build(
     buttons.append(&save);
     column.append(&buttons);
 
+    if sections.upgrade {
+        let upgrade = gtk::Button::with_label(&t!("chat-edit-upgrade"));
+        upgrade.set_halign(gtk::Align::Start);
+        upgrade.update_property(&[gtk::accessible::Property::Description(&t!(
+            "chat-edit-upgrade-help"
+        ))]);
+        upgrade.connect_clicked({
+            let editor = Rc::clone(&editor);
+            move |_| editor.confirm_upgrade()
+        });
+        column.append(&upgrade);
+    }
+
     if sections.delete {
         let delete = gtk::Button::with_label(&tg_summary::delete_chat_label(is_channel));
         delete.add_css_class("destructive-action");
@@ -1172,6 +1185,71 @@ impl Editor {
             let copied = t!("chat-edit-invite-copied");
             editor.set_status(&copied);
             editor.announcer.announce(Class::Info, &copied);
+        });
+    }
+
+    /// Converts a basic group into a supergroup on its own, after asking.
+    ///
+    /// The conversion cannot be undone and gives the chat a new id, so this
+    /// window — built for the basic group — closes once it lands, and the
+    /// surfaces behind it move to the new chat (`on_chat_replaced`), as a
+    /// save that converted does. Changes not yet saved are refused first
+    /// rather than lost with the window.
+    fn confirm_upgrade(self: &Rc<Self>) {
+        if self.saving.is_out() {
+            self.report(&t!("chat-edit-saving"));
+            return;
+        }
+        if !chat_admin::plan(&self.state.borrow(), &self.draft.borrow()).is_empty() {
+            self.report(&t!("chat-edit-upgrade-unsaved"));
+            return;
+        }
+        let title = self.state.borrow().title.clone();
+        let dialog = adw::AlertDialog::new(
+            Some(&t!("chat-edit-upgrade-heading")),
+            Some(&t!("chat-edit-upgrade-body", title = title.as_str())),
+        );
+        dialog.add_response("cancel", &t!("common-cancel"));
+        dialog.add_response("upgrade", &t!("chat-edit-upgrade-confirm"));
+        // It cannot be taken back, so Enter must not do it merely because
+        // the question appeared.
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let editor = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let Some(window) = editor.window() else {
+                return;
+            };
+            if dialog.choose_future(Some(&window)).await != "upgrade" {
+                return;
+            }
+            if !editor.saving.begin() {
+                editor.report(&t!("chat-edit-saving"));
+                return;
+            }
+            editor.set_status(&t!("chat-edit-upgrading"));
+            let result = editor
+                .session
+                .upgrade_to_supergroup(editor.chat_id.get())
+                .await;
+            editor.saving.end();
+            match result {
+                Ok(new_chat_id) => {
+                    editor.chat_id.set(new_chat_id);
+                    (editor.on_chat_replaced)(new_chat_id);
+                    // Closed before it is said, so the announcement comes
+                    // from the window the user is back in.
+                    editor.close();
+                    editor.announcer.announce(
+                        Class::Info,
+                        &t!("chat-edit-upgraded", title = title.as_str()),
+                    );
+                }
+                Err(error) => {
+                    editor.report(&t!("chat-edit-upgrade-failed", error = error.to_string()))
+                }
+            }
         });
     }
 

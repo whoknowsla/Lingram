@@ -83,6 +83,15 @@ chat-edit-invite-copied = Davet bağlantısı kopyalandı
 chat-edit-channel-deleted = Kanal silindi
 chat-edit-group-deleted = Grup silindi
 chat-edit-delete-failed = Sohbet silinemedi: { $error }
+chat-edit-upgrade = Süper gruba dönüştür…
+chat-edit-upgrade-help = Bu temel grubu, herkese açık bağlantısı, konuları ve çok daha fazla üyesi olabilen bir süper gruba dönüştürür. Geri alınamaz.
+chat-edit-upgrade-heading = Süper gruba dönüştürülsün mü?
+chat-edit-upgrade-body = { $title } bir süper gruba dönüşür. Üyeleri ve mesajları kalır. Bir süper grubun herkese açık bağlantısı, yeni üyeler için geçmişi, yavaş modu, konuları ve çok daha fazla üyesi olabilir; tekrar temel gruba dönüştürülemez.
+chat-edit-upgrade-confirm = Dönüştür
+chat-edit-upgrade-unsaved = Grubu dönüştürmeden önce değişikliklerinizi kaydedin ya da iptal edin.
+chat-edit-upgrading = Dönüştürülüyor…
+chat-edit-upgraded = { $title } artık bir süper grup
+chat-edit-upgrade-failed = Grup dönüştürülemedi: { $error }
 
 ## Son işlemler kaydı.
 

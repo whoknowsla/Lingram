@@ -332,6 +332,11 @@ pub struct EditSections {
     /// The Topics switch. Owner only — TDLib requires owner privileges — and
     /// never on a discussion group, which cannot become a forum.
     pub topics: bool,
+    /// Converting a basic group into a supergroup on its own, rather than
+    /// as the first step of a save that needs one. Owner only, as
+    /// `upgradeBasicGroupChatToSupergroupChat` requires, and only for a basic
+    /// group.
+    pub upgrade: bool,
 }
 
 impl EditSections {
@@ -352,6 +357,7 @@ impl EditSections {
             || self.invite_link
             || self.delete
             || self.topics
+            || self.upgrade
     }
 }
 
@@ -409,6 +415,7 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // A basic group is not a supergroup, and Telegram does not offer
             // the conversion in one step.
             topics: false,
+            upgrade: creator,
         },
         // A one-to-one chat has nothing this surface edits.
         ChatKind::Private { .. } | ChatKind::Secret { .. } => EditSections::default(),
@@ -427,6 +434,8 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // Owner only, as TDLib requires, and never on a discussion group:
             // "Discussion supergroups can't be converted to forums".
             topics: !is_channel && creator && !facts.has_linked_chat,
+            // Already one.
+            upgrade: false,
         },
     }
 }
@@ -904,6 +913,29 @@ mod tests {
                 ChatEditChange::Username("lingram_test".into()),
             ]
         );
+    }
+
+    /// Converting on its own is the owner's, and only a basic group has
+    /// anything to convert.
+    #[test]
+    fn only_a_basic_groups_owner_is_offered_the_conversion() {
+        let mut state = supergroup(false);
+        assert!(!edit_sections(&state).upgrade);
+        state.kind = ChatKind::BasicGroup;
+        assert!(edit_sections(&state).upgrade);
+        state.status = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_change_info: true,
+            can_restrict_members: true,
+            can_invite_users: true,
+            ..ChatAdministratorRights::default()
+        });
+        assert!(!edit_sections(&state).upgrade);
+        assert!(!edit_sections(&supergroup(true)).upgrade);
+        // Asking for it plans nothing of its own: a conversion is a separate
+        // request, never part of a save that did not need it.
+        let mut owner = supergroup(false);
+        owner.kind = ChatKind::BasicGroup;
+        assert!(plan(&owner, &ChatEditDraft::from_state(&owner)).is_empty());
     }
 
     /// A live collectible username keeps a chat public even with no editable
