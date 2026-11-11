@@ -30,6 +30,7 @@ mod forward;
 mod group_calls;
 mod instant_view;
 mod keymap;
+mod link_open;
 mod media;
 mod member_edit;
 mod members;

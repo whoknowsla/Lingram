@@ -4270,6 +4270,7 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
             Ok(TelegramLink::InstantView { url, fallback_url }) => {
                 open_instant_view(&inner, url, fallback_url)
             }
+            Ok(TelegramLink::User { user_id }) => open_private_chat(&inner, user_id),
             Ok(TelegramLink::Unsupported { .. }) => inner
                 .announcer
                 .announce(Class::Urgent, &t!("chat-view-link-unsupported")),

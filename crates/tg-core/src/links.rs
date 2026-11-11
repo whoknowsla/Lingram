@@ -83,6 +83,12 @@ pub enum TelegramLink {
         url: String,
         fallback_url: String,
     },
+    /// `tg://user?id=…`: a person named by their id. TDLib has no internal
+    /// link type for it and answers `internalLinkTypeUnknownDeepLink`, so the
+    /// id is read from the link that answer carries ([`link_user_id`]).
+    User {
+        user_id: i64,
+    },
     Unsupported {
         kind: String,
     },
@@ -175,6 +181,14 @@ impl TelegramLink {
                     kind: kind.to_owned(),
                 },
             },
+            "internalLinkTypeUnknownDeepLink" => {
+                match link_user_id(v["link"].as_str().unwrap_or("")) {
+                    Some(user_id) => TelegramLink::User { user_id },
+                    None => TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    },
+                }
+            }
             _ => TelegramLink::Unsupported {
                 kind: kind.to_owned(),
             },
@@ -184,6 +198,43 @@ impl TelegramLink {
 
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_owned()
+}
+
+/// The person a `tg://user?id=…` link names, read the way TDLib reads one
+/// when such a link becomes a mention (`LinkManager::get_link_user_id`):
+/// the `tg:` scheme in any letter case, an optional `//`, the host `user`
+/// followed by an optional `/` and the query, and the first `id` parameter
+/// as a whole number. Anything else, and an id that is not positive, names
+/// nobody.
+pub fn link_user_id(url: &str) -> Option<i64> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("tg:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let rest = rest.strip_prefix("user")?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let query = rest.strip_prefix('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let id = query
+        .split('&')
+        .find_map(|parameter| {
+            let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+            (key == "id").then_some(value)
+        })?
+        .parse::<i64>()
+        .ok()?;
+    (id > 0).then_some(id)
+}
+
+/// The activatable entities of a person's bio, in reading order.
+///
+/// The same entities a message's links come from, less the bot commands: a
+/// `/command` in a message sends it to that chat, and a bio has no chat to
+/// send it to.
+pub fn profile_links(text: &FormattedText) -> Vec<MessageLink> {
+    message_links(text)
+        .into_iter()
+        .filter(|link| !matches!(link.action, LinkAction::Command(_)))
+        .collect()
 }
 
 /// Destination returned by `getMessageLinkInfo`. A topic-only link can have
@@ -836,6 +887,80 @@ mod tests {
             TelegramLink::parse(&json!({"@type": "internalLinkTypeStickerSet"})),
             TelegramLink::Unsupported { .. }
         ));
+    }
+
+    /// TDLib answers `tg://user?id=` as an unknown deep link; the person is
+    /// read out of the link it hands back, and any other unknown link stays
+    /// unsupported.
+    #[test]
+    fn a_user_link_names_the_person_tdlib_did_not_resolve() {
+        assert_eq!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeUnknownDeepLink",
+                "link": "tg://user?id=123456",
+            })),
+            TelegramLink::User { user_id: 123_456 }
+        );
+        assert!(matches!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeUnknownDeepLink",
+                "link": "tg://something?id=5",
+            })),
+            TelegramLink::Unsupported { .. }
+        ));
+    }
+
+    /// The shapes TDLib's own reading accepts, and the near misses it does
+    /// not.
+    #[test]
+    fn a_user_link_is_read_as_tdlib_reads_it() {
+        for (link, id) in [
+            ("tg://user?id=42", 42),
+            ("TG://USER?ID=42", 42),
+            ("tg:user?id=42", 42),
+            ("tg://user/?id=42", 42),
+            ("tg://user?x=1&id=42&id=7", 42),
+            ("tg://user?id=42#fragment", 42),
+        ] {
+            assert_eq!(link_user_id(link), Some(id), "{link}");
+        }
+        for link in [
+            "tg://username?id=42",
+            "tg://user",
+            "tg://user#?id=42",
+            "tg://user?id=",
+            "tg://user?id=abc",
+            "tg://user?id=-5",
+            "tg://user?id=0",
+            "https://t.me/user?id=42",
+        ] {
+            assert_eq!(link_user_id(link), None, "{link}");
+        }
+    }
+
+    /// A bio keeps its links, mentions, mail and phone numbers, but a
+    /// command there has no chat to be sent to.
+    #[test]
+    fn a_bio_offers_its_links_but_not_its_commands() {
+        let bio = formatted(
+            "@news /start a@b.co",
+            vec![
+                entity(0, 5, json!({"@type": "textEntityTypeMention"})),
+                entity(6, 6, json!({"@type": "textEntityTypeBotCommand"})),
+                entity(13, 6, json!({"@type": "textEntityTypeEmailAddress"})),
+            ],
+        );
+        let actions: Vec<LinkAction> = profile_links(&bio)
+            .into_iter()
+            .map(|link| link.action)
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                LinkAction::Mention("@news".into()),
+                LinkAction::Email("a@b.co".into()),
+            ]
+        );
     }
 
     #[test]

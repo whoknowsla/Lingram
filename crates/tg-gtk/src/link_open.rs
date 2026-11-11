@@ -1,0 +1,292 @@
+//! Following a link from a window that is not a conversation: the chat
+//! information window's bio rows.
+//!
+//! A conversation follows the links in its messages itself
+//! (`chat_view::open_url` and the functions beside it). This is the same
+//! policy for a window with no conversation of its own: anything that leaves
+//! Lingram passes `tg_core::launch::uri_policy` first, a Telegram link is
+//! resolved by TDLib rather than by its shape, and every chat a link reaches
+//! is opened through the caller's own open-chat path, only once the store
+//! holds it.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use tg_core::links::{self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, TelegramLink};
+use tg_core::types::ChatId;
+use tg_core::Session;
+use tg_i18n::t;
+
+use crate::announcer::{Announcer, Class};
+
+/// What following a link needs from the window it starts in.
+pub(crate) struct LinkContext {
+    pub session: Arc<Session>,
+    pub announcer: Announcer,
+    /// The window a question is asked over. Weak: the window owns the rows
+    /// that hold this.
+    pub window: glib::WeakRef<gtk::Window>,
+    /// Set while one of the window's own questions is up, so its Escape
+    /// answers the question rather than closing the window behind it.
+    pub dialog_open: Rc<Cell<bool>>,
+    /// Opens a chat the store already holds.
+    pub open_chat: Rc<dyn Fn(ChatId)>,
+}
+
+/// Does what activating `action` in a message does.
+pub(crate) fn follow(ctx: &Rc<LinkContext>, action: LinkAction) {
+    match action {
+        LinkAction::Open(url) => open_url(ctx, &url),
+        LinkAction::Email(address) => open_external(ctx, &format!("mailto:{address}")),
+        LinkAction::Phone(number) => open_external(ctx, &format!("tel:{number}")),
+        LinkAction::Mention(username) => open_username(ctx, username),
+        LinkAction::MentionUser(user_id) => open_person(ctx, user_id),
+        // A command is sent to the chat it was written in; outside one there
+        // is nowhere to send it, and `links::profile_links` never lists one.
+        LinkAction::Command(_) => {}
+    }
+}
+
+/// A Telegram link stays inside Lingram; anything else is the desktop's.
+fn open_url(ctx: &Rc<LinkContext>, url: &str) {
+    let Some(url) = links::normalized_telegram_link(url) else {
+        open_external(ctx, url);
+        return;
+    };
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        match ctx.session.telegram_link(&url).await {
+            Ok(TelegramLink::PublicChat {
+                username,
+                draft_text,
+                ..
+            }) => {
+                if !draft_text.is_empty() {
+                    ctx.announcer
+                        .announce(Class::Info, &t!("chat-view-link-draft-unsupported"));
+                }
+                open_username(&ctx, username);
+            }
+            Ok(TelegramLink::ChatInvite { invite_link }) => open_invite(&ctx, invite_link),
+            Ok(TelegramLink::Message { url }) => open_message_chat(&ctx, url),
+            Ok(TelegramLink::User { user_id }) => open_person(&ctx, user_id),
+            Ok(TelegramLink::Unsupported { .. }) => ctx
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-link-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_username(ctx: &Rc<LinkContext>, username: String) {
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        match ctx.session.search_public_chat(&username).await {
+            Ok(chat) => (ctx.open_chat)(chat.id),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-username-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_person(ctx: &Rc<LinkContext>, user_id: i64) {
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        match ctx.session.private_chat_id(user_id).await {
+            Ok(chat_id) => (ctx.open_chat)(chat_id),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-person-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// A link to a message opens the chat it is in. This window has no history
+/// to jump inside, so the message itself is not reached, and that is said.
+fn open_message_chat(ctx: &Rc<LinkContext>, url: String) {
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        let chat_id = match ctx.session.resolve_message_link(&url).await {
+            Ok(target) => ctx.session.openable_chat(target.chat_id).await,
+            Err(error) => Err(error),
+        };
+        match chat_id {
+            Ok(chat_id) => {
+                (ctx.open_chat)(chat_id);
+                ctx.announcer
+                    .announce(Class::Info, &t!("profile-link-message-chat"));
+            }
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-message-link-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_invite(ctx: &Rc<LinkContext>, invite_link: String) {
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        let invite = match ctx.session.check_chat_invite(&invite_link).await {
+            Ok(invite) => invite,
+            Err(error) => {
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-invite-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        if invite.chat_id != 0 {
+            match ctx.session.openable_chat(invite.chat_id).await {
+                Ok(chat_id) => (ctx.open_chat)(chat_id),
+                Err(error) => ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-invite-failed", error = error.to_string()),
+                ),
+            }
+            return;
+        }
+        if !confirm_join(&ctx, &invite).await {
+            return;
+        }
+        match ctx.session.join_chat_by_invite(&invite_link).await {
+            Ok(result) => finish_join(&ctx, result, invite.kind),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-join-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// The question a conversation asks before joining through an invite: the
+/// chat's title, what it is and how many are in it, and Join (or Request to
+/// join) only where the link can be used without paying.
+async fn confirm_join(ctx: &Rc<LinkContext>, invite: &ChatInvite) -> bool {
+    let Some(window) = ctx.window.upgrade() else {
+        return false;
+    };
+    let title = if invite.title.trim().is_empty() {
+        t!("chat-view-unnamed-chat")
+    } else {
+        invite.title.trim().to_owned()
+    };
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("chat-view-join-question", title = title.as_str())),
+        Some(&tg_summary::chat_invite_preview(invite)),
+    );
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.set_close_response("cancel");
+    if !invite.requires_subscription {
+        let label = if invite.creates_join_request {
+            t!("chat-view-request-to-join")
+        } else {
+            t!("chat-view-join")
+        };
+        dialog.add_response("join", &label);
+        dialog.set_default_response(Some("join"));
+        dialog.set_response_appearance("join", adw::ResponseAppearance::Suggested);
+    }
+    ctx.dialog_open.set(true);
+    let response = dialog.choose_future(Some(&window)).await;
+    ctx.dialog_open.set(false);
+    response == "join"
+}
+
+fn finish_join(ctx: &Rc<LinkContext>, result: ChatJoin, kind: InviteChatKind) {
+    let channel = kind == InviteChatKind::Channel;
+    let (class, message) = match result {
+        ChatJoin::Joined(chat_id) => {
+            let ctx = Rc::clone(ctx);
+            glib::spawn_future_local(async move {
+                match ctx.session.openable_chat(chat_id).await {
+                    Ok(chat_id) => (ctx.open_chat)(chat_id),
+                    Err(error) => ctx.announcer.announce(
+                        Class::Urgent,
+                        &t!("chat-view-invite-failed", error = error.to_string()),
+                    ),
+                }
+            });
+            return;
+        }
+        ChatJoin::RequestSent if channel => {
+            (Class::Info, t!("chat-view-join-request-sent-channel"))
+        }
+        ChatJoin::RequestSent => (Class::Info, t!("chat-view-join-request-sent-group")),
+        ChatJoin::ApprovalRequired => (Class::Urgent, t!("chat-view-join-needs-bot")),
+        ChatJoin::Declined if channel => (Class::Urgent, t!("chat-view-join-declined-channel")),
+        ChatJoin::Declined => (Class::Urgent, t!("chat-view-join-declined-group")),
+        ChatJoin::Unsupported(_) if channel => {
+            (Class::Urgent, t!("chat-view-join-unsupported-channel"))
+        }
+        ChatJoin::Unsupported(_) => (Class::Urgent, t!("chat-view-join-unsupported-group")),
+    };
+    ctx.announcer.announce(class, &message);
+}
+
+/// Hands a URI to the desktop once `launch::uri_policy` allows it, asking
+/// first, with the whole URI, where the policy says to. Announced either
+/// way: a link that silently does nothing cannot be told from a key that did
+/// not register.
+pub(crate) fn open_external(ctx: &Rc<LinkContext>, uri: &str) {
+    match tg_core::launch::uri_policy(uri) {
+        tg_core::launch::UriPolicy::Open(uri) => launch(ctx, uri),
+        tg_core::launch::UriPolicy::Confirm(uri) => {
+            let ctx = Rc::clone(ctx);
+            glib::spawn_future_local(async move {
+                let Some(window) = ctx.window.upgrade() else {
+                    return;
+                };
+                let dialog = adw::AlertDialog::new(
+                    Some(&tg_summary::open_uri_question(&uri)),
+                    Some(&tg_summary::open_uri_detail(&uri)),
+                );
+                dialog.add_responses(&[
+                    ("cancel", t!("common-cancel").as_str()),
+                    ("open", t!("common-open").as_str()),
+                ]);
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
+                ctx.dialog_open.set(true);
+                let response = dialog.choose_future(Some(&window)).await;
+                ctx.dialog_open.set(false);
+                if response == "open" {
+                    launch(&ctx, uri);
+                } else {
+                    ctx.announcer
+                        .announce(Class::Info, &t!("chat-view-link-not-opened"));
+                }
+            });
+        }
+    }
+}
+
+fn launch(ctx: &Rc<LinkContext>, uri: String) {
+    let launcher = gtk::UriLauncher::new(&uri);
+    let ctx = Rc::clone(ctx);
+    let window = ctx.window.upgrade();
+    launcher.launch(
+        window.as_ref(),
+        gtk::gio::Cancellable::NONE,
+        move |result| match result {
+            Ok(()) => ctx.announcer.announce(
+                Class::Info,
+                &t!("chat-view-link-opened", host = links::link_host(&uri)),
+            ),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-link-open-failed", error = error.to_string()),
+            ),
+        },
+    );
+}

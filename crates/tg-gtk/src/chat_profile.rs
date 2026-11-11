@@ -233,6 +233,7 @@ pub fn present(
                             chat_id,
                             &profile,
                             Rc::clone(&on_chat_replaced),
+                            Rc::clone(&on_open_chat),
                             Rc::clone(&dialog_open),
                         ),
                         ProfileTab::Members => {
@@ -425,6 +426,7 @@ fn information_page(
     chat_id: ChatId,
     profile: &ChatProfile,
     on_chat_replaced: Rc<dyn Fn(ChatId)>,
+    on_open_chat: Rc<dyn Fn(ChatId)>,
     dialog_open: Rc<Cell<bool>>,
 ) -> gtk::Widget {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -434,8 +436,38 @@ fn information_page(
     );
     page.append(&scroller);
 
+    // A chat reached from here — through a link in the bio or the linked
+    // chat — opens in the conversation, and this window, which is about
+    // another chat, closes first, the way the Members tab opens a member.
+    let open_chat: Rc<dyn Fn(ChatId)> = {
+        let window = window.downgrade();
+        Rc::new(move |chat_id| {
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+            on_open_chat(chat_id);
+        })
+    };
+    let links = Rc::new(crate::link_open::LinkContext {
+        session: Arc::clone(session),
+        announcer: announcer.clone(),
+        window: window.downgrade(),
+        dialog_open: Rc::clone(&dialog_open),
+        open_chat: Rc::clone(&open_chat),
+    });
+
     let rows: Rc<Vec<ProfileRow>> = Rc::new(tg_summary::chat_profile_rows(profile, now_unix()));
     for row in rows.iter() {
+        if row.link.is_some() {
+            // Built as a link, because Enter follows it.
+            crate::widgets::append_compact_row(
+                &list,
+                &row.narration(),
+                Some(gtk::AccessibleRole::Link),
+                true,
+            );
+            continue;
+        }
         crate::widgets::append_labelled_row(
             &list,
             &t!(
@@ -454,6 +486,10 @@ fn information_page(
             let Some(entry) = rows.get(row.index().max(0) as usize) else {
                 return;
             };
+            if let Some(link) = &entry.link {
+                crate::link_open::follow(&links, link.action.clone());
+                return;
+            }
             let Some(text) = entry.copy.as_ref() else {
                 return;
             };
@@ -491,6 +527,24 @@ fn information_page(
         .label(t!("profile-edit-button"))
         .visible(false)
         .build();
+    // A channel's discussion group, or the channel a group discusses: the
+    // other half of the same conversation, so it comes first.
+    let (linked_label, linked_help) = if profile.kind.is_channel() {
+        (
+            t!("profile-open-discussion"),
+            t!("profile-open-discussion-help"),
+        )
+    } else {
+        (
+            t!("profile-open-linked-channel"),
+            t!("profile-open-linked-channel-help"),
+        )
+    };
+    let linked_button = gtk::Button::builder()
+        .label(linked_label)
+        .visible(false)
+        .build();
+    linked_button.update_property(&[gtk::accessible::Property::Description(&linked_help)]);
     // Blocking is about the person, not the chat, so it sits with the other
     // things this window can do to them rather than among the facts above.
     let block_button = gtk::Button::builder()
@@ -519,6 +573,7 @@ fn information_page(
     // The person's entry in the contacts, beside the other things this
     // window does to them.
     let contact = ContactButtons::new();
+    actions.append(&linked_button);
     actions.append(&edit_button);
     actions.append(&log_button);
     actions.append(&timer_button);
@@ -541,6 +596,7 @@ fn information_page(
             let close = close.downgrade();
             // In the order the actions row shows them.
             let buttons = [
+                linked_button.downgrade(),
                 edit_button.downgrade(),
                 log_button.downgrade(),
                 timer_button.downgrade(),
@@ -620,6 +676,36 @@ fn information_page(
                 seconds,
                 || {},
             );
+        });
+    }
+    if profile.linked_chat_id != 0 {
+        linked_button.set_visible(true);
+        let session_linked = Arc::clone(session);
+        let announcer_linked = announcer.clone();
+        let linked_chat_id = profile.linked_chat_id;
+        let open_linked = Rc::clone(&open_chat);
+        let busy = Rc::new(Cell::new(false));
+        linked_button.connect_clicked(move |_| {
+            // One lookup at a time: a second press while TDLib answers would
+            // open the chat twice.
+            if busy.replace(true) {
+                return;
+            }
+            let session = Arc::clone(&session_linked);
+            let announcer = announcer_linked.clone();
+            let open_linked = Rc::clone(&open_linked);
+            let busy = Rc::clone(&busy);
+            glib::spawn_future_local(async move {
+                let result = session.openable_chat(linked_chat_id).await;
+                busy.set(false);
+                match result {
+                    Ok(chat_id) => open_linked(chat_id),
+                    Err(error) => announcer.announce(
+                        Class::Urgent,
+                        &t!("profile-linked-chat-failed", error = error.to_string()),
+                    ),
+                }
+            });
         });
     }
     if profile.can_edit {
@@ -745,7 +831,8 @@ fn information_page(
         contact.wire(session, announcer, window, user_id, &actions);
     }
     actions.set_visible(
-        edit_button.is_visible()
+        linked_button.is_visible()
+            || edit_button.is_visible()
             || timer_button.is_visible()
             || key_button.is_visible()
             || contact.any_visible()

@@ -94,6 +94,9 @@ content-profile-members = Members
 content-profile-subscribers = Subscribers
 content-profile-account = Account
 content-profile-about = About
+# A row for something in the bio that can be followed; { $link } says what
+# it is and where it goes ("example.com", "@news, open chat").
+content-profile-bio-link = In the bio, { $link }
 content-profile-invite-link = Invite link
 content-profile-encryption = Encryption
 content-profile-self-destruct = Self-destruct timer

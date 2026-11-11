@@ -388,11 +388,16 @@ pub fn message_search_result_label(msg: &Message, sender_name: &str, now_unix: i
 /// on. It is deliberately not the *displayed* value everywhere: copying
 /// "Last seen recently" is nothing anyone wants, and a row that silently
 /// does nothing on Enter is worse than one that is plainly inert.
+///
+/// `link` is set instead on a row that stands for something in the bio a
+/// person can follow: Enter on it does what activating that link in a
+/// message does, and the row is a link rather than a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRow {
     pub name: String,
     pub value: String,
     pub copy: Option<String>,
+    pub link: Option<MessageLink>,
 }
 
 impl ProfileRow {
@@ -401,6 +406,7 @@ impl ProfileRow {
             name,
             value: value.into(),
             copy: None,
+            link: None,
         }
     }
 
@@ -409,13 +415,28 @@ impl ProfileRow {
             name,
             value: value.into(),
             copy: Some(copy.into()),
+            link: None,
+        }
+    }
+
+    fn followable(link: &MessageLink) -> ProfileRow {
+        ProfileRow {
+            name: t!("content-profile-about"),
+            value: message_link_label(link),
+            copy: None,
+            link: Some(link.clone()),
         }
     }
 
     /// How the row is spoken: the name, the value, and — where activation
     /// copies — the fact that it does, because a keyboard promise that is
-    /// not announced is a keyboard promise nobody uses.
+    /// not announced is a keyboard promise nobody uses. A link row's role
+    /// already promises Enter, so it says where the link is and where it
+    /// goes.
     pub fn narration(&self) -> String {
+        if self.link.is_some() {
+            return t!("content-profile-bio-link", link = self.value.as_str());
+        }
         match &self.copy {
             Some(_) => t!(
                 "content-profile-row-copyable",
@@ -541,6 +562,9 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
             about.clone(),
             about,
         ));
+        // Each thing in the bio that can be followed, straight after the
+        // bio it was heard in. The bio row itself still copies.
+        rows.extend(profile.about_links.iter().map(ProfileRow::followable));
     }
     if !profile.invite_link.trim().is_empty() {
         rows.push(ProfileRow::copyable(
@@ -2204,6 +2228,11 @@ pub fn message_link_label(link: &MessageLink) -> String {
     // it), so it is cleaned here, where it becomes a label.
     let label = tg_core::text::sanitize_spoken(&link.label);
     match &link.action {
+        // A `tg://user?id=` link opens a person's chat like a mention does;
+        // its "host" would be the word "user".
+        LinkAction::Open(url) if tg_core::links::link_user_id(url).is_some() => {
+            t!("chats-link-open-chat", name = label)
+        }
         LinkAction::Open(url) => {
             if label_reveals_target(&label, url) {
                 label
@@ -4067,6 +4096,46 @@ mod tests {
         );
         assert_eq!(row("Type").narration(), "Type, Channel");
         assert_eq!(profile_row_copied(row("Username")), "Username copied");
+    }
+
+    /// The bio still copies, and each thing in it that can be followed is
+    /// a row of its own straight after it.
+    #[test]
+    fn a_bio_lists_what_can_be_followed_after_it() {
+        let profile = ChatProfile {
+            about: "Writing at example.com, news in @daily".into(),
+            about_links: vec![
+                MessageLink {
+                    label: "example.com".into(),
+                    action: LinkAction::Open("example.com".into()),
+                },
+                MessageLink {
+                    label: "@daily".into(),
+                    action: LinkAction::Mention("@daily".into()),
+                },
+            ],
+            ..ChatProfile::bare(5, ChatKind::Private { user_id: 5 }, "Ada".into())
+        };
+        let rows = chat_profile_rows(&profile, NOW);
+        let about = rows
+            .iter()
+            .position(|row| row.name == "About" && row.link.is_none())
+            .expect("the bio row");
+        assert!(rows[about].copy.is_some());
+        let links = &rows[about + 1..about + 3];
+        assert_eq!(links[0].narration(), "In the bio, example.com");
+        assert_eq!(links[1].narration(), "In the bio, @daily, open chat");
+        assert!(links
+            .iter()
+            .all(|row| row.copy.is_none() && row.link.is_some()));
+        // A tg://user link names the person it opens, not the word "user".
+        assert_eq!(
+            message_link_label(&MessageLink {
+                label: "Ada".into(),
+                action: LinkAction::Open("tg://user?id=5".into()),
+            }),
+            "Ada, open chat"
+        );
     }
 
     /// The id is the last row and copies as plain digits; a restriction is

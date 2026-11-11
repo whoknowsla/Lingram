@@ -420,6 +420,10 @@ Telegram links stay in Lingram:
 - an `@username`, or a `t.me`, `telegram.me` or `tg:` link to a person,
   group or channel, opens that chat. A public group or channel you have not
   joined first asks "Join" and its name, with a **Join** button;
+- a `tg://user?id=` link, which names a person by their number, opens your
+  chat with them. Its name says "open chat" after the link's text. If
+  Telegram does not let this account reach that person, Lingram says the
+  chat could not be opened;
 - a link to a message opens the chat at that message;
 - an invitation link to a private group or channel shows the chat's name,
   kind, description, number of members and whether an administrator must

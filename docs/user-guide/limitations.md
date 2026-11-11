@@ -75,6 +75,8 @@ the reason is given. Use another Telegram app for these tasks when you need them
 - A photo or video chosen in the Media tab of a profile opened from the
   Contacts tab opens the conversation, not that message. The same profile
   opened from the conversation goes to the message.
+- A link to a message followed from a person's bio opens the chat the
+  message is in, not the message itself.
 - Chat folders can be created and deleted in Settings, but not edited, and
   the chat list cannot be switched to show one folder. The chat list shows
   your chats and your archived chats.
@@ -88,8 +90,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
 ## Groups, channels and topics
 
 - A group's or channel's photo cannot be set or removed.
-- A group's linked discussion chat, its sticker set, profile colours, boosts,
-  statistics and revenue cannot be managed.
+- A channel's discussion group, or the channel a group discusses, can be
+  opened from the chat information window, but which group is linked cannot
+  be changed. A group's sticker set, profile colours, boosts, statistics and
+  revenue cannot be managed.
 - Only the chat's primary invite link can be created and copied. Named
   links, expiry dates, member limits, join requests and revoking links are
   not available.

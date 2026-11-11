@@ -289,6 +289,21 @@ impl Session {
         Ok(chat_id)
     }
 
+    /// Makes a chat named by id openable: one this account has heard of
+    /// through another object — a channel's discussion group, the channel a
+    /// group discusses — but whose `updateNewChat` the store may not have
+    /// applied yet. `getChat` is asked, TDLib sends the chat before
+    /// answering, and the id is handed back once the reducer holds it.
+    pub async fn openable_chat(&self, chat_id: ChatId) -> TdResult<ChatId> {
+        if self.store.with_chat(chat_id, |_| ()).is_some() {
+            return Ok(chat_id);
+        }
+        let events = self.subscribe(EventFilter::ChatList);
+        self.get_chat(chat_id).await?;
+        self.wait_for_chat(chat_id, events).await?;
+        Ok(chat_id)
+    }
+
     /// Waits until the reducer holds `chat_id`, so the id can be opened.
     /// `events` is a [`EventFilter::ChatList`] subscription taken before the
     /// request that returned the id. Bounded like every such wait
@@ -593,6 +608,11 @@ impl Session {
                     restriction_reason: restriction_reason(&raw_user),
                     has_sensitive_content: has_sensitive_content(&raw_user),
                     reads_all_group_messages: user.reads_all_group_messages,
+                    // From the bio exactly as TDLib sent it: entity offsets
+                    // count UTF-16 units of that text, not of the cleaned
+                    // one above.
+                    about_links: crate::links::profile_links(&FormattedText::parse(&full["bio"])),
+                    linked_chat_id: 0,
                 })
             }
             ChatKind::BasicGroup => {
@@ -629,6 +649,10 @@ impl Session {
                     restriction_reason: String::new(),
                     has_sensitive_content: false,
                     reads_all_group_messages: false,
+                    // A description is plain text, and only a supergroup
+                    // can be linked to a channel.
+                    about_links: Vec::new(),
+                    linked_chat_id: 0,
                 })
             }
             ChatKind::Supergroup { .. } => {
@@ -661,6 +685,8 @@ impl Session {
                     restriction_reason: restriction_reason(&group),
                     has_sensitive_content: has_sensitive_content(&group),
                     reads_all_group_messages: false,
+                    about_links: Vec::new(),
+                    linked_chat_id: full["linked_chat_id"].as_i64().unwrap_or(0),
                 })
             }
         }

@@ -69,6 +69,7 @@ content-profile-members = Üyeler
 content-profile-subscribers = Aboneler
 content-profile-account = Hesap
 content-profile-about = Hakkında
+content-profile-bio-link = Biyografide, { $link }
 content-profile-invite-link = Davet bağlantısı
 content-profile-encryption = Şifreleme
 content-profile-self-destruct = Yok etme zamanlayıcısı

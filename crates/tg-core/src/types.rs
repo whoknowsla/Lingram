@@ -1411,6 +1411,13 @@ pub struct ChatProfile {
     /// For a bot, whether it reads every message of the groups it is in
     /// ([`User::reads_all_group_messages`]). False for anything else.
     pub reads_all_group_messages: bool,
+    /// What can be activated in a person's bio, in reading order
+    /// (`links::profile_links` over `userFullInfo.bio`, which is formatted
+    /// text). A group's description is plain text and has none.
+    pub about_links: Vec<crate::links::MessageLink>,
+    /// The channel's discussion group, or the channel a group discusses
+    /// (`supergroupFullInfo.linked_chat_id`); 0 when there is none.
+    pub linked_chat_id: ChatId,
 }
 
 impl ChatProfile {
@@ -1445,6 +1452,8 @@ impl ChatProfile {
             restriction_reason: String::new(),
             has_sensitive_content: false,
             reads_all_group_messages: false,
+            about_links: Vec::new(),
+            linked_chat_id: 0,
         }
     }
 }
