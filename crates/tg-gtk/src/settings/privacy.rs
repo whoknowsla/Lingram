@@ -878,6 +878,9 @@ impl Blocked {
         let title = t!("settings-privacy-blocked");
         let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let status = status_label(t!("common-reading"));
+        // Focus has to have somewhere to stay when the last person is
+        // unblocked and the list empties under it: the line that says so.
+        status.set_focusable(true);
         column.append(&status);
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
@@ -1000,6 +1003,13 @@ impl Blocked {
             return None;
         }
         let more = blocked.more.borrow_mut().take();
+        // Where focus was in the list, when it was there: a redraw replaces
+        // every row, and focus left on a removed one is focus nowhere.
+        let focused_at = blocked
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .map(|row| row.index().max(0));
         if start == 0 {
             blocked.clear();
             let count = t!("settings-privacy-blocked-count", count = senders.len());
@@ -1041,6 +1051,22 @@ impl Blocked {
             blocked.list.append(&more);
             blocked.rows.borrow_mut().push(more.clone().upcast());
             *blocked.more.borrow_mut() = Some(more);
+        }
+        if let (Some(index), 0) = (focused_at, start) {
+            // The row that took the removed one's place, or the one before
+            // it at the end, or the count when nobody is left.
+            let landing = blocked
+                .list
+                .row_at_index(index)
+                .or_else(|| blocked.list.row_at_index(index - 1));
+            match landing {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => {
+                    blocked.status.grab_focus();
+                }
+            }
         }
         entries.into_iter().next()
     }
@@ -1095,10 +1121,10 @@ fn blocked_row(blocked: &Rc<Blocked>, sender: &BlockedSender, name: &str) -> adw
         glib::spawn_future_local(async move {
             match blocked.ctx.session.unblock_sender(&sender).await {
                 Ok(()) => {
-                    // The row is about to go: focus waits on the list, and the
-                    // list is read back from the server, because a row for
-                    // someone no longer blocked is a list that lies.
-                    focus::focus_list(&blocked.list);
+                    // The list is read back from the server, because a row
+                    // for someone no longer blocked is a list that lies; the
+                    // redraw puts focus on the row that takes this one's
+                    // place.
                     blocked
                         .ctx
                         .announcer
