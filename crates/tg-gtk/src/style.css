@@ -426,6 +426,12 @@ frame.composer-field textview > text {
   background-color: @lg_context_bg;
 }
 
+/* The bar above a conversation with someone new: a row of buttons under
+   the header, before the history. */
+.chat-action-bar {
+  margin: 6px 12px;
+}
+
 .composer-alternative {
   margin: 4px 12px 10px 12px;
 }

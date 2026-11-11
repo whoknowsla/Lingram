@@ -43,6 +43,24 @@ pub enum MessageAction {
     /// `messageProperties.can_report_chat` *and* the chat's own
     /// `can_be_reported` (`report::can_report_message`).
     Report,
+    /// Open the conversation with the person a contact card names.
+    OpenContactChat,
+    /// Save the person a contact card names in this account's contacts.
+    AddContact,
+    /// Copy the phone number a contact card carries.
+    CopyPhoneNumber,
+}
+
+/// What a contact card in a message allows (`messageContact`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContactCard {
+    /// The card names a Telegram account (`contact.user_id` is not 0).
+    pub on_telegram: bool,
+    /// That account can be added: it is a person, not this account, and not
+    /// a contact already (`contacts::can_add`).
+    pub can_add: bool,
+    /// The card carries a phone number.
+    pub has_phone: bool,
 }
 
 /// What the Attach menu offers. Named for what the user is doing, not for
@@ -53,6 +71,7 @@ pub enum AttachAction {
     Photo,
     File,
     Poll,
+    Contact,
 }
 
 impl AttachAction {
@@ -62,6 +81,7 @@ impl AttachAction {
             AttachAction::Photo => "attach-photo",
             AttachAction::File => "attach-file",
             AttachAction::Poll => "attach-poll",
+            AttachAction::Contact => "attach-contact",
         }
     }
 
@@ -72,6 +92,7 @@ impl AttachAction {
             AttachAction::Photo => t!("core-attach-photo"),
             AttachAction::File => t!("core-attach-file"),
             AttachAction::Poll => t!("core-attach-poll"),
+            AttachAction::Contact => t!("core-attach-contact"),
         }
     }
 }
@@ -89,12 +110,19 @@ pub fn attach_menu(rights: AttachRights) -> Vec<MenuEntry<AttachAction>> {
     if rights.document {
         items.push(MenuEntry::Item(AttachAction::File));
     }
-    if rights.poll {
-        if !items.is_empty() {
-            items.push(MenuEntry::Separator);
-        }
-        items.push(MenuEntry::Item(AttachAction::Poll));
+    // Below the separator, what is composed here rather than chosen from
+    // the disk.
+    let composed: Vec<AttachAction> = [
+        (rights.poll, AttachAction::Poll),
+        (rights.contact, AttachAction::Contact),
+    ]
+    .into_iter()
+    .filter_map(|(allowed, action)| allowed.then_some(action))
+    .collect();
+    if !composed.is_empty() && !items.is_empty() {
+        items.push(MenuEntry::Separator);
     }
+    items.extend(composed.into_iter().map(MenuEntry::Item));
     items
 }
 
@@ -197,6 +225,9 @@ impl MessageAction {
             MessageAction::SaveMedia => "save-media",
             MessageAction::Retry => "retry",
             MessageAction::Report => "report",
+            MessageAction::OpenContactChat => "open-contact-chat",
+            MessageAction::AddContact => "add-contact",
+            MessageAction::CopyPhoneNumber => "copy-phone-number",
         }
     }
 
@@ -221,6 +252,9 @@ impl MessageAction {
             // The ellipsis is the honest part: nothing is reported until the
             // user has walked the moderators' own questions.
             MessageAction::Report => t!("core-message-report"),
+            MessageAction::OpenContactChat => t!("core-contact-send-message"),
+            MessageAction::AddContact => t!("core-action-bar-add-contact"),
+            MessageAction::CopyPhoneNumber => t!("core-message-copy-phone"),
         }
     }
 
@@ -232,9 +266,9 @@ impl MessageAction {
     /// ticks a message only once the mode is on.
     pub fn accelerator(self, keymap: &Keymap) -> Option<String> {
         let command = match self {
-            MessageAction::OpenMedia(_) | MessageAction::OpenPoll => {
-                return Some("Return".to_owned())
-            }
+            MessageAction::OpenMedia(_)
+            | MessageAction::OpenPoll
+            | MessageAction::OpenContactChat => return Some("Return".to_owned()),
             MessageAction::Select => Command::SelectMessages,
             MessageAction::Reply => Command::Reply,
             MessageAction::Edit => Command::Edit,
@@ -251,7 +285,9 @@ impl MessageAction {
             | MessageAction::Pin
             | MessageAction::Unpin
             | MessageAction::CopyLink
-            | MessageAction::Report => return None,
+            | MessageAction::Report
+            | MessageAction::AddContact
+            | MessageAction::CopyPhoneNumber => return None,
         };
         keymap.chord(command).map(Chord::to_accelerator)
     }
@@ -391,6 +427,8 @@ pub struct MessageContext {
     /// Resolved by the caller because the message alone does not know the
     /// chat's flag.
     pub can_report: bool,
+    /// Present for a contact card.
+    pub contact: Option<ContactCard>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -474,6 +512,20 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
         media.push(MessageAction::OpenMedia(kind));
         if context.properties.can_be_saved {
             media.push(MessageAction::SaveMedia);
+        }
+    }
+    // A contact card is what the message is for, like a photo: reaching the
+    // person comes first. Copying the number is a saved copy, so it takes
+    // the gate Copy does.
+    if let Some(card) = context.contact {
+        if card.on_telegram {
+            media.push(MessageAction::OpenContactChat);
+        }
+        if card.can_add {
+            media.push(MessageAction::AddContact);
+        }
+        if card.has_phone && context.properties.can_be_saved {
+            media.push(MessageAction::CopyPhoneNumber);
         }
     }
     groups.push(media);
@@ -697,6 +749,46 @@ mod tests {
         overrides.assign(Command::Edit, Chord::parse("<Control>e").expect("chord"));
         let taken = Keymap::new(&overrides);
         assert_eq!(MessageAction::Reply.accelerator(&taken), None);
+    }
+
+    #[test]
+    fn a_contact_card_reaches_the_person_and_copies_only_where_saving_is_allowed() {
+        let mut context = MessageContext {
+            properties: MessageProperties {
+                can_be_saved: true,
+                ..Default::default()
+            },
+            contact: Some(ContactCard {
+                on_telegram: true,
+                can_add: true,
+                has_phone: true,
+            }),
+            ..Default::default()
+        };
+        let actions = items(&message_menu(&context));
+        assert_eq!(
+            actions[..3],
+            [
+                MessageAction::OpenContactChat,
+                MessageAction::AddContact,
+                MessageAction::CopyPhoneNumber
+            ]
+        );
+        context.properties.can_be_saved = false;
+        context.contact = Some(ContactCard {
+            on_telegram: false,
+            can_add: false,
+            has_phone: true,
+        });
+        let actions = items(&message_menu(&context));
+        assert!(!actions.contains(&MessageAction::OpenContactChat));
+        assert!(!actions.contains(&MessageAction::CopyPhoneNumber));
+        assert_eq!(
+            MessageAction::OpenContactChat
+                .accelerator(&Keymap::default())
+                .as_deref(),
+            Some("Return")
+        );
     }
 
     #[test]
@@ -1104,6 +1196,7 @@ mod tests {
             photo: true,
             document: true,
             poll: true,
+            contact: true,
         };
         assert_eq!(
             attach_menu(all),
@@ -1112,6 +1205,7 @@ mod tests {
                 MenuEntry::Item(AttachAction::File),
                 MenuEntry::Separator,
                 MenuEntry::Item(AttachAction::Poll),
+                MenuEntry::Item(AttachAction::Contact),
             ]
         );
 
@@ -1119,6 +1213,7 @@ mod tests {
             photo: false,
             document: true,
             poll: false,
+            contact: false,
         };
         assert_eq!(
             attach_menu(files_only),
@@ -1134,6 +1229,7 @@ mod tests {
             photo: false,
             document: false,
             poll: true,
+            contact: false,
         };
         assert_eq!(
             attach_menu(poll_only),

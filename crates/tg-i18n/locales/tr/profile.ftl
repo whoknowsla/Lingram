@@ -115,3 +115,7 @@ report-reasons-help = Yukarı ve Aşağı oklarla gezinin, Enter ile bir neden s
 report-reasons-page = { $name }, { $count } neden
 report-comment-too-long = Yorum, izin verilen { $max } karakteri { $over } karakter aşıyor.
 report-page = { $heading }: { $page }
+profile-add-contact-help = Bu kişiyi kişilerinize kaydeder
+profile-edit-contact-help = Bu kişinin kaydedildiği adı ve onun hakkındaki notunuzu değiştirir
+profile-share-contact-help = Bu kişiyi bir sohbete gönderir
+profile-delete-contact-help = Bu kişiyi kişilerinizden çıkarır. Sohbet kalır.

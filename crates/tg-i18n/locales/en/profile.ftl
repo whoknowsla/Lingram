@@ -140,3 +140,7 @@ report-comment-too-long = { $over ->
 # Said when the page changes: { $heading } is the dialog's heading (the
 # reason chosen so far), { $page } what the page asks for.
 report-page = { $heading }: { $page }
+profile-add-contact-help = Saves this person in your contacts
+profile-edit-contact-help = Changes the name this contact is saved under, and your note about them
+profile-share-contact-help = Sends this person's contact to a chat
+profile-delete-contact-help = Removes this person from your contacts. The chat stays.

@@ -80,3 +80,7 @@ contacts-shared = { $name } sent to { $title }
 contacts-shared-unnamed = { $name } sent
 contacts-share-failed = The contact could not be sent: { $error }
 contacts-share-refused = Contacts cannot be sent in this chat
+contacts-phone-shared = Your phone number is shared with { $name }
+contacts-phone-share-failed = The phone number could not be shared: { $error }
+contacts-bar-dismissed = Bar dismissed
+contacts-bar-dismiss-failed = The bar could not be dismissed: { $error }

@@ -205,12 +205,12 @@ shortcuts-history-save-file = { $chord } saves media
 shortcuts-history-record-voice = { $chord } records a voice message
 shortcuts-history-retry-send = { $chord } retries a failed send
 shortcuts-history-read-text = { $chord } opens selectable message text
-shortcuts-history-enter = Enter opens media, a poll, comments, or the quoted message
+shortcuts-history-enter = Enter opens media, a poll, comments, a shared contact, or the quoted message
 shortcuts-history-jump-to-newest = { $chord } jumps to the newest
 # $keys is the clauses above, joined by commas.
 shortcuts-history-description = { $keys }. The Menu key or Shift F10 opens all actions for the focused message.
-shortcuts-attach-description = Opens the attach menu: photo, file, or a new poll.
-shortcuts-attach-description-key = Opens the attach menu: photo, file, or a new poll. { $chord } opens it from anywhere in this conversation
+shortcuts-attach-description = Opens the attach menu: photo, file, a new poll, or a contact.
+shortcuts-attach-description-key = Opens the attach menu: photo, file, a new poll, or a contact. { $chord } opens it from anywhere in this conversation
 shortcuts-record-description = Starts recording; pressing it again sends the recording. Escape cancels it
 shortcuts-record-description-key = { $chord } starts recording, { $chord } again sends it, Escape cancels it
 # The status line while a voice message is being recorded.

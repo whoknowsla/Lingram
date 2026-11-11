@@ -216,13 +216,16 @@ pub struct AttachRights {
     pub photo: bool,
     pub document: bool,
     pub poll: bool,
+    /// A contact card is a basic message (`can_send_basic_messages`), so it
+    /// may go wherever text may.
+    pub contact: bool,
 }
 
 impl AttachRights {
     /// Whether the Attach control should exist. A button whose menu would be
     /// empty is a tab stop that leads nowhere, so it is not shown at all.
     pub fn any(self) -> bool {
-        self.photo || self.document || self.poll
+        self.photo || self.document || self.poll || self.contact
     }
 }
 
@@ -272,6 +275,7 @@ pub fn attach_rights(
         photo: effective.can_send_photos,
         document: effective.can_send_documents,
         poll: effective.can_send_polls && polls_are_meaningful(kind, peer),
+        contact: effective.can_send_basic_messages,
     }
 }
 
@@ -732,7 +736,14 @@ mod tests {
             }),
             PrivatePeer::default(),
         );
-        assert_eq!(rights, AttachRights::default());
+        // Text alone still carries a contact card: it is a basic message.
+        assert_eq!(
+            rights,
+            AttachRights {
+                contact: true,
+                ..AttachRights::default()
+            }
+        );
     }
 
     /// A poll needs somewhere it can be answered: groups always, a private

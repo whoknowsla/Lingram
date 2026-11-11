@@ -96,6 +96,8 @@ note you did not touch is left as Telegram has it.
 
 ## Sending a contact to a chat
 
+From the **Contacts** tab:
+
 1. Choose **Share contact…** in the contact's menu.
 2. A window like **Forward** opens. Type to search for a chat, or move into
    the list of recent chats with `Down`.
@@ -104,6 +106,53 @@ note you did not touch is left as Telegram has it.
 
 In a chat where you cannot send messages, Lingram says "Contacts cannot be
 sent in this chat" instead.
+
+From an open conversation, choose **Contact…** in the Attach menu
+(`Ctrl+Shift+A`). **Send a contact** lists your contacts by name; type to
+narrow the list, and press `Enter` on the contact to send them to this chat.
+
+## From a person's profile
+
+The chat information window of a private chat (`Enter` on the chat's name in
+the conversation header) has the contact buttons that apply:
+
+- **Add to contacts**, for someone who is not a contact yet. It opens the
+  **New contact** form with their name filled in.
+- **Edit contact…** and **Delete contact**, for a contact.
+- **Share contact…**, which sends their contact to a chat.
+
+The buttons follow the change: after you add someone, **Add to contacts**
+becomes **Edit contact…**, and focus moves to it.
+
+## In a conversation
+
+Telegram suggests actions above a conversation with someone new. They are a
+group of buttons called **Suggested actions for this chat**, between the
+conversation header and the message history, and Lingram says what they are
+when they appear, for example "This chat suggests: Add Ada to contacts, Block
+user, Report spam, Dismiss". The buttons can be:
+
+- **Add Ada to contacts**: opens the **New contact** form for them;
+- **Share my phone number**: lets someone who added you as a contact see your
+  number;
+- **Block user**: blocks them, after a question;
+- **Report spam**: reports the chat;
+- **Unarchive**: moves the chat out of the archive;
+- **Dismiss**: removes the suggestions without doing anything.
+
+The suggestions go when Telegram says so, after you act on one or dismiss
+them.
+
+## A contact in a message
+
+A message carrying a contact is read as "Contact", the name it was sent with
+and, in full detail, the phone number. On it:
+
+- `Enter` opens the conversation with the person, when they are on Telegram;
+  otherwise Lingram reads the name and number on the card;
+- the message's menu adds **Send message**, **Add to contacts** for someone
+  who is not a contact yet, and **Copy phone number**, which is refused for a
+  protected message.
 
 ## Deleting a contact
 

@@ -239,6 +239,9 @@ allowed to do in it:
 - **Encryption key…** (secret chats);
 - **Edit…**, for a group or channel you may edit; see
   [Editing a group or channel](#editing-a-group-or-channel);
+- for a person: **Add to contacts**, or **Edit contact…** and **Delete
+  contact** when they are one already, and **Share contact…**; see
+  [Contacts](contacts.md);
 - **Block user**, **Unblock user**, **Block bot** or **Unblock bot**;
 - **Recent actions…**, for administrators; see [Recent actions](#recent-actions);
 - **Report…**; see [Reporting chats and messages](#reporting-chats-and-messages).

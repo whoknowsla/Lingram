@@ -69,3 +69,7 @@ contacts-shared = { $name }, { $title } sohbetine gönderildi
 contacts-shared-unnamed = { $name } gönderildi
 contacts-share-failed = Kişi gönderilemedi: { $error }
 contacts-share-refused = Bu sohbette kişi gönderilemez
+contacts-phone-shared = Telefon numaranız { $name } ile paylaşıldı
+contacts-phone-share-failed = Telefon numarası paylaşılamadı: { $error }
+contacts-bar-dismissed = Çubuk kapatıldı
+contacts-bar-dismiss-failed = Çubuk kapatılamadı: { $error }

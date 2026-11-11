@@ -1608,7 +1608,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         },
         {
             let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.search_button_widget())
+            move || {
+                chat_view
+                    .action_bar_last_widget()
+                    .or_else(|| Some(chat_view.search_button_widget()))
+            }
         },
     );
 
@@ -1688,7 +1692,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         &chat_view.search_button_widget(),
         {
             let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.history_focus_widget())
+            move || {
+                chat_view
+                    .action_bar_first_widget()
+                    .or_else(|| Some(chat_view.history_focus_widget()))
+            }
         },
         {
             let chat_view = Rc::clone(&chat_view);

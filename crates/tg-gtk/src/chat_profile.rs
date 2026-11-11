@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::actions::ChatAction;
+use tg_core::contacts::{self, ContactAction};
+use tg_core::events::{EventFilter, SemanticEvent};
 use tg_core::localtime::now_unix;
 use tg_core::profile::{profile_tabs, MediaFilter, ProfileTab};
 use tg_core::types::{ChatId, ChatMessageSearchOffset, ChatProfile, MessageId, UserKind};
@@ -514,10 +516,17 @@ fn information_page(
     report_button.update_property(&[gtk::accessible::Property::Description(&t!(
         "profile-report-help"
     ))]);
+    // The person's entry in the contacts, beside the other things this
+    // window does to them.
+    let contact = ContactButtons::new();
     actions.append(&edit_button);
     actions.append(&log_button);
     actions.append(&timer_button);
     actions.append(&key_button);
+    actions.append(&contact.add);
+    actions.append(&contact.edit);
+    actions.append(&contact.share);
+    actions.append(&contact.delete);
     actions.append(&block_button);
     actions.append(&report_button);
     page.append(&actions);
@@ -536,6 +545,10 @@ fn information_page(
                 log_button.downgrade(),
                 timer_button.downgrade(),
                 key_button.downgrade(),
+                contact.add.downgrade(),
+                contact.edit.downgrade(),
+                contact.share.downgrade(),
+                contact.delete.downgrade(),
                 block_button.downgrade(),
                 report_button.downgrade(),
             ];
@@ -724,15 +737,167 @@ fn information_page(
             );
         });
     }
+    if let Some(user_id) = profile
+        .kind
+        .peer_user_id()
+        .filter(|id| *id != 0 && !profile.is_saved_messages)
+    {
+        contact.wire(session, announcer, window, user_id, &actions);
+    }
     actions.set_visible(
         edit_button.is_visible()
             || timer_button.is_visible()
             || key_button.is_visible()
+            || contact.any_visible()
             || block_button.is_visible()
             || log_button.is_visible()
             || report_button.is_visible(),
     );
     page.upcast()
+}
+
+/// The person's contact controls. Which of them show is read from the store
+/// whenever the person changes, so adding or deleting the contact from here,
+/// or from another device, turns Add into Edit and back while the window is
+/// open.
+struct ContactButtons {
+    add: gtk::Button,
+    edit: gtk::Button,
+    share: gtk::Button,
+    delete: gtk::Button,
+}
+
+impl ContactButtons {
+    fn new() -> ContactButtons {
+        let button = |label: String, help: String| {
+            let button = gtk::Button::builder().label(label).visible(false).build();
+            button.update_property(&[gtk::accessible::Property::Description(&help)]);
+            button
+        };
+        ContactButtons {
+            add: button(
+                t!("core-action-bar-add-contact"),
+                t!("profile-add-contact-help"),
+            ),
+            edit: button(ContactAction::Edit.label(), t!("profile-edit-contact-help")),
+            share: button(
+                ContactAction::Share.label(),
+                t!("profile-share-contact-help"),
+            ),
+            delete: button(
+                ContactAction::Delete.label(),
+                t!("profile-delete-contact-help"),
+            ),
+        }
+    }
+
+    fn any_visible(&self) -> bool {
+        [&self.add, &self.edit, &self.share, &self.delete]
+            .iter()
+            .any(|button| button.is_visible())
+    }
+
+    fn wire(
+        &self,
+        session: &Arc<Session>,
+        announcer: &Announcer,
+        window: &gtk::Window,
+        user_id: tg_core::types::UserId,
+        actions: &gtk::Box,
+    ) {
+        // Held weakly everywhere: the window owns these buttons.
+        let buttons = [
+            self.add.downgrade(),
+            self.edit.downgrade(),
+            self.share.downgrade(),
+            self.delete.downgrade(),
+        ];
+        let actions = actions.downgrade();
+        let show = {
+            let session = Arc::clone(session);
+            let buttons = buttons.clone();
+            move || {
+                let [Some(add), Some(edit), Some(share), Some(delete)] =
+                    buttons.each_ref().map(|button| button.upgrade())
+                else {
+                    return;
+                };
+                let my_id = session.store.my_id();
+                let user = session.store.user(user_id);
+                let had_focus = [&add, &edit, &delete].iter().any(|b| b.has_focus());
+                let is_contact = user.as_ref().is_some_and(|u| contacts::can_edit(u, my_id));
+                add.set_visible(user.as_ref().is_some_and(|u| contacts::can_add(u, my_id)));
+                edit.set_visible(is_contact);
+                delete.set_visible(is_contact);
+                share.set_visible(user.as_ref().is_some_and(contacts::can_share));
+                if let Some(actions) = actions.upgrade() {
+                    if add.is_visible() || edit.is_visible() || share.is_visible() {
+                        actions.set_visible(true);
+                    }
+                }
+                // The button pressed may just have been hidden by its own
+                // success: focus goes to the one that took its place.
+                if had_focus && ![&add, &edit, &delete].iter().any(|b| b.has_focus()) {
+                    if is_contact {
+                        edit.grab_focus();
+                    } else {
+                        add.grab_focus();
+                    }
+                }
+            }
+        };
+        show();
+
+        let mut events = session.subscribe(EventFilter::Users);
+        let show_on_change = show.clone();
+        let following = glib::spawn_future_local(async move {
+            while let Some(event) = events.recv().await {
+                if event == (SemanticEvent::UserUpdated { user_id }) {
+                    show_on_change();
+                }
+            }
+        });
+        // The subscription goes with the window, not with the next change
+        // after it.
+        window.connect_destroy(move |_| following.abort());
+
+        for button in [&self.add, &self.edit] {
+            let session = Arc::clone(session);
+            let announcer = announcer.clone();
+            let window = window.downgrade();
+            button.connect_clicked(move |_| {
+                let (Some(window), Some(user)) = (window.upgrade(), session.store.user(user_id))
+                else {
+                    return;
+                };
+                crate::contact_form::present_edit(&session, &announcer, &window, user, || {});
+            });
+        }
+        {
+            let session = Arc::clone(session);
+            let announcer = announcer.clone();
+            let window = window.downgrade();
+            self.share.connect_clicked(move |_| {
+                let (Some(window), Some(user)) = (window.upgrade(), session.store.user(user_id))
+                else {
+                    return;
+                };
+                crate::forward::present_contact(&session, &announcer, &window, user);
+            });
+        }
+        {
+            let session = Arc::clone(session);
+            let announcer = announcer.clone();
+            let window = window.downgrade();
+            self.delete.connect_clicked(move |_| {
+                let (Some(window), Some(user)) = (window.upgrade(), session.store.user(user_id))
+                else {
+                    return;
+                };
+                crate::contact_form::confirm_delete(&session, &announcer, &window, &user, |_| {});
+            });
+        }
+    }
 }
 
 /// The profile's block control. It carries the state itself rather than

@@ -192,21 +192,22 @@ each region's next and previous neighbour, resolved when the key is pressed
 
 In the main window the regions run in this order:
 
-1. the tab switcher (Chats, Settings);
+1. the tab switcher (Chats, Contacts, Settings);
 2. the navigation menu;
 3. the search entry;
 4. the chat list, or the search results while a search is showing;
 5. when a conversation is open: the profile picture button, the chat name
    button, the call buttons that apply (voice and video call in a private chat,
    or the video chat button in a group), and the message search button;
-6. the message history;
-7. the reactions list or the bot buttons and links of the message the user
+6. the action bar's buttons, while the chat has one (invariant 147);
+7. the message history;
+8. the reactions list or the bot buttons and links of the message the user
    came from, when it has any;
-8. the **Attach** button, when the chat allows attachments;
-9. the **Emoji picker** button;
-10. the message box, or what stands in its place (the **Join discussion**,
+9. the **Attach** button, when the chat allows attachments;
+10. the **Emoji picker** button;
+11. the message box, or what stands in its place (the **Join discussion**,
     **Unblock user** or **Unblock bot** button);
-11. the **Record voice message** button.
+12. the **Record voice message** button.
 
 A neighbour that does not exist in the current chat is skipped, and a `Tab`
 target must never be a hidden widget: `ChatView::composer_widget` returns

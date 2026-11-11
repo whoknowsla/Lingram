@@ -128,26 +128,30 @@ lands on something that does nothing.
    [Calls and video chats](calls.md)). They are absent while you are in a call.
 4. **Search messages**: searches this conversation (see
    [Searching in a conversation](messages.md#searching-in-a-conversation)).
-5. **Message history**: the list of messages (see [Messages](messages.md)).
-6. **Reactions to focused message**: present only when the message you were on
+5. **Suggested actions for this chat**: present only when Telegram suggests
+   something about a chat with someone new, such as adding them to your
+   contacts (see [In a conversation](contacts.md#in-a-conversation)).
+6. **Message history**: the list of messages (see [Messages](messages.md)).
+7. **Reactions to focused message**: present only when the message you were on
    has reactions.
-7. **Buttons and links in focused message**: present only when the message
+8. **Buttons and links in focused message**: present only when the message
    you were on has bot buttons or links.
-8. **Attach**: present only where you may send attachments (see
+9. **Attach**: present only where you may send attachments (see
    [Media and attachments](media.md)).
-9. **Emoji picker**.
-10. **Message**, the message box. In its place there may be a
+10. **Emoji picker**.
+11. **Message**, the message box. In its place there may be a
     **Join discussion** or **Unblock user** button, or, in a chat you cannot
     write in, a sentence saying why (see
     [Chats you cannot write in](chats.md#chats-you-cannot-write-in)).
-11. **Record voice message**: present only where voice messages are allowed.
+12. **Record voice message**: present only where voice messages are allowed.
 
 The two regions for the focused message are reached only going forward. From
 either of them, `Shift+Tab` returns to the message they belong to.
 
 Going backwards, `Shift+Tab` from the message box moves to **Emoji picker**,
 then to **Attach** where it is present, then to the last message visible in
-the history. `Shift+Tab` from the history moves to **Search messages**.
+the history. `Shift+Tab` from the history moves to the last suggested action,
+or to **Search messages** when there are none.
 
 From the message box, `Page Up` jumps to the first message visible in the
 history and `Page Down` to the last one visible.

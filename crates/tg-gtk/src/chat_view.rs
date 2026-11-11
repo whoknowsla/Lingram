@@ -36,9 +36,10 @@ use tg_core::selection::Selection;
 use tg_core::settings::step_playback_speed;
 use tg_core::shortcuts::{Category, Command, Keymap};
 use tg_core::types::{
-    AvailableReaction, ButtonAction, Chat, ChatId, ChatKind, ChatMemberStatus, ChatProfile, Draft,
-    FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId, MessageProperties,
-    MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic, SendingState,
+    AvailableReaction, ButtonAction, Chat, ChatActionBar, ChatId, ChatKind, ChatMemberStatus,
+    ChatProfile, Draft, FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId,
+    MessageProperties, MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic,
+    SendingState,
 };
 use tg_core::Session;
 use tg_i18n::t;
@@ -148,6 +149,10 @@ struct Inner {
     /// remedy is one keystroke away, as it is in every other Telegram
     /// client, rather than a trip to Settings.
     unblock_button: gtk::Button,
+    /// The bar TDLib asks for above a conversation with someone new
+    /// (`chat.action_bar`), and the chat and bar it was last drawn for.
+    action_bar: gtk::Box,
+    action_bar_drawn: RefCell<Option<(ChatId, ChatActionBar)>>,
 
     chat_id: Cell<ChatId>,
     /// Present while the reused chat controller is showing the discussion
@@ -320,6 +325,7 @@ fn content_icon(content: &MessageContent) -> Option<&'static [&'static str]> {
         MessageContent::Document { .. } => &["x-office-document-symbolic"],
         MessageContent::Sticker { .. } => &["face-smile-symbolic"],
         MessageContent::Poll(_) => &["view-list-bullet-symbolic"],
+        MessageContent::Contact(_) => &["avatar-default-symbolic"],
         _ => return None,
     })
 }
@@ -742,9 +748,24 @@ pub fn build(
     // NOTE: containers must keep their default role — the Presentation role
     // removes their entire subtree from the accessibility tree, not just the
     // node itself. It is used below only on decorative leaf labels.
+    // The bar's buttons follow the header in Tab order, before the history:
+    // what TDLib offers about a stranger is read before their messages.
+    let action_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk::Align::Center)
+        .css_classes(["chat-action-bar"])
+        .accessible_role(gtk::AccessibleRole::Group)
+        .visible(false)
+        .build();
+    action_bar.update_property(&[gtk::accessible::Property::Label(&t!(
+        "chat-view-action-bar"
+    ))]);
+
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("conversation");
     root.append(&conversation_header);
+    root.append(&action_bar);
     root.append(&discussion_source_label);
     root.append(&scroller);
     root.append(&empty_discussion_label);
@@ -802,6 +823,8 @@ pub fn build(
         restricted_label,
         discussion_join_button: discussion_join_button.clone(),
         unblock_button: unblock_button.clone(),
+        action_bar: action_bar.clone(),
+        action_bar_drawn: RefCell::new(None),
         chat_id: Cell::new(0),
         discussion: RefCell::new(None),
         forum_topic: RefCell::new(None),
@@ -1007,6 +1030,26 @@ impl ChatView {
 
     pub fn first_header_widget(&self) -> gtk::Widget {
         self.profile_button_widget()
+    }
+
+    /// The first of the action bar's buttons, while the bar is shown: the
+    /// stop after the header's last button.
+    pub fn action_bar_first_widget(&self) -> Option<gtk::Widget> {
+        self.inner
+            .action_bar
+            .is_visible()
+            .then(|| self.inner.action_bar.first_child())
+            .flatten()
+    }
+
+    /// The last of the action bar's buttons, while the bar is shown: the stop
+    /// before the history.
+    pub fn action_bar_last_widget(&self) -> Option<gtk::Widget> {
+        self.inner
+            .action_bar
+            .is_visible()
+            .then(|| self.inner.action_bar.last_child())
+            .flatten()
     }
 
     /// The history row that last owned focus, used when Shift+Tab returns
@@ -1385,7 +1428,222 @@ fn scope_attach_rights(inner: &Rc<Inner>) -> AttachRights {
     )
 }
 
+/// Draws the chat's action bar, rebuilt only when the bar itself changed.
+/// It belongs to the chat, so a discussion or a topic opened inside it shows
+/// none. Focus that was on a button the bar no longer has goes to the first
+/// one it has now, or to the history when the bar is gone.
+fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
+    let wanted = chat
+        .action_bar
+        .clone()
+        .filter(|_| inner.discussion.borrow().is_none() && inner.forum_topic.borrow().is_none());
+    let drawn = inner.action_bar_drawn.borrow().clone();
+    let current = wanted.clone().map(|bar| (chat.id, bar));
+    if drawn == current {
+        return;
+    }
+    let had_focus = inner.action_bar.focus_child().is_some();
+    while let Some(child) = inner.action_bar.first_child() {
+        inner.action_bar.remove(&child);
+    }
+    *inner.action_bar_drawn.borrow_mut() = current;
+    let Some(bar) = wanted else {
+        inner.action_bar.set_visible(false);
+        if had_focus {
+            history_focus(inner).grab_focus();
+        }
+        return;
+    };
+    let peer = chat
+        .kind
+        .peer_user_id()
+        .filter(|id| *id != 0)
+        .and_then(|id| inner.session.store.user(id));
+    let first_name = peer
+        .as_ref()
+        .map(|user| user.first_name.clone())
+        .unwrap_or_default();
+    let buttons = tg_core::contacts::action_bar_buttons(&bar, peer.is_some());
+    let mut labels = Vec::with_capacity(buttons.len());
+    for kind in &buttons {
+        let label = kind.label(&first_name);
+        let button = gtk::Button::builder()
+            .label(&label)
+            .css_classes(if *kind == tg_core::contacts::ActionBarButton::Dismiss {
+                vec!["flat"]
+            } else {
+                vec!["pill"]
+            })
+            .build();
+        let weak = Rc::downgrade(inner);
+        let kind = *kind;
+        button.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                run_action_bar(&inner, kind);
+            }
+        });
+        inner.action_bar.append(&button);
+        labels.push(label);
+    }
+    // Out of the bar: back to the header's search button, on to the history.
+    if let Some(first) = inner.action_bar.first_child() {
+        let search = inner.search_button.downgrade();
+        focus::make_single_tab_stop(&first, || None, move || search.upgrade().map(Cast::upcast));
+    }
+    if let Some(last) = inner.action_bar.last_child() {
+        let weak = Rc::downgrade(inner);
+        focus::make_single_tab_stop(
+            &last,
+            move || weak.upgrade().map(|inner| history_focus(&inner)),
+            || None,
+        );
+    }
+    inner.action_bar.set_visible(true);
+    if had_focus {
+        if let Some(first) = inner.action_bar.first_child() {
+            first.grab_focus();
+        }
+    }
+    // Nothing else tells a screen reader the bar is there: it is above the
+    // history, where focus does not start.
+    if inner.action_bar.is_mapped() {
+        inner.announcer.announce(
+            Class::Info,
+            &t!("chat-view-action-bar-shown", actions = labels.join(", ")),
+        );
+    }
+}
+
+/// The history row focus belongs on: the one that last had it, or the list's
+/// own choice in an empty history.
+fn history_focus(inner: &Inner) -> gtk::Widget {
+    inner
+        .list
+        .focus_child()
+        .unwrap_or_else(|| focus::list_focus_widget(&inner.list))
+}
+
+/// One of the action bar's buttons. Each reports its own outcome; the bar
+/// itself goes when TDLib says so (`updateChatActionBar`), never on a guess.
+fn run_action_bar(inner: &Rc<Inner>, kind: tg_core::contacts::ActionBarButton) {
+    use tg_core::contacts::ActionBarButton;
+    let chat_id = inner.chat_id.get();
+    let Some(chat) = inner.session.store.chat(chat_id) else {
+        return;
+    };
+    let peer_id = chat.kind.peer_user_id().filter(|id| *id != 0);
+    let inner = Rc::clone(inner);
+    match kind {
+        ActionBarButton::AddContact => {
+            let Some(user_id) = peer_id else {
+                return;
+            };
+            glib::spawn_future_local(async move {
+                match inner.session.fetch_user(user_id).await {
+                    Ok(user) => crate::contact_form::present_edit(
+                        &inner.session,
+                        &inner.announcer,
+                        &view_window(&inner),
+                        user,
+                        || {},
+                    ),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-details-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::SharePhoneNumber => {
+            let Some(user_id) = peer_id else {
+                return;
+            };
+            let name = display_title(&inner, &chat);
+            glib::spawn_future_local(async move {
+                match inner.session.share_phone_number(user_id).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("contacts-phone-shared", name = name)),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-phone-share-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::Block => {
+            if inner.dialog_open.get() {
+                return;
+            }
+            let title = display_title(&inner, &chat);
+            let bot = peer_id
+                .and_then(|id| inner.session.store.user(id))
+                .is_some_and(|user| user.kind == tg_core::types::UserKind::Bot);
+            let dialog = adw::AlertDialog::new(
+                Some(&tg_summary::block_confirmation_heading(&title, true)),
+                Some(&tg_summary::block_confirmation_body(&title, true, bot)),
+            );
+            dialog.add_response("cancel", &t!("common-cancel"));
+            dialog.add_response("block", &ChatAction::Block { bot }.label());
+            dialog.set_response_appearance("block", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            glib::spawn_future_local(async move {
+                inner.dialog_open.set(true);
+                let answer = dialog.choose_future(Some(&view_window(&inner))).await;
+                inner.dialog_open.set(false);
+                if answer != "block" {
+                    return;
+                }
+                match inner.session.set_chat_blocked(&chat, true).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &tg_summary::block_announcement(&title, true)),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("chat-view-block-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        // The bar is the permission: TDLib accepts a report from it whatever
+        // `chat.can_be_reported` says.
+        ActionBarButton::Report => report_flow(&inner, Vec::new()),
+        ActionBarButton::Unarchive => {
+            glib::spawn_future_local(async move {
+                match inner
+                    .session
+                    .move_chat_to_list(chat_id, tg_core::types::ChatListKey::Main)
+                    .await
+                {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("chat-list-unarchived")),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("common-error-detail", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+        ActionBarButton::Dismiss => {
+            glib::spawn_future_local(async move {
+                match inner.session.remove_chat_action_bar(chat_id).await {
+                    Ok(()) => inner
+                        .announcer
+                        .announce(Class::Info, &t!("contacts-bar-dismissed")),
+                    Err(error) => inner.announcer.announce(
+                        Class::Urgent,
+                        &t!("contacts-bar-dismiss-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+    }
+}
+
 fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
+    sync_action_bar(inner, chat);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         let title = tg_summary::comments_title(discussion.reply_count());
         let group_title = display_title(inner, chat);
@@ -5873,6 +6131,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
                 open_poll(&inner, &message);
                 return;
             }
+            if matches!(message.content, MessageContent::Contact(_)) {
+                open_contact_chat(&inner, &message);
+                return;
+            }
             if message.content.media().is_some() {
                 media::open(
                     &inner.session,
@@ -6945,6 +7207,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                             chat_can_be_reported(&inner, chat_id),
                             &properties,
                         ),
+                        contact: contact_card(&inner, &message),
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
@@ -7047,8 +7310,112 @@ fn run_message_action(
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
         "report" => report_flow(inner, vec![message.id]),
+        "open-contact-chat" => open_contact_chat(inner, message),
+        "add-contact" => add_card_contact(inner, message),
+        "copy-phone-number" => copy_card_phone(inner, message),
         other => tracing::debug!(action = other, "unhandled message action"),
     }
+}
+
+/// What the menu may do with a contact card, from the store's knowledge of
+/// the person it names.
+fn contact_card(inner: &Rc<Inner>, message: &Message) -> Option<tg_core::actions::ContactCard> {
+    let MessageContent::Contact(card) = &message.content else {
+        return None;
+    };
+    let my_id = inner.session.store.my_id();
+    let can_add = card.user_id != 0
+        && inner
+            .session
+            .store
+            .user(card.user_id)
+            .is_some_and(|user| tg_core::contacts::can_add(&user, my_id));
+    Some(tg_core::actions::ContactCard {
+        on_telegram: card.user_id != 0,
+        can_add,
+        has_phone: !card.phone_number.trim().is_empty(),
+    })
+}
+
+/// Enter on a contact card: the conversation with the person it names, or,
+/// for a number nobody on Telegram has, what the card says.
+fn open_contact_chat(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    if card.user_id == 0 {
+        inner.announcer.announce(
+            Class::Info,
+            &t!(
+                "chat-view-contact-not-on-telegram",
+                name = card.full_name(),
+                phone = tg_summary::phone_number_display(&card.phone_number)
+            ),
+        );
+        return;
+    }
+    let inner = Rc::clone(inner);
+    let user_id = card.user_id;
+    glib::spawn_future_local(async move {
+        match inner.session.private_chat_id(user_id).await {
+            Ok(chat_id) => open_chat(&inner, chat_id),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("contacts-open-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Saves the person a card names, through the same form the profile uses,
+/// starting from the names the card was sent with.
+fn add_card_contact(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    let inner = Rc::clone(inner);
+    let card = card.clone();
+    glib::spawn_future_local(async move {
+        let mut user = match inner.session.fetch_user(card.user_id).await {
+            Ok(user) => user,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("contacts-details-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        if !card.first_name.trim().is_empty() {
+            user.first_name = card.first_name.clone();
+            user.last_name = card.last_name.clone();
+        }
+        let returning = Rc::downgrade(&inner);
+        crate::contact_form::present_edit(
+            &inner.session,
+            &inner.announcer,
+            &view_window(&inner),
+            user,
+            move || {
+                if let Some(inner) = returning.upgrade() {
+                    if let Some(row) = inner.list.focus_child() {
+                        row.grab_focus();
+                    }
+                }
+            },
+        );
+    });
+}
+
+fn copy_card_phone(inner: &Rc<Inner>, message: &Message) {
+    let MessageContent::Contact(card) = &message.content else {
+        return;
+    };
+    let number = tg_summary::phone_number_display(&card.phone_number);
+    inner.list.clipboard().set_text(&number);
+    inner
+        .announcer
+        .announce(Class::Info, &t!("chat-view-phone-copied", phone = number));
 }
 
 fn open_poll(inner: &Rc<Inner>, message: &Message) {

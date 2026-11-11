@@ -191,7 +191,7 @@ This table lists the keys that work while a message has focus.
 | `Up`, `Down` | Move between messages. |
 | `Home`, `End` | Move to the oldest or newest message loaded so far. |
 | `Page Up`, `Page Down` | Move a screenful at a time. |
-| `Enter` | Open the message's media or poll, a channel post's comments, or the message it replies to. |
+| `Enter` | Open the message's media or poll, a channel post's comments, the conversation with a shared contact, or the message it replies to. |
 | `Space` | Play or pause a voice message. In selection mode, `Space` selects instead, on every message. |
 | `Ctrl+Space` | Start selection mode with the focused message selected, or end it. |
 | `Shift+Left`, `Shift+Right` | Make the voice message that is playing slower or faster. |

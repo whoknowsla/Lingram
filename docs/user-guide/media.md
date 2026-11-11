@@ -31,6 +31,10 @@ The menu shows only what this chat lets you send, in this order:
 - **Create a poll…** when you may send polls here, and the chat is a group,
   a chat with a bot, or your Saved Messages. Polls are never offered in
   channels, in one-to-one chats with a person, or in secret chats.
+- **Contact…** when you may send messages here. It opens **Send a contact**,
+  a list of your contacts with a search box above it: press `Enter` on a
+  contact to send them to this chat (see
+  [Sending a contact to a chat](contacts.md#sending-a-contact-to-a-chat)).
 
 Group owners and administrators have every right. For other members the
 group's or their own restrictions decide.

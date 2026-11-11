@@ -104,6 +104,7 @@ chat-view-completed = Tamamlandı: { $item }
 chat-view-unblock-user-description = Bu kişinin size yeniden mesaj göndermesine ve sizi aramasına izin verir
 chat-view-unblock-bot-description = Bu botun buraya yeniden mesaj göndermesine izin verir
 chat-view-unblock-failed = Engel kaldırılamadı: { $error }
+chat-view-block-failed = Engellenemedi: { $error }
 chat-view-could-not-send = Gönderilemedi: { $error }
 
 ## Yanıtlamak ve düzenlemek
@@ -276,3 +277,10 @@ search-messages-failed = Mesaj araması başarısız oldu
 search-messages-failed-error = Mesaj araması başarısız oldu: { $error }
 search-messages-more = Daha fazla sonuç yükle
 search-messages-more-label = Daha fazla mesaj arama sonucu yükle
+chat-view-contact-not-on-telegram = { $name } Telegram'da değil. Karttaki numara { $phone }
+chat-view-phone-copied = { $phone } kopyalandı
+chat-view-action-bar = Bu sohbet için önerilen eylemler
+chat-view-action-bar-shown = Bu sohbet şunları öneriyor: { $actions }
+attach-contact-title = Kişi gönder
+attach-contact-list = Kişileriniz
+attach-contact-list-description = Enter kişiyi bu sohbete gönderir

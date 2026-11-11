@@ -837,7 +837,8 @@ mod tests {
              Control Space starts or ends selection mode, Delete deletes, \
              Control C copies, Control S saves media, Control R records a voice message, F5 \
              retries a failed send, Control Enter opens selectable message text, Enter opens \
-             media, a poll, comments, or the quoted message, Control End jumps to the newest. \
+             media, a poll, comments, a shared contact, or the quoted message, Control End jumps to the \
+             newest. \
              The Menu key or Shift F10 opens all actions for the focused message."
         );
         assert_eq!(
@@ -847,7 +848,7 @@ mod tests {
         );
         assert_eq!(
             attach_button_description(&defaults),
-            "Opens the attach menu: photo, file, or a new poll. Control Shift A opens it from \
+            "Opens the attach menu: photo, file, a new poll, or a contact. Control Shift A opens it from \
              anywhere in this conversation"
         );
         assert_eq!(
