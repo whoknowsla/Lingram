@@ -195,10 +195,15 @@ a device for the current call only, use the call window's own menus; see
 
 ## Calls
 
-The camera for video calls, and the call media engine.
+The camera for video calls, how video chats are joined, and the call media
+engine.
 
 - **Camera**: the camera that new video calls use, with **System default**
   first. An unplugged camera is listed as "not connected", as above.
+- **Join video chats with the microphone on**: off by default, so you join
+  muted. When it is on, Lingram unmutes you once the video chat is connected,
+  and says so as it does when you unmute yourself. In a chat whose
+  administrators mute new participants you stay muted either way.
 - **Call media engine**: the version of the installed call library.
 
 If the call library is not installed, the page shows only **Call media

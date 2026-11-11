@@ -694,6 +694,7 @@ impl Coordinator {
                         // Screen sharing needs the RTC connection that just
                         // came up, so this is where its control appears.
                         self.refresh_controls();
+                        self.unmute_on_join();
                     }
                 }
                 NativeEvent::Connection(crate::call_native::ConnectionState::Failed) => {
@@ -915,6 +916,40 @@ impl Coordinator {
             }
         }
         self.refresh_window();
+    }
+
+    /// Takes the microphone off mute once the call is connected, when the
+    /// user asked to join unmuted. Through the same path as the user's own
+    /// unmute, so the engine's answer still decides what is said and sent;
+    /// never where an administrator's mute holds, where it would only raise
+    /// a hand nobody asked to raise.
+    fn unmute_on_join(self: &Rc<Self>) {
+        if !self
+            .inner
+            .prefs
+            .read(|settings| settings.join_video_chats_unmuted)
+        {
+            return;
+        }
+        let details = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .map(|active| (active.group_call_id, active.muted));
+        let Some((group_call_id, true)) = details else {
+            return;
+        };
+        let forced = self
+            .inner
+            .session
+            .store
+            .group_call_self(group_call_id)
+            .as_ref()
+            .is_some_and(group_call::must_force_mute);
+        if !forced {
+            self.toggle_mute();
+        }
     }
 
     fn toggle_mute(self: &Rc<Self>) {

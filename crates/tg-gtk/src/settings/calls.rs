@@ -33,9 +33,25 @@ pub(super) fn build(ctx: &Rc<Ctx>, native: Option<&NativeLibrary>) -> Category {
         return category;
     };
     let reload = add_camera(ctx, &category, native);
+    add_join_unmuted(ctx, &category);
     on_open(&category, reload);
     add_engine(&category, native);
     category
+}
+
+/// Whether video chats are joined with the microphone on.
+fn add_join_unmuted(ctx: &Rc<Ctx>, category: &Category) {
+    let switch = adw::SwitchRow::builder()
+        .title(t!("settings-calls-join-unmuted"))
+        .subtitle(t!("settings-calls-join-unmuted-subtitle"))
+        .active(ctx.prefs.read(|settings| settings.join_video_chats_unmuted))
+        .build();
+    let prefs = ctx.prefs.clone();
+    switch.connect_active_notify(move |switch| {
+        let on = switch.is_active();
+        prefs.update(|settings| settings.join_video_chats_unmuted = on);
+    });
+    category.add_row(&switch);
 }
 
 /// The loaded media engine, so a call problem can be told apart from the wrong

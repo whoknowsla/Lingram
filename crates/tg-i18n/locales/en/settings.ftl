@@ -246,6 +246,8 @@ settings-calls-unavailable = Call media unavailable
 # $script is the path of the script that installs the engine, which the
 # user types to run it: it is never translated.
 settings-calls-unavailable-subtitle = Run { $script }, then restart Lingram
+settings-calls-join-unmuted = Join video chats with the microphone on
+settings-calls-join-unmuted-subtitle = Off: you join muted and unmute yourself. A chat whose administrators mute new participants keeps you muted either way.
 settings-calls-engine = Call media engine
 settings-calls-engine-no-version = NTgCalls, version not reported
 settings-calls-camera = Camera
