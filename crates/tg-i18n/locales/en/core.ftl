@@ -143,6 +143,21 @@ core-privacy-calls = Calls
 core-privacy-chat-invites = Group and channel invites
 core-privacy-found-by-phone = Finding me by phone number
 core-privacy-voice-messages = Voice messages
+core-privacy-bio = Bio
+core-privacy-birthdate = Date of birth
+core-privacy-peer-to-peer = Peer-to-peer calls
+# The question each privacy setting's drop-down answers.
+core-privacy-question-last-seen = Who can see when I was last online
+core-privacy-question-profile-photo = Who can see my profile photo
+core-privacy-question-phone-number = Who can see my phone number
+core-privacy-question-bio = Who can see my bio
+core-privacy-question-birthdate = Who can see my date of birth
+core-privacy-question-forwards = Who can link back to my account from messages I forward
+core-privacy-question-calls = Who can call me
+core-privacy-question-peer-to-peer = Who my calls may connect to directly, which shows them my IP address
+core-privacy-question-chat-invites = Who can add me to groups and channels
+core-privacy-question-found-by-phone = Who can find me by my phone number
+core-privacy-question-voice-messages = Who can send me voice and video messages
 
 core-privacy-rule-everybody = Everybody
 core-privacy-rule-contacts = My contacts

@@ -115,42 +115,126 @@ impl ScopeSettings {
     }
 }
 
-/// Privacy keys this client offers. TDLib has more; these are the ones with a
-/// meaningful Everybody/Contacts/Nobody answer.
+/// Privacy keys this client offers: every one with an Everybody, My
+/// contacts or Nobody answer. Two of them belong to another's page rather
+/// than to a page of their own ([`PrivacySetting::companion`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivacySetting {
     LastSeen,
     ProfilePhoto,
     PhoneNumber,
+    Bio,
+    Birthdate,
     Forwards,
     Calls,
+    PeerToPeerCalls,
     ChatInvites,
     FoundByPhoneNumber,
     VoiceMessages,
 }
 
 impl PrivacySetting {
-    pub const ALL: [PrivacySetting; 8] = [
+    /// The settings with a page of their own, in the order the privacy list
+    /// shows them: what others can see about you first, then what they may
+    /// do to reach you.
+    pub const PAGES: [PrivacySetting; 9] = [
+        PrivacySetting::PhoneNumber,
         PrivacySetting::LastSeen,
         PrivacySetting::ProfilePhoto,
-        PrivacySetting::PhoneNumber,
+        PrivacySetting::Bio,
+        PrivacySetting::Birthdate,
         PrivacySetting::Forwards,
         PrivacySetting::Calls,
-        PrivacySetting::ChatInvites,
-        PrivacySetting::FoundByPhoneNumber,
         PrivacySetting::VoiceMessages,
+        PrivacySetting::ChatInvites,
     ];
+
+    /// The setting shown on this one's page under it, which is about the
+    /// same thing: who may find you by the number others may see, and how a
+    /// call that is allowed connects.
+    pub fn companion(self) -> Option<PrivacySetting> {
+        match self {
+            PrivacySetting::PhoneNumber => Some(PrivacySetting::FoundByPhoneNumber),
+            PrivacySetting::Calls => Some(PrivacySetting::PeerToPeerCalls),
+            _ => None,
+        }
+    }
 
     pub fn label(self) -> String {
         match self {
             PrivacySetting::LastSeen => t!("core-privacy-last-seen"),
             PrivacySetting::ProfilePhoto => t!("core-privacy-profile-photo"),
             PrivacySetting::PhoneNumber => t!("core-privacy-phone-number"),
+            PrivacySetting::Bio => t!("core-privacy-bio"),
+            PrivacySetting::Birthdate => t!("core-privacy-birthdate"),
             PrivacySetting::Forwards => t!("core-privacy-forwards"),
             PrivacySetting::Calls => t!("core-privacy-calls"),
+            PrivacySetting::PeerToPeerCalls => t!("core-privacy-peer-to-peer"),
             PrivacySetting::ChatInvites => t!("core-privacy-chat-invites"),
             PrivacySetting::FoundByPhoneNumber => t!("core-privacy-found-by-phone"),
             PrivacySetting::VoiceMessages => t!("core-privacy-voice-messages"),
+        }
+    }
+
+    /// The question the setting's drop-down answers.
+    pub fn question(self) -> String {
+        match self {
+            PrivacySetting::LastSeen => t!("core-privacy-question-last-seen"),
+            PrivacySetting::ProfilePhoto => t!("core-privacy-question-profile-photo"),
+            PrivacySetting::PhoneNumber => t!("core-privacy-question-phone-number"),
+            PrivacySetting::Bio => t!("core-privacy-question-bio"),
+            PrivacySetting::Birthdate => t!("core-privacy-question-birthdate"),
+            PrivacySetting::Forwards => t!("core-privacy-question-forwards"),
+            PrivacySetting::Calls => t!("core-privacy-question-calls"),
+            PrivacySetting::PeerToPeerCalls => t!("core-privacy-question-peer-to-peer"),
+            PrivacySetting::ChatInvites => t!("core-privacy-question-chat-invites"),
+            PrivacySetting::FoundByPhoneNumber => t!("core-privacy-question-found-by-phone"),
+            PrivacySetting::VoiceMessages => t!("core-privacy-question-voice-messages"),
+        }
+    }
+
+    /// The broad answers Telegram accepts for this setting. Finding someone
+    /// by their number is open to everybody or to contacts only: nobody at
+    /// all would leave contacts unable to find a number they already have.
+    pub fn offered_rules(self) -> &'static [PrivacyRule] {
+        match self {
+            PrivacySetting::FoundByPhoneNumber => &[PrivacyRule::Everybody, PrivacyRule::Contacts],
+            _ => &PrivacyRule::ALL,
+        }
+    }
+
+    /// The answers a drop-down offers, given the one the server holds: a
+    /// value another client set that this one would not offer is shown as
+    /// what it is, never as the nearest answer that is offered.
+    pub fn rules_shown(self, held: PrivacyRule) -> Vec<PrivacyRule> {
+        let mut shown = self.offered_rules().to_vec();
+        if !shown.contains(&held) {
+            shown.push(held);
+            shown.sort_by_key(|rule| PrivacyRule::ALL.iter().position(|r| r == rule));
+        }
+        shown
+    }
+
+    /// Whether the setting takes per-person exceptions. Finding by number
+    /// does not: it is about people who have the number, not about people.
+    pub fn has_exceptions(self) -> bool {
+        self != PrivacySetting::FoundByPhoneNumber
+    }
+
+    /// Stable name for page tags and tests.
+    pub fn id(self) -> &'static str {
+        match self {
+            PrivacySetting::LastSeen => "last-seen",
+            PrivacySetting::ProfilePhoto => "profile-photo",
+            PrivacySetting::PhoneNumber => "phone-number",
+            PrivacySetting::Bio => "bio",
+            PrivacySetting::Birthdate => "birthdate",
+            PrivacySetting::Forwards => "forwards",
+            PrivacySetting::Calls => "calls",
+            PrivacySetting::PeerToPeerCalls => "peer-to-peer-calls",
+            PrivacySetting::ChatInvites => "chat-invites",
+            PrivacySetting::FoundByPhoneNumber => "found-by-phone-number",
+            PrivacySetting::VoiceMessages => "voice-messages",
         }
     }
 
@@ -159,8 +243,11 @@ impl PrivacySetting {
             PrivacySetting::LastSeen => "userPrivacySettingShowStatus",
             PrivacySetting::ProfilePhoto => "userPrivacySettingShowProfilePhoto",
             PrivacySetting::PhoneNumber => "userPrivacySettingShowPhoneNumber",
+            PrivacySetting::Bio => "userPrivacySettingShowBio",
+            PrivacySetting::Birthdate => "userPrivacySettingShowBirthdate",
             PrivacySetting::Forwards => "userPrivacySettingShowLinkInForwardedMessages",
             PrivacySetting::Calls => "userPrivacySettingAllowCalls",
+            PrivacySetting::PeerToPeerCalls => "userPrivacySettingAllowPeerToPeerCalls",
             PrivacySetting::ChatInvites => "userPrivacySettingAllowChatInvites",
             PrivacySetting::FoundByPhoneNumber => "userPrivacySettingAllowFindingByPhoneNumber",
             PrivacySetting::VoiceMessages => {
@@ -1647,6 +1734,70 @@ mod tests {
         }));
         assert!(state.has_recovery_email);
         assert_eq!(state.login_email_pattern, "a***@example.com");
+    }
+
+    /// Every setting is reachable: on a page of its own, or as the
+    /// companion on another's, and never both.
+    #[test]
+    fn every_privacy_setting_has_exactly_one_place() {
+        let all = [
+            PrivacySetting::LastSeen,
+            PrivacySetting::ProfilePhoto,
+            PrivacySetting::PhoneNumber,
+            PrivacySetting::Bio,
+            PrivacySetting::Birthdate,
+            PrivacySetting::Forwards,
+            PrivacySetting::Calls,
+            PrivacySetting::PeerToPeerCalls,
+            PrivacySetting::ChatInvites,
+            PrivacySetting::FoundByPhoneNumber,
+            PrivacySetting::VoiceMessages,
+        ];
+        for setting in all {
+            let pages = PrivacySetting::PAGES
+                .iter()
+                .filter(|page| **page == setting)
+                .count();
+            let companions = PrivacySetting::PAGES
+                .iter()
+                .filter(|page| page.companion() == Some(setting))
+                .count();
+            assert_eq!(pages + companions, 1, "{setting:?}");
+        }
+        let ids: HashSet<&str> = all.iter().map(|setting| setting.id()).collect();
+        assert_eq!(ids.len(), all.len());
+    }
+
+    /// Finding by number is open to everybody or to contacts, and shows a
+    /// stricter answer set elsewhere as it is rather than as one it offers.
+    #[test]
+    fn a_setting_offers_only_the_answers_telegram_takes() {
+        let find = PrivacySetting::FoundByPhoneNumber;
+        assert_eq!(
+            find.offered_rules(),
+            [PrivacyRule::Everybody, PrivacyRule::Contacts]
+        );
+        assert_eq!(
+            find.rules_shown(PrivacyRule::Nobody),
+            [
+                PrivacyRule::Everybody,
+                PrivacyRule::Contacts,
+                PrivacyRule::Nobody
+            ]
+        );
+        assert!(!find.has_exceptions());
+        assert_eq!(
+            PrivacySetting::Calls.rules_shown(PrivacyRule::Nobody),
+            PrivacyRule::ALL
+        );
+        assert_eq!(
+            PrivacySetting::Bio.to_json()["@type"],
+            "userPrivacySettingShowBio"
+        );
+        assert_eq!(
+            PrivacySetting::PeerToPeerCalls.to_json()["@type"],
+            "userPrivacySettingAllowPeerToPeerCalls"
+        );
     }
 
     #[test]

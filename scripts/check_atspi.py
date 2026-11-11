@@ -343,6 +343,8 @@ def assert_tree(root) -> None:
         "News Channel, 10:17, Release notes, Leave a comment",
         "Ada Byron, Online",
         "Grace, Last seen within a week",
+        "Phone number. My contacts",
+        "Last seen and online. Nobody",
         "General, 4 shortcuts",
         "Message history, 11 shortcuts",
         "Reply: R",
@@ -366,6 +368,8 @@ def assert_tree(root) -> None:
         "News Channel, 10:17, Release notes, Leave a comment",
         "Ada Byron, Online",
         "Grace, Last seen within a week",
+        "Phone number. My contacts",
+        "Last seen and online. Nobody",
         "Account. Your name, username, bio and phone number",
         "Appearance. Theme, message text size, and where conversations open",
     ]

@@ -162,7 +162,9 @@ focus to the row it was opened from.
 - A setting with a fixed set of answers is `settings::choice_row`, a
   `gtk::DropDown` with a persistent label, never `adw::ComboRow`.
 - Keyboard shortcuts puts its own pages on the same navigation view: a page
-  per shortcut category, one level deeper.
+  per shortcut category, one level deeper. Privacy and security does the
+  same: a page per privacy setting and one for blocked people
+  (invariant 148).
 
 ## Contacts
 

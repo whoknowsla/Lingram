@@ -159,7 +159,7 @@ pub fn build(
     let categories = [
         account::build(&ctx),
         notifications::build(&ctx),
-        privacy::build(&ctx),
+        privacy::build(&ctx, &view),
         data::build(&ctx),
         audio::build(&ctx),
         calls::build(&ctx, call_media),
@@ -816,7 +816,7 @@ pub(crate) struct DynamicRows {
 
 impl DynamicRows {
     pub fn clear(&self, category: &Category) {
-        // Taken out first, as `remove` does: removing a widget can run
+        // Taken out first: removing a widget can run
         // handlers, and none of them may meet this list still borrowed.
         let rows = std::mem::take(&mut *self.rows.borrow_mut());
         for row in rows {
@@ -827,13 +827,6 @@ impl DynamicRows {
     pub fn add(&self, category: &Category, row: &impl IsA<gtk::Widget>) {
         category.add_row(row);
         self.rows.borrow_mut().push(row.clone().upcast());
-    }
-
-    /// Takes one row out, leaving the rest.
-    pub fn remove(&self, category: &Category, row: &impl IsA<gtk::Widget>) {
-        let row = row.upcast_ref::<gtk::Widget>();
-        self.rows.borrow_mut().retain(|drawn| drawn != row);
-        category.remove_row(row);
     }
 }
 
@@ -944,6 +937,12 @@ pub(crate) fn shortcuts_fixture(
         view.push_by_tag(&shortcuts::page_tag(open));
     }
     view
+}
+
+/// The privacy section of Privacy and security as the accessibility fixture
+/// shows it.
+pub(crate) fn privacy_fixture() -> gtk::Box {
+    privacy::fixture()
 }
 
 /// The Language choice as the accessibility fixture shows it.

@@ -89,35 +89,72 @@ sounds of calls are not affected by it.
 
 ## Privacy and security
 
-Who can see you, exceptions, two-step verification and blocked people.
+Who can see you and reach you, blocked people, two-step verification and
+contacts. The page has three sections, each a heading followed by a list:
+**Privacy**, **Security** and **Contacts**.
 
-For each of these eight settings, a drop-down **Who can see this** chooses
-**Everybody**, **My contacts** or **Nobody**:
+### Privacy
 
+The **Privacy** list has one row per setting, read as the setting and its
+answer, for example "Phone number. My contacts, 2 always allowed". Move
+with `Up` and `Down` and press `Enter` to open the setting's own page. The
+settings are:
+
+- Phone number
 - Last seen and online
 - Profile photo
-- Phone number
+- Bio
+- Date of birth
 - Forwarded messages link back to me
 - Calls
-- Group and channel invites
-- Finding me by phone number
 - Voice messages
+- Group and channel invites
 
-Below each one are two rows for exceptions, for example "Calls, always
-allow" ("People who can see it whatever the answer above says") and "Calls,
-never allow" ("People who can never see it"). Their **Choose…** button opens
-a list of people to tick.
+A setting's page holds:
 
-The page also has:
+1. a drop-down asking the setting's question, for example **Who can see my
+   phone number**, with the answers **Everybody**, **My contacts** and
+   **Nobody**. Below the question is what is in force, exceptions included;
+2. **Exceptions**, a list of two rows: **Always allow** and **Never allow**,
+   each saying how many people it holds. **Choose…** on a row opens a list
+   of people to tick. Exceptions hold whatever the answer above is.
 
+Two pages hold a second setting about the same thing, under its own heading:
+
+- **Phone number** also has **Finding me by phone number**, which asks **Who
+  can find me by my phone number** and offers **Everybody** or **My
+  contacts**;
+- **Calls** also has **Peer-to-peer calls**, which asks who your calls may
+  connect to directly. A direct connection shows the other side your IP
+  address; with **Nobody**, calls go through Telegram's servers.
+
+A change is written to Telegram at once and Lingram says "Privacy updated".
+`Escape` or **Back** returns to the row the page was opened from.
+
+### Security
+
+- **Two-step verification**: **Change…** opens a dialog to set, change or
+  remove the password that Telegram asks for in addition to the login code.
 - **Messages stored on this device**: whether this account's message
   database is encrypted with a key kept in your desktop's password store,
   and why not if it is not. This is read-only.
-- **Two-step verification**: **Change…** opens a dialog to set, change or
-  remove the password that Telegram asks for in addition to the login code.
-- **Blocked people**: everyone you have blocked, each with an **Unblock**
-  button. People are blocked from their chat's menu; see
+- **Blocked people**: says how many people you have blocked. `Enter` opens
+  the **Blocked people** page, which lists everyone you have blocked, each
+  with an **Unblock** button. People are blocked from their chat's menu; see
   [Chats, groups and channels](chats.md).
+
+### Contacts
+
+- **Suggest frequent contacts**: a switch. On, the people you write to most
+  are put first when you search. Turning it off asks first, because Telegram
+  then deletes what it has learned about them.
+- **Synced contacts**: how many phone numbers your devices have imported from
+  address books. **Delete…** asks first, then makes Telegram forget them;
+  your contacts stay as they are. The button is there only while there are
+  numbers to delete.
+
+Your contacts themselves are on the **Contacts** tab; see
+[Contacts](contacts.md).
 
 ## Data and storage
 

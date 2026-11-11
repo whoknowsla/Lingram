@@ -346,6 +346,7 @@ fn build(app: &adw::Application) {
     shortcut_pages.append(&crate::settings::categories_fixture());
     shortcut_pages.append(&crate::settings::language_fixture());
     shortcut_pages.append(&crate::contacts::accessibility_fixture());
+    shortcut_pages.append(&crate::settings::privacy_fixture());
     for open in [None, Some(tg_core::shortcuts::Category::History)] {
         let view = crate::settings::shortcuts_fixture(&shortcuts_env, open);
         view.set_vexpand(true);
