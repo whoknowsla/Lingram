@@ -39,6 +39,19 @@ pub fn message_details(message: &Message, sender: Option<&str>) -> Vec<(String, 
     lines
 }
 
+/// What is wrong with typed coordinates, said in the location dialog.
+pub fn coordinate_problem(problem: tg_core::location::CoordinateProblem) -> String {
+    use tg_core::location::CoordinateProblem as P;
+    match problem {
+        P::LatitudeMissing => t!("attach-location-latitude-missing"),
+        P::LatitudeInvalid => t!("attach-location-latitude-invalid"),
+        P::LatitudeOutOfRange => t!("attach-location-latitude-range"),
+        P::LongitudeMissing => t!("attach-location-longitude-missing"),
+        P::LongitudeInvalid => t!("attach-location-longitude-invalid"),
+        P::LongitudeOutOfRange => t!("attach-location-longitude-range"),
+    }
+}
+
 /// The identifier Telegram itself numbers the message by, the one in its
 /// `t.me` link: TDLib keeps it shifted past twenty type bits. A message not
 /// yet on the server keeps TDLib's own number.

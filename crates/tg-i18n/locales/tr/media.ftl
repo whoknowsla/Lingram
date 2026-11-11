@@ -164,3 +164,17 @@ voice-recording-incomplete = Kayıt tamamlanamadı, bu yüzden gönderilmedi
 
 # Kendi adını bildirmeyen bir ses kartına ya da kulaklığa verilen ad.
 audio-device-unnamed = Ses cihazı
+
+attach-location-heading = Konum gönder
+attach-location-body = Yerin enlem ve boylamını ondalık derece olarak yazın, örneğin 41,0082 ve 28,9784.
+attach-location-latitude = Enlem
+attach-location-longitude = Boylam
+attach-location-send = Konumu gönder
+attach-location-sent = Konum gönderildi
+attach-location-failed = Konum gönderilemedi: { $error }
+attach-location-latitude-missing = Enlemi yazın
+attach-location-latitude-invalid = Enlem bir derece değeri değil
+attach-location-latitude-range = Enlem -90 ile 90 arasında olmalı
+attach-location-longitude-missing = Boylamı yazın
+attach-location-longitude-invalid = Boylam bir derece değeri değil
+attach-location-longitude-range = Boylam -180 ile 180 arasında olmalı

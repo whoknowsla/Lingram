@@ -160,6 +160,34 @@ impl Session {
             .map(drop)
     }
 
+    /// Sends a location typed as coordinates (`inputMessageLocation`).
+    pub async fn send_location(
+        &self,
+        chat_id: ChatId,
+        topic: Option<MessageTopic>,
+        reply_to: Option<MessageId>,
+        latitude: f64,
+        longitude: f64,
+    ) -> TdResult<()> {
+        self.handle
+            .send_raw(attachment_request(
+                chat_id,
+                topic,
+                reply_to,
+                json!({
+                    "@type": "inputMessageLocation",
+                    "location": {
+                        "@type": "location",
+                        "latitude": latitude,
+                        "longitude": longitude,
+                        "horizontal_accuracy": 0.0,
+                    },
+                }),
+            ))
+            .await
+            .map(drop)
+    }
+
     /// How many numbers this account has imported from address books, on
     /// every device.
     pub async fn imported_contact_count(&self) -> TdResult<i64> {

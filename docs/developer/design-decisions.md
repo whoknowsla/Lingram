@@ -931,6 +931,10 @@ This is the one exception to invariant 32, under which a native worker is waited
 
 The forward picker's chat rows are check boxes (construction-time `Checkbox` role and `Checked`). `Enter` with nothing ticked forwards to the focused chat at once, as before; `Space` ticks a chat, ticked chats survive a new search, and once any is ticked `Enter` and the **Forward to N chats** button send to all of them, one `forwardMessages` per chat in the order they were ticked. One sentence reports the whole: all of them, or how many chats received everything and the first problem, `Urgent`. **Remove captions** (`remove_caption`) is offered only while **Forward without quoting the author** is ticked, since TDLib ignores it otherwise. The contact-sharing picker stays single-choice.
 
+### 172. A location is sent as typed coordinates
+
+**Location…** in the Attach menu is gated like **Contact…** (`can_send_basic_messages`, which TDLib names for locations too). Lingram has no position source, so the dialog takes latitude and longitude in decimal degrees; `tg_core::location::parse_coordinates` accepts a point or a comma before the decimals, refuses exponents, infinities and anything outside ±90 and ±180, and names the first problem, which the dialog's status line says while **Send location** stays insensitive. The request is `inputMessageLocation` with the conversation's topic and reply.
+
 ## Verified against a live TDLib
 
 These behaviours have been confirmed against a real TDLib and a real account, not only in unit tests. The release and accessibility workflows pin TDLib to one commit (`TD_COMMIT` in `.github/workflows/release.yml` and `.github/workflows/accessibility.yml`), which is TDLib 1.8.66.

@@ -169,3 +169,19 @@ voice-recording-incomplete = The recording could not be finished, so it was not 
 
 # The name given to a sound card or headset that reports no name of its own.
 audio-device-unnamed = Audio device
+
+## Sending a location typed as coordinates.
+
+attach-location-heading = Send a location
+attach-location-body = Type the place's latitude and longitude in decimal degrees, for example 41.0082 and 28.9784.
+attach-location-latitude = Latitude
+attach-location-longitude = Longitude
+attach-location-send = Send location
+attach-location-sent = Location sent
+attach-location-failed = The location could not be sent: { $error }
+attach-location-latitude-missing = Type the latitude
+attach-location-latitude-invalid = The latitude is not a number of degrees
+attach-location-latitude-range = The latitude must be between -90 and 90
+attach-location-longitude-missing = Type the longitude
+attach-location-longitude-invalid = The longitude is not a number of degrees
+attach-location-longitude-range = The longitude must be between -180 and 180

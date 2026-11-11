@@ -29,6 +29,7 @@ pub mod launch;
 pub mod links;
 pub mod loader;
 pub mod localtime;
+pub mod location;
 pub mod mentions;
 pub mod mini_app;
 pub mod moderation;

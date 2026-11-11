@@ -82,6 +82,8 @@ pub enum AttachAction {
     File,
     Poll,
     Contact,
+    /// A location typed as coordinates.
+    Location,
 }
 
 impl AttachAction {
@@ -92,6 +94,7 @@ impl AttachAction {
             AttachAction::File => "attach-file",
             AttachAction::Poll => "attach-poll",
             AttachAction::Contact => "attach-contact",
+            AttachAction::Location => "attach-location",
         }
     }
 
@@ -103,6 +106,7 @@ impl AttachAction {
             AttachAction::File => t!("core-attach-file"),
             AttachAction::Poll => t!("core-attach-poll"),
             AttachAction::Contact => t!("core-attach-contact"),
+            AttachAction::Location => t!("core-attach-location"),
         }
     }
 }
@@ -125,6 +129,8 @@ pub fn attach_menu(rights: AttachRights) -> Vec<MenuEntry<AttachAction>> {
     let composed: Vec<AttachAction> = [
         (rights.poll, AttachAction::Poll),
         (rights.contact, AttachAction::Contact),
+        // Locations are basic messages, as contacts are.
+        (rights.contact, AttachAction::Location),
     ]
     .into_iter()
     .filter_map(|(allowed, action)| allowed.then_some(action))
@@ -1345,6 +1351,7 @@ mod tests {
                 MenuEntry::Separator,
                 MenuEntry::Item(AttachAction::Poll),
                 MenuEntry::Item(AttachAction::Contact),
+                MenuEntry::Item(AttachAction::Location),
             ]
         );
 

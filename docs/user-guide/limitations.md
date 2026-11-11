@@ -27,8 +27,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## Sending media and polls
 
-- The Attach menu sends photos, files, polls and contacts. Videos, music and
-  other media can be sent only as files; locations cannot be sent.
+- The Attach menu sends photos, files, polls, contacts and locations typed as
+  coordinates. Videos, music and other media can be sent only as files.
+  Lingram cannot find your position, and live locations and venues cannot be
+  sent.
 - A contact can be sent only when you can see their phone number. Someone
   saved by their username whose number is hidden from you cannot be shared.
 - There is no camera capture.

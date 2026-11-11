@@ -35,6 +35,13 @@ The menu shows only what this chat lets you send, in this order:
   a list of your contacts with a search box above it: press `Enter` on a
   contact to send them to this chat (see
   [Sending a contact to a chat](contacts.md#sending-a-contact-to-a-chat)).
+- **Location…** when you may send messages here. It opens **Send a location**
+  with **Latitude** and **Longitude** fields: type the place's coordinates in
+  decimal degrees, with a point or a comma before the decimals, for example
+  41.0082 and 28.9784. The first problem with what you typed is said in a
+  status line, and **Send location** is available once both are right.
+  Lingram says **Location sent**. Lingram has no position of its own: it does
+  not find where you are.
 
 Group owners and administrators have every right. For other members the
 group's or their own restrictions decide.
