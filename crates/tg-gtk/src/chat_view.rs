@@ -1023,6 +1023,12 @@ impl ChatView {
         self.inner.search_button.clone().upcast()
     }
 
+    /// Follows a link as a link in a message would be followed: Telegram
+    /// links inside Lingram, the rest through the browser rules.
+    pub fn open_link(&self, url: &str) {
+        open_url(&self.inner, url);
+    }
+
     pub fn open_message_search(&self) {
         present_message_search(&self.inner);
     }
@@ -3760,6 +3766,20 @@ fn clear_bot_list(inner: &Rc<Inner>) {
 
 /// Everything activatable in a message, menu first: a bot's buttons are what
 /// the message is *for*, while its links are incidental to the text.
+/// The first web address a message's text links to: the article its Instant
+/// View would show.
+fn first_web_link(message: &Message) -> Option<String> {
+    let text = message.formatted_text()?;
+    links::message_links(text)
+        .into_iter()
+        .find_map(|link| match link.action {
+            LinkAction::Open(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                Some(url)
+            }
+            _ => None,
+        })
+}
+
 fn bot_items_of(message: &Message) -> Vec<BotItem> {
     let mut items: Vec<BotItem> = message
         .reply_markup
@@ -3841,6 +3861,49 @@ fn current_bot_message(inner: &Rc<Inner>) -> Option<Message> {
     inner.loader.borrow().window.get_message(id).cloned()
 }
 
+/// The bot a message's mini app button belongs to: the message's sender,
+/// when that is a bot.
+fn mini_app_bot(inner: &Rc<Inner>) -> Option<tg_core::types::UserId> {
+    let sender = current_bot_message(inner)?.sender_user_id?;
+    inner
+        .session
+        .store
+        .user(sender)
+        .filter(|user| user.kind == tg_core::types::UserKind::Bot)
+        .map(|_| sender)
+}
+
+/// What a mini app opened from this conversation goes back to.
+fn mini_app_host(inner: &Rc<Inner>) -> crate::web_app::MiniAppHost {
+    let links = Rc::downgrade(inner);
+    let modal = Rc::downgrade(inner);
+    let focus_back = Rc::downgrade(inner);
+    crate::web_app::MiniAppHost {
+        parent: view_window(inner),
+        session: Arc::clone(&inner.session),
+        announcer: inner.announcer.clone(),
+        open_telegram_link: Rc::new(move |link| {
+            if let Some(inner) = links.upgrade() {
+                open_url(&inner, &link);
+            }
+        }),
+        set_modal: Rc::new(move |open| {
+            if let Some(inner) = modal.upgrade() {
+                inner.dialog_open.set(open);
+            }
+        }),
+        restore_focus: Rc::new(move || {
+            if let Some(inner) = focus_back.upgrade() {
+                if let Some(row) = inner.bot_list.selected_row() {
+                    row.grab_focus();
+                } else {
+                    focus::focus_list(&inner.list);
+                }
+            }
+        }),
+    }
+}
+
 fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
     let chat_id = inner.chat_id.get();
     let topic = current_topic(inner);
@@ -3898,6 +3961,28 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                 });
             }
             ButtonAction::Url(url) => open_url(inner, &url),
+            ButtonAction::WebApp(url) => match mini_app_bot(inner) {
+                Some(bot) => crate::web_app::open(
+                    mini_app_host(inner),
+                    bot,
+                    crate::web_app::MiniAppSource::InlineButton {
+                        chat_id,
+                        url,
+                        topic,
+                    },
+                ),
+                // A post with no bot behind it to open the app for: the
+                // address is still a web page.
+                None => open_url(inner, &url),
+            },
+            ButtonAction::KeyboardWebApp { url, button_text } => match mini_app_bot(inner) {
+                Some(bot) => crate::web_app::open(
+                    mini_app_host(inner),
+                    bot,
+                    crate::web_app::MiniAppSource::KeyboardButton { url, button_text },
+                ),
+                None => open_url(inner, &url),
+            },
             ButtonAction::Copy(text) => {
                 view_window(inner).clipboard().set_text(&text);
                 inner
@@ -3988,6 +4073,24 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
             }) => open_public_chat(&inner, &username, open_profile, &draft_text),
             Ok(TelegramLink::ChatInvite { invite_link }) => open_chat_invite(&inner, invite_link),
             Ok(TelegramLink::Message { url }) => open_message_link(&inner, url),
+            Ok(TelegramLink::Invoice { name }) => open_named_invoice(&inner, name),
+            Ok(TelegramLink::WebApp {
+                bot_username,
+                short_name,
+                start_parameter,
+            }) => open_named_web_app(&inner, bot_username, short_name, start_parameter),
+            Ok(TelegramLink::MainWebApp {
+                bot_username,
+                start_parameter,
+            }) => open_main_web_app(&inner, bot_username, start_parameter),
+            Ok(TelegramLink::BotStart {
+                bot_username,
+                start_parameter,
+            }) => start_bot(&inner, bot_username, start_parameter),
+            Ok(TelegramLink::PremiumFeatures) => open_premium(&inner),
+            Ok(TelegramLink::InstantView { url, fallback_url }) => {
+                open_instant_view(&inner, url, fallback_url)
+            }
             Ok(TelegramLink::Unsupported { .. }) => inner
                 .announcer
                 .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
@@ -3997,6 +4100,219 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
             ),
         }
     });
+}
+
+/// Pays an invoice named by a link, through the ordinary checkout.
+fn open_named_invoice(inner: &Rc<Inner>, name: String) {
+    let modal = Rc::downgrade(inner);
+    let focus_back = Rc::downgrade(inner);
+    payment::start_invoice(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        tg_core::payment::InputInvoice::Name(name),
+        Rc::new(move |open| {
+            if let Some(inner) = modal.upgrade() {
+                inner.dialog_open.set(open);
+            }
+        }),
+        Rc::new(move || {
+            if let Some(inner) = focus_back.upgrade() {
+                focus::focus_list(&inner.list);
+            }
+        }),
+        None,
+    );
+}
+
+/// The bot a link names by username, read as a user only when it is one.
+async fn bot_by_username(inner: &Rc<Inner>, username: &str) -> Option<tg_core::types::UserId> {
+    match inner.session.search_public_chat(username).await {
+        Ok(chat) => match chat.kind {
+            ChatKind::Private { user_id }
+                if inner
+                    .session
+                    .store
+                    .user(user_id)
+                    .is_some_and(|user| user.kind == tg_core::types::UserKind::Bot) =>
+            {
+                Some(user_id)
+            }
+            _ => {
+                inner
+                    .announcer
+                    .announce(Class::Urgent, &t!("chat-view-link-not-a-bot"));
+                None
+            }
+        },
+        Err(error) => {
+            inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-link-failed", error = error.to_string()),
+            );
+            None
+        }
+    }
+}
+
+/// A bot's named mini app. When the app asks to message the user, the
+/// question comes first, with Don't allow the default.
+fn open_named_web_app(
+    inner: &Rc<Inner>,
+    bot_username: String,
+    short_name: String,
+    start_parameter: String,
+) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        let found = match inner.session.find_web_app(bot, &short_name).await {
+            Ok(found) => found,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("web-app-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        let mut allow_write_access = false;
+        if found.request_write_access {
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("web-app-write-heading")),
+                Some(&t!("web-app-write-body", bot = bot_username.as_str())),
+            );
+            dialog.add_response("deny", &t!("web-app-deny"));
+            dialog.add_response("allow", &t!("web-app-allow"));
+            dialog.set_default_response(Some("deny"));
+            dialog.set_close_response("deny");
+            inner.dialog_open.set(true);
+            allow_write_access = dialog.choose_future(Some(&view_window(&inner))).await == "allow";
+            inner.dialog_open.set(false);
+        }
+        let dark = adw::StyleManager::default().is_dark();
+        match inner
+            .session
+            .web_app_link_url(
+                inner.chat_id.get(),
+                bot,
+                &short_name,
+                &start_parameter,
+                allow_write_access,
+                dark,
+            )
+            .await
+        {
+            Ok(page) => crate::web_app::open(
+                mini_app_host(&inner),
+                bot,
+                crate::web_app::MiniAppSource::Page(page),
+            ),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("web-app-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_main_web_app(inner: &Rc<Inner>, bot_username: String, start_parameter: String) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        let dark = adw::StyleManager::default().is_dark();
+        match inner
+            .session
+            .main_web_app(inner.chat_id.get(), bot, &start_parameter, dark)
+            .await
+        {
+            Ok(page) => crate::web_app::open(
+                mini_app_host(&inner),
+                bot,
+                crate::web_app::MiniAppSource::Page(page),
+            ),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("web-app-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Opens a bot's chat and starts it with the link's parameter — the way a
+/// Premium subscription or a shop link reaches the bot that sends the
+/// invoice.
+fn start_bot(inner: &Rc<Inner>, bot_username: String, start_parameter: String) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        let chat_id = match inner.session.private_chat_id(bot).await {
+            Ok(chat_id) => chat_id,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-link-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        open_chat(&inner, chat_id);
+        if start_parameter.is_empty() {
+            return;
+        }
+        match inner
+            .session
+            .send_bot_start(bot, chat_id, &start_parameter)
+            .await
+        {
+            Ok(()) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-bot-started")),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-could-not-send", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_premium(inner: &Rc<Inner>) {
+    let links = Rc::downgrade(inner);
+    crate::premium::present(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        Rc::new(move |url| {
+            if let Some(inner) = links.upgrade() {
+                open_url(&inner, &url);
+            }
+        }),
+    );
+}
+
+/// Reads an article in Lingram's web window, rendered from its Instant
+/// View; an article without one opens `fallback_url` (or itself) in the
+/// browser instead.
+fn open_instant_view(inner: &Rc<Inner>, url: String, fallback_url: String) {
+    let links = Rc::downgrade(inner);
+    crate::instant_view::open(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        url,
+        fallback_url,
+        Rc::new(move |url| {
+            if let Some(inner) = links.upgrade() {
+                open_url(&inner, &url);
+            }
+        }),
+    );
 }
 
 fn open_public_chat(inner: &Rc<Inner>, username: &str, open_profile: bool, draft_text: &str) {
@@ -7583,6 +7899,7 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                             &properties,
                         ),
                         contact: contact_card(&inner, &message),
+                        has_web_link: first_web_link(&message).is_some(),
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
@@ -7686,6 +8003,11 @@ fn run_message_action(
             );
         }
         "open-poll" => open_poll(inner, message),
+        "instant-view" => {
+            if let Some(url) = first_web_link(message) {
+                open_instant_view(inner, url, String::new());
+            }
+        }
         "save-media" => save_flow(inner, message.clone()),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),

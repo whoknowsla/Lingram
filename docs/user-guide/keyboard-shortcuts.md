@@ -2,7 +2,7 @@
 
 This page lists every key Lingram responds to. It has two parts:
 
-- [Changeable shortcuts](#changeable-shortcuts): the 25 shortcuts you can
+- [Changeable shortcuts](#changeable-shortcuts): the 26 shortcuts you can
   give other keys in Settings. The tables show their default keys.
 - [Keys that cannot be changed](#keys-that-cannot-be-changed): the keys that
   belong to lists, text boxes, menus, dialogs, players and call windows.
@@ -361,6 +361,18 @@ conversation, a chat list or Settings.
 | `Escape` | Group or channel editing | Go back one page; on the first page, close the window. |
 | `Alt+Left` | Report | Go back to the previous question. |
 | `Escape` | Sign-in screen of an account being added | Cancel adding the account. |
+
+### Web page windows
+
+These keys work in the windows that show payment forms, bank checks, mini
+apps and articles; see [Web pages in Lingram](messages.md#web-pages-in-lingram).
+
+| Key | Action |
+| --- | --- |
+| `Escape` | Go back in a mini app that has a back button; otherwise close the window. |
+| `Ctrl+W` | Close the window. |
+| `F5` | Reload the page. |
+| `Alt+Left` | Go back. |
 
 ### Call window
 

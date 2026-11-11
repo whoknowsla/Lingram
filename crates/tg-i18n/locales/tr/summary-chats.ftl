@@ -111,6 +111,7 @@ chats-button-opens-host = { $text }, { $host } sitesini açar
 chats-button-copies = { $text }, metni kopyalar
 chats-button-opens-chat = { $text }, bir sohbet açar
 chats-button-checkout = { $text }, güvenli ödeme sayfasını açar
+chats-button-mini-app = { $text }, mini uygulama açar
 chats-button-unsupported = { $text }, henüz desteklenmiyor
 chats-bot-items-region = Odaktaki mesajın düğmeleri ve bağlantıları
 chats-bot-items-region-description = Yukarı ok ve Aşağı ok aralarında gezinir, Enter etkinleştirir. Shift Tab mesaja döner.

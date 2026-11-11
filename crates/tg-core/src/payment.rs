@@ -18,6 +18,35 @@ use zeroize::Zeroizing;
 use crate::types::{parse_int32, parse_int64};
 use tg_i18n::t;
 
+/// The invoice a checkout is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputInvoice {
+    /// An invoice message in a chat: what its Buy button pays.
+    Message { chat_id: i64, message_id: i64 },
+    /// An invoice by name, from a `t.me/$name` invoice link or from a mini
+    /// app (`web_app_open_invoice`).
+    Name(String),
+}
+
+impl InputInvoice {
+    pub fn to_json(&self) -> Value {
+        match self {
+            InputInvoice::Message {
+                chat_id,
+                message_id,
+            } => json!({
+                "@type": "inputInvoiceMessage",
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }),
+            InputInvoice::Name(name) => json!({
+                "@type": "inputInvoiceName",
+                "name": name,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductInfo {
     pub title: String,
@@ -1009,6 +1038,45 @@ fn i64_list(v: &Value) -> Vec<i64> {
 /// Formats Telegram's smallest-unit amount without depending on a process
 /// locale. The ISO code remains visible/spoken, so an unfamiliar symbol can
 /// never be mistaken for another currency.
+/// Reads an amount typed in the currency's ordinary units ("2.50", "2,5",
+/// "3") as its smallest units, the way `format_amount` writes it back.
+/// `None` for anything that is not a plain non-negative number with no more
+/// decimals than the currency has.
+pub fn parse_amount(text: &str, currency: &str) -> Option<i64> {
+    let decimals = currency_decimals(currency) as usize;
+    let text = text.trim().replace(',', ".");
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole.to_owned(), fraction.to_owned()),
+        None => (text.clone(), String::new()),
+    };
+    let digits = |part: &str| part.chars().all(|c| c.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty())
+        || !digits(&whole)
+        || !digits(&fraction)
+        || fraction.len() > decimals
+    {
+        return None;
+    }
+    let scale = 10_i64.checked_pow(decimals as u32)?;
+    let whole: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let fraction: i64 = if fraction.is_empty() {
+        0
+    } else {
+        format!("{fraction:0<decimals$}").parse().ok()?
+    };
+    whole.checked_mul(scale)?.checked_add(fraction)
+}
+
+/// The tip a checkout may add: what the user chose, refused when it is
+/// negative or above the invoice's maximum.
+pub fn valid_tip(tip: i64, invoice: &Invoice) -> bool {
+    tip == 0 || (tip > 0 && tip <= invoice.max_tip_amount)
+}
+
 pub fn format_amount(amount: i64, currency: &str) -> String {
     let decimals = currency_decimals(currency);
     // The ISO code is a protocol value, never wording, so upper-casing it is
@@ -1049,6 +1117,28 @@ fn currency_decimals(currency: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_amount_is_read_in_the_currencys_smallest_units() {
+        assert_eq!(parse_amount("2.50", "USD"), Some(250));
+        assert_eq!(parse_amount("2,5", "eur"), Some(250));
+        assert_eq!(parse_amount(" 3 ", "USD"), Some(300));
+        assert_eq!(parse_amount(".75", "USD"), Some(75));
+        assert_eq!(parse_amount("150", "JPY"), Some(150));
+        for bad in [
+            "",
+            ".",
+            "-1",
+            "1.234",
+            "1e3",
+            "abc",
+            "1.2.3",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_amount(bad, "USD"), None, "{bad}");
+        }
+        assert_eq!(parse_amount("1.5", "JPY"), None);
+    }
 
     fn stripe() -> PaymentProvider {
         PaymentProvider::Stripe {

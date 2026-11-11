@@ -231,6 +231,8 @@ chat-view-join-declined-group = Grup katılma isteğini reddetti
 chat-view-join-unsupported-channel = Kanala katılınamadı
 chat-view-join-unsupported-group = Gruba katılınamadı
 chat-view-link-not-opened = Açılmadı
+chat-view-link-not-a-bot = Bağlantı bot olmayan bir hesabı gösteriyor
+chat-view-bot-started = Bot başlatıldı
 chat-view-link-opened = Açıldı: { $host }
 chat-view-link-open-failed = Bağlantı açılamadı: { $error }
 

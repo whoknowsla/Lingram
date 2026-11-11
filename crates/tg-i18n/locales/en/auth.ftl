@@ -126,7 +126,7 @@ payment-stars-pay = { $count ->
 payment-test-invoice = This is a test invoice; no real charge will be made.
 # The button that goes on to pay; $amount is the price with its currency.
 payment-continue-amount = Continue, { $amount }
-payment-provider-web-form = This payment provider requires an embedded web form, which Lingram cannot yet complete securely
+payment-provider-web-form = This payment provider gives no form to pay with, so the invoice cannot be paid here
 payment-provider-unknown = This invoice uses an unknown payment provider
 payment-checking-card = Checking card details with the payment provider
 payment-provider-task-stopped = The payment provider task stopped unexpectedly
@@ -221,3 +221,42 @@ payment-verification-not-web = The payment provider asked to open something that
 # $error is the desktop's own reason.
 payment-verification-failed = Could not open payment verification: { $error }
 payment-verification-opened = Payment verification opened in your web browser
+
+## Paying in other ways: saved cards, the provider's own form, tips and the
+## bank's check, which open in Lingram's web window.
+
+payment-method-heading = How do you want to pay?
+payment-method-body = Choose a saved card, a new card, or another way the seller offers.
+payment-method-new-card = New card
+# $card is the saved card's title, such as "Visa *4242".
+payment-method-saved = Saved card { $card }
+payment-web-form-heading = Card details
+# $error says why no web page can be shown.
+payment-web-unavailable = The payment provider's card form could not be opened: { $error }
+payment-web-card = Card from the payment provider's form
+payment-save-card-heading = Save this card?
+payment-save-card-body = Telegram can keep { $card } for later payments. You will need your two-step verification password to use it.
+payment-save-card-no = Don't save
+payment-save-card-yes = Save card
+payment-password-heading = Two-step verification password
+payment-password-body = To pay with { $card }, enter your two-step verification password. Paying with saved cards is then allowed for half an hour.
+payment-password-field = Two-step verification password
+payment-password-empty = Enter your password
+payment-password-wrong = That password is not correct
+payment-password-failed = Paying with the saved card was refused: { $error }
+payment-tip-heading = Add a tip?
+# $maximum is the largest tip the seller accepts, with its currency.
+payment-tip-body = The seller accepts a tip of up to { $maximum }.
+payment-tip-none = No tip
+payment-tip-other = Other amount…
+payment-tip-other-heading = Tip amount
+# $currency is the invoice's currency code.
+payment-tip-amount = Tip in { $currency }
+payment-tip-not-a-number = Enter an amount, for example 2.50
+payment-tip-too-high = That is more than the seller accepts
+# Added to the review when a tip was chosen.
+payment-review-tip = This includes a tip of { $tip }.
+payment-verification-heading = Payment check
+payment-verification-in-app = Your bank asks you to confirm the payment. The check opens in a Lingram window.
+payment-verification-returned = The bank's check is finished. When the payment goes through, the seller's bot confirms it in the chat.
+payment-verification-closed = The bank's check was closed. If you completed it, the seller's bot confirms the payment in the chat.

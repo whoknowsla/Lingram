@@ -169,6 +169,8 @@ mod report;
 mod secret_chats;
 pub use secret_chats::SecretChatFailure;
 mod topics;
+mod web;
+pub use web::{FoundWebApp, WebAppPage};
 
 impl Session {
     /// Creates the TDLib client, spawns the reducer, and nudges TDLib so the
@@ -939,31 +941,24 @@ fn join_chat_by_invite_request(invite_link: &str) -> Value {
     })
 }
 
-fn invoice_message(chat_id: ChatId, message_id: MessageId) -> Value {
-    json!({
-        "@type": "inputInvoiceMessage",
-        "chat_id": chat_id,
-        "message_id": message_id,
-    })
-}
-
-fn payment_form_request(chat_id: ChatId, message_id: MessageId) -> Value {
+/// `theme` is a `themeParameters` object for a provider's web form to
+/// follow, or `None`.
+fn payment_form_request(invoice: &payment::InputInvoice, theme: Option<Value>) -> Value {
     json!({
         "@type": "getPaymentForm",
-        "input_invoice": invoice_message(chat_id, message_id),
-        "theme": null,
+        "input_invoice": invoice.to_json(),
+        "theme": theme,
     })
 }
 
 fn validate_order_info_request(
-    chat_id: ChatId,
-    message_id: MessageId,
+    invoice: &payment::InputInvoice,
     order_info: &payment::OrderInfo,
     allow_save: bool,
 ) -> Value {
     json!({
         "@type": "validateOrderInfo",
-        "input_invoice": invoice_message(chat_id, message_id),
+        "input_invoice": invoice.to_json(),
         "order_info": order_info.to_json(),
         "allow_save": allow_save,
     })
@@ -989,13 +984,12 @@ pub struct PaymentSubmission<'a> {
 }
 
 fn send_payment_form_request(
-    chat_id: ChatId,
-    message_id: MessageId,
+    invoice: &payment::InputInvoice,
     submission: &PaymentSubmission<'_>,
 ) -> Value {
     json!({
         "@type": "sendPaymentForm",
-        "input_invoice": invoice_message(chat_id, message_id),
+        "input_invoice": invoice.to_json(),
         "payment_form_id": submission.payment_form_id,
         "order_info_id": submission.order_info_id,
         "shipping_option_id": submission.shipping_option_id,
@@ -1395,8 +1389,12 @@ mod tests {
 
     #[test]
     fn invoice_requests_match_tdlib_and_submit_only_provider_credentials() {
+        let invoice = payment::InputInvoice::Message {
+            chat_id: 12,
+            message_id: 34,
+        };
         assert_eq!(
-            payment_form_request(12, 34),
+            payment_form_request(&invoice, None),
             json!({
                 "@type": "getPaymentForm",
                 "input_invoice": {
@@ -1412,8 +1410,7 @@ mod tests {
             allow_save: false,
         };
         let request = send_payment_form_request(
-            12,
-            34,
+            &invoice,
             &PaymentSubmission {
                 payment_form_id: 56,
                 order_info_id: "order",
@@ -1439,8 +1436,14 @@ mod tests {
             email_address: "ada@example.com".into(),
             ..payment::OrderInfo::default()
         };
-        let request = validate_order_info_request(12, 34, &order, true);
+        let request = validate_order_info_request(&invoice, &order, true);
         assert_eq!(request["@type"], "validateOrderInfo");
+        let named = payment::InputInvoice::Name("shop-item".into());
+        assert_eq!(
+            payment_form_request(&named, Some(json!({"@type": "themeParameters"})))
+                ["input_invoice"],
+            json!({"@type": "inputInvoiceName", "name": "shop-item"})
+        );
         assert_eq!(request["order_info"]["@type"], "orderInfo");
         assert_eq!(request["order_info"]["name"], "Ada");
         assert_eq!(request["allow_save"], true);

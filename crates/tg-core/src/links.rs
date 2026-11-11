@@ -56,6 +56,33 @@ pub enum TelegramLink {
     Message {
         url: String,
     },
+    /// An invoice by name, paid through the ordinary checkout.
+    Invoice {
+        name: String,
+    },
+    /// A bot's named mini app (`t.me/bot/app`).
+    WebApp {
+        bot_username: String,
+        short_name: String,
+        start_parameter: String,
+    },
+    /// A bot's main mini app (`t.me/bot?startapp`).
+    MainWebApp {
+        bot_username: String,
+        start_parameter: String,
+    },
+    /// A bot's chat, started with a parameter (`t.me/bot?start=…`).
+    BotStart {
+        bot_username: String,
+        start_parameter: String,
+    },
+    /// The Telegram Premium page.
+    PremiumFeatures,
+    /// An article's Instant View; `fallback_url` is opened if it has none.
+    InstantView {
+        url: String,
+        fallback_url: String,
+    },
     Unsupported {
         kind: String,
     },
@@ -99,11 +126,64 @@ impl TelegramLink {
                     TelegramLink::Message { url }
                 }
             }
+            "internalLinkTypeInvoice" => match text(v, "invoice_name") {
+                name if !name.is_empty() => TelegramLink::Invoice { name },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypeWebApp" => {
+                let bot_username = text(v, "bot_username");
+                let short_name = text(v, "web_app_short_name");
+                if bot_username.is_empty() || short_name.is_empty() {
+                    TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    }
+                } else {
+                    TelegramLink::WebApp {
+                        bot_username,
+                        short_name,
+                        start_parameter: text(v, "start_parameter"),
+                    }
+                }
+            }
+            "internalLinkTypeMainWebApp" => match text(v, "bot_username") {
+                bot_username if !bot_username.is_empty() => TelegramLink::MainWebApp {
+                    bot_username,
+                    start_parameter: text(v, "start_parameter"),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypeBotStart" => match text(v, "bot_username") {
+                bot_username if !bot_username.is_empty() => TelegramLink::BotStart {
+                    bot_username,
+                    start_parameter: text(v, "start_parameter"),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypePremiumFeaturesPage" => TelegramLink::PremiumFeatures,
+            "internalLinkTypeInstantView" => match text(v, "url") {
+                url if !url.is_empty() => TelegramLink::InstantView {
+                    url,
+                    fallback_url: text(v, "fallback_url"),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
             _ => TelegramLink::Unsupported {
                 kind: kind.to_owned(),
             },
         }
     }
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or("").to_owned()
 }
 
 /// Destination returned by `getMessageLinkInfo`. A topic-only link can have

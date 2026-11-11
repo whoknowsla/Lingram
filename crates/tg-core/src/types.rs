@@ -2930,9 +2930,14 @@ pub struct Message {
 /// the surface can say *what* it cannot do rather than failing silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ButtonAction {
-    /// Opens a web address. `inlineKeyboardButtonTypeWebApp` lands here too:
-    /// a mini app is a URL, and a browser is a better answer than nothing.
+    /// Opens a web address.
     Url(String),
+    /// Opens a bot's mini app from an inline button (`openWebApp`).
+    WebApp(String),
+    /// Opens a bot's mini app from a reply keyboard button
+    /// (`getWebAppUrl`); its answer is sent as the button's message, which
+    /// TDLib matches by the button's exact text.
+    KeyboardWebApp { url: String, button_text: String },
     /// Answers the bot with an opaque payload (`getCallbackQueryAnswer`).
     /// `data` stays base64 exactly as TDLib gave it.
     Callback(String),
@@ -3047,10 +3052,14 @@ fn parse_inline_button(v: &Value) -> Option<MenuButton> {
     let text = button_text(v)?;
     let kind = v["type"]["@type"].as_str().unwrap_or("");
     let action = match kind {
-        "inlineKeyboardButtonTypeUrl"
-        | "inlineKeyboardButtonTypeLoginUrl"
-        | "inlineKeyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
-            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+        "inlineKeyboardButtonTypeUrl" | "inlineKeyboardButtonTypeLoginUrl" => {
+            match v["type"]["url"].as_str() {
+                Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+                _ => ButtonAction::Unsupported(kind.to_owned()),
+            }
+        }
+        "inlineKeyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
+            Some(url) if !url.is_empty() => ButtonAction::WebApp(url.to_owned()),
             _ => ButtonAction::Unsupported(kind.to_owned()),
         },
         // `data` is a `bytes` field, which the JSON interface base64-encodes
@@ -3093,7 +3102,12 @@ fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
                 .map_or_else(|| text.clone(), str::to_owned),
         ),
         "keyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
-            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+            Some(url) if !url.is_empty() => ButtonAction::KeyboardWebApp {
+                url: url.to_owned(),
+                button_text: v["text"]
+                    .as_str()
+                    .map_or_else(|| text.clone(), str::to_owned),
+            },
             _ => ButtonAction::Unsupported(kind.to_owned()),
         },
         other => ButtonAction::Unsupported(other.to_owned()),

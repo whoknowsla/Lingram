@@ -69,11 +69,28 @@ The menu holds, in this order:
   Lingram says **Opening Saved Messages**.
 - **New Group** and **New Channel**: open the window for creating a group or
   a channel (see [Creating a group or channel](chats.md#creating-a-group-or-channel)).
+- **Telegram Premium**: open the Telegram Premium window (see
+  [Telegram Premium](#telegram-premium)).
 - **Accounts**: a section with one entry for each signed-in account. The
   entries are radio items, so your screen reader says which account is the
   current one.
 - **Add Account**: sign in to another account. It is present only while
   fewer than ten accounts are signed in.
+
+### Telegram Premium
+
+The **Telegram Premium** window says whether your account has Premium, then
+lists what Premium includes and the limits it raises, one sentence per row:
+for example "Voice-to-text conversion. Read the transcript of any incoming
+voice message." and "Pinned chats: 5, with Premium 10". Move through the
+lists with `Up` and `Down`.
+
+Without Premium, a button for each way to subscribe follows, naming its
+length, price and any saving, such as "Subscribe for 12 months, 47.99 USD, 20
+percent off". Pressing one closes the window and follows Telegram's payment
+link, which leads to the ordinary checkout or to the bot that sells it; see
+[Paying a bot's invoice](messages.md#paying-a-bots-invoice). `Escape` or
+**Close** closes the window.
 
 ## Searching for chats
 

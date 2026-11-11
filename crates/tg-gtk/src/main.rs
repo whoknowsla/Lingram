@@ -28,6 +28,7 @@ mod ffi;
 mod focus;
 mod forward;
 mod group_calls;
+mod instant_view;
 mod keymap;
 mod media;
 mod member_edit;
@@ -39,6 +40,7 @@ mod notifications;
 mod payment;
 mod poll;
 mod prefs;
+mod premium;
 #[cfg(test)]
 mod process_globals;
 mod report;
@@ -51,6 +53,10 @@ mod style;
 mod timers;
 mod topics;
 mod voice;
+mod web_app;
+mod web_links;
+mod web_window;
+mod webkit;
 mod widgets;
 
 use std::rc::Rc;

@@ -5,8 +5,10 @@
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
 mod contacts;
+mod premium;
 mod shortcuts;
 pub use contacts::*;
+pub use premium::*;
 pub use shortcuts::*;
 
 use tg_core::accounts::AccountRecord;
@@ -2188,6 +2190,9 @@ pub fn menu_button_label(button: &MenuButton) -> String {
         ButtonAction::Copy(_) => t!("chats-button-copies", text = text),
         ButtonAction::User(_) => t!("chats-button-opens-chat", text = text),
         ButtonAction::Buy => t!("chats-button-checkout", text = text),
+        ButtonAction::WebApp(_) | ButtonAction::KeyboardWebApp { .. } => {
+            t!("chats-button-mini-app", text = text)
+        }
         ButtonAction::Unsupported(_) => t!("chats-button-unsupported", text = text),
         // A callback or a text button simply does what it says.
         ButtonAction::Callback(_) | ButtonAction::SendText(_) => text,

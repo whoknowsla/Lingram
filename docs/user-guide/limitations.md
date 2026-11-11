@@ -48,17 +48,23 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 - Inline bots (typing a bot's @username followed by a query) are not
   supported.
-- A mini app opens its address in your web browser instead of inside
-  Lingram.
+- Mini apps cannot use your location, the clipboard, sensors, biometrics,
+  full screen or storage on this computer, and cannot send prepared
+  messages, set an emoji status or open a chat chooser. Bots' attachment
+  and side menus are not shown.
+- Opening a mini app is confirmed once per bot in each session of Lingram,
+  not remembered between sessions.
+- Pictures and videos in an Instant View article are named, not shown or
+  played.
+- Web pages need WebKitGTK 6.0; see [Installing Lingram](installation.md).
 - A bot's menu button is not shown, and keyboard buttons that ask for your
   contact, location or a poll, or that switch to an inline query, are not
   supported. Pressing an unsupported button says "This button is not
   supported yet".
 - Chats that need a bot's approval to join cannot be joined; Lingram says so.
-- Payment providers that need an embedded web form are not supported;
-  Lingram says "This payment provider requires an embedded web form, which
-  Lingram cannot yet complete securely". Telegram Stars and card payments
-  through the providers Lingram supports work.
+- Telegram Premium can be bought only through the payment link Telegram
+  offers; gifting Premium and gift codes are not supported.
+- Receipts of past payments cannot be viewed.
 
 ## Chats, contacts and accounts
 

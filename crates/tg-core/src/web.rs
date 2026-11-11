@@ -1,0 +1,591 @@
+//! What Lingram's embedded web engine may show, and how a page may talk to
+//! it.
+//!
+//! The engine (WebKitGTK, loaded at run time by `tg-gtk`) shows four kinds of
+//! page, each with its own rules ([`WebPurpose`]): a payment provider's card
+//! form, a bank's 3-D Secure check after a payment, a bot's mini app, and an
+//! Instant View article rendered from TDLib's page blocks. Everything here is
+//! pure: which addresses a page may navigate to ([`decide_navigation`]), what
+//! the engine is allowed to run ([`Hardening`]), the messages a page sends
+//! through the bridge ([`parse_bridge`]) and the script that answers it
+//! ([`receive_event_script`]).
+//!
+//! The bridge is the one way a page reaches Lingram. A page script calls
+//! `window.TelegramWebviewProxy.postEvent(name, data)`, which [`PAGE_SHIM`]
+//! defines in the top frame only. The shim does not hold the message handler:
+//! it leaves the message on the top document and fires an event, and a relay
+//! running in a script world of Lingram's own ([`BRIDGE_WORLD`], also top
+//! frame only) picks it up and posts it to the handler, which exists in that
+//! world alone. A frame from another origin — an advertisement inside a
+//! payment page, say — can neither call the handler nor touch the top
+//! document, so it cannot speak for the page.
+
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+/// What a web window is showing; it decides every rule below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebPurpose {
+    /// A payment provider's own card form (`paymentProviderOther` or one of
+    /// the form's additional payment options). It answers with
+    /// `payment_form_submit`.
+    PaymentForm,
+    /// A bank's check after a card payment (`paymentResult.verification_url`).
+    PaymentVerification,
+    /// A bot's mini app, with the Telegram bridge.
+    MiniApp,
+    /// An Instant View article Lingram rendered itself: no script at all.
+    InstantView,
+}
+
+/// What the engine may run for a purpose. Everything not named here is off
+/// for every purpose: developer tools, file access from file pages, pages
+/// opening windows by themselves, clipboard access from script, WebRTC,
+/// camera and microphone, notifications, full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hardening {
+    pub javascript: bool,
+    pub webgl: bool,
+    /// Audio and video elements.
+    pub media: bool,
+    /// `localStorage` and IndexedDB, kept only for the window's lifetime:
+    /// every window has an ephemeral network session of its own.
+    pub local_storage: bool,
+    /// The Telegram bridge is installed.
+    pub bridge: bool,
+}
+
+impl WebPurpose {
+    pub fn hardening(self) -> Hardening {
+        match self {
+            WebPurpose::PaymentForm => Hardening {
+                javascript: true,
+                webgl: false,
+                media: false,
+                local_storage: true,
+                bridge: true,
+            },
+            WebPurpose::PaymentVerification => Hardening {
+                javascript: true,
+                webgl: false,
+                media: false,
+                local_storage: true,
+                bridge: false,
+            },
+            // Games are mini apps too, and draw with WebGL and sound.
+            WebPurpose::MiniApp => Hardening {
+                javascript: true,
+                webgl: true,
+                media: true,
+                local_storage: true,
+                bridge: true,
+            },
+            WebPurpose::InstantView => Hardening {
+                javascript: false,
+                webgl: false,
+                media: true,
+                local_storage: false,
+                bridge: false,
+            },
+        }
+    }
+
+    /// The Content-Security-Policy every document of the window starts with,
+    /// on top of the page's own. Instant View pages are Lingram's HTML, so
+    /// theirs forbids every script and every request but images and media.
+    pub fn content_security_policy(self) -> Option<&'static str> {
+        match self {
+            WebPurpose::InstantView => Some(
+                "default-src 'none'; img-src https: data:; media-src https:; \
+                 style-src 'unsafe-inline'; frame-src 'none'; form-action 'none'; \
+                 base-uri 'none'",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// What to do with an address a page is about to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Navigation {
+    /// Load it in the window.
+    Allow,
+    /// Load nothing. A page that is not served over HTTPS, a `file:` or
+    /// `data:` address, an unknown scheme.
+    Refuse,
+    /// A Telegram link (`tg:`, `t.me`): Lingram resolves it itself, and the
+    /// window does not load it.
+    Telegram(String),
+    /// An ordinary web address that does not belong in this window: Lingram
+    /// offers it to the browser under its usual link rules.
+    Outside(String),
+}
+
+/// Decides one navigation of a window showing `purpose`.
+///
+/// * Only HTTPS loads, plus the empty documents a page makes for itself
+///   (`about:blank`, `about:srcdoc`) and its own `blob:` objects. Plain HTTP
+///   is refused: a card form or a bot's page must not be readable or
+///   rewritable on the way.
+/// * A Telegram link is never loaded: in a mini app it is handed to Lingram
+///   when the user asked for it (a click), and refused when the page tried
+///   it by itself; in a payment page it means the provider is done and
+///   returning to Telegram.
+/// * An Instant View article is Lingram's own document: following a link
+///   from it leaves the window, through Lingram's link rules.
+pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> Navigation {
+    // The empty documents a page makes for itself, and moves inside
+    // Lingram's own article (`#section`).
+    if matches!(uri, "about:blank" | "about:srcdoc") || uri.starts_with("about:blank#") {
+        return Navigation::Allow;
+    }
+    let Ok(url) = reqwest::Url::parse(uri) else {
+        return Navigation::Refuse;
+    };
+    if is_telegram_link(&url) {
+        return match purpose {
+            WebPurpose::MiniApp if !user_gesture => Navigation::Refuse,
+            _ => Navigation::Telegram(uri.to_owned()),
+        };
+    }
+    match (purpose, url.scheme()) {
+        (WebPurpose::InstantView, "https" | "http" | "mailto" | "tel") => {
+            Navigation::Outside(uri.to_owned())
+        }
+        (WebPurpose::InstantView, _) => Navigation::Refuse,
+        (_, "https") if url.host_str().is_some() => Navigation::Allow,
+        (_, "blob") => Navigation::Allow,
+        _ => Navigation::Refuse,
+    }
+}
+
+/// A `tg:` address, or one on Telegram's own link domains, including a
+/// username's `name.t.me`.
+pub fn is_telegram_link(url: &reqwest::Url) -> bool {
+    if url.scheme() == "tg" {
+        return true;
+    }
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["t.me", "telegram.me", "telegram.dog"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// The host a page is served from, said and shown as the window's identity:
+/// the one part of an address a page cannot choose for itself.
+pub fn host_of(uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    url.host_str()
+        .map(|host| host.trim_end_matches('.').to_owned())
+}
+
+/// Whether two addresses share scheme, host and port.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin() && a.origin().is_tuple(),
+        _ => false,
+    }
+}
+
+/// The name the relay posts to; registered for [`BRIDGE_WORLD`] only.
+pub const BRIDGE_HANDLER: &str = "lingram";
+
+/// The script world the relay runs in. Page scripts never run in it.
+pub const BRIDGE_WORLD: &str = "lingram-bridge";
+
+/// The largest bridge message read. A mini app's messages are small JSON
+/// objects; anything bigger is dropped rather than parsed.
+pub const MAX_BRIDGE_MESSAGE: usize = 256 * 1024;
+
+/// Defines `window.TelegramWebviewProxy` in the page's own world, top frame
+/// only, before any page script runs. It cannot be replaced afterwards.
+///
+/// The message is the JSON array `[name, data]`, with `data` the string the
+/// Telegram script library already stringified; anything else is
+/// stringified here.
+pub const PAGE_SHIM: &str = r#"(function () {
+  if (window.top !== window || window.TelegramWebviewProxy) { return; }
+  var root = document.documentElement;
+  function postEvent(eventType, eventData) {
+    var data = typeof eventData === "string" ? eventData
+      : JSON.stringify(eventData === undefined ? null : eventData);
+    var message = JSON.stringify([String(eventType), data]);
+    (document.documentElement || root).setAttribute("data-lingram-bridge", message);
+    document.dispatchEvent(new Event("lingram-bridge"));
+  }
+  Object.defineProperty(window, "TelegramWebviewProxy", {
+    value: Object.freeze({ postEvent: postEvent }),
+    writable: false,
+    configurable: false
+  });
+})();"#;
+
+/// Runs in [`BRIDGE_WORLD`], top frame only: takes each message the shim
+/// left and posts it to Lingram. The DOM is shared between worlds; script
+/// objects are not, which is what keeps the handler out of the page's reach.
+pub const WORLD_RELAY: &str = r#"document.addEventListener("lingram-bridge", function () {
+  var root = document.documentElement;
+  if (!root) { return; }
+  var message = root.getAttribute("data-lingram-bridge");
+  root.removeAttribute("data-lingram-bridge");
+  if (typeof message === "string" && message.length <= 262144) {
+    window.webkit.messageHandlers.lingram.postMessage(message);
+  }
+}, true);"#;
+
+/// One message from a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeMessage {
+    pub name: String,
+    /// The event's data as an object, or `Null` when it had none or what it
+    /// had was not JSON.
+    pub data: Value,
+}
+
+/// Reads a relay message: `[name, data]`, `data` being a JSON string (or
+/// empty). `None` for anything else, or anything over the size limit.
+pub fn parse_bridge(raw: &str) -> Option<BridgeMessage> {
+    if raw.len() > MAX_BRIDGE_MESSAGE {
+        return None;
+    }
+    let array: Value = serde_json::from_str(raw).ok()?;
+    let parts = array.as_array()?;
+    if parts.len() != 2 {
+        return None;
+    }
+    let name = parts[0].as_str()?.trim();
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let data = match &parts[1] {
+        Value::String(text) if !text.is_empty() => {
+            serde_json::from_str(text).unwrap_or(Value::Null)
+        }
+        Value::Object(_) => parts[1].clone(),
+        _ => Value::Null,
+    };
+    Some(BridgeMessage {
+        name: name.to_owned(),
+        data,
+    })
+}
+
+/// The script that delivers an event to a page, through the receiver the
+/// Telegram script library defines. Both arguments are JSON literals, so no
+/// text from anywhere becomes script. U+2028 and U+2029, which JSON allows
+/// in strings, are escaped as well.
+pub fn receive_event_script(name: &str, payload: &Value) -> String {
+    let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
+    let payload = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
+    let escape = |text: String| {
+        text.replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+    };
+    format!(
+        "(function(){{var w=window.Telegram&&window.Telegram.WebView;\
+         if(w&&typeof w.receiveEvent==='function'){{w.receiveEvent({},{});}}}})();",
+        escape(name),
+        escape(payload)
+    )
+}
+
+/// What a provider's card form hands back: the token TDLib forwards to the
+/// provider (`inputCredentialsNew.data`) and the card's title, for example
+/// "Visa *1234". Not the card number: the provider's page tokenizes it.
+pub struct WebFormCredentials {
+    pub data: Zeroizing<String>,
+    pub title: String,
+}
+
+impl std::fmt::Debug for WebFormCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebFormCredentials")
+            .field("data", &"<redacted>")
+            .field("title", &self.title)
+            .finish()
+    }
+}
+
+/// Reads `payment_form_submit`: `credentials` is any JSON value, sent on as
+/// its JSON text; `title` a short label. `None` for any other message, or a
+/// submit without credentials.
+pub fn payment_form_submit(message: &BridgeMessage) -> Option<WebFormCredentials> {
+    if message.name != "payment_form_submit" {
+        return None;
+    }
+    let credentials = message.data.get("credentials")?;
+    if credentials.is_null() {
+        return None;
+    }
+    let data = Zeroizing::new(serde_json::to_string(credentials).ok()?);
+    let title = message
+        .data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|title| {
+            crate::text::sanitize_spoken(title)
+                .chars()
+                .take(64)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(WebFormCredentials { data, title })
+}
+
+/// The colours a page is themed with, light or dark, as `0xRRGGBB`.
+struct Palette {
+    background: u32,
+    secondary_background: u32,
+    text: u32,
+    hint: u32,
+    link: u32,
+    button: u32,
+    button_text: u32,
+    destructive: u32,
+    separator: u32,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            background: 0x1e1e1e,
+            secondary_background: 0x2a2a2a,
+            text: 0xffffff,
+            hint: 0xb0b0b0,
+            link: 0x78aeed,
+            button: 0x3584e4,
+            button_text: 0xffffff,
+            destructive: 0xff7b63,
+            separator: 0x3a3a3a,
+        }
+    } else {
+        Palette {
+            background: 0xffffff,
+            secondary_background: 0xf2f2f2,
+            text: 0x1e1e1e,
+            hint: 0x5e5e5e,
+            link: 0x1a5fb4,
+            button: 0x1c71d8,
+            button_text: 0xffffff,
+            destructive: 0xc01c28,
+            separator: 0xd4d4d4,
+        }
+    }
+}
+
+/// TDLib's `themeParameters`, which `openWebApp`, `getWebAppUrl` and
+/// `getPaymentForm` pass on to the page.
+pub fn theme_parameters(dark: bool) -> Value {
+    let p = palette(dark);
+    json!({
+        "@type": "themeParameters",
+        "background_color": p.background,
+        "secondary_background_color": p.secondary_background,
+        "header_background_color": p.background,
+        "bottom_bar_background_color": p.background,
+        "section_background_color": p.background,
+        "section_separator_color": p.separator,
+        "text_color": p.text,
+        "accent_text_color": p.link,
+        "section_header_text_color": p.text,
+        "subtitle_text_color": p.hint,
+        "destructive_text_color": p.destructive,
+        "hint_color": p.hint,
+        "link_color": p.link,
+        "button_color": p.button,
+        "button_text_color": p.button_text,
+    })
+}
+
+/// The same colours as the page's script library reads them, for the
+/// `theme_changed` event: `#rrggbb` strings under the library's keys.
+pub fn theme_changed_payload(dark: bool) -> Value {
+    let p = palette(dark);
+    let hex = |colour: u32| format!("#{colour:06x}");
+    json!({
+        "theme_params": {
+            "bg_color": hex(p.background),
+            "secondary_bg_color": hex(p.secondary_background),
+            "header_bg_color": hex(p.background),
+            "bottom_bar_bg_color": hex(p.background),
+            "section_bg_color": hex(p.background),
+            "section_separator_color": hex(p.separator),
+            "text_color": hex(p.text),
+            "accent_text_color": hex(p.link),
+            "section_header_text_color": hex(p.text),
+            "subtitle_text_color": hex(p.hint),
+            "destructive_text_color": hex(p.destructive),
+            "hint_color": hex(p.hint),
+            "link_color": hex(p.link),
+            "button_color": hex(p.button),
+            "button_text_color": hex(p.button_text),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_loads_and_telegram_links_never_do() {
+        let p = WebPurpose::PaymentForm;
+        assert_eq!(
+            decide_navigation(p, "https://pay.example.com/form", false),
+            Navigation::Allow
+        );
+        assert_eq!(
+            decide_navigation(p, "about:blank", false),
+            Navigation::Allow
+        );
+        for refused in [
+            "http://pay.example.com/form",
+            "file:///etc/passwd",
+            "data:text/html,<script>1</script>",
+            "javascript:alert(1)",
+            "ftp://example.com/",
+            "intent://x#Intent;end",
+            "not a url",
+        ] {
+            assert_eq!(
+                decide_navigation(p, refused, true),
+                Navigation::Refuse,
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            decide_navigation(p, "https://t.me/somebot?start=paid", false),
+            Navigation::Telegram("https://t.me/somebot?start=paid".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_mini_app_hands_over_telegram_links_only_when_the_user_asked() {
+        let p = WebPurpose::MiniApp;
+        assert_eq!(
+            decide_navigation(p, "tg://resolve?domain=x", true),
+            Navigation::Telegram("tg://resolve?domain=x".to_owned())
+        );
+        assert_eq!(
+            decide_navigation(p, "tg://resolve?domain=x", false),
+            Navigation::Refuse
+        );
+        assert_eq!(
+            decide_navigation(p, "https://name.t.me/", false),
+            Navigation::Refuse
+        );
+        // A look-alike is just a web page.
+        assert_eq!(
+            decide_navigation(p, "https://t.me.example.com/", false),
+            Navigation::Allow
+        );
+    }
+
+    #[test]
+    fn an_instant_view_article_sends_every_link_out() {
+        let p = WebPurpose::InstantView;
+        assert_eq!(
+            decide_navigation(p, "https://example.com/next", true),
+            Navigation::Outside("https://example.com/next".to_owned())
+        );
+        assert_eq!(
+            decide_navigation(p, "file:///tmp/x", true),
+            Navigation::Refuse
+        );
+        assert!(!p.hardening().javascript);
+        assert!(p
+            .content_security_policy()
+            .unwrap()
+            .contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn origins_compare_scheme_host_and_port() {
+        assert!(same_origin("https://a.example/x", "https://a.example/y?z"));
+        assert!(!same_origin("https://a.example/", "https://b.example/"));
+        assert!(!same_origin("https://a.example/", "http://a.example/"));
+        assert!(!same_origin(
+            "https://a.example/",
+            "https://a.example:8443/"
+        ));
+        assert!(!same_origin("about:blank", "about:blank"));
+        assert_eq!(
+            host_of("https://Pay.Example.com./x").as_deref(),
+            Some("pay.example.com")
+        );
+    }
+
+    #[test]
+    fn bridge_messages_are_read_strictly() {
+        let message = parse_bridge(r#"["web_app_setup_main_button","{\"is_visible\":true}"]"#)
+            .expect("a well-formed message");
+        assert_eq!(message.name, "web_app_setup_main_button");
+        assert_eq!(message.data["is_visible"], true);
+        assert_eq!(
+            parse_bridge(r#"["web_app_ready",""]"#).unwrap().data,
+            Value::Null
+        );
+        assert_eq!(
+            parse_bridge(r#"["web_app_ready","not json"]"#)
+                .unwrap()
+                .data,
+            Value::Null
+        );
+        for bad in [
+            "",
+            "{}",
+            r#"["only one"]"#,
+            r#"[1,""]"#,
+            r#"["",""]"#,
+            r#"["has space",""]"#,
+            r#"["a","b","c"]"#,
+        ] {
+            assert!(parse_bridge(bad).is_none(), "{bad}");
+        }
+        let huge = format!(r#"["x","{}"]"#, "a".repeat(MAX_BRIDGE_MESSAGE));
+        assert!(parse_bridge(&huge).is_none());
+    }
+
+    #[test]
+    fn an_event_script_carries_its_text_only_as_json() {
+        let script = receive_event_script(
+            "popup_closed",
+            &json!({"button_id": "x');alert(1);//\u{2028}"}),
+        );
+        assert!(script
+            .contains(r#"receiveEvent("popup_closed",{"button_id":"x');alert(1);//\u2028"})"#));
+        assert!(!script.contains('\u{2028}'));
+    }
+
+    #[test]
+    fn a_web_form_submit_yields_redacted_credentials_and_a_clean_title() {
+        let message = parse_bridge(
+            r#"["payment_form_submit","{\"credentials\":{\"token\":\"tok_1\"},\"title\":\"Visa *4242\u202e\"}"]"#,
+        )
+        .unwrap();
+        let submitted = payment_form_submit(&message).expect("credentials");
+        assert_eq!(submitted.data.as_str(), r#"{"token":"tok_1"}"#);
+        assert_eq!(submitted.title, "Visa *4242");
+        assert!(!format!("{submitted:?}").contains("tok_1"));
+        let none = parse_bridge(r#"["payment_form_submit","{\"title\":\"x\"}"]"#).unwrap();
+        assert!(payment_form_submit(&none).is_none());
+        let other = parse_bridge(r#"["web_app_close",""]"#).unwrap();
+        assert!(payment_form_submit(&other).is_none());
+    }
+
+    #[test]
+    fn theme_parameters_are_tdlib_objects_and_the_page_gets_hex_colours() {
+        let light = theme_parameters(false);
+        assert_eq!(light["@type"], "themeParameters");
+        assert_eq!(light["background_color"], 0xffffff);
+        let dark = theme_changed_payload(true);
+        assert_eq!(dark["theme_params"]["bg_color"], "#1e1e1e");
+    }
+}

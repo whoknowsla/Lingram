@@ -158,6 +158,7 @@ chats-button-opens-host = { $text }, opens { $host }
 chats-button-copies = { $text }, copies text
 chats-button-opens-chat = { $text }, opens a chat
 chats-button-checkout = { $text }, opens secure checkout
+chats-button-mini-app = { $text }, opens a mini app
 chats-button-unsupported = { $text }, not supported yet
 chats-bot-items-region = Buttons and links in focused message
 chats-bot-items-region-description = Up and Down move between them, Enter activates. Shift Tab returns to the message.

@@ -10,6 +10,7 @@ app-menu-archived-chats = Archived Chats
 app-menu-saved-messages = Saved Messages
 app-menu-new-group = New Group
 app-menu-new-channel = New Channel
+app-menu-premium = Telegram Premium
 # The heading over the list of signed-in accounts.
 app-menu-accounts = Accounts
 app-menu-add-account = Add Account

@@ -368,7 +368,8 @@ When the focused message has bot buttons or links, `Tab` from it moves to the
 
 Each item's name says what it does, unless all it does is send something to
 the bot: a button "opens" a web address with its host named, "copies
-text", "opens a chat", "opens secure checkout", or is "not supported yet". A
+text", "opens a chat", "opens secure checkout", "opens a mini app", or is
+"not supported yet". A
 link's name is its text, followed by the host when the text does not show the
 address. A mention reads "open chat", an email address "write mail", a phone
 number "call" and a bot command "send command".
@@ -391,8 +392,75 @@ Telegram links stay in Lingram:
   approve you, with a **Join** or **Request to join** button. If you are
   already a member, the chat opens directly.
 
+- an invoice link opens the checkout described in
+  [Paying a bot's invoice](#paying-a-bots-invoice);
+- a link to a bot's mini app opens the app; see [Mini apps](#mini-apps);
+- a link that starts a bot opens the bot's chat and starts it, and Lingram
+  says **Bot started**;
+- a link to Telegram Premium opens the **Telegram Premium** window; see
+  [Telegram Premium](navigation.md#telegram-premium);
+- an Instant View link opens the article; see
+  [Reading an article in Lingram](#reading-an-article-in-lingram).
+
 A kind of Telegram link that Lingram does not handle yet says
 **This kind of Telegram link is not supported yet**.
+
+## Reading an article in Lingram
+
+A message with a web link has **Read article in Lingram** in its menu. It
+opens the linked page's Instant View, Telegram's plain version of an
+article, in a Lingram window: headings, paragraphs, lists, tables and quotes,
+which your screen reader's browse mode moves through like any web page.
+Pictures and videos are named with their captions rather than shown, and
+embedded content from other sites is offered as a link. A link in the
+article opens through the same rules as a link in a message. When the page
+has no Instant View, Lingram says so and opens it in your browser.
+
+The window is the web window described in [Web pages in Lingram](#web-pages-in-lingram).
+
+## Mini apps
+
+A bot's button that "opens a mini app", or a link to one, opens the bot's
+app in a Lingram window.
+
+1. The first time in a session that you open a bot's app, Lingram asks
+   whether to open it, and says that the app is a web page run by the bot
+   that can see your IP address and basic information about your device.
+2. The app loads, and focus moves into it.
+3. Buttons the app shows under its page, such as its main button, are real
+   buttons in the **App buttons** group after the page: `Tab` reaches them.
+   Lingram says when the app shows a button, and its name.
+4. If the app has a back button, **Back**, `Alt+Left` and `Escape` press
+   it. Otherwise `Escape` closes the app.
+
+An app asks before it can send you messages or receive your phone number,
+and **Don't allow** or **Cancel** is the default. An app that asks to be
+confirmed before closing asks **Close anyway** first. Paying from an app
+opens the ordinary checkout. Lingram does not let apps read your clipboard,
+learn your location, use sensors or keep data on this computer; when an app
+asks for something Lingram does not offer, Lingram says so.
+
+## Web pages in Lingram
+
+Payment forms, bank checks, mini apps and articles open in the same kind of
+window. Its header holds **Back**, the page's title over the host the page
+comes from, **Reload page** and **Close**, and a status line under it says
+what the page is doing: **Loading a secure page from** and the host, then the
+page's title and host once it has loaded. The host is always the real
+server: a page cannot change it.
+
+| Key | Action |
+| --- | --- |
+| `Escape` | Go back in a mini app that has a back button; otherwise close the window. A drop-down list on the page closes first. |
+| `Ctrl+W` | Close the window. |
+| `F5` | Reload the page. |
+| `Alt+Left` | Go back. |
+| `Tab` | Move through the page's links and fields, then the window's own buttons. |
+
+Only secure (`https`) pages load. A page cannot open a second window, start
+a download, choose a file, use the camera or microphone, show notifications
+or go full screen, and nothing it stores outlives its window. A page whose
+certificate is not trusted is not loaded, and Lingram says so.
 
 Other links open outside Lingram:
 
@@ -446,26 +514,39 @@ opens a checkout made of a few dialogs, each completed with the keyboard.
    **Save order information** lets Telegram fill them in next time.
 5. If there is a choice of shipping, the **Shipping method** drop-down lists
    each method with its price.
-6. For a card payment, the **Card information** dialog asks for the card
-   number, the expiry date as month slash year, the security code, and the
-   other details the payment provider needs. **Save card with Telegram** is
-   optional.
-7. The **Review payment** dialog says what you will pay, to whom, for what,
-   with which card, and who processes the payment. **Cancel** is the default,
-   so `Enter` alone never pays; press the **Pay** button that names the amount
-   to pay.
+6. If the seller accepts a tip, the **Add a tip?** dialog says the most it
+   accepts and offers **No tip** (the default), the seller's suggested
+   amounts and **Other amount…**, which asks for an amount and checks it.
+7. When there is more than one way to pay, **How do you want to pay?** lists
+   them: each card saved with Telegram, **New card**, and any other way the
+   seller offers.
+8. For a new card through a provider Lingram works with directly, the
+   **Card information** dialog asks for the card number, the expiry date as
+   month slash year, the security code, and the other details the payment
+   provider needs. **Save card with Telegram** is optional. For any other
+   provider, its own card form opens in a Lingram window titled
+   **Card details**; see [Web pages in Lingram](#web-pages-in-lingram). When
+   you finish it, the window closes by itself, and if Telegram can keep the
+   card, Lingram asks **Save this card?**, with **Don't save** the default.
+9. Paying with a saved card asks for your two-step verification password,
+   which then allows saved cards for half an hour.
+10. The **Review payment** dialog says what you will pay, to whom, for what,
+    with which card, any tip, and who processes the payment. **Cancel** is
+    the default, so `Enter` alone never pays; press the **Pay** button that
+    names the amount to pay.
 
 In every dialog, a missing or wrong field is named in a status line that is
-spoken, and you cannot continue until it is fixed. If your bank asks for
-extra verification, Lingram opens it in your web browser. Lingram then says
-**Payment successful**, or **Payment failed** with the reason.
+spoken, and you cannot continue until it is fixed. If your bank asks to
+confirm the payment, its page opens in a Lingram window titled
+**Payment check**. When it is done, or when you close it, Lingram says that
+the seller's bot confirms a payment that went through in the chat. Otherwise
+Lingram says **Payment successful**, or **Payment failed** with the reason.
 
 Payments in Telegram Stars are a single dialog that states the cost in
 Stars, with a **Pay** button that names the number of Stars.
 
-Card payments work with the payment providers Stripe and SmartGlocal. Your
-card details go directly to the provider over an encrypted connection;
-Lingram does not store them and Telegram receives only the provider's token.
-Providers that need their own web form inside the app are not supported, and
-Lingram says
-**This payment provider requires an embedded web form, which Lingram cannot yet complete securely**.
+Card details typed into Lingram go directly to Stripe or SmartGlocal over
+an encrypted connection; a provider's own form receives them itself.
+Lingram never stores them, and Telegram receives only the provider's token.
+Without WebKitGTK 6.0, providers' own forms cannot be opened, and Lingram
+says so; see [Installing Lingram](installation.md).

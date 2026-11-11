@@ -21,6 +21,7 @@ core-message-copy-phone = Telefon numarasını kopyala
 core-message-select = Seç
 core-message-copy-text = Metni kopyala
 core-message-copy-link = Bağlantıyı kopyala
+core-message-instant-view = Makaleyi Lingram'da oku
 core-message-open-poll = Anketi aç
 core-message-save-as = Farklı kaydet…
 core-message-retry = Yeniden göndermeyi dene
@@ -334,3 +335,17 @@ core-keystore-not-saved = anahtar parola deposuna kaydedilemedi ({ $error })
 core-database-not-encrypted = veritabanı şifrelenemedi ({ $error })
 core-keystore-item-label = Lingram mesaj veritabanı ({ $account })
 core-keystore-item-label-unnamed = Lingram mesaj veritabanı (hesap)
+
+## Anında Görünüm makaleleri: Lingram'ın indirmediği medyanın yerine geçenler.
+
+instant-view-loading = Makale yükleniyor
+instant-view-none = Bu sayfanın Anında Görünümü yok; tarayıcınızda açılıyor
+instant-view-heading = Makale
+instant-view-photo = Fotoğraf
+instant-view-video = Video, { $duration }
+instant-view-animation = GIF
+instant-view-audio = Ses, { $title }
+instant-view-voice = Sesli mesaj, { $duration }
+instant-view-embedded = Gömülü içerik, tarayıcınızda açılır
+instant-view-related = İlgili makaleler
+instant-view-map = Enlem { $latitude }, boylam { $longitude } konumundaki harita, tarayıcınızda açılır

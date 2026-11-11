@@ -17,6 +17,8 @@ use tg_i18n::t;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageAction {
+    /// Read the article a link in the message leads to, in Lingram.
+    InstantView,
     Reply,
     Edit,
     React,
@@ -225,6 +227,7 @@ impl MessageAction {
             MessageAction::CopyLink => "copy-link",
             MessageAction::OpenMedia(_) => "open-media",
             MessageAction::OpenPoll => "open-poll",
+            MessageAction::InstantView => "instant-view",
             MessageAction::SaveMedia => "save-media",
             MessageAction::Retry => "retry",
             MessageAction::Report => "report",
@@ -250,6 +253,7 @@ impl MessageAction {
             MessageAction::CopyLink => t!("core-message-copy-link"),
             MessageAction::OpenMedia(kind) => kind.open_label(),
             MessageAction::OpenPoll => t!("core-message-open-poll"),
+            MessageAction::InstantView => t!("core-message-instant-view"),
             MessageAction::SaveMedia => t!("core-message-save-as"),
             MessageAction::Retry => t!("core-message-retry"),
             // The ellipsis is the honest part: nothing is reported until the
@@ -271,6 +275,7 @@ impl MessageAction {
         let command = match self {
             MessageAction::OpenMedia(_)
             | MessageAction::OpenPoll
+            | MessageAction::InstantView
             | MessageAction::OpenContactChat => return Some("Return".to_owned()),
             MessageAction::Select => Command::SelectMessages,
             MessageAction::Reply => Command::Reply,
@@ -435,6 +440,8 @@ pub struct MessageContext {
     pub can_report: bool,
     /// Present for a contact card.
     pub contact: Option<ContactCard>,
+    /// The text holds a web link, which may have an Instant View.
+    pub has_web_link: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -513,6 +520,11 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     let mut media = Vec::new();
     if context.has_poll {
         media.push(MessageAction::OpenPoll);
+    }
+    // Reading the linked article inside Lingram, as plain text with its
+    // headings and lists, instead of in a browser.
+    if context.has_web_link {
+        media.push(MessageAction::InstantView);
     }
     if let Some(kind) = context.media {
         media.push(MessageAction::OpenMedia(kind));

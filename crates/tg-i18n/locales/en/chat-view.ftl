@@ -322,6 +322,8 @@ chat-view-join-unsupported-group = The group could not be joined
 # The user declined to open a link.
 chat-view-link-not-opened = Not opened
 # $host is the web site the link went to.
+chat-view-link-not-a-bot = The link names an account that is not a bot
+chat-view-bot-started = Bot started
 chat-view-link-opened = Opened { $host }
 chat-view-link-open-failed = Could not open the link: { $error }
 

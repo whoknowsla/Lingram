@@ -783,6 +783,10 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
     create.append(Some(&t!("app-menu-new-channel")), Some("nav.new-channel"));
     menu.append_section(None, &create);
 
+    let premium = gio::Menu::new();
+    premium.append(Some(&t!("app-menu-premium")), Some("nav.premium"));
+    menu.append_section(None, &premium);
+
     let switcher = gio::Menu::new();
     for (position, record) in accounts.iter().enumerate() {
         let item = gio::MenuItem::new(
@@ -1276,6 +1280,35 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
         navigation_actions.add_action(&action);
     }
+
+    // -- Telegram Premium ----------------------------------------------------
+    //
+    // Per surface: the page is the account's own, and its payment link opens
+    // in this account's conversation.
+    let premium = gio::SimpleAction::new("premium", None);
+    premium.connect_activate({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let window = gtk_window.downgrade();
+        let chat_view = Rc::downgrade(&chat_view);
+        move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let chat_view = chat_view.clone();
+            crate::premium::present(
+                &window,
+                &session,
+                &announcer,
+                Rc::new(move |url| {
+                    if let Some(chat_view) = chat_view.upgrade() {
+                        chat_view.open_link(&url);
+                    }
+                }),
+            );
+        }
+    });
+    navigation_actions.add_action(&premium);
 
     // -- Tabs: Chats | Contacts | Settings --------------------------------
     // `adw::ViewStack` + `ViewSwitcher` give a real tab list to assistive
@@ -2377,6 +2410,7 @@ mod tests {
             vec![
                 vec!["Chats", "Archived Chats", "Saved Messages"],
                 vec!["New Group", "New Channel"],
+                vec!["Telegram Premium"],
                 vec!["Ada", "Grace"],
                 vec!["Add Account"],
             ]
@@ -2393,8 +2427,8 @@ mod tests {
             .collect();
         fill_navigation_menu(&menu, &full, false);
         let sections = labels(&menu);
-        assert_eq!(sections.len(), 3);
-        assert_eq!(sections[2].len(), MAX_ACCOUNTS);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[3].len(), MAX_ACCOUNTS);
     }
 
     /// The menu's own words follow the language; the account names are data
@@ -2410,6 +2444,7 @@ mod tests {
             vec![
                 vec!["Sohbetler", "Arşivlenmiş sohbetler", "Kayıtlı Mesajlar"],
                 vec!["Yeni grup", "Yeni kanal"],
+                vec!["Telegram Premium"],
                 vec!["Ada"],
                 vec!["Hesap ekle"],
             ]
@@ -2423,9 +2458,10 @@ mod tests {
         use gtk::prelude::*;
         let menu = gio::Menu::new();
         fill_navigation_menu(&menu, &[account(0, "Ada"), account(3, "Grace")], true);
-        // Section 0 is the places, section 1 the two create entries.
+        // Section 0 is the places, section 1 the two create entries,
+        // section 2 Telegram Premium.
         let accounts = menu
-            .item_link(2, gio::MENU_LINK_SECTION)
+            .item_link(3, gio::MENU_LINK_SECTION)
             .expect("accounts section");
         let targets: Vec<u32> = (0..accounts.n_items())
             .filter_map(|i| {

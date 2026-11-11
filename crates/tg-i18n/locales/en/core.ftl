@@ -21,6 +21,7 @@ core-message-copy-phone = Copy phone number
 core-message-select = Select
 core-message-copy-text = Copy text
 core-message-copy-link = Copy link
+core-message-instant-view = Read article in Lingram
 core-message-open-poll = Open poll
 core-message-save-as = Save as…
 core-message-retry = Try sending again
@@ -447,3 +448,19 @@ core-database-not-encrypted = the database could not be encrypted ({ $error })
 # manager lists it. $account is the account's folder name, a number.
 core-keystore-item-label = Lingram message database ({ $account })
 core-keystore-item-label-unnamed = Lingram message database (account)
+
+## Instant View articles: what stands in for media Lingram does not fetch.
+
+instant-view-loading = Loading the article
+instant-view-none = This page has no Instant View; it opens in your browser
+instant-view-heading = Article
+instant-view-photo = Photo
+# $duration is minutes and seconds, such as 3:05.
+instant-view-video = Video, { $duration }
+instant-view-animation = GIF
+# $title is the performer and title, which may be empty.
+instant-view-audio = Audio, { $title }
+instant-view-voice = Voice message, { $duration }
+instant-view-embedded = Embedded content, opens in your browser
+instant-view-related = Related articles
+instant-view-map = Map at latitude { $latitude }, longitude { $longitude }, opens in your browser

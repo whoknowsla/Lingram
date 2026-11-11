@@ -265,12 +265,12 @@ impl Session {
     /// message identity rather than data from the buy button itself.
     pub async fn payment_form(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
+        theme: Option<Value>,
     ) -> TdResult<payment::PaymentForm> {
         let response = self
             .handle
-            .send_raw(payment_form_request(chat_id, message_id))
+            .send_raw(payment_form_request(invoice, theme))
             .await?;
         payment::PaymentForm::parse(&response).map_err(|error| TdError::Decode(error.to_string()))
     }
@@ -279,16 +279,13 @@ impl Session {
     /// plus any delivery methods the bot offers.
     pub async fn validate_order_info(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
         order_info: &payment::OrderInfo,
         allow_save: bool,
     ) -> TdResult<payment::ValidatedOrderInfo> {
         let response = self
             .handle
-            .send_raw(validate_order_info_request(
-                chat_id, message_id, order_info, allow_save,
-            ))
+            .send_raw(validate_order_info_request(invoice, order_info, allow_save))
             .await?;
         // Read leniently, an answer of any other kind would come out as an
         // order with no id and no delivery methods: a seller's answer this
@@ -306,13 +303,12 @@ impl Session {
     /// card number or security code.
     pub async fn send_payment_form(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
         submission: &PaymentSubmission<'_>,
     ) -> TdResult<payment::PaymentResult> {
         let response = self
             .handle
-            .send_raw(send_payment_form_request(chat_id, message_id, submission))
+            .send_raw(send_payment_form_request(invoice, submission))
             .await?;
         // Read leniently, an answer of any other kind would come out as
         // "not completed, nothing to verify" — a decline the server never

@@ -8,6 +8,7 @@ app-menu-archived-chats = Arşivlenmiş sohbetler
 app-menu-saved-messages = Kayıtlı Mesajlar
 app-menu-new-group = Yeni grup
 app-menu-new-channel = Yeni kanal
+app-menu-premium = Telegram Premium
 app-menu-accounts = Hesaplar
 app-menu-add-account = Hesap ekle
 app-navigation-menu = Gezinme menüsü
