@@ -59,6 +59,98 @@ core-chat-delete = Delete chat
 # The submenu holding Voice call and Video call.
 core-chat-call-submenu = Call
 
+## The menu shown while chats are selected in the chat list. $count is how
+## many of the selected chats the entry changes.
+
+core-chat-select = Select
+core-chats-archive = { $count ->
+    [one] Archive { $count } chat
+   *[other] Archive { $count } chats
+}
+core-chats-unarchive = { $count ->
+    [one] Unarchive { $count } chat
+   *[other] Unarchive { $count } chats
+}
+core-chats-pin = { $count ->
+    [one] Pin { $count } chat to top
+   *[other] Pin { $count } chats to top
+}
+core-chats-unpin = { $count ->
+    [one] Unpin { $count } chat from top
+   *[other] Unpin { $count } chats from top
+}
+core-chats-mute = { $count ->
+    [one] Mute { $count } chat
+   *[other] Mute { $count } chats
+}
+core-chats-unmute = { $count ->
+    [one] Unmute { $count } chat
+   *[other] Unmute { $count } chats
+}
+core-chats-mark-read = { $count ->
+    [one] Mark { $count } chat as read
+   *[other] Mark { $count } chats as read
+}
+core-chats-mark-unread = { $count ->
+    [one] Mark { $count } chat as unread
+   *[other] Mark { $count } chats as unread
+}
+core-chats-clear-history = { $count ->
+    [one] Clear history of { $count } chat
+   *[other] Clear history of { $count } chats
+}
+core-chats-delete = { $count ->
+    [one] Delete { $count } chat
+   *[other] Delete { $count } chats
+}
+core-chats-clear-selection = Clear selection
+# Said once a bulk action is over.
+core-chats-archived = { $count ->
+    [one] Archived { $count } chat
+   *[other] Archived { $count } chats
+}
+core-chats-unarchived = { $count ->
+    [one] Unarchived { $count } chat
+   *[other] Unarchived { $count } chats
+}
+core-chats-pinned = { $count ->
+    [one] Pinned { $count } chat
+   *[other] Pinned { $count } chats
+}
+core-chats-unpinned = { $count ->
+    [one] Unpinned { $count } chat
+   *[other] Unpinned { $count } chats
+}
+core-chats-muted = { $count ->
+    [one] Muted { $count } chat
+   *[other] Muted { $count } chats
+}
+core-chats-unmuted = { $count ->
+    [one] Unmuted { $count } chat
+   *[other] Unmuted { $count } chats
+}
+core-chats-marked-read = { $count ->
+    [one] Marked { $count } chat as read
+   *[other] Marked { $count } chats as read
+}
+core-chats-marked-unread = { $count ->
+    [one] Marked { $count } chat as unread
+   *[other] Marked { $count } chats as unread
+}
+core-chats-cleared = { $count ->
+    [one] Cleared the history of { $count } chat
+   *[other] Cleared the history of { $count } chats
+}
+core-chats-deleted = { $count ->
+    [one] Deleted { $count } chat
+   *[other] Deleted { $count } chats
+}
+# $error is the first reason Telegram gave.
+core-chats-failed = { $count ->
+    [one] { $count } chat could not be changed: { $error }
+   *[other] { $count } chats could not be changed: { $error }
+}
+
 ## The Contacts tab: its order and the menu on a contact.
 
 core-contacts-sort-name = Name

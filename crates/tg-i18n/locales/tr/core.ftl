@@ -58,6 +58,33 @@ core-chat-report = Şikâyet et…
 core-chat-delete = Sohbeti sil
 core-chat-call-submenu = Ara
 
+## Sohbet listesinde sohbetler seçiliyken açılan menü. $count, girişin
+## değiştireceği seçili sohbet sayısıdır.
+
+core-chat-select = Seç
+core-chats-archive = { $count } sohbeti arşivle
+core-chats-unarchive = { $count } sohbeti arşivden çıkar
+core-chats-pin = { $count } sohbeti en üste sabitle
+core-chats-unpin = { $count } sohbetin sabitlemesini kaldır
+core-chats-mute = { $count } sohbeti sessize al
+core-chats-unmute = { $count } sohbetin sesini aç
+core-chats-mark-read = { $count } sohbeti okundu olarak işaretle
+core-chats-mark-unread = { $count } sohbeti okunmadı olarak işaretle
+core-chats-clear-history = { $count } sohbetin geçmişini temizle
+core-chats-delete = { $count } sohbeti sil
+core-chats-clear-selection = Seçimi temizle
+core-chats-archived = { $count } sohbet arşivlendi
+core-chats-unarchived = { $count } sohbet arşivden çıkarıldı
+core-chats-pinned = { $count } sohbet sabitlendi
+core-chats-unpinned = { $count } sohbetin sabitlemesi kaldırıldı
+core-chats-muted = { $count } sohbet sessize alındı
+core-chats-unmuted = { $count } sohbetin sesi açıldı
+core-chats-marked-read = { $count } sohbet okundu olarak işaretlendi
+core-chats-marked-unread = { $count } sohbet okunmadı olarak işaretlendi
+core-chats-cleared = { $count } sohbetin geçmişi temizlendi
+core-chats-deleted = { $count } sohbet silindi
+core-chats-failed = { $count } sohbet değiştirilemedi: { $error }
+
 ## Kişiler sekmesi: sıralama ve bir kişinin menüsü.
 
 core-contacts-sort-name = Ad

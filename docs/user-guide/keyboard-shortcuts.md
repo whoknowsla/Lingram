@@ -91,6 +91,8 @@ mode, Delete, Copy text and Forward act on all selected messages.
 - **Open comments** works on a channel post that has comments.
 - **Start or end selection mode** starts selection mode with the focused
   message selected; pressed again, it clears the selection and ends the mode.
+  In the chat list it does the same with chats; see
+  [Choosing several chats](chats.md#choosing-several-chats).
 - **Delete** opens the delete question for the focused message, or for every
   selected message in selection mode. On the **Contacts** tab the same key
   deletes the focused contact.
@@ -155,7 +157,10 @@ replace it while you search.
 | `Up`, `Down` | Move between chats. |
 | `Home`, `End` | Move to the first or last chat in the list. |
 | `Enter` | Open the chat. |
-| `Menu`, `Shift+F10` | Open the chat's context menu. |
+| `Menu`, `Shift+F10` | Open the chat's context menu, or the menu for the selected chats. |
+| `Ctrl+Space` | Start choosing several chats with the focused one ticked, or stop. |
+| `Space`, `Enter` while choosing | Tick or untick the focused chat. |
+| `Escape` while choosing | Clear the selection and stop choosing. |
 | `Left`, `Right` | Do nothing, so that a chat is never opened by accident. |
 
 ### Contacts tab

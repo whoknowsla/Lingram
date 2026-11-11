@@ -102,6 +102,20 @@ chat-list-deleted-both = Sohbet ikiniz için de silindi
 chat-list-deleted = Sohbet silindi
 chat-list-delete-failed = Sohbet silinemedi: { $error }
 
+## Sohbet listesinde birden fazla sohbet seçmek
+
+chat-list-selected = Seçildi, { $count } sohbet seçili
+chat-list-deselected = Seçim kaldırıldı, { $count } sohbet seçili
+chat-list-selection-cleared = Seçim temizlendi
+chat-list-chat-gone = sohbet artık listede değil
+chat-list-selection-actions = Seçili { $count } sohbet için işlemler
+chat-list-selection-empty = Seçili sohbet yok. Boşluk tuşu odaktaki sohbeti işaretler.
+chat-list-delete-many-heading = { $count } sohbet silinsin mi?
+chat-list-delete-many-body = Özel sohbetler yalnızca sizin için silinir. Aralarındaki gruplardan ve kanallardan çıkılır. Bu işlem geri alınamaz.
+chat-list-clear-many-heading = { $count } sohbetin geçmişi temizlensin mi?
+chat-list-clear-many-body = Mesajları yalnızca sizin için silinir; sohbetler listenizde kalır. Bu işlem geri alınamaz.
+chat-list-clear-many-confirm = Geçmişi temizle
+
 ## Mesaj iletmek
 
 forward-title = { $count } mesajı ilet

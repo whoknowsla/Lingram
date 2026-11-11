@@ -173,6 +173,9 @@ pub enum ChatAction {
     /// Reports this chat to Telegram's moderators. Gated on
     /// `report::can_report_chat`, which is TDLib's own `chat.can_be_reported`.
     Report,
+    /// Starts choosing several chats, with this one ticked
+    /// (`chat_selection`).
+    Select,
     Delete,
 }
 
@@ -315,6 +318,7 @@ impl ChatAction {
             ChatAction::Block { .. } => "block",
             ChatAction::Unblock { .. } => "unblock",
             ChatAction::Report => "report",
+            ChatAction::Select => "select",
             ChatAction::Delete => "delete",
         }
     }
@@ -341,6 +345,7 @@ impl ChatAction {
             // only that: a button must not promise a message it never sends.
             ChatAction::Unblock { bot: true } => t!("core-chat-unblock-bot"),
             ChatAction::Report => t!("core-chat-report"),
+            ChatAction::Select => t!("core-chat-select"),
             ChatAction::Delete => t!("core-chat-delete"),
         }
     }
@@ -352,6 +357,7 @@ impl ChatAction {
         let command = match self {
             ChatAction::VoiceCall | ChatAction::VideoChat => Command::VoiceCall,
             ChatAction::VideoCall => Command::VideoCall,
+            ChatAction::Select => Command::SelectMessages,
             // Listed rather than caught, as for the message menu.
             ChatAction::Archive
             | ChatAction::Unarchive
@@ -644,7 +650,9 @@ pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
     // this is the one item that sends the conversation to Telegram.
     let report = context.can_report.then_some(ChatAction::Report);
     let delete = context.can_delete.then_some(ChatAction::Delete);
-    let mut entries = flatten_groups(vec![move_and_pin, state]);
+    // Choosing several chats: its own group, since it acts on none of them
+    // until a second choice is made.
+    let mut entries = flatten_groups(vec![move_and_pin, state, vec![ChatAction::Select]]);
     // The same rule `flatten_groups` keeps: a separator only *between* two
     // groups, never in front of the first.
     let separate = |entries: &mut Vec<MenuEntry<ChatAction>>| {
@@ -1060,6 +1068,7 @@ mod tests {
                 ChatAction::Unpin,
                 ChatAction::Unmute,
                 ChatAction::MarkUnread,
+                ChatAction::Select,
                 ChatAction::Delete,
             ]
         );

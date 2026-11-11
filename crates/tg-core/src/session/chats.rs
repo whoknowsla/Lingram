@@ -467,6 +467,21 @@ impl Session {
         Ok(())
     }
 
+    /// Removes a chat's messages for this account and keeps the chat in the
+    /// list (`deleteChatHistory` with `remove_from_chat_list` false). Nothing
+    /// is revoked: the other side keeps its copy.
+    pub async fn clear_chat_history(&self, chat_id: ChatId) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "deleteChatHistory",
+                "chat_id": chat_id,
+                "remove_from_chat_list": false,
+                "revoke": false,
+            }))
+            .await
+            .map(drop)
+    }
+
     /// Returns the private chat with the signed-in user: Telegram's Saved
     /// Messages. Subscribe before requesting it because TDLib guarantees
     /// `updateNewChat` before the response, and the reducer must apply that

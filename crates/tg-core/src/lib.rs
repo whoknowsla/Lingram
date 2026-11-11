@@ -11,6 +11,7 @@ pub mod appearance;
 pub mod block;
 pub mod call;
 pub mod chat_admin;
+pub mod chat_selection;
 pub mod commands;
 mod completion;
 pub mod composer;

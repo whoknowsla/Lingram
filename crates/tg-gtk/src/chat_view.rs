@@ -5239,15 +5239,20 @@ fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
         recording: inner.recorder.borrow().is_some(),
         completion_open: completion_is_open(inner),
         composer_present: inner.rights.get().text,
-        // Filled in by the shell, which owns the search surface.
+        // Filled in by the shell, which owns the search surface and the
+        // chat list.
         focus_in_search: false,
         search_active: false,
+        chat_list_selecting: false,
     }
 }
 
 fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
     match action {
-        EscapeAction::Propagate | EscapeAction::ClearSearch => {}
+        // The shell's own rungs: the search and the chat list are not here.
+        EscapeAction::Propagate
+        | EscapeAction::ClearSearch
+        | EscapeAction::ClearChatListSelection => {}
         EscapeAction::CloseCompletion => {
             close_command_completion(inner);
             inner

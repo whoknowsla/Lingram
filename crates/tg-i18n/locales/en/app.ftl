@@ -127,6 +127,39 @@ chat-list-deleted-both = Chat deleted for both of you
 chat-list-deleted = Chat deleted
 chat-list-delete-failed = Could not delete the chat: { $error }
 
+## Choosing several chats in the chat list
+
+# A chat was ticked or unticked; $count is how many chats are selected now.
+chat-list-selected = { $count ->
+    [one] Selected, { $count } chat selected
+   *[other] Selected, { $count } chats selected
+}
+chat-list-deselected = { $count ->
+    [one] Deselected, { $count } chat selected
+   *[other] Deselected, { $count } chats selected
+}
+chat-list-selection-cleared = Selection cleared
+# A chosen chat vanished from this account before it could be changed.
+chat-list-chat-gone = the chat is no longer in the list
+# The name of the menu shown while chats are selected.
+chat-list-selection-actions = { $count ->
+    [one] Actions for { $count } selected chat
+   *[other] Actions for { $count } selected chats
+}
+chat-list-selection-empty = No chats are selected. Space ticks the focused chat.
+# The confirmation before several chats are deleted or cleared.
+chat-list-delete-many-heading = { $count ->
+    [one] Delete { $count } chat?
+   *[other] Delete { $count } chats?
+}
+chat-list-delete-many-body = Private chats are deleted for you only. Groups and channels among them are left. This cannot be undone.
+chat-list-clear-many-heading = { $count ->
+    [one] Clear the history of { $count } chat?
+   *[other] Clear the history of { $count } chats?
+}
+chat-list-clear-many-body = Their messages are removed for you only; the chats stay in your list. This cannot be undone.
+chat-list-clear-many-confirm = Clear history
+
 ## Forwarding messages
 
 # The window's title.

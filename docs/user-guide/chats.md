@@ -47,6 +47,8 @@ Press the `Menu` key or `Shift+F10` on a chat to open its menu, named
 - **Block user** or **Unblock user**, or **Block bot** or **Unblock bot**; see
   [Blocking and unblocking](#blocking-and-unblocking).
 - **Report…**; see [Reporting chats and messages](#reporting-chats-and-messages).
+- **Select**, which starts choosing several chats with this one ticked; see
+  [Choosing several chats](#choosing-several-chats).
 - **Delete chat**; see [Deleting or leaving a chat](#deleting-or-leaving-a-chat).
 
 Lingram confirms each change, for example **Chat archived**, **Chat pinned**,
@@ -56,6 +58,39 @@ it.
 `Alt+V` on a focused chat calls the person, or starts, joins or returns to a
 group's video chat; `Alt+Shift+V` makes a video call. See
 [Calls and video chats](calls.md).
+
+### Choosing several chats
+
+To act on several chats at once:
+
+1. On a chat, press `Ctrl+Space` (the **Start or end selection mode**
+   shortcut) or choose **Select** in its menu. Each chat in the list becomes a
+   check box, and the chat you were on is ticked.
+2. Move with `Up` and `Down` and press `Space` or `Enter` on each chat you
+   want. Lingram says how many chats are selected after each one. `Enter`
+   ticks a chat instead of opening it while you are choosing.
+3. Press the `Menu` key or `Shift+F10` for the actions on the selected chats.
+   Each entry says how many of them it changes, for example **Mute 3 chats**.
+   When some of the chats are muted and some are not, both **Mute** and
+   **Unmute** are offered, each for the chats it would change. The menu can
+   hold:
+   - **Archive** in the main list, or **Unarchive** in the archive;
+   - **Pin to top** and **Unpin from top**;
+   - **Mute** and **Unmute** (Saved Messages is never muted);
+   - **Mark as read** and **Mark as unread**;
+   - **Clear history**, for chats with one person, secret chats and basic
+     groups: their messages are removed for you only and the chats stay in
+     your list;
+   - **Delete**: private chats are deleted for you only, and groups and
+     channels among them are left;
+   - **Clear selection**.
+4. **Clear history** and **Delete** ask first, and **Cancel** is the default.
+   When the action is done, the check boxes go away and Lingram says what was
+   done, for example **Archived 3 chats**. If Telegram refused some of the
+   chats, it says how many and why.
+
+`Escape` or `Ctrl+Space` stops choosing and clears the selection. Switching
+between the chat list and the archive clears it too.
 
 ### Deleting or leaving a chat
 

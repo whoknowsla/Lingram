@@ -1934,6 +1934,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let search = Rc::clone(&search);
         let shell_window: gtk::Window = window.clone().upcast();
         let chats_list = chats.list.clone();
+        let chats_selection = chats.selection_handle();
         let announcer = announcer.clone();
         let settings_for_escape = Rc::clone(&settings_view);
         let contacts_for_escape = Rc::clone(&contacts_view);
@@ -1990,9 +1991,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     &[search.entry.clone().upcast(), search.list.clone().upcast()],
                 );
             context.search_active = search.has_query();
+            context.chat_list_selecting = !in_conversation_window
+                && chats_selection.is_active()
+                && chats_selection.has_focus_within();
 
             match tg_core::interaction::resolve_escape(context) {
                 EscapeAction::Propagate => glib::Propagation::Proceed,
+                EscapeAction::ClearChatListSelection => {
+                    chats_selection.leave();
+                    glib::Propagation::Stop
+                }
                 EscapeAction::ClearSearch => {
                     search.reset();
                     focus::focus_list(&chats_list);
