@@ -772,6 +772,7 @@ fn act(inner: &Rc<Inner>, user_id: UserId, action: ContactAction) {
             let name = tg_summary::contact_name(&user);
             with_chat(inner, user_id, move |inner, chat_id| {
                 let opening = Rc::downgrade(inner);
+                let opening_message = Rc::downgrade(inner);
                 let returning = inner.rows.borrow().get(&user_id).map(|row| row.downgrade());
                 crate::chat_profile::present(
                     &inner.session,
@@ -779,7 +780,16 @@ fn act(inner: &Rc<Inner>, user_id: UserId, action: ContactAction) {
                     &inner.window,
                     chat_id,
                     &name,
-                    move |_| {},
+                    // A message chosen in the profile's media opens the
+                    // conversation it belongs to.
+                    move |_| {
+                        if let Some(inner) = opening_message.upgrade() {
+                            let open = inner.on_open.borrow().clone();
+                            if let Some(open) = open {
+                                open(chat_id);
+                            }
+                        }
+                    },
                     move |member_chat_id| {
                         if let Some(inner) = opening.upgrade() {
                             let open = inner.on_open.borrow().clone();
