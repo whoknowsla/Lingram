@@ -3,11 +3,14 @@
 //!
 //! Every subscription is bought through its `payment_link`, an internal link
 //! that leads to an ordinary invoice or bot: the checkout that follows is the
-//! one every invoice uses. Feature and limit kinds stay TDLib's constructor
-//! names here; `tg_summary` words them.
+//! one every invoice uses. The link is kept as the object Telegram sends and
+//! followed as one; it is usually an autostart link to Telegram's Premium
+//! bot, which TDLib cannot write as an address. Feature and limit kinds stay
+//! TDLib's constructor names here; `tg_summary` words them.
 
 use serde_json::Value;
 
+use crate::links::TelegramLink;
 use crate::text::sanitize_spoken;
 use crate::types::parse_int64;
 
@@ -39,9 +42,9 @@ pub struct PremiumOption {
     pub month_count: i32,
     pub discount_percentage: i32,
     pub is_current: bool,
-    /// The internal link to follow; `None` when Telegram gave none, and the
-    /// option cannot be bought here.
-    pub payment_link: Option<Value>,
+    /// The internal link to follow; `None` when Telegram gave none, or one
+    /// Lingram cannot follow, and the option cannot be bought here.
+    pub payment_link: Option<TelegramLink>,
 }
 
 impl PremiumOption {
@@ -105,7 +108,8 @@ impl PremiumPage {
                             payment_link: option
                                 .get("payment_link")
                                 .filter(|link| link.is_object())
-                                .cloned(),
+                                .map(TelegramLink::parse)
+                                .filter(|link| !matches!(link, TelegramLink::Unsupported { .. })),
                         }
                     })
                     .collect()
@@ -193,5 +197,37 @@ mod tests {
         let options = page.purchasable();
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].month_count, 1);
+    }
+
+    /// Telegram's Premium bot link has no address TDLib will write, so it is
+    /// kept as the link it is, autostart included.
+    #[test]
+    fn the_payment_link_is_kept_as_the_link_telegram_sent() {
+        let page = page();
+        assert_eq!(
+            page.options[0].payment_link,
+            Some(TelegramLink::BotStart {
+                bot_username: "PremiumBot".into(),
+                start_parameter: "m1".into(),
+                autostart: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_link_lingram_cannot_follow_cannot_be_bought_here() {
+        let page = PremiumPage::parse(
+            &json!({
+                "payment_options": [
+                    {"payment_option": {"currency": "USD", "amount": "499", "month_count": 1,
+                        "payment_link": {"@type": "internalLinkTypeSomethingNew"}},
+                     "is_current": false},
+                ],
+            }),
+            &json!({}),
+            false,
+        );
+        assert_eq!(page.options[0].payment_link, None);
+        assert!(page.purchasable().is_empty());
     }
 }

@@ -7,7 +7,6 @@ premium-loaded = Telegram Premium. { $state }
 premium-features = Premium'a neler dahil
 premium-limits = Premium'un yükselttiği sınırlar
 premium-not-purchasable = Telegram şu anda bu uygulamadan satın alınabilecek bir abonelik sunmuyor.
-premium-link-failed = Abonelik açılamadı: { $error }
 premium-subscribe = { $months } ay abone ol, { $price }
 premium-discount = yüzde { $percent } indirim
 premium-limit-sentence = { $name }: { $normal }, Premium ile { $premium }

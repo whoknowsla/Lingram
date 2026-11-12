@@ -7,23 +7,28 @@
 //! leads to the invoice or bot that takes the payment; Lingram follows it as
 //! it follows any Telegram link, and the checkout that comes next is the one
 //! every invoice uses.
+//!
+//! The payment link is followed as the object Telegram gives, never as an
+//! address: it is usually an autostart link to Telegram's Premium bot, which
+//! has no address (TDLib refuses to write one).
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
+use tg_core::links::TelegramLink;
 use tg_core::Session;
 use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::widgets;
 
-/// Opens the window. `open_link` follows a payment link's `t.me` address.
+/// Opens the window. `open_link` follows a payment link.
 pub(crate) fn present(
     parent: &gtk::Window,
     session: &Arc<Session>,
     announcer: &Announcer,
-    open_link: Rc<dyn Fn(String)>,
+    open_link: Rc<dyn Fn(TelegramLink)>,
 ) {
     let window = gtk::Window::builder()
         .transient_for(parent)
@@ -110,7 +115,6 @@ pub(crate) fn present(
                 button.add_css_class("suggested-action");
                 let link = option.payment_link.clone();
                 let session = Arc::clone(&session);
-                let announcer = announcer.clone();
                 let open_link = Rc::clone(&open_link);
                 let window = window.downgrade();
                 let subscribing = Rc::clone(&subscribing);
@@ -120,7 +124,6 @@ pub(crate) fn present(
                         return;
                     }
                     let session = Arc::clone(&session);
-                    let announcer = announcer.clone();
                     let open_link = Rc::clone(&open_link);
                     let window = window.clone();
                     let subscribing = Rc::clone(&subscribing);
@@ -128,7 +131,6 @@ pub(crate) fn present(
                         // Telegram counts the press, as its apps do, before
                         // the link is followed; a refusal there stops nothing.
                         let _ = session.click_premium_subscription_button().await;
-                        let resolved = session.internal_link_url(&link).await;
                         subscribing.set(false);
                         // Closed meanwhile: the user changed their mind, and
                         // the checkout is not opened behind their back.
@@ -136,16 +138,8 @@ pub(crate) fn present(
                         else {
                             return;
                         };
-                        match resolved {
-                            Ok(url) => {
-                                window.close();
-                                open_link(url);
-                            }
-                            Err(error) => announcer.announce(
-                                Class::Urgent,
-                                &t!("premium-link-failed", error = error.to_string()),
-                            ),
-                        }
+                        window.close();
+                        open_link(link);
                     });
                 });
                 body.append(&button);

@@ -11,7 +11,6 @@ premium-loaded = Telegram Premium. { $state }
 premium-features = What Premium includes
 premium-limits = Limits Premium raises
 premium-not-purchasable = Telegram offers no subscription that can be bought from this app right now.
-premium-link-failed = The subscription could not be opened: { $error }
 # $months is the subscription's length, $price its whole price with currency.
 premium-subscribe = { $months ->
     [one] Subscribe for { $months } month, { $price }

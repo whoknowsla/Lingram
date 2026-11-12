@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use tg_core::links::{self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, TelegramLink};
-use tg_core::types::{ChatId, ChatKind, ChatMemberStatus};
+use tg_core::types::{ChatId, ChatKind, ChatMemberStatus, UserKind};
 use tg_core::Session;
 use tg_i18n::t;
 
@@ -58,92 +58,154 @@ fn open_url(ctx: &Rc<LinkContext>, url: &str) {
     let ctx = Rc::clone(ctx);
     glib::spawn_future_local(async move {
         match ctx.session.telegram_link(&url).await {
-            Ok(TelegramLink::PublicChat {
-                username,
-                draft_text,
-                ..
-            }) => {
-                if !draft_text.is_empty() {
-                    ctx.announcer
-                        .announce(Class::Info, &t!("chat-view-link-draft-unsupported"));
-                }
-                open_username(&ctx, username);
-            }
-            Ok(TelegramLink::ChatInvite { invite_link }) => open_invite(&ctx, invite_link),
-            Ok(TelegramLink::Message { url }) => open_message_chat(&ctx, url),
-            Ok(TelegramLink::User { user_id }) => open_person(&ctx, user_id),
-            // A bot link opens the bot's chat; its start parameter is
-            // sent only from a conversation, where the bot's answer is read,
-            // and that is said rather than left to be assumed.
-            Ok(TelegramLink::BotStart {
-                bot_username,
-                start_parameter,
-                ..
-            }) => {
-                if !start_parameter.is_empty() {
-                    ctx.announcer
-                        .announce(Class::Info, &t!("link-open-bot-start-not-sent"));
-                }
-                open_username(&ctx, bot_username);
-            }
-            Ok(TelegramLink::Invoice { name }) => {
-                let Some(window) = ctx.window.upgrade() else {
-                    return;
-                };
-                let dialog_open = Rc::clone(&ctx.dialog_open);
-                crate::payment::start_invoice(
-                    &window,
-                    &ctx.session,
-                    &ctx.announcer,
-                    tg_core::payment::InputInvoice::Name(name),
-                    Rc::new(move |open| dialog_open.set(open)),
-                    Rc::new(|| {}),
-                    None,
-                );
-            }
-            Ok(TelegramLink::PremiumFeatures) => {
-                if let Some(window) = ctx.window.upgrade() {
-                    let follow = Rc::downgrade(&ctx);
-                    crate::premium::present(
-                        &window,
-                        &ctx.session,
-                        &ctx.announcer,
-                        Rc::new(move |url| {
-                            if let Some(ctx) = follow.upgrade() {
-                                open_url(&ctx, &url);
-                            }
-                        }),
-                    );
-                }
-            }
-            Ok(TelegramLink::InstantView { url, fallback_url }) => {
-                if let Some(window) = ctx.window.upgrade() {
-                    let follow = Rc::downgrade(&ctx);
-                    crate::instant_view::open(
-                        &window,
-                        &ctx.session,
-                        &ctx.announcer,
-                        url,
-                        fallback_url,
-                        Rc::new(move |url| {
-                            if let Some(ctx) = follow.upgrade() {
-                                open_url(&ctx, &url);
-                            }
-                        }),
-                    );
-                }
-            }
-            // A mini app belongs to a conversation: it is opened in the
-            // chat it was sent to, which a profile window is not.
-            Ok(TelegramLink::WebApp { .. } | TelegramLink::MainWebApp { .. }) => ctx
-                .announcer
-                .announce(Class::Info, &t!("link-open-mini-app-from-chat")),
-            Ok(TelegramLink::Unsupported { .. }) => ctx
-                .announcer
-                .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+            Ok(link) => follow_telegram_link(&ctx, link),
             Err(error) => ctx.announcer.announce(
                 Class::Urgent,
                 &t!("chat-view-link-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Goes where a link TDLib has already read leads. A link Telegram hands
+/// over as an object, such as a Premium payment link, comes here directly:
+/// turning it back into an address loses what only the object says (an
+/// autostart bot link has no address at all).
+fn follow_telegram_link(ctx: &Rc<LinkContext>, link: TelegramLink) {
+    match link {
+        TelegramLink::PublicChat {
+            username,
+            draft_text,
+            ..
+        } => {
+            if !draft_text.is_empty() {
+                ctx.announcer
+                    .announce(Class::Info, &t!("chat-view-link-draft-unsupported"));
+            }
+            open_username(ctx, username);
+        }
+        TelegramLink::ChatInvite { invite_link } => open_invite(ctx, invite_link),
+        TelegramLink::Message { url } => open_message_chat(ctx, url),
+        TelegramLink::User { user_id } => open_person(ctx, user_id),
+        // A link TDLib says starts its bot by itself (the Premium bot's)
+        // opens the bot's chat and sends the start there, where the bot's
+        // answer is read.
+        TelegramLink::BotStart {
+            bot_username,
+            start_parameter,
+            autostart: true,
+        } if !start_parameter.is_empty() => autostart_bot(ctx, bot_username, start_parameter),
+        // Any other bot link opens the bot's chat; its start parameter is
+        // sent only from a conversation, where the bot's START is offered,
+        // and that is said rather than left to be assumed.
+        TelegramLink::BotStart {
+            bot_username,
+            start_parameter,
+            ..
+        } => {
+            if !start_parameter.is_empty() {
+                ctx.announcer
+                    .announce(Class::Info, &t!("link-open-bot-start-not-sent"));
+            }
+            open_username(ctx, bot_username);
+        }
+        TelegramLink::Invoice { name } => {
+            let Some(window) = ctx.window.upgrade() else {
+                return;
+            };
+            let dialog_open = Rc::clone(&ctx.dialog_open);
+            crate::payment::start_invoice(
+                &window,
+                &ctx.session,
+                &ctx.announcer,
+                tg_core::payment::InputInvoice::Name(name),
+                Rc::new(move |open| dialog_open.set(open)),
+                Rc::new(|| {}),
+                None,
+            );
+        }
+        TelegramLink::PremiumFeatures => {
+            if let Some(window) = ctx.window.upgrade() {
+                let follow = Rc::downgrade(ctx);
+                crate::premium::present(
+                    &window,
+                    &ctx.session,
+                    &ctx.announcer,
+                    Rc::new(move |link| {
+                        if let Some(ctx) = follow.upgrade() {
+                            follow_telegram_link(&ctx, link);
+                        }
+                    }),
+                );
+            }
+        }
+        TelegramLink::InstantView { url, fallback_url } => {
+            if let Some(window) = ctx.window.upgrade() {
+                let follow = Rc::downgrade(ctx);
+                crate::instant_view::open(
+                    &window,
+                    &ctx.session,
+                    &ctx.announcer,
+                    url,
+                    fallback_url,
+                    Rc::new(move |url| {
+                        if let Some(ctx) = follow.upgrade() {
+                            open_url(&ctx, &url);
+                        }
+                    }),
+                );
+            }
+        }
+        // A mini app belongs to a conversation: it is opened in the
+        // chat it was sent to, which a profile window is not.
+        TelegramLink::WebApp { .. } | TelegramLink::MainWebApp { .. } => ctx
+            .announcer
+            .announce(Class::Info, &t!("link-open-mini-app-from-chat")),
+        TelegramLink::Unsupported { .. } => ctx
+            .announcer
+            .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+    }
+}
+
+/// Opens a bot's chat and sends it `parameter` as this account's start,
+/// which TDLib says an autostart link sends without asking.
+fn autostart_bot(ctx: &Rc<LinkContext>, username: String, parameter: String) {
+    let ctx = Rc::clone(ctx);
+    glib::spawn_future_local(async move {
+        let chat = match ctx.session.search_public_chat(&username).await {
+            Ok(chat) => chat,
+            Err(error) => {
+                ctx.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-username-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        let bot = match chat.kind {
+            ChatKind::Private { user_id }
+                if ctx
+                    .session
+                    .store
+                    .user(user_id)
+                    .is_some_and(|user| user.kind == UserKind::Bot) =>
+            {
+                user_id
+            }
+            _ => {
+                ctx.announcer
+                    .announce(Class::Urgent, &t!("chat-view-link-not-a-bot"));
+                return;
+            }
+        };
+        (ctx.open_chat)(chat.id);
+        match ctx.session.send_bot_start(bot, chat.id, &parameter).await {
+            Ok(()) => ctx
+                .announcer
+                .announce(Class::Info, &t!("chat-view-bot-started")),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-could-not-send", error = error.to_string()),
             ),
         }
     });

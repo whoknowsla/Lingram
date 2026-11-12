@@ -1023,10 +1023,10 @@ impl ChatView {
         self.inner.search_button.clone().upcast()
     }
 
-    /// Follows a link as a link in a message would be followed: Telegram
-    /// links inside Lingram, the rest through the browser rules.
-    pub fn open_link(&self, url: &str) {
-        open_url(&self.inner, url);
+    /// Follows a link Telegram gave as an object rather than an address, as
+    /// a link in a message would be followed.
+    pub fn follow_link(&self, link: TelegramLink) {
+        follow_telegram_link(&self.inner, link);
     }
 
     pub fn open_message_search(&self) {
@@ -4266,42 +4266,52 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
     let inner = Rc::clone(inner);
     glib::spawn_future_local(async move {
         match inner.session.telegram_link(&url).await {
-            Ok(TelegramLink::PublicChat {
-                username,
-                draft_text,
-                open_profile,
-            }) => open_public_chat(&inner, &username, open_profile, &draft_text),
-            Ok(TelegramLink::ChatInvite { invite_link }) => open_chat_invite(&inner, invite_link),
-            Ok(TelegramLink::Message { url }) => open_message_link(&inner, url),
-            Ok(TelegramLink::Invoice { name }) => open_named_invoice(&inner, name),
-            Ok(TelegramLink::WebApp {
-                bot_username,
-                short_name,
-                start_parameter,
-            }) => open_named_web_app(&inner, bot_username, short_name, start_parameter),
-            Ok(TelegramLink::MainWebApp {
-                bot_username,
-                start_parameter,
-            }) => open_main_web_app(&inner, bot_username, start_parameter),
-            Ok(TelegramLink::BotStart {
-                bot_username,
-                start_parameter,
-                autostart,
-            }) => start_bot(&inner, bot_username, start_parameter, autostart),
-            Ok(TelegramLink::PremiumFeatures) => open_premium(&inner),
-            Ok(TelegramLink::InstantView { url, fallback_url }) => {
-                open_instant_view(&inner, url, fallback_url)
-            }
-            Ok(TelegramLink::User { user_id }) => open_private_chat(&inner, user_id),
-            Ok(TelegramLink::Unsupported { .. }) => inner
-                .announcer
-                .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+            Ok(link) => follow_telegram_link(&inner, link),
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
                 &t!("chat-view-link-failed", error = error.to_string()),
             ),
         }
     });
+}
+
+/// Goes where a link TDLib has already read leads. A link Telegram hands
+/// over as an object, such as a Premium payment link, comes here directly:
+/// turning it back into an address loses what only the object says (an
+/// autostart bot link has no address at all).
+fn follow_telegram_link(inner: &Rc<Inner>, link: TelegramLink) {
+    match link {
+        TelegramLink::PublicChat {
+            username,
+            draft_text,
+            open_profile,
+        } => open_public_chat(inner, &username, open_profile, &draft_text),
+        TelegramLink::ChatInvite { invite_link } => open_chat_invite(inner, invite_link),
+        TelegramLink::Message { url } => open_message_link(inner, url),
+        TelegramLink::Invoice { name } => open_named_invoice(inner, name),
+        TelegramLink::WebApp {
+            bot_username,
+            short_name,
+            start_parameter,
+        } => open_named_web_app(inner, bot_username, short_name, start_parameter),
+        TelegramLink::MainWebApp {
+            bot_username,
+            start_parameter,
+        } => open_main_web_app(inner, bot_username, start_parameter),
+        TelegramLink::BotStart {
+            bot_username,
+            start_parameter,
+            autostart,
+        } => start_bot(inner, bot_username, start_parameter, autostart),
+        TelegramLink::PremiumFeatures => open_premium(inner),
+        TelegramLink::InstantView { url, fallback_url } => {
+            open_instant_view(inner, url, fallback_url)
+        }
+        TelegramLink::User { user_id } => open_private_chat(inner, user_id),
+        TelegramLink::Unsupported { .. } => inner
+            .announcer
+            .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+    }
 }
 
 /// Pays an invoice named by a link, through the ordinary checkout.
@@ -4520,9 +4530,9 @@ fn open_premium(inner: &Rc<Inner>) {
         &view_window(inner),
         &inner.session,
         &inner.announcer,
-        Rc::new(move |url| {
+        Rc::new(move |link| {
             if let Some(inner) = links.upgrade() {
-                open_url(&inner, &url);
+                follow_telegram_link(&inner, link);
             }
         }),
     );

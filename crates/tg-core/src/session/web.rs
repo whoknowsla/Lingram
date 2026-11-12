@@ -395,20 +395,6 @@ impl Session {
             .map(drop)
     }
 
-    /// Resolves an internal link object (such as a Premium payment link) to
-    /// its `t.me` address, which Lingram's link handling then follows.
-    pub async fn internal_link_url(&self, link: &Value) -> TdResult<String> {
-        let text = self
-            .handle
-            .send_raw(json!({"@type": "getInternalLink", "type": link, "is_http": true}))
-            .await?;
-        let url = text["url"].as_str().unwrap_or("").to_owned();
-        if url.is_empty() {
-            return Err(TdError::Decode("the link has no address".into()));
-        }
-        Ok(url)
-    }
-
     /// The Instant View of a web page, as TDLib's page blocks.
     pub async fn instant_view(&self, url: &str) -> TdResult<Value> {
         self.handle

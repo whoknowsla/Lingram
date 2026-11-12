@@ -1348,9 +1348,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 &window,
                 &session,
                 &announcer,
-                Rc::new(move |url| {
+                Rc::new(move |link| {
                     if let Some(chat_view) = chat_view.upgrade() {
-                        chat_view.open_link(&url);
+                        chat_view.follow_link(link);
                     }
                 }),
             );

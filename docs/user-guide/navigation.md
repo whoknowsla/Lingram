@@ -90,9 +90,11 @@ lists with `Up` and `Down`.
 Without Premium, a button for each way to subscribe follows, naming its
 length, price and any saving, such as "Subscribe for 12 months, 47.99 USD, 20
 percent off". Pressing one closes the window and follows Telegram's payment
-link, which leads to the ordinary checkout or to the bot that sells it; see
-[Paying a bot's invoice](messages.md#paying-a-bots-invoice). `Escape` or
-**Close** closes the window.
+link, which leads to the ordinary checkout or to the bot that sells it. Most
+often it opens the chat with Telegram's Premium bot and starts it for you, and
+Lingram says the bot was started; the bot then sends an invoice to pay in that
+chat. See [Paying a bot's invoice](messages.md#paying-a-bots-invoice). `Escape`
+or **Close** closes the window.
 
 ## Searching for chats
 
