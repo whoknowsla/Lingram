@@ -254,11 +254,15 @@ impl WebWindow {
                 _ => glib::Propagation::Proceed,
             }
         });
-        window.connect_destroy({
+        // In GTK 4 `destroy` comes only with the window's last reference,
+        // and the window holds itself (`keep_alive`) until `finish`: closing
+        // is seen where every close passes, `gtk_window_destroy` unrealizing
+        // it. The handlers run after the signal, not inside it.
+        window.connect_unrealize({
             let weak = weak.clone();
             move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.finish();
+                    glib::idle_add_local_once(move || inner.finish());
                 }
             }
         });
@@ -573,7 +577,11 @@ impl Inner {
         // the page is always asked.
         let asking = dialog.kind != ScriptDialogKind::LeavePage;
         if asking && inner.dialogs_blocked.get() {
-            drop(dialog);
+            // Dismissed once the signal has returned, never inside it:
+            // WebKit releases the question itself after asking, and one
+            // closed while it is still being asked is released twice (seen
+            // live: the engine crashed on the next question).
+            glib::idle_add_local_once(move || drop(dialog));
             return;
         }
         let offer_block = asking && inner.dialogs_asked.get() > 0;
@@ -708,3 +716,7 @@ fn wire_keys(inner: &Rc<Inner>) {
     });
     inner.window.add_controller(keys);
 }
+
+#[cfg(test)]
+#[path = "web_window_live_tests.rs"]
+mod live_tests;

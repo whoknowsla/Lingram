@@ -62,6 +62,18 @@ with `--ignored`. They fall into four groups:
   display) or initialise GStreamer (`voice.rs`).
 - **Native media diagnostics** that initialise the installed NTgCalls engine
   or print this machine's real call devices (`call_native.rs`).
+- **Web engine tests** that need WebKitGTK 6.0, a display and a session
+  bus: `webkit.rs` reads back the hardening of a view, and
+  `web_window_live_tests.rs` drives the real web window against a loopback
+  HTTPS server (Python 3 and OpenSSL; the certificate is trusted for that
+  window's session alone) and walks and presses the accessibility tree from
+  a second process, as a screen reader does. It checks the bridge, frames
+  from another origin, downloads, plain HTTP, an untrusted certificate,
+  closing, a mini app's events carrying no click (against a control that
+  must), the page's own questions and an Instant View article, prints
+  every observation, and fails once all have run. Run it with
+  `--nocapture` to see them; `LINGRAM_WEB_LIVE_TREE=1` also prints the
+  tree.
 - **Measurements** that time something rather than check it: native-callback
   polling cost (`calls.rs`), binding NTgCalls or libmpv once versus each time
   (`call_native.rs`, `mpv.rs`), and parsing a message page by hand versus with

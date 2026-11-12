@@ -289,7 +289,9 @@ View article Lingram rendered itself.
   universal access, data URLs in the top frame, script-opened windows,
   script clipboard access, WebRTC, camera and microphone, encrypted media,
   hyperlink auditing, DNS prefetching and full screen are off for every
-  purpose; script, WebGL and media only where the purpose needs them
+  purpose (hyperlink auditing and DNS prefetching where the running WebKit
+  still has them: from 2.50 auditing is always on, which gives a page that
+  runs script nothing it could not send itself); script, WebGL and media only where the purpose needs them
   (`Hardening`). Every permission request is denied, the file chooser is
   cancelled, notifications are dropped, and nothing is downloaded: a
   top-document response the engine would download is refused, and every
@@ -304,6 +306,8 @@ View article Lingram rendered itself.
   page an HTTPS Telegram link the page went to by itself is acted on only
   when its response turns out to be the top document's
   (`decide_main_response`): an embedded `t.me` post cannot end a payment.
+  A `tg:` link has no response, so one the page went to by itself is
+  refused: a frame from another origin was seen doing exactly that.
   No second window is ever created.
 - **The bridge is the top frame's alone.** `window.TelegramWebviewProxy`
   exists only in the top frame, and the message handler only in Lingram's
@@ -319,9 +323,14 @@ View article Lingram rendered itself.
   shown document that could have asked. A link it opens in the browser
   needs a click in the page or on one of its buttons, at most one every two
   seconds.
-- **Answers are data, never script.** An event goes back to the page as
-  `receiveEvent(<JSON>, <JSON>)` (`receive_event_script`), with U+2028 and
-  U+2029 escaped, so no string from anywhere becomes code.
+- **Answers are data, never script, and never a click.** An event goes
+  back to the page as one JSON string literal (`receive_event_script`),
+  with U+2028 and U+2029 escaped, so no string from anywhere becomes code.
+  WebKit runs anything Lingram evaluates as a user gesture, so it is
+  evaluated in Lingram's own script world only; the relay passes the answer
+  on through a `MessageChannel`, whose task carries no activation, and the
+  page's receiver runs there. A page that asks for an answer cannot use it
+  to open links or claim a press (invariant 166).
 - **Consent before anything reaches someone.** Opening a bot's app (once per
   bot per run), letting it message the account, sending it the phone number
   (a blocked bot is refused, never unblocked), paying from it and closing an

@@ -521,6 +521,10 @@ you one question after another, each question from the second on offers
 **Stop this page's questions**, which answers the rest for you until the
 page loads again.
 
+A payment page or a bank check goes back to Telegram, and closes, only when
+the page itself returns to Telegram or you clicked a Telegram link on it;
+something embedded in the page, such as an advertisement, cannot end it.
+
 Other links open outside Lingram:
 
 - web (`http` and `https`), email (`mailto`) and telephone (`tel`) links open

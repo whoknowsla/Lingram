@@ -64,6 +64,8 @@ struct Api {
     network_session_new_ephemeral: unsafe extern "C" fn() -> Ptr,
     network_session_set_tls_errors_policy: unsafe extern "C" fn(Ptr, c_int),
     settings_new: unsafe extern "C" fn() -> Ptr,
+    get_major_version: unsafe extern "C" fn() -> std::ffi::c_uint,
+    get_minor_version: unsafe extern "C" fn() -> std::ffi::c_uint,
     user_content_manager_new: unsafe extern "C" fn() -> Ptr,
     user_content_manager_register_script_message_handler:
         unsafe extern "C" fn(Ptr, *const c_char, *const c_char) -> Gboolean,
@@ -170,6 +172,8 @@ impl Api {
                     "webkit_network_session_set_tls_errors_policy"
                 ),
                 settings_new: sym!("webkit_settings_new"),
+                get_major_version: sym!("webkit_get_major_version"),
+                get_minor_version: sym!("webkit_get_minor_version"),
                 user_content_manager_new: sym!("webkit_user_content_manager_new"),
                 user_content_manager_register_script_message_handler: sym!(
                     "webkit_user_content_manager_register_script_message_handler"
@@ -420,7 +424,9 @@ impl WebView {
                 from_glib_full((api.user_content_manager_new)() as *mut glib::gobject_ffi::GObject);
             (session, settings, manager)
         };
-        harden(&settings, hardening);
+        // SAFETY: plain version reads.
+        let version = unsafe { ((api.get_major_version)(), (api.get_minor_version)()) };
+        harden(&settings, hardening, version);
         if hardening.bridge {
             install_bridge(api, &manager).map_err(WebViewError::Failed)?;
         }
@@ -451,6 +457,13 @@ impl WebView {
         Ok(view)
     }
 
+    /// The engine's own view object, for the tests that reach past this
+    /// wrapper.
+    #[cfg(test)]
+    pub(crate) fn object(&self) -> &glib::Object {
+        &self.object
+    }
+
     pub fn set_handlers(&self, handlers: Handlers) {
         *self.handlers.borrow_mut() = handlers;
     }
@@ -476,19 +489,38 @@ impl WebView {
         unsafe { (self.api.web_view_load_html)(self.ptr(), html.as_ptr(), base.as_ptr()) };
     }
 
-    /// Runs `script` in the page's own world, ignoring its result.
+    /// Runs `script` in Lingram's bridge world, where no page script runs,
+    /// ignoring its result. WebKit runs it as if the user had just acted,
+    /// which is why nothing Lingram evaluates runs in the page's world: an
+    /// answer reaches the page through the relay, outside that activation
+    /// (`tg_core::web::receive_event_script`).
+    pub fn run_bridge_script(&self, script: &str) {
+        self.evaluate(Some(BRIDGE_WORLD), script);
+    }
+
+    /// Runs `script` in the page's own world, as if the user had just acted:
+    /// the tests' stand-in for a click.
+    #[cfg(test)]
     pub fn run_script(&self, script: &str) {
+        self.evaluate(None, script);
+    }
+
+    fn evaluate(&self, world: Option<&str>, script: &str) {
         let Ok(script) = CString::new(script) else {
             return;
         };
-        // SAFETY: a live view; `-1` means the script is NUL-terminated; no
-        // world (the page's), no source URI, no cancellable, no callback.
+        let world = world.and_then(|world| CString::new(world).ok());
+        // SAFETY: a live view; `-1` means the script is NUL-terminated; the
+        // world is null (the page's) or a NUL-terminated name kept across
+        // the call; no source URI, no cancellable, no callback.
         unsafe {
             (self.api.web_view_evaluate_javascript)(
                 self.ptr(),
                 script.as_ptr(),
                 -1,
-                std::ptr::null(),
+                world
+                    .as_ref()
+                    .map_or(std::ptr::null(), |world| world.as_ptr()),
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 None,
@@ -848,13 +880,29 @@ fn emit_load(handlers: &Option<Rc<RefCell<Handlers>>>, event: LoadEvent) {
     }
 }
 
-/// Settings for what the window shows; every property is checked to exist
-/// first, so an older or newer WebKit without one is not a crash.
-fn harden(settings: &glib::Object, hardening: Hardening) {
+/// Settings WebKit has retired, with the release that retired each: from
+/// then on it does nothing, and writing it (or reading it) prints a warning.
+/// Hyperlink auditing is always on from 2.50; what a `ping` link sends, a page
+/// that runs script can send anyway, and Lingram's own article has none.
+const RETIRED_SETTINGS: [(&str, (u32, u32)); 3] = [
+    ("enable-offline-web-application-cache", (2, 44)),
+    ("enable-dns-prefetching", (2, 48)),
+    ("enable-hyperlink-auditing", (2, 50)),
+];
+
+/// Settings for what the window shows, against WebKit `version` (major,
+/// minor). Every property is checked to exist first, so an older or newer
+/// WebKit without one is not a crash; one this version has retired is left
+/// alone.
+fn harden(settings: &glib::Object, hardening: Hardening, version: (u32, u32)) {
     let set = |name: &str, value: bool| {
-        if settings
-            .find_property(name)
-            .is_some_and(|spec| spec.value_type() == bool::static_type())
+        let retired = RETIRED_SETTINGS
+            .iter()
+            .any(|(retired, since)| *retired == name && version >= *since);
+        if !retired
+            && settings
+                .find_property(name)
+                .is_some_and(|spec| spec.value_type() == bool::static_type())
         {
             settings.set_property(name, value);
         }
@@ -948,9 +996,25 @@ unsafe fn owned(raw: *const c_char) -> String {
     }
 }
 
+/// A WebKit function the view itself never calls, for the tests that read
+/// back what it set. WebKit must already be loaded.
+///
+/// # Safety
+/// The caller casts the pointer to the function's real C signature.
+#[cfg(test)]
+pub(crate) unsafe fn test_symbol(name: &CStr) -> Ptr {
+    let library = c"libwebkitgtk-6.0.so.4";
+    let handle = libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+    assert!(!handle.is_null(), "WebKitGTK is not loaded");
+    let symbol = libc::dlsym(handle, name.as_ptr());
+    assert!(!symbol.is_null(), "no {name:?} in WebKitGTK");
+    symbol
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glib::translate::from_glib_none;
     use tg_core::web::WebPurpose;
 
     /// Builds a view against the installed engine and reads back what the
@@ -959,8 +1023,10 @@ mod tests {
     #[test]
     #[ignore = "requires WebKitGTK 6.0 and a display"]
     fn a_view_is_built_with_its_hardening() {
-        let _globals = crate::process_globals::lock();
-        gtk::init().expect("GTK initializes");
+        crate::process_globals::with_gtk(view_hardening_reads_back);
+    }
+
+    fn view_hardening_reads_back() {
         Api::shared().expect("WebKitGTK loads");
         for purpose in [
             WebPurpose::PaymentForm,
@@ -970,7 +1036,26 @@ mod tests {
             let hardening = purpose.hardening();
             let view = WebView::new(hardening, purpose.content_security_policy())
                 .expect("a view is built");
-            let settings = view.object.property::<glib::Object>("settings");
+            // `settings` is write-only on the view; its getter reads it.
+            // SAFETY: the C signature of `webkit_web_view_get_settings`, on a
+            // live view; the settings are borrowed, so a reference is taken.
+            let settings: glib::Object = unsafe {
+                let get: unsafe extern "C" fn(Ptr) -> Ptr =
+                    std::mem::transmute(test_symbol(c"webkit_web_view_get_settings"));
+                from_glib_none(get(view.ptr()) as *mut glib::gobject_ffi::GObject)
+            };
+            // SAFETY: plain version reads.
+            let version = unsafe {
+                (
+                    (view.api.get_major_version)(),
+                    (view.api.get_minor_version)(),
+                )
+            };
+            for (name, since) in RETIRED_SETTINGS {
+                if version < since {
+                    assert!(!settings.property::<bool>(name), "{name} is on");
+                }
+            }
             assert_eq!(
                 settings.property::<bool>("enable-javascript"),
                 hardening.javascript
@@ -992,7 +1077,7 @@ mod tests {
             }
             assert!(view.uri().is_empty());
             assert!(!view.can_go_back());
-            view.run_script(&tg_core::web::receive_event_script(
+            view.run_bridge_script(&tg_core::web::receive_event_script(
                 "theme_changed",
                 &serde_json::Value::Null,
             ));

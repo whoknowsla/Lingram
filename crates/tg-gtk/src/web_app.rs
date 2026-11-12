@@ -332,7 +332,7 @@ impl App {
         }
         self.window
             .view()
-            .run_script(&receive_event_script(name, payload));
+            .run_bridge_script(&receive_event_script(name, payload));
     }
 
     /// Whether `document` may talk to Lingram: it must be served over

@@ -10,6 +10,16 @@
 //! through the bridge ([`parse_bridge`]) and the script that answers it
 //! ([`receive_event_script`]).
 //!
+//! Answers go the other way round. WebKit runs a script Lingram evaluates as
+//! if the user had just acted, so a page handling an answer inside it could
+//! navigate, or tell Lingram it was pressed, whenever it asked for an answer
+//! (seen live: `location.href` and `navigator.userActivation` both counted
+//! the delivery as a click). The answer is therefore evaluated in
+//! [`BRIDGE_WORLD`], where no page script runs, and only posted there on a
+//! `MessageChannel`; the relay hands it to the page from that message's own
+//! task, which carries no activation, and the shim calls the page's
+//! receiver.
+//!
 //! The bridge is the one way a page reaches Lingram. A page script calls
 //! `window.TelegramWebviewProxy.postEvent(name, data)`, which [`PAGE_SHIM`]
 //! defines in the top frame only. The shim does not hold the message handler:
@@ -136,7 +146,9 @@ pub enum Navigation {
 ///   moment it loaded. So an HTTPS Telegram link the page went to by itself
 ///   is let through here and decided when its response arrives, which does
 ///   say whether it is the top document ([`decide_main_response`]). A `tg:`
-///   link never has a response, so it is decided here.
+///   link never has a response, so one the page went to by itself is
+///   refused: any frame can make it, and a provider's own return to
+///   Telegram is an HTTPS link. One the user clicked is handed over.
 /// * An Instant View article is Lingram's own document: following a link
 ///   from it leaves the window, through Lingram's link rules.
 pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> Navigation {
@@ -151,10 +163,12 @@ pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> 
     if is_telegram_link(&url) {
         return match purpose {
             WebPurpose::MiniApp if !user_gesture => Navigation::Refuse,
-            WebPurpose::PaymentForm | WebPurpose::PaymentVerification
-                if !user_gesture && url.scheme() == "https" =>
-            {
-                Navigation::Allow
+            WebPurpose::PaymentForm | WebPurpose::PaymentVerification if !user_gesture => {
+                if url.scheme() == "https" {
+                    Navigation::Allow
+                } else {
+                    Navigation::Refuse
+                }
             }
             _ => Navigation::Telegram(uri.to_owned()),
         };
@@ -249,9 +263,27 @@ pub const MAX_BRIDGE_MESSAGE: usize = 256 * 1024;
 /// The message is the JSON array `[name, data]`, with `data` the string the
 /// Telegram script library already stringified; anything else is
 /// stringified here.
+///
+/// It also hands the page the answers the relay leaves on the top document
+/// (`data-lingram-event`, `[name, payload]`), calling
+/// `Telegram.WebView.receiveEvent`, the receiver the Telegram script library
+/// defines.
 pub const PAGE_SHIM: &str = r#"(function () {
   if (window.top !== window || window.TelegramWebviewProxy) { return; }
   var root = document.documentElement;
+  var parse = JSON.parse;
+  document.addEventListener("lingram-event", function () {
+    var top = document.documentElement;
+    if (!top) { return; }
+    var message = top.getAttribute("data-lingram-event");
+    top.removeAttribute("data-lingram-event");
+    var event;
+    try { event = parse(message); } catch (error) { return; }
+    var receiver = window.Telegram && window.Telegram.WebView;
+    if (event && receiver && typeof receiver.receiveEvent === "function") {
+      receiver.receiveEvent(event[0], event[1]);
+    }
+  }, true);
   function postEvent(eventType, eventData) {
     var data = typeof eventData === "string" ? eventData
       : JSON.stringify(eventData === undefined ? null : eventData);
@@ -277,7 +309,22 @@ pub const PAGE_SHIM: &str = r#"(function () {
 /// and `active` whether the user had just clicked or pressed a key in the
 /// page (`navigator.userActivation.isActive`), `null` where the engine
 /// cannot say.
-pub const WORLD_RELAY: &str = r#"document.addEventListener("lingram-bridge", function () {
+///
+/// It also defines `lingramDeliver`, in this world only, which
+/// [`receive_event_script`] calls: the answer is posted on a
+/// `MessageChannel` and left for the shim from that message's task, outside
+/// the activation WebKit gives Lingram's own script.
+pub const WORLD_RELAY: &str = r#"(function () {
+  var answers = new MessageChannel();
+  answers.port1.onmessage = function (event) {
+    var root = document.documentElement;
+    if (!root || typeof event.data !== "string") { return; }
+    root.setAttribute("data-lingram-event", event.data);
+    document.dispatchEvent(new Event("lingram-event"));
+  };
+  window.lingramDeliver = function (message) { answers.port2.postMessage(message); };
+})();
+document.addEventListener("lingram-bridge", function () {
   var root = document.documentElement;
   if (!root) { return; }
   var message = root.getAttribute("data-lingram-bridge");
@@ -369,22 +416,21 @@ pub fn parse_bridge(raw: &str) -> Option<BridgeMessage> {
     })
 }
 
-/// The script that delivers an event to a page, through the receiver the
-/// Telegram script library defines. Both arguments are JSON literals, so no
-/// text from anywhere becomes script. U+2028 and U+2029, which JSON allows
-/// in strings, are escaped as well.
+/// The script that delivers an event to a page, evaluated in
+/// [`BRIDGE_WORLD`]: it hands `[name, payload]` to the relay's
+/// `lingramDeliver`, and the page's receiver gets it from there (see the
+/// module's notes on activation). The message is one JSON string literal,
+/// so no text from anywhere becomes script; U+2028 and U+2029, which JSON
+/// allows in strings, are escaped as well.
 pub fn receive_event_script(name: &str, payload: &Value) -> String {
-    let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
-    let payload = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
-    let escape = |text: String| {
-        text.replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029")
-    };
+    let message = json!([name, payload]).to_string();
+    let literal = serde_json::to_string(&message)
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     format!(
-        "(function(){{var w=window.Telegram&&window.Telegram.WebView;\
-         if(w&&typeof w.receiveEvent==='function'){{w.receiveEvent({},{});}}}})();",
-        escape(name),
-        escape(payload)
+        "(function(){{var deliver=window.lingramDeliver;\
+         if(typeof deliver==='function'){{deliver({literal});}}}})();"
     )
 }
 
@@ -575,15 +621,25 @@ mod tests {
             decide_main_response(WebPurpose::MiniApp, "https://t.me/x"),
             Navigation::Allow
         );
-        // A `tg:` link never loads, so it cannot wait for a response.
-        assert_eq!(
-            decide_navigation(
-                WebPurpose::PaymentVerification,
-                "tg://resolve?domain=shop",
-                false
-            ),
-            Navigation::Telegram("tg://resolve?domain=shop".to_owned())
-        );
+        // A `tg:` link never loads, so it cannot wait for a response, and
+        // a frame inside the page can make it as easily as the page: one
+        // the page went to by itself is refused, one the user clicked is
+        // handed over. Seen live: a frame from another origin sent itself
+        // to a `tg:` link and the payment ended.
+        for p in [WebPurpose::PaymentForm, WebPurpose::PaymentVerification] {
+            assert_eq!(
+                decide_navigation(p, "tg://resolve?domain=shop", false),
+                Navigation::Refuse
+            );
+            assert_eq!(
+                decide_navigation(p, "http://t.me/shop", false),
+                Navigation::Refuse
+            );
+            assert_eq!(
+                decide_navigation(p, "tg://resolve?domain=shop", true),
+                Navigation::Telegram("tg://resolve?domain=shop".to_owned())
+            );
+        }
     }
 
     #[test]
@@ -716,9 +772,20 @@ mod tests {
             "popup_closed",
             &json!({"button_id": "x');alert(1);//\u{2028}"}),
         );
-        assert!(script
-            .contains(r#"receiveEvent("popup_closed",{"button_id":"x');alert(1);//\u2028"})"#));
+        assert!(script.contains(
+            r#"deliver("[\"popup_closed\",{\"button_id\":\"x');alert(1);//\u2028\"}]")"#
+        ));
         assert!(!script.contains('\u{2028}'));
+        // The literal is the message itself, once decoded as a string.
+        let start = script.find("deliver(\"").unwrap() + "deliver(".len();
+        let end = script.rfind(");}").unwrap();
+        let literal = script[start..end].replace("\\u2028", "\u{2028}");
+        let message: String = serde_json::from_str(&literal).unwrap();
+        let event: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(
+            event,
+            json!(["popup_closed", {"button_id": "x');alert(1);//\u{2028}"}])
+        );
     }
 
     #[test]

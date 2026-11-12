@@ -87,8 +87,10 @@ impl Form {
     /// name. The form lives as long as its window: every handler holds it
     /// weakly, so this is the one strong hold, dropped when the window goes.
     fn present(self: &Rc<Self>) {
+        // On `unrealize`, which every close passes: in GTK 4 `destroy` comes
+        // only with the window's last reference, and this hold is one.
         let keep = RefCell::new(Some(Rc::clone(self)));
-        self.window.connect_destroy(move |_| {
+        self.window.connect_unrealize(move |_| {
             keep.borrow_mut().take();
         });
         let buttons = button_row();
