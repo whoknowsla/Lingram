@@ -238,13 +238,13 @@ pub fn present(
         });
     }
     window.present();
+    // Focus starts in the box. A narrowed search is filled at once, and its
+    // first page moves focus onto the first result (`request_page`); put on
+    // the list while it is still empty, focus would rest on the bare list
+    // box and the first arrow would leave it.
+    entry.grab_focus();
     if narrowing.is_narrowed() {
-        // The list is the point: it is filled at once, and the box narrows
-        // it by words.
         schedule_query(&inner, String::new());
-        focus::focus_list(&inner.list);
-    } else {
-        entry.grab_focus();
     }
 }
 
@@ -372,6 +372,9 @@ fn request_page(
                     let text = results_status(&query, shown, page.total_count);
                     inner.status.set_label(&text);
                     inner.announcer.announce(Class::Info, &text);
+                    if !append && query.is_empty() && inner.narrowing.is_narrowed() {
+                        focus::focus_list_row(&inner.list);
+                    }
                     if append {
                         let target = if page_count > 0 {
                             shown_before

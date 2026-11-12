@@ -27,6 +27,7 @@ pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: b
         chat_id: 1,
         sender_user_id: Some(sender),
         sender_chat_id: None,
+        via_bot_user_id: None,
         date,
         edit_date: 0,
         is_outgoing: outgoing,
@@ -3077,6 +3078,9 @@ pub struct Message {
     pub chat_id: ChatId,
     pub sender_user_id: Option<UserId>,
     pub sender_chat_id: Option<ChatId>,
+    /// The bot a person sent this through (an inline result), which owns
+    /// its buttons: a mini app button on it opens that bot's app.
+    pub via_bot_user_id: Option<UserId>,
     pub date: i64,
     pub edit_date: i64,
     pub is_outgoing: bool,
@@ -3361,6 +3365,7 @@ impl Message {
             chat_id: v["chat_id"].as_i64().unwrap_or(0),
             sender_user_id,
             sender_chat_id,
+            via_bot_user_id: v["via_bot_user_id"].as_i64().filter(|id| *id > 0),
             date: v["date"].as_i64().unwrap_or(0),
             edit_date: v["edit_date"].as_i64().unwrap_or(0),
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
@@ -3490,6 +3495,24 @@ mod message_thread_tests {
         }));
         assert_eq!(message.topic, Some(MessageTopic::Thread(90)));
         assert_eq!(message.reply_info.unwrap().reply_count, 3);
+    }
+
+    /// An inline result names the bot it came through, which owns its
+    /// buttons; TDLib's 0 means none.
+    #[test]
+    fn the_bot_a_message_came_through_is_kept() {
+        let text = json!({
+            "@type": "messageText",
+            "text": {"@type": "formattedText", "text": "Result", "entities": []}
+        });
+        let via = Message::parse(&json!({
+            "id": 1, "chat_id": 7, "via_bot_user_id": 77, "content": text.clone()
+        }));
+        assert_eq!(via.via_bot_user_id, Some(77));
+        let direct = Message::parse(&json!({
+            "id": 2, "chat_id": 7, "via_bot_user_id": 0, "content": text
+        }));
+        assert_eq!(direct.via_bot_user_id, None);
     }
 
     #[test]

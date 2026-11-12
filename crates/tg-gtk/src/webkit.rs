@@ -10,8 +10,9 @@
 //! Every window gets a web view of its own with an ephemeral network session
 //! (nothing it stores outlives the window), settings hardened for what it
 //! shows (`tg_core::web::Hardening`), TLS errors refused, every permission
-//! request denied, no downloads, no file chooser, no notifications, no full
-//! screen and no pop-up windows. Navigation is decided by
+//! request denied, no downloads (every download the engine starts is
+//! cancelled before it chooses a file, whatever started it), no file
+//! chooser, no notifications, no full screen and no pop-up windows. Navigation is decided by
 //! `tg_core::web::decide_navigation` through [`NavigationHandler`].
 //!
 //! Nothing here runs off the GTK main thread, and no Rust function is handed
@@ -44,6 +45,12 @@ const INJECT_TOP_FRAME: c_int = 1;
 const INJECT_AT_DOCUMENT_START: c_int = 0;
 
 const TLS_ERRORS_POLICY_FAIL: c_int = 1;
+
+/// `WEBKIT_NETWORK_ERROR_CANCELLED` and
+/// `WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE`: a load
+/// stopped on purpose, by a new navigation, `stop()` or a refused response.
+const NETWORK_ERROR_CANCELLED: c_int = 302;
+const POLICY_ERROR_FRAME_LOAD_INTERRUPTED: c_int = 102;
 
 const SCRIPT_DIALOG_ALERT: c_int = 0;
 const SCRIPT_DIALOG_CONFIRM: c_int = 1;
@@ -104,6 +111,11 @@ struct Api {
     uri_request_get_uri: unsafe extern "C" fn(Ptr) -> *const c_char,
     response_policy_decision_is_mime_type_supported: unsafe extern "C" fn(Ptr) -> Gboolean,
     response_policy_decision_is_main_frame_main_resource: unsafe extern "C" fn(Ptr) -> Gboolean,
+    response_policy_decision_get_response: unsafe extern "C" fn(Ptr) -> Ptr,
+    uri_response_get_uri: unsafe extern "C" fn(Ptr) -> *const c_char,
+    download_cancel: unsafe extern "C" fn(Ptr),
+    network_error_quark: unsafe extern "C" fn() -> glib::ffi::GQuark,
+    policy_error_quark: unsafe extern "C" fn() -> glib::ffi::GQuark,
     permission_request_deny: unsafe extern "C" fn(Ptr),
     file_chooser_request_cancel: unsafe extern "C" fn(Ptr),
     script_dialog_get_message: unsafe extern "C" fn(Ptr) -> *const c_char,
@@ -127,10 +139,15 @@ const NO_DL_DETAIL: &str = "the dynamic loader gave no detail";
 impl Api {
     /// Loaded once and kept: unloading a library that registered GTK types
     /// and runs helper processes is not something it supports. A failure is
-    /// kept too.
+    /// not kept, so installing WebKitGTK while Lingram runs is enough: the
+    /// next page tries again.
     fn shared() -> Result<&'static Api, String> {
-        static API: OnceLock<Result<Api, String>> = OnceLock::new();
-        API.get_or_init(Api::load).as_ref().map_err(Clone::clone)
+        static API: OnceLock<Api> = OnceLock::new();
+        if let Some(api) = API.get() {
+            return Ok(api);
+        }
+        let api = Api::load()?;
+        Ok(API.get_or_init(|| api))
     }
 
     fn load() -> Result<Api, String> {
@@ -184,6 +201,13 @@ impl Api {
                 response_policy_decision_is_main_frame_main_resource: sym!(
                     "webkit_response_policy_decision_is_main_frame_main_resource"
                 ),
+                response_policy_decision_get_response: sym!(
+                    "webkit_response_policy_decision_get_response"
+                ),
+                uri_response_get_uri: sym!("webkit_uri_response_get_uri"),
+                download_cancel: sym!("webkit_download_cancel"),
+                network_error_quark: sym!("webkit_network_error_quark"),
+                policy_error_quark: sym!("webkit_policy_error_quark"),
                 permission_request_deny: sym!("webkit_permission_request_deny"),
                 file_chooser_request_cancel: sym!("webkit_file_chooser_request_cancel"),
                 script_dialog_get_message: sym!("webkit_script_dialog_get_message"),
@@ -249,6 +273,19 @@ pub(crate) struct NavigationRequest {
 
 /// Answers whether a navigation may go ahead in the view.
 pub(crate) type NavigationHandler = Rc<dyn Fn(&NavigationRequest) -> bool>;
+
+/// Answers whether the top document's response, from the address given,
+/// may be shown. The one decision that knows it is about the top document.
+pub(crate) type MainResponseHandler = Rc<dyn Fn(&str) -> bool>;
+
+/// Why a view could not be made.
+#[derive(Debug)]
+pub(crate) enum WebViewError {
+    /// WebKitGTK 6.0 could not be loaded.
+    Unavailable(String),
+    /// It loaded, but the view could not be set up.
+    Failed(String),
+}
 
 /// A script dialog the page opened (`alert`, `confirm`, `prompt`,
 /// "leave this page?"). The handler answers it later through
@@ -324,8 +361,12 @@ pub(crate) enum LoadEvent {
     CertificateRefused {
         uri: String,
     },
-    /// The page tried to download a file, which a web window never does.
+    /// The page's own load turned out to be a file to download, which a web
+    /// window never does; the page stays as it was.
     DownloadRefused,
+    /// The page started a download some other way (a `download` link, the
+    /// context menu); it was cancelled before anything was written.
+    DownloadCancelled,
     /// The page's process ended (a crash, or too much memory).
     Crashed,
 }
@@ -334,7 +375,11 @@ pub(crate) enum LoadEvent {
 #[derive(Default)]
 pub(crate) struct Handlers {
     pub navigation: Option<NavigationHandler>,
+    pub main_response: Option<MainResponseHandler>,
     pub load: Option<Rc<dyn Fn(LoadEvent)>>,
+    /// The view's address changed, including moves inside the page
+    /// (`history.pushState`, `#fragment`) that load nothing.
+    pub uri_changed: Option<Rc<dyn Fn()>>,
     pub title: Option<Rc<dyn Fn(String)>>,
     pub bridge: Option<Rc<dyn Fn(String)>>,
     pub script_dialog: Option<Rc<dyn Fn(ScriptDialog)>>,
@@ -357,8 +402,8 @@ impl WebView {
     pub fn new(
         hardening: Hardening,
         content_security_policy: Option<&str>,
-    ) -> Result<WebView, String> {
-        let api = Api::shared()?;
+    ) -> Result<WebView, WebViewError> {
+        let api = Api::shared().map_err(WebViewError::Unavailable)?;
         // SAFETY: each constructor returns a new full reference, adopted by
         // `from_glib_full`; the pointers are GObjects of the types named.
         let (session, settings, manager) = unsafe {
@@ -377,7 +422,7 @@ impl WebView {
         };
         harden(&settings, hardening);
         if hardening.bridge {
-            install_bridge(api, &manager)?;
+            install_bridge(api, &manager).map_err(WebViewError::Failed)?;
         }
         // SAFETY: registers the type if WebKit has not yet; returns its id.
         let view_type: glib::Type = unsafe { from_glib((api.web_view_get_type)()) };
@@ -392,7 +437,7 @@ impl WebView {
         let widget = object
             .clone()
             .downcast::<gtk::Widget>()
-            .map_err(|_| "the web view is not a GTK widget".to_owned())?;
+            .map_err(|_| WebViewError::Failed("the web view is not a GTK widget".to_owned()))?;
         widget.set_vexpand(true);
         widget.set_hexpand(true);
         let view = WebView {
@@ -402,6 +447,7 @@ impl WebView {
             handlers: Rc::new(RefCell::new(Handlers::default())),
         };
         view.wire_signals(&manager);
+        view.refuse_downloads(&session);
         Ok(view)
     }
 
@@ -451,6 +497,10 @@ impl WebView {
         }
     }
 
+    /// The view's active address. Never used to decide where a message came
+    /// from, or which document is shown: while a page loads, it is already
+    /// the address being loaded.
+    #[cfg(test)]
     pub fn uri(&self) -> String {
         // SAFETY: a live view; the string is owned by the view, copied here.
         unsafe { owned((self.api.web_view_get_uri)(self.ptr())) }
@@ -512,19 +562,31 @@ impl WebView {
                             allowed && kind == POLICY_NAVIGATION_ACTION
                         }
                         POLICY_RESPONSE => {
+                            let main = (api.response_policy_decision_is_main_frame_main_resource)(
+                                decision_ptr,
+                            ) != 0;
                             let supported =
                                 (api.response_policy_decision_is_mime_type_supported)(decision_ptr)
                                     != 0;
                             if !supported {
-                                let main = (api
-                                    .response_policy_decision_is_main_frame_main_resource)(
-                                    decision_ptr,
-                                ) != 0;
                                 if main {
                                     emit_load(&handlers, LoadEvent::DownloadRefused);
                                 }
+                                false
+                            } else if main {
+                                let response =
+                                    (api.response_policy_decision_get_response)(decision_ptr);
+                                let uri = if response.is_null() {
+                                    String::new()
+                                } else {
+                                    owned((api.uri_response_get_uri)(response))
+                                };
+                                let handler =
+                                    handlers.and_then(|h| h.borrow().main_response.clone());
+                                handler.is_none_or(|handler| handler(&uri))
+                            } else {
+                                true
                             }
-                            supported
                         }
                         _ => false,
                     }
@@ -577,16 +639,33 @@ impl WebView {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                let message = values
+                let error = values
                     .get(3)
-                    .and_then(|value| value.get::<glib::Error>().ok())
-                    .map(|error| error.message().to_owned())
-                    .unwrap_or_default();
-                // Stopping a load to answer a navigation is not a failure.
-                if !message.is_empty() && !message.contains("interrupted") {
+                    .and_then(|value| value.get::<glib::Error>().ok());
+                // A load stopped on purpose — a new navigation, `stop()`, a
+                // refused response — is not a failure. Told apart by the
+                // error's domain and code: its message is translated.
+                let deliberate = error.as_ref().is_some_and(|error| {
+                    // SAFETY: a live `GError` of this emission, read only.
+                    let (domain, code) = unsafe {
+                        let raw: *const glib::ffi::GError = error.to_glib_none().0;
+                        ((*raw).domain, (*raw).code)
+                    };
+                    // SAFETY: plain quark lookups.
+                    let (network, policy) =
+                        unsafe { ((api.network_error_quark)(), (api.policy_error_quark)()) };
+                    (domain == network && code == NETWORK_ERROR_CANCELLED)
+                        || (domain == policy && code == POLICY_ERROR_FRAME_LOAD_INTERRUPTED)
+                });
+                if !deliberate {
+                    let message = error
+                        .map(|error| error.message().to_owned())
+                        .unwrap_or_default();
                     emit_load(&handlers.upgrade(), LoadEvent::Failed { uri, message });
                 }
-                Some(false.to_value())
+                // Handled: WebKit's own error page is not loaded over the
+                // page; the window's status line says what happened.
+                Some(true.to_value())
             }
         });
 
@@ -696,6 +775,18 @@ impl WebView {
             }
         });
 
+        self.object.connect_notify_local(Some("uri"), {
+            let handlers = handlers.clone();
+            move |_, _| {
+                let handler = handlers
+                    .upgrade()
+                    .and_then(|h| h.borrow().uri_changed.clone());
+                if let Some(handler) = handler {
+                    handler();
+                }
+            }
+        });
+
         self.object.connect_notify_local(Some("title"), {
             let handlers = handlers.clone();
             move |object, _| {
@@ -725,6 +816,25 @@ impl WebView {
             let handler = handlers.upgrade().and_then(|h| h.borrow().bridge.clone());
             if let Some(handler) = handler {
                 handler(text);
+            }
+            None
+        });
+    }
+}
+
+impl WebView {
+    /// Every download the session starts is cancelled at once, before it
+    /// asks for a destination, so nothing is written: a `download` link, the
+    /// context menu's download items and a response turned into a download
+    /// all end here.
+    fn refuse_downloads(&self, session: &glib::Object) {
+        let api = self.api;
+        let handlers = Rc::downgrade(&self.handlers);
+        session.connect_local("download-started", false, move |values| {
+            if let Some(download) = values.get(1).and_then(|v| v.get::<glib::Object>().ok()) {
+                // SAFETY: a live `WebKitDownload` of this emission.
+                unsafe { (api.download_cancel)(download.as_ptr() as Ptr) };
+                emit_load(&handlers.upgrade(), LoadEvent::DownloadCancelled);
             }
             None
         });

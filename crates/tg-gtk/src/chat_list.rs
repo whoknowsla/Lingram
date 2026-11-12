@@ -30,6 +30,8 @@ use crate::prefs::Prefs;
 use crate::{calls, focus, menu, style};
 
 const PAGE: usize = 40;
+/// Telegram's service-notifications account, whose chat cannot be archived.
+const SERVICE_NOTIFICATIONS_USER_ID: i64 = 777_000;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
 type ModalHandler = Rc<dyn Fn(bool)>;
 type CallHandler = Rc<dyn Fn(CallMedia, ChatId)>;
@@ -139,6 +141,7 @@ impl ChatListSelection {
                 .is_some_and(|focus| {
                     focus.is_ancestor(&controller.list) || focus == controller.list
                 })
+                && !crate::focus::focus_is_inside_popover(&controller.window)
         })
     }
 
@@ -477,6 +480,11 @@ fn wire_selection_keys(controller: &Rc<Controller>) {
         let Some(controller) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
+        // A menu over the list is parented into it, so its keys pass through
+        // here first: they are the menu's, not the list's.
+        if crate::focus::focus_is_inside_popover(&controller.window) {
+            return glib::Propagation::Proceed;
+        }
         let focused = controller
             .list
             .focus_child()
@@ -557,6 +565,9 @@ fn open_selection_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
     let acting = Rc::clone(controller);
     let closing = Rc::clone(controller);
     let focused_chat = focused.as_ref().map(row_chat_id);
+    // While the menu is up it owns Escape: without this, Escape would reach
+    // the chat list's own rung and clear the selection under the open menu.
+    controller.set_modal(true);
     menu::present(
         &controller.list,
         anchor,
@@ -568,6 +579,7 @@ fn open_selection_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             }
         },
         move || {
+            closing.set_modal(false);
             let index = focused_chat
                 .and_then(|chat_id| closing.order.borrow().iter().position(|id| *id == chat_id));
             match index.and_then(|index| closing.list.row_at_index(index as i32)) {
@@ -607,6 +619,12 @@ fn run_selection_action(
         }
         let mut outcome = BulkOutcome::new();
         let mut deleted = Vec::new();
+        // The selection as it is now, after the question: a chat that left
+        // the list meanwhile left the selection, and is not acted on.
+        let ids: Vec<ChatId> = ids
+            .into_iter()
+            .filter(|chat_id| controller.selection.borrow().contains(*chat_id))
+            .collect();
         for chat_id in ids {
             let Some(chat) = controller.session.store.chat(chat_id) else {
                 outcome.record(Err(t!("chat-list-chat-gone")));
@@ -1611,6 +1629,10 @@ impl Controller {
                         is_unread: chat_is_unread(&chat),
                         can_be_deleted: chat.can_be_deleted(),
                         is_saved_messages: chat.is_saved_messages(my_id),
+                        // Saved Messages and Telegram's service notifications
+                        // cannot be archived; TDLib refuses both.
+                        can_be_archived: !chat.is_saved_messages(my_id)
+                            && chat.kind.peer_user_id() != Some(SERVICE_NOTIFICATIONS_USER_ID),
                     },
                 ))
             })

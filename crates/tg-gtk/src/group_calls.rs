@@ -82,6 +82,9 @@ struct Inner {
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// Whether the native-engine drain timer is currently installed.
     polling: Cell<bool>,
+    /// The engine has been told to be stuck once; said again only after it
+    /// answered in between.
+    stall_said: Cell<bool>,
     /// Each participant's last known mute state, so a change can be reported
     /// once, and the call it was collected in.
     ///
@@ -126,6 +129,13 @@ struct ActiveCall {
     /// cleared on the way out, so this is what remembers that the screen may
     /// still be going out until the engine says otherwise.
     share_stopping: bool,
+    /// A stop that failed: the screen may still be out, so whatever ends
+    /// the share later (a rejoin, the end of the call) still says it.
+    share_unconfirmed: bool,
+    /// Unmute once this join connects, as the user asked to join unmuted.
+    /// Spent on that first connection: a rejoin after a network loss keeps
+    /// the microphone as the user left it.
+    unmute_pending: bool,
     /// Which attempt the pending share belongs to.
     ///
     /// `startGroupCallScreenSharing` is awaited, and in that window the user
@@ -199,6 +209,7 @@ impl Coordinator {
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
+                stall_said: Cell::new(false),
                 mute_states: RefCell::new((None, HashMap::new())),
                 join_generation: Cell::new(0),
             }),
@@ -536,6 +547,11 @@ impl Coordinator {
             sharing: false,
             share_pending: false,
             share_stopping: false,
+            share_unconfirmed: false,
+            unmute_pending: self
+                .inner
+                .prefs
+                .read(|settings| settings.join_video_chats_unmuted),
             share_generation: 0,
             join_generation,
             force_retried: false,
@@ -663,6 +679,20 @@ impl Coordinator {
     }
 
     fn poll_once(self: &Rc<Self>) {
+        let stalled = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .and_then(|active| active.engine.as_ref())
+            .is_some_and(GroupEngine::is_stalled);
+        // A native call that never returns would otherwise leave a mute or a
+        // stop with no answer at all, and the microphone's state unknown.
+        if stalled && !self.inner.stall_said.replace(true) {
+            self.announce(&t!("call-native-not-answering"), Class::Urgent);
+        } else if !stalled {
+            self.inner.stall_said.set(false);
+        }
         let mut events = Vec::new();
         if let Some(active) = self.inner.active.borrow().as_ref() {
             if let Some(engine) = &active.engine {
@@ -729,6 +759,7 @@ impl Coordinator {
                     if control == Control::StopScreenShare {
                         if let Some(active) = self.inner.active.borrow_mut().as_mut() {
                             active.share_stopping = false;
+                            active.share_unconfirmed = true;
                         }
                     }
                     // A share that could not start is a share that is not
@@ -828,7 +859,7 @@ impl Coordinator {
                 active.muted,
                 active.microphone.clone(),
                 active.speaker.clone(),
-                active.sharing || active.share_stopping,
+                active.sharing || active.share_stopping || active.share_unconfirmed,
                 // Out first: it holds the devices the new engine opens.
                 active.engine.take(),
             )
@@ -863,6 +894,7 @@ impl Coordinator {
             active.sharing = false;
             active.share_pending = false;
             active.share_stopping = false;
+            active.share_unconfirmed = false;
             active.share_generation += 1;
             active.join_generation = join_generation;
             active.force_retried = false;
@@ -931,13 +963,14 @@ impl Coordinator {
         {
             return;
         }
-        let details = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| (active.group_call_id, active.muted));
-        let Some((group_call_id, true)) = details else {
+        let details = self.inner.active.borrow_mut().as_mut().map(|active| {
+            (
+                active.group_call_id,
+                active.muted,
+                std::mem::replace(&mut active.unmute_pending, false),
+            )
+        });
+        let Some((group_call_id, true, true)) = details else {
             return;
         };
         let forced = self
@@ -1290,12 +1323,9 @@ impl Coordinator {
         if self.inner.active.borrow().is_none() {
             return;
         }
-        let was_sharing = self
-            .inner
-            .active
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.sharing || active.share_stopping);
+        let was_sharing = self.inner.active.borrow().as_ref().is_some_and(|active| {
+            active.sharing || active.share_stopping || active.share_unconfirmed
+        });
         // Stopping the engine stops the media thread and the native instance,
         // and with it the screen capturer. Out of the cell first, as in
         // `shutdown`: that teardown waits for the media thread, and the cell

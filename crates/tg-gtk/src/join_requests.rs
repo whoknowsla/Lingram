@@ -243,8 +243,10 @@ pub fn present(
     });
     announcer.add_root(&window);
     window.present();
+    // Focus goes to the first request once the page is in (`load`): put on
+    // the list while it is empty, it would rest on the bare list box, and
+    // the first arrow would leave the list instead of reading a request.
     load(&controller);
-    focus::focus_list(&list);
 }
 
 /// Loads the next page, continuing after the last request listed.
@@ -268,12 +270,25 @@ fn load(controller: &Rc<Controller>) {
             .session
             .join_requests(controller.chat_id, after.as_ref(), PAGE)
             .await;
+        // Names are read before anything is drawn, and the generation is
+        // checked after them: a reload while a name was being fetched must
+        // not have this page's rows drawn into the list it emptied.
+        let page = match result {
+            Ok(page) => {
+                let mut people = Vec::with_capacity(page.requests.len());
+                for request in &page.requests {
+                    people.push(person(&controller.session, request.user_id).await);
+                }
+                Ok((page, people))
+            }
+            Err(error) => Err(error),
+        };
         controller.loading.set(false);
         if controller.generation.get() != generation {
             load(&controller);
             return;
         }
-        let page = match result {
+        let (page, people) = match page {
             Ok(page) => page,
             Err(error) => {
                 tracing::warn!(%error, "loading join requests failed");
@@ -296,8 +311,7 @@ fn load(controller: &Rc<Controller>) {
             controller.rows.borrow_mut().remove(index);
         }
         let first_new = controller.rows.borrow().len();
-        for request in &page.requests {
-            let (name, username) = person(&controller.session, request.user_id).await;
+        for (request, (name, username)) in page.requests.iter().zip(people) {
             let narration = tg_summary::join_request_label(&name, &username, request, now_unix());
             crate::widgets::append_narration_row(&controller.list, &narration);
             controller.rows.borrow_mut().push(Row::Request {
@@ -316,9 +330,23 @@ fn load(controller: &Rc<Controller>) {
             controller.rows.borrow_mut().push(Row::More);
         }
         refresh_summary(&controller);
-        if more_at.is_some() {
-            if let Some(row) = controller.list.row_at_index(first_new as i32) {
-                row.grab_focus();
+        // The first page, or the next one after "Load more": focus goes to
+        // its first request. A next page that came back empty leaves the
+        // last request listed; a list with nothing in it leaves Close.
+        if more_at.is_some() || first_new == 0 {
+            let target = controller.list.row_at_index(first_new as i32).or_else(|| {
+                first_new
+                    .checked_sub(1)
+                    .and_then(|last| controller.list.row_at_index(last as i32))
+            });
+            match target {
+                Some(row) => {
+                    controller.list.select_row(Some(&row));
+                    row.grab_focus();
+                }
+                None => {
+                    controller.close.grab_focus();
+                }
             }
         }
     });
@@ -384,7 +412,12 @@ fn open_request_menu(
             .announce(Class::Info, &t!("join-requests-busy"));
         return;
     }
-    let lines: Vec<MenuLine> = request_actions(controller.my_status)
+    let is_supergroup = controller
+        .session
+        .store
+        .chat(controller.chat_id)
+        .is_some_and(|chat| matches!(chat.kind, tg_core::types::ChatKind::Supergroup { .. }));
+    let lines: Vec<MenuLine> = request_actions(controller.my_status, is_supergroup)
         .into_iter()
         .map(|action| {
             MenuLine::Item(MenuItem {

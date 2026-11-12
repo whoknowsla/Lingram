@@ -96,6 +96,9 @@ pub(crate) fn present(
         }
 
         let mut first_button: Option<gtk::Button> = None;
+        // One press at a time, whichever button: a second Enter, or a key
+        // held down, would otherwise start two checkouts.
+        let subscribing = Rc::new(std::cell::Cell::new(false));
         if !page.is_premium {
             for option in page.purchasable() {
                 let label = tg_summary::premium_option_label(
@@ -110,21 +113,32 @@ pub(crate) fn present(
                 let announcer = announcer.clone();
                 let open_link = Rc::clone(&open_link);
                 let window = window.downgrade();
+                let subscribing = Rc::clone(&subscribing);
                 button.connect_clicked(move |_| {
                     let Some(link) = link.clone() else { return };
+                    if subscribing.replace(true) {
+                        return;
+                    }
                     let session = Arc::clone(&session);
                     let announcer = announcer.clone();
                     let open_link = Rc::clone(&open_link);
                     let window = window.clone();
+                    let subscribing = Rc::clone(&subscribing);
                     glib::spawn_future_local(async move {
                         // Telegram counts the press, as its apps do, before
                         // the link is followed; a refusal there stops nothing.
                         let _ = session.click_premium_subscription_button().await;
-                        match session.internal_link_url(&link).await {
+                        let resolved = session.internal_link_url(&link).await;
+                        subscribing.set(false);
+                        // Closed meanwhile: the user changed their mind, and
+                        // the checkout is not opened behind their back.
+                        let Some(window) = window.upgrade().filter(|window| window.is_visible())
+                        else {
+                            return;
+                        };
+                        match resolved {
                             Ok(url) => {
-                                if let Some(window) = window.upgrade() {
-                                    window.close();
-                                }
+                                window.close();
                                 open_link(url);
                             }
                             Err(error) => announcer.announce(

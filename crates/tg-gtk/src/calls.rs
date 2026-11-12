@@ -67,6 +67,9 @@ struct Inner {
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// Whether the native-engine drain timer is currently installed.
     polling: Cell<bool>,
+    /// The engine has been told to be stuck once; said again only after it
+    /// answered in between.
+    stall_said: Cell<bool>,
 }
 
 /// What the answer to an outgoing attempt's `createCall` arrives to.
@@ -191,6 +194,7 @@ impl Coordinator {
                 window: RefCell::new(None),
                 events_task: RefCell::new(None),
                 polling: Cell::new(false),
+                stall_said: Cell::new(false),
             }),
         });
         coordinator.subscribe();
@@ -868,6 +872,16 @@ impl Coordinator {
             else {
                 return;
             };
+            // A native call that never returns would otherwise leave a mute
+            // with no answer at all, and the microphone's state unknown.
+            let stalled = engine.is_stalled();
+            if stalled && !self.inner.stall_said.replace(true) {
+                self.inner
+                    .announcer
+                    .announce(Class::Urgent, &t!("call-native-not-answering"));
+            } else if !stalled {
+                self.inner.stall_said.set(false);
+            }
             let mut events = Vec::new();
             while let Some(event) = engine.try_event() {
                 events.push(event);

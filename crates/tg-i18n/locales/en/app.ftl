@@ -13,7 +13,7 @@ app-menu-new-channel = New Channel
 app-menu-read-all = Mark All as Read
 app-read-all-heading = Mark every chat as read?
 app-read-all-archive-heading = Mark every archived chat as read?
-app-read-all-body = Every unread message, mention and reaction in the list on screen is marked as read. This cannot be undone.
+app-read-all-body = Every unread message in the chats of the list on screen is marked as read, and so is every chat marked as unread. This cannot be undone.
 app-read-all-confirm = Mark as read
 app-read-all-done = All chats marked as read
 app-read-all-failed = Could not mark the chats as read: { $error }
@@ -160,12 +160,12 @@ chat-list-delete-many-heading = { $count ->
     [one] Delete { $count } chat?
    *[other] Delete { $count } chats?
 }
-chat-list-delete-many-body = Private chats are deleted for you only. Groups and channels among them are left. This cannot be undone.
+chat-list-delete-many-body = Chats with one person are deleted for you only, and secret chats on both devices. Groups and channels among them are left. This cannot be undone.
 chat-list-clear-many-heading = { $count ->
     [one] Clear the history of { $count } chat?
    *[other] Clear the history of { $count } chats?
 }
-chat-list-clear-many-body = Their messages are removed for you only; the chats stay in your list. This cannot be undone.
+chat-list-clear-many-body = Their messages are removed for you only, and in secret chats on both devices; the chats stay in your list. This cannot be undone.
 chat-list-clear-many-confirm = Clear history
 
 ## Forwarding messages
@@ -177,7 +177,8 @@ forward-title = { $count ->
 }
 forward-search-placeholder = Search chats or @username
 forward-search-label = Forward to
-forward-search-description = Type a name, then press Down. Enter forwards to the focused chat; Space ticks chats to forward to several.
+forward-search-description = Type a name, then press Down. Enter forwards to the focused chat, or, once chats are ticked with Space, to every ticked chat.
+forward-search-description-single = Type a name, then press Down and Enter to choose a chat.
 # The name of the list of chats to forward to.
 forward-results = Chats
 forward-without-author = Forward without quoting the author
@@ -202,6 +203,9 @@ forward-done-many = { $count ->
 }
 # Said before the first problem when only some chats received the messages.
 forward-done-some = Forwarded to { $done } of { $chats } chats.
+# The chats a forward to several did not fully reach; $names is a list.
+forward-failed-chats = Not forwarded to { $names }.
+forward-unnamed-chat = an unnamed chat
 # $title is the chat the messages went to.
 forward-done = { $count ->
     [one] Forwarded { $count } message to { $title }

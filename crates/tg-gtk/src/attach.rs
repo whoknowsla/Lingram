@@ -324,9 +324,6 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
     });
 }
 
-/// The poll composer. One `EntryRow` per answer, plus one spare blank row so
-/// another answer can be typed without hunting for an Add button — the spare
-/// is dropped by `PollDraft::normalized` and never reaches TDLib.
 /// Asks for a location as latitude and longitude, checks it as it is typed,
 /// and sends it. **Send** stays insensitive while the first problem is said
 /// in the status line; Cancel is the closing answer.
@@ -390,6 +387,9 @@ fn send_location(ctx: Rc<Ctx>) {
         let check = Rc::clone(&check);
         field.connect_changed(move |_| check());
     }
+    // Once at the start, so the status line says what is missing while Send
+    // is still unavailable.
+    check();
     glib::spawn_future_local(async move {
         let answer = dialog.choose_future(Some(&ctx.window)).await;
         (ctx.set_modal)(false);
@@ -419,6 +419,9 @@ fn send_location(ctx: Rc<Ctx>) {
     });
 }
 
+/// The poll composer. One `EntryRow` per answer, plus one spare blank row so
+/// another answer can be typed without hunting for an Add button — the spare
+/// is dropped by `PollDraft::normalized` and never reaches TDLib.
 fn create_poll(ctx: Rc<Ctx>) {
     let max_options = ctx.session.store.poll_answer_count_max();
 

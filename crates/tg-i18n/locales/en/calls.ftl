@@ -192,6 +192,7 @@ call-native-engine-error = Native call engine error { $code }
 call-native-engine-error-detail = Native call engine error { $code }: { $message }
 # Spoken urgently when a call or video chat is closed and its media engine
 # does not stop within a few seconds, so it is left running in the background.
+call-native-not-answering = The call engine has not answered for ten seconds. Your microphone, or a screen you were sharing, may not be in the state you asked for.
 call-native-unresponsive = The call engine stopped responding and is still running. Your microphone, or a screen you were sharing, may still be in use until you quit Lingram
 # The engine library could not be loaded, so calls are unavailable. $library
 # is the library's file name, $script the path of the script that installs it

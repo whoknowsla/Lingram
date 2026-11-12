@@ -1200,6 +1200,12 @@ impl Editor {
             self.report(&t!("chat-edit-saving"));
             return;
         }
+        // A save that upgraded the group already made it a supergroup; asking
+        // the irreversible question again would only meet TDLib's refusal.
+        if self.state.borrow().kind != tg_core::types::ChatKind::BasicGroup {
+            self.report(&t!("chat-edit-upgrade-done"));
+            return;
+        }
         if !chat_admin::plan(&self.state.borrow(), &self.draft.borrow()).is_empty() {
             self.report(&t!("chat-edit-upgrade-unsaved"));
             return;

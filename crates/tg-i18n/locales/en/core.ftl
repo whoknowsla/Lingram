@@ -469,6 +469,8 @@ core-keystore-item-label-unnamed = Lingram message database (account)
 
 instant-view-loading = Loading the article
 instant-view-none = This page has no Instant View; it opens in your browser
+# $error says why TDLib could not give the article.
+instant-view-failed = The Instant View could not be loaded: { $error }. The page opens in your browser instead.
 instant-view-heading = Article
 instant-view-photo = Photo
 # $duration is minutes and seconds, such as 3:05.
@@ -478,5 +480,7 @@ instant-view-animation = GIF
 instant-view-audio = Audio, { $title }
 instant-view-voice = Voice message, { $duration }
 instant-view-embedded = Embedded content, opens in your browser
+# An embedded page whose address is not one Lingram opens.
+instant-view-embedded-unavailable = Embedded content that cannot be shown
 instant-view-related = Related articles
 instant-view-map = Map at latitude { $latitude }, longitude { $longitude }, opens in your browser

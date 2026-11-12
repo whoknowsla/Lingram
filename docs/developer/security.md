@@ -291,21 +291,34 @@ View article Lingram rendered itself.
   hyperlink auditing, DNS prefetching and full screen are off for every
   purpose; script, WebGL and media only where the purpose needs them
   (`Hardening`). Every permission request is denied, the file chooser is
-  cancelled, notifications are dropped, and a response the engine would
-  download is refused.
+  cancelled, notifications are dropped, and nothing is downloaded: a
+  top-document response the engine would download is refused, and every
+  download the session starts any other way (a `download` link, the
+  context menu's download items) is cancelled in `download-started`,
+  before it chooses a file.
 - **HTTPS only.** `decide_navigation` lets a view load only `https`
   addresses, its own `about:blank`/`about:srcdoc` and `blob:` documents.
   Plain HTTP, `file:`, `data:` and unknown schemes are refused; Telegram
   links are never loaded, and in a mini app are followed only after a
-  click. No second window is ever created.
+  click. A navigation does not say which frame it is for, so in a payment
+  page an HTTPS Telegram link the page went to by itself is acted on only
+  when its response turns out to be the top document's
+  (`decide_main_response`): an embedded `t.me` post cannot end a payment.
+  No second window is ever created.
 - **The bridge is the top frame's alone.** `window.TelegramWebviewProxy`
   exists only in the top frame, and the message handler only in Lingram's
   own script world, reached through a relay in that world: a frame from
   another origin can neither call the handler nor touch the top document.
   Messages over 256 KiB, malformed ones and ones whose event name is not a
-  short identifier are dropped (`parse_bridge`). A mini app whose
-  `webAppUrl.require_same_origin` is set is heard only while the page is on
-  that origin, and never from a non-HTTPS page.
+  short identifier are dropped (`parse_bridge`). The relay sends each
+  message with the address of the document that left it and whether the
+  user had just acted in the page (`parse_relay`), because the view's own
+  address is already the next page's while it loads. A mini app whose
+  `webAppUrl.require_same_origin` is set is heard only from a document on
+  that origin, never from a non-HTTPS one, and its answers go only to a
+  shown document that could have asked. A link it opens in the browser
+  needs a click in the page or on one of its buttons, at most one every two
+  seconds.
 - **Answers are data, never script.** An event goes back to the page as
   `receiveEvent(<JSON>, <JSON>)` (`receive_event_script`), with U+2028 and
   U+2029 escaped, so no string from anywhere becomes code.
@@ -321,7 +334,14 @@ View article Lingram rendered itself.
   on the view and in the document. Embedded third-party HTML is never run:
   it is offered as a link.
 - **The host is the identity.** The window's title and status line name the
-  host the engine actually loaded, never anything the page chose.
+  host the engine actually loaded, never anything the page chose. It is
+  the host of the shown document's origin, so a `blob:` document is named
+  by the origin that made it, and a document without one is named by none,
+  never by the page before it.
+- **A page cannot hold the keyboard.** From a page's second question
+  (`alert`, `confirm`, `prompt`) on, the dialog offers **Stop this page's
+  questions**, after which the rest are dismissed until the page loads
+  again.
 
 ## Native code
 

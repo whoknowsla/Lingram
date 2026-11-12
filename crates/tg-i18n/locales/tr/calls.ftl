@@ -188,6 +188,7 @@ call-native-engine-error = Yerel arama motoru hatası { $code }
 call-native-engine-error-detail = Yerel arama motoru hatası { $code }: { $message }
 # Bir arama ya da görüntülü sohbet kapatıldığında medya motoru birkaç saniye
 # içinde durmazsa ve arka planda çalışır bırakılırsa acil olarak söylenir.
+call-native-not-answering = Arama motoru on saniyedir yanıt vermiyor. Mikrofonunuz ya da paylaştığınız ekran istediğiniz durumda olmayabilir.
 call-native-unresponsive = Arama motoru yanıt vermeyi bıraktı ve hâlâ çalışıyor. Lingram'dan çıkana kadar mikrofonunuz ya da paylaştığınız ekran kullanılmaya devam edebilir
 # Motor kitaplığı yüklenemedi, bu yüzden aramalar kullanılamıyor. $library
 # kitaplığın dosya adı, $script onu kuran betiğin yolu, $variable ise başka bir

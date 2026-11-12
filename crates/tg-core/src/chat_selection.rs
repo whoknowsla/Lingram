@@ -27,6 +27,9 @@ pub struct SelectedChat {
     /// `chat.can_be_deleted_only_for_self || chat.can_be_deleted_for_all_users`.
     pub can_be_deleted: bool,
     pub is_saved_messages: bool,
+    /// Not Saved Messages nor Telegram's service notifications, which TDLib
+    /// refuses to move to the archive.
+    pub can_be_archived: bool,
 }
 
 /// One entry of the menu shown while chats are selected.
@@ -144,7 +147,9 @@ pub fn targets(
             .collect()
     };
     match action {
-        ChatSelectionAction::Archive if list == ChatListKey::Main => pick(&|_| true),
+        ChatSelectionAction::Archive if list == ChatListKey::Main => {
+            pick(&|chat| chat.can_be_archived)
+        }
         ChatSelectionAction::Unarchive if list == ChatListKey::Archive => pick(&|_| true),
         ChatSelectionAction::Archive | ChatSelectionAction::Unarchive => Vec::new(),
         ChatSelectionAction::Pin => pick(&|chat| !chat.is_pinned),
@@ -279,6 +284,7 @@ mod tests {
             is_unread: false,
             can_be_deleted: true,
             is_saved_messages: false,
+            can_be_archived: true,
         }
     }
 
@@ -331,6 +337,22 @@ mod tests {
         let folder = actions(&chat_selection_menu(ChatListKey::Folder(3), &chats));
         assert!(!folder.contains(&ChatSelectionAction::Archive));
         assert!(!folder.contains(&ChatSelectionAction::Unarchive));
+    }
+
+    #[test]
+    fn chats_telegram_will_not_archive_are_left_out() {
+        let saved = SelectedChat {
+            can_be_archived: false,
+            ..chat(1)
+        };
+        assert_eq!(
+            targets(
+                ChatSelectionAction::Archive,
+                ChatListKey::Main,
+                &[saved, chat(2)]
+            ),
+            vec![2]
+        );
     }
 
     #[test]

@@ -297,12 +297,13 @@ impl MessageAction {
         let command = match self {
             MessageAction::OpenMedia(_)
             | MessageAction::OpenPoll
-            | MessageAction::InstantView
+            | MessageAction::OpenContactChat => return Some("Return".to_owned()),
+            // No key of their own: Enter on the row does something else.
+            MessageAction::InstantView
             | MessageAction::SaveToSavedMessages
             | MessageAction::SendAgain
             | MessageAction::Details
-            | MessageAction::SearchFromSender
-            | MessageAction::OpenContactChat => return Some("Return".to_owned()),
+            | MessageAction::SearchFromSender => return None,
             MessageAction::Select => Command::SelectMessages,
             MessageAction::Reply => Command::Reply,
             MessageAction::Edit => Command::Edit,

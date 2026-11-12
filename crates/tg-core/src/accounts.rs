@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cap_is_four_accounts() {
+    fn the_cap_is_max_accounts() {
         let dir = temp_dir("cap");
         let mut registry = Registry::load(&dir);
         for expected in 1..MAX_ACCOUNTS as u32 {

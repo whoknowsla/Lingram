@@ -73,8 +73,19 @@ fn open_url(ctx: &Rc<LinkContext>, url: &str) {
             Ok(TelegramLink::Message { url }) => open_message_chat(&ctx, url),
             Ok(TelegramLink::User { user_id }) => open_person(&ctx, user_id),
             // A bot link opens the bot's chat; its start parameter is
-            // sent only from a conversation, where the bot's answer is read.
-            Ok(TelegramLink::BotStart { bot_username, .. }) => open_username(&ctx, bot_username),
+            // sent only from a conversation, where the bot's answer is read,
+            // and that is said rather than left to be assumed.
+            Ok(TelegramLink::BotStart {
+                bot_username,
+                start_parameter,
+                ..
+            }) => {
+                if !start_parameter.is_empty() {
+                    ctx.announcer
+                        .announce(Class::Info, &t!("link-open-bot-start-not-sent"));
+                }
+                open_username(&ctx, bot_username);
+            }
             Ok(TelegramLink::Invoice { name }) => {
                 let Some(window) = ctx.window.upgrade() else {
                     return;

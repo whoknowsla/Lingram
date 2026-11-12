@@ -724,6 +724,10 @@ enum GroupCommand {
     /// callbacks, so it reaches the worker in order with everything the
     /// surface asked for.
     PresentationEnded(ShareEnd),
+    /// The presentation's own connection came up, which is when NTgCalls
+    /// opens the capture (`CallInterface::set_connection_observer` starts the
+    /// stream manager only then). Sent by the connection callback.
+    PresentationConnected,
     Stop,
 }
 
@@ -792,6 +796,12 @@ impl GroupEngine {
 
     pub fn set_muted(&self, muted: bool) {
         let _ = self.commands.send(GroupCommand::Mute(muted));
+    }
+
+    /// The engine has been inside one native command for longer than it
+    /// should: whatever was last asked of it has not been carried out.
+    pub fn is_stalled(&self) -> bool {
+        self.stopping.stalled()
     }
 
     pub fn set_devices(&self, microphone: Option<MediaDevice>, speaker: Option<MediaDevice>) {
@@ -953,16 +963,59 @@ impl Worker {
 /// flag makes the worker skip whatever is left of both and go straight to
 /// teardown, so the window waits for the one step already in flight and the
 /// stop, not for the whole backlog.
+///
+/// It also carries when the worker took up the command it is on, so the
+/// window can tell an engine stuck inside a native call — which never
+/// answers — from one that is merely between commands.
 #[derive(Clone, Default)]
-struct Stopping(Arc<std::sync::atomic::AtomicBool>);
+struct Stopping {
+    raised: Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds since `epoch()` at which the current command began, or
+    /// zero while the worker waits for one.
+    busy_since: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// How long one native command may run before the user is told the engine
+/// is not answering.
+const STALL_AFTER: Duration = Duration::from_secs(10);
+
+fn epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
 
 impl Stopping {
     fn raise(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.raised
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn raised(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.raised.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks a command as running until the returned guard drops.
+    fn busy(&self) -> BusyGuard<'_> {
+        let now = epoch().elapsed().as_millis().max(1) as u64;
+        self.busy_since
+            .store(now, std::sync::atomic::Ordering::Release);
+        BusyGuard(self)
+    }
+
+    /// Whether the command in hand has run longer than `STALL_AFTER`.
+    fn stalled(&self) -> bool {
+        let since = self.busy_since.load(std::sync::atomic::Ordering::Acquire);
+        since != 0 && epoch().elapsed().as_millis() as u64 >= since + STALL_AFTER.as_millis() as u64
+    }
+}
+
+struct BusyGuard<'a>(&'a Stopping);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .busy_since
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1030,11 +1083,14 @@ unsafe fn run_group_engine(
     // are both part of it, so each change re-sends the whole thing rather than
     // dropping whichever half it did not name.
     let mut current = config.clone();
+    // A share negotiated and waiting for its own connection to come up.
+    let mut presentation_connecting = false;
     while let Ok(command) = commands.recv() {
         // Whatever is still queued behind a drop is for a call that is over.
         if stopping.raised() {
             break;
         }
+        let _busy = stopping.busy();
         match command {
             GroupCommand::Connect(response) => {
                 let response = c_string(&response)?;
@@ -1095,9 +1151,11 @@ unsafe fn run_group_engine(
                     set_group_sources(api, handle, key, &current, NTG_STREAM_MODE_CAPTURE)
                 });
                 match result {
-                    Ok(()) => {
-                        let _ = events.send(NativeEvent::PresentationStarted);
-                    }
+                    // Negotiated, but nothing is on the network until the
+                    // presentation's connection comes up; `PresentationStarted`
+                    // waits for it. One that never does reports a failure or
+                    // a timeout, which ends the share as a lost connection.
+                    Ok(()) => presentation_connecting = true,
                     Err(message) => {
                         // Taken down here rather than left to the surface: the
                         // surface ends the share on the server, but only the
@@ -1123,6 +1181,12 @@ unsafe fn run_group_engine(
                     }
                 }
             }
+            GroupCommand::PresentationConnected if presentation_connecting && current.sharing => {
+                presentation_connecting = false;
+                let _ = events.send(NativeEvent::PresentationStarted);
+            }
+            // A reconnect of a share already said, or a share already over.
+            GroupCommand::PresentationConnected => {}
             GroupCommand::AbandonPresentation if !current.sharing => {
                 close_presentation(api, handle, key);
             }
@@ -1133,6 +1197,7 @@ unsafe fn run_group_engine(
                 // does the same, because leaving the flag set on a failed stop
                 // blocks every later share until something retries it.
                 current.sharing = false;
+                presentation_connecting = false;
                 stop_sharing(api, handle, key, &current, ShareEnd::Requested, events);
             }
             // The callbacks cannot tell one share from the next, so a notice
@@ -1150,6 +1215,7 @@ unsafe fn run_group_engine(
                     tracing::debug!("a screen capture ended, but not the one in use");
                 } else {
                     current.sharing = false;
+                    presentation_connecting = false;
                     stop_sharing(api, handle, key, &current, cause, events);
                 }
             }
@@ -1429,6 +1495,11 @@ impl Engine {
         let _ = self.commands.send(Command::Mute(muted));
     }
 
+    /// See [`GroupEngine::is_stalled`].
+    pub fn is_stalled(&self) -> bool {
+        self.stopping.stalled()
+    }
+
     pub fn set_devices(
         &self,
         microphone: Option<MediaDevice>,
@@ -1596,6 +1667,7 @@ unsafe fn run_engine(
         if stopping.raised() {
             break;
         }
+        let _busy = stopping.busy();
         match command {
             Command::Signal(data) => {
                 // A late or malformed packet from the other side must not tear
@@ -2243,6 +2315,12 @@ unsafe extern "C" fn connection_callback(
                 if let Some(presentation) = &context.presentation {
                     let _ = presentation
                         .send(GroupCommand::PresentationEnded(ShareEnd::ConnectionLost));
+                }
+            }
+            // Only now is the screen on the network.
+            NTG_CONNECTION_KIND_PRESENTATION if state == ConnectionState::Connected => {
+                if let Some(presentation) = &context.presentation {
+                    let _ = presentation.send(GroupCommand::PresentationConnected);
                 }
             }
             _ => {}

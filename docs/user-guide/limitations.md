@@ -63,6 +63,9 @@ the reason is given. Use another Telegram app for these tasks when you need them
 - Pictures and videos in an Instant View article are named, not shown or
   played.
 - Web pages need WebKitGTK 6.0; see [Installing Lingram](installation.md).
+  Once it is installed, the next page opens without restarting Lingram.
+- In a web window, `Escape` belongs to the window: a page's own use of the
+  key, other than closing a drop-down list, is not reached.
 - A bot's menu button is not shown, and keyboard buttons that ask for your
   contact, location or a poll, or that switch to an inline query, are not
   supported. Pressing an unsupported button says "This button is not

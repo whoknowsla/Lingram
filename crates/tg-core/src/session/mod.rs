@@ -170,7 +170,7 @@ mod secret_chats;
 pub use secret_chats::SecretChatFailure;
 mod topics;
 mod web;
-pub use web::{FoundWebApp, WebAppPage};
+pub use web::{FoundWebApp, PhoneShare, WebAppPage};
 
 impl Session {
     /// Creates the TDLib client, spawns the reducer, and nudges TDLib so the

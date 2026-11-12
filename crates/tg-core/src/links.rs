@@ -75,6 +75,9 @@ pub enum TelegramLink {
     BotStart {
         bot_username: String,
         start_parameter: String,
+        /// TDLib says the start may be sent without asking; otherwise the
+        /// user is asked first, as a START button would.
+        autostart: bool,
     },
     /// The Telegram Premium page.
     PremiumFeatures,
@@ -166,6 +169,7 @@ impl TelegramLink {
                 bot_username if !bot_username.is_empty() => TelegramLink::BotStart {
                     bot_username,
                     start_parameter: text(v, "start_parameter"),
+                    autostart: v["autostart"].as_bool().unwrap_or(false),
                 },
                 _ => TelegramLink::Unsupported {
                     kind: kind.to_owned(),

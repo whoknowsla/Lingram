@@ -725,6 +725,11 @@ fn open_event_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
                     Class::Urgent,
                     &t!("event-log-member-failed", error = error.to_string()),
                 );
+                // Nothing else to offer: the failure is the whole answer,
+                // not followed by a claim that the line cannot be acted on.
+                if lines.is_empty() {
+                    return;
+                }
                 None
             }
         };

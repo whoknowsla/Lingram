@@ -23,7 +23,7 @@ through [TDLib](https://core.telegram.org/tdlib). It is in active development
   chats with screen sharing on X11.
 - Media: photos, music and video playback, voice messages with adjustable
   speed, and recording.
-- Up to four Telegram accounts at once.
+- Up to ten Telegram accounts at once.
 - Configurable keyboard shortcuts and an interface in English or Turkish.
 - Each account's message database is encrypted at rest when a desktop
   password store (such as GNOME Keyring or KWallet) holds its key; Lingram

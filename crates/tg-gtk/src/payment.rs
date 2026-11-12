@@ -382,10 +382,11 @@ async fn web_form_credentials(
                 let sender = Rc::clone(&sender);
                 let handle = Rc::clone(&handle);
                 move |raw: String| {
-                    let Some(message) = tg_core::web::parse_bridge(&raw) else {
+                    let Some(relayed) = tg_core::web::parse_relay(&raw) else {
                         return;
                     };
-                    let Some(credentials) = tg_core::web::payment_form_submit(&message) else {
+                    let Some(credentials) = tg_core::web::payment_form_submit(&relayed.message)
+                    else {
                         return;
                     };
                     if let Some(sender) = sender.borrow_mut().take() {
@@ -400,6 +401,43 @@ async fn web_form_credentials(
     )
     .map_err(|error| t!("payment-web-unavailable", error = error.as_str()))?;
     *handle.borrow_mut() = Some(window.weak());
+    // Escape is the window's key before it is the page's, so the one press
+    // meant for a suggestion list in the form would throw the card away.
+    // Closing is asked, and staying is the default; the provider finishing
+    // closes it without asking.
+    window.set_close_guard(Some(Rc::new({
+        let handle = Rc::clone(&handle);
+        let asking = Rc::new(std::cell::Cell::new(false));
+        move || {
+            let Some(window) = handle.borrow().as_ref().and_then(|weak| weak.upgrade()) else {
+                return true;
+            };
+            if asking.replace(true) {
+                return false;
+            }
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("payment-web-form-close-heading")),
+                Some(&t!("payment-web-form-close-body")),
+            );
+            dialog.add_response("stay", &t!("web-stay"));
+            dialog.add_response("close", &t!("payment-web-form-close-confirm"));
+            dialog.set_default_response(Some("stay"));
+            dialog.set_close_response("stay");
+            let parent = window.window();
+            let weak = window.weak();
+            let asking = Rc::clone(&asking);
+            glib::spawn_future_local(async move {
+                let answer = dialog.choose_future(Some(&parent)).await;
+                asking.set(false);
+                if answer == "close" {
+                    if let Some(window) = weak.upgrade() {
+                        window.close();
+                    }
+                }
+            });
+            false
+        }
+    })));
     window.connect_closed({
         let sender = Rc::clone(&sender);
         move || {
@@ -476,6 +514,8 @@ async fn unlock_saved_card(ctx: &Rc<Ctx>, card: &str) -> Result<bool, String> {
         if let Some(problem) = &problem {
             let label = status_label();
             label.set_label(problem);
+            // Re-readable, not only said once.
+            label.set_visible(true);
             content.append(&label);
         }
         content.append(&entry);
@@ -590,7 +630,11 @@ async fn custom_tip(ctx: &Rc<Ctx>, invoice: &Invoice) -> Option<i64> {
                 }
                 Some(_) => None,
             };
-            status.set_label(problem.as_deref().unwrap_or(""));
+            let text = problem.as_deref().unwrap_or("");
+            status.set_label(text);
+            // A hidden label is not in the accessibility tree: the reason
+            // Continue cannot be pressed has to be there to be read.
+            status.set_visible(!text.is_empty());
             dialog.set_response_enabled("continue", problem.is_none());
         }
     });

@@ -107,6 +107,7 @@ chat-edit-upgrade-heading = Convert to a supergroup?
 # { $title } is the group's name.
 chat-edit-upgrade-body = { $title } becomes a supergroup. Its members and messages stay. A supergroup can have a public link, history for new members, slow mode, topics and many more members, and it cannot be turned back into a basic group.
 chat-edit-upgrade-confirm = Convert
+chat-edit-upgrade-done = This group is already a supergroup
 chat-edit-upgrade-unsaved = Save or cancel your changes before converting the group.
 chat-edit-upgrading = Converting…
 chat-edit-upgraded = { $title } is now a supergroup

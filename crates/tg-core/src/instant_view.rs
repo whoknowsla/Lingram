@@ -183,10 +183,13 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
         "pageBlockEmbedded" => {
             // Embedded third-party pages are never run inside the article:
             // they are offered as a link.
-            let label = escape(&t!("instant-view-embedded"));
+            // Only a link says it opens anywhere.
             let label = match safe_href(block["url"].as_str().unwrap_or("")) {
-                Some(href) => format!("<a href=\"{href}\">{label}</a>"),
-                None => label,
+                Some(href) => format!(
+                    "<a href=\"{href}\">{}</a>",
+                    escape(&t!("instant-view-embedded"))
+                ),
+                None => escape(&t!("instant-view-embedded-unavailable")),
             };
             figure(out, &label, &block["caption"], depth);
         }

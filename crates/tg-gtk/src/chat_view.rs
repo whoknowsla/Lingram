@@ -3774,8 +3774,6 @@ fn clear_bot_list(inner: &Rc<Inner>) {
     }
 }
 
-/// Everything activatable in a message, menu first: a bot's buttons are what
-/// the message is *for*, while its links are incidental to the text.
 /// Who sent a message, as a search can name them.
 fn message_sender(message: &Message) -> Option<tg_core::types::MessageSender> {
     match (message.sender_user_id, message.sender_chat_id) {
@@ -3802,11 +3800,15 @@ fn present_pinned_messages(inner: &Rc<Inner>) {
 /// The group's or channel's recent actions, when this account may read them.
 fn present_recent_actions(inner: &Rc<Inner>) {
     let chat_id = inner.chat_id.get();
+    // Held from the key press, so a second press while the profile is read
+    // opens no second window.
+    inner.dialog_open.set(true);
     let inner = Rc::clone(inner);
     glib::spawn_future_local(async move {
         let profile = match inner.session.chat_profile(chat_id).await {
             Ok(profile) => profile,
             Err(error) => {
+                inner.dialog_open.set(false);
                 inner.announcer.announce(
                     Class::Urgent,
                     &t!("chat-view-recent-actions-failed", error = error.to_string()),
@@ -3814,13 +3816,19 @@ fn present_recent_actions(inner: &Rc<Inner>) {
                 return;
             }
         };
-        if !profile.can_read_event_log || inner.chat_id.get() != chat_id {
+        // The user moved to another chat meanwhile: nothing is said about a
+        // chat they are no longer in.
+        if inner.chat_id.get() != chat_id {
+            inner.dialog_open.set(false);
+            return;
+        }
+        if !profile.can_read_event_log {
+            inner.dialog_open.set(false);
             inner
                 .announcer
                 .announce(Class::Info, &t!("chat-view-recent-actions-unavailable"));
             return;
         }
-        inner.dialog_open.set(true);
         let closing = Rc::clone(&inner);
         let opening = Rc::downgrade(&inner);
         crate::event_log::present(
@@ -3965,6 +3973,8 @@ fn first_web_link(message: &Message) -> Option<String> {
         })
 }
 
+/// Everything activatable in a message, menu first: a bot's buttons are what
+/// the message is *for*, while its links are incidental to the text.
 fn bot_items_of(message: &Message) -> Vec<BotItem> {
     let mut items: Vec<BotItem> = message
         .reply_markup
@@ -4051,13 +4061,16 @@ fn current_bot_message(inner: &Rc<Inner>) -> Option<Message> {
 /// The bot a message's mini app button belongs to: the message's sender,
 /// when that is a bot.
 fn mini_app_bot(inner: &Rc<Inner>) -> Option<tg_core::types::UserId> {
-    let sender = current_bot_message(inner)?.sender_user_id?;
+    let message = current_bot_message(inner)?;
+    // An inline result a person sent belongs to the bot it came through,
+    // buttons and all; the sender is only who chose it.
+    let owner = message.via_bot_user_id.or(message.sender_user_id)?;
     inner
         .session
         .store
-        .user(sender)
+        .user(owner)
         .filter(|user| user.kind == tg_core::types::UserKind::Bot)
-        .map(|_| sender)
+        .map(|_| owner)
 }
 
 /// What a mini app opened from this conversation goes back to.
@@ -4273,7 +4286,8 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
             Ok(TelegramLink::BotStart {
                 bot_username,
                 start_parameter,
-            }) => start_bot(&inner, bot_username, start_parameter),
+                autostart,
+            }) => start_bot(&inner, bot_username, start_parameter, autostart),
             Ok(TelegramLink::PremiumFeatures) => open_premium(&inner),
             Ok(TelegramLink::InstantView { url, fallback_url }) => {
                 open_instant_view(&inner, url, fallback_url)
@@ -4366,6 +4380,13 @@ fn open_named_web_app(
                 return;
             }
         };
+        // The open question first, before the server launches anything —
+        // unless Telegram says this app needs none.
+        if !found.skip_confirmation
+            && !crate::web_app::ensure_consent(&mini_app_host(&inner), bot).await
+        {
+            return;
+        }
         let mut allow_write_access = false;
         if found.request_write_access {
             let dialog = adw::AlertDialog::new(
@@ -4412,6 +4433,9 @@ fn open_main_web_app(inner: &Rc<Inner>, bot_username: String, start_parameter: S
         let Some(bot) = bot_by_username(&inner, &bot_username).await else {
             return;
         };
+        if !crate::web_app::ensure_consent(&mini_app_host(&inner), bot).await {
+            return;
+        }
         let dark = adw::StyleManager::default().is_dark();
         match inner
             .session
@@ -4434,7 +4458,7 @@ fn open_main_web_app(inner: &Rc<Inner>, bot_username: String, start_parameter: S
 /// Opens a bot's chat and starts it with the link's parameter — the way a
 /// Premium subscription or a shop link reaches the bot that sends the
 /// invoice.
-fn start_bot(inner: &Rc<Inner>, bot_username: String, start_parameter: String) {
+fn start_bot(inner: &Rc<Inner>, bot_username: String, start_parameter: String, autostart: bool) {
     let inner = Rc::clone(inner);
     glib::spawn_future_local(async move {
         let Some(bot) = bot_by_username(&inner, &bot_username).await else {
@@ -4453,6 +4477,26 @@ fn start_bot(inner: &Rc<Inner>, bot_username: String, start_parameter: String) {
         open_chat(&inner, chat_id);
         if start_parameter.is_empty() {
             return;
+        }
+        // The link's parameter goes to the bot as this account's /start, so
+        // it is sent only after the user says so — unless TDLib says the
+        // link starts the bot by itself. Cancel is the default.
+        if !autostart {
+            let name = tg_core::text::sanitize_spoken(&bot_username);
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("chat-view-bot-start-heading", bot = name.as_str())),
+                Some(&t!("chat-view-bot-start-body")),
+            );
+            dialog.add_response("cancel", &t!("common-cancel"));
+            dialog.add_response("start", &t!("chat-view-bot-start-confirm"));
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            inner.dialog_open.set(true);
+            let answer = dialog.choose_future(Some(&view_window(&inner))).await;
+            inner.dialog_open.set(false);
+            if answer != "start" {
+                return;
+            }
         }
         match inner
             .session
@@ -7515,14 +7559,15 @@ fn build_delete_extras(
         let check = check.downgrade();
         let sender = *sender;
         let session = Arc::clone(&inner.session);
-        let topic = current_topic(inner);
         glib::spawn_future_local(async move {
             let narrowing = tg_core::types::SearchNarrowing {
                 sender: Some(sender),
                 pinned: false,
             };
+            // The whole chat, not the topic in view: the sweep it counts
+            // (`deleteChatMessagesBySender`) deletes from the whole chat.
             let Ok(page) = session
-                .search_chat_messages(chat_id, topic, "", None, 1, narrowing)
+                .search_chat_messages(chat_id, None, "", None, 1, narrowing)
                 .await
             else {
                 return;
@@ -8115,7 +8160,10 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                         in_saved_messages: inner.session.store.chat(chat_id).is_some_and(|chat| {
                             chat.is_saved_messages(inner.session.store.my_id())
                         }),
-                        can_send_here: inner.rights.get().text,
+                        // `forwardMessages` takes forum topics, not comment
+                        // threads, so a copy cannot be sent again into one.
+                        can_send_here: inner.rights.get().text
+                            && !matches!(current_topic(&inner), Some(MessageTopic::Thread(_))),
                         can_search_sender: message_sender(&message).is_some()
                             && inner.session.store.chat(chat_id).is_some_and(|chat| {
                                 matches!(
@@ -8231,7 +8279,13 @@ fn run_message_action(
         "details" => present_message_details(inner, message),
         "search-from-sender" => {
             if let Some(sender) = message_sender(message) {
-                let name = inner.session.store.sender_name(message);
+                let name =
+                    tg_core::text::sanitize_spoken(&inner.session.store.sender_name(message));
+                let name = if name.trim().is_empty() {
+                    t!("chat-view-this-sender")
+                } else {
+                    name.trim().to_owned()
+                };
                 present_narrowed_search(
                     inner,
                     Some((

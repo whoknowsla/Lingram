@@ -3,7 +3,33 @@
 
 use zeroize::Zeroizing;
 
+use crate::events::{HistoryChange, SemanticEvent};
+
 use super::*;
+
+/// How long sharing a phone number waits for the message to arrive before
+/// saying it is still on its way.
+const PHONE_SHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The least a temporary password must still be valid for to be used. One
+/// about to lapse would pass the check, expire while the user reads the
+/// payment's review and get the payment refused: it is made again instead.
+const TEMPORARY_PASSWORD_MARGIN: i64 = 300;
+
+/// What sharing the account's phone number with a bot came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneShare {
+    /// The contact card reached the bot's chat.
+    Sent,
+    /// TDLib took it and is still sending it.
+    Pending,
+    /// Nothing was sent: the user blocked the bot.
+    BotBlocked,
+    /// Nothing was sent: the account has no phone number.
+    NoPhone,
+    /// The send failed, with TDLib's reason.
+    Failed(String),
+}
 
 /// A mini app ready to load.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,24 +254,27 @@ impl Session {
 
     /// Sends this account's own contact card to the bot, after the user
     /// agreed. A bot the user blocked is not unblocked to receive it: that
-    /// is refused instead.
-    pub async fn share_phone_number_with_bot(&self, bot_user_id: UserId) -> TdResult<()> {
+    /// is refused instead. `sendMessage` answers with the message still
+    /// being sent, and the user is not in the bot's chat to see it fail, so
+    /// the outcome waits for the send's own end, for a while.
+    pub async fn share_phone_number_with_bot(&self, bot_user_id: UserId) -> TdResult<PhoneShare> {
         let me = self.handle.send_raw(json!({"@type": "getMe"})).await?;
         let phone = me["phone_number"].as_str().unwrap_or("").to_owned();
         if phone.is_empty() {
-            return Err(TdError::Decode(
-                "this account has no phone number to share".into(),
-            ));
+            return Ok(PhoneShare::NoPhone);
         }
         let chat = self
             .handle
             .send_raw(json!({"@type": "createPrivateChat", "user_id": bot_user_id, "force": false}))
             .await?;
         if chat["block_list"]["@type"].as_str() == Some("blockListMain") {
-            return Err(TdError::Decode("the bot is blocked".into()));
+            return Ok(PhoneShare::BotBlocked);
         }
         let chat_id = chat["id"].as_i64().unwrap_or(0);
-        self.handle
+        // Before the send, so its end cannot slip past.
+        let mut events = self.subscribe(EventFilter::Chat(chat_id));
+        let message = self
+            .handle
             .send_raw(json!({
                 "@type": "sendMessage",
                 "chat_id": chat_id,
@@ -261,8 +290,37 @@ impl Session {
                     },
                 },
             }))
-            .await
-            .map(drop)
+            .await?;
+        if message["sending_state"].is_null() {
+            return Ok(PhoneShare::Sent);
+        }
+        let sent_id = message["id"].as_i64().unwrap_or(0);
+        // A Tokio timer, so the wait runs on the tg-core runtime; it is the
+        // caller's, and cancelled with it.
+        let outcome = RuntimeTask::spawn(async move {
+            let ended = async {
+                while let Some(event) = events.recv().await {
+                    let SemanticEvent::HistoryChanged { change, .. } = event else {
+                        continue;
+                    };
+                    match change {
+                        HistoryChange::SendSucceeded { old_id, .. } if old_id == sent_id => {
+                            return PhoneShare::Sent;
+                        }
+                        HistoryChange::SendFailed { old_id, error, .. } if old_id == sent_id => {
+                            return PhoneShare::Failed(error);
+                        }
+                        _ => {}
+                    }
+                }
+                PhoneShare::Pending
+            };
+            tokio::time::timeout(PHONE_SHARE_WAIT, ended)
+                .await
+                .unwrap_or(PhoneShare::Pending)
+        })
+        .await;
+        Ok(outcome.unwrap_or(PhoneShare::Pending))
     }
 
     /// Starts a bot's chat with a parameter (`t.me/bot?start=…`).
@@ -291,7 +349,7 @@ impl Session {
             .send_raw(json!({"@type": "getTemporaryPasswordState"}))
             .await?;
         Ok(state["has_password"].as_bool().unwrap_or(false)
-            && state["valid_for"].as_i64().unwrap_or(0) > 0)
+            && state["valid_for"].as_i64().unwrap_or(0) >= TEMPORARY_PASSWORD_MARGIN)
     }
 
     /// Sets a temporary password for half an hour from the account's

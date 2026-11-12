@@ -16,12 +16,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use tg_core::web::{decide_navigation, host_of, Navigation, WebPurpose};
+use tg_core::web::{decide_main_response, decide_navigation, host_of, Navigation, WebPurpose};
 use tg_i18n::t;
 
 use crate::announcer::{Announcer, Class};
 use crate::webkit::{
-    Handlers, LoadEvent, NavigationRequest, ScriptDialog, ScriptDialogKind, WebView,
+    Handlers, LoadEvent, NavigationRequest, ScriptDialog, ScriptDialogKind, WebView, WebViewError,
 };
 
 /// What the window hands back to whoever opened it.
@@ -59,6 +59,20 @@ struct Inner {
     close_guard: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     on_closed: RefCell<Vec<Box<dyn FnOnce()>>>,
     first_load_done: Cell<bool>,
+    /// The load in progress failed or was refused, so its finish is not
+    /// said as a page that loaded.
+    load_failed: Cell<bool>,
+    /// A refused navigation the user did not click has been said for this
+    /// page; the next ones are not, so a page's frames cannot flood the
+    /// status line.
+    refusal_said: Cell<bool>,
+    /// The address of the document now shown: the last one committed. The
+    /// view's own address is already the next page's while it loads.
+    committed: RefCell<String>,
+    /// Questions (`alert`, `confirm`, `prompt`) the page has asked since it
+    /// loaded, and whether the user stopped it asking more.
+    dialogs_asked: Cell<u32>,
+    dialogs_blocked: Cell<bool>,
     closing: Cell<bool>,
     /// The window's own hold on itself while it is open. Its handlers hold
     /// it weakly, so without this a caller that opened a window and let go
@@ -80,9 +94,15 @@ impl WebWindow {
         // What the loader said goes to the log; the user is told what to
         // install.
         let view = WebView::new(purpose.hardening(), purpose.content_security_policy()).map_err(
-            |detail| {
-                tracing::warn!(detail, "the web engine is unavailable");
-                t!("web-unavailable")
+            |error| match error {
+                WebViewError::Unavailable(detail) => {
+                    tracing::warn!(detail, "the web engine is unavailable");
+                    t!("web-unavailable")
+                }
+                WebViewError::Failed(detail) => {
+                    tracing::warn!(detail, "the web view could not be set up");
+                    t!("web-engine-failed")
+                }
             },
         )?;
 
@@ -180,6 +200,11 @@ impl WebWindow {
             close_guard: RefCell::new(None),
             on_closed: RefCell::new(Vec::new()),
             first_load_done: Cell::new(false),
+            load_failed: Cell::new(false),
+            refusal_said: Cell::new(false),
+            committed: RefCell::new(String::new()),
+            dialogs_asked: Cell::new(0),
+            dialogs_blocked: Cell::new(false),
             closing: Cell::new(false),
             keep_alive: RefCell::new(None),
         });
@@ -210,12 +235,21 @@ impl WebWindow {
                 }
             }
         });
+        // A close Lingram did not start (the window manager's, Alt+F4) is
+        // let through here once the guard allows it. Closing the window again
+        // from inside this signal would do nothing, and would leave it open
+        // and marked as closing, which no key could close after.
         window.connect_close_request({
             let weak = weak.clone();
             move |_| match weak.upgrade() {
                 Some(inner) if !inner.closing.get() => {
-                    Inner::request_close(&inner);
-                    glib::Propagation::Stop
+                    if inner.guard_allows_close() {
+                        inner.closing.set(true);
+                        inner.view.stop();
+                        glib::Propagation::Proceed
+                    } else {
+                        glib::Propagation::Stop
+                    }
                 }
                 _ => glib::Propagation::Proceed,
             }
@@ -234,9 +268,34 @@ impl WebWindow {
         view.set_handlers(Handlers {
             navigation: Some(Rc::new({
                 let weak = weak.clone();
+                let on_telegram_link = Rc::clone(&on_telegram_link);
                 move |request: &NavigationRequest| {
                     weak.upgrade()
                         .is_some_and(|inner| inner.navigate(request, &on_telegram_link))
+                }
+            })),
+            main_response: Some(Rc::new({
+                let weak = weak.clone();
+                move |uri: &str| {
+                    let Some(inner) = weak.upgrade() else {
+                        return false;
+                    };
+                    match decide_main_response(inner.purpose, uri) {
+                        Navigation::Telegram(link) => {
+                            inner.load_failed.set(true);
+                            on_telegram_link(link);
+                            false
+                        }
+                        _ => true,
+                    }
+                }
+            })),
+            uri_changed: Some(Rc::new({
+                let weak = weak.clone();
+                move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.update_back();
+                    }
                 }
             })),
             load: Some(Rc::new({
@@ -308,9 +367,15 @@ impl WebWindow {
 
     /// A mini app's back button: Back, `Alt+Left` and `Escape` press it.
     pub fn set_app_back(&self, handler: Option<Rc<dyn Fn()>>) {
-        let enabled = handler.is_some() || self.inner.view.can_go_back();
         *self.inner.app_back.borrow_mut() = handler;
-        self.inner.back.set_sensitive(enabled);
+        self.inner.update_back();
+    }
+
+    /// The address of the document the window shows now. Answers to a page
+    /// are checked against it, since they reach whichever document is
+    /// current.
+    pub fn committed_uri(&self) -> String {
+        self.inner.committed.borrow().clone()
     }
 
     /// Asked before the window closes; returning false keeps it open (the
@@ -377,6 +442,16 @@ impl Inner {
         self.title_label.set_label(&shown);
     }
 
+    fn update_back(&self) {
+        self.back
+            .set_sensitive(self.app_back.borrow().is_some() || self.view.can_go_back());
+    }
+
+    fn guard_allows_close(&self) -> bool {
+        let guard = self.close_guard.borrow().clone();
+        guard.is_none_or(|guard| guard())
+    }
+
     fn say_status(&self, text: &str, class: Class) {
         self.status.set_label(text);
         self.announcer.announce(class, text);
@@ -416,7 +491,10 @@ impl Inner {
                 false
             }
             Navigation::Refuse => {
-                if request.user_gesture {
+                // A refusal the user clicked is always said; one the page
+                // made by itself (a redirect, the first address itself) once
+                // per page, or the window would sit on "loading" for ever.
+                if request.user_gesture || !self.refusal_said.replace(true) {
                     let address: String = request.uri.chars().take(200).collect();
                     self.say_status(&t!("web-refused", address = address.as_str()), Class::Info);
                 }
@@ -427,15 +505,21 @@ impl Inner {
 
     fn on_load(inner: &Rc<Inner>, event: LoadEvent) {
         match event {
-            LoadEvent::Started => {}
+            LoadEvent::Started => inner.load_failed.set(false),
             LoadEvent::Committed(uri) => {
-                if let Some(host) = host_of(&uri) {
-                    inner.set_host(&host);
-                }
-                inner
-                    .back
-                    .set_sensitive(inner.app_back.borrow().is_some() || inner.view.can_go_back());
+                // The host of whatever document is now shown, or none: never
+                // the previous page's, which a document without a host of its
+                // own would otherwise go on being named by.
+                inner.set_host(&host_of(&uri).unwrap_or_default());
+                *inner.committed.borrow_mut() = uri;
+                inner.refusal_said.set(false);
+                inner.dialogs_asked.set(0);
+                inner.dialogs_blocked.set(false);
+                inner.update_back();
             }
+            // WebKit finishes every load, including one that failed: that
+            // one has been said already, and nothing new is shown.
+            LoadEvent::Finished if inner.load_failed.replace(false) => {}
             LoadEvent::Finished => {
                 let title = inner.title_label.label().to_string();
                 let host = inner.host_label.label().to_string();
@@ -450,6 +534,7 @@ impl Inner {
                 }
             }
             LoadEvent::Failed { uri, message } => {
+                inner.load_failed.set(true);
                 let host = host_of(&uri).unwrap_or_default();
                 inner.say_status(
                     &t!(
@@ -461,6 +546,7 @@ impl Inner {
                 );
             }
             LoadEvent::CertificateRefused { uri } => {
+                inner.load_failed.set(true);
                 let host = host_of(&uri).unwrap_or_default();
                 inner.say_status(
                     &t!("web-certificate-refused", host = host.as_str()),
@@ -468,6 +554,10 @@ impl Inner {
                 );
             }
             LoadEvent::DownloadRefused => {
+                inner.load_failed.set(true);
+                inner.say_status(&t!("web-download-refused"), Class::Info);
+            }
+            LoadEvent::DownloadCancelled => {
                 inner.say_status(&t!("web-download-refused"), Class::Info);
             }
             LoadEvent::Crashed => {
@@ -477,6 +567,21 @@ impl Inner {
     }
 
     fn script_dialog(inner: &Rc<Inner>, dialog: ScriptDialog) {
+        // A page that asks question after question would hold the keyboard
+        // for ever: every question is modal. Once the user has stopped it,
+        // the rest are dismissed unseen until the page loads again. Leaving
+        // the page is always asked.
+        let asking = dialog.kind != ScriptDialogKind::LeavePage;
+        if asking && inner.dialogs_blocked.get() {
+            drop(dialog);
+            return;
+        }
+        let offer_block = asking && inner.dialogs_asked.get() > 0;
+        if asking {
+            inner
+                .dialogs_asked
+                .set(inner.dialogs_asked.get().saturating_add(1));
+        }
         let host = inner.host_label.label().to_string();
         let message = tg_core::text::sanitize_spoken(&dialog.message);
         let heading = if host.is_empty() {
@@ -514,23 +619,29 @@ impl Inner {
                 alert.set_close_response("cancel");
             }
         }
+        if offer_block {
+            alert.add_response("block", &t!("web-dialog-block"));
+        }
         let window = inner.window.clone();
+        let weak = Rc::downgrade(inner);
         glib::spawn_future_local(async move {
             let answer = alert.choose_future(Some(&window)).await;
+            if answer == "block" {
+                if let Some(inner) = weak.upgrade() {
+                    inner.dialogs_blocked.set(true);
+                    inner.say_status(&t!("web-dialogs-blocked"), Class::Info);
+                }
+                drop(dialog);
+                return;
+            }
             let text = entry.map(|entry| entry.text().to_string());
             dialog.answer(answer == "ok", text.as_deref());
         });
     }
 
     fn request_close(inner: &Rc<Inner>) {
-        if inner.closing.get() {
+        if inner.closing.get() || !inner.guard_allows_close() {
             return;
-        }
-        let guard = inner.close_guard.borrow().clone();
-        if let Some(guard) = guard {
-            if !guard() {
-                return;
-            }
         }
         inner.close_now();
     }

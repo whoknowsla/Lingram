@@ -332,6 +332,7 @@ chat-view-delete-extra-sweep-count = { $count ->
     [one] { $label }, about { $count } message
    *[other] { $label }, about { $count } messages
 }
+link-open-bot-start-not-sent = The bot's chat opens without the link's start command; press Start in the chat to send it
 link-open-mini-app-from-chat = Mini apps open from a conversation; open this link from a chat
 chat-view-saved-to-saved = Saved to Saved Messages
 chat-view-sent-again = Sent again
@@ -341,6 +342,10 @@ chat-view-details-keys = Up and Down move between details, Enter copies the valu
 # $label names the detail, $value is its value.
 chat-view-details-line = { $label }: { $value }
 chat-view-link-not-a-bot = The link names an account that is not a bot
+# A link asks to start a bot with a parameter; $bot is its username.
+chat-view-bot-start-heading = Start { $bot }?
+chat-view-bot-start-body = The link sends the bot a start command with its own parameter, as if you had pressed Start.
+chat-view-bot-start-confirm = Start
 chat-view-bot-started = Bot started
 chat-view-link-opened = Opened { $host }
 chat-view-link-open-failed = Could not open the link: { $error }

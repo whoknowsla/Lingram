@@ -118,10 +118,13 @@ impl JoinRequestAction {
     }
 }
 
-/// The actions a request offers this account, in menu order.
-pub fn request_actions(status: ChatMemberStatus) -> Vec<JoinRequestAction> {
+/// The actions a request offers this account, in menu order. A ban keeps
+/// someone from asking again only in a supergroup or channel
+/// (`banChatMember`); in a basic group it would remove a non-member and stop
+/// nothing, so it is not offered there.
+pub fn request_actions(status: ChatMemberStatus, is_supergroup: bool) -> Vec<JoinRequestAction> {
     let mut actions = vec![JoinRequestAction::Approve, JoinRequestAction::Decline];
-    if status.is_privileged() && status.rights().can_restrict_members {
+    if is_supergroup && status.is_privileged() && status.rights().can_restrict_members {
         actions.push(JoinRequestAction::DeclineAndBan);
     }
     actions
@@ -230,14 +233,18 @@ mod tests {
         assert!(!profile(2, false).offers_join_requests());
 
         assert_eq!(
-            request_actions(inviter),
+            request_actions(inviter, true),
             vec![JoinRequestAction::Approve, JoinRequestAction::Decline]
         );
         assert_eq!(
-            request_actions(ChatMemberStatus::OWNER).last(),
+            request_actions(ChatMemberStatus::OWNER, true).last(),
             Some(&JoinRequestAction::DeclineAndBan)
         );
-        for action in request_actions(ChatMemberStatus::OWNER) {
+        assert_eq!(
+            request_actions(ChatMemberStatus::OWNER, false).last(),
+            Some(&JoinRequestAction::Decline)
+        );
+        for action in request_actions(ChatMemberStatus::OWNER, true) {
             assert_eq!(JoinRequestAction::from_id(action.id()), Some(action));
         }
     }

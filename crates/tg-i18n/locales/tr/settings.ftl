@@ -218,7 +218,7 @@ settings-calls-unavailable = Arama medyası kullanılamıyor
 # yolu yazar, bu yüzden hiç çevrilmez.
 settings-calls-unavailable-subtitle = { $script } betiğini çalıştırın, ardından Lingram'ı yeniden başlatın
 settings-calls-join-unmuted = Görüntülü sohbetlere mikrofon açık katıl
-settings-calls-join-unmuted-subtitle = Kapalıyken sessiz katılır, sesinizi kendiniz açarsınız. Yöneticilerin yeni katılımcıları sessize aldığı bir sohbette her durumda sessiz kalırsınız.
+settings-calls-join-unmuted-subtitle = Kapalıyken sessiz katılırsınız ve sesinizi kendiniz açarsınız. Yöneticilerin yeni katılımcıları sessize aldığı bir sohbette her durumda sessiz kalırsınız.
 settings-calls-engine = Arama medya motoru
 settings-calls-engine-no-version = NTgCalls, sürüm bildirilmedi
 settings-calls-camera = Kamera

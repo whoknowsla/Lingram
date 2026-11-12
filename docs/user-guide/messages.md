@@ -458,8 +458,11 @@ article, in a Lingram window: headings, paragraphs, lists, tables and quotes,
 which your screen reader's browse mode moves through like any web page.
 Pictures and videos are named with their captions rather than shown, and
 embedded content from other sites is offered as a link. A link in the
-article opens through the same rules as a link in a message. When the page
-has no Instant View, Lingram says so and opens it in your browser.
+article opens through the same rules as a link in a message; a link to a
+Telegram chat closes the article first, so the chat can be reached. When
+the page has no Instant View, Lingram says so and opens it in your browser.
+When the article cannot be loaded, Lingram says why, then opens the page in
+your browser.
 
 The window is the web window described in [Web pages in Lingram](#web-pages-in-lingram).
 
@@ -474,12 +477,19 @@ app in a Lingram window.
 2. The app loads, and focus moves into it.
 3. Buttons the app shows under its page, such as its main button, are real
    buttons in the **App buttons** group after the page: `Tab` reaches them.
-   Lingram says when the app shows a button, and its name.
+   Lingram says when the app shows a button, and its name. A button you
+   pressed keeps the focus while the app works on it; its description says
+   so, and pressing it again does nothing until the app is ready.
 4. If the app has a back button, **Back**, `Alt+Left` and `Escape` press
    it. Otherwise `Escape` closes the app.
 
-An app asks before it can send you messages or receive your phone number,
-and **Don't allow** or **Cancel** is the default. An app that asks to be
+Opening the app, letting it send you messages and sending it your phone
+number are all asked first, and **Cancel** or **Don't allow** is the
+default. Lingram says your number was sent only once it reached the bot's
+chat, or that it is still on its way; a bot you blocked is not sent it, and
+you are told to unblock it first. An app opens a web link in your browser
+only right after you clicked in it or pressed one of its buttons, and not
+again and again; otherwise Lingram says it did not open the link. An app that asks to be
 confirmed before closing asks **Close anyway** first. Paying from an app
 opens the ordinary checkout. Lingram does not let apps read your clipboard,
 learn your location, use sensors or keep data on this computer; when an app
@@ -496,7 +506,7 @@ server: a page cannot change it.
 
 | Key | Action |
 | --- | --- |
-| `Escape` | Go back in a mini app that has a back button; otherwise close the window. A drop-down list on the page closes first. |
+| `Escape` | Go back in a mini app that has a back button; otherwise close the window. A drop-down list on the page closes first. A provider's card form asks before it closes, with **Stay** the default. |
 | `Ctrl+W` | Close the window. |
 | `F5` | Reload the page. |
 | `Alt+Left` | Go back. |
@@ -505,7 +515,11 @@ server: a page cannot change it.
 Only secure (`https`) pages load. A page cannot open a second window, start
 a download, choose a file, use the camera or microphone, show notifications
 or go full screen, and nothing it stores outlives its window. A page whose
-certificate is not trusted is not loaded, and Lingram says so.
+certificate is not trusted is not loaded, and Lingram says so; a page that
+fails to load says why, and is never announced as loaded. When a page asks
+you one question after another, each question from the second on offers
+**Stop this page's questions**, which answers the rest for you until the
+page loads again.
 
 Other links open outside Lingram:
 

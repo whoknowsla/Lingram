@@ -234,6 +234,9 @@ payment-web-form-heading = Card details
 # $error says why no web page can be shown.
 payment-web-unavailable = The payment provider's card form could not be opened: { $error }
 payment-web-card = Card from the payment provider's form
+payment-web-form-close-heading = Close the card form?
+payment-web-form-close-body = What you typed in it is lost, and nothing is paid.
+payment-web-form-close-confirm = Close form
 payment-save-card-heading = Save this card?
 payment-save-card-body = Telegram can keep { $card } for later payments. You will need your two-step verification password to use it.
 payment-save-card-no = Don't save

@@ -353,6 +353,7 @@ core-keystore-item-label-unnamed = Lingram mesaj veritabanı (hesap)
 
 instant-view-loading = Makale yükleniyor
 instant-view-none = Bu sayfanın Anında Görünümü yok; tarayıcınızda açılıyor
+instant-view-failed = Anında Görünüm yüklenemedi: { $error }. Sayfa bunun yerine tarayıcınızda açılıyor.
 instant-view-heading = Makale
 instant-view-photo = Fotoğraf
 instant-view-video = Video, { $duration }
@@ -360,5 +361,6 @@ instant-view-animation = GIF
 instant-view-audio = Ses, { $title }
 instant-view-voice = Sesli mesaj, { $duration }
 instant-view-embedded = Gömülü içerik, tarayıcınızda açılır
+instant-view-embedded-unavailable = Gösterilemeyen gömülü içerik
 instant-view-related = İlgili makaleler
 instant-view-map = Enlem { $latitude }, boylam { $longitude } konumundaki harita, tarayıcınızda açılır

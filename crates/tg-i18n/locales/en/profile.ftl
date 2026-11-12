@@ -10,7 +10,7 @@ profile-loaded = Chat information loaded
 profile-load-failed = Chat information could not be loaded
 profile-load-failed-detail = Chat information could not be loaded: { $error }
 profile-information-list = Chat information
-profile-information-help = Use Up and Down to read each detail. Enter copies a username, phone number or link.
+profile-information-help = Use Up and Down to read each detail. Enter copies a username, phone number, ID or invite link, and follows a link from the bio.
 # One detail as shown on screen: { $name } is what it is ("Username"),
 # { $value } the detail itself.
 profile-row = { $name }: { $value }

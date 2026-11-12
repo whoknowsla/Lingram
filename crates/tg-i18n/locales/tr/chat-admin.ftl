@@ -90,6 +90,7 @@ chat-edit-upgrade-help = Bu temel grubu, herkese açık bağlantısı, konuları
 chat-edit-upgrade-heading = Süper gruba dönüştürülsün mü?
 chat-edit-upgrade-body = { $title } bir süper gruba dönüşür. Üyeleri ve mesajları kalır. Bir süper grubun herkese açık bağlantısı, yeni üyeler için geçmişi, yavaş modu, konuları ve çok daha fazla üyesi olabilir; tekrar temel gruba dönüştürülemez.
 chat-edit-upgrade-confirm = Dönüştür
+chat-edit-upgrade-done = Bu grup zaten bir süper grup
 chat-edit-upgrade-unsaved = Grubu dönüştürmeden önce değişikliklerinizi kaydedin ya da iptal edin.
 chat-edit-upgrading = Dönüştürülüyor…
 chat-edit-upgraded = { $title } artık bir süper grup

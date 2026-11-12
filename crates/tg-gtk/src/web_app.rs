@@ -24,9 +24,9 @@ use serde_json::Value;
 use tg_core::mini_app::{
     self, ButtonSetup, MiniAppLaunch, MiniAppRequest, MissingFeature, Popup, PopupButtonKind,
 };
-use tg_core::session::WebAppPage;
+use tg_core::session::{PhoneShare, WebAppPage};
 use tg_core::types::{ChatId, MessageTopic, UserId};
-use tg_core::web::{parse_bridge, receive_event_script, same_origin, WebPurpose};
+use tg_core::web::{parse_relay, receive_event_script, same_origin, WebPurpose};
 use tg_core::Session;
 use tg_i18n::t;
 
@@ -58,7 +58,9 @@ pub(crate) enum MiniAppSource {
     /// A reply keyboard button's app (`getWebAppUrl`), which may answer with
     /// data sent as the button's message.
     KeyboardButton { url: String, button_text: String },
-    /// An app already resolved, from a link.
+    /// An app already resolved, from a link. Its opener has asked for the
+    /// user's consent before resolving it (`ensure_consent`), or Telegram
+    /// said none was needed, so it is not asked again.
     Page(WebAppPage),
 }
 
@@ -67,25 +69,40 @@ thread_local! {
     static CONSENTED: RefCell<HashSet<UserId>> = RefCell::new(HashSet::new());
 }
 
+fn bot_name(host: &MiniAppHost, bot_user_id: UserId) -> String {
+    host.session
+        .store
+        .user(bot_user_id)
+        .map(|user| tg_core::text::sanitize_spoken(&user.full_name()))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| t!("web-app-unknown-bot"))
+}
+
+/// Asks whether to open the bot's mini app, the first time in this run, and
+/// remembers a yes. Called before anything is asked of the server for the
+/// app, so a refused app has not been launched.
+pub(crate) async fn ensure_consent(host: &MiniAppHost, bot_user_id: UserId) -> bool {
+    if CONSENTED.with(|set| set.borrow().contains(&bot_user_id)) {
+        return true;
+    }
+    (host.set_modal)(true);
+    let agreed = confirm_open(&host.parent, &bot_name(host, bot_user_id)).await;
+    (host.set_modal)(false);
+    if agreed {
+        CONSENTED.with(|set| set.borrow_mut().insert(bot_user_id));
+    } else {
+        (host.restore_focus)();
+    }
+    agreed
+}
+
 /// Opens a bot's mini app, after asking the first time in this run.
 pub(crate) fn open(host: MiniAppHost, bot_user_id: UserId, source: MiniAppSource) {
     glib::spawn_future_local(async move {
-        let bot_name = host
-            .session
-            .store
-            .user(bot_user_id)
-            .map(|user| tg_core::text::sanitize_spoken(&user.full_name()))
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| t!("web-app-unknown-bot"));
-        if !CONSENTED.with(|set| set.borrow().contains(&bot_user_id)) {
-            (host.set_modal)(true);
-            let agreed = confirm_open(&host.parent, &bot_name).await;
-            (host.set_modal)(false);
-            if !agreed {
-                (host.restore_focus)();
-                return;
-            }
-            CONSENTED.with(|set| set.borrow_mut().insert(bot_user_id));
+        let bot_name = bot_name(&host, bot_user_id);
+        let resolved = matches!(source, MiniAppSource::Page(_));
+        if !resolved && !ensure_consent(&host, bot_user_id).await {
+            return;
         }
         let dark = adw::StyleManager::default().is_dark();
         let (page, launch) = match source {
@@ -138,7 +155,9 @@ async fn confirm_open(parent: &gtk::Window, bot: &str) -> bool {
     dialog.add_response("cancel", &t!("common-cancel"));
     dialog.add_response("open", &t!("common-open"));
     dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("open"));
+    // The cautious answer is the default, as in every other consent here:
+    // the Enter that pressed the bot's button must not also open the app.
+    dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
     dialog.choose_future(Some(parent)).await == "open"
 }
@@ -160,6 +179,14 @@ struct App {
     data_sent: Cell<bool>,
     /// A question to the user is open; a second one is answered no.
     asking: Cell<bool>,
+    /// When the user last pressed one of the app's buttons under the page or
+    /// answered one of its popups: an app that opens a link in answer acts
+    /// for the user, though the page itself saw no click.
+    last_press: Cell<Option<std::time::Instant>>,
+    /// When the app last opened the browser, so it cannot open it again and
+    /// again.
+    last_outside_open: Cell<Option<std::time::Instant>>,
+    link_refusal_said: Cell<bool>,
 }
 
 impl App {
@@ -202,8 +229,11 @@ impl App {
         let window = match opened {
             Ok(window) => window,
             Err(error) => {
+                // A link-opened app has no session (`launch_id` 0) to close.
                 if let MiniAppLaunch::Session { launch_id } = launch {
-                    close_session(&host.session, launch_id);
+                    if launch_id != 0 {
+                        close_session(&host.session, launch_id);
+                    }
                 }
                 return failed(&host, &error);
             }
@@ -242,17 +272,29 @@ impl App {
             needs_close_confirmation: Cell::new(false),
             data_sent: Cell::new(false),
             asking: Cell::new(false),
+            last_press: Cell::new(None),
+            last_outside_open: Cell::new(None),
+            link_refusal_said: Cell::new(false),
         });
         *app_cell.borrow_mut() = Some(Rc::downgrade(&app));
 
-        for (button, event) in [
-            (&main_button, "main_button_pressed"),
-            (&secondary_button, "secondary_button_pressed"),
-            (&settings_button, "settings_button_pressed"),
+        for (button, event, which) in [
+            (&main_button, "main_button_pressed", Some(true)),
+            (&secondary_button, "secondary_button_pressed", Some(false)),
+            (&settings_button, "settings_button_pressed", None),
         ] {
             let weak = Rc::downgrade(&app);
             button.connect_clicked(move |_| {
-                if let Some(app) = weak.upgrade() {
+                let Some(app) = weak.upgrade() else { return };
+                // A busy button keeps its focus (see `apply_button`) but
+                // does nothing until the app makes it pressable again.
+                let pressable = match which {
+                    Some(true) => app.main_setup.borrow().is_pressable(),
+                    Some(false) => app.secondary_setup.borrow().is_pressable(),
+                    None => true,
+                };
+                if pressable {
+                    app.last_press.set(Some(std::time::Instant::now()));
                     app.send(event, &Value::Null);
                 }
             });
@@ -281,28 +323,35 @@ impl App {
         window.load_uri(&page.url);
     }
 
-    /// Delivers an event to the page.
+    /// Delivers an event to the page. An answer reaches whichever document
+    /// is shown, so it goes only to one that could have asked.
     fn send(&self, name: &str, payload: &Value) {
+        if !self.page_may_speak(&self.window.committed_uri()) {
+            tracing::debug!(event = name, "mini app event for another document dropped");
+            return;
+        }
         self.window
             .view()
             .run_script(&receive_event_script(name, payload));
     }
 
-    /// Whether a bridge message may be acted on: the page must be served
-    /// over HTTPS, and from the app's own origin when Telegram says so.
-    fn page_may_speak(&self) -> bool {
-        let current = self.window.view().uri();
-        if !current.starts_with("https://") {
+    /// Whether `document` may talk to Lingram: it must be served over
+    /// HTTPS, and from the app's own origin when Telegram says so. It is the
+    /// document a message came from, as the relay saw it, never the view's
+    /// address, which during a load is already the next page's.
+    fn page_may_speak(&self, document: &str) -> bool {
+        if !document.starts_with("https://") {
             return false;
         }
-        !self.require_same_origin || same_origin(&current, &self.page_url)
+        !self.require_same_origin || same_origin(document, &self.page_url)
     }
 
     fn on_bridge(app: &Rc<App>, raw: &str) {
-        let Some(message) = parse_bridge(raw) else {
+        let Some(relayed) = parse_relay(raw) else {
             return;
         };
-        if !app.page_may_speak() {
+        let message = relayed.message;
+        if !app.page_may_speak(&relayed.document) {
             tracing::debug!(
                 event = message.name.as_str(),
                 "mini app message from another origin dropped"
@@ -330,8 +379,17 @@ impl App {
                 app.window.set_app_back(handler);
             }
             MiniAppRequest::SettingsButton { visible } => {
+                let appeared = visible && !app.settings_button.is_visible();
                 app.settings_button.set_visible(visible);
                 app.sync_bar();
+                // As for the app's other buttons: nothing else tells a
+                // screen reader user it turned up.
+                if appeared {
+                    app.host.announcer.announce(
+                        Class::Info,
+                        &t!("web-app-button-shown", button = t!("web-app-settings")),
+                    );
+                }
             }
             MiniAppRequest::ClosingConfirmation { needed } => {
                 app.needs_close_confirmation.set(needed)
@@ -350,9 +408,7 @@ impl App {
             MiniAppRequest::RequestContentSafeArea => {
                 app.send("content_safe_area_changed", &mini_app::safe_area_payload())
             }
-            MiniAppRequest::OpenLink(url) => {
-                crate::web_links::open_outside(&app.window.window(), &app.host.announcer, &url)
-            }
+            MiniAppRequest::OpenLink(url) => App::open_link(app, &url, relayed.user_activation),
             MiniAppRequest::OpenTelegramLink(url) => app.follow_telegram_link(url),
             MiniAppRequest::OpenInvoice { slug } => App::open_invoice(app, slug),
             MiniAppRequest::OpenPopup(popup) => App::popup(app, popup),
@@ -389,10 +445,18 @@ impl App {
         let before = current.replace(setup.clone());
         button.set_visible(setup.is_shown());
         button.set_label(&setup.text);
-        button.set_sensitive(setup.is_pressable());
+        // GTK moves the focus off a button that turns insensitive, which
+        // would drop a keyboard user somewhere else in the middle of what
+        // they just pressed. A focused button stays where it is, and its
+        // presses are ignored until the app makes it pressable again; the
+        // description says why.
+        let pressable = setup.is_pressable();
+        button.set_sensitive(pressable || (setup.is_shown() && button.has_focus()));
         button.update_property(
             &[gtk::accessible::Property::Description(&if setup.progress {
                 t!("web-app-button-working")
+            } else if setup.is_shown() && !pressable {
+                t!("web-app-button-unavailable")
             } else {
                 String::new()
             })],
@@ -405,6 +469,29 @@ impl App {
                 &t!("web-app-button-shown", button = setup.text.as_str()),
             );
         }
+    }
+
+    /// Opens a link in the browser for the app, but only for the user: the
+    /// page was just clicked (where the engine can say), or the user just
+    /// pressed one of the app's buttons, and never twice within a couple of
+    /// seconds, so a page cannot open window after window over Lingram.
+    fn open_link(app: &Rc<App>, url: &str, user_activation: Option<bool>) {
+        let now = std::time::Instant::now();
+        let recent = |at: Option<std::time::Instant>, within: u64| {
+            at.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(within))
+        };
+        let asked = user_activation != Some(false) || recent(app.last_press.get(), 5);
+        if !asked || recent(app.last_outside_open.get(), 2) {
+            tracing::debug!(asked, "mini app link not opened");
+            if !app.link_refusal_said.replace(true) {
+                app.host
+                    .announcer
+                    .announce(Class::Info, &t!("web-app-link-refused"));
+            }
+            return;
+        }
+        app.last_outside_open.set(Some(now));
+        crate::web_links::open_outside(&app.window.window(), &app.host.announcer, url);
     }
 
     fn sync_bar(&self) {
@@ -490,26 +577,34 @@ impl App {
                 PopupButtonKind::Default | PopupButtonKind::Destructive => button.text.clone(),
             };
             let id = format!("b-{}", button.id);
+            // Two buttons with one id (the library's default id is empty)
+            // cannot both be offered: libadwaita refuses the second, and
+            // the app could not tell them apart either.
+            if dialog.has_response(&id) {
+                continue;
+            }
             dialog.add_response(&id, &label);
             if button.kind == PopupButtonKind::Destructive {
                 dialog.set_response_appearance(&id, adw::ResponseAppearance::Destructive);
             }
         }
-        dialog.add_response("dismissed", &t!("common-close"));
-        dialog.set_response_enabled("dismissed", true);
+        // Escape dismisses without a button of its own: the app's buttons
+        // are all the popup shows.
         dialog.set_close_response("dismissed");
         // A destructive choice is never the default.
         let default = popup
             .buttons
             .iter()
             .find(|button| button.kind != PopupButtonKind::Destructive)
-            .map(|button| format!("b-{}", button.id))
-            .unwrap_or_else(|| "dismissed".to_owned());
-        dialog.set_default_response(Some(&default));
+            .map(|button| format!("b-{}", button.id));
+        dialog.set_default_response(default.as_deref());
         let app = Rc::clone(app);
         glib::spawn_future_local(async move {
             let answer = dialog.choose_future(Some(&app.window.window())).await;
             let chosen = answer.strip_prefix("b-");
+            if chosen.is_some() {
+                app.last_press.set(Some(std::time::Instant::now()));
+            }
             app.send("popup_closed", &mini_app::popup_closed_payload(chosen));
         });
     }
@@ -591,15 +686,35 @@ impl App {
                     .share_phone_number_with_bot(app.bot_user_id)
                     .await
                 {
-                    Ok(()) => {
+                    Ok(PhoneShare::Sent) => {
                         sent = true;
                         app.host
                             .announcer
                             .announce(Class::Info, &t!("web-app-phone-sent"));
                     }
+                    // Queued: TDLib goes on sending it, so the app is told it
+                    // was shared, and the user that it has not arrived yet.
+                    Ok(PhoneShare::Pending) => {
+                        sent = true;
+                        app.host
+                            .announcer
+                            .announce(Class::Info, &t!("web-app-phone-pending"));
+                    }
+                    Ok(PhoneShare::BotBlocked) => app.host.announcer.announce(
+                        Class::Urgent,
+                        &t!("web-app-phone-bot-blocked", bot = app.bot_name.as_str()),
+                    ),
+                    Ok(PhoneShare::NoPhone) => app
+                        .host
+                        .announcer
+                        .announce(Class::Urgent, &t!("web-app-phone-none")),
+                    Ok(PhoneShare::Failed(error)) => app.host.announcer.announce(
+                        Class::Urgent,
+                        &t!("web-app-phone-failed", error = error.as_str()),
+                    ),
                     Err(error) => app.host.announcer.announce(
                         Class::Urgent,
-                        &t!("web-app-consent-failed", error = error.to_string()),
+                        &t!("web-app-phone-failed", error = error.to_string()),
                     ),
                 }
             }

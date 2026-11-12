@@ -201,7 +201,11 @@ fn open_picker(
         .build();
     entry.update_property(&[
         gtk::accessible::Property::Label(search_label),
-        gtk::accessible::Property::Description(&t!("forward-search-description")),
+        gtk::accessible::Property::Description(&if multiple {
+            t!("forward-search-description")
+        } else {
+            t!("forward-search-description-single")
+        }),
     ]);
 
     let list = gtk::ListBox::builder()
@@ -470,7 +474,15 @@ fn forward(
         let mut complete = 0;
         let mut first_problem: Option<String> = None;
         let mut only_title = None;
+        // The chats that did not get everything, named so the user knows
+        // where to try again.
+        let mut failed: Vec<String> = Vec::new();
         for (chat_id, title) in targets {
+            let name = title
+                .as_deref()
+                .map(tg_core::text::sanitize_spoken)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| t!("forward-unnamed-chat"));
             match session
                 .forward_messages(
                     chat_id,
@@ -496,6 +508,7 @@ fn forward(
                         sent,
                         "some messages could not be forwarded"
                     );
+                    failed.push(name.clone());
                     first_problem.get_or_insert_with(|| {
                         if sent == 0 {
                             t!("forward-none", count = count)
@@ -515,6 +528,7 @@ fn forward(
                         count,
                         "forwarding messages failed"
                     );
+                    failed.push(name.clone());
                     first_problem
                         .get_or_insert_with(|| t!("forward-failed", error = error.to_string()));
                 }
@@ -530,8 +544,9 @@ fn forward(
             (Some(problem), _) => announcer.announce(
                 Class::Urgent,
                 &format!(
-                    "{} {problem}",
-                    t!("forward-done-some", done = complete, chats = chats)
+                    "{} {} {problem}",
+                    t!("forward-done-some", done = complete, chats = chats),
+                    t!("forward-failed-chats", names = failed.join(", "))
                 ),
             ),
         }

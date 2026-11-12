@@ -475,6 +475,10 @@ A screen share is a second connection onto the call:
 2. The offer goes to TDLib as `startGroupCallScreenSharing`.
 3. The answer goes back to the engine (`connect_presentation`), and the screen
    is added to the capture description.
+4. The presentation's own connection comes up. NTgCalls opens the capture
+   only then, so only then does the engine send `PresentationStarted`; a
+   connection that fails, or is still connecting after NTgCalls' ten-second
+   timeout, ends the share as a lost connection instead.
 
 The answer is bound to `share_generation` as well as to the call identifier,
 because leaving and rejoining the same chat keeps the identifier but replaces

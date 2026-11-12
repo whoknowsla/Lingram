@@ -130,7 +130,13 @@ pub enum Navigation {
 /// * A Telegram link is never loaded: in a mini app it is handed to Lingram
 ///   when the user asked for it (a click), and refused when the page tried
 ///   it by itself; in a payment page it means the provider is done and
-///   returning to Telegram.
+///   returning to Telegram. A navigation does not say which frame it is
+///   for, though, and a payment page's frames are not the provider's to
+///   vouch for: an embedded `t.me` post would otherwise end the payment the
+///   moment it loaded. So an HTTPS Telegram link the page went to by itself
+///   is let through here and decided when its response arrives, which does
+///   say whether it is the top document ([`decide_main_response`]). A `tg:`
+///   link never has a response, so it is decided here.
 /// * An Instant View article is Lingram's own document: following a link
 ///   from it leaves the window, through Lingram's link rules.
 pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> Navigation {
@@ -145,6 +151,11 @@ pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> 
     if is_telegram_link(&url) {
         return match purpose {
             WebPurpose::MiniApp if !user_gesture => Navigation::Refuse,
+            WebPurpose::PaymentForm | WebPurpose::PaymentVerification
+                if !user_gesture && url.scheme() == "https" =>
+            {
+                Navigation::Allow
+            }
             _ => Navigation::Telegram(uri.to_owned()),
         };
     }
@@ -156,6 +167,21 @@ pub fn decide_navigation(purpose: WebPurpose, uri: &str, user_gesture: bool) -> 
         (_, "https") if url.host_str().is_some() => Navigation::Allow,
         (_, "blob") => Navigation::Allow,
         _ => Navigation::Refuse,
+    }
+}
+
+/// Decides the response to the top document's own load, which is the one
+/// place the engine says which frame a load is for. A payment page that has
+/// itself become a Telegram page is the provider or the bank sending the
+/// user back to Telegram: [`Navigation::Telegram`], and the response is not
+/// shown. Anything else is [`Navigation::Allow`].
+pub fn decide_main_response(purpose: WebPurpose, uri: &str) -> Navigation {
+    let telegram = reqwest::Url::parse(uri).is_ok_and(|url| is_telegram_link(&url));
+    match purpose {
+        WebPurpose::PaymentForm | WebPurpose::PaymentVerification if telegram => {
+            Navigation::Telegram(uri.to_owned())
+        }
+        _ => Navigation::Allow,
     }
 }
 
@@ -178,11 +204,25 @@ pub fn is_telegram_link(url: &reqwest::Url) -> bool {
 }
 
 /// The host a page is served from, said and shown as the window's identity:
-/// the one part of an address a page cannot choose for itself.
+/// the one part of an address a page cannot choose for itself. It is the
+/// host of the address's origin, so a `blob:` document is named by the
+/// origin that made it, never by whatever page came before; a document with
+/// no origin of its own (`about:blank`) has none.
 pub fn host_of(uri: &str) -> Option<String> {
     let url = reqwest::Url::parse(uri).ok()?;
+    // A blob's origin is the address inside it (`Url::origin` reads it the
+    // same way).
+    let url = if url.scheme() == "blob" {
+        reqwest::Url::parse(url.path()).ok()?
+    } else {
+        url
+    };
+    if !url.origin().is_tuple() {
+        return None;
+    }
     url.host_str()
         .map(|host| host.trim_end_matches('.').to_owned())
+        .filter(|host| !host.is_empty())
 }
 
 /// Whether two addresses share scheme, host and port.
@@ -229,15 +269,68 @@ pub const PAGE_SHIM: &str = r#"(function () {
 /// Runs in [`BRIDGE_WORLD`], top frame only: takes each message the shim
 /// left and posts it to Lingram. The DOM is shared between worlds; script
 /// objects are not, which is what keeps the handler out of the page's reach.
+///
+/// Each message goes out as `[document, active, message]`: `document` is the
+/// address of the document the message was left on, as this world sees it
+/// (the view's own address is no substitute: while a new page loads it is
+/// already the address being loaded, and the old document can still speak),
+/// and `active` whether the user had just clicked or pressed a key in the
+/// page (`navigator.userActivation.isActive`), `null` where the engine
+/// cannot say.
 pub const WORLD_RELAY: &str = r#"document.addEventListener("lingram-bridge", function () {
   var root = document.documentElement;
   if (!root) { return; }
   var message = root.getAttribute("data-lingram-bridge");
   root.removeAttribute("data-lingram-bridge");
-  if (typeof message === "string" && message.length <= 262144) {
-    window.webkit.messageHandlers.lingram.postMessage(message);
+  var source = String(document.location.href);
+  var activation = navigator.userActivation;
+  var active = activation ? activation.isActive === true : null;
+  if (typeof message === "string" && message.length <= 262144 && source.length <= 8192) {
+    window.webkit.messageHandlers.lingram.postMessage(JSON.stringify([source, active, message]));
   }
 }, true);"#;
+
+/// The longest document address a relayed message carries.
+const MAX_RELAY_SOURCE: usize = 8 * 1024;
+
+/// A message as the relay delivers it: which document left it, and what it
+/// says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelayedMessage {
+    /// The address of the document that sent it.
+    pub document: String,
+    /// Whether the user had just acted in the page when it was sent; `None`
+    /// where the engine does not report it.
+    pub user_activation: Option<bool>,
+    pub message: BridgeMessage,
+}
+
+/// Reads what the relay posts: `[document, active, message]`, the message
+/// as [`parse_bridge`] reads it.
+pub fn parse_relay(raw: &str) -> Option<RelayedMessage> {
+    if raw.len() > MAX_BRIDGE_MESSAGE + MAX_RELAY_SOURCE + 64 {
+        return None;
+    }
+    let envelope: Value = serde_json::from_str(raw).ok()?;
+    let parts = envelope.as_array()?;
+    let [document, active, message] = parts.as_slice() else {
+        return None;
+    };
+    let document = document.as_str()?;
+    if document.len() > MAX_RELAY_SOURCE {
+        return None;
+    }
+    let user_activation = match active {
+        Value::Bool(active) => Some(*active),
+        Value::Null => None,
+        _ => return None,
+    };
+    Some(RelayedMessage {
+        document: document.to_owned(),
+        user_activation,
+        message: parse_bridge(message.as_str()?)?,
+    })
+}
 
 /// One message from a page.
 #[derive(Debug, Clone, PartialEq)]
@@ -460,9 +553,36 @@ mod tests {
                 "{refused}"
             );
         }
+        // Clicked, it is the user's; gone to by the page itself, it waits
+        // for the response, which says whether it is the top document.
+        assert_eq!(
+            decide_navigation(p, "https://t.me/somebot?start=paid", true),
+            Navigation::Telegram("https://t.me/somebot?start=paid".to_owned())
+        );
         assert_eq!(
             decide_navigation(p, "https://t.me/somebot?start=paid", false),
+            Navigation::Allow
+        );
+        assert_eq!(
+            decide_main_response(p, "https://t.me/somebot?start=paid"),
             Navigation::Telegram("https://t.me/somebot?start=paid".to_owned())
+        );
+        assert_eq!(
+            decide_main_response(p, "https://pay.example.com/done"),
+            Navigation::Allow
+        );
+        assert_eq!(
+            decide_main_response(WebPurpose::MiniApp, "https://t.me/x"),
+            Navigation::Allow
+        );
+        // A `tg:` link never loads, so it cannot wait for a response.
+        assert_eq!(
+            decide_navigation(
+                WebPurpose::PaymentVerification,
+                "tg://resolve?domain=shop",
+                false
+            ),
+            Navigation::Telegram("tg://resolve?domain=shop".to_owned())
         );
     }
 
@@ -520,6 +640,43 @@ mod tests {
             host_of("https://Pay.Example.com./x").as_deref(),
             Some("pay.example.com")
         );
+        // A blob is named by the origin that made it; a blank page by none.
+        assert_eq!(
+            host_of("blob:https://shop.example/0b1c").as_deref(),
+            Some("shop.example")
+        );
+        assert_eq!(host_of("about:blank"), None);
+    }
+
+    #[test]
+    fn a_relayed_message_says_which_document_sent_it() {
+        let raw = serde_json::to_string(&json!([
+            "https://app.example/x",
+            true,
+            r#"["web_app_ready",""]"#
+        ]))
+        .unwrap();
+        let relayed = parse_relay(&raw).expect("a relayed message");
+        assert_eq!(relayed.document, "https://app.example/x");
+        assert_eq!(relayed.user_activation, Some(true));
+        assert_eq!(relayed.message.name, "web_app_ready");
+        let unknown = serde_json::to_string(&json!([
+            "https://app.example/x",
+            null,
+            r#"["web_app_ready",""]"#
+        ]))
+        .unwrap();
+        assert_eq!(parse_relay(&unknown).unwrap().user_activation, None);
+        for bad in [
+            "",
+            r#"["https://app.example/x"]"#,
+            r#"["https://app.example/x","[\"web_app_ready\",\"\"]"]"#,
+            r#"[1,true,"[\"web_app_ready\",\"\"]"]"#,
+            r#"["https://app.example/x","yes","[\"web_app_ready\",\"\"]"]"#,
+            r#"["https://app.example/x",true,["web_app_ready",""]]"#,
+        ] {
+            assert!(parse_relay(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

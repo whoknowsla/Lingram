@@ -447,6 +447,7 @@ fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64, n
             chat_id: id,
             sender_user_id: Some(7),
             sender_chat_id: None,
+            via_bot_user_id: None,
             date: now - 600,
             edit_date: 0,
             is_outgoing: false,
