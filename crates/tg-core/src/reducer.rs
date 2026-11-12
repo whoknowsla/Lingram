@@ -1070,11 +1070,13 @@ fn send_initial_options(handle: &TdHandle) {
 /// the user's language, and country names, emoji keyword search and
 /// Telegram's own service texts follow it.
 ///
-/// The target is the server's identifier for a language-pack target, and
-/// one TDLib documents. Setting it makes TDLib fetch that target's string
-/// table for the language once; Lingram never reads those strings (its own
-/// are `tg-i18n`'s), so the table is kept in one database file shared by
-/// every account rather than fetched again at every start. TDLib reads all
+/// The target is `tdesktop`, Telegram Desktop's language pack: the official
+/// desktop client, on the same platform as this one, with a pack for every
+/// language `tg-i18n` has. TDLib checks only that the name is letters and
+/// underscores. Setting it makes TDLib fetch that target's string table for
+/// the language once; Lingram never reads those strings (its own are
+/// `tg-i18n`'s), so the table is kept in one database file shared by every
+/// account rather than fetched again at every start. TDLib reads all
 /// three options when it is initialized, so they go before
 /// `setTdlibParameters`, and like every request before it they are sent,
 /// never awaited.
@@ -1088,7 +1090,7 @@ fn send_language_options(handle: &TdHandle, bootstrap: &BootstrapConfig) {
         });
     let options = [
         ("language_pack_database_path", database),
-        ("localization_target", Some("unigram".to_owned())),
+        ("localization_target", Some("tdesktop".to_owned())),
         ("language_pack_id", Some(tg_i18n::current().to_owned())),
     ];
     for (name, value) in options {
