@@ -85,9 +85,9 @@ pub fn present_admin(
         // The menu never offers this for the owner, so an owner here is one
         // the status read just now found — ownership changed hands since the
         // row was drawn. The owner's rights are not anybody's to edit (only
-        // the owner's own anonymity is, Unigram's `canBeEdited`), and an
-        // editor offering Save would only collect a refusal. Saying what
-        // changed is the answer; the reload shows it.
+        // the owner's own anonymity is), and an editor offering Save would
+        // only collect a refusal. Saying what changed is the answer; the
+        // reload shows it.
         if status.is_creator() && member.user_id != session.store.my_id() {
             announcer.announce(
                 Class::Urgent,
@@ -176,8 +176,7 @@ fn build_admin_editor(
         let check = gtk::CheckButton::with_label(&label);
         check.set_active(right.get(&draft.borrow()));
         // Rights everybody already has by chat permission are not an
-        // administrator's to grant, which is Unigram's rule for exactly
-        // these three.
+        // administrator's to grant; the rule covers exactly these three.
         let moot = match right {
             AdminRight::ChangeInfo => facts.permissions.can_change_info,
             AdminRight::PinMessages => facts.permissions.can_pin_messages,
@@ -203,8 +202,8 @@ fn build_admin_editor(
         checks.push(check);
     }
 
-    // The custom title. A channel has none — Unigram hides the field there
-    // — and neither does a basic group, whose members carry no tag.
+    // The custom title. A channel has none, and neither does a basic group,
+    // whose members carry no tag.
     let tag_entry = matches!(facts.kind, ChatKind::Supergroup { is_channel: false }).then(|| {
         let label = gtk::Label::builder()
             .label(t!("member-edit-custom-title"))

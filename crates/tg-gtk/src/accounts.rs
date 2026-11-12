@@ -1,11 +1,10 @@
 //! Multi-account coordination: one live [`Session`] per signed-in account,
 //! the registry that names them, and the sign-out/removal choreography.
 //!
-//! Follows Unigram's `LifetimeService` (`shared-architecture.md §3`): every
-//! account's TDLib client is created at start-up and stays connected, so a
-//! background account keeps receiving updates; only the account on screen is
-//! marked `online`. The shell owns *which* account is showing — this type
-//! owns *what accounts there are* and what their sessions are.
+//! Every account's TDLib client is created at start-up and stays connected,
+//! so a background account keeps receiving updates; only the account on
+//! screen is marked `online`. The shell owns *which* account is showing —
+//! this type owns *what accounts there are* and what their sessions are.
 //!
 //! No GTK widget is touched here. The manager runs on the main thread
 //! (`glib::spawn_future_local` for the per-session watchers) and reports
@@ -204,8 +203,8 @@ impl AccountManager {
     }
 
     /// Mirrors window activation onto TDLib: only the account on screen is
-    /// online (`interaction-invariants.md §11`, extended to several clients —
-    /// a background account stays connected but is not "present").
+    /// online (a background account stays connected but is not
+    /// "present").
     pub fn set_online(&self, window_active: bool) {
         let active = self.active();
         for (id, session) in self.sessions.borrow().iter() {

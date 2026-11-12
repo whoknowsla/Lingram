@@ -1,25 +1,22 @@
 //! Creating a group or channel, and editing one that exists.
 //!
-//! Ported from Unigram's `NewGroupViewModel`, `NewChannelViewModel`,
-//! `SupergroupEditViewModel`, `SupergroupEditViewModelBase`,
-//! `SupergroupEditTypeViewModel` and `SupergroupPermissionsViewModel`. The
-//! rules — who may edit what, when a basic group has to become a supergroup,
-//! what makes a username valid, and the order the writes go out in — live
-//! here as pure functions so they are tested without TDLib and without GTK,
-//! and so the surface cannot offer a control the server will refuse.
+//! The rules — who may edit what, when a basic group has to become a
+//! supergroup, what makes a username valid, and the order the writes go out
+//! in — live here as pure functions so they are tested without TDLib and
+//! without GTK, and so the surface cannot offer a control the server will
+//! refuse.
 //!
 //! Two of those rules are worth stating before the code:
 //!
 //! - **A basic group cannot hold everything a draft may ask for.** A username
 //!   and a chat-history choice both exist only on a supergroup, so asking for
-//!   either upgrades the chat first (`UpgradeBasicGroupChatToSupergroupChat`).
-//!   Unigram does exactly this in both of its edit paths.
+//!   either upgrades the chat first (`upgradeBasicGroupChatToSupergroupChat`).
 //! - **`setChatPermissions` replaces the whole object**, so a draft carries
 //!   every flag and never a delta.
 
 use crate::types::{ChatKind, ChatMemberStatus, ChatPermissions};
 
-/// Telegram's username length bounds, from Unigram's `IsValidUsername`.
+/// Telegram's username length bounds.
 pub const USERNAME_MIN_LENGTH: usize = 5;
 pub const USERNAME_MAX_LENGTH: usize = 32;
 
@@ -62,7 +59,7 @@ impl NewChatKind {
 /// Why a draft cannot be created or saved yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleProblem {
-    /// Unigram's `CanCreate => !string.IsNullOrWhiteSpace(Title)`.
+    /// Empty or only whitespace.
     Empty,
     /// Longer than [`TITLE_MAX_LENGTH`]. TDLib does not refuse such a title:
     /// `clean_name` cuts it to the limit and saves the rest, so the chat
@@ -86,8 +83,8 @@ pub fn title_problem(title: &str) -> Option<TitleProblem> {
     }
 }
 
-/// Why a public link is not acceptable. Ordered as Unigram reports them, so
-/// the first problem is always the one the user should hear about.
+/// Why a public link is not acceptable. Ordered so the first problem is
+/// always the one the user should hear about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsernameProblem {
     Empty,
@@ -102,14 +99,13 @@ pub enum UsernameProblem {
 
 /// Client-side link validation, run before TDLib is asked.
 ///
-/// This is Unigram's `IsValidUsername` plus the ordering of `UpdateIsValid`:
-/// the server call (`checkChatUsername`) costs a round trip and answers a
-/// different question — whether the link is *free* — so it is only worth
-/// making once the text could be a link at all. The shape rules are TDLib's
-/// own `is_valid_username` (td/telegram/misc.cpp): a letter first, then
-/// letters, digits and single underscores, never an underscore last. A name
-/// that passes here and fails there would only be refused after a basic
-/// group had already been upgraded for it.
+/// The shape check comes before the server call: `checkChatUsername` costs a
+/// round trip and answers a different question — whether the link is *free*
+/// — so it is only worth making once the text could be a link at all. The
+/// shape rules are TDLib's own `is_valid_username` (td/telegram/misc.cpp): a
+/// letter first, then letters, digits and single underscores, never an
+/// underscore last. A name that passes here and fails there would only be
+/// refused after a basic group had already been upgraded for it.
 pub fn username_problem(username: &str) -> Option<UsernameProblem> {
     if username.is_empty() {
         return Some(UsernameProblem::Empty);
@@ -183,8 +179,8 @@ impl UsernameAvailability {
 #[derive(Debug, Clone)]
 pub struct CreatedChat {
     pub chat_id: crate::types::ChatId,
-    /// People whose privacy settings refused the invitation. Unigram shows
-    /// the same list rather than pretending they joined.
+    /// People whose privacy settings refused the invitation, so the surface
+    /// can name them rather than pretend they joined.
     pub failed_to_add: Vec<crate::types::UserId>,
     /// For a group with topics, whose members are added one request each
     /// after it exists: everyone who was not, with the reason, so the
@@ -218,8 +214,8 @@ pub struct ChatEditState {
     /// collectible username.
     pub username: String,
     /// `usernames.active_usernames`: the links the chat can actually be
-    /// reached by. Unigram's `HasActiveUsername` reads exactly this, and so
-    /// does everything here that asks whether a chat is public.
+    /// reached by. Everything here that asks whether a chat is public reads
+    /// exactly this.
     pub active_usernames: Vec<String>,
     pub is_all_history_available: bool,
     pub sign_messages: bool,
@@ -254,8 +250,8 @@ impl ChatEditState {
         matches!(self.kind, ChatKind::BasicGroup)
     }
 
-    /// Unigram's `HasActiveUsername`: a chat with a live link is public, and
-    /// several controls are hidden for exactly that reason.
+    /// A chat with a live link is public, and several controls are hidden for
+    /// exactly that reason.
     pub fn is_public(&self) -> bool {
         !self.active_usernames.is_empty()
     }
@@ -274,10 +270,10 @@ impl ChatEditState {
     }
 }
 
-/// The three member rights the edit surface is gated on, ported from
-/// Unigram's `CanChangeInfo`, `CanInviteUsers` and `CanRestrictMembers`
-/// (`TdExtensions.cs`). A plain member falls back to the chat-wide default
-/// permissions; an administrator to their own rights.
+/// The three member rights the edit surface is gated on: changing the chat's
+/// information, inviting users and restricting members. A plain member falls
+/// back to the chat-wide default permissions; an administrator to their own
+/// rights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EditRights {
     pub can_change_info: bool,
@@ -331,7 +327,7 @@ pub fn edit_rights(permissions: ChatPermissions, status: ChatMemberStatus) -> Ed
 pub struct EditSections {
     /// Title and description are writable.
     pub name: bool,
-    /// The public/private page, with the link. Creator only, as in Unigram.
+    /// The public/private page, with the link. Creator only.
     pub chat_type: bool,
     /// Chat history for new members. Groups only, and never once the group is
     /// public — a public group's history is always visible.
@@ -389,7 +385,7 @@ impl EditSections {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionFacts {
     pub kind: ChatKind,
-    /// Unigram's `HasActiveUsername`, not "has an editable username".
+    /// Has an active username, not "has an editable username".
     pub is_public: bool,
     pub has_linked_chat: bool,
     pub permissions: ChatPermissions,
@@ -398,8 +394,8 @@ pub struct SectionFacts {
 
 /// Everything the surface may show, given the chat and the user's standing.
 ///
-/// The basic-group column is deliberately not the supergroup one: Unigram
-/// gates a basic group's type and history rows on being the creator alone,
+/// The basic-group column is deliberately not the supergroup one: a basic
+/// group's type and history rows are gated on being the creator alone,
 /// because both of them are really "turn this into a supergroup".
 pub fn edit_sections(state: &ChatEditState) -> EditSections {
     edit_sections_for(SectionFacts {
@@ -462,8 +458,8 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
 
 /// One switch on the group permissions page.
 ///
-/// A flat list rather than a nested one: Unigram groups the media rows under
-/// a "Send Media" header, which is a visual affordance. A screen reader reads
+/// A flat list rather than a nested one: grouping the media rows under a
+/// "Send Media" header would be a visual affordance. A screen reader reads
 /// one list, so the rows carry their own complete names and the order is the
 /// only grouping left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,9 +486,8 @@ pub enum PermissionFlag {
     CreateTopics,
 }
 
-/// Every row of the permissions page, one per `ChatPermissions` field, in
-/// Unigram's `SupergroupPermissionsPage` order with the member's own tag
-/// after reactions and topics last.
+/// Every row of the permissions page, one per `ChatPermissions` field, in a
+/// fixed order with the member's own tag after reactions and topics last.
 ///
 /// The test `the_rows_cover_every_permission` keeps this list honest: a new
 /// `ChatPermissions` field fails it until it is given a row. A row a chat
@@ -574,8 +569,8 @@ impl PermissionFlag {
     }
 }
 
-/// How many of the switches a chat shows are on, for the "3/15" summary
-/// Unigram shows on the row that opens the page.
+/// How many of the switches a chat shows are on, for the "3/15" summary on
+/// the row that opens the page.
 pub fn granted_permission_count(permissions: &ChatPermissions, is_forum: bool) -> usize {
     permission_flags(is_forum)
         .iter()
@@ -648,9 +643,9 @@ pub enum ChatEditChange {
 
 /// The ordered writes that turn `state` into `draft`.
 ///
-/// The order is Unigram's, and it matters twice: the upgrade has to come
-/// before anything only a supergroup can hold, and the title has to come
-/// first so a failure later still leaves the rename the user could see.
+/// The order matters twice: the upgrade has to come before anything only a
+/// supergroup can hold, and the title has to come first so a failure later
+/// still leaves the rename the user could see.
 /// Nothing that did not change is written — every request here is visible to
 /// the other members, and a no-op `setChatTitle` is still a service message.
 pub fn plan(state: &ChatEditState, draft: &ChatEditDraft) -> Vec<ChatEditChange> {
@@ -772,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn username_rules_match_unigram() {
+    fn username_rules_match_telegram() {
         assert_eq!(username_problem(""), Some(UsernameProblem::Empty));
         assert_eq!(username_problem("abc"), Some(UsernameProblem::TooShort));
         assert_eq!(
@@ -920,8 +915,8 @@ mod tests {
     fn a_basic_group_is_upgraded_before_a_username_is_set() {
         let mut state = supergroup(false);
         state.kind = ChatKind::BasicGroup;
-        // A basic group is reported the way Unigram displays one: history is
-        // hidden until the upgrade makes the choice real.
+        // A basic group is reported with history hidden until the upgrade
+        // makes the choice real.
         state.is_all_history_available = false;
         let mut draft = ChatEditDraft::from_state(&state);
         draft.username = "lingram_test".into();
@@ -1040,8 +1035,8 @@ mod tests {
         assert!(plan(&state, &ChatEditDraft::from_state(&state)).is_empty());
     }
 
-    /// A blank title is not a rename: Unigram's Create button is disabled on
-    /// one, and the edit path must not send it either.
+    /// A blank title is not a rename: Create is disabled on one, and the edit
+    /// path must not send it either.
     #[test]
     fn a_blank_title_is_never_written() {
         let state = supergroup(false);

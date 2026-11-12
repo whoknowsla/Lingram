@@ -11,9 +11,6 @@
 //! - what pressing the mute button means right now ([`self_mute_state`]),
 //! - which participant actions are real ([`participant_actions`]),
 //! - the order the participant list is read in ([`sort_participants`]).
-//!
-//! The rules are Unigram's (`VoipGroupCall.cs`, `ChatGroupCallHeader.xaml.cs`,
-//! `GroupCallPage.xaml.cs`), ported rather than copied.
 
 use crate::types::{
     ChatAdministratorRights, ChatKind, ChatMemberStatus, GroupCall, GroupCallParticipant,
@@ -120,8 +117,7 @@ pub fn entry(
             start_date: call.scheduled_start_date,
             // The call's own flag, not the chat right: `startScheduledVideoChat`
             // is refused unless `can_be_managed` is set
-            // (`GroupCallManager::start_scheduled_group_call`), and Unigram's
-            // `GroupCallPage.Audio_Click` asks the same flag.
+            // (`GroupCallManager::start_scheduled_group_call`).
             can_start: call.can_be_managed,
             notification_enabled: call.enabled_start_notification,
         };
@@ -146,8 +142,8 @@ pub enum SelfMuteState {
     /// Muted by choice: pressing unmutes.
     Muted,
     /// Muted by an administrator: pressing raises a hand instead, because
-    /// TDLib would refuse an unmute. Unigram's
-    /// `is_muted_for_all_users && !can_unmute_self`.
+    /// TDLib would refuse an unmute
+    /// (`is_muted_for_all_users && !can_unmute_self`).
     MutedByAdmin { hand_raised: bool },
 }
 
@@ -176,15 +172,14 @@ pub fn self_mute_state(me: Option<&GroupCallParticipant>, local_muted: bool) -> 
 
 /// Whether the engine's microphone must be forced shut.
 ///
-/// Unigram does this in `UpdateParticipant`: an administrator muting someone
-/// only changes server state, so a client that does not act on it keeps
-/// transmitting after being muted.
+/// An administrator muting someone only changes server state, so a client
+/// that does not act on it keeps transmitting after being muted.
 pub fn must_force_mute(participant: &GroupCallParticipant) -> bool {
     participant.is_current_user && silenced_by_admin(participant)
 }
 
-/// Unigram's `is_muted_for_all_users && !can_unmute_self`: an administrator's
-/// mute this participant cannot lift. The one copy of the condition, so the
+/// `is_muted_for_all_users && !can_unmute_self`: an administrator's mute
+/// this participant cannot lift. The one copy of the condition, so the
 /// button, the engine and the menu cannot disagree about it.
 fn silenced_by_admin(participant: &GroupCallParticipant) -> bool {
     participant.is_muted_for_all_users && !participant.can_unmute_self
@@ -207,11 +202,10 @@ pub enum ScreenShareEntry {
 
 /// Whether this client may share its screen in the call it is in.
 ///
-/// Unigram's `CanEnableVideo` verbatim: the server has to allow video in this
-/// call at all, and an administrator's mute takes it away — the same condition
-/// as [`must_force_mute`], because a participant who may not speak may not
-/// present either. `sharing` is this client's own state, which the server does
-/// not report back for the sharer.
+/// The server has to allow video in this call at all, and an administrator's
+/// mute takes it away — the same condition as [`must_force_mute`], because a
+/// participant who may not speak may not present either. `sharing` is this
+/// client's own state, which the server does not report back for the sharer.
 pub fn screen_share_entry(
     call: &GroupCall,
     me: Option<&GroupCallParticipant>,
@@ -492,8 +486,7 @@ mod tests {
 
     #[test]
     fn an_administrators_mute_takes_screen_sharing_away_too() {
-        // Unigram's CanEnableVideo: a participant who may not speak may not
-        // present either.
+        // A participant who may not speak may not present either.
         let mut me = participant(1, "1");
         me.is_current_user = true;
         me.is_muted_for_all_users = true;

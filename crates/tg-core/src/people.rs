@@ -1,11 +1,11 @@
 //! Who this account can put in a new group.
 //!
 //! Telegram's own clients pick members from the address book, but an account
-//! that has never added a contact still has people it talks to. Unigram's
-//! `ChooseChatsPopup` is built on the chat list for exactly that reason: it
-//! offers the chats you already have, not a directory you may never have
-//! filled in. This module is the decision layer for that list — pure, so the
-//! ordering and the exclusions are tested rather than buried in a widget.
+//! that has never added a contact still has people it talks to. The list is
+//! built on the chat list for exactly that reason: it offers the chats you
+//! already have, not a directory you may never have filled in. This module is
+//! the decision layer for that list — pure, so the ordering and the
+//! exclusions are tested rather than buried in a widget.
 //!
 //! Only people belong here. A group or a channel cannot be a member of
 //! another group, so those chats never reach this list; bots can, and

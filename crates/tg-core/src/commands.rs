@@ -6,11 +6,11 @@
 //! caret, this decides whether a completion is being typed, which commands
 //! match, and what the text becomes when one is accepted.
 //!
-//! Telegram's own rule, which Unigram follows: a command completes where a
-//! command would be *valid* — at the very start of the message, or straight
-//! after a space — and stops at the first character a command cannot contain.
-//! Typing `/` in the middle of a word (a URL path, a date) is not a command
-//! and must not steal the keyboard.
+//! Telegram's own rule: a command completes where a command would be
+//! *valid* — at the very start of the message, or straight after a space —
+//! and stops at the first character a command cannot contain. Typing `/` in
+//! the middle of a word (a URL path, a date) is not a command and must not
+//! steal the keyboard.
 
 use std::ops::Range;
 
@@ -69,7 +69,7 @@ pub fn active_query(text: &str, caret: usize) -> Option<CommandQuery> {
 ///
 /// In a group several bots may offer the same command; each row reads as
 /// `/kick@moderator`, so they are told apart by ear. Typing the `@` ends the
-/// word, as it does in Unigram, and closes the popup.
+/// word and closes the popup.
 pub fn matching<'a>(commands: &'a [BotCommand], query: &CommandQuery) -> Vec<&'a BotCommand> {
     commands
         .iter()

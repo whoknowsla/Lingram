@@ -44,20 +44,19 @@ impl Session {
 
     /// Returns a file that exists on disk, downloading it if needed.
     ///
-    /// Implements Unigram's verify-then-use rule: a file TDLib still calls
+    /// Implements a verify-then-use rule: a file TDLib still calls
     /// "downloaded" may have been removed behind its back, so the path is
-    /// checked and the stale entry dropped before re-downloading
-    /// (`ClientService.Files.cs:100-130`). The download itself is
-    /// `synchronous`, i.e. the future resolves when the bytes are on disk;
-    /// progress meanwhile arrives as `updateFile` and is mirrored in the
-    /// store.
+    /// checked and the stale entry dropped before re-downloading. The
+    /// download itself is `synchronous`, i.e. the future resolves when the
+    /// bytes are on disk; progress meanwhile arrives as `updateFile` and is
+    /// mirrored in the store.
     pub async fn ensure_local_file(&self, file_id: FileId) -> TdResult<FileRef> {
         self.ensure_local_file_at_priority(file_id, 32).await
     }
 
-    /// The same verified download path with an explicit TDLib priority.
-    /// Unigram uses 1 for gallery thumbnails, 16 for automatically loaded
-    /// full photos, and 32 for an explicit retry/download action.
+    /// The same verified download path with an explicit TDLib priority: 1
+    /// for gallery thumbnails, 16 for automatically loaded full photos, and
+    /// 32 for an explicit retry/download action.
     pub async fn ensure_local_file_at_priority(
         &self,
         file_id: FileId,
@@ -91,7 +90,7 @@ impl Session {
 
     /// Starts a low-cost background download without waiting for the bytes.
     /// The conversation header uses this for only its current small photo,
-    /// matching Unigram's priority-1 avatar prefetch.
+    /// at priority 1: an avatar is a prefetch, not something asked for.
     pub fn prefetch_file(&self, file_id: FileId, priority: i64) {
         if file_id != 0 {
             self.spawn_send(download_file_request(file_id, priority, false));

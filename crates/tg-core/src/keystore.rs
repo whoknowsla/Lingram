@@ -17,10 +17,9 @@
 //! process running as the same uid — which on a desktop is every application
 //! the user runs.
 //!
-//! This is also a divergence from the reference client that the project's own
-//! rules do not allow: Unigram holds its database key in the Windows
-//! credential vault. The Linux equivalent is the Secret Service (gnome-keyring,
-//! KWallet, or a portal in a sandbox), reached here through `oo7`.
+//! The key therefore lives in the desktop's secret store: the Secret Service
+//! (gnome-keyring, KWallet, or a portal in a sandbox), reached here through
+//! `oo7`.
 //!
 //! **Nothing here fails a sign-in.** A machine with no secret store still
 //! runs — it reports [`Protection::Unencrypted`] and the surface says so,

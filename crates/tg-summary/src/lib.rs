@@ -1,6 +1,6 @@
 //! tg-summary: the single source of user-facing summary/narration text
 //! (design lesson: one text function per purpose family prevents
-//! visual/spoken divergence — `Common/Automation.cs`).
+//! visual/spoken divergence).
 //!
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
@@ -97,16 +97,15 @@ pub fn profile_display_title(profile: &ChatProfile) -> String {
     display_title(profile.is_saved_messages, profile.kind, &[&profile.title])
 }
 
-/// Content summary, mirroring `Automation.GetSummary(details: false)`: the
-/// type label plus the caption. Used for chat-list previews and anywhere a
-/// short line is wanted.
+/// Content summary: the type label plus the caption. Used for chat-list
+/// previews and anywhere a short line is wanted.
 pub fn content_summary(content: &MessageContent) -> String {
     compose_summary(content, false)
 }
 
-/// Narration form of the summary — `Automation.GetSummary(details: true)`.
-/// Adds duration, unplayed state and (only while the file is not downloaded)
-/// the size, exactly the extra segments Unigram speaks and does not show.
+/// Narration form of the summary. Adds duration, unplayed state and (only
+/// while the file is not downloaded) the size: the extra segments that are
+/// spoken and not shown.
 pub fn content_details(content: &MessageContent) -> String {
     compose_summary(content, true)
 }
@@ -180,9 +179,8 @@ enum EmojiGroup {
 }
 
 /// One standard emoji category shared by every front end. The grouping and
-/// names follow Unigram's `Common/Emoticon.cs` and English resources; keeping
-/// them above the widget layer prevents the GTK and future front ends from
-/// quietly offering different pickers.
+/// names are fixed here, above the widget layer, so the GTK and future front
+/// ends cannot quietly offer different pickers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmojiCategory {
     group: EmojiGroup,
@@ -347,7 +345,8 @@ pub fn emoji_category_announcement(index: usize) -> String {
     )
 }
 
-/// Channel-post discussion entry, following Unigram's zero/non-zero wording.
+/// Channel-post discussion entry: "Leave a comment" with no comments yet, the
+/// count once there are some.
 pub fn comments_label(reply_count: i64) -> String {
     match reply_count.max(0) {
         0 => t!("content-leave-comment"),
@@ -622,9 +621,9 @@ pub fn profile_tab_label(tab: ProfileTab, is_channel: bool) -> String {
 
 /// The name of a shared-media kind, as the media filter chooser lists them.
 ///
-/// Unigram's tab names (`Strings.Media`, `Files`, `Links`, `MusicFiles`,
-/// `Voice`, `GIFs`), with photos and videos split out because here they are
-/// entries in a chooser rather than tabs of their own.
+/// The shared-media kinds (media, files, links, music, voice, GIFs), with
+/// photos and videos split out because here they are entries in a chooser
+/// rather than tabs of their own.
 pub fn media_filter_label(filter: MediaFilter) -> String {
     match filter {
         MediaFilter::PhotoAndVideo => t!("content-media-photos-and-videos"),
@@ -826,10 +825,9 @@ pub fn public_chat_join_preview(profile: &ChatProfile) -> String {
 // Secret chats
 // ---------------------------------------------------------------------------
 
-/// What a secret chat's key exchange has reached, in the words Unigram uses
-/// (`AwaitingEncryption`, `EncryptedChatStartedOutgoing`,
-/// `EncryptedChatStartedIncoming`, `EncryptionRejected`). This is both the
-/// chat row's preview while there are no messages and the conversation
+/// What a secret chat's key exchange has reached: waiting for the other
+/// person, joined (by them or by this account), or cancelled. This is both
+/// the chat row's preview while there are no messages and the conversation
 /// header's status, so the two cannot describe the same state differently.
 pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title: &str) -> String {
     let title = title.trim();
@@ -857,8 +855,8 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
 }
 
 /// A self-destruct timer as a menu entry and as a sentence fragment: spelled
-/// out in full words because it is read aloud. Unigram's `Locale.FormatTtl`
-/// abbreviates ("5s"), which a screen reader says as "five ess".
+/// out in full words because it is read aloud. An abbreviation ("5s") is
+/// said by a screen reader as "five ess".
 pub fn self_destruct_timer_label(seconds: i64) -> String {
     match seconds {
         s if s <= 0 => t!("common-off"),
@@ -896,10 +894,10 @@ pub fn star_subscription_renewal(seconds: i32) -> String {
     }
 }
 
-/// The sentence that says what the encryption key is for, from Unigram's
-/// `EncryptionKeyDescription`. The image half of Unigram's popup is dropped:
-/// an identicon cannot be compared without sight, and the hex fingerprint it
-/// is drawn from carries exactly the same information.
+/// The sentence that says what the encryption key is for. There is no
+/// identicon image beside it: an identicon cannot be compared without sight,
+/// and the hex fingerprint it is drawn from carries exactly the same
+/// information.
 pub fn encryption_key_description(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
@@ -909,9 +907,8 @@ pub fn encryption_key_description(name: &str) -> String {
 }
 
 /// The key fingerprint as text to compare aloud or on screen: uppercase hex,
-/// in groups of four bytes, four bytes per group and two groups per line —
-/// Unigram's `IdenticonPopup.Stringify` layout. The grouping is what makes it
-/// checkable by ear; one 64-character run is not.
+/// in groups of four bytes, four bytes per group and two groups per line. The
+/// grouping is what makes it checkable by ear; one 64-character run is not.
 pub fn encryption_key_text(key_hash: &[u8]) -> String {
     if key_hash.is_empty() {
         return String::new();
@@ -960,7 +957,7 @@ pub fn user_presence_label(presence: UserPresence, now_unix: i64) -> String {
 }
 
 /// One resolved transient action: the store owns the action while the caller
-/// resolves its sender id to the first name/title spoken by Unigram.
+/// resolves its sender id to the first name/title that is spoken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderAction {
     pub sender: String,
@@ -968,8 +965,8 @@ pub struct HeaderAction {
 }
 
 /// Visible subtitle and accessible status for the conversation header.
-/// Active actions replace presence/member counts, exactly as Unigram's
-/// `UpdateChatActions` hides the ordinary subtitle while they are present.
+/// Active actions replace presence/member counts: the ordinary subtitle is
+/// hidden while they are present.
 #[allow(clippy::too_many_arguments)]
 pub fn conversation_header_status(
     kind: ChatKind,
@@ -983,9 +980,7 @@ pub fn conversation_header_status(
 ) -> String {
     // A secret chat that cannot yet carry a message says so, ahead of
     // presence and ahead of any typing action: it is the reason the message
-    // box is missing, and Unigram puts the same sentence in the banner it
-    // draws over the composer (`ChatView.UpdateSecretChat`). A ready secret
-    // chat reads like any other private chat.
+    // box is missing. A ready secret chat reads like any other private chat.
     if let Some(secret) = secret_chat {
         if !matches!(secret.state, SecretChatState::Ready) {
             return secret_chat_state_label(secret.state, secret.is_outbound, "");
@@ -1007,7 +1002,7 @@ pub fn conversation_header_status(
             if member_count > 0 {
                 parts.push(member_count_label(member_count, kind.is_channel()));
             }
-            // Unigram suppresses 0 and 1: seeing yourself as the sole online
+            // 0 and 1 are left out: seeing yourself as the sole online
             // member adds no useful information.
             if online_member_count > 1 {
                 parts.push(t!("content-online-count", count = online_member_count));
@@ -1313,7 +1308,7 @@ fn push_duration(parts: &mut Vec<String>, duration: i64) {
 }
 
 /// Size is spoken only while the file is still remote — once it is on disk
-/// the number is noise (`accessibility-observations.md §2`). While it is on
+/// the number is noise. While it is on
 /// its way the size is how far it has come.
 fn push_size(parts: &mut Vec<String>, details: bool, file: &tg_core::types::FileRef) {
     if !details {
@@ -1439,9 +1434,8 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> String {
 }
 
 /// The heading of the question asked before blocking or unblocking someone.
-/// Both Unigram and this client confirm both directions
-/// (`AreYouSureBlockContact`, `AreYouSureUnblockContact`), because either one
-/// silently changes what a person can do to you.
+/// Both directions are confirmed, because either one silently changes what a
+/// person can do to you.
 pub fn block_confirmation_heading(title: &str, blocking: bool) -> String {
     if blocking {
         t!("content-block-heading", name = title)
@@ -1450,9 +1444,9 @@ pub fn block_confirmation_heading(title: &str, blocking: bool) -> String {
     }
 }
 
-/// The body of that question. Unigram's `BlockUserAlert` names what a block
-/// actually stops — "from messaging and calling you on Telegram" — and that
-/// is the part being decided, so it is kept.
+/// The body of that question. It names what a block actually stops — "from
+/// messaging and calling you on Telegram" — because that is the part being
+/// decided.
 pub fn block_confirmation_body(title: &str, blocking: bool, bot: bool) -> String {
     match (blocking, bot) {
         (true, false) => t!("content-block-body-person", name = title),
@@ -1496,11 +1490,10 @@ pub fn report_subject(title: &str, message_count: usize) -> String {
     }
 }
 
-/// The comment box's own name. Unigram's `Report2Comment` /
-/// `Report2CommentOptional` make the same distinction, and it is the whole
-/// difference between a field that must be filled and one that may be
-/// skipped — so it belongs in the name a screen reader reads, not only in a
-/// disabled button.
+/// The comment box's own name, which says whether the comment is optional.
+/// That is the whole difference between a field that must be filled and one
+/// that may be skipped — so it belongs in the name a screen reader reads, not
+/// only in a disabled button.
 pub fn report_comment_label(is_optional: bool) -> String {
     if is_optional {
         t!("content-report-comment-optional")
@@ -1509,8 +1502,8 @@ pub fn report_comment_label(is_optional: bool) -> String {
     }
 }
 
-/// The sentence under the comment box, which Unigram varies by chat kind
-/// (`Report2CommentInfoUser` / `Group` / `Channel`).
+/// The sentence under the comment box, which varies by chat kind (a person,
+/// a group or a channel).
 pub fn report_comment_info(kind: &ChatKind) -> String {
     match kind {
         ChatKind::Private { .. } | ChatKind::Secret { .. } => {
@@ -1523,8 +1516,8 @@ pub fn report_comment_info(kind: &ChatKind) -> String {
     }
 }
 
-/// Said when the report has reached the moderators. Unigram's `Reported2`
-/// says the same two things: it was received, and a person will look at it.
+/// Said when the report has reached the moderators. It says two things: it
+/// was received, and a person will look at it.
 pub fn report_sent() -> String {
     t!("content-report-sent")
 }
@@ -1757,9 +1750,8 @@ mod content_tests {
     }
 }
 
-/// Chat-list row narration, spoken order per
-/// `accessibility-observations.md §3`, including the documented Linux fix:
-/// drafts are spoken ("Draft: …") when they exist, matching the visual cell.
+/// Chat-list row narration. Drafts are spoken ("Draft: …") when they
+/// exist, matching the visual cell.
 pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(10);
 
@@ -1808,11 +1800,11 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
         parts.push(t!("chats-row-muted"));
     }
 
-    // Preview: draft wins over last message (Linux fix for Unigram's
-    // visual/spoken divergence); secret chats never speak content.
+    // Preview: draft wins over last message, on screen as in speech, so the
+    // two never disagree; secret chats never speak content.
     if matches!(chat.kind, ChatKind::Secret { .. }) {
         // No content for a secret chat — the row says where the key exchange
-        // has got to instead, as Unigram's `ChatCell` does.
+        // has got to instead.
         if let Some(secret) = &facts.secret_chat {
             parts.push(secret_chat_state_label(
                 secret.state,
@@ -1853,7 +1845,7 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
 /// wins over the last message, and a secret chat never shows content — on
 /// screen as in speech. A secret chat's text sitting in the chat list would
 /// be read over a shoulder from across the room; the row shows where the key
-/// exchange has got to instead, as Unigram's `ChatCell` does.
+/// exchange has got to instead.
 pub fn chat_row_preview(chat: &Chat, facts: &ChatRowFacts) -> String {
     if matches!(chat.kind, ChatKind::Secret { .. }) {
         return facts
@@ -1891,10 +1883,9 @@ pub struct MessageRowFacts {
     pub is_read_by_recipient: bool,
 }
 
-/// Message row narration, composed in Unigram's exact order
-/// (`MessageBubble.GetAutomationName`, `accessibility-observations.md §1`):
-/// sender → unread → reply → forward → content → edited → sending state /
-/// date → read.
+/// Message row narration, composed in a fixed order: sender → unread →
+/// reply → forward →
+/// content → edited → sending state / date → read.
 pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(8);
 
@@ -1976,9 +1967,9 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
                 });
             }
             // Delivery state comes last, after the text and the time.
-            // Unigram instead announces "Unread" up front, before the
-            // message itself (`MessageBubble.xaml.cs:402`), which puts
-            // bookkeeping ahead of content on every unacknowledged message.
+            // Announcing "Unread" up front, before the message itself, would
+            // put bookkeeping ahead of content on every unacknowledged
+            // message.
             if msg.is_outgoing && !msg.is_channel_post {
                 parts.push(if facts.is_read_by_recipient {
                     t!("chats-message-seen")
@@ -1993,7 +1984,7 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
     parts.join(", ")
 }
 
-/// Draft-restored announcement (`accessibility-observations.md §6`).
+/// Draft-restored announcement.
 pub fn draft_restored_announcement(draft: &Draft) -> String {
     t!("chats-row-draft", text = trim_preview(&draft.text.text, 40))
 }
@@ -2025,7 +2016,7 @@ pub fn relative_time(unix: i64, now_unix: i64) -> String {
 /// scheduled video chat) takes the case as a Fluent selector, so each language
 /// words every case as a whole phrase. The date case keeps the clock too: a
 /// message row says only the date, but a scheduled video chat needs the hour
-/// it starts at, as Unigram's `GetStartsAt` (`DateAt`) gives it.
+/// it starts at.
 enum When {
     /// `unix <= 0`: TDLib gave no time. A message row leaves its time out
     /// rather than say "sent" and nothing.
@@ -2955,10 +2946,9 @@ pub fn group_call_ended_announcement(reason: GroupCallEnd) -> String {
 /// spaced so a screen reader announces them one at a time.
 ///
 /// Telegram's own check: if the same four appear on the other person's
-/// screen, nobody is between you. Unigram shows them run together as one
-/// glyph string (`VoipPage.Emoji.Content`); run together they are read as a
-/// single unpronounceable token, so they are separated here. The same string
-/// is what the copy button puts on the clipboard.
+/// screen, nobody is between you. Run together as one glyph string they are
+/// read as a single unpronounceable token, so they are separated here. The
+/// same string is what the copy button puts on the clipboard.
 pub fn call_encryption_emoji_text(emojis: &[String]) -> String {
     emojis
         .iter()
@@ -2968,7 +2958,7 @@ pub fn call_encryption_emoji_text(emojis: &[String]) -> String {
         .join(" ")
 }
 
-/// What the emoji are for, named after Unigram's `CallEmojiKeyTooltip`.
+/// What the emoji are for.
 pub fn call_encryption_description(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
@@ -3070,8 +3060,9 @@ pub fn chat_created_announcement(kind: NewChatKind, title: &str) -> String {
     }
 }
 
-/// Unigram's `CreateGroupError`, named for the people it happened to. A
-/// silent omission would leave the user believing they invited someone.
+/// The members their privacy settings kept out of a chat, named for the
+/// people it happened to. A silent omission would leave the user believing
+/// they invited someone.
 pub fn failed_to_add_members_message(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
@@ -3143,8 +3134,8 @@ pub fn chat_edit_title(is_channel: bool) -> String {
     }
 }
 
-/// The row that opens the public/private page, and the badge Unigram puts on
-/// it — which is the whole answer, so it belongs in the name.
+/// The row that opens the public/private page, with the chat's current type
+/// in it — which is the whole answer, so it belongs in the name.
 pub fn chat_type_row_label(is_channel: bool, is_public: bool) -> String {
     match (is_channel, is_public) {
         (true, true) => t!("chats-type-row-channel-public"),
@@ -3154,8 +3145,7 @@ pub fn chat_type_row_label(is_channel: bool, is_public: bool) -> String {
     }
 }
 
-/// What choosing public or private means, from Unigram's `ChannelPublicInfo`,
-/// `ChannelPrivateInfo`, `MegaPublicInfo` and `MegaPrivateInfo`.
+/// What choosing public or private means, for a channel and for a group.
 pub fn chat_type_description(is_channel: bool, is_public: bool) -> String {
     match (is_channel, is_public) {
         (true, true) => t!("chats-type-channel-public-description"),
@@ -3173,7 +3163,8 @@ pub fn history_visibility_label(visible: bool) -> String {
     }
 }
 
-/// Unigram's `ChatHistoryVisibleInfo` / `ChatHistoryHiddenInfo`.
+/// What the chat history visibility choice means: whether new members see
+/// the messages sent before they joined.
 pub fn history_visibility_description(visible: bool) -> String {
     if visible {
         t!("chats-history-visible-description")
@@ -3182,8 +3173,8 @@ pub fn history_visibility_description(visible: bool) -> String {
     }
 }
 
-/// The row that opens the permissions page, carrying Unigram's "3/14" badge
-/// as words.
+/// The row that opens the permissions page, carrying the "3/14" count of
+/// granted permissions as words.
 pub fn permissions_row_label(granted: usize, total: usize) -> String {
     t!("chats-permissions-row", granted = granted, total = total)
 }
@@ -3580,7 +3571,7 @@ mod tests {
     use tg_core::types::{ChatPosition, FormattedText, ReplyTo};
 
     #[test]
-    fn emoji_categories_match_unigrams_eight_named_groups() {
+    fn emoji_categories_are_the_eight_named_groups() {
         assert_eq!(EMOJI_CATEGORIES.len(), 8);
         assert_eq!(EMOJI_CATEGORIES[0].name(), "Smileys and people");
         assert_eq!(EMOJI_CATEGORIES[7].name(), "Flags");
@@ -5032,7 +5023,7 @@ mod tests {
     }
 
     /// A chat scheduled for a later day once said only that day, never the
-    /// hour it starts at. Unigram's `GetStartsAt` keeps the clock (`DateAt`).
+    /// hour it starts at.
     #[test]
     fn a_scheduled_video_chat_on_another_day_still_says_its_hour() {
         let scheduled = |start_date| VideoChatEntry::Scheduled {
@@ -5306,9 +5297,9 @@ mod tests {
 
 /// The name of one administrator right, as the check box says it.
 ///
-/// `is_channel` changes two of them, as it does in Unigram: a channel's
-/// information is "channel info", and adding users through a link is a
-/// different sentence from adding them directly.
+/// `is_channel` changes two of them: a channel's information is "channel
+/// info", and adding users through a link is a different sentence from
+/// adding them directly.
 pub fn admin_right_label(right: AdminRight, is_channel: bool, invites_are_public: bool) -> String {
     match right {
         AdminRight::ChangeInfo if is_channel => t!("admin-right-change-channel-info"),
@@ -5317,7 +5308,7 @@ pub fn admin_right_label(right: AdminRight, is_channel: bool, invites_are_public
         AdminRight::EditMessages => t!("admin-right-edit-messages"),
         AdminRight::DeleteMessages => t!("admin-right-delete-messages"),
         AdminRight::ManageDirectMessages => t!("admin-right-manage-direct-messages"),
-        // Unigram switches this label on the chat's own permissions: where
+        // This label switches on the chat's own permissions: where
         // everybody may already invite, an administrator's right is only the
         // one to invite by link.
         AdminRight::InviteUsers if invites_are_public => t!("admin-right-add-users-via-link"),

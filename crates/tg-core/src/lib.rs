@@ -1,6 +1,6 @@
 //! tg-core: headless domain layer of the Linux Telegram client.
 //!
-//! Compiles and tests without GTK (`rust-architecture.md` workspace rule).
+//! Compiles and tests without GTK.
 //! GTK code lives exclusively in `tg-gtk`; this crate owns sessions, the
 //! store/reducer pipeline, history and composer state machines.
 

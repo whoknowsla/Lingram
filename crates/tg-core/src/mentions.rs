@@ -42,9 +42,9 @@ impl MentionCandidate {
         }
     }
 
-    /// Unigram inserts a username only when it matches what was typed. If
-    /// the query matched the person's name instead, it creates a named
-    /// mention so users without usernames remain mentionable.
+    /// A username is inserted only when it matches what was typed. If the
+    /// query matched the person's name instead, a named mention is created
+    /// so users without usernames remain mentionable.
     pub fn matching_username(&self, prefix: &str) -> Option<&str> {
         // Usernames are ASCII, so an ASCII comparison is the whole rule. An
         // empty one is no username — every prefix of a bare `@` would match
@@ -56,7 +56,7 @@ impl MentionCandidate {
             .map(String::as_str)
     }
 
-    /// Local filtering for Unigram's recently used guest-bot section. The
+    /// Local filtering for the recently used guest-bot section. The
     /// server filters chat members itself, but `getTopChats` needs the same
     /// username-or-name prefix rule applied by the client.
     ///
@@ -121,8 +121,8 @@ fn is_mention_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Finds a mention query only where Unigram permits an autocomplete entity:
-/// at the start of the text or immediately after whitespace.
+/// Finds a mention query only where an autocomplete entity is permitted: at
+/// the start of the text or immediately after whitespace.
 pub fn active_query(text: &str, caret: usize) -> Option<MentionQuery> {
     let (start, prefix) = crate::completion::trigger_query(text, caret, '@', is_mention_char)?;
     Some(MentionQuery { start, prefix })

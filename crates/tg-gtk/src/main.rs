@@ -117,12 +117,11 @@ fn main() -> glib::ExitCode {
     }
     choose_language(AppSettings::load(&base).language.as_deref());
 
-    // TDLib file log configured before any client exists (Unigram order);
-    // verbosity 1 = errors only, no payloads or credentials. TDLib takes the
-    // path as text, and a lossy copy of a path that is not UTF-8 names some
-    // other file outside the private directory, so there is no log instead —
-    // turned off explicitly, because TDLib left alone logs everything to
-    // stderr.
+    // TDLib file log configured before any client exists; verbosity 1 =
+    // errors only, no payloads or credentials. TDLib takes the path as text,
+    // and a lossy copy of a path that is not UTF-8 names some other file
+    // outside the private directory, so there is no log instead — turned off
+    // explicitly, because TDLib left alone logs everything to stderr.
     let log_path = base.join("tdlib.log");
     match log_path.to_str() {
         Some(path) => tg_core::td_init_logging(path, 1),

@@ -1,6 +1,6 @@
 //! Multi-message selection state.
 //!
-//! Selection is a client-side mode (`interaction-invariants.md §9`): it is
+//! Selection is a client-side mode: it is
 //! entered explicitly, every row becomes checkable, and it must survive
 //! history mutations — after a splice the view re-reads this set instead of
 //! trusting widget state, so visual selection and the model cannot diverge.

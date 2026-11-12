@@ -1,11 +1,11 @@
 //! Editing a group or a channel.
 //!
-//! Unigram's `SupergroupEditPage` with its `SupergroupEditTypePage` and
-//! `SupergroupPermissionsPage` subpages, rebuilt as an `adw::NavigationView`
-//! in a window of its own — the same shape the Settings tab uses, so Escape,
-//! Back and the page announcement all behave the way they do there.
+//! A main page with chat-type and permissions subpages, built as an
+//! `adw::NavigationView` in a window of its own — the same shape the Settings
+//! tab uses, so Escape, Back and the page announcement all behave the way
+//! they do there.
 //!
-//! Three rules this surface keeps, all of them Unigram's:
+//! Three rules this surface keeps:
 //!
 //! - **The state is read back from TDLib every time the window opens**, never
 //!   taken from the store. Another device edits the same chat.

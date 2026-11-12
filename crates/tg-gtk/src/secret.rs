@@ -1,7 +1,6 @@
 //! Secret-chat surfaces: the encryption key and the self-destruct timer.
 //!
-//! Both are opened from the conversation information dialog, which is where
-//! Unigram puts them too (`ProfileHeader.UpdateSecretChat`). Neither is a
+//! Both are opened from the conversation information dialog. Neither is a
 //! chat-list concern, and neither belongs in the composer.
 
 use std::sync::Arc;
@@ -16,9 +15,9 @@ use crate::focus::wire_escape;
 
 /// The key fingerprint, read-only and selectable.
 ///
-/// Unigram draws an identicon from the same bytes and prints the hex beside
-/// it (`IdenticonPopup`). Only the hex is built here: an image cannot be
-/// compared without sight, and it carries no information the text does not.
+/// Only the hex is built, with no identicon drawn from the same bytes: an
+/// image cannot be compared without sight, and it carries no information the
+/// text does not.
 /// The text is in a `TextView` rather than a label so it can be selected and
 /// copied — comparing it with the other person means reading it out or
 /// pasting it somewhere.

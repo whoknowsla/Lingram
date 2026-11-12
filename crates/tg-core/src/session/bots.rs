@@ -54,7 +54,7 @@ impl Session {
         }
     }
 
-    /// Users offered by Unigram's `@` completion.
+    /// Users offered by the `@` completion.
     ///
     /// Every chat but a secret one offers the account's recently used guest
     /// bots; basic groups and ordinary supergroups add the members who can be
@@ -388,8 +388,7 @@ impl Session {
     }
 
     /// Forwards messages to another chat. TDLib preserves album grouping and
-    /// re-orders by id itself, so the caller only sorts for determinism
-    /// (`subsystem-message-operations.md`).
+    /// re-orders by id itself, so the caller only sorts for determinism.
     ///
     /// Returns how many were forwarded. TDLib answers a message it could not
     /// forward with `null` in its place rather than with an error, so the

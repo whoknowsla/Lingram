@@ -124,9 +124,9 @@ impl ChatLinks {
     }
 }
 
-/// Ordered chat-list mirror: descending `(order, chat_id)`
-/// (`shared-architecture.md §4`). `BTreeSet<(i64, i64)>` iterated in reverse
-/// gives exactly Unigram's `order desc, chatId desc` tie-break.
+/// Ordered chat-list mirror: descending `(order, chat_id)`.
+/// `BTreeSet<(i64, i64)>` iterated in reverse
+/// gives exactly that: `order` descending, ties broken by chat id descending.
 #[derive(Default)]
 pub struct ChatListIndex {
     entries: BTreeSet<(i64, ChatId)>,
@@ -239,7 +239,7 @@ pub struct Store {
     pub(crate) chat_lists: RwLock<HashMap<ChatListKey, ChatListIndex>>,
     pub(crate) options: RwLock<Options>,
     /// Latest known state per file id. TDLib treats files as process-wide
-    /// singletons keyed by id (`subsystem-media-files.md`); this mirror lets a
+    /// singletons keyed by id; this mirror lets a
     /// viewer skip the round trip when the file is already cached.
     pub(crate) files: RwLock<HashMap<FileId, FileRef>>,
     pub(crate) calls: RwLock<HashMap<CallId, Call>>,

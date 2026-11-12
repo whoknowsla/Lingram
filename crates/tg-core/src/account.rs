@@ -2,8 +2,7 @@
 //!
 //! Everything here is server state: another device can change any of it at
 //! any moment, so every value is read back before it is shown and written
-//! straight through when edited — never cached and assumed
-//! (`design-lessons.md`, "read the flags, never hardcode them").
+//! straight through when edited — never cached and assumed.
 //!
 //! This crate's own preferences live in `settings.rs` instead.
 
@@ -406,8 +405,8 @@ pub struct PrivacyRules {
     /// the catch-all — brings them to life.
     unreachable: Vec<Value>,
     /// The two lists as the server had them, to tell which one the user has
-    /// added someone to: that list goes first, where Unigram and Telegram's
-    /// own clients write it, so the person just named is decided before any
+    /// added someone to: that list goes first, where Telegram's own clients
+    /// write it, so the person just named is decided before any
     /// broader rule — `[AllowContacts, RestrictUsers{…}, AllowAll]` would
     /// otherwise let a contact added to "never" in through `AllowContacts`.
     /// A list nobody joined keeps its place.

@@ -222,8 +222,7 @@ impl Session {
         }
     }
 
-    /// Window-activation mirror: TDLib "online" follows window focus
-    /// (`interaction-invariants.md §11`).
+    /// Window-activation mirror: TDLib "online" follows window focus.
     pub fn set_online(&self, online: bool) {
         self.spawn_send(json!({
             "@type": "setOption",

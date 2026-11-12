@@ -776,9 +776,8 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
     places.append(Some(&t!("app-menu-read-all")), Some("nav.read-all"));
     menu.append_section(None, &places);
 
-    // Creating a chat is where Telegram Desktop and Unigram both put it: in
-    // the menu behind the hamburger, above the account switcher
-    // (`MainPage.RootDestination.NewGroup` / `NewChannel`).
+    // Creating a chat is where Telegram Desktop puts it: in the menu behind
+    // the hamburger, above the account switcher.
     let create = gio::Menu::new();
     create.append(Some(&t!("app-menu-new-group")), Some("nav.new-group"));
     create.append(Some(&t!("app-menu-new-channel")), Some("nav.new-channel"));
@@ -1256,9 +1255,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     return;
                 };
                 let open_created = Rc::clone(&open);
-                // A new channel opens straight into its own settings, the
-                // way Unigram sends you to `SupergroupEditTypePage`: a
-                // channel nobody can find is not finished being created.
+                // A new channel opens straight into its own settings, where
+                // its type and public link are chosen: a channel nobody can
+                // find is not finished being created.
                 let session_for_edit = Arc::clone(&session);
                 let announcer_for_edit = announcer.clone();
                 let window_for_edit = window.clone();
@@ -1948,9 +1947,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         widget.add_controller(controller);
     }
 
-    // Search this conversation (Ctrl+F) follows Unigram: when a conversation
-    // is open it searches that conversation. Search chats (Ctrl+K) always
-    // reaches the chat-list/global search box; with no conversation open the
+    // Search this conversation (Ctrl+F): when a conversation is open it
+    // searches that conversation. Search chats (Ctrl+K) always reaches the
+    // chat-list/global search box; with no conversation open the
     // conversation's key remains its familiar alias.
     //
     // Bound on both hosts: in split view the conversation is a window of its

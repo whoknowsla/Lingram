@@ -1,9 +1,9 @@
 //! What the conversation header's private-call controls offer, and what a
 //! chat can be called with from the chat list and the start-call keys.
 //!
-//! The rule itself is Unigram's (`UserDetailsPage`: a call button exists for a
-//! regular user who is not yourself), with one addition this client needs:
-//! **a call in progress removes the controls entirely**.
+//! The rule itself is that a call button exists for a regular user who is
+//! not yourself, with one addition this client needs: **a call in progress
+//! removes the controls entirely**.
 //!
 //! Removing rather than disabling is the same decision the rest of this app
 //! makes about controls that cannot act — a hidden button costs no tab stop,

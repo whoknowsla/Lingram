@@ -1,18 +1,17 @@
 //! What a chat's information surface may show, and how its shared media is
 //! filtered.
 //!
-//! Unigram's profile is a set of tabs (`ProfileTabsViewModel`): the details,
-//! the members, and one tab per kind of shared media. The kinds are not a
-//! free choice — each is a TDLib `SearchMessagesFilter`, and Unigram picks a
-//! specific set of them. This module is that decision, kept pure so the tabs
-//! offered and the requests issued cannot drift apart.
+//! The profile is a set of tabs: the details, the members, and shared media.
+//! The media kinds are not a free choice — each is a TDLib
+//! `SearchMessagesFilter`, and only a specific set of them is offered. This
+//! module is that decision, kept pure so the tabs offered and the requests
+//! issued cannot drift apart.
 //!
-//! The one divergence from Unigram is deliberate and is an accessibility
-//! one: Unigram gives every media kind its own tab and hides a tab whose
-//! count is zero, which means the tab list changes shape under the user.
-//! Here there is a single Media tab with a filter chooser, so the tab list is
-//! stable and the kind is a value the user sets rather than a place they have
-//! to find.
+//! Shared media is a single Media tab with a filter chooser rather than one
+//! tab per media kind, and that is an accessibility decision: a tab per kind,
+//! hidden while its count is zero, would change the tab list's shape under
+//! the user. With one tab the tab list is stable and the kind is a value the
+//! user sets rather than a place they have to find.
 
 use crate::types::{ChatKind, ChatProfile};
 
@@ -67,10 +66,10 @@ macro_rules! media_filters {
     ($($variant:ident,)+) => {
         /// A kind of shared media, which is a TDLib `SearchMessagesFilter`.
         ///
-        /// The set is Unigram's (`ProfileTabsViewModel.LoadTabs`) plus the
-        /// two halves of its combined media tab: it offers photos and videos
-        /// together, but the request for either alone is a real filter and
-        /// asking for just one is the obvious thing to want from a chooser.
+        /// The set includes photos and videos together and also each of the
+        /// two halves alone: the request for either alone is a real filter,
+        /// and asking for just one is the obvious thing to want from a
+        /// chooser.
         ///
         /// Each variant is named after its constructor, less the
         /// `searchMessagesFilter` prefix.
@@ -82,7 +81,7 @@ macro_rules! media_filters {
         impl MediaFilter {
             /// Every filter, in the order the chooser offers them — the
             /// order they are declared in. Photos and videos together is
-            /// first because it is Unigram's default Media tab.
+            /// first because it is the filter the Media tab opens with.
             pub const ALL: [MediaFilter; [$(stringify!($variant)),+].len()] =
                 [$(MediaFilter::$variant),+];
         }

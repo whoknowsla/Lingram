@@ -1,8 +1,7 @@
-//! Chat-list controller (`subsystem-chat-list.md`): mirrors the ordered
-//! store index into a `gtk::ListBox` with Unigram's incremental
-//! remove+insert algorithm — never a full rebuild per update. Rows update in
-//! place when only content changed, so GTK keeps selection and AT focus
-//! stable.
+//! Chat-list controller: mirrors the ordered
+//! store index into a `gtk::ListBox` with an incremental remove+insert
+//! algorithm — never a full rebuild per update. Rows update in place when
+//! only content changed, so GTK keeps selection and AT focus stable.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -304,7 +303,7 @@ pub fn build(
     // Subscribe-then-snapshot: events queued during the initial fill are
     // applied afterwards, so no gap is possible (ADR-2). The initial
     // `loadChats` waits for authorization — and re-runs after every TDLib
-    // restart (`ChatListViewModel`'s reload-on-Ready rule).
+    // restart, once the client is Ready again.
     let mut events = session.subscribe(EventFilter::ChatList);
     let mut auth_rx = session.auth_state();
     glib::spawn_future_local(clone!(
@@ -850,10 +849,10 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
     }
 }
 
-/// Unigram confirms before creating one (`AreYouSureSecretChat`) and so does
-/// this: a secret chat is a second, separate conversation with the same
-/// person, and a user who meant to open the ordinary one would otherwise find
-/// themselves in a chat with no history and no message box.
+/// Confirms before creating a secret chat: it is a second, separate
+/// conversation with the same person, and a user who meant to open the
+/// ordinary one would otherwise find themselves in a chat with no history and
+/// no message box.
 fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
     let ChatKind::Private { user_id } = chat.kind else {
         return;
@@ -909,11 +908,10 @@ fn start_secret_chat_flow(controller: &Rc<Controller>, chat: Chat) {
     });
 }
 
-/// Blocking and unblocking both ask first, as Unigram does
-/// (`AreYouSureBlockContact`, `AreYouSureUnblockContact`). Both directions
-/// change what another person may do to this account, and the row they were
-/// invoked from says nothing about either afterwards — so the question, and
-/// then the announcement, are the whole feedback the user gets.
+/// Blocking and unblocking both ask first. Both directions change what
+/// another person may do to this account, and the row they were invoked from
+/// says nothing about either afterwards — so the question, and then the
+/// announcement, are the whole feedback the user gets.
 fn block_chat_flow(controller: &Rc<Controller>, chat: Chat, blocking: bool) {
     let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
     let bot = chat
@@ -1001,7 +999,7 @@ fn delete_chat_flow(controller: &Rc<Controller>, chat: Chat) {
         // Refreshed before the dialog is built, not after it is answered:
         // `can_be_deleted_for_all_users` decides whether the dialog offers
         // the choice at all, so a stale value would offer or withhold it
-        // wrongly. Unigram calls `GetChat` in the same place.
+        // wrongly.
         let chat = controller.session.get_chat(chat.id).await.unwrap_or(chat);
         let title = tg_summary::chat_display_title(&chat, &controller.facts_for(&chat));
         let detail = if matches!(
@@ -1348,9 +1346,9 @@ impl Controller {
         }
     }
 
-    /// Unigram's algorithm: compute the target index from the authoritative
-    /// index, then remove+insert (never "move"); update in place when the
-    /// index did not actually change.
+    /// Computes the target index from the authoritative index, then
+    /// remove+insert (never "move"); updates in place when the index did not
+    /// actually change.
     fn move_row(&self, chat_id: ChatId) {
         // `Chat` owns its title, photo, draft and last message, so it is
         // copied out of the store only on the branches that render it — a
@@ -1415,8 +1413,7 @@ impl Controller {
                 };
                 let row = self.make_row(&chat);
                 self.list.insert(&row, insert_at as i32);
-                // Selection/focus follow the chat, not the index
-                // (`ChatListViewModel` selection maintenance).
+                // Selection/focus follow the chat, not the index.
                 if selected {
                     self.list.select_row(Some(&row));
                 }

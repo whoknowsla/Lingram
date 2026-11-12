@@ -81,14 +81,14 @@ and every description that names a changeable key. It is pure Rust over
 `tg-core` types, with no GTK, and composes its sentences from the `tg-i18n`
 catalogs. `tg-gtk` only places the result on a widget. Keeping one function per
 purpose means the spoken and the visible versions of the same thing cannot
-drift apart, which is the lesson Unigram records in its `Automation.cs`.
+drift apart.
 
 Two forms describe a message's content:
 
 - `content_summary` is the short form, for chat-list previews and other single
   lines: the content type and the caption.
-- `content_details` is the narration form. It adds what Unigram speaks but
-  does not show: duration, the "not played" state of a voice or video note,
+- `content_details` is the narration form. It adds what is worth speaking but
+  is not shown: duration, the "not played" state of a voice or video note,
   and the file size, but only while the file is not yet downloaded.
 
 A message row's narration (`tg_summary::message_row_label`) is always built in
@@ -104,8 +104,8 @@ the same order, and its tests hold it there:
 8. the sending state, or when it was sent or received;
 9. for an outgoing message outside a channel, whether it has been seen.
 
-Delivery comes last on purpose. Unigram announces the read state first, which
-puts bookkeeping ahead of the message on every unread message.
+Delivery comes last on purpose. Announcing the read state first would put
+bookkeeping ahead of the message on every unread message.
 
 Remote text is cleaned before it is spoken. `tg_core::text::sanitize_spoken`
 removes bidirectional overrides and invisible characters, which could otherwise

@@ -1,14 +1,14 @@
 //! Creating a group or a channel.
 //!
-//! Unigram's `NewGroupPopup` / `NewChannelPopup` reshaped for the keyboard: a
-//! window of labelled fields, a Create button that stays disabled until the
-//! draft is valid, and a `Status` line naming the earliest problem — the same
-//! contract the poll dialog keeps, and for the same reason. TDLib would
-//! refuse a nameless chat only after the window had closed.
+//! Shaped for the keyboard: a window of labelled fields, a Create button that
+//! stays disabled until the draft is valid, and a `Status` line naming the
+//! earliest problem — the same contract the poll dialog keeps, and for the
+//! same reason. TDLib would refuse a nameless chat only after the window had
+//! closed.
 //!
-//! Members are picked in a second window rather than inline. Unigram does the
-//! same (`ChooseChatsPopup.PickUsersAsync`), and it keeps the create window a
-//! short list of fields instead of a form wrapped around a contact list.
+//! Members are picked in a second window rather than inline, which keeps the
+//! create window a short list of fields instead of a form wrapped around a
+//! contact list.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -83,8 +83,8 @@ pub fn present(
         &t!("chat-create-description-help"),
     ));
 
-    // The auto-delete timer Unigram offers on the create form, from the same
-    // list an existing chat uses so the two cannot drift apart — and asked
+    // The auto-delete timer offered on the create form, from the same list
+    // an existing chat uses so the two cannot drift apart — and asked
     // for the kind of chat this form makes: a group starts as a basic group,
     // a channel is a broadcast supergroup from the start.
     let ttl_kind = if is_channel {
@@ -109,7 +109,7 @@ pub fn present(
     ));
 
     // A channel is created empty and grows by invitation; a group can be
-    // created with people already in it, which is what Unigram's flow does.
+    // created with people already in it.
     let members: Rc<RefCell<Vec<UserId>>> = Rc::new(RefCell::new(Vec::new()));
     let members_button = gtk::Button::with_label(&t!("chat-create-choose-members"));
     if !is_channel {

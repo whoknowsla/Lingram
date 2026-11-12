@@ -1,8 +1,8 @@
 //! Raw bindings to the stock tdjson C API.
 //!
 //! Stock semantics only: `td_send(client_id, request)` with correlation via the
-//! `@extra` JSON field. Unigram's out-of-band request id comes from a modified
-//! tdjson and must not be reproduced (subsystem-tdlib-lifecycle.md).
+//! `@extra` JSON field. An out-of-band request id would need a modified
+//! tdjson and must not be introduced.
 //!
 //! The contracts below are `td/telegram/td_json_client.h`'s; the crate root
 //! is the only caller and wraps each of them. Linking is `build.rs`'s.

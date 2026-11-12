@@ -378,7 +378,7 @@ A video chat is a group call bound to a chat: the chat names it in
 `ChatUpdated` for the owning chat, so headers and rows refresh the way they
 always do (`crates/tg-core/src/reducer.rs`, `updateGroupCall`). An ended call
 keeps no participants. The decisions are pure functions in
-`crates/tg-core/src/group_call.rs`, after Unigram's `VoipGroupCall.cs`.
+`crates/tg-core/src/group_call.rs`.
 
 ### The entry point
 
@@ -394,7 +394,7 @@ true.
 - `self_mute_state` says what the user's own mute button means: unmuted,
   muted by choice, or muted by an administrator, in which case pressing it
   raises a hand instead of unmuting, because TDLib would refuse the unmute.
-- The administrator condition is Unigram's
+- The administrator condition is
   `is_muted_for_all_users && !can_unmute_self`, written once in
   `silenced_by_admin`.
 - `must_force_mute` applies that condition to this user's own record. An

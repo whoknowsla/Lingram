@@ -46,9 +46,6 @@ accessibility for visual polish, convenience or framework defaults.
   secrets in `Zeroizing` buffers and send them with `send_secret`; create
   files with `tg_core::private_files`; wrap every `extern "C"` callback in
   `ffi::guard`.
-- Unigram (the open-source Windows client) is the reference for Telegram
-  behaviour. Reuse its behaviour, never its implementation, and cite the
-  Unigram source file a behaviour comes from.
 
 ## Checks
 

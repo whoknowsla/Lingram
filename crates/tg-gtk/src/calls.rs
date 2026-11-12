@@ -1,9 +1,9 @@
 //! One-to-one call coordinator and accessible call window.
 //!
-//! Unigram's lifecycle is preserved: one active private call, a separate
-//! incoming/outgoing window, TDLib signaling bridged to tgcalls, and distinct
-//! sounds for ringing/connecting/busy/end/failure. Screen sharing is
-//! deliberately absent.
+//! The lifecycle: one active private call, a separate incoming/outgoing
+//! window, TDLib signaling bridged to tgcalls, and distinct sounds for
+//! ringing/connecting/busy/end/failure. Screen sharing is deliberately
+//! absent.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -656,7 +656,7 @@ impl Coordinator {
                 active_id == 0 && active_user == call.user_id && call.is_outgoing;
             if active_id != call.id && !is_pending_outgoing {
                 if !call.is_outgoing && !call.state.is_terminal() {
-                    // Unigram declines a second incoming call as busy.
+                    // A second incoming call is declined as busy.
                     let session = Arc::clone(&self.inner.session);
                     glib::spawn_future_local(async move {
                         let _ = session.discard_call(call.id, true, 0, call.is_video).await;
@@ -1113,10 +1113,10 @@ impl Coordinator {
     /// TDLib derives them from the key both sides agreed on
     /// (`callStateReady.emojis`), so they are the whole of Telegram's
     /// man-in-the-middle check: read them out, and if the other person hears
-    /// the same four, nobody is between you. Unigram shows them as soon as
-    /// the call is established and explains them in a popup; the check is
-    /// worthless if the user never learns it is there, so it is announced
-    /// rather than left to be found by tabbing.
+    /// the same four, nobody is between you. They are shown as soon as the
+    /// call is established; the check is worthless if the user never learns
+    /// it is there, so it is announced rather than left to be found by
+    /// tabbing.
     fn show_encryption(self: &Rc<Self>, emojis: &[String]) {
         let text = tg_summary::call_encryption_emoji_text(emojis);
         if text.is_empty() {

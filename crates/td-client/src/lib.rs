@@ -1,9 +1,9 @@
 //! tdjson client runtime.
 //!
-//! One OS thread blocks on `td_receive` for every TDLib client in the process
-//! (Unigram's proven model). Responses are correlated with the stock `@extra`
-//! field; updates are routed to a per-client unbounded channel consumed by the
-//! session reducer in `tg-core`.
+//! One OS thread blocks on `td_receive` for every TDLib client in the
+//! process. Responses are correlated with the stock `@extra` field; updates
+//! are routed to a per-client unbounded channel consumed by the session
+//! reducer in `tg-core`.
 //!
 //! Security invariant: request payloads are never logged — they can contain
 //! api_hash, phone numbers, and 2FA passwords. Only `@type` names are traced.
@@ -505,7 +505,7 @@ pub fn execute(request: &Value) -> TdResult<Value> {
     into_result(value)
 }
 
-/// Configures TDLib file logging before any client exists (Unigram order).
+/// Configures TDLib file logging before any client exists.
 /// The log itself never receives request payloads at verbosity <= 2.
 ///
 /// When TDLib refuses either setting — a file it cannot open, a level out of

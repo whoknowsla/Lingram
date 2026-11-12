@@ -7,8 +7,7 @@ use super::*;
 impl Session {
     //
     // Every getter reads back from TDLib rather than trusting a local copy:
-    // these are account settings that another device can change at any time
-    // (`design-lessons.md`, "read the flags, never assume them").
+    // these are account settings that another device can change at any time.
 
     pub async fn get_me(&self) -> TdResult<User> {
         let v = self.handle.send_raw(json!({"@type": "getMe"})).await?;

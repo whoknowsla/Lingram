@@ -1,5 +1,5 @@
 //! Authentication screens: a `gtk::Stack` that is a pure function of the
-//! TDLib authorization state (`subsystem-authentication.md`). Screens submit
+//! TDLib authorization state. Screens submit
 //! input and never predict transitions — the next
 //! `updateAuthorizationState` drives navigation. Each step has exactly one
 //! primary input; TDLib errors are shown inline and announced assertively

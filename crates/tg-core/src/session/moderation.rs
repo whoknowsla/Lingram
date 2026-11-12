@@ -198,9 +198,10 @@ impl Session {
                 "@type": "addChatMember",
                 "chat_id": chat_id,
                 "user_id": user_id,
-                // Unigram passes 0 here for a supergroup and 100 for a basic
-                // group; 0 shares no history, which is the safer default and
-                // the only one this client can explain.
+                // A basic group could forward up to 100 earlier messages to
+                // the new member (supergroups ignore this); 0 shares no
+                // history, which is the safer default and the only one this
+                // client can explain.
                 "forward_limit": 0,
             }))
             .await?;

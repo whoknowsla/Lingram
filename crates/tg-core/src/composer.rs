@@ -1,5 +1,5 @@
-//! Composer state per open chat: text, reply/edit header, draft snapshots
-//! (`subsystem-drafts.md`, `subsystem-message-operations.md`). Pure state —
+//! Composer state per open chat: text, reply/edit header, draft snapshots.
+//! Pure state —
 //! the GTK layer owns the actual text widget and mirrors it here on change;
 //! debounce timing lives with the widget, snapshot/merge rules live here.
 
@@ -710,10 +710,9 @@ pub struct Composer {
     pub header: ComposerHeader,
     /// True once the user typed since the last draft application/flush;
     /// remote drafts are ignored while dirty (last-writer-wins with local
-    /// priority, Unigram's equality check).
+    /// priority).
     dirty: bool,
-    /// Last draft state pushed to TDLib, to skip redundant round-trips
-    /// (Unigram's `_draft` cache).
+    /// Last draft state pushed to TDLib, to skip redundant round-trips.
     last_saved: Option<Draft>,
     /// What the composer held when an edit began, put back when it ends.
     before_edit: Option<BeforeEdit>,
@@ -740,10 +739,9 @@ pub enum DroppedHeader {
     Edit,
 }
 
-/// The draft an edit displaced. Unigram saves the draft before an edit and
-/// shows it again afterwards (`EditMessage`'s `SaveDraft`, `ClearReply`'s
-/// and the edit result's `ShowDraftMessage`); keeping it here does the same
-/// without a round-trip, and keeps the edit's text out of it.
+/// The draft an edit displaced. It is saved before an edit and shown again
+/// afterwards; keeping it here does that without a round-trip, and keeps the
+/// edit's text out of it.
 #[derive(Debug)]
 struct BeforeEdit {
     text: String,
@@ -834,9 +832,9 @@ impl Composer {
 
     /// Enters edit mode, the box holding [`EditText::in_box`]. The draft
     /// being written is set aside, not saved or lost: while editing, drafts
-    /// are not saved (`SaveDraft` early-return), and the draft comes back
-    /// when the edit ends either way. Moving from one edit straight to
-    /// another keeps the draft from before the first.
+    /// are not saved, and the draft comes back when the edit ends either
+    /// way. Moving from one edit straight to another keeps the draft from
+    /// before the first.
     ///
     /// The draft comes back as it was when the edit began. Another device may
     /// have changed it meanwhile, and [`apply_draft`](Self::apply_draft)
@@ -1043,8 +1041,7 @@ impl Composer {
 
 /// Splits formatted text into chunks of at most `limit` UTF-16 code units,
 /// preserving entities per chunk (entities crossing a boundary are clipped;
-/// TDLib entity offsets are UTF-16). Port of Unigram's entity-preserving
-/// `FormattedText.Split`.
+/// TDLib entity offsets are UTF-16).
 ///
 /// Every chunk holds at least one whole code point, so a `limit` too small
 /// for a surrogate pair (or zero) still makes progress: such a chunk is the

@@ -53,7 +53,7 @@ const MAX_ROWS: usize = 500;
 /// again; the same wait as the other searches that go to the server.
 const SEARCH_DEBOUNCE_MS: u64 = 300;
 
-/// One switchable kind of event, in the order Unigram lists them.
+/// One switchable kind of event, in the order the filter list shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventFilterFlag {
     MessageEdits,

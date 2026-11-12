@@ -1,21 +1,19 @@
 //! The account registry: which Telegram accounts this installation knows
 //! about, which one is showing, and where each one's TDLib database lives.
 //!
-//! Ported from Unigram's `LifetimeService` (`shared-architecture.md §3`):
-//! every account is a numbered directory under the data directory, every
-//! account owns its own TDLib client, and the id is allocated as
-//! `max(existing) + 1` so a removed account's number is never handed to a
-//! different person. TDLib itself imposes no limit on accounts — one process
-//! may create as many client ids as it likes — so the cap is a product
-//! decision and [`MAX_ACCOUNTS`] is the whole of it here.
+//! Every account is a numbered directory under the data directory, every
+//! account owns its own TDLib client,
+//! and the id is allocated as `max(existing) + 1` so a removed account's
+//! number is never handed to a different person. TDLib itself imposes no
+//! limit on accounts — one process may create as many client ids as it
+//! likes — so the cap is a product decision and [`MAX_ACCOUNTS`] is the
+//! whole of it here.
 //!
-//! Two deliberate divergences from Unigram, both in favour of not losing
-//! data:
+//! Two deliberate choices, both in favour of not losing data:
 //!
-//! * Unigram *deletes* session directories that have no `UserId` recorded.
-//!   Here an unknown directory is **adopted** as an unauthorized account
-//!   instead. A registry file that goes missing must never cost the user
-//!   their message database.
+//! * A session directory that has no user id recorded is never deleted. It
+//!   is **adopted** as an unauthorized account instead: a registry file that
+//!   goes missing must never cost the user their message database.
 //! * The display name, user id and phone number of every account are cached
 //!   in the registry, so the account menu can name every account before
 //!   their sessions have finished connecting. They are refreshed from
@@ -668,7 +666,7 @@ pub fn reconcile(persisted: Vec<AccountRecord>, directories: &[u32]) -> Vec<Acco
     accounts
 }
 
-/// Unigram's allocation rule: one past the highest id **ever** used, so a
+/// The allocation rule: one past the highest id **ever** used, so a
 /// number is not recycled onto a different person's database.
 ///
 /// "Ever" is the whole point and it is why the counter is persisted rather

@@ -222,10 +222,9 @@ impl AuthState {
     /// (`AuthManager::set_phone_number` refuses
     /// `authorizationStateWaitOtherDeviceConfirmation`), and it keeps that
     /// step across a restart (`DbState::wait_qr_code_confirmation`), so the
-    /// only way off it is `logOut` and a fresh client — what Unigram does
-    /// (`Session.SetAuthenticationPhoneNumberAsync`, `_continueOnLogOut`).
-    /// Never true where [`AuthState::can_change_phone_number`] is: a state
-    /// that takes a number keeps what the sign-in has done so far.
+    /// only way off it is `logOut` and a fresh client. Never true where
+    /// [`AuthState::can_change_phone_number`] is: a state that takes a number
+    /// keeps what the sign-in has done so far.
     pub fn restarts_for_phone_number(&self) -> bool {
         matches!(self, AuthState::WaitOtherDeviceConfirmation { .. })
     }
@@ -670,10 +669,9 @@ pub struct ChatPermissions {
     pub can_add_link_previews: bool,
     pub can_react_to_messages: bool,
     /// Changing one's own member tag (TDLib: "may change the tag of self").
-    /// Not offered by this client's permissions page — Unigram's is a
-    /// checkbox there (`SupergroupPermissionsPage.xaml`, `EditOwnTags`) — but
-    /// kept through the round trip, because `setChatPermissions` replaces the
-    /// whole object and omitting it would revoke it.
+    /// Not offered by this client's permissions page, but kept through the
+    /// round trip, because `setChatPermissions` replaces the whole object and
+    /// omitting it would revoke it.
     pub can_edit_tag: bool,
     pub can_change_info: bool,
     pub can_invite_users: bool,
@@ -797,16 +795,15 @@ impl ChatPermissions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChatAdministratorRights {
     pub can_manage_chat: bool,
-    /// Rename the chat, change its description, photo or username
-    /// (Unigram's `CanChangeInfo`).
+    /// Rename the chat, change its description, photo or username.
     pub can_change_info: bool,
     pub can_post_messages: bool,
     pub can_edit_messages: bool,
     pub can_delete_messages: bool,
     pub can_invite_users: bool,
-    /// Edit the default member permissions and restrict members (Unigram's
-    /// `CanRestrictMembers`), which is what gates the permissions editor and
-    /// every moderation action on another member.
+    /// Edit the default member permissions and restrict members, which is
+    /// what gates the permissions editor and every moderation action on
+    /// another member.
     pub can_restrict_members: bool,
     pub can_pin_messages: bool,
     pub can_manage_topics: bool,
@@ -867,9 +864,8 @@ impl ChatAdministratorRights {
         })
     }
 
-    /// Whether any right at all is granted. Unigram treats an administrator
-    /// with none as a demotion (`SupergroupEditAdministratorViewModel`
-    /// `hasNoRights`), because that is what the server does with it.
+    /// Whether any right at all is granted. An administrator with none is
+    /// treated as a demotion, because that is what the server does with it.
     pub fn any(self) -> bool {
         self != ChatAdministratorRights::default()
     }
@@ -891,7 +887,7 @@ pub enum ChatMemberStatus {
     },
     Administrator {
         /// Whether *this* account may change that administrator's rights.
-        /// TDLib decides it; Unigram gates every moderation entry on it.
+        /// TDLib decides it, and every moderation entry is gated on it.
         can_be_edited: bool,
         rights: ChatAdministratorRights,
     },
@@ -1125,9 +1121,8 @@ pub struct Chat {
     pub block_list: Option<BlockList>,
     /// Whether `reportChat` will be accepted for this chat at all. TDLib is
     /// explicit that a chat may be reported "only from the chat action bar,
-    /// or if chat.can_be_reported", and Unigram gates every one of its report
-    /// entry points on the same flag (`ChatView.xaml.cs:3082`), so the entry
-    /// point is absent rather than present and refused.
+    /// or if chat.can_be_reported", so every report entry point is gated on
+    /// this flag and is absent rather than present and refused.
     pub can_be_reported: bool,
     /// Whether this forum is meant to be *shown* as topics. TDLib keeps it
     /// apart from `supergroup.is_forum` on purpose: a forum can be read as
@@ -1267,9 +1262,9 @@ impl Chat {
         self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
     }
 
-    /// Whether the peer is blocked outright. Unigram asks the same question
-    /// the same way (`chat.BlockList is BlockListMain`): a stories-only block
-    /// leaves messaging alone, so it must not take the message box away.
+    /// Whether the peer is blocked outright, which means `blockListMain`: a
+    /// stories-only block leaves messaging alone, so it must not take the
+    /// message box away.
     pub fn is_blocked(&self) -> bool {
         self.block_list == Some(BlockList::Main)
     }
@@ -1946,8 +1941,8 @@ pub struct GroupCall {
     pub need_rejoin: bool,
     pub can_be_managed: bool,
     /// Whether the server allows this call to carry video at all. Screen
-    /// sharing is video, so it is gated on this too — Unigram reads the same
-    /// field for both (`VoipGroupCall.CanEnableVideo`).
+    /// sharing is video, so it is gated on this too: the same field decides
+    /// both.
     pub can_enable_video: bool,
     pub participant_count: i64,
     pub has_hidden_listeners: bool,
@@ -2261,7 +2256,7 @@ pub fn parse_available_reactions(v: &Value) -> Vec<AvailableReaction> {
 
 /// A TDLib file as the UI needs it. Files are identified by `id`; the local
 /// path is only meaningful once `is_downloading_completed` is set, and even
-/// then must be re-verified before use (`subsystem-media-files.md`).
+/// then must be re-verified before use.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileRef {
     pub id: FileId,
@@ -2302,8 +2297,8 @@ impl DownloadProgress {
     }
 }
 
-/// Progressive chat/profile picture sources. Unigram opens the gallery with
-/// the embedded minithumbnail or small file and swaps in `big` when ready;
+/// Progressive chat/profile picture sources. The gallery opens with the
+/// embedded minithumbnail or small file and swaps in `big` when ready;
 /// keeping the three together prevents the UI from blocking on full size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatPhoto {
@@ -2845,8 +2840,7 @@ fn largest_photo_file(photo: &Value) -> FileRef {
         .unwrap_or_default()
 }
 
-/// Human text for service events, the counterpart of Unigram's
-/// `MessageService.GetText`. Rendered from the constructor plus the few
+/// Human text for service events. Rendered from the constructor plus the few
 /// fields that carry meaning; the sender prefix is added by the narration
 /// layer, so these read as "Ramazan joined the group".
 fn service_text(v: &Value, is_channel_post: bool) -> String {
@@ -2869,9 +2863,7 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
         "messageChatSetTheme" => t!("core-service-changed-theme"),
         "messageChatSetMessageAutoDeleteTime" => t!("core-service-changed-auto-delete"),
         "messageChatUpgradeTo" | "messageChatUpgradeFrom" => t!("core-service-upgraded"),
-        // Unigram splits these two the same way (`MessageService.cs`
-        // `UpdateBasicGroupChatCreate` / `UpdateSupergroupChatCreate`): a
-        // basic group is always a group, but `messageSupergroupChatCreate`
+        // A basic group is always a group, but `messageSupergroupChatCreate`
         // is the constructor for a *channel* as well as a supergroup, and
         // only `is_channel_post` tells them apart. Saying "group" for a
         // channel is what the chat list used to do.
@@ -2907,9 +2899,8 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
     }
 }
 
-/// Human labels for non-text content, mirroring Unigram's
-/// `Automation.GetSummary` families (subset; the rest fall back to the
-/// constructor name).
+/// Human labels for non-text content, by content family (a subset; the rest
+/// fall back to the constructor name).
 fn content_kind_label(type_name: &str) -> String {
     match type_name {
         "messagePhoto" => t!("core-kind-photo"),
@@ -3274,10 +3265,10 @@ fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
     let action = match kind {
         // The ordinary case, and the only one that needs no extra permission
         // dialog: pressing the button sends its own label — exactly as the
-        // bot wrote it, as Unigram sends `keyboardButton.text`, because that
-        // is what the bot matches the reply against. `text` is the label
-        // filtered for narration; a directional mark or padding character it
-        // lost would leave the press matching nothing.
+        // bot wrote it (`keyboardButton.text`), because that is what the bot
+        // matches the reply against. `text` is the label filtered for
+        // narration; a directional mark or padding character it lost would
+        // leave the press matching nothing.
         "keyboardButtonTypeText" => ButtonAction::SendText(
             v["text"]
                 .as_str()
@@ -3580,7 +3571,7 @@ impl Draft {
 }
 
 /// Per-message action permissions (TDLib `messageProperties`). Fetched on
-/// demand — never hardcode business rules (design-lessons.md).
+/// demand — never hardcode business rules.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageProperties {
     pub can_be_edited: bool,
@@ -4162,8 +4153,8 @@ mod tests {
         );
     }
 
-    /// Unigram's `UserAcceptedToGroupAction`: a join an administrator
-    /// approved is not told as one through a link, nor as a plain join.
+    /// A join an administrator approved is not told as one through a link,
+    /// nor as a plain join.
     #[test]
     fn a_join_by_request_says_it_was_approved() {
         let by_link = serde_json::json!({"@type": "messageChatJoinByLink"});

@@ -2,15 +2,13 @@
 //!
 //! Three questions live here: whether a secret chat may be started with a
 //! given peer, whether the one on screen can carry a message yet, and which
-//! self-destruct timers the user is offered. All three are Unigram's rules;
-//! the port cites where.
+//! self-destruct timers the user is offered.
 
 use crate::types::{ChatKind, SecretChatState, UserId, UserKind};
 
 /// The self-destruct timers Telegram offers inside a secret chat, in seconds,
-/// with 0 meaning off. Ported verbatim from Unigram's
-/// `ChatTtlPopup(ChatTtlType.Secret)` (`Views/Popups/ChatTtlPopup.xaml.cs`):
-/// every second up to fifteen, then 30 s, a minute, an hour, a day, a week.
+/// with 0 meaning off: every second up to fifteen, then 30 s, a minute, an
+/// hour, a day, a week.
 /// The fine-grained end is the point — a secret chat is where "burn this in
 /// two seconds" is a real request.
 ///
@@ -41,10 +39,10 @@ pub const SECRET_SELF_DESTRUCT_OPTIONS: [i64; 21] = [
     60 * 60 * 24 * 7,
 ];
 
-/// The auto-delete timers an ordinary chat offers (`ChatTtlType.Normal`):
-/// off, a day, a week. Telegram has no sub-minute timer outside a secret
-/// chat, so offering one would promise something the server will not do.
-/// Strictly ascending, as [`SECRET_SELF_DESTRUCT_OPTIONS`] is.
+/// The auto-delete timers an ordinary chat offers: off, a day, a week.
+/// Telegram has no sub-minute timer outside a secret chat, so offering one
+/// would promise something the server will not do. Strictly ascending, as
+/// [`SECRET_SELF_DESTRUCT_OPTIONS`] is.
 pub const CHAT_AUTO_DELETE_OPTIONS: [i64; 3] = [0, 60 * 60 * 24, 60 * 60 * 24 * 7];
 
 /// Whether `options` only ever goes up.
@@ -77,7 +75,7 @@ pub fn self_destruct_options(kind: &ChatKind) -> &'static [i64] {
 ///
 /// Another client — an Android phone, a different desktop — can set a timer
 /// this list does not contain, and Telegram's own auto-delete settings offer
-/// values (a month, a year) that Unigram's per-chat popup does not. Such a
+/// values (a month, a year) that the per-chat lists here do not. Such a
 /// value is inserted in order rather than dropped: a drop-down that shows
 /// "Off" while messages are quietly being deleted is the one outcome worth
 /// designing against, and the user must be able to see the timer that is
@@ -104,13 +102,12 @@ pub fn self_destruct_index(options: &[i64], seconds: i64) -> Option<usize> {
     options.iter().position(|option| *option == seconds)
 }
 
-/// Whether a secret chat can be started with this peer. Unigram offers the
-/// entry only on a private chat (`ProfileViewModel.CreateSecretChat` matches
-/// `ChatTypePrivate`); a secret chat with oneself, with a bot, or with a
-/// deleted account is not something Telegram supports, so the item is not
-/// shown rather than shown and refused. Until the peer's user record and the
-/// account's own id have arrived, neither can be ruled out, so the entry
-/// waits for them rather than appearing and being refused.
+/// Whether a secret chat can be started with this peer. The entry is
+/// offered only on a private chat; a secret chat with oneself, with a bot,
+/// or with a deleted account is not something Telegram supports, so the
+/// item is not shown rather than shown and refused. Until the peer's user
+/// record and the account's own id have arrived, neither can be ruled out,
+/// so the entry waits for them rather than appearing and being refused.
 pub fn can_start_secret_chat(kind: &ChatKind, peer: Option<UserKind>, my_id: UserId) -> bool {
     let ChatKind::Private { user_id } = kind else {
         return false;

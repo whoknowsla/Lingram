@@ -19,17 +19,15 @@ use crate::chat_admin::{
 impl Session {
     /// Creates a group or a channel.
     ///
-    /// A group is created as a *basic* group, which is what Unigram does when
-    /// the member list fits (`NewGroupViewModel.Create`): it needs no
-    /// members, it is cheap, and Telegram upgrades it on its own when it
-    /// grows. A channel has no basic form and is always a supergroup with
-    /// `is_channel` set.
+    /// A group is created as a *basic* group: it needs no members, it is
+    /// cheap, and Telegram upgrades it on its own when it grows. A channel
+    /// has no basic form and is always a supergroup with `is_channel` set.
     ///
     /// `members` are invited by `createNewBasicGroupChat` itself.
-    /// `createNewSupergroupChat` takes no member list — Unigram's channel
-    /// flow invites people afterwards, as a step of its own — so a channel
-    /// asked for with members is refused before anything is created, rather
-    /// than created without them and reported as made.
+    /// `createNewSupergroupChat` takes no member list — inviting people to a
+    /// channel is a step of its own, after it exists — so a channel asked for
+    /// with members is refused before anything is created, rather than
+    /// created without them and reported as made.
     ///
     /// The title is TDLib's to judge: it refuses an empty one itself ("Title
     /// must be non-empty", after stripping the invisible characters a
@@ -143,9 +141,9 @@ impl Session {
                     username: String::new(),
                     // A basic group has no username of any kind.
                     active_usernames: Vec::new(),
-                    // A basic group has no such setting. Unigram shows the
-                    // hidden answer, because choosing the other one is what
-                    // turns the group into a supergroup.
+                    // A basic group has no such setting. It is reported as
+                    // the hidden answer, because choosing the other one is
+                    // what turns the group into a supergroup.
                     is_all_history_available: false,
                     sign_messages: false,
                     show_message_sender: false,
@@ -409,9 +407,9 @@ impl Session {
         required_text(&response, "invite_link", "replacePrimaryChatInviteLink")
     }
 
-    /// Deletes a group or channel for everyone. Unigram's Delete Group /
-    /// Delete Channel, which is the creator's action and not the ordinary
-    /// leave that `delete_chat` performs.
+    /// Deletes a group or channel for everyone: Delete Group / Delete
+    /// Channel, which is the creator's action and not the ordinary leave that
+    /// `delete_chat` performs.
     pub async fn delete_chat_for_all(&self, chat_id: ChatId) -> TdResult<()> {
         self.handle
             .send_raw(json!({"@type": "deleteChat", "chat_id": chat_id}))

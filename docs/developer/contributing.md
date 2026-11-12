@@ -104,8 +104,8 @@ each workflow.
   `style`, `chore`. The scope is the module or area, such as `composer`,
   `calls`, `settings`, `i18n` or `td-client`.
 - In the body, explain why the change is needed and anything a reviewer
-  cannot see from the diff: the TDLib behaviour it relies on, the Unigram
-  behaviour it follows, the rule it keeps.
+  cannot see from the diff: the TDLib behaviour it relies on, the rule it
+  keeps.
 
 An illustration of the form (not a real change):
 

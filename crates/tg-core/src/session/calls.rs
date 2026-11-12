@@ -99,9 +99,8 @@ impl Session {
     /// Announces a screen share to the server and returns its answer.
     ///
     /// The presentation is a *second* connection to the same call, with its own
-    /// join payload and its own synchronization source — Unigram's
-    /// `RejoinScreenSharing` emits one from a separate manager and trades it
-    /// here (`VoipGroupCall.cs`). The answer goes back to the engine exactly as
+    /// join payload and its own synchronization source, traded here for the
+    /// server's answer. The answer goes back to the engine exactly as
     /// `joinVideoChat`'s does, only flagged as the presentation.
     pub async fn start_group_call_screen_sharing(
         &self,
@@ -271,10 +270,9 @@ impl Session {
     /// Hangs up, or declines, a private call. `duration` is in seconds; a
     /// negative one is sent as 0, never into the server's call log.
     ///
-    /// `connection_id` is 0, as Unigram sends it (`VoipCall.cs:360`,
-    /// `new DiscardCall(Id, false, string.Empty, Duration, IsVideo, 0)`):
-    /// NTgCalls does not say which relay connection a call used. The invite
-    /// link is empty because no call here is upgraded to a group call.
+    /// `connection_id` is 0: NTgCalls does not say which relay connection a
+    /// call used. The invite link is empty because no call here is upgraded
+    /// to a group call.
     pub async fn discard_call(
         &self,
         call_id: CallId,

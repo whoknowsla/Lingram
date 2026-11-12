@@ -1,9 +1,9 @@
 //! Accessible in-conversation message search.
 //!
-//! Unigram searches through TDLib, keeps only the newest debounced query,
-//! and jumps the existing history window to an activated hit. This dialog
-//! follows that behavior while presenting all hits as one arrow-navigable
-//! list and exposing pagination as a final, explicit row.
+//! The dialog searches through TDLib, keeps only the newest debounced query,
+//! and jumps the existing history window to an activated hit. It presents
+//! all hits as one arrow-navigable list and exposes pagination as a final,
+//! explicit row.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
