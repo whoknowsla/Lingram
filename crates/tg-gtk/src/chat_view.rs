@@ -2742,7 +2742,17 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         if let Some(chat) = inner.session.store.chat(chat_id) {
             sync_conversation_header(inner, &chat);
         }
-        reconcile(inner, ScrollAnchor::Free);
+        // At the window cap the new row costs the oldest one, above the
+        // reader: holding the row that was newest keeps what is on screen
+        // where it was. Following the message scrolls to the bottom anyway.
+        reconcile(
+            inner,
+            if follow {
+                ScrollAnchor::Free
+            } else {
+                ScrollAnchor::NewestShown
+            },
+        );
         if follow {
             scroll_to_bottom(inner);
         }
