@@ -37,12 +37,15 @@ pkg-config refuses older development files at build time.
 The package lists below are copied from the CI workflows, which run on
 Ubuntu 24.04.
 
-To build the workspace (`.github/workflows/release.yml`, job `build`):
+To build the workspace and run its tests (`.github/workflows/release.yml`,
+job `build`). The two plugin sets are for the tests: the voice and
+sound-cue tests build real GStreamer pipelines.
 
 ```sh
 sudo apt-get install -y --no-install-recommends \
   libgtk-4-dev libadwaita-1-dev \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 ```
 
 To build TDLib from source (`.github/workflows/release.yml`, job `tdlib`):
