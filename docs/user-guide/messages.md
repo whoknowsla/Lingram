@@ -225,7 +225,8 @@ keys you have set.
    the **Forward to** box, which lists your recent chats; type a name or an
    `@username` to search.
 4. Press `Down` to move into the **Chats** list, then `Enter` on the chat to
-   forward to.
+   forward to. The list is one `Tab` stop: `Tab` from it goes on to the
+   options and the **Forward to** button, and `Shift+Tab` back to the search.
 
 To forward to several chats, press `Space` on each one instead: every chat
 row is a check box, and Lingram says how many chats are chosen. The chats

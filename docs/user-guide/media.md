@@ -33,7 +33,8 @@ The menu shows only what this chat lets you send, in this order:
   channels, in one-to-one chats with a person, or in secret chats.
 - **Contact…** when you may send messages here. It opens **Send a contact**,
   a list of your contacts with a search box above it: press `Enter` on a
-  contact to send them to this chat (see
+  contact to send them to this chat. The list is one `Tab` stop, so `Tab` or
+  `Shift+Tab` from anywhere in it goes back to the search (see
   [Sending a contact to a chat](contacts.md#sending-a-contact-to-a-chat)).
 - **Location…** when you may send messages here. It opens **Send a location**
   with **Latitude** and **Longitude** fields: type the place's coordinates in
