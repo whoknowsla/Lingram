@@ -182,6 +182,7 @@ member-edit-restrict-failed = { $name } kısıtlanamadı: { $error }
 member-edit-remove-failed = { $name } çıkarılamadı: { $error }
 member-edit-reinstated = { $name } yeniden katılabilir
 member-edit-reinstate-failed = { $name } geri eklenemedi: { $error }
+member-edit-changed-meanwhile = Liste güncel değildi, bu yüzden hiçbir şey değiştirilmedi. { $status }
 
 ## Sohbet bilgilerinin Üyeler sekmesi.
 

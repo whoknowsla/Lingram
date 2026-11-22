@@ -501,6 +501,12 @@ When nothing can be done, Lingram says so. Each change is confirmed when
 Telegram has made it, for example that the person is now an administrator or
 was removed.
 
+The list is what Telegram said when it was loaded. Before restricting someone
+or adding them back, Lingram reads where they stand now; if that has changed,
+for example another administrator removed them meanwhile, nothing is changed,
+and Lingram says "The list was out of date, so nothing was changed" followed
+by where they stand.
+
 ### Administrator rights
 
 **Promote to administrator…** and **Edit administrator rights…** open a
@@ -512,7 +518,8 @@ Telegram before the window opens.
 - A right you do not hold yourself cannot be given, and says
   **This account does not hold this right, so it cannot grant it**.
 - An administrator appointed by someone else cannot be changed, and the
-  window says so.
+  window says so. Its boxes show the rights they hold, including any you do
+  not hold yourself.
 - **Custom title** is shown beside their messages instead of "admin".
 - **Promote** or **Save** applies the rights, and **Dismiss** removes the
   person's administrator rights.

@@ -353,12 +353,30 @@ pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
 /// administrators, which is Telegram's convention: handing out the right to
 /// hand out rights is the one thing a new administrator does not get by
 /// default.
+///
+/// An administrator somebody else appointed (`can_be_edited` false) is not a
+/// draft at all: nothing can be saved, so the editor reports what they hold,
+/// rights this account lacks included.
 pub fn initial_promotion_rights(
     kind: &ChatKind,
     is_forum: bool,
     member_status: ChatMemberStatus,
     actor: ChatAdministratorRights,
 ) -> ChatAdministratorRights {
+    if let ChatMemberStatus::Administrator {
+        can_be_edited: false,
+        rights,
+    } = member_status
+    {
+        let mut shown = rights;
+        let applicable = applicable_rights(kind, is_forum);
+        for right in AdminRight::ALL {
+            if !applicable.contains(&right) {
+                right.set(&mut shown, false);
+            }
+        }
+        return shown;
+    }
     if let ChatMemberStatus::Administrator { rights, .. } = member_status {
         // Intersected with the actor's own, exactly as a fresh promotion is.
         // TDLib accepts only a subset of the caller's privileges and rejects
@@ -1295,6 +1313,39 @@ mod tests {
             ),
             held
         );
+    }
+
+    /// An administrator somebody else appointed cannot be edited, so the
+    /// editor only reports what they hold: a right this account lacks is
+    /// still theirs, and drawing it unticked would state something false.
+    #[test]
+    fn a_locked_administrator_is_shown_with_what_they_hold() {
+        let held = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_delete_messages: true,
+            can_manage_video_chats: true,
+            // A channel's right, which a group has no box for.
+            can_post_messages: true,
+            ..ChatAdministratorRights::default()
+        };
+        let actor = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_delete_messages: true,
+            can_promote_members: true,
+            ..ChatAdministratorRights::default()
+        };
+        let locked = ChatMemberStatus::Administrator {
+            can_be_edited: false,
+            rights: held,
+        };
+        let shown = initial_promotion_rights(&GROUP, false, locked, actor);
+        assert!(shown.can_delete_messages);
+        assert!(
+            shown.can_manage_video_chats,
+            "held by them, though not by this account"
+        );
+        assert!(!shown.can_post_messages, "not a right this chat has");
+        assert!(shown.can_manage_chat);
     }
 
     /// A right this chat does not offer has no check box and is written as
