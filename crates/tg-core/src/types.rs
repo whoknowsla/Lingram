@@ -2702,7 +2702,10 @@ impl MessageContent {
             "messageVideoNote" => MessageContent::VideoNote {
                 file: FileRef::parse(&v["video_note"]["video"]),
                 duration: v["video_note"]["duration"].as_i64().unwrap_or(0),
-                is_listened: v["is_listened"].as_bool().unwrap_or(false),
+                // A round video is "viewed", not "listened": the schema field
+                // is `is_viewed`, and reading the voice note's name left every
+                // one of them "Not played".
+                is_listened: v["is_viewed"].as_bool().unwrap_or(false),
             },
             "messageDocument" => MessageContent::Document {
                 caption: caption(),
@@ -4266,6 +4269,26 @@ mod tests {
                 is_listened: false,
             }
         );
+    }
+
+    #[test]
+    fn a_round_video_is_played_when_tdlib_says_viewed() {
+        let note = |viewed: bool| {
+            serde_json::json!({
+                "@type": "messageVideoNote",
+                "is_viewed": viewed,
+                "is_secret": false,
+                "video_note": {"duration": 3, "video": {"id": 4}}
+            })
+        };
+        for viewed in [false, true] {
+            let MessageContent::VideoNote { is_listened, .. } =
+                MessageContent::parse(&note(viewed))
+            else {
+                panic!("a video note decodes as one");
+            };
+            assert_eq!(is_listened, viewed);
+        }
     }
 
     #[test]

@@ -203,7 +203,9 @@ impl Reducer {
             }
             "updateChatTitle" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let title = update["title"].as_str().unwrap_or("").to_owned();
+                // Cleaned as `Chat::parse` cleans it (invariants 82 and 105):
+                // a rename is how a remote party changes the name Orca reads.
+                let title = crate::text::sanitize_spoken(update["title"].as_str().unwrap_or(""));
                 if self.writer.with_chat_mut(chat_id, |c| c.title = title) {
                     self.publish_row_updated(chat_id);
                     self.hub.publish(SemanticEvent::ChatUpdated { chat_id });
@@ -297,6 +299,30 @@ impl Reducer {
                 }
             }
             "updateChatUnreadReactionCount" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let count = update["unread_reaction_count"].as_i64().unwrap_or(0);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.unread_reaction_count = count)
+                {
+                    self.publish_row_updated(chat_id);
+                }
+            }
+            // For a message this client has already been sent, TDLib reports
+            // a mention or a reaction being read with these per-message
+            // updates *instead of* the chat-level ones above; each carries
+            // the chat's new count.
+            "updateMessageMentionRead" => {
+                let chat_id = update["chat_id"].as_i64().unwrap_or(0);
+                let count = update["unread_mention_count"].as_i64().unwrap_or(0);
+                if self
+                    .writer
+                    .with_chat_mut(chat_id, |c| c.unread_mention_count = count)
+                {
+                    self.publish_row_updated(chat_id);
+                }
+            }
+            "updateMessageUnreadReactions" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
                 let count = update["unread_reaction_count"].as_i64().unwrap_or(0);
                 if self
@@ -642,7 +668,24 @@ impl Reducer {
                         cached.is_service = crate::types::is_service_content(&cached.content_type);
                     } else {
                         cached.edit_date = update["edit_date"].as_i64().unwrap_or(0);
+                        // A bot answers a button by editing its message, and
+                        // the new keyboard comes only here; keeping the old
+                        // one would send its stale callbacks.
+                        cached.reply_markup =
+                            crate::types::ReplyMarkup::parse(&update["reply_markup"]);
                     }
+                });
+            }
+            // Playing a voice or round video message, here or on another
+            // device, is reported only by this update.
+            "updateMessageContentOpened" => {
+                let Some((chat_id, message_id)) = message_key(update, ty) else {
+                    return;
+                };
+                self.edit_cached(chat_id, message_id, |cached| match &mut cached.content {
+                    MessageContent::VoiceNote { is_listened, .. }
+                    | MessageContent::VideoNote { is_listened, .. } => *is_listened = true,
+                    _ => {}
                 });
             }
             "updateDeleteMessages" => {
@@ -923,7 +966,7 @@ async fn bootstrap_client(handle: TdHandle, bootstrap: BootstrapConfig) {
         return;
     }
     match handle
-        .send_raw(json!({
+        .send_secret(json!({
             "@type": "setDatabaseEncryptionKey",
             "new_encryption_key": &*key.to_tdlib_bytes(),
         }))
@@ -1103,13 +1146,26 @@ fn send_language_options(handle: &TdHandle, bootstrap: &BootstrapConfig) {
     }
 }
 
+/// The language code TDLib is given, from `LANG` (`tr_TR.UTF-8` gives `tr`).
+/// TDLib refuses an empty one, which would read as a database that will not
+/// open, so `LANG` set but empty, or of a shape with no language in front
+/// (`.UTF-8`, `C`, `POSIX`), falls back to English like an unset one.
+fn system_language_code(lang: Option<&str>) -> String {
+    lang.and_then(|lang| lang.split(['_', '.', '@']).next())
+        .filter(|code| !code.is_empty() && *code != "C" && *code != "POSIX")
+        .unwrap_or("en")
+        .to_owned()
+}
+
 async fn send_parameters(
     handle: &TdHandle,
     bootstrap: &BootstrapConfig,
     encryption_key: &str,
 ) -> Result<(), td_client::TdError> {
+    // The database key and the API hash travel in this request: it is
+    // serialized into a wiped buffer, as passwords are (invariant 86).
     handle
-        .send_raw(json!({
+        .send_secret(json!({
             "@type": "setTdlibParameters",
             "use_test_dc": bootstrap.use_test_dc,
             "database_directory": bootstrap.database_directory,
@@ -1121,10 +1177,7 @@ async fn send_parameters(
             "use_secret_chats": true,
             "api_id": bootstrap.api_id,
             "api_hash": bootstrap.api_hash,
-            "system_language_code": std::env::var("LANG")
-                .ok()
-                .and_then(|l| l.split(['_', '.']).next().map(str::to_owned))
-                .unwrap_or_else(|| "en".to_owned()),
+            "system_language_code": system_language_code(std::env::var("LANG").ok().as_deref()),
             "device_model": "Desktop",
             "system_version": "Linux",
             "application_version": env!("CARGO_PKG_VERSION"),
@@ -1310,6 +1363,25 @@ mod tests {
         assert!(cache.get(1, 1).is_none());
         assert!(cache.order.is_empty());
         assert!(writer.store.chat(1).is_none());
+    }
+
+    /// TDLib refuses an empty language code, which reads as a database that
+    /// will not open.
+    #[test]
+    fn the_language_code_is_never_empty() {
+        assert_eq!(system_language_code(Some("tr_TR.UTF-8")), "tr");
+        assert_eq!(system_language_code(Some("de")), "de");
+        assert_eq!(system_language_code(Some("sr@latin")), "sr");
+        for odd in [
+            None,
+            Some(""),
+            Some(".UTF-8"),
+            Some("_US"),
+            Some("C"),
+            Some("POSIX"),
+        ] {
+            assert_eq!(system_language_code(odd), "en", "{odd:?}");
+        }
     }
 
     /// An update whose identifiers are missing is not news about chat,
