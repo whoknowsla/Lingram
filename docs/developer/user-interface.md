@@ -45,7 +45,9 @@ check `is_mapped()` before announcing a sign-in step, a connection change or a
 filled chat list, and switching accounts withdraws whatever the announcer was
 holding for the account just left. A surface is discarded (`Shell::discard_view`)
 when its session is replaced or its account removed, with the same teardown as
-shutdown: the draft written, calls stopped, the conversation window destroyed.
+shutdown: the draft written, the open chat released, calls stopped, the
+conversation window destroyed, and the conversation view taken off the
+preferences and the shell window (`ChatView::shutdown`, invariant 183).
 
 Inside a surface, an inner `gtk::Stack` switches between the sign-in pages
 (`auth::build`) and the main interface, which is an `adw::ViewStack` of three

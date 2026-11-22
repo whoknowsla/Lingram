@@ -57,7 +57,11 @@ Some tests are marked `#[ignore]` with a reason, and run only when asked for
 with `--ignored`. They fall into four groups:
 
 - **Display tests** (`"requires a display"`), in `crates/tg-gtk/src/widgets.rs`,
-  `menu.rs` and `keymap.rs`.
+  `menu.rs`, `keymap.rs`, `chat_view.rs` and `app.rs`. The two teardown tests
+  (a conversation view, and a whole account surface) start a TDLib client on a
+  database directory they cannot create, so the client is never given
+  parameters and reaches no network; the surface's also loads the installed
+  NTgCalls, as its call coordinators do.
 - **Optional runtime tests** that need libmpv (`mpv.rs`, one of them also a
   display) or initialise GStreamer (`voice.rs`).
 - **Native media diagnostics** that initialise the installed NTgCalls engine

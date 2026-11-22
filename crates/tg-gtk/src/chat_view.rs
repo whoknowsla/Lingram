@@ -203,6 +203,12 @@ struct Inner {
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
     /// An open forum topic's own updates (`follow_open_topic`).
     topic_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// What this view hangs on things that outlive it — the preferences and
+    /// the shell window — taken off again by `shutdown_view`, so a discarded
+    /// surface leaves nothing behind on them.
+    prefs_listener: Cell<Option<crate::prefs::ListenerId>>,
+    window_active_handler: RefCell<Option<glib::SignalHandlerId>>,
+    window_key_watch: RefCell<Option<gtk::EventControllerKey>>,
     header_status_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
     draft_timer: RefCell<Option<glib::SourceId>>,
@@ -880,6 +886,9 @@ pub fn build(
         watched_downloads: RefCell::new(HashSet::new()),
         events_task: RefCell::new(None),
         topic_task: RefCell::new(None),
+        prefs_listener: Cell::new(None),
+        window_active_handler: RefCell::new(None),
+        window_key_watch: RefCell::new(None),
         header_status_timer: RefCell::new(None),
         read_timer: RefCell::new(None),
         draft_timer: RefCell::new(None),
@@ -945,9 +954,11 @@ pub fn build(
     {
         // Held weakly: the preferences outlive every surface, and a listener
         // holding the view would keep a discarded one, its widgets and its
-        // closed session alive for the rest of the process.
+        // closed session alive for the rest of the process. Disconnected by
+        // `shutdown_view` as well, so a discarded view leaves no dead
+        // listener behind.
         let weak = Rc::downgrade(&inner);
-        prefs.connect_changed(move |settings| {
+        let listener = prefs.connect_changed_until(move |settings| {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
@@ -959,15 +970,20 @@ pub fn build(
             describe_composer(&inner);
             describe_shortcuts(&inner);
         });
+        inner.prefs_listener.set(Some(listener));
     }
 
+    // Every handler below is attached to a widget the view owns, so each
+    // holds the view weakly: a strong one is a cycle — the widget keeps the
+    // handler, the handler the view, the view the widget — and a discarded
+    // surface was never freed (invariant 183).
     wire_scrolling(&inner);
     wire_discussion_join(&inner);
     wire_unblock(&inner);
     wire_conversation_header(&inner);
     for (button, video) in [(&voice_call_button, false), (&video_call_button, true)] {
         button.connect_clicked(clone!(
-            #[strong]
+            #[weak]
             inner,
             move |_| {
                 let Some(chat) = inner.session.store.chat(inner.chat_id.get()) else {
@@ -983,7 +999,7 @@ pub fn build(
         ));
     }
     video_chat_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let entry = inner.video_chat_entry.borrow().clone();
@@ -1288,6 +1304,18 @@ impl ChatView {
     pub fn flush(&self) {
         flush_draft(&self.inner);
     }
+
+    /// Ends the view for good: the surface it belongs to is being discarded,
+    /// or the application is stopping (`shutdown_view`).
+    pub fn shutdown(&self) {
+        shutdown_view(&self.inner);
+    }
+
+    /// The view's state, held weakly, for a test that has to see it freed.
+    #[cfg(test)]
+    pub(crate) fn downgrade_state(&self) -> std::rc::Weak<impl Sized> {
+        Rc::downgrade(&self.inner)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,21 +1335,7 @@ fn close_view(inner: &Rc<Inner>) {
     inner.player.stop();
     cancel_recording(inner);
     inner.session.close_chat(chat_id);
-    if let Some(task) = inner.events_task.borrow_mut().take() {
-        task.abort();
-    }
-    if let Some(task) = inner.topic_task.borrow_mut().take() {
-        task.abort();
-    }
-    if let Some(timer) = inner.read_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    if let Some(timer) = inner.header_status_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
-        timer.remove();
-    }
+    stop_conversation_work(inner);
     close_command_completion(inner);
     // Messages held for the end of their window are this conversation's;
     // said after it closes they would have nothing to belong to.
@@ -1379,6 +1393,75 @@ fn close_view(inner: &Rc<Inner>) {
     inner
         .announcer
         .announce(Class::Chatter, &t!("chat-view-closed"));
+}
+
+/// The open conversation's subscriptions and timers. Dropping a task's
+/// handle does not stop it, nor does dropping a `glib::SourceId` remove its
+/// source, so each is stopped here.
+fn stop_conversation_work(inner: &Inner) {
+    if let Some(task) = inner.events_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(task) = inner.topic_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(timer) = inner.read_timer.borrow_mut().take() {
+        timer.remove();
+    }
+    if let Some(timer) = inner.header_status_timer.borrow_mut().take() {
+        timer.remove();
+    }
+    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
+        timer.remove();
+    }
+}
+
+/// Ends the view for good, for a surface that is being discarded (an
+/// account signed out or removed) or an application that is stopping. The
+/// draft is written and the chat released at TDLib as `close_view` does,
+/// but nothing is said and focus is left alone: the user is not closing a
+/// conversation, the whole surface is going. Then everything that outlives
+/// the view lets go of it — the preferences, the shell window, the shell's
+/// own callbacks — so the view, its widgets, its player and its closed
+/// session are freed once the shell drops it (invariant 183). Safe to call
+/// more than once.
+fn shutdown_view(inner: &Rc<Inner>) {
+    if let Some(listener) = inner.prefs_listener.take() {
+        inner.prefs.disconnect(listener);
+    }
+    if let Some(handler) = inner.window_active_handler.take() {
+        inner.window.disconnect(handler);
+    }
+    if let Some(keys) = inner.window_key_watch.take() {
+        inner.window.remove_controller(&keys);
+    }
+    inner.on_close.take();
+    inner.on_call.take();
+    inner.on_video_chat.take();
+
+    let chat_id = inner.chat_id.get();
+    if chat_id != 0 {
+        flush_draft(inner);
+        inner.session.close_chat(chat_id);
+    }
+    inner.player.stop();
+    cancel_recording(inner);
+    stop_conversation_work(inner);
+    close_command_completion(inner);
+    // Work still out — a history page, a send, a lookup — checks the chat
+    // and the scope when it lands, and finds neither.
+    inner.chat_id.set(0);
+    inner.scope_generation.set(inner.scope_generation.get() + 1);
+}
+
+impl Drop for Inner {
+    /// The completion list was parented with `set_parent`, which nothing
+    /// undoes by itself: left attached, the message box frame is finalized
+    /// with a child still on it. The view holds the box, so the frame is
+    /// still alive here.
+    fn drop(&mut self) {
+        self.command_popup.unparent();
+    }
 }
 
 /// Chat name for the header, with the same empty-title fallbacks the chat
@@ -2010,7 +2093,7 @@ fn schedule_header_status_refresh(
 
 fn wire_conversation_header(inner: &Rc<Inner>) {
     inner.profile_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let chat_id = inner.chat_id.get();
@@ -2034,7 +2117,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
     ));
 
     inner.title_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let chat_id = inner.chat_id.get();
@@ -2062,7 +2145,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
     ));
 
     inner.search_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| present_message_search(&inner)
     ));
@@ -2252,10 +2335,15 @@ fn open_scope(
     };
     apply_draft_to_ui(inner, draft.as_ref(), false);
 
-    let task = glib::spawn_future_local(clone!(
-        #[strong]
-        inner,
-        async move {
+    // Held weakly between events: the task waits on its subscription for as
+    // long as the chat is open, and holding the view while it waits would
+    // keep a discarded one alive until something happened in that chat.
+    let weak = Rc::downgrade(inner);
+    let task = glib::spawn_future_local(async move {
+        {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
             if inner.scope_generation.get() != generation {
                 return;
             }
@@ -2263,11 +2351,14 @@ fn open_scope(
                 Some(message_id) => initial_load_at_message(&inner, &chat, message_id).await,
                 None => initial_load(&inner, &chat).await,
             }
-            while let Some(event) = events.recv().await {
-                handle_event(&inner, event).await;
-            }
         }
-    ));
+        while let Some(event) = events.recv().await {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            handle_event(&inner, event).await;
+        }
+    });
     *inner.events_task.borrow_mut() = Some(task);
 }
 
@@ -3617,7 +3708,7 @@ fn populate_row(
                 let click = gtk::GestureClick::new();
                 click.set_propagation_phase(gtk::PropagationPhase::Capture);
                 click.connect_pressed(clone!(
-                    #[strong]
+                    #[weak]
                     inner,
                     move |gesture, _, _, _| {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -5193,7 +5284,7 @@ fn focus_is_in_bot_list(inner: &Rc<Inner>) -> bool {
 fn wire_bot_items(inner: &Rc<Inner>) {
     focus::ignore_horizontal_arrows(&inner.bot_list);
     inner.bot_list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, row| activate_bot_item(&inner, row.index().max(0) as usize)
     ));
@@ -5501,7 +5592,7 @@ fn load_bot_commands(inner: &Rc<Inner>) {
 fn wire_command_completion(inner: &Rc<Inner>) {
     focus::ignore_horizontal_arrows(&inner.command_list);
     inner.command_list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, _| {
             accept_command_completion(&inner);
@@ -5509,14 +5600,14 @@ fn wire_command_completion(inner: &Rc<Inner>) {
     ));
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| sync_command_completion(&inner)
     ));
     // Arrowing through the text changes which word the caret is in, so the
     // list has to follow the cursor as well as the typing.
     buffer.connect_mark_set(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |buffer, _, mark| {
             if mark == &buffer.get_insert() {
@@ -5796,7 +5887,7 @@ fn refresh_outgoing_rows(inner: &Rc<Inner>, previous: MessageId, current: Messag
 fn wire_scrolling(inner: &Rc<Inner>) {
     let vadj = inner.scroller.vadjustment();
     vadj.connect_value_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |adj| {
             if inner.chat_id.get() == 0 {
@@ -5968,11 +6059,12 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
     // otherwise never be marked read. Held weakly, because the shell window
     // outlives every account's surface.
     let weak = Rc::downgrade(inner);
-    inner.window.connect_is_active_notify(move |_| {
+    let handler = inner.window.connect_is_active_notify(move |_| {
         if let Some(inner) = weak.upgrade() {
             window_activity_changed(&inner);
         }
     });
+    *inner.window_active_handler.borrow_mut() = Some(handler);
 }
 
 /// Applies "is the user looking at this conversation" to presence and read
@@ -6129,7 +6221,10 @@ fn wire_key_watch(inner: &Rc<Inner>, root: &gtk::Box) {
             }
             glib::Propagation::Proceed
         });
-        widget.add_controller(keys);
+        widget.add_controller(keys.clone());
+        if widget == inner.window.upcast_ref::<gtk::Widget>() {
+            *inner.window_key_watch.borrow_mut() = Some(keys);
+        }
     }
 }
 
@@ -6149,7 +6244,7 @@ fn first_page_takes_focus(inner: &Rc<Inner>) -> bool {
 fn wire_composer(inner: &Rc<Inner>) {
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |buffer| {
             if inner.programmatic_edit.get() || inner.chat_id.get() == 0 {
@@ -6167,8 +6262,10 @@ fn wire_composer(inner: &Rc<Inner>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             use gtk::gdk::Key;
             let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
@@ -6796,7 +6893,7 @@ fn voice_message(message: Option<&Message>) -> Option<&Message> {
 
 fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
     button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| toggle_recording(&inner)
     ));
@@ -6806,8 +6903,10 @@ fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::RecordVoice, controller, key, state) {
                 toggle_recording(&inner);
@@ -7043,8 +7142,10 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             if key == gtk::gdk::Key::ISO_Left_Tab
@@ -7066,8 +7167,10 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
     let shortcut = gtk::EventControllerKey::new();
     shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcut.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::EmojiPicker, controller, key, state)
                 && inner.rights.get().text
@@ -7134,7 +7237,7 @@ fn open_attach_menu(inner: &Rc<Inner>) {
 /// reason the button is not there either.
 fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     inner.attach_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| open_attach_menu(&inner)
     ));
@@ -7144,8 +7247,10 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             use gtk::gdk::Key;
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
@@ -7167,8 +7272,10 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     let shortcut = gtk::EventControllerKey::new();
     shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcut.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::Attach, controller, key, state) {
                 open_attach_menu(&inner);
@@ -7182,7 +7289,7 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
 
 fn wire_discussion_join(inner: &Rc<Inner>) {
     inner.discussion_join_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |button| {
             let chat_id = inner.chat_id.get();
@@ -7259,8 +7366,10 @@ fn wire_shift_tab_to_history(inner: &Rc<Inner>, widget: &impl IsA<gtk::Widget>) 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             if key == gtk::gdk::Key::ISO_Left_Tab
@@ -7281,7 +7390,7 @@ fn wire_shift_tab_to_history(inner: &Rc<Inner>, widget: &impl IsA<gtk::Widget>) 
 /// person may message and call again.
 fn wire_unblock(inner: &Rc<Inner>) {
     inner.unblock_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |button| {
             let chat_id = inner.chat_id.get();
@@ -7455,7 +7564,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
     // Enter opens the attached media; on a plain reply it jumps to the
     // quoted original instead.
     inner.list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, row| {
             let Some(id) = parse_message_key(&row.widget_name()) else {
@@ -7502,8 +7611,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             use gtk::gdk::Key;
             let focused = controller
@@ -9291,6 +9402,70 @@ mod tests {
             );
             assert_eq!(remembered.get(), Some(2));
             window.destroy();
+        });
+    }
+
+    /// A surface that is discarded — its account signed out or removed — has
+    /// to take its conversation view with it: the widget tree, the voice
+    /// player, the sound cues and the closed session. Every handler the view
+    /// puts on its own widgets used to hold the view, and the view holds the
+    /// widgets, so nothing of it was ever freed.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_discarded_conversation_view_is_freed() {
+        crate::process_globals::with_gtk(|| {
+            // A session whose database directory cannot be made: the
+            // bootstrap refuses it before TDLib is given any parameters, so
+            // nothing here signs in or reaches the network.
+            tg_core::td_disable_logging();
+            let scratch = tg_core::private_files::Scratch::new("chat-view-teardown");
+            let taken = scratch.join("taken");
+            tg_core::private_files::create_new_file(&taken).expect("a file in the scratch");
+            let session = Session::start(
+                &tg_core::config::ApiCredentials {
+                    api_id: 1,
+                    api_hash: String::new(),
+                },
+                taken.join("database"),
+            );
+
+            // The shell window, which outlives every surface built on it.
+            let window = gtk::Window::new();
+            let announcer = Announcer::new(&window);
+            let prefs = crate::prefs::Prefs::in_memory();
+            let audio = crate::audio::Audio::new(&prefs);
+            let window_controllers = window.observe_controllers().n_items();
+            let view = build(&session, &announcer, &window, &prefs, &audio);
+            window.set_child(Some(&view.root));
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            let inner = Rc::downgrade(&view.inner);
+            let root = view.root.downgrade();
+            // What `Shell::discard_view` does: the surface is shut down, it
+            // leaves the window, and its owner lets go of it.
+            view.shutdown();
+            window.set_child(None::<&gtk::Widget>);
+            drop(view);
+            while context.iteration(false) {}
+            let held = inner.strong_count();
+            let widgets_alive = root.upgrade().is_some();
+            let controllers_left = window.observe_controllers().n_items();
+
+            // Closed before asserting, so a failure does not leave a TDLib
+            // client running into the process's exit.
+            window.destroy();
+            context.block_on(session.close());
+
+            assert_eq!(held, 0, "the discarded conversation view is still held");
+            assert!(
+                !widgets_alive,
+                "the discarded conversation's widgets are still alive"
+            );
+            assert_eq!(
+                controllers_left, window_controllers,
+                "the discarded view left a key watch on the shell window"
+            );
         });
     }
 
