@@ -5925,6 +5925,16 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
 /// Promotions and restrictions both come as an old and a new status, and what
 /// makes them readable is the *direction*: named as a promotion, a demotion,
 /// a restriction or its removal rather than as two lists of rights.
+/// Whether a member status puts the person in the chat.
+fn in_chat(status: ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Creator { is_member, .. }
+        | ChatMemberStatus::Restricted { is_member, .. } => is_member,
+        ChatMemberStatus::Administrator { .. } | ChatMemberStatus::Member => true,
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => false,
+    }
+}
+
 fn member_rights_sentence(
     actor: &str,
     subject: &str,
@@ -5935,6 +5945,15 @@ fn member_rights_sentence(
     match (old_status, new_status) {
         (_, ChatMemberStatus::Banned { .. }) => t!(
             "admin-event-member-removed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        // "Added back" only when the new status puts them in the chat. An
+        // unban is `chatMemberStatusLeft`, or a restriction that waits for
+        // a join: the person may join again but has not been put back.
+        (ChatMemberStatus::Banned { .. }, new) if !in_chat(new) => t!(
+            "admin-event-member-unbanned",
             actor = actor,
             subject = subject,
             subject_known = subject_known
@@ -6072,6 +6091,38 @@ mod moderation_summary_tests {
         );
         assert_eq!(
             promoted(banned, ChatMemberStatus::Member),
+            "Ada added Bob back"
+        );
+    }
+
+    /// An unban leaves the person outside the chat, free to join again
+    /// (TDLib's `chatMemberStatusLeft`); only a return to the chat is
+    /// "added back".
+    #[test]
+    fn an_unban_is_not_called_adding_someone_back() {
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+        let restricted = |is_member| ChatMemberStatus::Restricted {
+            is_member,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        let restricted_event = |new| {
+            sentence(ChatEventAction::MemberRestricted {
+                member_id: Some(MessageSender::User(9)),
+                old_status: banned,
+                new_status: new,
+            })
+        };
+        assert_eq!(
+            restricted_event(ChatMemberStatus::Left),
+            "Ada lifted Bob's ban"
+        );
+        assert_eq!(restricted_event(restricted(false)), "Ada lifted Bob's ban");
+        assert_eq!(restricted_event(restricted(true)), "Ada added Bob back");
+        assert_eq!(
+            restricted_event(ChatMemberStatus::Member),
             "Ada added Bob back"
         );
     }
