@@ -135,6 +135,18 @@ settings-two-step-email-optional = Kurtarma e-posta adresi, isteğe bağlı
 settings-two-step-mismatch = Girdiğiniz iki yeni şifre aynı değil
 settings-two-step-turned-off = İki adımlı doğrulama kapatıldı
 settings-two-step-updated = İki adımlı doğrulama güncellendi
+settings-two-step-email-needs-password = Kurtarma e-postası için bir şifre gerekir. İki adımlı doğrulamayı kapatmak için e-postayı boş bırakın
+settings-two-step-code-explain = Telegram { $pattern } adresine bir kod gönderdi. Henüz hiçbir şey değişmedi: yeni ayarlar kodu buraya girdiğinizde uygulanır. Bu pencereyi kapatırsanız değişiklik beklemeye devam eder ve kodu daha sonra buradan girebilirsiniz.
+settings-two-step-code = E-postadaki kod
+settings-two-step-code-empty = E-postadaki kodu girin
+settings-two-step-code-wrong = Bu kod kabul edilmedi. E-postayı kontrol edin ya da kodu yeniden gönderin
+settings-two-step-confirm = Onayla
+settings-two-step-code-resend = Kodu yeniden gönder
+settings-two-step-code-resent = { $pattern } adresine yeni bir kod gönderildi
+settings-two-step-discard = Değişikliği iptal et
+settings-two-step-discarded = Değişiklik iptal edildi. Önceki iki adımlı doğrulama ayarlarınız geçerli
+settings-two-step-discard-failed = Değişiklik hâlâ kodunu bekliyor; iptal etme işlemi gerçekleşmedi
+settings-two-step-not-applied = Hiçbir şey değişmedi: onay süresi doldu ya da başka bir cihazda iptal edildi
 # Hangi formun açılacağı bir şifrenin ayarlı olup olmadığına bağlıdır;
 # $error TDLib'in bildirdiği nedendir.
 settings-two-step-unreadable = Şifre ayarlı olup olmadığı okunamadı, bu yüzden hiçbir şey açılmadı: { $error }

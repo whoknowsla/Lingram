@@ -733,10 +733,41 @@ pub struct PasswordState {
     /// whether one is set, and `recovery_email_address_code_info` describes
     /// one still waiting for its confirmation code.
     pub login_email_pattern: String,
+    /// A change waiting for the code e-mailed to a new recovery address
+    /// (`recovery_email_address_code_info`). Until that code is accepted,
+    /// the `setPassword` that named the address has changed nothing.
+    pub recovery_code: Option<RecoveryEmailCode>,
+}
+
+/// The code Telegram e-mailed to confirm a new recovery address
+/// (`emailAddressAuthenticationCodeInfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEmailCode {
+    /// The masked address the code went to.
+    pub email_pattern: String,
+    /// Length of the code; 0 when unknown.
+    pub length: i32,
+}
+
+/// What a two-step verification write did, read from the `passwordState`
+/// TDLib answers it with. `setPassword` naming a new recovery address
+/// answers as if it worked without applying anything, and
+/// `checkRecoveryEmailAddressCode` answers a wrong or expired code with the
+/// state as it is rather than an error, so only the state says which it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// The password is now as asked: set, changed or removed.
+    Applied,
+    /// Nothing has changed yet: the change waits for this code.
+    AwaitingCode(RecoveryEmailCode),
+    /// No code is awaited and the change is not in force either: the
+    /// confirmation expired, or another device cancelled it.
+    NotApplied,
 }
 
 impl PasswordState {
     pub fn parse(v: &Value) -> PasswordState {
+        let code = &v["recovery_email_address_code_info"];
         PasswordState {
             has_password: v["has_password"].as_bool().unwrap_or(false),
             hint: v["password_hint"].as_str().unwrap_or("").to_owned(),
@@ -745,10 +776,57 @@ impl PasswordState {
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
+            recovery_code: code.is_object().then(|| RecoveryEmailCode {
+                email_pattern: crate::text::sanitize_spoken(
+                    code["email_address_pattern"].as_str().unwrap_or(""),
+                ),
+                length: code["length"]
+                    .as_i64()
+                    .and_then(|length| i32::try_from(length).ok())
+                    .unwrap_or(0),
+            }),
         }
     }
 
+    /// What the write that answered with this state did. `removing` is
+    /// whether the new password was empty, `with_email` whether a recovery
+    /// address was named.
+    ///
+    /// One case cannot be told apart: an account that already had a password
+    /// and a recovery address names a new address and the confirmation
+    /// expires. The state after it looks like success, because
+    /// `passwordState` never names the address.
+    pub fn change_outcome(&self, removing: bool, with_email: bool) -> PasswordChange {
+        if let Some(code) = &self.recovery_code {
+            return PasswordChange::AwaitingCode(code.clone());
+        }
+        let in_force = if removing {
+            !self.has_password
+        } else {
+            self.has_password && (!with_email || self.has_recovery_email)
+        };
+        if in_force {
+            PasswordChange::Applied
+        } else {
+            PasswordChange::NotApplied
+        }
+    }
+
+    /// The Settings row's line: what is in force, and a change still
+    /// waiting for its e-mailed code, which is otherwise invisible.
     pub fn describe(&self) -> String {
+        let in_force = self.describe_in_force();
+        match &self.recovery_code {
+            Some(code) => t!(
+                "core-password-awaiting-code",
+                state = in_force,
+                pattern = code.email_pattern.as_str()
+            ),
+            None => in_force,
+        }
+    }
+
+    fn describe_in_force(&self) -> String {
         if !self.has_password {
             return t!("core-password-off");
         }
@@ -759,6 +837,29 @@ impl PasswordState {
             (true, true) => t!("core-password-on-email"),
             (true, false) => t!("core-password-on-no-email"),
         }
+    }
+}
+
+/// Why the two-step verification form cannot be sent as typed. Checked
+/// before anything goes to TDLib, so the form stays open and says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoStepProblem {
+    /// The new password and its repetition differ.
+    Mismatch,
+    /// A recovery address with no new password, which means "turn it off":
+    /// the address would go with the password it recovers.
+    EmailWithoutPassword,
+}
+
+/// The first problem with the form's new password, its repetition and the
+/// recovery address (already trimmed), if any.
+pub fn two_step_problem(new_password: &str, repeated: &str, email: &str) -> Option<TwoStepProblem> {
+    if new_password != repeated {
+        Some(TwoStepProblem::Mismatch)
+    } else if new_password.is_empty() && !email.is_empty() {
+        Some(TwoStepProblem::EmailWithoutPassword)
+    } else {
+        None
     }
 }
 
@@ -2059,6 +2160,7 @@ mod tests {
             hint: "pet".into(),
             has_recovery_email: false,
             login_email_pattern: String::new(),
+            recovery_code: None,
         };
         assert_eq!(on.describe(), "On, hint “pet”, no recovery email");
     }
@@ -2076,6 +2178,78 @@ mod tests {
         }));
         assert!(state.has_recovery_email);
         assert_eq!(state.login_email_pattern, "a***@example.com");
+        assert_eq!(state.recovery_code, None);
+    }
+
+    /// `setPassword` with a recovery address answers as if it worked, but
+    /// nothing is applied until the e-mailed code is entered. Read as
+    /// "updated", the user was told a password existed that did not.
+    #[test]
+    fn a_password_waiting_for_its_email_code_is_not_applied() {
+        let answer = PasswordState::parse(&serde_json::json!({
+            "@type": "passwordState",
+            "has_password": false,
+            "has_recovery_email_address": false,
+            "recovery_email_address_code_info": {
+                "@type": "emailAddressAuthenticationCodeInfo",
+                "email_address_pattern": "a***@exa\u{202e}mple.com",
+                "length": 6,
+            },
+        }));
+        let code = RecoveryEmailCode {
+            email_pattern: "a***@example.com".to_owned(),
+            length: 6,
+        };
+        assert_eq!(answer.recovery_code, Some(code.clone()));
+        assert_eq!(
+            answer.change_outcome(false, true),
+            PasswordChange::AwaitingCode(code)
+        );
+        // The Settings row says so rather than only "Off".
+        assert!(answer.describe().contains("a***@example.com"));
+    }
+
+    /// `checkRecoveryEmailAddressCode` swallows a wrong or expired code and
+    /// answers with the state; only the state tells the outcomes apart.
+    #[test]
+    fn a_code_check_is_judged_by_the_state_it_answers_with() {
+        let set = PasswordState {
+            has_password: true,
+            has_recovery_email: true,
+            ..PasswordState::default()
+        };
+        assert_eq!(set.change_outcome(false, true), PasswordChange::Applied);
+        // A first password whose confirmation expired: still none.
+        let expired = PasswordState::default();
+        assert_eq!(
+            expired.change_outcome(false, true),
+            PasswordChange::NotApplied
+        );
+        // No address named: TDLib applies the change at once.
+        let plain = PasswordState {
+            has_password: true,
+            ..PasswordState::default()
+        };
+        assert_eq!(plain.change_outcome(false, false), PasswordChange::Applied);
+        assert_eq!(expired.change_outcome(true, false), PasswordChange::Applied);
+        assert_eq!(
+            plain.change_outcome(true, false),
+            PasswordChange::NotApplied
+        );
+    }
+
+    #[test]
+    fn the_two_step_form_refuses_an_address_without_a_password() {
+        assert_eq!(
+            two_step_problem("a", "b", ""),
+            Some(TwoStepProblem::Mismatch)
+        );
+        assert_eq!(
+            two_step_problem("", "", "me@example.com"),
+            Some(TwoStepProblem::EmailWithoutPassword)
+        );
+        assert_eq!(two_step_problem("", "", ""), None);
+        assert_eq!(two_step_problem("pw", "pw", "me@example.com"), None);
     }
 
     /// Every setting is reachable: on a page of its own, or as the
@@ -2248,6 +2422,7 @@ mod tests {
             hint: "kedi".to_owned(),
             has_recovery_email: true,
             login_email_pattern: String::new(),
+            recovery_code: None,
         };
         let proxy = ProxyEntry {
             id: 1,

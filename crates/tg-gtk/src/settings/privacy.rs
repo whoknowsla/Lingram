@@ -351,8 +351,8 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
                 // Which form opens depends on the answer, so no answer opens
                 // none: taken for "no password", it offered to set one over
                 // a password that may well exist.
-                let has_password = match ctx.session.password_state().await {
-                    Ok(state) => state.has_password,
+                let state = match ctx.session.password_state().await {
+                    Ok(state) => state,
                     Err(error) => {
                         tracing::warn!(%error, "password state read failed; editor not opened");
                         ctx.announcer.announce(
@@ -364,7 +364,7 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
                 };
                 let ctx2 = Rc::clone(&ctx);
                 let password_row = password_row.downgrade();
-                dialogs::two_step(&ctx, has_password, move || {
+                dialogs::two_step(&ctx, &state, move || {
                     // Refresh the subtitle from the server, not from what we
                     // think we just did.
                     if let Some(password_row) = password_row.upgrade() {

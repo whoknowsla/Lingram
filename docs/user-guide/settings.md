@@ -141,6 +141,16 @@ A change is written to Telegram at once and Lingram says "Privacy updated".
 
 - **Two-step verification**: **Change…** opens a dialog to set, change or
   remove the password that Telegram asks for in addition to the login code.
+  Leave **New password** empty to turn it off; a recovery email cannot be
+  given then, and the dialog says so. When you fill in **Recovery email
+  address**, Telegram changes nothing until you confirm that address: after
+  **Save** the dialog stays open, says which address the code was sent to,
+  and asks for **Code from the email**. **Confirm** sends the code, and only
+  then does Lingram say "Two-step verification updated". A wrong code is
+  said and the field stays; **Send the code again** asks for a new email,
+  and **Discard the change** keeps the settings you had. If you close the
+  dialog first, the change keeps waiting: the row says which address it is
+  waiting for, and **Change…** opens straight on the code step.
 - **Messages stored on this device**: whether this account's message
   database is encrypted with a key kept in your desktop's password store,
   and why not if it is not. This is read-only.

@@ -188,6 +188,7 @@ core-password-on-hint-email = Açık, ipucu “{ $hint }”, kurtarma e-postası
 core-password-on-hint-no-email = Açık, ipucu “{ $hint }”, kurtarma e-postası yok
 core-password-on-email = Açık, kurtarma e-postası ayarlı
 core-password-on-no-email = Açık, kurtarma e-postası yok
+core-password-awaiting-code = { $state }. Bir değişiklik { $pattern } adresine gönderilen kodu bekliyor
 
 core-proxy-summary = { $server }:{ $port }, { $kind }
 core-proxy-summary-in-use = { $server }:{ $port }, { $kind }, kullanımda

@@ -274,6 +274,10 @@ core-password-on-hint-email = On, hint “{ $hint }”, recovery email set
 core-password-on-hint-no-email = On, hint “{ $hint }”, no recovery email
 core-password-on-email = On, recovery email set
 core-password-on-no-email = On, no recovery email
+# A password change that waits for the code e-mailed to a new recovery
+# address. $state is one of the lines above (what is in force now); $pattern
+# is the masked address, such as a***@example.com.
+core-password-awaiting-code = { $state }. A change is waiting for the code sent to { $pattern }
 
 # $server and $port are the proxy's address; $kind is its protocol
 # (SOCKS5, HTTP, MTProto).

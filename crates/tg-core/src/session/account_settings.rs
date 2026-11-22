@@ -168,6 +168,42 @@ impl Session {
         Ok(PasswordState::parse(&v))
     }
 
+    /// Sends the code e-mailed to a new recovery address, which is what
+    /// applies a `set_password` that named one. TDLib answers a wrong or
+    /// expired code with the state as it is, not an error, so the caller
+    /// reads the outcome from the state (`PasswordState::change_outcome`).
+    pub async fn check_recovery_email_code(
+        &self,
+        code: Zeroizing<String>,
+    ) -> TdResult<PasswordState> {
+        // Moved into `send_secret`, which wipes every string in it.
+        let request = json!({
+            "@type": "checkRecoveryEmailAddressCode",
+            "code": &*code,
+        });
+        let v = self.handle.send_secret(request).await?;
+        Ok(PasswordState::parse(&v))
+    }
+
+    /// Asks Telegram to e-mail the recovery address's confirmation code again.
+    pub async fn resend_recovery_email_code(&self) -> TdResult<PasswordState> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "resendRecoveryEmailAddressCode"}))
+            .await?;
+        Ok(PasswordState::parse(&v))
+    }
+
+    /// Drops a change that is waiting for its e-mailed code; what was in
+    /// force before it stays.
+    pub async fn cancel_recovery_email_verification(&self) -> TdResult<PasswordState> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "cancelRecoveryEmailAddressVerification"}))
+            .await?;
+        Ok(PasswordState::parse(&v))
+    }
+
     // -- Proxies ---------------------------------------------------------
 
     pub async fn proxies(&self) -> TdResult<Vec<ProxyEntry>> {
