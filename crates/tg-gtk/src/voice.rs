@@ -583,6 +583,9 @@ pub struct Recording {
     pub waveform: Vec<u8>,
 }
 
+/// Who hears that a recording failed (`Recorder::connect_failure`).
+type RecorderFailure = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
 /// Records one Ogg Opus voice note.
 ///
 /// Opus in Ogg is what Telegram voice notes are; anything else is accepted by
@@ -596,6 +599,13 @@ pub struct Recorder {
     /// Held for the life of the recording; see `finish` for why it is
     /// dropped before the end-of-stream is awaited.
     watch: Option<gst::bus::BusWatchGuard>,
+    /// Set when the pipeline posts an error after it started: the source
+    /// stopped (a device unplugged, the sound server restarted), so nothing
+    /// is being recorded and no end of stream will ever be written.
+    failed: Rc<Cell<bool>>,
+    /// Told once, when that happens, so the failure is heard while the user
+    /// would otherwise go on talking into nothing.
+    on_failure: RecorderFailure,
     /// Set once `finish` has handed the file over. Until then a recorder
     /// that goes away — an early return, a closed chat, a panic — takes its
     /// file with it (see `Drop`).
@@ -633,7 +643,6 @@ impl Recorder {
             .map_err(|e| t!("voice-recording-folder-failed", error = e.to_string()))?;
         sweep_old_recordings(directory);
         let path = recording_path(directory);
-        let location = path.to_string_lossy().into_owned();
 
         // The source is built separately from the rest of the chain so the
         // chosen microphone arrives as an element property rather than as a
@@ -650,7 +659,12 @@ impl Recorder {
             },
             Ok,
         )?;
+        Self::start_from(source, path)
+    }
 
+    /// Records from `source` into `path`: the chain behind the microphone.
+    fn start_from(source: gst::Element, path: PathBuf) -> Result<Recorder, String> {
+        let location = path.to_string_lossy().into_owned();
         let encoder = build_encoder(&location)?;
         let pipeline = gst::Pipeline::new();
         pipeline
@@ -662,13 +676,32 @@ impl Recorder {
             })?;
 
         let levels = Rc::new(RefCell::new(Levels::default()));
+        let failed = Rc::new(Cell::new(false));
+        let on_failure = RecorderFailure::default();
         let watch = pipeline.bus().and_then(|bus| {
             let levels = Rc::clone(&levels);
+            let failed = Rc::clone(&failed);
+            let on_failure = Rc::clone(&on_failure);
             bus.add_watch_local(move |_, message| {
-                if let gst::MessageView::Element(element) = message.view() {
-                    if let Some(structure) = element.structure() {
-                        levels.borrow_mut().take(structure);
+                match message.view() {
+                    gst::MessageView::Element(element) => {
+                        if let Some(structure) = element.structure() {
+                            levels.borrow_mut().take(structure);
+                        }
                     }
+                    // Consumed here, so `finish` would never see it: record
+                    // it, and say it now rather than at the stop.
+                    gst::MessageView::Error(error) => {
+                        tracing::warn!(error = %error.error(), "the recording failed");
+                        if !failed.replace(true) {
+                            let handler = on_failure.borrow().clone();
+                            if let Some(handler) = handler {
+                                handler();
+                            }
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    _ => {}
                 }
                 glib::ControlFlow::Continue
             })
@@ -689,6 +722,8 @@ impl Recorder {
             started: std::time::Instant::now(),
             levels,
             watch,
+            failed,
+            on_failure,
             kept: false,
         };
         recorder
@@ -727,6 +762,11 @@ impl Recorder {
     pub fn finish(mut self) -> Result<Recording, String> {
         let elapsed = self.started.elapsed().as_secs_f64();
         self.watch.take();
+        // A pipeline that has already failed writes no end of stream, and
+        // waiting for one would only hold the window for the timeout.
+        if self.failed.get() {
+            return Err(t!("voice-recording-interrupted"));
+        }
         self.pipeline.send_event(gst::event::Eos::new());
         let ended = self
             .pipeline
@@ -771,6 +811,13 @@ impl Recorder {
             // `Drop` removes the empty file.
             _ => Err(t!("voice-nothing-recorded")),
         }
+    }
+
+    /// Runs `handler` once if the recording fails after it started, from the
+    /// main loop. The recording is lost by then: the caller should throw it
+    /// away (`cancel`) and say so.
+    pub fn connect_failure(&self, handler: impl Fn() + 'static) {
+        *self.on_failure.borrow_mut() = Some(Rc::new(handler));
     }
 
     /// Throws the recording away, file and all — which is what dropping an
@@ -1237,6 +1284,63 @@ mod tests {
             seconds > 0.0 && seconds <= 0.1,
             "one 50 ms interval read as {seconds} s"
         );
+    }
+
+    /// A microphone that fails mid-recording (unplugged, the sound server
+    /// restarted) posts its error after `start` has returned. That error
+    /// must be heard when it happens, and stopping must not then wait for an
+    /// end of stream the failed pipeline will never write.
+    #[test]
+    fn a_microphone_that_fails_mid_recording_is_reported_at_once() {
+        assert!(ensure_gstreamer(), "GStreamer is required for this test");
+        let scratch = Scratch::new("recorder-failure");
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let source = gst::ElementFactory::make("audiotestsrc")
+                    .property("is-live", true)
+                    .build()
+                    .expect("audiotestsrc is installed");
+                let recorder = Recorder::start_from(source.clone(), scratch.join("voice-test.ogg"))
+                    .expect("the recorder starts");
+                let failed = Rc::new(Cell::new(0));
+                recorder.connect_failure({
+                    let failed = Rc::clone(&failed);
+                    move || failed.set(failed.get() + 1)
+                });
+                let settle = |until: std::time::Duration| {
+                    let deadline = std::time::Instant::now() + until;
+                    while std::time::Instant::now() < deadline {
+                        while context.iteration(false) {}
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                };
+                settle(std::time::Duration::from_millis(200));
+
+                // What a lost device does: the source stops and says why.
+                source.set_locked_state(true);
+                let _ = source.set_state(gst::State::Null);
+                let _ = source.post_message(
+                    gst::message::Error::builder(gst::ResourceError::Read, "device lost")
+                        .src(&source)
+                        .build(),
+                );
+                settle(std::time::Duration::from_millis(200));
+                assert_eq!(
+                    failed.get(),
+                    1,
+                    "the failure was not reported when it happened"
+                );
+
+                let started = std::time::Instant::now();
+                let result = recorder.finish();
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(1),
+                    "stopping waited for an end of stream that cannot come"
+                );
+                assert_eq!(result.err(), Some(t!("voice-recording-interrupted")));
+            })
+            .expect("thread-default test context");
     }
 
     #[test]

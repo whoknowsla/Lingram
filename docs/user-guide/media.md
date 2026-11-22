@@ -288,7 +288,10 @@ allowed in this chat".
 
 The recording uses the microphone chosen in Settings > Audio. If recording
 cannot start, Lingram says why, for example "The microphone could not be
-started".
+started". If the microphone stops working during a recording, for example
+because it was unplugged, Lingram says urgently at that moment "Recording
+stopped: the microphone stopped working. Nothing was sent", throws the
+recording away, and the button goes back to **Record voice message**.
 
 ## Saving files
 

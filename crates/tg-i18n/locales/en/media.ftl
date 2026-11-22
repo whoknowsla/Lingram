@@ -167,6 +167,9 @@ voice-microphone-failed = The microphone could not be started
 voice-nothing-recorded = Nothing was recorded
 # The recorder never confirmed the end of the file, so it would not play.
 voice-recording-incomplete = The recording could not be finished, so it was not sent
+# Said at once when the microphone fails during a recording, which is
+# then thrown away.
+voice-recording-interrupted = Recording stopped: the microphone stopped working. Nothing was sent
 
 ## Audio devices.
 

@@ -6535,6 +6535,14 @@ fn start_recording(inner: &Rc<Inner>) {
 
     match Recorder::start(&crate::voice::recording_directory(), &inner.audio) {
         Ok(recorder) => {
+            // A microphone lost mid-recording is said when it happens, not
+            // when the user finally stops talking into it.
+            let weak = Rc::downgrade(inner);
+            recorder.connect_failure(move || {
+                if let Some(inner) = weak.upgrade() {
+                    recording_failed(&inner);
+                }
+            });
             *inner.recorder.borrow_mut() = Some(recorder);
             set_record_button(inner, true);
             inner.announcer.announce(
@@ -6600,6 +6608,19 @@ fn finish_recording(inner: &Rc<Inner>) {
             }
         }
     ));
+}
+
+/// The recorder's pipeline failed: nothing more is being recorded and the
+/// file cannot be finished, so it is thrown away and the button goes back.
+fn recording_failed(inner: &Rc<Inner>) {
+    let Some(recorder) = inner.recorder.borrow_mut().take() else {
+        return;
+    };
+    recorder.cancel();
+    set_record_button(inner, false);
+    inner
+        .announcer
+        .announce(Class::Urgent, &t!("voice-recording-interrupted"));
 }
 
 fn cancel_recording(inner: &Rc<Inner>) {
