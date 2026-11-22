@@ -857,14 +857,22 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
 /// A self-destruct timer as a menu entry and as a sentence fragment: spelled
 /// out in full words because it is read aloud. An abbreviation ("5s") is
 /// said by a screen reader as "five ess".
+///
+/// Said in the largest unit that divides it exactly, so it is the length it
+/// is: a month's timer (31 days) is "31 days", never a rounded-down "4
+/// weeks", and a value another client set is offered as itself.
 pub fn self_destruct_timer_label(seconds: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
     match seconds {
         s if s <= 0 => t!("common-off"),
-        s if s < 60 => t!("content-seconds", count = s),
-        s if s < 60 * 60 => t!("content-minutes", count = s / 60),
-        s if s < 60 * 60 * 24 => t!("content-hours", count = s / (60 * 60)),
-        s if s < 60 * 60 * 24 * 7 => t!("content-days", count = s / (60 * 60 * 24)),
-        s => t!("content-weeks", count = s / (60 * 60 * 24 * 7)),
+        s if s % WEEK == 0 => t!("content-weeks", count = s / WEEK),
+        s if s % DAY == 0 => t!("content-days", count = s / DAY),
+        s if s % HOUR == 0 => t!("content-hours", count = s / HOUR),
+        s if s % MINUTE == 0 => t!("content-minutes", count = s / MINUTE),
+        s => t!("content-seconds", count = s),
     }
 }
 
@@ -4964,6 +4972,21 @@ mod tests {
         assert_eq!(self_destruct_timer_label(60 * 60), "1 hour");
         assert_eq!(self_destruct_timer_label(60 * 60 * 24), "1 day");
         assert_eq!(self_destruct_timer_label(60 * 60 * 24 * 7), "1 week");
+    }
+
+    /// A timer is said as exactly the length it is, never rounded down to a
+    /// coarser unit: Settings' own "After 1 month" is 31 days, not 4 weeks.
+    #[test]
+    fn a_timer_is_said_in_the_largest_unit_that_divides_it() {
+        const DAY: i64 = 60 * 60 * 24;
+        assert_eq!(self_destruct_timer_label(2_678_400), "31 days");
+        assert_eq!(self_destruct_timer_label(10 * DAY), "10 days");
+        assert_eq!(self_destruct_timer_label(90 * DAY), "90 days");
+        assert_eq!(self_destruct_timer_label(365 * DAY), "365 days");
+        assert_eq!(self_destruct_timer_label(14 * DAY), "2 weeks");
+        assert_eq!(self_destruct_timer_label(90 * 60), "90 minutes");
+        assert_eq!(self_destruct_timer_label(61), "61 seconds");
+        assert_eq!(self_destruct_timer_label(-5), "Off");
     }
 
     /// The fingerprint is compared by ear or by eye against another device,
