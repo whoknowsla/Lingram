@@ -2178,6 +2178,20 @@ fn open_scope(
         inner.list.remove(&child);
     }
 
+    // Subscribed before anything is read from the store, and before
+    // `openChat`, which prompts TDLib to send the chat's state (online count,
+    // action bar, read marks): a change published between the snapshot below
+    // and a later subscription would be lost until something else changed.
+    // The events wait in the subscription until the first page is in.
+    let filter = if let Some(discussion) = inner.discussion.borrow().as_ref() {
+        // A discussion needs the linked group's history plus interaction-info
+        // updates on the source channel post (the authoritative count).
+        EventFilter::Chats(chat_id, discussion.source_chat_id)
+    } else {
+        EventFilter::Chat(chat_id)
+    };
+    let mut events = inner.session.subscribe(filter);
+
     let Some(chat) = inner.session.store.chat(chat_id) else {
         return;
     };
@@ -2208,15 +2222,6 @@ fn open_scope(
     };
     apply_draft_to_ui(inner, draft.as_ref(), false);
 
-    // Event subscription BEFORE the initial load (subscribe-then-snapshot).
-    let filter = if let Some(discussion) = inner.discussion.borrow().as_ref() {
-        // A discussion needs the linked group's history plus interaction-info
-        // updates on the source channel post (the authoritative count).
-        EventFilter::Chats(chat_id, discussion.source_chat_id)
-    } else {
-        EventFilter::Chat(chat_id)
-    };
-    let mut events = inner.session.subscribe(filter);
     let task = glib::spawn_future_local(clone!(
         #[strong]
         inner,
