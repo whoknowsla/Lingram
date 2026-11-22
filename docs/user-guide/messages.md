@@ -192,6 +192,11 @@ beginning. A chat with a draft says so in the chat list.
 3. Change the text and send it with `Enter` (or `Ctrl+Enter`, if that is your
    sending key).
 
+When Telegram has saved the edit, Lingram says **Edit saved** and the message
+box returns to the draft you had before. Pressing `Enter` again while the
+edit is still on its way says **The edit is still being saved** and sends
+nothing.
+
 `Escape` cancels the edit and restores the draft you had before. If the
 message can no longer be edited, Lingram says so. If you send the text
 unchanged, nothing is sent.
@@ -268,7 +273,9 @@ for the sender of the messages; see
 [Moderator options when deleting messages](chats.md#moderator-options-when-deleting-messages).
 
 When a message is deleted while you are on it, Lingram says
-**Message deleted** and moves focus to a neighbouring message.
+**Message deleted** and moves focus to a neighbouring message. When you
+delete messages other than the one you are on, such as a selection, Lingram
+says how many were deleted once Telegram has done it.
 
 ## Copying text and links
 

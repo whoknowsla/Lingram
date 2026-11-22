@@ -203,6 +203,9 @@ chat-view-header-cancelled = Cancelled
 chat-view-edit-refused = This message cannot be edited
 chat-view-edit-too-late = This message can no longer be edited
 chat-view-edit-failed = Edit failed: { $error }
+chat-view-edit-saved = Edit saved
+# Enter pressed again while the previous press's edit is still on its way.
+chat-view-edit-saving = The edit is still being saved
 # The message being edited was deleted (here or elsewhere): the edit is over,
 # and the next Enter sends a new message.
 chat-view-edit-target-deleted = The message you were editing was deleted, so the edit was cancelled
@@ -283,6 +286,12 @@ chat-view-delete-cannot-undo = This cannot be undone.
 chat-view-delete-for-me = Delete for me
 chat-view-delete-for-everyone = Delete for everyone
 chat-view-delete-failed = Delete failed: { $error }
+# Said after a deletion the server confirmed, when the message the reader
+# is on was not among the deleted (that one says chat-view-message-deleted).
+chat-view-deleted-count = { $count ->
+    [one] { $count } message deleted
+   *[other] { $count } messages deleted
+}
 # Stands in for a sender whose name is unknown, in the moderator's check
 # boxes ("Also delete everything this sender posted here").
 chat-view-this-sender = this sender

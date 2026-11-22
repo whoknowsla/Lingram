@@ -20,7 +20,7 @@ use tg_core::actions::{
     SelectionAction, SelectionContext,
 };
 use tg_core::commands::{self as bot_commands, BotCommand};
-use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
+use tg_core::composer::{Composer, ComposerHeader, DroppedHeader, EditTicket};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
 use tg_core::history::{LiveArrival, Row, RowExtent};
 use tg_core::interaction::{EscapeAction, EscapeContext, UnsentPlace};
@@ -272,6 +272,10 @@ struct Inner {
     /// at a time, guarded here rather than by making the focused button
     /// insensitive, which would drop its focus.
     join_in_flight: Cell<Option<u64>>,
+    /// The edit whose `editMessageText` is out. A second Enter for the same
+    /// edit is refused: it would ask for the same text again, and TDLib's
+    /// `MESSAGE_NOT_MODIFIED` would be heard as the edit failing.
+    edit_in_flight: Cell<Option<EditTicket>>,
 }
 
 /// Everything a message row needs to know about its chat.
@@ -900,6 +904,7 @@ pub fn build(
         keyed_since_open: Cell::new(false),
         history_cursor: Cell::new(0),
         join_in_flight: Cell::new(None),
+        edit_in_flight: Cell::new(None),
     });
 
     {
@@ -6130,16 +6135,31 @@ fn submit_composer(inner: &Rc<Inner>) {
             // A failure is said whatever the box holds now.
             let generation = inner.scope_generation.get();
             let ticket = inner.composer.borrow().edit_ticket();
+            if ticket.is_some() && inner.edit_in_flight.get() == ticket {
+                inner
+                    .announcer
+                    .announce(Class::Info, &t!("chat-view-edit-saving"));
+                return;
+            }
+            inner.edit_in_flight.set(ticket);
             glib::spawn_future_local(clone!(
                 #[strong]
                 inner,
                 async move {
-                    match inner
+                    let result = inner
                         .session
                         .edit_formatted_text(chat_id, message_id, &edited)
-                        .await
-                    {
+                        .await;
+                    if inner.edit_in_flight.get() == ticket {
+                        inner.edit_in_flight.set(None);
+                    }
+                    match result {
                         Ok(()) => {
+                            // Said whatever the box shows now, as a failure
+                            // is: nothing else tells the user it was saved.
+                            inner
+                                .announcer
+                                .announce(Class::Info, &t!("chat-view-edit-saved"));
                             let same_scope = inner.chat_id.get() == chat_id
                                 && inner.scope_generation.get() == generation;
                             let finished = same_scope
@@ -7685,6 +7705,10 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
         return;
     }
     let chat_id = inner.chat_id.get();
+    // The row the reader is on says "Message deleted" itself when it goes
+    // (`on_deleted`); any other deletion is confirmed here, or it would be
+    // silent.
+    let reader_on_deleted = focus_is_in_history(inner) && ids.contains(&inner.history_cursor.get());
     glib::spawn_future_local(clone!(
         #[strong]
         inner,
@@ -7740,6 +7764,12 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
                 return;
             }
             // Row removal + focus handling happen on updateDeleteMessages.
+            if !reader_on_deleted {
+                inner.announcer.announce(
+                    Class::Info,
+                    &t!("chat-view-deleted-count", count = ids.len()),
+                );
+            }
             if let Some(extras) = extras {
                 run_delete_extras(&inner, chat_id, &ids, extras).await;
             }

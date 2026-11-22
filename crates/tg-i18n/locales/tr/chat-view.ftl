@@ -138,6 +138,8 @@ chat-view-header-cancelled = İptal edildi
 chat-view-edit-refused = Bu mesaj düzenlenemez
 chat-view-edit-too-late = Bu mesaj artık düzenlenemez
 chat-view-edit-failed = Düzenlenemedi: { $error }
+chat-view-edit-saved = Düzenleme kaydedildi
+chat-view-edit-saving = Düzenleme hâlâ kaydediliyor
 chat-view-edit-target-deleted = Düzenlediğiniz mesaj silindi, düzenleme iptal edildi
 chat-view-resending = Mesaj yeniden gönderiliyor
 chat-view-resend-failed = Yeniden gönderilemedi: { $error }
@@ -196,6 +198,7 @@ chat-view-delete-cannot-undo = Bu işlem geri alınamaz.
 chat-view-delete-for-me = Benim için sil
 chat-view-delete-for-everyone = Herkes için sil
 chat-view-delete-failed = Silinemedi: { $error }
+chat-view-deleted-count = { $count } mesaj silindi
 # Yöneticinin onay kutularında, adı bilinmeyen bir gönderenin adı yerine geçer
 # ("Şu kişiyi gruptan çıkar: adı bilinmeyen gönderen").
 chat-view-this-sender = adı bilinmeyen gönderen
