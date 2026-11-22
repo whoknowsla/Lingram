@@ -161,7 +161,9 @@ Your contacts themselves are on the **Contacts** tab; see
 Cache, network use, auto-download, folders and stickers.
 
 - **Storage used**: how much space Telegram's files and database take on
-  this computer. **Clear cache** deletes the downloaded files.
+  this computer. **Clear cache** deletes every downloaded file, including
+  today's, except one that is open at that moment. Thumbnails, profile
+  pictures, stickers and wallpapers stay.
 - **Network used**: how much has been received and sent. **Reset
   statistics** starts the count again.
 - **Auto-download on wi-fi**, **Auto-download on mobile data** and
