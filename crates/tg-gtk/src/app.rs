@@ -429,8 +429,11 @@ fn install_notification_action(shell: &Rc<Shell>) {
             }
             shell.switch(account_id);
             if let Some(view) = shell.view(account_id) {
-                (view.open_chat)(chat_id);
+                // The main window first: in split view opening the chat
+                // presents the conversation window, and the window presented
+                // last is the one that gets the keyboard.
                 shell.window.present();
+                (view.open_chat)(chat_id);
             }
         }
     });
