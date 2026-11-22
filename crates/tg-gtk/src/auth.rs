@@ -1512,6 +1512,17 @@ pub fn build(
         move |_| run()
     });
     root.append(&button);
+    // Offered only at the steps where the user is signing in. While the
+    // client connects ("wait", the database page included) there is no
+    // sign-in to abandon, and the way out deletes the slot.
+    let offered = |page: Option<glib::GString>| {
+        !matches!(page.as_deref(), None | Some("wait") | Some("database"))
+    };
+    button.set_visible(offered(stack.visible_child_name()));
+    stack.connect_visible_child_name_notify({
+        let button = button.clone();
+        move |stack| button.set_visible(offered(stack.visible_child_name()))
+    });
 
     // Escape is bound on this subtree rather than on the window: it must only
     // mean "abandon this sign-in" while the sign-in screen is what is showing,
@@ -1520,8 +1531,9 @@ pub fn build(
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     controller.connect_key_pressed({
         let run = Rc::clone(&cancel.run);
+        let button = button.clone();
         move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
+            if key == gtk::gdk::Key::Escape && button.is_visible() {
                 run();
                 return glib::Propagation::Stop;
             }

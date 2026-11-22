@@ -278,6 +278,12 @@ named after the account you will return to, "Cancel and return to" followed
 by that account's name. `Escape` does the same. Cancelling removes the
 unfinished account and returns you to the other one.
 
+The cancel button is there only while you are signing in to an account that
+has never been signed in: at the phone number, code, password, e-mail and
+name steps. It is never offered while an account is connecting, on the page
+that says its database could not be opened, or for an account that has been
+signed in before, so `Escape` there never removes an account.
+
 When ten accounts are signed in, **Add Account** is no longer in the menu.
 Log out of one from its Settings tab before adding another.
 

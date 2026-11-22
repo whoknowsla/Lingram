@@ -1434,8 +1434,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
 
     // -- Auth ↔ main routing ----------------------------------------------
     // Only an account that is being added offers a way out of the sign-in
-    // screen; the first account has nowhere to go back to.
-    let cancel = (shell.accounts.count() > 1).then(|| {
+    // screen; the first account has nowhere to go back to. The way out
+    // removes the slot and deletes its directory, so an account anybody has
+    // signed in to never offers it: the sign-in screen also shows while such
+    // an account connects, and one Escape there deleted it
+    // (`tg_core::accounts::sign_in_may_be_abandoned`).
+    let ever_signed_in = shell
+        .accounts
+        .record(id)
+        .is_some_and(|record| record.is_authorized());
+    let cancel = (shell.accounts.count() > 1 && !ever_signed_in).then(|| {
         let fallback = shell
             .accounts
             .ids()
@@ -1454,7 +1462,22 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             run: Rc::new({
                 let shell = Rc::downgrade(shell);
                 move || {
-                    if let Some(shell) = shell.upgrade() {
+                    let Some(shell) = shell.upgrade() else {
+                        return;
+                    };
+                    // Decided again at the moment of the press: the slot may
+                    // have been signed in to since this surface was built.
+                    let ever_signed_in = shell
+                        .accounts
+                        .record(id)
+                        .is_some_and(|record| record.is_authorized());
+                    let state = shell
+                        .accounts
+                        .session(id)
+                        .map(|session| session.auth_state().borrow().clone());
+                    if state.is_some_and(|state| {
+                        tg_core::accounts::sign_in_may_be_abandoned(ever_signed_in, &state)
+                    }) {
                         shell.cancel_account(id, fallback);
                     }
                 }
