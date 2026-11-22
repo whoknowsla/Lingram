@@ -109,6 +109,16 @@ fn page(title: &str, entry: &impl IsA<gtk::Widget>, submit_label: &str) -> (Page
     )
 }
 
+/// The recovery-code page's heading, naming the address the code went to
+/// when TDLib gives it.
+fn recovery_heading_text(pattern: &str) -> String {
+    if pattern.is_empty() {
+        t!("auth-recovery-code-heading")
+    } else {
+        t!("auth-recovery-code-heading-pattern", pattern = pattern)
+    }
+}
+
 /// Reports a sign-in failure: the sentence is shown inline on the page and
 /// spoken urgently, because an error that only appears visually is an error
 /// this client's user never learns about.
@@ -675,6 +685,11 @@ pub fn build(
         move |_| submit_code()
     ));
 
+    // One resend at a time, shared by the code and email-code pages, which
+    // send the same request. A flag rather than an insensitive button: the
+    // button has just been pressed, so it has focus, and an insensitive
+    // widget drops it and leaves the page with nothing focused.
+    let resending = Rc::new(Cell::new(false));
     let resend_code = clone!(
         #[strong]
         session,
@@ -682,15 +697,19 @@ pub fn build(
         announcer,
         #[strong(rename_to = error_label)]
         code_page.error,
-        move |button: &gtk::Button| {
-            button.set_sensitive(false);
-            let button = button.clone();
+        #[strong]
+        resending,
+        move |_: &gtk::Button| {
+            if resending.replace(true) {
+                return;
+            }
             let session = session.clone();
             let announcer = announcer.clone();
             let error_label = error_label.clone();
+            let resending = Rc::clone(&resending);
             glib::spawn_future_local(async move {
                 let result = session.resend_authentication_code().await;
-                button.set_sensitive(true);
+                resending.set(false);
                 match result {
                     Ok(()) => announcer.announce(Class::Info, &t!("auth-code-resent")),
                     Err(error) => {
@@ -810,15 +829,19 @@ pub fn build(
         announcer,
         #[strong(rename_to = error_label)]
         email_code_page.error,
-        move |button| {
-            button.set_sensitive(false);
-            let button = button.clone();
+        #[strong]
+        resending,
+        move |_| {
+            if resending.replace(true) {
+                return;
+            }
             let session = session.clone();
             let announcer = announcer.clone();
             let error_label = error_label.clone();
+            let resending = Rc::clone(&resending);
             glib::spawn_future_local(async move {
                 let result = session.resend_authentication_code().await;
-                button.set_sensitive(true);
+                resending.set(false);
                 match result {
                     Ok(()) => announcer.announce(Class::Info, &t!("auth-email-code-resent")),
                     Err(error) => {
@@ -896,8 +919,14 @@ pub fn build(
         recovery_code_entry,
         #[strong(rename_to = error_label)]
         password_page.error,
+        #[strong(rename_to = heading)]
+        recovery_code_page.heading,
         move |button| {
-            button.set_sensitive(false);
+            // A flag, not an insensitive button, for the same reason as the
+            // resend buttons: the pressed button keeps its focus.
+            if recovery_step.get() == 1 {
+                return;
+            }
             let button = button.clone();
             let session = session.clone();
             let announcer = announcer.clone();
@@ -905,26 +934,45 @@ pub fn build(
             let recovery_step = Rc::clone(&recovery_step);
             let entry = recovery_code_entry.clone();
             let error_label = error_label.clone();
+            let heading = heading.clone();
+            // Set before the request, not after it: TDLib reports the new
+            // password state, which carries the address the code went to,
+            // before it answers the request (`AuthManager`,
+            // `on_request_password_recovery_result`). Routed with the step
+            // still 0, that state put focus back on the password field and
+            // never set the heading that names the address.
+            recovery_step.set(1);
             glib::spawn_future_local(async move {
                 let result = session.request_password_recovery().await;
-                button.set_sensitive(true);
                 match result {
                     Ok(()) => {
                         error_label.set_label("");
                         // The answer can come after the user has moved on —
                         // to the phone page to change the number — or TDLib
                         // has; the recovery page is only for the password
-                        // step it was asked from.
+                        // step it was asked from. Where the state was routed
+                        // first, the recovery page is already showing.
                         if !still_on(&session, &stack, "password") {
                             return;
                         }
-                        recovery_step.set(1);
+                        // The state may not have been routed at all (it
+                        // repeats an earlier recovery's), so the heading is
+                        // taken from it here too.
+                        if let AuthState::WaitPassword {
+                            recovery_pattern, ..
+                        } = &*session.auth_state().borrow()
+                        {
+                            heading.set_label(&recovery_heading_text(recovery_pattern));
+                        }
                         stack.set_visible_child_name("recovery-code");
                         if stack.is_mapped() {
                             entry.grab_focus();
                         }
                     }
                     Err(error) => {
+                        // Nothing was sent, so there is no recovery to show
+                        // when the password step is next routed.
+                        recovery_step.set(0);
                         report_error(&error, &error_label, &announcer);
                         if on_screen(&stack, "password") {
                             button.grab_focus();
@@ -1281,15 +1329,7 @@ pub fn build(
                 }
                 forgot_password_button.set_visible(*has_recovery_email_address);
                 if recovery_step.get() == 1 {
-                    let text = if recovery_pattern.is_empty() {
-                        t!("auth-recovery-code-heading")
-                    } else {
-                        t!(
-                            "auth-recovery-code-heading-pattern",
-                            pattern = recovery_pattern.as_str()
-                        )
-                    };
-                    recovery_heading.set_label(&text);
+                    recovery_heading.set_label(&recovery_heading_text(recovery_pattern));
                     stack_for_watch.set_visible_child_name("recovery-code");
                     focus_watch();
                 } else if recovery_step.get() == 2 {
