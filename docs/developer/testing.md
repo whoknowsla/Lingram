@@ -144,7 +144,9 @@ does, without a Telegram account and without network access.
   so a stale binary elsewhere is never checked. It then runs the check under
   `xvfb-run -a dbus-run-session`, once with `LINGRAM_LANGUAGE=en` and once with
   `tr`, each limited to 180 seconds, and says which language failed.
-- **`scripts/check_atspi.py`** starts the binary with `GTK_A11Y=atspi` and
+- **`scripts/check_atspi.py`** waits up to ten seconds for the X server to
+  accept connections (on CI the first fixture once found Xvfb not yet
+  listening), starts the binary with `GTK_A11Y=atspi` and
   `LINGRAM_ATSPI_FIXTURE=1`, finds the fixture window, waits until the tree
   settles, and walks it.
 
