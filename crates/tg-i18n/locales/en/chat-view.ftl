@@ -324,7 +324,6 @@ chat-view-join-unsupported-channel = The channel could not be joined
 chat-view-join-unsupported-group = The group could not be joined
 # The user declined to open a link.
 chat-view-link-not-opened = Not opened
-# $host is the web site the link went to.
 chat-view-recent-actions-unavailable = Recent actions are available only to administrators of groups and channels
 chat-view-recent-actions-failed = Recent actions could not be opened: { $error }
 # "Delete all from Ada" with how many messages that is, approximately.
@@ -347,6 +346,7 @@ chat-view-bot-start-heading = Start { $bot }?
 chat-view-bot-start-body = The link sends the bot a start command with its own parameter, as if you had pressed Start.
 chat-view-bot-start-confirm = Start
 chat-view-bot-started = Bot started
+# $host is the web site the link went to.
 chat-view-link-opened = Opened { $host }
 chat-view-link-open-failed = Could not open the link: { $error }
 

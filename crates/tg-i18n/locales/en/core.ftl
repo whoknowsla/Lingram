@@ -285,7 +285,10 @@ core-proxies-all-removed = { $count ->
     [one] The proxy was removed. Lingram connects directly
    *[other] All { $count } proxies were removed. Lingram connects directly
 }
-core-proxies-partly-removed = { $removed } of { $total } proxies were removed
+core-proxies-partly-removed = { $removed ->
+    [one] { $removed } of { $total } proxies was removed
+   *[other] { $removed } of { $total } proxies were removed
+}
 # { $proxy } is the proxy's address, server and port.
 core-proxy-not-removed = { $proxy } was not removed: { $error }
 # $kind for a proxy protocol this version does not know.

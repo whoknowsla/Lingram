@@ -74,11 +74,12 @@ contacts-delete-confirm = Delete contact
 contacts-deleted = { $name } deleted from contacts
 contacts-delete-failed = The contact could not be deleted: { $error }
 contacts-open-failed = The chat could not be opened: { $error }
-# Sharing a contact's card. $title is the chat it is sent to.
+# Sharing a contact's card. $name is the contact being shared.
 contacts-share-title = Share { $name } with…
 # The share picker's search field, where focus starts: what choosing a chat
 # does.
 contacts-share-search-label = Send { $name } to
+# $name is the contact that was shared; $title is the chat it was sent to.
 contacts-shared = { $name } sent to { $title }
 contacts-shared-unnamed = { $name } sent
 contacts-share-failed = The contact could not be sent: { $error }

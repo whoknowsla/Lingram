@@ -1435,7 +1435,7 @@ mod tests {
         assert!(partly.is_partial());
         assert_eq!(
             partly.sentence(),
-            "1 of 2 proxies were removed. proxy.example:1080 was not removed: \
+            "1 of 2 proxies was removed. proxy.example:1080 was not removed: \
              Unknown proxy identifier"
         );
     }
