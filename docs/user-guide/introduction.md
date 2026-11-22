@@ -28,12 +28,15 @@ accounts can be signed in at once.
 
 ## Current status
 
-This guide describes Lingram version 0.1.0. No release has been published
-yet, and Lingram is under active development: features are still being added
-and behaviour can change between versions. Until a release is published,
-using Lingram means building it from source, which needs Telegram API
-credentials of your own (see
-[Telegram API credentials for a copy you build yourself](installation.md#telegram-api-credentials-for-a-copy-you-build-yourself)).
+This guide describes the newest release of Lingram; Settings, About shows
+which version you are running. Releases are numbered so that the number says
+what to expect: a release that only changes its last part, such as 1.0.1
+after 1.0.0, fixes problems and changes nothing you rely on; one that changes
+the middle part, such as 1.1.0, adds features; and one that changes the first
+part, such as 2.0.0, changes or removes something you may be used to, such as
+a default key. Each release's notes, and the `CHANGELOG.md` file in its
+archive, say what changed. To install a release, or to build Lingram from
+source, see [Installation](installation.md).
 
 What Lingram cannot do yet is listed in [Limitations](limitations.md).
 

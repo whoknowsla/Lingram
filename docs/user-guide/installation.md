@@ -4,9 +4,10 @@ This page lists what your system needs to run Lingram, how a release archive
 is laid out and where to put it, and where a copy you build yourself finds its
 Telegram API credentials.
 
-No release has been published yet, so for now Lingram has to be built from
-source. The release archive is described here so that you know what to expect
-when one is published.
+Released versions are published on the
+[Releases page](https://github.com/whoknowsla/lingram/releases) of the
+project's GitHub repository, each with a note of what changed. Download the
+archive from the newest release, unless you want to build Lingram from source.
 
 ## System requirements
 
@@ -101,6 +102,7 @@ same name holding:
 - `libtdjson.so` and its versioned copies, Telegram's own client library,
   which Lingram uses to talk to Telegram;
 - `README.md`;
+- `CHANGELOG.md`, what changed in each version;
 - `LICENSE`, the GNU General Public License version 3 or later.
 
 A release copy has the project's Telegram API credentials built in, so it

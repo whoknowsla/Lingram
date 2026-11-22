@@ -2220,7 +2220,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "td-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "tg-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "tg-gtk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glib",
  "gstreamer",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "tg-i18n"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "tg-summary"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "tg-core",
  "tg-i18n",

@@ -12,10 +12,12 @@ through Telegram's own client library, [TDLib](https://core.telegram.org/tdlib).
 
 ## Project status
 
-Lingram is in active development. The current version is 0.1.0, and no
-release has been published yet, so for now it is built from source. What it
-does not do yet is listed on the User Guide's
-[Limitations](docs/user-guide/limitations.md) page.
+Lingram has stable releases, numbered with
+[Semantic Versioning](https://semver.org/). Each one is published on the
+project's GitHub Releases page as an archive for x86_64 Linux, and what
+changed in each version is in [CHANGELOG.md](CHANGELOG.md). Development
+continues on `main`. What Lingram does not do yet is listed on the User
+Guide's [Limitations](docs/user-guide/limitations.md) page.
 
 The project's checks run in GitHub Actions on every change to `main`:
 format, Clippy and the test suite; an accessibility check of the running
@@ -181,6 +183,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/check-atspi.sh            # interface changes; needs Xvfb
 python3 scripts/check-docs.py     # documentation changes
+python3 scripts/version.py check  # CHANGELOG.md or version changes
 ```
 
 Automated checks cannot hear what Orca says. An interface change is finished

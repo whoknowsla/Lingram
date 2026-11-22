@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 # The toolchain the workspace is built and tested with on the development
 # machine; CI runs the newest stable. An older one is refused by name instead
