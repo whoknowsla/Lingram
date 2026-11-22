@@ -11,11 +11,11 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::types::{parse_int64, User, UserId};
+use crate::types::{parse_int64, ChatKind, User, UserId};
 use tg_i18n::t;
 
 /// The three notification scopes TDLib exposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotificationScope {
     Private,
     Group,
@@ -44,6 +44,31 @@ impl NotificationScope {
             NotificationScope::Channel => "notificationSettingsScopeChannelChats",
         };
         serde_json::json!({ "@type": name })
+    }
+
+    /// A `NotificationSettingsScope` object; `None` for a constructor this
+    /// client does not know.
+    pub(crate) fn parse(v: &Value) -> Option<NotificationScope> {
+        match v["@type"].as_str()? {
+            "notificationSettingsScopePrivateChats" => Some(NotificationScope::Private),
+            "notificationSettingsScopeGroupChats" => Some(NotificationScope::Group),
+            "notificationSettingsScopeChannelChats" => Some(NotificationScope::Channel),
+            _ => None,
+        }
+    }
+
+    /// The scope whose settings a chat of this kind follows: private and
+    /// secret chats the private one, basic groups and supergroups the group
+    /// one, broadcast channels the channel one (TDLib's
+    /// `get_dialog_notification_setting_scope`).
+    pub fn of(kind: &ChatKind) -> NotificationScope {
+        match kind {
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => NotificationScope::Private,
+            ChatKind::Supergroup { is_channel: true } => NotificationScope::Channel,
+            ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => {
+                NotificationScope::Group
+            }
+        }
     }
 }
 
@@ -1406,6 +1431,44 @@ mod tests {
         assert_eq!(written["sound_id"], serde_json::json!(12345));
         assert_eq!(written["story_sound_id"], serde_json::json!(999));
         assert!(settings.is_muted());
+    }
+
+    /// Each chat kind follows the scope TDLib files it under, and a scope
+    /// read off an update is the one written to it.
+    #[test]
+    fn every_chat_kind_follows_its_tdlib_scope() {
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Private { user_id: 1 }),
+            NotificationScope::Private
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Secret {
+                user_id: 1,
+                secret_chat_id: 2
+            }),
+            NotificationScope::Private
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::BasicGroup),
+            NotificationScope::Group
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Supergroup { is_channel: false }),
+            NotificationScope::Group
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Supergroup { is_channel: true }),
+            NotificationScope::Channel
+        );
+        for scope in NotificationScope::ALL {
+            assert_eq!(NotificationScope::parse(&scope.to_json()), Some(scope));
+        }
+        assert_eq!(
+            NotificationScope::parse(
+                &serde_json::json!({"@type": "notificationSettingsScopeOther"})
+            ),
+            None
+        );
     }
 
     /// Removing every proxy is said as it went: all, none to remove, or how

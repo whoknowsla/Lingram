@@ -59,10 +59,40 @@ pub(crate) fn object_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key).filter(|value| value.is_object())
 }
 
-/// TDLib's `chatNotificationSettings.mute_for`, reduced to the muted flag
-/// every surface here reads.
-pub(crate) fn parse_is_muted(v: &Value) -> bool {
-    v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0
+/// The mute half of a chat's or a forum topic's own
+/// `chatNotificationSettings`.
+///
+/// `mute_for` alone does not say whether the chat is muted: with
+/// `use_default_mute_for` set, TDLib uses the default instead — the scope's
+/// for a chat (`scopeNotificationSettings`), the forum chat's for a topic —
+/// and still reports the chat's own `mute_for`, which is 0 for a chat that
+/// has never been muted by itself. So both halves are kept, and the muted
+/// flag a surface reads is [`MuteSetting::resolve`] against that default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MuteSetting {
+    /// `use_default_mute_for`: the default decides, not `muted`.
+    pub follows_default: bool,
+    /// `mute_for > 0`: the chat's own choice.
+    pub muted: bool,
+}
+
+impl MuteSetting {
+    /// From a `chatNotificationSettings` object.
+    pub(crate) fn parse(settings: &Value) -> MuteSetting {
+        MuteSetting {
+            follows_default: settings["use_default_mute_for"].as_bool().unwrap_or(false),
+            muted: settings["mute_for"].as_i64().unwrap_or(0) > 0,
+        }
+    }
+
+    /// Whether notifications are off, given whether the default is muted.
+    pub fn resolve(self, default_muted: bool) -> bool {
+        if self.follows_default {
+            default_muted
+        } else {
+            self.muted
+        }
+    }
 }
 
 /// TDLib's `messageReactions.reactions`, in the order the server gave them.
@@ -1102,8 +1132,15 @@ pub struct Chat {
     pub last_read_inbox_message_id: MessageId,
     pub last_read_outbox_message_id: MessageId,
     pub is_marked_as_unread: bool,
-    /// `notification_settings.mute_for > 0`.
+    /// Whether the chat's notifications are off: its own choice, or its
+    /// scope's when it follows the scope (`mute_setting`). The store resolves
+    /// it against the scope settings it holds whenever the chat or its scope
+    /// changes; `Chat::parse` alone cannot know the scope and reads a chat
+    /// that follows it as not muted.
     pub is_muted: bool,
+    /// The chat's own mute setting, kept so a change of scope can be applied
+    /// to the chats that follow it.
+    pub mute_setting: MuteSetting,
     /// Live count from `updateChatOnlineMemberCount`; 0 means unknown.
     pub online_member_count: i64,
     /// Seconds after which sent messages delete themselves, 0 for never. In a
@@ -1232,7 +1269,8 @@ impl Chat {
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
             last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
-            is_muted: parse_is_muted(v),
+            is_muted: MuteSetting::parse(&v["notification_settings"]).resolve(false),
+            mute_setting: MuteSetting::parse(&v["notification_settings"]),
             // Not a field of `chat`: only `updateChatOnlineMemberCount`
             // brings it. The store takes a parsed chat from `updateNewChat`
             // alone, which TDLib sends once per chat and before any count,
@@ -5346,14 +5384,23 @@ pub struct ForumTopic {
     /// poll votes would otherwise read as empty and offer no way to clear it.
     pub unread_poll_vote_count: i64,
     pub last_read_inbox_message_id: MessageId,
-    /// `notification_settings.mute_for > 0`, the same reduction the chat row
-    /// makes.
+    /// Whether the topic's notifications are off: its own choice, or the
+    /// forum chat's when it follows the chat ([`MuteSetting`]).
     pub is_muted: bool,
     pub draft: Option<Draft>,
 }
 
 impl ForumTopic {
+    /// A topic read as if its forum chat were not muted; a topic that follows
+    /// the chat needs [`ForumTopic::parse_in`].
     pub fn parse(v: &Value) -> ForumTopic {
+        ForumTopic::parse_in(v, false)
+    }
+
+    /// A topic of a forum chat whose own notifications are off when
+    /// `forum_muted` is set. A topic left on its default follows the chat,
+    /// and TDLib reports only the topic's own `mute_for` either way.
+    pub fn parse_in(v: &Value, forum_muted: bool) -> ForumTopic {
         ForumTopic {
             info: ForumTopicInfo::parse(&v["info"]),
             last_message: object_field(v, "last_message").map(Message::parse),
@@ -5364,7 +5411,7 @@ impl ForumTopic {
             unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
             unread_poll_vote_count: v["unread_poll_vote_count"].as_i64().unwrap_or(0),
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
-            is_muted: parse_is_muted(v),
+            is_muted: MuteSetting::parse(&v["notification_settings"]).resolve(forum_muted),
             draft: object_field(v, "draft_message").map(Draft::parse),
         }
     }
@@ -5479,6 +5526,33 @@ mod forum_parsing_tests {
         assert_eq!(topic.unread_poll_vote_count, 3);
         // `order` is an int64 too, so it takes the same string encoding.
         assert_eq!(topic.order, 900);
+    }
+
+    /// `mute_for` is the chat's or topic's own value even while it follows
+    /// its default, so the default decides.
+    #[test]
+    fn a_mute_setting_on_its_default_follows_the_default() {
+        let settings = |follows: bool, mute_for: i64| {
+            json!({
+                "@type": "chatNotificationSettings",
+                "use_default_mute_for": follows,
+                "mute_for": mute_for,
+            })
+        };
+        assert!(MuteSetting::parse(&settings(true, 0)).resolve(true));
+        assert!(!MuteSetting::parse(&settings(true, 600)).resolve(false));
+        assert!(MuteSetting::parse(&settings(false, 600)).resolve(false));
+        assert!(!MuteSetting::parse(&settings(false, 0)).resolve(true));
+
+        let topic = |follows: bool| {
+            json!({
+                "info": {"chat_id": 1, "forum_topic_id": 2, "name": "News"},
+                "notification_settings": settings(follows, 0),
+            })
+        };
+        assert!(ForumTopic::parse_in(&topic(true), true).is_muted);
+        assert!(!ForumTopic::parse_in(&topic(false), true).is_muted);
+        assert!(!ForumTopic::parse_in(&topic(true), false).is_muted);
     }
 
     #[test]

@@ -40,7 +40,16 @@ impl Session {
             .handle
             .send_raw(forum_topics_request(chat_id, query, offset, limit))
             .await?;
-        parse_forum_topic_page(&raw)
+        parse_forum_topic_page(&raw, self.forum_is_muted(chat_id))
+    }
+
+    /// Whether a forum chat's own notifications are off, which its topics on
+    /// their default follow. TDLib sends no topic update when the chat's
+    /// mute changes, so a topic row learns it when it is next read.
+    fn forum_is_muted(&self, chat_id: ChatId) -> bool {
+        self.store
+            .with_chat(chat_id, |chat| chat.is_muted)
+            .unwrap_or(false)
     }
 
     /// One topic, read back from the server. Used before an editor opens, for
@@ -59,7 +68,7 @@ impl Session {
                 "forum_topic_id": topic_id,
             }))
             .await?;
-        Ok(ForumTopic::parse(&raw))
+        Ok(ForumTopic::parse_in(&raw, self.forum_is_muted(chat_id)))
     }
 
     /// Creates a topic and returns the scope to open.
@@ -322,8 +331,19 @@ fn forum_topics_request(
 /// rather than handed on, where "Load more" would start the list again. (The
 /// message id may be 0: a topic need not have a last message.) The end of
 /// the list is an empty page.
-fn parse_forum_topic_page(raw: &Value) -> TdResult<ForumTopicPage> {
-    let topics: Vec<ForumTopic> = parse_list(&raw["topics"], ForumTopic::parse);
+///
+/// `forum_muted` is whether the forum chat itself is muted, which every
+/// topic left on its default follows.
+fn parse_forum_topic_page(raw: &Value, forum_muted: bool) -> TdResult<ForumTopicPage> {
+    let topics: Vec<ForumTopic> = raw["topics"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|topic| ForumTopic::parse_in(topic, forum_muted))
+                .collect()
+        })
+        .unwrap_or_default();
     let next_offset_date = raw["next_offset_date"].as_i64();
     let next_offset_message_id = raw["next_offset_message_id"].as_i64();
     let next_offset_topic_id = raw["next_offset_forum_topic_id"].as_i64();
@@ -397,14 +417,17 @@ mod tests {
 
     #[test]
     fn a_page_continues_from_tdlibs_cursor() {
-        let page = parse_forum_topic_page(&json!({
-            "@type": "forumTopics",
-            "total_count": 40,
-            "topics": [topic(3), topic(9)],
-            "next_offset_date": 1_700_000_000,
-            "next_offset_message_id": 0,
-            "next_offset_forum_topic_id": 9,
-        }))
+        let page = parse_forum_topic_page(
+            &json!({
+                "@type": "forumTopics",
+                "total_count": 40,
+                "topics": [topic(3), topic(9)],
+                "next_offset_date": 1_700_000_000,
+                "next_offset_message_id": 0,
+                "next_offset_forum_topic_id": 9,
+            }),
+            false,
+        )
         .expect("a page");
         assert_eq!(page.topics.len(), 2);
         assert_eq!(
@@ -420,15 +443,15 @@ mod tests {
     #[test]
     fn topics_without_a_cursor_never_restart_the_list() {
         let missing = json!({"@type": "forumTopics", "total_count": 40, "topics": [topic(3)]});
-        assert!(parse_forum_topic_page(&missing).is_err());
+        assert!(parse_forum_topic_page(&missing, false).is_err());
         let zero = json!({
             "@type": "forumTopics", "total_count": 40, "topics": [topic(3)],
             "next_offset_date": 0, "next_offset_message_id": 0, "next_offset_forum_topic_id": 0,
         });
-        assert!(parse_forum_topic_page(&zero).is_err());
+        assert!(parse_forum_topic_page(&zero, false).is_err());
         // The end of the list is an empty page, cursor or not.
         let end = json!({"@type": "forumTopics", "total_count": 40, "topics": []});
-        assert!(parse_forum_topic_page(&end)
+        assert!(parse_forum_topic_page(&end, false)
             .expect("the end")
             .topics
             .is_empty());

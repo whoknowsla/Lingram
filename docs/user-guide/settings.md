@@ -79,7 +79,10 @@ switches:
 - "pinned messages": whether a pinned message notifies you.
 
 The rows are named with the chat type first, for example "Groups, message
-preview". Individual chats can still be muted from their own menu.
+preview". Individual chats can still be muted from their own menu. A chat
+you have never muted or unmuted by itself follows its type: while
+notifications are off for that type, its row in the chat list says
+"Notifications muted" and its menu offers **Unmute notifications**.
 
 **Sound cues** ("Play a sound when a message is sent or received") is
 Lingram's own setting. When it is on, a short sound plays when a message you

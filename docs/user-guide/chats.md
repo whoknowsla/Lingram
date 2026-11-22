@@ -25,7 +25,8 @@ apply:
 4. the number of new messages, or "Marked unread";
 5. the number of unread mentions of you;
 6. "New reactions";
-7. "Notifications muted";
+7. "Notifications muted", whether the chat was muted by itself or follows a
+   chat type muted in **Settings > Notifications**;
 8. for a secret chat, where its setup has got to, in place of any message
    text; otherwise your draft ("Draft:" and its beginning), or the last
    message with "From you:" or "From" and the sender in a group;

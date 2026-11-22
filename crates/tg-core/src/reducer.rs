@@ -334,9 +334,29 @@ impl Reducer {
             }
             "updateChatNotificationSettings" => {
                 let chat_id = update["chat_id"].as_i64().unwrap_or(0);
-                let muted = crate::types::parse_is_muted(update);
-                if self.writer.with_chat_mut(chat_id, |c| c.is_muted = muted) {
+                let setting = MuteSetting::parse(&update["notification_settings"]);
+                if self.writer.set_mute_setting(chat_id, setting) {
                     self.publish_row_updated(chat_id);
+                }
+            }
+            // A scope's mute is what every chat left on its default follows,
+            // and TDLib says nothing per chat when it changes (or when its
+            // mute runs out): the rows of those chats are told here.
+            "updateScopeNotificationSettings" => {
+                match crate::account::NotificationScope::parse(&update["scope"]) {
+                    Some(scope) => {
+                        let muted = update["notification_settings"]["mute_for"]
+                            .as_i64()
+                            .unwrap_or(0)
+                            > 0;
+                        for chat_id in self.writer.set_scope_muted(scope, muted) {
+                            self.publish_row_updated(chat_id);
+                        }
+                    }
+                    None => tracing::warn!(
+                        update = %ty,
+                        "a notification scope of an unknown kind was dropped"
+                    ),
                 }
             }
             "updateChatIsMarkedAsUnread" => {
