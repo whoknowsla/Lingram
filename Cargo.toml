@@ -60,8 +60,8 @@ icu_properties = { version = "2", default-features = false, features = ["compile
 # CSPRNG the key comes from. Declared here so a second crate that needs one
 # shares this choice instead of unifying into a different one.
 oo7 = { version = "0.6", default-features = false, features = ["native_crypto", "tokio"] }
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 
 [profile.release]
 lto = "thin"
