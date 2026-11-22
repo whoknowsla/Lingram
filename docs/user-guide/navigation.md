@@ -232,6 +232,12 @@ Settings, Appearance. Lingram confirms the change with
 **Split view on: conversations open in their own window** or
 **Split view off: conversations open beside the chat list**.
 
+A conversation that was open when you change the setting stays as it was,
+comments and forum topics included, and focus stays on the switch. Turned
+off, the conversation is beside the chat list again when you return to the
+**Chats** tab. Turned on, its window opens when you next go to the **Chats**
+tab, with focus in its message box.
+
 The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+Tab` and
 `Ctrl+Shift+Tab` work there as well: they bring the main window forward and
 move focus into it.

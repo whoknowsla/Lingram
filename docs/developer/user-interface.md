@@ -121,7 +121,10 @@ can reach until `Escape` closes it and returns to the chat list.
 - The conversation widget is moved between hosts only when the preference
   changes (`tg_core::interaction::relocate_conversation`), never per chat,
   because reparenting a realised subtree makes GTK assign its accessible roles
-  again. A chat that was open is shown again in its new host.
+  again. A chat that was open is shown again in its new host without being
+  opened again, so a comment thread or a forum topic keeps its scope: inline,
+  the page is attached beside the chat list; in split view, the window is
+  presented when the user is next on that account's Chats tab (invariant 191).
 - The conversation window is an `adw::Window`, transient for the main window,
   hidden rather than destroyed on close (`hide_on_close`). It is deliberately
   not an `ApplicationWindow`: one added to the application keeps it running

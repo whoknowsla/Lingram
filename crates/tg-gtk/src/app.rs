@@ -1085,6 +1085,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // shell window never sees a key pressed in another window.
     install_call_keys(shell, &conversation_window);
     let host = Rc::new(Cell::new(ConversationHost::Inline));
+    // A chat that was open when split view moved the conversation into its
+    // own window, waiting to be shown there until the user is next on this
+    // surface's Chats tab (see the preference's listener below).
+    let reveal_pending = Rc::new(Cell::new(false));
 
     let place_conversation: Rc<dyn Fn(ConversationHost)> = Rc::new({
         let page = conversation_page.clone();
@@ -1120,10 +1124,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let chat_view = Rc::clone(&chat_view);
         let host = Rc::clone(&host);
         let split_weak = split_weak.clone();
+        let reveal_pending = Rc::clone(&reveal_pending);
         move |chat_id, topic| {
             let Some(split) = split_weak.upgrade() else {
                 return;
             };
+            reveal_pending.set(false);
             let plan = tg_core::interaction::open_conversation(host.get());
             if plan.attach_inline_page {
                 split.set_content(Some(&conversation_page));
@@ -2182,7 +2188,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let topics_for_return = Rc::downgrade(&topics);
         let topics_page_for_return = topics_page.clone();
         let returning_to_topics = Rc::downgrade(&chat_view);
+        let reveal_pending = Rc::clone(&reveal_pending);
         chat_view.connect_close(move || {
+            reveal_pending.set(false);
             // A conversation opened from a topic list unwinds to that list,
             // not to the chat list: one Escape, one rung.
             let in_topic = returning_to_topics
@@ -2276,12 +2284,74 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // is what puts the conversation in its window at start-up: the widgets
     // are built inline, so `host` starts there and the first run relocates
     // them if the preference says so.
+    //
+    // The open chat is never opened again to show it in its new host. That
+    // would drop its scope (a channel post's comments became the whole
+    // discussion group, a forum topic gave way to the topic list), and it
+    // presented the window and moved focus for every account, the hidden
+    // ones included, while the user was on the Settings tab where the switch
+    // is. The widget keeps its state through the move, so only the host is
+    // re-attached: inline, the page goes back beside the chat list without
+    // taking focus; in split view, the window is shown when the user is next
+    // on this surface's Chats tab (`reveal`).
+    let reveal: Rc<dyn Fn()> = Rc::new({
+        let pending = Rc::clone(&reveal_pending);
+        let outer = outer.downgrade();
+        let tabs = tabs.downgrade();
+        let chat_view = Rc::downgrade(&chat_view);
+        let conversation_window = conversation_window.downgrade();
+        let host = Rc::clone(&host);
+        move || {
+            let (Some(outer), Some(tabs), Some(chat_view), Some(window)) = (
+                outer.upgrade(),
+                tabs.upgrade(),
+                chat_view.upgrade(),
+                conversation_window.upgrade(),
+            ) else {
+                return;
+            };
+            let on_chats_tab = outer.is_mapped()
+                && outer.visible_child_name().as_deref() == Some("main")
+                && tabs.visible_child_name().as_deref() == Some(ShellTab::Chats.id());
+            if !pending.get() || !on_chats_tab {
+                return;
+            }
+            pending.set(false);
+            if !chat_view.is_open() || !host.get().is_separate_window() {
+                return;
+            }
+            window.present();
+            // Where opening the chat would have put focus: the message box,
+            // or the history when the chat has none.
+            match chat_view.composer_widget() {
+                Some(composer) => composer.grab_focus(),
+                None => chat_view.history_focus_widget().grab_focus(),
+            };
+        }
+    });
+    // After the key or switch that brought the user here has done its own
+    // focusing, so the conversation window is where they end up.
+    let reveal_later = {
+        let reveal = Rc::clone(&reveal);
+        move || {
+            let reveal = Rc::clone(&reveal);
+            glib::idle_add_local_once(move || reveal());
+        }
+    };
+    {
+        let reveal_later = reveal_later.clone();
+        tabs.connect_visible_child_name_notify(move |_| reveal_later());
+    }
+    outer.connect_map(move |_| reveal_later());
     let host_listener = {
         let host = Rc::clone(&host);
         let place = Rc::clone(&place_conversation);
-        let open = Rc::clone(&open_conversation);
         let chat_view = Rc::clone(&chat_view);
         let announcer = announcer.clone();
+        let split_weak = split_weak.clone();
+        let conversation_page = conversation_page.clone();
+        let reveal_pending = Rc::clone(&reveal_pending);
+        let reveal = Rc::clone(&reveal);
         // The first run is the initial placement, not a change the user made.
         let announce_change = Cell::new(false);
         prefs.connect_changed_until(move |settings| {
@@ -2294,11 +2364,22 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             ) else {
                 return;
             };
-            let chat_id = chat_view.current_chat_id();
             host.set(relocation.host);
             place(relocation.host);
+            reveal_pending.set(false);
             if relocation.reopen {
-                open(chat_id);
+                match relocation.host {
+                    ConversationHost::Inline => {
+                        if let Some(split) = split_weak.upgrade() {
+                            split.set_content(Some(&conversation_page));
+                            split.set_show_content(true);
+                        }
+                    }
+                    ConversationHost::SeparateWindow => {
+                        reveal_pending.set(true);
+                        reveal();
+                    }
+                }
             }
             if !announce {
                 return;
