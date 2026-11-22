@@ -50,6 +50,10 @@ form_urlencoded = "1"
 # the same compiled data and nothing more: the poll composer compares
 # answers in NFC.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+# The grapheme-cluster break property from the same ICU4X data (it is in the
+# tree for IDNA too): a long message is split between characters, never
+# inside one.
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 # The database key's path: the Secret Service client, with RustCrypto rather
 # than OpenSSL and zbus on Tokio (`keystore.rs` explains why that matters),
 # the encoding TDLib's `bytes` fields take, and the operating system's

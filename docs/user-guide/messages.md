@@ -105,7 +105,9 @@ The message box is named **Message**. Its description lists its keys.
   [Leaving a conversation with Escape](navigation.md#leaving-a-conversation-with-escape)).
 
 A message longer than Telegram allows in one message is sent as several
-messages, split so that formatting is not broken. If only some of the parts
+messages, split so that formatting is not broken and no character is cut
+apart: an accented letter, a vowel sign, a flag or an emoji made of several
+stays whole in one part. If only some of the parts
 could be sent, Lingram says how many were sent and why the rest were not, and
 puts the rest back in the message box.
 
