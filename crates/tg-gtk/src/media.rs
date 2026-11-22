@@ -917,20 +917,29 @@ fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Wind
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let closable = window.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            // A popup owns Escape while it is up: this controller captures at
-            // the window, so without the check the first Escape out of the
-            // speed list would close the whole player instead of the list.
-            if crate::focus::focus_is_inside_popover(&closable) {
-                return glib::Propagation::Proceed;
+    // Weakly: the controller belongs to the window, and a window that holds
+    // itself is never disposed (invariant 167), so its `destroy` handlers,
+    // which stop the players' timers, would never run.
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                // A popup owns Escape while it is up: this controller captures
+                // at the window, so without the check the first Escape out of
+                // the speed list would close the whole player instead of the
+                // list.
+                if crate::focus::focus_is_inside_popover(&window) {
+                    return glib::Propagation::Proceed;
+                }
+                window.close();
+                return glib::Propagation::Stop;
             }
-            closable.close();
-            return glib::Propagation::Stop;
+            glib::Propagation::Proceed
         }
-        glib::Propagation::Proceed
-    });
+    ));
     window.add_controller(keys);
 
     (window, content)
@@ -1580,10 +1589,7 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
     content.append(&elapsed);
     content.append(&external_button(&window, announcer, path));
 
-    {
-        let play = play.clone();
-        player.connect_state(move |state| update_play_button(&play, state, PlayerKind::Video));
-    }
+    player.connect_state(play_button_follower(&play, PlayerKind::Video));
     update_play_button(&play, player.state(), PlayerKind::Video);
     play.connect_clicked(glib::clone!(
         #[strong]
@@ -1981,12 +1987,7 @@ fn present_audio(
     // The button follows the stream rather than predicting it: with
     // GStreamer, playback can fail asynchronously, and a label that lies
     // about the state is worse than no label.
-    {
-        let play = play.clone();
-        player.connect_state(move |state| {
-            update_play_button(&play, state, PlayerKind::Audio);
-        });
-    }
+    player.connect_state(play_button_follower(&play, PlayerKind::Audio));
     update_play_button(&play, player.state(), PlayerKind::Audio);
 
     play.connect_clicked(glib::clone!(
@@ -2252,6 +2253,19 @@ fn update_play_button(button: &gtk::Button, state: PlayerState, kind: PlayerKind
     button.update_property(&[gtk::accessible::Property::Label(&accessible)]);
 }
 
+/// Keeps the play button's name on the player's state. The button is held
+/// weakly: its own clicked handler holds the player, and the player holding
+/// the button back would keep both, and the backend behind them, alive after
+/// the window has gone.
+fn play_button_follower(play: &gtk::Button, kind: PlayerKind) -> impl Fn(PlayerState) + 'static {
+    let play = play.downgrade();
+    move |state| {
+        if let Some(play) = play.upgrade() {
+            update_play_button(&play, state, kind);
+        }
+    }
+}
+
 fn player_play_button(kind: PlayerKind) -> gtk::Button {
     // Decoration all the way down: the button's name is set explicitly.
     let visual = gtk::Box::builder()
@@ -2364,8 +2378,12 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     button.update_property(&[gtk::accessible::Property::Label(&label)]);
     let path = path.to_owned();
     let announcer = announcer.clone();
-    let window = window.clone();
+    // Weakly, for the reason `shell` gives: the button is inside the window.
+    let window = window.downgrade();
     button.connect_clicked(move |_| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
         // A risky file is confirmed in a dialog, and that dialog cannot hang
         // off the player that is closing here: it would be refused or
         // dismissed as Cancel before the user heard the question. The window
@@ -2658,5 +2676,122 @@ mod tests {
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
         let decoded = glib::MainContext::new().block_on(decode_picture_bytes(png));
         assert!(matches!(decoded, DecodedPicture::Refused));
+    }
+
+    type StateListener = Box<dyn Fn(super::PlayerState)>;
+
+    /// Iterates the main loop until `weak` has let go, or two seconds pass.
+    fn let_go<T: glib::object::ObjectType>(weak: &glib::WeakRef<T>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            while glib::MainContext::default().iteration(false) {}
+            if weak.upgrade().is_none() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A media window that holds itself never reaches dispose, so its
+    /// `destroy` handlers, which stop the players' timers, never run and
+    /// everything it shows stays in memory (invariant 167). Closing it must
+    /// let it go: the shell's Escape handler and the external-player button
+    /// inside it may not hold it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_closed_media_window_is_disposed() {
+        use gtk::prelude::*;
+        crate::process_globals::with_gtk(|| {
+            let parent = gtk::Window::new();
+            let announcer = crate::announcer::Announcer::new(&parent);
+            let (window, content) = super::shell(&parent, &announcer, "Player");
+            content.append(&super::external_button(
+                &window,
+                &announcer,
+                "/nonexistent/lingram-test.ogg",
+            ));
+
+            // The players' shape: the play button's handler holds the player,
+            // and the player holds what follows its state.
+            let play = super::player_play_button(super::PlayerKind::Audio);
+            content.append(&play);
+            let listeners: std::rc::Rc<std::cell::RefCell<Vec<StateListener>>> =
+                std::rc::Rc::default();
+            listeners
+                .borrow_mut()
+                .push(Box::new(super::play_button_follower(
+                    &play,
+                    super::PlayerKind::Audio,
+                )));
+            play.connect_clicked({
+                let listeners = std::rc::Rc::clone(&listeners);
+                move |_| {
+                    for listener in listeners.borrow().iter() {
+                        listener(super::PlayerState::Playing);
+                    }
+                }
+            });
+
+            let destroyed = std::rc::Rc::new(std::cell::Cell::new(false));
+            window.connect_destroy({
+                let destroyed = std::rc::Rc::clone(&destroyed);
+                move |_| destroyed.set(true)
+            });
+            window.present();
+            let weak = window.downgrade();
+            let play_weak = play.downgrade();
+            drop((content, play));
+            window.close();
+            drop(window);
+            assert!(let_go(&weak), "the closed window still holds itself");
+            assert!(destroyed.get(), "its destroy handlers never ran");
+            assert!(let_go(&play_weak), "the play button outlived its window");
+            assert_eq!(
+                std::rc::Rc::strong_count(&listeners),
+                1,
+                "the player is still held"
+            );
+            parent.destroy();
+        });
+    }
+
+    /// The photo window end to end: opened from a file, closed, gone, and
+    /// its decoded picture with it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_closed_photo_window_is_disposed() {
+        use gtk::prelude::*;
+        crate::process_globals::with_gtk(|| {
+            let scratch = tg_core::private_files::Scratch::new("photo-window");
+            let path = scratch.join("photo.png");
+            let pixels = glib::Bytes::from_owned(vec![200u8; 2 * 2 * 4]);
+            let texture =
+                gtk::gdk::MemoryTexture::new(2, 2, gtk::gdk::MemoryFormat::R8g8b8a8, &pixels, 8);
+            texture
+                .save_to_png(&path)
+                .expect("a test picture is written");
+            let path = path.to_string_lossy().into_owned();
+
+            let parent = gtk::Window::new();
+            let announcer = crate::announcer::Announcer::new(&parent);
+            glib::MainContext::default().block_on(super::present_photo(
+                &parent,
+                &announcer,
+                "Holiday photo",
+                &path,
+                "",
+            ));
+            let window = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| window.title().as_deref() == Some("Holiday photo"))
+                .expect("the photo window opened");
+            let weak = window.downgrade();
+            window.close();
+            drop(window);
+            assert!(let_go(&weak), "the closed photo window still holds itself");
+            parent.destroy();
+        });
     }
 }
