@@ -457,11 +457,48 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// Whether the user's account was deleted. TDLib has no write access to
+    /// a deleted user (`have_input_peer_user`), whatever the chat's
+    /// permissions say.
+    fn is_deleted(&self, user_id: UserId) -> bool {
+        self.with_user(user_id, |user| user.kind == crate::types::UserKind::Deleted)
+            .unwrap_or(false)
+    }
+
+    /// What decides whether TDLib takes an auto-delete timer in this chat,
+    /// if it is a one-to-one chat (`permissions::can_change_auto_delete`).
+    pub fn one_to_one(&self, chat: &Chat) -> crate::permissions::OneToOne {
+        let peer = chat.kind.peer_user_id();
+        crate::permissions::OneToOne {
+            is_saved_messages: chat.is_saved_messages(self.my_id()),
+            is_service_notifications: chat.is_service_notifications(),
+            peer_deleted: peer.is_some_and(|user_id| self.is_deleted(user_id)),
+            secret_not_ready: chat.kind.secret_chat_id().is_some_and(|id| {
+                !crate::secret::can_send_in_secret_chat(
+                    self.secret_chat(id).map(|secret| secret.state),
+                )
+            }),
+        }
+    }
+
     /// What the user may send in a chat. Unknown chat → nothing is offered,
     /// because there is no conversation to write into.
     pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
         match self.with_chat(chat_id, RightsFacts::of) {
             Some(chat) => {
+                // A deleted account takes nothing, and nothing the user could
+                // do changes that, so it answers before the block below.
+                if chat
+                    .kind
+                    .peer_user_id()
+                    .is_some_and(|user_id| self.is_deleted(user_id))
+                {
+                    return crate::permissions::SendRights {
+                        text: false,
+                        voice: false,
+                        restriction: Some(crate::permissions::SendRestriction::DeletedAccount),
+                    };
+                }
                 // A blocked peer answers before anything else a private chat
                 // could say: Telegram takes the message box away and offers
                 // the unblock in its place, and that remedy is the same
@@ -1046,6 +1083,34 @@ mod tests {
         assert_eq!(signals.first().unwrap().sequence, 45);
         assert_eq!(signals.last().unwrap().sequence, 300);
         assert_eq!(store.call_signals_after(7, 298).len(), 2);
+    }
+
+    /// TDLib gives a deleted account's chat all-allowed permissions but has
+    /// no write access to it, so every send there is refused.
+    #[test]
+    fn a_deleted_account_gets_no_message_box() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        writer.upsert_user(User::parse(&serde_json::json!({
+            "id": 3,
+            "first_name": "",
+            "type": {"@type": "userTypeDeleted"},
+        })));
+        writer.upsert_chat(Chat::parse(&serde_json::json!({
+            "id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "title": "Deleted Account",
+            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+        })));
+        let rights = store.send_rights(7);
+        assert!(!rights.text);
+        assert!(!rights.voice);
+        assert_eq!(
+            rights.restriction,
+            Some(crate::permissions::SendRestriction::DeletedAccount)
+        );
     }
 
     #[test]

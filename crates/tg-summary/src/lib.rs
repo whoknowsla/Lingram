@@ -1438,6 +1438,7 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> String {
         SendRestriction::TopicClosed => t!("content-restricted-topic-closed"),
         SendRestriction::Blocked { bot: false } => t!("content-restricted-blocked-person"),
         SendRestriction::Blocked { bot: true } => t!("content-restricted-blocked-bot"),
+        SendRestriction::DeletedAccount => t!("content-restricted-deleted-account"),
     }
 }
 

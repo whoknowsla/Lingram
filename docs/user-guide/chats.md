@@ -206,6 +206,8 @@ A secret chat can make messages disappear from both devices a set time after
 they are sent.
 
 1. In the secret chat's information window, press **Self-destruct timer…**.
+   It is there only once the other device has accepted the chat, and not
+   after the chat was cancelled.
 2. Choose a time in the **Timer** drop-down: **Off**, each second from 1 to 15
    seconds, 30 seconds, 1 minute, 1 hour, 1 day or 1 week.
 3. Press **Set timer**. Messages sent from then on use the timer; messages
@@ -213,7 +215,8 @@ they are sent.
 
 Other chats have **Auto-delete messages…** instead, which deletes messages for
 everyone after **Off**, 1 day or 1 week. It is offered in chats with a person
-(not in Saved Messages), and in groups and channels to those allowed to
+(not in Saved Messages, Telegram's service notifications or the chat of a
+deleted account), and in groups and channels to those allowed to
 change the chat's information. If another app set a time that is not on the
 list, that time is shown as well, so the drop-down never claims **Off** while
 a timer is running.
@@ -357,6 +360,10 @@ place a sentence says why, and Lingram says it when you open the chat:
 - **This topic is closed**
 - **You blocked this person. Unblock them to send messages**, or
   **You blocked this bot. Unblock it to write here**
+- **This account was deleted, so messages cannot be sent to it**
+
+A basic group you created and then left reads **Join this chat to send
+messages**, as for anyone who left it.
 
 You can still read the history, and the **Attach** and
 **Record voice message** buttons are absent too. Without a message box,

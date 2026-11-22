@@ -251,6 +251,7 @@ content-restricted-secret-closed = Bu gizli sohbet iptal edildi
 content-restricted-topic-closed = Bu konu kapatıldı
 content-restricted-blocked-person = Bu kişiyi engellediniz. Mesaj göndermek için engeli kaldırın
 content-restricted-blocked-bot = Bu botu engellediniz. Buraya yazmak için engeli kaldırın
+content-restricted-deleted-account = Bu hesap silindi, bu yüzden ona mesaj gönderilemez
 
 ## Engelleme
 

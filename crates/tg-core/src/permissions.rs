@@ -36,6 +36,10 @@ pub enum SendRestriction {
     /// conversation be reopened at once, so the surface offers the unblock in
     /// place of the message box rather than only explaining itself.
     Blocked { bot: bool },
+    /// The other person deleted their account. TDLib still reports the
+    /// chat's permissions as all allowed, but has no write access to a
+    /// deleted user and refuses every send.
+    DeletedAccount,
 }
 
 /// What the open chat allows this user to send.
@@ -97,6 +101,12 @@ pub fn send_rights(
         ChatMemberStatus::Administrator { rights, .. } if is_channel => {
             (rights.can_post_messages, rights.can_post_messages)
         }
+        // A basic group's creator who left is still reported as its creator,
+        // not a member; TDLib refuses them write access to a basic group
+        // they left (`have_input_peer_chat`), as it does anyone who left.
+        ChatMemberStatus::Creator {
+            is_member: false, ..
+        } if matches!(kind, ChatKind::BasicGroup) => (false, false),
         ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => (true, true),
         // Restricted and then gone: not in the chat at all, exactly like
         // `Left` (the discussion exception is `discussion_member_status`'s).
@@ -120,6 +130,9 @@ pub fn send_rights(
         Some(match status {
             ChatMemberStatus::Left
             | ChatMemberStatus::Banned { .. }
+            | ChatMemberStatus::Creator {
+                is_member: false, ..
+            }
             | ChatMemberStatus::Restricted {
                 is_member: false, ..
             } => SendRestriction::NotMember,
@@ -306,12 +319,30 @@ pub fn delete_offers_revoke(
     can_be_deleted_for_all_users && *user_id != 0 && *user_id != my_id
 }
 
+/// The facts about a one-to-one chat that decide whether TDLib takes an
+/// auto-delete timer there at all; groups and channels ignore them.
+/// `Store::one_to_one` reads them for a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OneToOne {
+    /// The account's own Saved Messages.
+    pub is_saved_messages: bool,
+    /// Telegram's service-notifications chat, whose timer TDLib keeps fixed.
+    pub is_service_notifications: bool,
+    /// The other person deleted their account: TDLib has no write access to
+    /// them.
+    pub peer_deleted: bool,
+    /// A secret chat that is not `Ready` — still pending, or closed — which
+    /// TDLib has no write access to either.
+    pub secret_not_ready: bool,
+}
+
 /// Whether this chat's auto-delete timer can be changed from here.
 ///
-/// Anyone may set it in a one-to-one chat that is not their own Saved
-/// Messages, and in a group or channel only someone who may change its info.
-/// TDLib would refuse the rest, and a control that is always refused is worse
-/// than no control for a user who cannot see it grey out.
+/// Anyone may set it in a one-to-one chat TDLib can write to that is not
+/// their own Saved Messages or the service-notifications chat ([`OneToOne`]),
+/// and in a group or channel only someone who may change its info. TDLib
+/// would refuse the rest, and a control that is always refused is worse than
+/// no control for a user who cannot see it grey out.
 ///
 /// "May change its info" is TDLib's own answer
 /// (`set_dialog_message_ttl` asks `can_change_info_and_settings` of the
@@ -325,16 +356,26 @@ pub fn can_change_auto_delete(
     kind: &ChatKind,
     permissions: ChatPermissions,
     status: Option<ChatMemberStatus>,
-    is_saved_messages: bool,
+    one_to_one: OneToOne,
 ) -> bool {
     let in_group = !kind.is_channel();
     match kind {
-        ChatKind::Private { .. } | ChatKind::Secret { .. } => !is_saved_messages,
+        ChatKind::Private { .. } | ChatKind::Secret { .. } => {
+            !(one_to_one.is_saved_messages
+                || one_to_one.is_service_notifications
+                || one_to_one.peer_deleted
+                || one_to_one.secret_not_ready)
+        }
         // Not merely someone with a badge: an administrator without
         // `can_change_info` is refused by the server, and this project's own
         // rule is that a control which is always refused must not exist.
         ChatKind::BasicGroup | ChatKind::Supergroup { .. } => {
             match status.unwrap_or(ChatMemberStatus::Member) {
+                // Gone from a basic group, and so without write access to it,
+                // as `send_rights` says.
+                ChatMemberStatus::Creator {
+                    is_member: false, ..
+                } if matches!(kind, ChatKind::BasicGroup) => false,
                 ChatMemberStatus::Creator { .. } => true,
                 ChatMemberStatus::Administrator { rights, .. } => {
                     rights.can_change_info || (in_group && permissions.can_change_info)
@@ -404,35 +445,72 @@ mod tests {
             &private(),
             ChatPermissions::NONE,
             None,
-            false
+            OneToOne::default()
         ));
         // Saved Messages: there is no one else for a timer to apply to.
-        assert!(!can_change_auto_delete(
-            &private(),
-            ChatPermissions::NONE,
-            None,
-            true
-        ));
-        assert!(can_change_auto_delete(
-            &ChatKind::Secret {
-                user_id: 7,
-                secret_chat_id: 1
+        // TDLib refuses the service chat, a deleted account and a secret
+        // chat that is not ready as well.
+        for refused in [
+            OneToOne {
+                is_saved_messages: true,
+                ..OneToOne::default()
             },
+            OneToOne {
+                is_service_notifications: true,
+                ..OneToOne::default()
+            },
+            OneToOne {
+                peer_deleted: true,
+                ..OneToOne::default()
+            },
+        ] {
+            assert!(!can_change_auto_delete(
+                &private(),
+                ChatPermissions::NONE,
+                None,
+                refused
+            ));
+        }
+        let secret = ChatKind::Secret {
+            user_id: 7,
+            secret_chat_id: 1,
+        };
+        assert!(can_change_auto_delete(
+            &secret,
             ChatPermissions::NONE,
             None,
-            false
+            OneToOne::default()
+        ));
+        assert!(!can_change_auto_delete(
+            &secret,
+            ChatPermissions::NONE,
+            None,
+            OneToOne {
+                secret_not_ready: true,
+                ..OneToOne::default()
+            }
+        ));
+        // A basic group's creator who left has no write access to it.
+        assert!(!can_change_auto_delete(
+            &ChatKind::BasicGroup,
+            ChatPermissions::ALL,
+            Some(ChatMemberStatus::Creator {
+                is_anonymous: false,
+                is_member: false
+            }),
+            OneToOne::default()
         ));
         assert!(!can_change_auto_delete(
             &GROUP,
             ChatPermissions::NONE,
             Some(ChatMemberStatus::Member),
-            false
+            OneToOne::default()
         ));
         assert!(can_change_auto_delete(
             &GROUP,
             ChatPermissions::NONE,
             Some(ChatMemberStatus::OWNER),
-            false
+            OneToOne::default()
         ));
         // An administrator badge is not the gate; `can_change_info` is. The
         // server refuses the rest, and a control that is always refused is
@@ -443,7 +521,7 @@ mod tests {
             Some(ChatMemberStatus::administrator(
                 ChatAdministratorRights::default()
             )),
-            false
+            OneToOne::default()
         ));
         assert!(can_change_auto_delete(
             &CHANNEL,
@@ -452,13 +530,13 @@ mod tests {
                 can_change_info: true,
                 ..ChatAdministratorRights::default()
             })),
-            false
+            OneToOne::default()
         ));
         assert!(!can_change_auto_delete(
             &ChatKind::BasicGroup,
             ChatPermissions::NONE,
             None,
-            false
+            OneToOne::default()
         ));
     }
 
@@ -472,13 +550,13 @@ mod tests {
             &GROUP,
             open,
             Some(ChatMemberStatus::Member),
-            false
+            OneToOne::default()
         ));
         assert!(can_change_auto_delete(
             &ChatKind::BasicGroup,
             open,
             None,
-            false
+            OneToOne::default()
         ));
         assert!(can_change_auto_delete(
             &GROUP,
@@ -486,13 +564,13 @@ mod tests {
             Some(ChatMemberStatus::administrator(
                 ChatAdministratorRights::default()
             )),
-            false
+            OneToOne::default()
         ));
         assert!(!can_change_auto_delete(
             &CHANNEL,
             open,
             Some(ChatMemberStatus::Member),
-            false
+            OneToOne::default()
         ));
         let restricted = |own: ChatPermissions| ChatMemberStatus::Restricted {
             is_member: true,
@@ -503,20 +581,49 @@ mod tests {
             &GROUP,
             open,
             Some(restricted(open)),
-            false
+            OneToOne::default()
         ));
         assert!(!can_change_auto_delete(
             &GROUP,
             open,
             Some(restricted(ChatPermissions::NONE)),
-            false
+            OneToOne::default()
         ));
         assert!(!can_change_auto_delete(
             &GROUP,
             open,
             Some(ChatMemberStatus::Left),
-            false
+            OneToOne::default()
         ));
+    }
+
+    /// TDLib reports a basic group's creator who left as a creator who is
+    /// not a member, and refuses every write from them.
+    #[test]
+    fn a_creator_who_left_a_basic_group_cannot_write_there() {
+        let gone = ChatMemberStatus::Creator {
+            is_anonymous: false,
+            is_member: false,
+        };
+        let rights = send_rights(&ChatKind::BasicGroup, ChatPermissions::ALL, Some(gone));
+        assert!(!rights.text && !rights.voice);
+        assert_eq!(rights.restriction, Some(SendRestriction::NotMember));
+        assert!(!attach_rights(
+            &ChatKind::BasicGroup,
+            ChatPermissions::ALL,
+            Some(gone),
+            PrivatePeer::default()
+        )
+        .any());
+        // A creator who is still there writes as before.
+        assert!(
+            send_rights(
+                &ChatKind::BasicGroup,
+                ChatPermissions::NONE,
+                Some(ChatMemberStatus::OWNER)
+            )
+            .text
+        );
     }
 
     /// Restricted and then gone is not a member: no composer, and a
