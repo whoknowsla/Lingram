@@ -482,6 +482,17 @@ fn load(controller: &Rc<Controller>) {
                     Class::Urgent,
                     &t!("members-load-failed-detail", error = error.to_string()),
                 );
+                // "Load more" stays where it was and asks again. A first
+                // page, or the reload after an editor, has no such row, and
+                // the tab loads only once: without one the list could not be
+                // asked again short of reopening the window, so it offers one.
+                if controller.more_row.borrow().is_none() {
+                    let again = t!("common-try-again");
+                    let row =
+                        crate::widgets::append_labelled_row(&controller.list, &again, &again, true);
+                    *controller.more_row.borrow_mut() = Some(row);
+                    controller.rows.borrow_mut().push(Row::More);
+                }
                 return;
             }
         };
@@ -577,7 +588,14 @@ fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
     } else {
         format!("{narration}, {}", t!("members-row-copy-hint"))
     };
-    crate::widgets::append_labelled_row(&controller.list, &narration, &spoken, true);
+    // Enter copies the username, and does nothing for a member without one:
+    // that row is a fact whose actions are in its menu (invariant 94).
+    crate::widgets::append_labelled_row(
+        &controller.list,
+        &narration,
+        &spoken,
+        !member.username.is_empty(),
+    );
     controller
         .rows
         .borrow_mut()

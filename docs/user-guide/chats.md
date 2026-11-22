@@ -316,10 +316,13 @@ The **Show** drop-down chooses which people are listed: **Members** (or
   their role, such as creator, administrator, bot or restricted, and any
   title they have. A bot that can read every message in the group is said
   as "bot that reads every message".
-- `Enter` copies the person's username.
+- `Enter` copies the person's username. A row of someone without a username
+  does nothing on `Enter`.
 - The `Menu` key or `Shift+F10` opens what you can do about them; see
-  [Moderating members](#moderating-members).
-- A final **Load more** row fetches the next part of a long list.
+  [Moderating members](#moderating-members). `Escape` closes that menu, or an
+  open **Show** drop-down, and leaves the window open.
+- A final **Load more** row fetches the next part of a long list. When the
+  list could not be loaded, a **Try again** row asks again.
 
 **Add members…** (**Add subscribers…** in a channel) opens a list of people to
 add, where `Space` ticks each person and **Done** adds them. Lingram says how
