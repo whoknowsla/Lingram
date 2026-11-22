@@ -86,7 +86,7 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
         "pageBlockThinking" => push(out, "aside", &rich("text")),
         "pageBlockDivider" => out.push_str("<hr>"),
         "pageBlockMathematicalExpression" => {
-            let expression = escape(block["expression"].as_str().unwrap_or(""));
+            let expression = clean(block["expression"].as_str().unwrap_or(""));
             out.push_str(&format!("<p><code>{expression}</code></p>"));
         }
         "pageBlockAnchor" => {
@@ -156,20 +156,20 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
             depth,
         ),
         "pageBlockAudio" => {
-            let title = block["audio"]["title"].as_str().unwrap_or("");
-            let performer = block["audio"]["performer"].as_str().unwrap_or("");
-            let name = [performer, title]
+            // Cleaned before the emptiness test: a name made only of
+            // invisible characters is no name.
+            let name = [&block["audio"]["performer"], &block["audio"]["title"]]
                 .iter()
-                .filter(|part| !part.is_empty())
-                .copied()
+                .map(|part| crate::text::sanitize_spoken(part.as_str().unwrap_or("")))
+                .filter(|part| !part.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            figure(
-                out,
-                &escape(&t!("instant-view-audio", title = name.as_str())),
-                &block["caption"],
-                depth,
-            );
+            let label = if name.is_empty() {
+                t!("instant-view-audio-untitled")
+            } else {
+                t!("instant-view-audio", title = name.as_str())
+            };
+            figure(out, &escape(&label), &block["caption"], depth);
         }
         "pageBlockVoiceNote" => {
             let seconds = block["voice_note"]["duration"].as_i64().unwrap_or(0);
@@ -195,7 +195,7 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
         }
         "pageBlockEmbeddedPost" => {
             out.push_str("<figure><blockquote>");
-            let author = escape(block["author"].as_str().unwrap_or(""));
+            let author = clean(block["author"].as_str().unwrap_or(""));
             if !author.is_empty() {
                 out.push_str(&format!("<p><strong>{author}</strong></p>"));
             }
@@ -211,7 +211,7 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
             out.push_str("</figure>");
         }
         "pageBlockChatLink" => {
-            let title = escape(block["title"].as_str().unwrap_or(""));
+            let title = clean(block["title"].as_str().unwrap_or(""));
             let username = block["username"].as_str().unwrap_or("");
             if username
                 .chars()
@@ -253,8 +253,8 @@ fn render_block(block: &Value, out: &mut String, depth: usize) {
             );
             out.push_str("<ul>");
             for article in block["articles"].as_array().into_iter().flatten() {
-                let title = escape(article["title"].as_str().unwrap_or(""));
-                let description = escape(article["description"].as_str().unwrap_or(""));
+                let title = clean(article["title"].as_str().unwrap_or(""));
+                let description = clean(article["description"].as_str().unwrap_or(""));
                 let item = match safe_href(article["url"].as_str().unwrap_or("")) {
                     Some(href) if !title.is_empty() => format!("<a href=\"{href}\">{title}</a>"),
                     _ => title,
@@ -415,9 +415,7 @@ fn rich_text(text: &Value, depth: usize) -> String {
         }
     };
     match text["@type"].as_str().unwrap_or("") {
-        "richTextPlain" => escape(&crate::text::sanitize_spoken(
-            text["text"].as_str().unwrap_or(""),
-        )),
+        "richTextPlain" => clean(text["text"].as_str().unwrap_or("")),
         "richTextBold" => wrap("strong"),
         "richTextItalic" => wrap("em"),
         "richTextUnderline" => wrap("u"),
@@ -467,11 +465,13 @@ fn rich_text(text: &Value, depth: usize) -> String {
         "richTextAnchor" => anchor_id(text["name"].as_str().unwrap_or(""))
             .map(|id| format!("<a id=\"{id}\"></a>"))
             .unwrap_or_default(),
-        "richTextCustomEmoji" => escape(text["alternative_text"].as_str().unwrap_or("")),
+        "richTextCustomEmoji" => escape(&crate::text::sanitize_emoji(
+            text["alternative_text"].as_str().unwrap_or(""),
+        )),
         "richTextMathematicalExpression" => {
             format!(
                 "<code>{}</code>",
-                escape(text["expression"].as_str().unwrap_or(""))
+                clean(text["expression"].as_str().unwrap_or(""))
             )
         }
         "richTexts" => text["texts"]
@@ -497,7 +497,9 @@ fn plain_text(text: &Value, depth: usize) -> String {
             .flatten()
             .map(|part| plain_text(part, depth + 1))
             .collect(),
-        "richTextCustomEmoji" => text["alternative_text"].as_str().unwrap_or("").to_owned(),
+        "richTextCustomEmoji" => {
+            crate::text::sanitize_emoji(text["alternative_text"].as_str().unwrap_or(""))
+        }
         _ => plain_text(&text["text"], depth + 1),
     }
 }
@@ -527,6 +529,14 @@ fn anchor_id(name: &str) -> Option<String> {
 fn duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Text the article's author wrote, filtered as every remote string that
+/// may be spoken is ([`crate::text::sanitize_spoken`]) and then escaped.
+/// Link names, headings and figure labels are read in browse mode as much
+/// as the paragraphs are.
+fn clean(text: &str) -> String {
+    escape(&crate::text::sanitize_spoken(text))
 }
 
 /// Escapes text for an HTML element or a quoted attribute.
@@ -620,6 +630,58 @@ mod tests {
         assert!(!html.contains("<img"));
         assert!(!html.contains("steal()"));
         assert!(html.contains("<a href=\"https://video.example/v\">"));
+    }
+
+    /// Every string the article's author wrote is filtered as its paragraphs
+    /// are, whether it becomes a link name, a heading or a figure label.
+    #[test]
+    fn remote_names_and_labels_are_cleaned_like_the_paragraphs() {
+        let caption = json!({"text": plain(""), "credit": plain("")});
+        let view = json!({"blocks": [
+            {"@type": "pageBlockTitle", "title": {"@type": "richTexts", "texts": [
+                plain("News "),
+                {"@type": "richTextCustomEmoji", "custom_emoji_id": "1", "alternative_text": "\u{202E}😀"},
+            ]}},
+            {"@type": "pageBlockChatLink", "title": "Cha\u{202E}nnel", "username": "chan"},
+            {"@type": "pageBlockAudio", "audio": {"title": "So\u{2066}ng", "performer": "Ba\u{200B}nd"}, "caption": caption},
+            {"@type": "pageBlockEmbeddedPost", "url": "", "author": "Au\u{2067}thor", "date": 0, "blocks": [], "caption": caption},
+            {"@type": "pageBlockRelatedArticles", "header": plain(""), "articles": [
+                {"url": "https://example.com/r", "title": "Rel\u{200F}ated", "description": "Desc\u{202D}ription", "author": "", "publish_date": 0},
+            ]},
+            {"@type": "pageBlockParagraph", "text": {"@type": "richTextMathematicalExpression", "expression": "x\u{202E}+1"}},
+        ]});
+        let article = render(&view, "x", "");
+        for hidden in [
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{200B}', '\u{200F}', '\u{202D}',
+        ] {
+            assert!(
+                !article.html.contains(hidden),
+                "{hidden:?} in {}",
+                article.html
+            );
+            assert!(!article.title.contains(hidden), "{hidden:?} in the title");
+        }
+        assert_eq!(article.title, "News 😀");
+        assert!(article
+            .html
+            .contains("<a href=\"https://t.me/chan\">Channel</a>"));
+        assert!(article.html.contains("<p>Audio, Band, Song</p>"));
+        assert!(article.html.contains("<strong>Author</strong>"));
+        assert!(article
+            .html
+            .contains("<a href=\"https://example.com/r\">Related</a>. Description"));
+    }
+
+    /// An audio block with neither a performer nor a title is "Audio", not
+    /// "Audio, " with a comma leading nowhere.
+    #[test]
+    fn an_untitled_audio_block_is_named_without_a_dangling_comma() {
+        let caption = json!({"text": plain(""), "credit": plain("")});
+        let view = json!({"blocks": [
+            {"@type": "pageBlockAudio", "audio": {"title": "", "performer": "\u{200B}"}, "caption": caption},
+        ]});
+        let html = render(&view, "x", "").html;
+        assert!(html.contains("<p>Audio</p>"), "{html}");
     }
 
     #[test]

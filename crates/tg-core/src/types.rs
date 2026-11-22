@@ -2712,8 +2712,10 @@ impl MessageContent {
                 file: FileRef::parse(&v["document"]["document"]),
                 file_name: spoken(&v["document"]["file_name"]),
             },
+            // Written by whoever made the sticker: an emoji label, filtered
+            // as one.
             "messageSticker" => MessageContent::Sticker {
-                emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
+                emoji: crate::text::sanitize_emoji(v["sticker"]["emoji"].as_str().unwrap_or("")),
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageContact" => MessageContent::Contact(SharedContact::parse(&v["contact"])),
@@ -4218,6 +4220,32 @@ mod tests {
         assert_eq!(
             MessageContent::parse(&unsupported),
             MessageContent::Unsupported
+        );
+    }
+
+    /// A sticker's emoji is written by whoever made the sticker (in a secret
+    /// chat, by the peer's client), so it is filtered as an emoji label:
+    /// hidden characters go, the joiner that makes a family one emoji stays.
+    #[test]
+    fn a_stickers_emoji_is_cleaned_and_keeps_its_joiners() {
+        let sticker = |emoji: &str| {
+            MessageContent::parse(&serde_json::json!({
+                "@type": "messageSticker",
+                "sticker": {"emoji": emoji},
+                "is_premium": false
+            }))
+        };
+        assert_eq!(
+            sticker("\u{202E}😀\u{200B}"),
+            MessageContent::Sticker {
+                emoji: "😀".into()
+            }
+        );
+        assert_eq!(
+            sticker("👩\u{200D}👧"),
+            MessageContent::Sticker {
+                emoji: "👩\u{200D}👧".into()
+            }
         );
     }
 

@@ -359,6 +359,7 @@ instant-view-photo = Fotoğraf
 instant-view-video = Video, { $duration }
 instant-view-animation = GIF
 instant-view-audio = Ses, { $title }
+instant-view-audio-untitled = Ses
 instant-view-voice = Sesli mesaj, { $duration }
 instant-view-embedded = Gömülü içerik, tarayıcınızda açılır
 instant-view-embedded-unavailable = Gösterilemeyen gömülü içerik

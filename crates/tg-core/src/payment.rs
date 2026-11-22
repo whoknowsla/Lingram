@@ -260,8 +260,8 @@ impl PaymentForm {
             return Err(PaymentError::InvalidForm);
         }
         let product = ProductInfo {
-            title: text(&v["product_info"], "title"),
-            description: text(&v["product_info"]["description"], "text"),
+            title: spoken_text(&v["product_info"], "title"),
+            description: spoken_text(&v["product_info"]["description"], "text"),
         };
         let form_type = &v["type"];
         let kind = match form_type["@type"].as_str().unwrap_or("") {
@@ -359,7 +359,7 @@ impl ShippingOption {
     fn parse(v: &Value) -> Self {
         ShippingOption {
             id: text(v, "id"),
-            title: text(v, "title"),
+            title: spoken_text(v, "title"),
             price_parts: price_parts(&v["price_parts"]),
         }
     }
@@ -1017,7 +1017,7 @@ fn price_parts(v: &Value) -> Vec<PricePart> {
             parts
                 .iter()
                 .map(|part| PricePart {
-                    label: text(part, "label"),
+                    label: spoken_text(part, "label"),
                     amount: part["amount"].as_i64().unwrap_or(0),
                 })
                 .collect()
@@ -1027,6 +1027,15 @@ fn price_parts(v: &Value) -> Vec<PricePart> {
 
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_owned()
+}
+
+/// A string the seller wrote that the checkout shows and speaks: the
+/// product, a price part's label, a shipping option's title. Filtered with
+/// [`crate::text::sanitize_spoken`], so it cannot reorder the amount beside
+/// it in the dialog that confirms the charge. Identifiers, addresses and
+/// URLs keep [`text`]: they go back to a server as they came.
+fn spoken_text(v: &Value, key: &str) -> String {
+    crate::text::sanitize_spoken(v[key].as_str().unwrap_or(""))
 }
 
 fn i64_list(v: &Value) -> Vec<i64> {
@@ -1247,6 +1256,37 @@ mod tests {
             .collect();
         assert_eq!(ids, ["post"]);
         assert_eq!(validated.shipping_options[0].total(), 500);
+    }
+
+    /// What the seller wrote is spoken in the dialog that decides the
+    /// charge, so it cannot carry an override that reorders the amount.
+    #[test]
+    fn the_sellers_strings_are_cleaned_and_the_identifiers_kept() {
+        let mut form = regular_form_with_parts(json!([{"label": "Fee\u{202E}", "amount": 100}]));
+        form["product_info"] = json!({
+            "title": "Pro\u{200F}duct",
+            "description": {"text": "One\u{2066} year"}
+        });
+        let form = PaymentForm::parse(&form).unwrap();
+        assert_eq!(form.product.title, "Product");
+        assert_eq!(form.product.description, "One year");
+        let PaymentFormKind::Regular(regular) = form.kind else {
+            panic!("regular form expected")
+        };
+        assert_eq!(regular.invoice.price_parts[0].label, "Fee");
+
+        let validated = ValidatedOrderInfo::parse(&json!({
+            "order_info_id": "o\u{200B}",
+            "shipping_options": [{"id": "post\u{200B}", "title": "Post\u{202E}", "price_parts": [
+                {"label": "Box\u{200B}", "amount": 500}
+            ]}]
+        }));
+        let option = &validated.shipping_options[0];
+        assert_eq!(option.title, "Post");
+        assert_eq!(option.price_parts[0].label, "Box");
+        // Identifiers go back to the server exactly as they came.
+        assert_eq!(option.id, "post\u{200B}");
+        assert_eq!(validated.id, "o\u{200B}");
     }
 
     /// The card goes into one buffer that never reallocates, so no

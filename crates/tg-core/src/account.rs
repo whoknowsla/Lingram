@@ -932,11 +932,10 @@ impl ChatFolder {
             .as_str()
             .or_else(|| v["name"].as_str())
             .or_else(|| v["title"].as_str())
-            .unwrap_or("")
-            .to_owned();
+            .unwrap_or("");
         ChatFolder {
             id: v["id"].as_i64().unwrap_or(0),
-            title,
+            title: crate::text::sanitize_spoken(title),
         }
     }
 }
@@ -1046,6 +1045,16 @@ impl AutoDownload {
     }
 }
 
+/// A name or description another party chose, filtered before a settings
+/// row speaks it ([`crate::text::sanitize_spoken`]). A signed-in client
+/// writes its own application and device names, and a sticker set or a
+/// shared folder is titled by whoever made it, so the rows that exist to
+/// let the user spot a device that is not theirs cannot be disguised with
+/// bidi overrides or invisible characters.
+fn spoken(value: &Value) -> String {
+    crate::text::sanitize_spoken(value.as_str().unwrap_or(""))
+}
+
 /// An installed sticker set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickerSet {
@@ -1058,7 +1067,7 @@ impl StickerSet {
     pub fn parse(v: &Value) -> StickerSet {
         StickerSet {
             id: parse_int64(&v["id"]),
-            title: v["title"].as_str().unwrap_or("").to_owned(),
+            title: spoken(&v["title"]),
             count: v["size"].as_i64().unwrap_or(0),
         }
     }
@@ -1078,10 +1087,10 @@ impl WebSession {
     pub fn parse(v: &Value) -> WebSession {
         WebSession {
             id: parse_int64(&v["id"]),
-            domain: v["domain_name"].as_str().unwrap_or("").to_owned(),
-            browser: v["browser"].as_str().unwrap_or("").to_owned(),
-            platform: v["platform"].as_str().unwrap_or("").to_owned(),
-            location: v["location"].as_str().unwrap_or("").to_owned(),
+            domain: spoken(&v["domain_name"]),
+            browser: spoken(&v["browser"]),
+            platform: spoken(&v["platform"]),
+            location: spoken(&v["location"]),
         }
     }
 
@@ -1132,13 +1141,13 @@ impl ActiveSession {
         ActiveSession {
             id: parse_int64(&v["id"]),
             is_current: v["is_current"].as_bool().unwrap_or(false),
-            application_name: v["application_name"].as_str().unwrap_or("").to_owned(),
-            application_version: v["application_version"].as_str().unwrap_or("").to_owned(),
-            device_model: v["device_model"].as_str().unwrap_or("").to_owned(),
-            platform: v["platform"].as_str().unwrap_or("").to_owned(),
-            system_version: v["system_version"].as_str().unwrap_or("").to_owned(),
-            ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
-            location: v["location"].as_str().unwrap_or("").to_owned(),
+            application_name: spoken(&v["application_name"]),
+            application_version: spoken(&v["application_version"]),
+            device_model: spoken(&v["device_model"]),
+            platform: spoken(&v["platform"]),
+            system_version: spoken(&v["system_version"]),
+            ip_address: spoken(&v["ip_address"]),
+            location: spoken(&v["location"]),
             last_active_date: v["last_active_date"].as_i64().unwrap_or(0),
         }
     }
@@ -1286,6 +1295,50 @@ impl BlockedSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows that let the user spot a device that is not theirs, and the
+    /// names other people chose, are read like every other name.
+    #[test]
+    fn remote_names_in_the_settings_rows_are_cleaned() {
+        let device = ActiveSession::parse(&serde_json::json!({
+            "id": "5",
+            "application_name": "Tele\u{202E}gram",
+            "application_version": "1.0\u{200B}",
+            "device_model": "Lingram\u{202E}",
+            "platform": "Li\u{2066}nux",
+            "system_version": "6\u{200F}",
+            "ip_address": "10.0.0.1",
+            "location": "Here\u{200E}",
+        }));
+        assert_eq!(device.application_name, "Telegram");
+        assert_eq!(device.application_version, "1.0");
+        assert_eq!(device.device_model, "Lingram");
+        assert_eq!(device.platform, "Linux");
+        assert_eq!(device.system_version, "6");
+        assert_eq!(device.location, "Here");
+        assert_eq!(device.id, 5);
+
+        let site = WebSession::parse(&serde_json::json!({
+            "id": "6",
+            "domain_name": "exa\u{202E}mple.org",
+            "browser": "Fire\u{200B}fox",
+            "platform": "Linux\u{2067}",
+            "location": "There\u{061C}",
+        }));
+        assert_eq!(site.domain, "example.org");
+        assert_eq!(site.describe(), "Firefox, Linux, There");
+
+        let set =
+            StickerSet::parse(&serde_json::json!({"id": "7", "title": "Cats\u{2066}", "size": 3}));
+        assert_eq!(set.title, "Cats");
+        assert_eq!(set.id, 7);
+
+        let folder = ChatFolder::parse(&serde_json::json!({
+            "id": 2,
+            "name": {"text": {"text": "Wo\u{202E}rk"}}
+        }));
+        assert_eq!(folder.title, "Work");
+    }
 
     #[test]
     fn a_restricted_non_contact_is_offered_and_survives_an_exception_edit() {

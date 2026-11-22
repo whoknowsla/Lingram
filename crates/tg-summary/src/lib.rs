@@ -1815,7 +1815,7 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
     } else if let Some(draft) = &chat.draft {
         parts.push(t!(
             "chats-row-draft",
-            text = trim_preview(&draft.text.text, 80)
+            text = trim_preview(&draft_text(draft), 80)
         ));
     } else if let Some(last) = &chat.last_message {
         let summary = trim_preview(&content_summary(&last.content), 80);
@@ -1861,7 +1861,7 @@ pub fn chat_row_preview(chat: &Chat, facts: &ChatRowFacts) -> String {
             .unwrap_or_default();
     }
     if let Some(draft) = &chat.draft {
-        return t!("chats-row-draft", text = draft.text.text.as_str());
+        return t!("chats-row-draft", text = draft_text(draft));
     }
     chat.last_message
         .as_ref()
@@ -1986,7 +1986,18 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
 
 /// Draft-restored announcement.
 pub fn draft_restored_announcement(draft: &Draft) -> String {
-    t!("chats-row-draft", text = trim_preview(&draft.text.text, 40))
+    t!(
+        "chats-row-draft",
+        text = trim_preview(&draft_text(draft), 40)
+    )
+}
+
+/// A draft's text as the chat list and announcements speak it. The store
+/// keeps it verbatim (its entities index into it) and it may have been
+/// typed or pasted on another device, so it is filtered here as a message
+/// body is.
+fn draft_text(draft: &Draft) -> String {
+    tg_core::text::sanitize_spoken(&draft.text.text)
 }
 
 /// Human date separator text ("Today", "Yesterday", "12 March 2026").
@@ -2172,7 +2183,7 @@ pub fn chat_row_preview_parts(
         return (None, chat_row_preview(chat, facts));
     }
     if let Some(draft) = &chat.draft {
-        return (Some(PreviewPrefix::Draft), draft.text.text.clone());
+        return (Some(PreviewPrefix::Draft), draft_text(draft));
     }
     let Some(last) = &chat.last_message else {
         return (None, String::new());
@@ -2427,6 +2438,8 @@ pub fn command_selection_announcement(command: &BotCommand, total: Option<usize>
 /// the press succeeded and the bot chose to reply by other means, and the
 /// user needs to know the button did something.
 pub fn callback_answer_announcement(text: &str) -> String {
+    // The bot wrote it: filtered like every other string a bot chooses.
+    let text = tg_core::text::sanitize_spoken(text);
     let text = text.trim();
     if text.is_empty() {
         t!("chats-callback-sent")
@@ -4310,6 +4323,30 @@ mod tests {
         assert!(!label.contains("hello there"));
     }
 
+    /// A draft can come from another device, so its text is filtered like a
+    /// message's before the row, its preview or the restored-draft
+    /// announcement speak it.
+    #[test]
+    fn a_drafts_text_is_cleaned_wherever_it_is_spoken() {
+        let mut c = chat("Alice");
+        let draft = Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("hi\u{202E}x\u{2028}y"),
+        };
+        c.draft = Some(draft.clone());
+        let facts = ChatRowFacts::default();
+        for spoken in [
+            chat_row_label(&c, &facts, NOW),
+            chat_row_preview(&c, &facts),
+            chat_row_preview_parts(&c, &facts).1,
+            draft_restored_announcement(&draft),
+        ] {
+            assert!(!spoken.contains('\u{202E}'), "{spoken:?}");
+            assert!(!spoken.contains('\u{2028}'), "{spoken:?}");
+            assert!(spoken.contains("hix"), "{spoken:?}");
+        }
+    }
+
     #[test]
     fn empty_title_falls_back_to_user_then_placeholder() {
         let mut c = chat("");
@@ -4693,6 +4730,17 @@ mod tests {
     fn a_silent_bot_still_confirms_the_press() {
         assert_eq!(callback_answer_announcement("   "), "Sent to the bot");
         assert_eq!(callback_answer_announcement(" Done "), "Done");
+    }
+
+    /// The bot chose the answer, so it is filtered like every other string
+    /// a bot writes before it is spoken; nothing visible left is silence.
+    #[test]
+    fn a_bots_answer_is_cleaned_before_it_is_spoken() {
+        assert_eq!(callback_answer_announcement("Done\u{202E}\u{200B}"), "Done");
+        assert_eq!(
+            callback_answer_announcement(" \u{2066}\u{200B} "),
+            "Sent to the bot"
+        );
     }
 
     #[test]

@@ -476,8 +476,10 @@ instant-view-photo = Photo
 # $duration is minutes and seconds, such as 3:05.
 instant-view-video = Video, { $duration }
 instant-view-animation = GIF
-# $title is the performer and title, which may be empty.
+# $title is the performer and title, whichever the article names.
 instant-view-audio = Audio, { $title }
+# An audio block that names neither a performer nor a title.
+instant-view-audio-untitled = Audio
 instant-view-voice = Voice message, { $duration }
 instant-view-embedded = Embedded content, opens in your browser
 # An embedded page whose address is not one Lingram opens.
