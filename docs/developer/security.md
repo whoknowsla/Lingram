@@ -325,7 +325,7 @@ View article Lingram rendered itself.
   seconds, whether it asks through the bridge (`web_app_open_link`) or
   opens a `target=_blank` link or form (`WebWindow::set_open_outside`). A
   Telegram link it asks the bridge to follow (`web_app_open_tg_link`) needs
-  the same click, as a navigation to one does (invariant 193).
+  the same click, as a navigation to one does (invariant 182).
 - **Answers are data, never script, and never a click.** An event goes
   back to the page as one JSON string literal (`receive_event_script`),
   with U+2028 and U+2029 escaped, so no string from anywhere becomes code.

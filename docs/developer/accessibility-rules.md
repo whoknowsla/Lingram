@@ -190,7 +190,7 @@ rules are added or removed.
     so "where the cursor was" would land on a different message. Every other
     return to the history goes through `chat_view::focus_history`, never
     `focus::focus_list`, whose fallback there is the oldest loaded row
-    (invariant 186).
+    (invariant 176).
 
 23. **An inactive account is not in the tree, and never speaks or takes
     focus.** Each account is a whole surface kept parented in a `gtk::Stack`;
@@ -211,7 +211,7 @@ rules are added or removed.
     instead (invariant 65). The same holds for a button that starts a write:
     Save stays sensitive while the request is out, and a flag refuses a
     second press, so a refusal leaves the keyboard where it was
-    (invariant 182).
+    (invariant 171).
 
 ## Keys
 

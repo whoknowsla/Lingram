@@ -124,7 +124,7 @@ can reach until `Escape` closes it and returns to the chat list.
   again. A chat that was open is shown again in its new host without being
   opened again, so a comment thread or a forum topic keeps its scope: inline,
   the page is attached beside the chat list; in split view, the window is
-  presented when the user is next on that account's Chats tab (invariant 191).
+  presented when the user is next on that account's Chats tab (invariant 180).
 - The conversation window is an `adw::Window`, transient for the main window,
   hidden rather than destroyed on close (`hide_on_close`). It is deliberately
   not an `ApplicationWindow`: one added to the application keeps it running
