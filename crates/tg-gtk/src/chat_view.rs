@@ -8328,39 +8328,18 @@ fn forward_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
 // Context menu (Menu key, Shift+F10, right click)
 // ---------------------------------------------------------------------------
 
+/// The history's message menu, from the keyboard or a secondary click, with
+/// the list helper every other list uses: a click on no row — below the last
+/// message, say — opens nothing, where it used to open the menu of whichever
+/// message had focus, or of the first row.
 fn wire_context_menu(inner: &Rc<Inner>) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, key, _, state| {
-            if menu::is_context_menu_key(key, state) {
-                open_context_menu(&inner, None);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
+    // Held weakly: the controllers belong to the list, which `inner` owns.
+    let weak = Rc::downgrade(inner);
+    menu::wire_list_context_menu(&inner.list, move |point| {
+        if let Some(inner) = weak.upgrade() {
+            open_context_menu(&inner, point);
         }
-    ));
-    inner.list.add_controller(keys);
-
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    click.connect_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, _, x, y| {
-            if let Some(row) = row_at_position(&inner, y) {
-                row.grab_focus();
-            }
-            open_context_menu(&inner, Some((x, y)));
-        }
-    ));
-    inner.list.add_controller(click);
-}
-
-fn row_at_position(inner: &Rc<Inner>, y: f64) -> Option<gtk::ListBoxRow> {
-    inner.list.row_at_y(y as i32)
+    });
 }
 
 /// Builds the menu for the current focus, fetching the permissions first so
