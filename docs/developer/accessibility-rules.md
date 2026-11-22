@@ -346,7 +346,10 @@ rules are added or removed.
     parented inside its window's tree, so a capture-phase `Escape` on the
     window sees the key first. `focus::wire_escape` and the chat editor's
     `wire_back_escape` check `focus::focus_is_inside_popover` and leave the
-    key to the popup (invariant 62).
+    key to the popup (invariant 62). So does every hand-written capture-phase
+    handler, on a window or on a list a menu is parented to: the chat
+    information window, the topic list (which also does not open a second
+    menu from inside the first) and the report window.
 
 43. **Every in-window dialog holds that window's `Escape`.** `adw::AlertDialog`
     is presented inside its parent window, so the window's capture-phase

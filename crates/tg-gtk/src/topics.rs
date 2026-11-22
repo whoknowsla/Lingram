@@ -1193,6 +1193,19 @@ fn wire_keys(controller: &Rc<Controller>) {
             let Some(controller) = controller.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            // A topic's menu is parented to this list, so its keys pass
+            // through here first: Escape there closes the menu, not the
+            // list, and the Menu key does not stack a second menu
+            // (invariant 62). The list's window is asked, not the shell's,
+            // because split view moves the list into its own window.
+            if controller
+                .list
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|window| focus::focus_is_inside_popover(&window))
+            {
+                return glib::Propagation::Proceed;
+            }
             if menu::is_context_menu_key(key, state) {
                 Controller::open_menu(&controller, None);
                 return glib::Propagation::Stop;

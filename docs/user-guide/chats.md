@@ -470,7 +470,8 @@ topics, a **New topic…** button.
 - `Enter` opens the topic as a conversation of its own. Its messages, drafts,
   search and replies all stay within the topic. `Escape` from the topic
   returns to the topic list.
-- The `Menu` key or `Shift+F10` opens the topic's menu.
+- The `Menu` key or `Shift+F10` opens the topic's menu, and `Escape` there
+  closes only the menu.
 - `Escape` in the topic list returns to the chat list.
 
 The topic menu holds the entries that apply: **Open topic**,

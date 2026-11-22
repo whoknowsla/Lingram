@@ -640,7 +640,9 @@ fn handle_key(
     state: gtk::gdk::ModifierType,
 ) -> glib::Propagation {
     match key {
-        gtk::gdk::Key::Escape => {
+        // The comment box's own context menu is a popover in this window,
+        // and its Escape is its own (invariant 62).
+        gtk::gdk::Key::Escape if !focus::focus_is_inside_popover(&dialog.ui.window) => {
             dialog.ui.window.close();
             glib::Propagation::Stop
         }
