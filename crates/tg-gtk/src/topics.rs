@@ -1277,7 +1277,7 @@ fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
 /// server's own words for an id that names nothing are `TOPIC_ID_INVALID`
 /// and `TOPIC_DELETED`. Anything else — a timeout, a lost connection, a
 /// flood wait — says nothing about the topic.
-fn topic_is_gone(error: &TdError) -> bool {
+pub(crate) fn topic_is_gone(error: &TdError) -> bool {
     match error {
         TdError::Api { code: 404, .. } => true,
         TdError::Api { message, .. } => {

@@ -69,6 +69,9 @@ chat-view-comments-opening = Opening { $comments }
 chat-view-comments-closed = Closed { $title }
 chat-view-no-comments = No comments here yet
 chat-view-no-comments-start = No comments here yet. Write a message to start the discussion
+# The forum topic open on screen was deleted, here or elsewhere.
+chat-view-topic-deleted = This topic was deleted
+chat-view-topic-reopened = This topic was reopened
 chat-view-discussion-source-deleted = The channel post for these comments was deleted
 chat-view-join-discussion = Join discussion
 chat-view-request-discussion = Request to join discussion

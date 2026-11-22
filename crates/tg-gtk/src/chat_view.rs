@@ -36,9 +36,9 @@ use tg_core::settings::step_playback_speed;
 use tg_core::shortcuts::{Category, Command, Keymap};
 use tg_core::types::{
     AvailableReaction, ButtonAction, Chat, ChatActionBar, ChatId, ChatKind, ChatMemberStatus,
-    ChatProfile, Draft, FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId,
-    MessageProperties, MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic,
-    SendingState,
+    ChatProfile, Draft, FormattedText, ForumTopicId, MediaKind, MenuButton, Message,
+    MessageContent, MessageId, MessageProperties, MessageReplyInfo, MessageSender,
+    MessageThreadInfo, MessageTopic, SendingState,
 };
 use tg_core::Session;
 use tg_i18n::t;
@@ -201,6 +201,8 @@ struct Inner {
     /// current (`watch_download`).
     watched_downloads: RefCell<HashSet<tg_core::types::FileId>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// An open forum topic's own updates (`follow_open_topic`).
+    topic_task: RefCell<Option<glib::JoinHandle<()>>>,
     header_status_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
     draft_timer: RefCell<Option<glib::SourceId>>,
@@ -877,6 +879,7 @@ pub fn build(
         rendered_rows: RefCell::new(RowRenderCache::default()),
         watched_downloads: RefCell::new(HashSet::new()),
         events_task: RefCell::new(None),
+        topic_task: RefCell::new(None),
         header_status_timer: RefCell::new(None),
         read_timer: RefCell::new(None),
         draft_timer: RefCell::new(None),
@@ -1305,6 +1308,9 @@ fn close_view(inner: &Rc<Inner>) {
     cancel_recording(inner);
     inner.session.close_chat(chat_id);
     if let Some(task) = inner.events_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(task) = inner.topic_task.borrow_mut().take() {
         task.abort();
     }
     if let Some(timer) = inner.read_timer.borrow_mut().take() {
@@ -2150,6 +2156,9 @@ fn open_scope(
     if let Some(task) = inner.events_task.borrow_mut().take() {
         task.abort();
     }
+    if let Some(task) = inner.topic_task.borrow_mut().take() {
+        task.abort();
+    }
 
     inner.chat_id.set(chat_id);
     *inner.discussion.borrow_mut() = discussion;
@@ -2201,6 +2210,17 @@ fn open_scope(
         EventFilter::Chat(chat_id)
     };
     let mut events = inner.session.subscribe(filter);
+    let open_topic_id = inner
+        .forum_topic
+        .borrow()
+        .as_ref()
+        .and_then(|scope| match scope.topic {
+            MessageTopic::Forum(topic_id) => Some(topic_id),
+            _ => None,
+        });
+    if let Some(topic_id) = open_topic_id {
+        follow_open_topic(inner, chat_id, topic_id, generation);
+    }
 
     let Some(chat) = inner.session.store.chat(chat_id) else {
         return;
@@ -2249,6 +2269,92 @@ fn open_scope(
         }
     ));
     *inner.events_task.borrow_mut() = Some(task);
+}
+
+/// Keeps an open forum topic's own state current. Closing, reopening and
+/// deleting it arrive as `TopicUpdated`, which the conversation's chat
+/// subscription does not carry and the store does not mirror (invariant
+/// 73), so without this the message box stayed as the topic list had found
+/// it for as long as the topic was open. Subscribed first and then read once,
+/// because the list's copy may predate the subscription.
+fn follow_open_topic(inner: &Rc<Inner>, chat_id: ChatId, topic_id: ForumTopicId, generation: u64) {
+    let mut events = inner.session.subscribe(EventFilter::Topics(chat_id));
+    let weak = Rc::downgrade(inner);
+    let task = glib::spawn_future_local(async move {
+        if let Some(inner) = weak.upgrade() {
+            refresh_open_topic(&inner, chat_id, topic_id, generation).await;
+        }
+        while let Some(event) = events.recv().await {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if inner.scope_generation.get() != generation {
+                return;
+            }
+            if let SemanticEvent::TopicUpdated { topic_id: id, .. } = event {
+                if id == topic_id {
+                    refresh_open_topic(&inner, chat_id, topic_id, generation).await;
+                }
+            }
+        }
+    });
+    *inner.topic_task.borrow_mut() = Some(task);
+}
+
+/// Re-reads the open topic and applies what changed: its name and closed
+/// state in the header, whether the message box is offered, and its newest
+/// message. A deleted topic closes the conversation and says so.
+async fn refresh_open_topic(
+    inner: &Rc<Inner>,
+    chat_id: ChatId,
+    topic_id: ForumTopicId,
+    generation: u64,
+) {
+    let result = inner.session.forum_topic(chat_id, topic_id).await;
+    if inner.scope_generation.get() != generation {
+        return;
+    }
+    let topic = match result {
+        Ok(topic) => topic,
+        Err(error) if crate::topics::topic_is_gone(&error) => {
+            close_view(inner);
+            inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-topic-deleted"));
+            return;
+        }
+        // A timeout or a lost connection says nothing about the topic.
+        Err(_) => return,
+    };
+    let reopened = {
+        let mut scope = inner.forum_topic.borrow_mut();
+        let Some(scope) = scope.as_mut() else {
+            return;
+        };
+        let was_closed = scope.is_closed;
+        scope.is_closed = topic.info.is_closed;
+        scope.name = tg_summary::topic_row_label(&topic);
+        if let Some(newest) = topic.last_message.as_ref().map(|message| message.id) {
+            if scope
+                .last_message_id
+                .get()
+                .is_none_or(|known| newest > known)
+            {
+                scope.last_message_id.set(Some(newest));
+            }
+        }
+        was_closed && !scope.is_closed
+    };
+    if let Some(chat) = inner.session.store.chat(chat_id) {
+        sync_conversation_header(inner, &chat);
+        // Says the reason itself when the box goes.
+        apply_send_rights(inner, scope_send_rights(inner, &chat));
+    }
+    if reopened {
+        inner
+            .announcer
+            .announce(Class::Info, &t!("chat-view-topic-reopened"));
+    }
 }
 
 /// A channel post carries `reply_info` whenever the channel has a linked

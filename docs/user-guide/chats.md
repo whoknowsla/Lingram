@@ -495,6 +495,13 @@ General topic), and **Delete topic**. The General topic cannot be renamed or
 deleted, only hidden. You may edit, close and reopen topics you created
 yourself even without the right to manage topics.
 
+An open topic follows changes made while you are in it, here or on another
+device. When it is closed, the message box goes and Lingram says
+**This topic is closed** (unless you may still write in it); when it is
+reopened, the message box comes back and Lingram says
+**This topic was reopened**; when it is deleted, the conversation closes and
+Lingram says **This topic was deleted**.
+
 **New topic…** and **Edit topic…** open a window with a **Name** field and a
 **Colour** drop-down.
 
