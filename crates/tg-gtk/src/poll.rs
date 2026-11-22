@@ -41,6 +41,9 @@ pub fn present(
         .default_height(560)
         .build();
     window.update_property(&[gtk::accessible::Property::Modal(true)]);
+    // Choices and refused votes are said while this window is open, and
+    // must be said from the window the user is in (invariant 61).
+    announcer.add_root(&window);
 
     let content = crate::widgets::dialog_content(12);
     let heading = gtk::Label::builder()
