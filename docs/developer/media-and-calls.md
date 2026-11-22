@@ -95,7 +95,12 @@ change they first call `NativeLibrary::refresh_devices`, because NTgCalls
 enumerated its devices when it loaded and does not know about one plugged in
 since, and then push the resolved devices into the running call. This
 follows Telegram Desktop (`Call::setupMediaDevices` in `calls_call.cpp`).
-The device menus in a call window change only the current call.
+The device a call follows is the one Settings names now, read again on each
+change, not the one it had when the call started.
+The device menus in a call window change only the current call, and a device
+chosen there holds against Settings for the rest of that call
+(`microphone_chosen_here`, `speaker_chosen_here` on both coordinators'
+`ActiveCall`).
 
 ## Media players
 
@@ -402,6 +407,11 @@ true.
   its own microphone shut or it keeps transmitting; the group coordinator
   sends the mute to the engine and re-sends it if the engine reports a live
   microphone (`crates/tg-gtk/src/group_calls.rs`).
+- The user's own mute goes to the server once the engine has carried it out.
+  One made before this account's participant reaches the store, in the
+  first moments after joining, is owed rather than dropped
+  (`server_mute_unsent`) and sent by `apply_participants` when the
+  participant arrives, if the server holds something else.
 
 ### Joining is a payload exchange
 
@@ -422,6 +432,12 @@ Joining a video chat is not signalling but an exchange of descriptions
 Join answers are bound to a join generation, so an answer that lands after
 the user left, or left and rejoined the same chat, is not given to an engine
 that no longer exists (`join_generation` in `crates/tg-gtk/src/group_calls.rs`).
+
+A call whose media fails after the join was accepted (`fail`: the connection
+failed, the engine reported an error, or a rejoin could not start) is left on
+the server too, with `leaveGroupCall`, as **Leave** does. Otherwise the
+server and TDLib go on counting this account as joined: the room lists the
+user, and the chat's header offers to return to a call they are not in.
 
 Incoming video is deliberately not rendered.
 
@@ -521,5 +537,12 @@ screen claims a share before the engine confirms it.
   `chats-screen-share-connection-lost` (`screen_share_stopped` in
   `crates/tg-gtk/src/group_calls.rs`). A share the user had already stopped
   is answered by its own stop instead.
+- A share still waiting for its own connection (step 4 above) ends the same
+  way, but was never said to have started, so it is said not to have
+  started (`chats-call-control-share-failed`) and the button offers a new
+  share again (`ActiveCall::share_ended_by_engine`). When the engine cannot
+  confirm that stop either, the share is still no longer pending
+  (`ActiveCall::stop_refused`); left pending, every later press would answer
+  that a share is already starting.
 - A presentation connection that closes is not a cause, since closing it is
   what stopping a share does.

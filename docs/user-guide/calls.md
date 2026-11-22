@@ -225,7 +225,9 @@ really do; it can be empty.
 Your microphone button is named for what pressing it does: **Unmute** while
 you are muted, **Mute** while you are live. `Ctrl+Shift+M` does the same from
 any Lingram window. Lingram says "Microphone on" or "Microphone off" once the
-change has happened.
+change has happened. Telegram is told too, so the other participants see
+the same state; a change you make in the first moments after joining, before
+Telegram has listed you, is sent as soon as it does.
 
 An administrator can mute you. Lingram then says urgently "Muted by an
 administrator", mutes your microphone if it was live, and the button becomes
@@ -272,6 +274,10 @@ without asking first. Lingram says "The video chat ended".
 If the connection is lost, Lingram says "The connection to the video chat was
 lost. Joining again" and rejoins by itself.
 
+If the call's connection cannot be kept up at all, Lingram says "The video
+chat connection failed", closes the window and leaves the video chat on
+Telegram as well, so the others no longer see you in it.
+
 ## Sharing your screen in a video chat
 
 You can share your own screen in a video chat, so that sighted participants
@@ -311,8 +317,10 @@ not have stopped. Your screen could still be shared; leave the call to be
 certain". Press **Leave**: leaving the video chat ends every stream you
 send.
 
-If sharing could not start, Lingram says "The screen could not be shared. The
-call is still connected".
+If sharing could not start, including when its own connection to the video
+chat could not be made, Lingram says "The screen could not be shared. The
+call is still connected". The button stays **Share screen**, and you can try
+again.
 
 ### If sharing stops by itself
 
@@ -329,8 +337,9 @@ a new share.
 ### Settings for every call
 
 - **Settings > Audio** chooses the **Microphone** and **Speaker** for all of
-  Lingram: calls, voice messages, media playback and sound cues. A private
-  call that is already running switches when you change them.
+  Lingram: calls, voice messages, media playback and sound cues. A call or
+  video chat that is already running switches when you change them, unless
+  you chose a device in that call's own window.
 - **Settings > Calls** chooses the **Camera** that new video calls use.
 
 Each list starts with **System default**, which follows whatever device the
@@ -339,7 +348,8 @@ system is using. See [Settings](settings.md#audio) for details.
 ### Changing a device during a call
 
 The device menus in a call window change the device for that call only;
-your choice in Settings stays as it was.
+your choice in Settings stays as it was. A device chosen there stays for the
+rest of the call, even if you change Settings meanwhile.
 
 1. `Tab` to the menu button, for example "Microphone: System default".
 2. Press `Enter` or `Space` to open the menu. The device in use is checked.

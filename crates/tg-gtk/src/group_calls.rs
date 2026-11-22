@@ -72,6 +72,9 @@ struct Inner {
     session: Arc<Session>,
     announcer: Announcer,
     prefs: Prefs,
+    /// The application's microphone and speaker, which a running video chat
+    /// follows unless the user chose otherwise in its window.
+    audio: crate::audio::Audio,
     native: Result<NativeLibrary, String>,
     active: RefCell<Option<ActiveCall>>,
     /// Mirror of `active.is_some()`, kept so a change can be reported once
@@ -112,11 +115,21 @@ struct ActiveCall {
     joined: bool,
     microphone: DevicePreference,
     speaker: DevicePreference,
+    /// The user chose this call's microphone or speaker in the call window.
+    /// That choice holds against Settings for the rest of the call, as it
+    /// does in a private call; otherwise the call follows Settings.
+    microphone_chosen_here: bool,
+    speaker_chosen_here: bool,
     /// What the engine was last handed, as opposed to what the user asked
     /// for. A preference is a name; this is the device behind it, and the two
     /// stop agreeing the moment hardware comes or goes mid-call.
     applied_microphone: Option<MediaDevice>,
     applied_speaker: Option<MediaDevice>,
+    /// A mute change the engine carried out before this account's own
+    /// participant reached the store, so the server could not be told then.
+    /// Sent once the participant arrives (`apply_participants`), or the room
+    /// would go on hearing the state the user joined with.
+    server_mute_unsent: bool,
     /// Whether this client's screen is on the wire. The server does not report
     /// it back for the sharer — `groupCallParticipant.screen_sharing_video_info`
     /// describes *other* people — so this is the only record of it.
@@ -154,6 +167,74 @@ struct ActiveCall {
     /// engine that will not mute from being asked forever.
     force_retried: bool,
     engine: Option<GroupEngine>,
+}
+
+/// Which share the engine ended without being asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LostShare {
+    /// One that was on the wire and said to be.
+    Running,
+    /// One still waiting for its own connection: never said to have
+    /// started, so it is said not to have started rather than to have
+    /// stopped.
+    Starting,
+}
+
+impl ActiveCall {
+    /// Settings decides the call's devices, except one the user chose in the
+    /// call window.
+    fn follow_settings(&mut self, microphone: DevicePreference, speaker: DevicePreference) {
+        if !self.microphone_chosen_here {
+            self.microphone = microphone;
+        }
+        if !self.speaker_chosen_here {
+            self.speaker = speaker;
+        }
+    }
+
+    /// The engine took a share down by itself: its capture ended or its
+    /// connection gave up. A share still connecting counts as much as one
+    /// running: left pending, every later press would answer "already
+    /// starting" for the rest of the call.
+    fn share_ended_by_engine(&mut self) -> Option<LostShare> {
+        let lost = if self.sharing {
+            LostShare::Running
+        } else if self.share_pending {
+            LostShare::Starting
+        } else {
+            return None;
+        };
+        self.sharing = false;
+        self.share_pending = false;
+        self.share_generation += 1;
+        Some(lost)
+    }
+
+    /// The engine could not confirm a stop. Whatever ends the share later
+    /// still says the screen may have been out. When the stop was the
+    /// engine's own, of a share still connecting, that share will never
+    /// start: true, and it is no longer pending.
+    fn stop_refused(&mut self) -> bool {
+        let pending_lost = !self.share_stopping && !self.sharing && self.share_pending;
+        self.share_stopping = false;
+        self.share_unconfirmed = true;
+        if pending_lost {
+            self.share_pending = false;
+            self.share_generation += 1;
+        }
+        pending_lost
+    }
+
+    /// The mute the server is still owed now that this account's own
+    /// participant is known, if it differs from what the server holds. Spent
+    /// either way; an administrator's mute is the server's own decision and
+    /// owes nothing.
+    fn unsent_server_mute(&mut self, me: &GroupCallParticipant) -> Option<bool> {
+        if !std::mem::take(&mut self.server_mute_unsent) || group_call::must_force_mute(me) {
+            return None;
+        }
+        (me.is_muted_for_all_users != self.muted).then_some(self.muted)
+    }
 }
 
 /// The one place a device reaches the engine, so `applied_*` cannot drift
@@ -202,6 +283,7 @@ impl Coordinator {
                 session: Arc::clone(session),
                 announcer: announcer.clone(),
                 prefs: prefs.clone(),
+                audio: audio.clone(),
                 native,
                 active: RefCell::new(None),
                 busy: BusyBroadcast::default(),
@@ -311,6 +393,13 @@ impl Coordinator {
         let Some(active) = active.as_mut() else {
             return;
         };
+        // The join copied Settings once; a change made there since is the
+        // user's choice for this call too, unless they chose in its window.
+        let audio = &self.inner.audio;
+        active.follow_settings(
+            audio.preference(crate::audio::Direction::Input),
+            audio.preference(crate::audio::Direction::Output),
+        );
         let Some((microphone, speaker)) = next_devices(
             &inventory,
             &active.microphone,
@@ -541,8 +630,11 @@ impl Coordinator {
             joined: false,
             microphone,
             speaker,
+            microphone_chosen_here: false,
+            speaker_chosen_here: false,
             applied_microphone,
             applied_speaker,
+            server_mute_unsent: false,
             sharing: false,
             share_pending: false,
             share_stopping: false,
@@ -756,9 +848,18 @@ impl Coordinator {
                     // The stop has its answer, and the answer is that the
                     // screen may still be out: the sentence below says so.
                     if control == Control::StopScreenShare {
-                        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
-                            active.share_stopping = false;
-                            active.share_unconfirmed = true;
+                        let pending_lost = self
+                            .inner
+                            .active
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(ActiveCall::stop_refused);
+                        // The engine's own stop of a share still connecting:
+                        // that share is over here, and the server, which
+                        // accepted it, is told so.
+                        if pending_lost {
+                            self.refresh_controls();
+                            self.end_screen_sharing();
                         }
                     }
                     // A share that could not start is a share that is not
@@ -944,6 +1045,16 @@ impl Coordinator {
                     self.apply_mute_state(true);
                 }
             }
+            // A mute change made before this participant was known.
+            let owed = self
+                .inner
+                .active
+                .borrow_mut()
+                .as_mut()
+                .and_then(|active| active.unsent_server_mute(&me));
+            if let Some(muted) = owed {
+                self.send_self_mute(group_call_id, me.participant_id, muted);
+            }
         }
         self.refresh_window();
     }
@@ -1098,8 +1209,29 @@ impl Coordinator {
             return;
         }
         let Some(participant_id) = me.map(|me| me.participant_id) else {
+            // Pressed before the join brought this account's participant
+            // into the store: owed until it arrives, not dropped.
+            if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+                active.server_mute_unsent = true;
+            }
             return;
         };
+        // This write carries the latest state, so nothing older is owed.
+        if let Some(active) = self.inner.active.borrow_mut().as_mut() {
+            active.server_mute_unsent = false;
+        }
+        self.send_self_mute(group_call_id, participant_id, muted);
+    }
+
+    /// Tells the server this account's own mute, so other participants see
+    /// the state its microphone is in. A refused unmute is taken back on the
+    /// microphone too ([`Coordinator::mute_after_refused_unmute`]).
+    fn send_self_mute(
+        self: &Rc<Self>,
+        group_call_id: GroupCallId,
+        participant_id: MessageSender,
+        muted: bool,
+    ) {
         let session = Arc::clone(&self.inner.session);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1240,6 +1372,11 @@ impl Coordinator {
         let Some(group_call_id) = self.active_call_id() else {
             return;
         };
+        self.leave_on_server(group_call_id);
+        self.finish(GroupCallEnd::Left);
+    }
+
+    fn leave_on_server(&self, group_call_id: GroupCallId) {
         let session = Arc::clone(&self.inner.session);
         glib::spawn_future_local(async move {
             // The media is already stopped here, so the user is out of the
@@ -1253,7 +1390,6 @@ impl Coordinator {
                 tracing::warn!(%error, group_call_id, "leaving the video chat was refused");
             }
         });
-        self.finish(GroupCallEnd::Left);
     }
 
     fn end_for_everyone(self: &Rc<Self>) {
@@ -1362,6 +1498,19 @@ impl Coordinator {
     fn fail(self: &Rc<Self>, message: &str) {
         self.announce(message, Class::Urgent);
         self.set_status_text(message);
+        // A join the server accepted still counts this account in the call
+        // after the media gives up: the room would go on listing the user,
+        // and the chat would offer a way back into a call they are not in.
+        let joined = self
+            .inner
+            .active
+            .borrow()
+            .as_ref()
+            .filter(|active| active.joined)
+            .map(|active| active.group_call_id);
+        if let Some(group_call_id) = joined {
+            self.leave_on_server(group_call_id);
+        }
         self.finish(GroupCallEnd::Disconnected);
     }
 
@@ -1657,31 +1806,37 @@ impl Coordinator {
     /// running is: one they have stopped answers through its own stop, and a
     /// newer attempt is not this notice's to cancel.
     fn screen_share_stopped(self: &Rc<Self>, cause: ShareEnd) {
-        let ended_by_itself = cause != ShareEnd::Requested;
-        {
-            let mut active_ref = self.inner.active.borrow_mut();
-            let Some(active) = active_ref.as_mut() else {
-                return;
-            };
-            if ended_by_itself {
-                if !active.sharing {
-                    return;
-                }
-                active.sharing = false;
-                active.share_pending = false;
-                active.share_generation += 1;
-            } else {
-                active.share_stopping = false;
+        if cause == ShareEnd::Requested {
+            match self.inner.active.borrow_mut().as_mut() {
+                Some(active) => active.share_stopping = false,
+                None => return,
             }
+            self.announce(
+                &tg_summary::screen_share_ended(summary_share_end(cause)),
+                Class::Urgent,
+            );
+            return;
         }
-        if ended_by_itself {
-            self.refresh_controls();
-            self.end_screen_sharing();
-        }
-        self.announce(
-            &tg_summary::screen_share_ended(summary_share_end(cause)),
-            Class::Urgent,
-        );
+        // A share still waiting for its connection ends here too, when that
+        // connection fails or its capture exits first.
+        let lost = self
+            .inner
+            .active
+            .borrow_mut()
+            .as_mut()
+            .and_then(ActiveCall::share_ended_by_engine);
+        let Some(lost) = lost else {
+            return;
+        };
+        self.refresh_controls();
+        self.end_screen_sharing();
+        let sentence = match lost {
+            LostShare::Running => tg_summary::screen_share_ended(summary_share_end(cause)),
+            LostShare::Starting => {
+                tg_summary::call_control_failed(tg_summary::CallControl::StartScreenShare)
+            }
+        };
+        self.announce(&sentence, Class::Urgent);
     }
 
     /// Tells the server the screen share is over. Always sent, even when the
@@ -2291,11 +2446,161 @@ impl Coordinator {
                 return;
             };
             match kind {
-                DeviceKind::Microphone => active.microphone = preference,
-                DeviceKind::Speaker => active.speaker = preference,
+                DeviceKind::Microphone => {
+                    active.microphone = preference;
+                    active.microphone_chosen_here = true;
+                }
+                DeviceKind::Speaker => {
+                    active.speaker = preference;
+                    active.speaker_chosen_here = true;
+                }
                 DeviceKind::Camera => return,
             }
         }
         self.push_devices();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call() -> ActiveCall {
+        ActiveCall {
+            group_call_id: 7,
+            chat_id: -100,
+            muted: true,
+            connected: true,
+            joined: true,
+            microphone: DevicePreference::default(),
+            speaker: DevicePreference::default(),
+            microphone_chosen_here: false,
+            speaker_chosen_here: false,
+            applied_microphone: None,
+            applied_speaker: None,
+            server_mute_unsent: false,
+            sharing: false,
+            share_pending: false,
+            share_stopping: false,
+            share_unconfirmed: false,
+            unmute_pending: false,
+            share_generation: 0,
+            join_generation: 1,
+            force_retried: false,
+            engine: None,
+        }
+    }
+
+    fn device(id: &str) -> DevicePreference {
+        DevicePreference {
+            name: id.to_owned(),
+            id: id.to_owned(),
+        }
+    }
+
+    fn me(muted: bool, can_unmute_self: bool) -> GroupCallParticipant {
+        GroupCallParticipant {
+            participant_id: MessageSender::User(1),
+            audio_source_id: 0,
+            bio: String::new(),
+            is_current_user: true,
+            is_speaking: false,
+            is_hand_raised: false,
+            can_be_muted_for_all_users: false,
+            can_be_unmuted_for_all_users: false,
+            is_muted_for_all_users: muted,
+            is_muted_for_current_user: false,
+            can_unmute_self,
+            volume_level: 10000,
+            order: "1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_video_chat_follows_settings_except_where_its_window_chose() {
+        let mut active = call();
+        active.follow_settings(device("headset-mic"), device("headset"));
+        assert_eq!(active.microphone, device("headset-mic"));
+        assert_eq!(active.speaker, device("headset"));
+
+        active.speaker = device("laptop");
+        active.speaker_chosen_here = true;
+        active.follow_settings(device("usb-mic"), device("tv"));
+        assert_eq!(active.microphone, device("usb-mic"));
+        assert_eq!(
+            active.speaker,
+            device("laptop"),
+            "the window's choice holds"
+        );
+    }
+
+    #[test]
+    fn a_share_whose_connection_fails_before_it_starts_is_over() {
+        let mut active = call();
+        active.share_pending = true;
+        assert_eq!(active.share_ended_by_engine(), Some(LostShare::Starting));
+        assert!(
+            !active.share_pending,
+            "every later press would say it is starting"
+        );
+        assert_eq!(active.share_generation, 1);
+
+        let mut active = call();
+        active.sharing = true;
+        assert_eq!(active.share_ended_by_engine(), Some(LostShare::Running));
+        assert!(!active.sharing);
+
+        // Nothing out and nothing asked for: a late notice for an old share.
+        assert_eq!(call().share_ended_by_engine(), None);
+    }
+
+    #[test]
+    fn a_refused_stop_of_a_connecting_share_ends_that_share() {
+        let mut active = call();
+        active.share_pending = true;
+        assert!(active.stop_refused());
+        assert!(!active.share_pending);
+        assert!(active.share_unconfirmed);
+
+        // The user's own stop, with a new share already asked for behind
+        // it: the refusal is the old stop's, and the new attempt stands.
+        let mut active = call();
+        active.share_stopping = true;
+        active.share_pending = true;
+        assert!(!active.stop_refused());
+        assert!(active.share_pending);
+        assert!(!active.share_stopping);
+        assert!(active.share_unconfirmed);
+    }
+
+    #[test]
+    fn a_mute_pressed_before_the_participant_was_known_is_sent_once_it_is() {
+        let mut active = call();
+        active.muted = false;
+        active.server_mute_unsent = true;
+        // Joined muted; the user has unmuted since.
+        assert_eq!(active.unsent_server_mute(&me(true, true)), Some(false));
+        assert_eq!(
+            active.unsent_server_mute(&me(true, true)),
+            None,
+            "owed once, not on every list"
+        );
+
+        // Already what the server holds: nothing to write.
+        let mut active = call();
+        active.server_mute_unsent = true;
+        assert_eq!(active.unsent_server_mute(&me(true, true)), None);
+        assert!(!active.server_mute_unsent);
+
+        // An administrator's mute owes nothing back.
+        let mut active = call();
+        active.muted = false;
+        active.server_mute_unsent = true;
+        assert_eq!(active.unsent_server_mute(&me(true, false)), None);
+
+        // Nothing pressed early: nothing owed.
+        let mut active = call();
+        active.muted = false;
+        assert_eq!(active.unsent_server_mute(&me(true, true)), None);
     }
 }
