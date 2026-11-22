@@ -2,13 +2,17 @@
 //! account (auth stack ↔ main split view, connection status announcements,
 //! online-state mirroring, shutdown draft flush).
 //!
-//! **Why the window holds a swappable child.** Every widget below this level
+//! **Why the window holds a stack of surfaces.** Every widget below this level
 //! is built against one `Arc<Session>`, so an account is a whole UI, not a
-//! parameter. Switching accounts unparents one surface and parents another —
-//! which is also what keeps the accessibility tree honest: an account that is
-//! not on screen has no chat list, history or composer in AT-SPI at all.
-//! Surfaces are built on first visit and then kept, so switching back returns
-//! to the conversation the user left rather than a reloaded chat list.
+//! parameter. Every surface stays parented in one `gtk::Stack` and switching
+//! accounts only changes its visible child. Only that child is mapped, which
+//! is what keeps the accessibility tree honest: an account that is not on
+//! screen exposes no chat list, history or composer in AT-SPI. A surface is
+//! never removed and parented again, because GTK would assign its accessible
+//! roles a second time (`docs/developer/user-interface.md`, "One surface per
+//! account"). Surfaces are built on first visit and
+//! then kept, so switching back returns to the conversation the user left
+//! rather than a reloaded chat list.
 //!
 //! **Why nothing per-account is bound to the window.** Key controllers and
 //! actions belong to the surface (`nav.*` action group, Escape, the tab keys,
