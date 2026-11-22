@@ -291,11 +291,28 @@ pub fn present_edit(
     user: User,
     on_saved: impl Fn() + 'static,
 ) {
+    // One form prepared at a time. Nothing is on screen while the details
+    // load, so every press of the button meanwhile would start another read
+    // and later stack another form, each saving over the others. Once a form
+    // is up it is modal, and its parent takes no more presses.
+    thread_local! {
+        static PREPARING: Cell<bool> = const { Cell::new(false) };
+    }
+    if PREPARING.with(|preparing| preparing.replace(true)) {
+        return;
+    }
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
-        let details = match session.contact_details(user.id).await {
+        let details = session.contact_details(user.id).await;
+        PREPARING.with(|preparing| preparing.set(false));
+        // The window it was asked from closed while the details loaded: no
+        // form is opened over nothing, and nothing was written.
+        if !parent.is_visible() {
+            return;
+        }
+        let details = match details {
             Ok(details) => details,
             Err(error) => {
                 tracing::warn!(%error, "contact details unreadable; the form stays closed");
