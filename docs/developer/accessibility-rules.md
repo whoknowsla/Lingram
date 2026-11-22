@@ -297,7 +297,8 @@ rules are added or removed.
     follows the focused window, so announcements from the shell window are
     lost while the user is in another one. A toplevel that speaks must call
     `Announcer::add_root`, as split view's conversation window, the call
-    windows and the shortcut editor do, and the announcer emits from
+    windows, the shortcut editor and every modal window that reports an
+    outcome while it stays open do, and the announcer emits from
     whichever registered window the user is in (invariant 61).
 
 37. **A notification snapshot is synchronisation, not new messages.** TDLib

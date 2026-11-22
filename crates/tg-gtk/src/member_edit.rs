@@ -417,6 +417,8 @@ fn build_admin_editor(
         on_done();
         glib::Propagation::Proceed
     });
+    // A refused write is said while the editor stays open (invariant 61).
+    announcer.add_root(&window);
     window.present();
     // Focus the first thing that can actually be changed, so the first Tab
     // is not spent on a row of inert check boxes.
@@ -729,6 +731,8 @@ fn ask_password(
         }
     });
     wire_escape(&window);
+    // A wrong password is said while this window stays open (invariant 61).
+    announcer.add_root(&window);
     window.present();
     entry.grab_focus();
 }
@@ -940,6 +944,9 @@ fn build_restriction_editor(
         on_done();
         glib::Propagation::Proceed
     });
+    // A refused restriction is said while the editor stays open
+    // (invariant 61).
+    announcer.add_root(&window);
     window.present();
     if flags.is_empty() {
         duration.grab_focus();

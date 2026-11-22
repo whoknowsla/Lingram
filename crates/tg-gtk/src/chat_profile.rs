@@ -207,6 +207,9 @@ pub fn present(
         on_close();
         glib::Propagation::Proceed
     });
+    // Copy confirmations, block outcomes and load failures are spoken while
+    // the user is in this window (invariant 61).
+    announcer.add_root(&window);
     window.present();
 
     let session = Arc::clone(session);

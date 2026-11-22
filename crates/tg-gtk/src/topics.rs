@@ -1174,6 +1174,8 @@ impl Controller {
                 .set(closing.dialogs_open.get().saturating_sub(1));
         });
         crate::focus::wire_escape(&window);
+        // A refusal is said while the dialog stays open (invariant 61).
+        controller.announcer.add_root(&window);
         window.present();
         name.grab_focus();
     }

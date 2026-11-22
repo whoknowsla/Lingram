@@ -377,6 +377,9 @@ pub fn present(
             glib::Propagation::Proceed
         }
     });
+    // "Not spam", a member's read failing and the Menu key finding nothing
+    // are said while the user is in this window (invariant 61).
+    announcer.add_root(&window);
     window.present();
     load(&controller);
     focus::focus_list(&list);

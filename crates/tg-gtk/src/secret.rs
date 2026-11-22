@@ -116,6 +116,9 @@ pub fn present_encryption_key(
         on_close();
         glib::Propagation::Proceed
     });
+    // The copy confirmation is said while the user is in this window
+    // (invariant 61).
+    announcer.add_root(&window);
     window.present();
     view.grab_focus();
 }
@@ -215,6 +218,8 @@ pub fn present_self_destruct_timer(
     window.set_child(Some(&root));
 
     crate::widgets::close_on_click(&cancel, &window);
+    // A refusal is said while this window stays open (invariant 61).
+    announcer.add_root(&window);
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let chosen = drop_down.clone();

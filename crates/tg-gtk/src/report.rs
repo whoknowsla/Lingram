@@ -274,6 +274,9 @@ fn build(
     });
 
     wire_keys(&dialog);
+    // Each new page and each failure is said while the user is in this
+    // window (invariant 61).
+    announcer.add_root(&window);
     window.connect_close_request({
         let dialog = Rc::downgrade(&dialog);
         move |_| {
