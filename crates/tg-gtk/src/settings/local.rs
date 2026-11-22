@@ -148,6 +148,27 @@ pub(super) fn appearance(ctx: &Rc<Ctx>) -> Category {
             ctx.prefs.update(|settings| settings.split_view = on);
         }
     ));
+    super::follow_preferences(
+        ctx,
+        &split_view,
+        clone!(
+            #[weak]
+            scheme,
+            #[weak]
+            scale,
+            #[weak]
+            split_view,
+            move |settings: &AppSettings| {
+                scheme.set_selected(position_or(
+                    &ColorScheme::ALL,
+                    &settings.color_scheme,
+                    &ColorScheme::default(),
+                ));
+                scale.set_value(settings.font_scale);
+                split_view.set_active(settings.split_view);
+            }
+        ),
+    );
 
     row
 }
@@ -265,6 +286,34 @@ pub(super) fn accessibility(ctx: &Rc<Ctx>) -> Category {
                 .update(|settings| settings.mark_read_on_scroll = on);
         }
     ));
+    super::follow_preferences(
+        ctx,
+        &mark_read,
+        clone!(
+            #[weak]
+            verbosity,
+            #[weak]
+            enter,
+            #[weak]
+            speed,
+            #[weak]
+            mark_read,
+            move |settings: &AppSettings| {
+                verbosity.set_selected(position_or(
+                    &Verbosity::ALL,
+                    &settings.verbosity,
+                    &Verbosity::default(),
+                ));
+                enter.set_active(settings.send_by_enter);
+                speed.set_selected(position_or(
+                    &PLAYBACK_SPEEDS,
+                    &nearest_playback_speed(settings.voice_playback_speed),
+                    &AppSettings::default().voice_playback_speed,
+                ));
+                mark_read.set_active(settings.mark_read_on_scroll);
+            }
+        ),
+    );
 
     row
 }

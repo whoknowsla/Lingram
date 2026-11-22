@@ -500,6 +500,32 @@ impl Category {
     }
 }
 
+/// Keeps controls for this client's own preferences in step with them.
+///
+/// The preferences are one for the installation, but every account has its
+/// own Settings: a switch flipped on one account's page left the same switch
+/// on the others' saying the old value, read out as the state in force.
+/// `write` puts the current values into the controls, quietly, so their
+/// change handlers do not take it for the user's choice; it must hold the
+/// controls weakly. The listener goes with `owner`, as the Language page's
+/// does: the preferences outlive any account's Settings.
+pub(crate) fn follow_preferences(
+    ctx: &Rc<Ctx>,
+    owner: &impl IsA<gtk::Widget>,
+    write: impl Fn(&tg_core::settings::AppSettings) + 'static,
+) {
+    let listener = ctx.prefs.connect_changed_until({
+        let ctx = Rc::downgrade(ctx);
+        move |settings| {
+            if let Some(ctx) = ctx.upgrade() {
+                ctx.quietly(|| write(settings));
+            }
+        }
+    });
+    let prefs = ctx.prefs.clone();
+    owner.connect_destroy(move |_| prefs.disconnect(listener));
+}
+
 /// Registers the reload a category runs every time its page is opened.
 ///
 /// Named for what it guarantees rather than for the widget event behind it:

@@ -54,7 +54,9 @@ Telegram still holds.
 
 The audio and camera lists are refreshed each time you open their category,
 so a device you have just plugged in is listed. The other categories are
-Lingram's own preferences; they take effect immediately.
+Lingram's own preferences; they take effect immediately. They are the same
+for every account, so a change made in one account's Settings is shown at
+once in every other account's Settings too.
 
 ## Account
 
