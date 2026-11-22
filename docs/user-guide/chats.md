@@ -556,8 +556,9 @@ in the last 48 hours.
 2. The **Recent actions** window has a **Search the log** box, a
    **Filters…** button and the list of actions, newest first, each read as one
    sentence.
-3. `Up` and `Down` read the actions. A final **Load older actions** row
-   fetches earlier ones.
+3. Focus moves to the newest action once the log has loaded, or to **Close**
+   when there is nothing to show. `Up` and `Down` read the actions. A final
+   **Load older actions** row fetches earlier ones.
 4. The `Menu` key or `Shift+F10` on an action offers what can be done about
    it. Lingram first reads the person who did it from Telegram, then opens
    "Actions for" and their name, with the same choices as in the
@@ -569,8 +570,9 @@ in the last 48 hours.
    returns to the same action.
 
 **Filters…** opens **Filter recent actions**, with a **Kinds of action** list
-and an **Administrators** list. `Space` includes or excludes one; with
-nothing ticked, everything is shown. **Show everything** clears the filter and
+and an **Administrators** list. `Tab` moves from one list to the other, and
+goes on to the buttons while the administrators have not loaded. `Space`
+includes or excludes one; with nothing ticked, everything is shown. **Show everything** clears the filter and
 **Apply** uses it.
 
 ### Join requests
@@ -633,7 +635,8 @@ The questions come from Telegram, so they can differ from report to report.
 3. If Telegram asks for a comment, type it in the comment field and press
    **Send report**.
 4. **Back**, or `Alt+Left`, returns to the previous question without sending
-   anything. **Cancel** or `Escape` abandons the report.
+   anything; `Tab` from the list reaches it first. **Cancel** or `Escape`
+   abandons the report.
 
 Lingram says **Report sent. Telegram moderators will review it.** when
 Telegram accepts it.

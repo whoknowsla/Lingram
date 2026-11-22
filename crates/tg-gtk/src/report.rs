@@ -494,12 +494,12 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
         .build();
     dialog.ui.body.append(&scroller);
 
+    // In the order the buttons are laid out after the list: Tab reaches Back
+    // first when there is a question to step back to, and Shift+Tab wraps
+    // round to the last button shown, Cancel (a page of options has no
+    // Send).
     focus::make_single_tab_stop(
         &list,
-        {
-            let cancel = dialog.ui.cancel.clone();
-            move || Some(cancel.clone().upcast())
-        },
         {
             let back = dialog.ui.back.clone();
             let cancel = dialog.ui.cancel.clone();
@@ -510,6 +510,10 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
                     cancel.clone().upcast()
                 })
             }
+        },
+        {
+            let cancel = dialog.ui.cancel.clone();
+            move || Some(cancel.clone().upcast())
         },
     );
     focus::ignore_horizontal_arrows(&list);

@@ -530,7 +530,9 @@ pub(crate) fn pick_members(
             glib::Propagation::Proceed
         });
         window.present();
-        if !focus::focus_list(&list) {
+        // Nobody to choose: Done, not the empty list, whose arrows would
+        // find no row.
+        if !focus::focus_list_row(&list) {
             save.grab_focus();
         }
     });
