@@ -99,8 +99,8 @@ impl Session {
         Ok(MessageProperties::parse(&v))
     }
 
-    /// Available reactions are message-specific and server-controlled. This
-    /// mirrors Unigram's `GetMessageAvailableReactions` flow instead of
+    /// Available reactions are message-specific and server-controlled, so
+    /// they are asked of `getMessageAvailableReactions` instead of
     /// hardcoding Telegram's changing emoji set.
     pub async fn message_available_reactions(
         &self,
@@ -219,8 +219,7 @@ impl Session {
             .map(drop)
     }
 
-    /// TDLib decides read state; the client only reports visibility
-    /// (`interaction-invariants.md §2`).
+    /// TDLib decides read state; the client only reports visibility.
     pub fn view_messages(
         &self,
         chat_id: ChatId,
@@ -253,9 +252,8 @@ impl Session {
 
 /// Reactions per row asked of `getMessageAvailableReactions`. TDLib keeps at
 /// most two rows of top reactions (`ReactionManager.cpp`, `2 * row_size`) and
-/// accepts 5–25; 8 is both its own fallback and what Unigram asks
-/// (`ChatView.xaml.cs`). The picker here is a single arrow list, so the width
-/// only decides how many top reactions lead it.
+/// accepts 5–25; 8 is its own fallback. The picker here is a single arrow
+/// list, so the width only decides how many top reactions lead it.
 const REACTION_ROW_SIZE: i32 = 8;
 
 /// `getMessage`'s answer as a message, or why it is not one.

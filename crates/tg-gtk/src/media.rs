@@ -1,6 +1,6 @@
 //! Viewing and listening to message media.
 //!
-//! TDLib owns the download (`subsystem-media-files.md`): the file is fetched
+//! TDLib owns the download: the file is fetched
 //! into its cache, verified to still exist, and only then handed to a viewer.
 //! Music and video prefer optional libmpv, rendered inside GTK, while voice
 //! messages and recording stay on GStreamer. Both backends share Lingram's
@@ -351,7 +351,7 @@ pub fn open_profile_photo(
 
     // Retain the state exactly for the modal's lifetime, and stop only the
     // UI subscription on close. TDLib may finish the cache download in the
-    // background, matching Unigram's gallery behavior.
+    // background.
     {
         let state = Rc::clone(&state);
         window.connect_close_request(move |_| {

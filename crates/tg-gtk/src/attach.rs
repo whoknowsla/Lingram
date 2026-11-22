@@ -147,9 +147,9 @@ impl Kind {
 ///
 /// The two steps are separate dialogs on purpose: `gtk::FileDialog` is the
 /// desktop's own chooser and cannot carry extra fields, and bolting a caption
-/// onto a file name is not something a file chooser is allowed to do. Unigram
-/// splits it the same way — the picker, then `SendFilesPopup` with its
-/// caption box and its "send as file" toggle.
+/// onto a file name is not something a file chooser is allowed to do. So the
+/// picker comes first, then a dialog with the caption box and the "send as
+/// file" toggle.
 fn choose_and_send(ctx: Rc<Ctx>, kind: Kind) {
     let dialog = gtk::FileDialog::builder()
         .title(kind.dialog_title())
@@ -243,8 +243,8 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
     let group = adw::PreferencesGroup::new();
     group.add(&caption);
 
-    // Unigram's `IsFilesSelected` toggle, as one switch row. It is offered
-    // only when the chat permits both modes and the file could plausibly be
+    // The "send as file" toggle, as one switch row. It is offered only when
+    // the chat permits both modes and the file could plausibly be
     // compressed; otherwise the mode the user chose in the menu is the only
     // one available and a dead switch would just be a lie.
     let can_choose = ctx.rights.photo && ctx.rights.document && looks_like_an_image(&file_name);

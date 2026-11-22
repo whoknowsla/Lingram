@@ -1,9 +1,9 @@
-//! Chat search (`subsystem-search.md`).
+//! Chat search.
 //!
-//! Mirrors Unigram's section layout (`SearchChatsViewModel`): locally known
-//! chats first, then chats the server matches by title, then public chats
-//! matched by username — the last section is what lets you reach someone you
-//! have never talked to and message them.
+//! Results come in sections: locally known chats first, then chats the
+//! server matches by title, then public chats matched by username — the last
+//! section is what lets you reach someone you have never talked to and
+//! message them.
 //!
 //! Result assembly is a pure function so the ordering and de-duplication
 //! rules are testable without a network.
@@ -39,7 +39,7 @@ pub enum SearchRow {
     Chat(Chat),
 }
 
-/// Raw per-call results, in the order Unigram issues the calls.
+/// Raw per-call results, in the order the calls are issued.
 #[derive(Debug, Default, Clone)]
 pub struct RawResults {
     /// `searchChats` — locally known chats.

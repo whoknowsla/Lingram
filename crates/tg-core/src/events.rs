@@ -4,7 +4,7 @@
 //! gaps cannot occur (subscribe-then-snapshot ordering).
 //!
 //! Delivery is lossless and unbounded, and the high-rate streams are
-//! coalesced per subscriber (`rust-architecture.md`, "Backpressure"): while a
+//! coalesced per subscriber: while a
 //! [`SemanticEvent::FileUpdated`] for a file — or a
 //! [`SemanticEvent::CallSignalingData`] for a call, a
 //! [`SemanticEvent::GroupCallParticipantsChanged`] for a group call, or a
@@ -57,7 +57,7 @@ pub enum HistoryChange {
         can_retry: bool,
     },
     /// Server-confirmed deletion (`from_cache == false` only — cache
-    /// evictions never reach the UI, per subsystem-message-operations.md).
+    /// evictions never reach the UI).
     Deleted(Vec<MessageId>),
     /// Content or metadata edited.
     Edited(MessageId),

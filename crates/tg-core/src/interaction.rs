@@ -1,13 +1,13 @@
 //! Chat-surface interaction policy that must not live in widget callbacks
-//! (design lesson: logic in code-behind is untestable). Pure decisions over
-//! observable UI state; `tg-gtk` supplies the state and performs the action.
+//! (design lesson: logic in widget callbacks is untestable). Pure decisions
+//! over observable UI state; `tg-gtk` supplies the state and performs the
+//! action.
 
 use crate::types::MessageId;
 
-/// What Escape does, resolved innermost-first — Unigram's rule
-/// (`interaction-invariants.md §10`: "Escape unwinds innermost-first"),
-/// extended with the closing step this client needs because the
-/// conversation is a full surface rather than a pane inside a shell.
+/// What Escape does, resolved innermost-first, extended with the closing
+/// step this client needs because the conversation is a full surface rather
+/// than a pane inside a shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
     /// Throw away the voice message being recorded. Innermost of every rung
@@ -23,8 +23,8 @@ pub enum EscapeAction {
     ClearSearch,
     /// Leave the chat list's multi-select mode, unticking every chat.
     ClearChatListSelection,
-    /// Leave multi-select mode (`interaction-invariants.md §9`: selection
-    /// unwinds before anything else on the chat surface).
+    /// Leave multi-select mode (selection unwinds before anything else on
+    /// the chat surface).
     ClearSelection,
     /// Dismiss the composer's reply or edit header.
     CancelHeader,
@@ -158,13 +158,13 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
 
 /// Where the conversation surface is presented.
 ///
-/// The default is Unigram's: the conversation is the content pane beside the
-/// chat list, in the same window (libadwaita's `NavigationSplitView`, a
-/// widget name only). **Split view** — the user-facing preference, and the
-/// `split_view` setting — means the opposite of that widget: it moves the
-/// conversation into a window of its own, which is a keyboard decision rather
-/// than a visual one: a separate window is the only container GTK gives that
-/// Tab cannot leave, so the conversation's own controls are all the focus can
+/// By default the conversation is the content pane beside the chat list, in
+/// the same window (libadwaita's `NavigationSplitView`, a widget name only).
+/// **Split view** — the user-facing preference, and the `split_view`
+/// setting — means the opposite of that widget: it moves the conversation
+/// into a window of its own, which is a keyboard decision rather than a
+/// visual one: a separate window is the only container GTK gives that Tab
+/// cannot leave, so the conversation's own controls are all the focus can
 /// reach until the window closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationHost {

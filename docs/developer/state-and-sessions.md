@@ -113,7 +113,7 @@ Subscribe before you take the initial snapshot, and apply events after it
 
 `Registry` in `crates/tg-core/src/accounts.rs` records which accounts this
 installation knows, which one is shown, and where each one's TDLib database
-is. It is ported from Unigram's `LifetimeService`:
+is:
 
 - Each account is a numbered directory under the data directory (`0`, `1`
   and so on), holding that account's TDLib database.
@@ -133,9 +133,8 @@ not forgotten if Lingram stops before its client starts.
 
 On load, `reconcile` brings `accounts.json` in line with the directories on
 disk. A record without a directory is dropped. A numbered directory without a
-record is adopted as an account nobody has signed in to yet. This is a
-deliberate divergence from Unigram, which deletes such directories: a lost or
-damaged registry file must never cost the user a message database. An
+record is adopted as an account nobody has signed in to yet, never deleted: a
+lost or damaged registry file must never cost the user a message database. An
 installation with neither gets exactly one empty slot. An unreadable
 `accounts.json` is treated as empty and rebuilt from the directories.
 
@@ -145,7 +144,7 @@ When a new client asks for `authorizationStateWaitTdlibParameters`, the
 reducer spawns `bootstrap_client` on the tg-core runtime
 (`crates/tg-core/src/reducer.rs`):
 
-1. It sends the start-up options with `send_detached`, in Unigram's order:
+1. It sends the start-up options with `send_detached`, in this order:
    `online` false, `use_pfs` true, `notification_group_count_max` 25, then
    the language options (`language_pack_database_path`,
    `localization_target`, `language_pack_id`). They are sent, never awaited:

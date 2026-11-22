@@ -35,18 +35,6 @@ The rules themselves are collected in
 [the accessibility rules](accessibility-rules.md); how they are applied is
 described in [accessibility architecture](accessibility.md).
 
-### Unigram's behaviour is the reference, not its code
-
-Unigram, the open-source Telegram client for Windows, is the behavioural
-reference: how it uses TDLib, in which order it sends requests, what it does
-at the edges of a history or a list. Lingram ports those behaviours and cites
-Unigram's public source files in comments (for example
-`DialogViewModel.IsEndReached` in `crates/tg-core/src/loader.rs`, or
-`VoipGroupCall.cs` in `crates/tg-core/src/group_call.rs`). It never copies
-Unigram's Windows implementation, and where the Linux platform lacks a
-guarantee Unigram relies on, the rule is ported rather than inherited
-(`crates/tg-core/src/launch.rs` explains one such case).
-
 ### Domain logic stays out of GTK
 
 Only the `tg-gtk` crate knows about GTK. Decisions that could be tested

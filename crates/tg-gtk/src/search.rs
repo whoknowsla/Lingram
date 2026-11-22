@@ -1,9 +1,9 @@
 //! Chat search UI: an entry above the chat list whose results replace the
-//! list while a query is active (`subsystem-search.md`).
+//! list while a query is active.
 //!
-//! Results are sectioned exactly like Unigram's — known chats first, then
-//! public chats matched by username, which is how you reach and message
-//! someone you have never talked to.
+//! Results are sectioned: known chats first, then public chats matched by
+//! username, which is how you reach and message someone you have never
+//! talked to.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,9 +21,8 @@ use tg_i18n::t;
 use crate::announcer::{Announcer, Class};
 use crate::focus;
 
-/// Unigram debounces the query by `Constants.TypingTimeout` before hitting
-/// the network; the same delay keeps a screen reader from being flooded with
-/// intermediate result counts.
+/// The query is debounced before it goes to the network, which also keeps a
+/// screen reader from being flooded with intermediate result counts.
 const DEBOUNCE_MS: u64 = 300;
 
 type OpenHandler = Rc<dyn Fn(ChatId)>;

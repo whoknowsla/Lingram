@@ -17,8 +17,8 @@ use std::ops::Range;
 
 /// Whether a trigger preceded by `previous` (`None` at the start of the
 /// text) may begin a completion: only at the start or straight after
-/// whitespace, which is Unigram's rule for an autocomplete entity. It keeps
-/// `http://x/y` and `name@example.com` out of the popup.
+/// whitespace, the rule for an autocomplete entity. It keeps `http://x/y`
+/// and `name@example.com` out of the popup.
 fn may_precede_trigger(previous: Option<char>) -> bool {
     previous.is_none_or(char::is_whitespace)
 }

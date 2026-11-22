@@ -170,8 +170,8 @@ before the history list below it does. So giving `Reply` the key `Ctrl+K`
 takes it from `SearchChats`, rather than leaving `Reply` a key that never
 fires.
 
-The rule is Unigram's (`ShortcutsService.cs`, `Update`): taking a chord that
-another command holds moves it, and the other command is left with none.
+Taking a chord that another command holds moves it, and the other command is
+left with none.
 
 - `Keymap::conflicts` lists who would lose the chord. The editor says so in the
   sentence it speaks when the chord is pressed, before the user confirms
@@ -210,8 +210,7 @@ For a `Modified` command, heard wherever a text field may have focus, it also
 refuses:
 
 - any chord without Control or Alt, unless the key is a function key `F1` to
-  `F24` (Unigram's `TryGetShortcut` rule), because a plain or Shift-only key
-  would be typed instead;
+  `F24`, because a plain or Shift-only key would be typed instead;
 - the caret keys (arrows, `Home`, `End`, `Page Up`, `Page Down`), `Enter` and
   `Delete`, with any modifiers;
 - a text field's own Control keys: `Ctrl+A`, `Ctrl+C`, `Ctrl+V`, `Ctrl+X`,

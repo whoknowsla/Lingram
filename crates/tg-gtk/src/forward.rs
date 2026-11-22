@@ -1,11 +1,10 @@
 //! "Forward to…" chat picker, which also sends a contact's card.
 //!
-//! Unigram routes every forward through a chat chooser and then calls
-//! `forwardMessages` per target with the `send_copy` / `remove_caption`
-//! options (`ChooseChatsViewModel.cs:728`,
-//! `subsystem-message-operations.md`). Here: a search box over the same
-//! three searches the sidebar uses, a result list, and the "without quoting"
-//! and "remove captions" options.
+//! Every forward goes through a chat chooser and then calls `forwardMessages`
+//! per target with the `send_copy` / `remove_caption` options
+//! The chooser is a search box over the
+//! same three searches the sidebar uses, a result list, and the "without
+//! quoting" and "remove captions" options.
 //!
 //! Forwarding takes one chat or several. `Enter` forwards to the focused
 //! chat at once, as it always has. Each chat row is also a check box: `Space`

@@ -3,11 +3,8 @@
 //!
 //! This is a pure decision layer, deliberately separated from the widget that
 //! renders it — the same list drives the popup menu, the keyboard shortcuts,
-//! and (later) AT-SPI actions on the row. The order and the gating mirror
-//! Unigram's flyout (`ChatView.xaml.cs:3209-3475`,
-//! `subsystem-message-operations.md`); the entries Unigram derives from
-//! `messageProperties` are derived from `messageProperties` here too, never
-//! hardcoded.
+//! and (later) AT-SPI actions on the row. The entries the server decides are
+//! derived from `messageProperties`, never hardcoded.
 
 use crate::call::CallChoices;
 use crate::permissions::AttachRights;
@@ -111,8 +108,8 @@ impl AttachAction {
     }
 }
 
-/// The Attach menu for a chat, in Unigram's order (photo, then file, then
-/// poll — `ChatView.xaml.cs:2027-2051`).
+/// The Attach menu for a chat, in a fixed order: photo, then file, then
+/// poll.
 ///
 /// The separator marks the change of kind: everything above it attaches a
 /// file that already exists, below it composes something new.
@@ -148,9 +145,8 @@ pub enum SelectionAction {
     ForwardAll,
     DeleteAll,
     CopyAll,
-    /// Reports every selected message together. Unigram requires all of them
-    /// to qualify (`CanReportSelectedMessages`) and so does
-    /// `report::can_report_selection`.
+    /// Reports every selected message together. All of them have to qualify
+    /// (`report::can_report_selection`).
     ReportAll,
     ClearSelection,
 }
@@ -372,8 +368,8 @@ impl ChatAction {
             ChatAction::Block { bot: false } => t!("core-chat-block-user"),
             ChatAction::Block { bot: true } => t!("core-chat-block-bot"),
             ChatAction::Unblock { bot: false } => t!("core-chat-unblock-user"),
-            // Unigram says "Restart Bot" here because unblocking a bot also
-            // sends it `/start`. This client only unblocks, so the label says
+            // Not "Restart Bot": that label promises a `/start` sent along
+            // with the unblock. This client only unblocks, so the label says
             // only that: a button must not promise a message it never sends.
             ChatAction::Unblock { bot: true } => t!("core-chat-unblock-bot"),
             ChatAction::Report => t!("core-chat-report"),
@@ -424,8 +420,8 @@ impl SelectionAction {
         }
     }
 
-    /// Counted label ("Forward 3 messages"), the way Unigram's manage panel
-    /// counts its buttons.
+    /// Counted label ("Forward 3 messages"), so the button says how many
+    /// messages it acts on.
     pub fn label(self, count: usize) -> String {
         match self {
             SelectionAction::ForwardAll => t!("core-selection-forward", count = count),
@@ -612,7 +608,7 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
     groups.push(manage);
 
     // Copy group. A copy of the text is a saved copy, so it takes the same
-    // server gate Save as does (Unigram's `MessageCopy_Loaded`).
+    // server gate Save as does.
     let mut copy = Vec::new();
     if context.properties.can_be_saved && (context.has_text || context.has_caption) {
         copy.push(MessageAction::Copy);

@@ -1,9 +1,9 @@
 //! Accessible Unicode emoji picker for the message composer.
 //!
-//! Unigram groups standard emoji into eight categories. This GTK surface
-//! keeps each category to one bounded arrow-navigable list: Tab crosses
-//! regions, Up/Down reads emoji, Enter inserts, and Ctrl+Left/Right changes
-//! category without sending focus through a row of tiny category buttons.
+//! Standard emoji are grouped into eight categories. This GTK surface keeps
+//! each category to one bounded arrow-navigable list: Tab crosses regions,
+//! Up/Down reads emoji, Enter inserts, and Ctrl+Left/Right changes category
+//! without sending focus through a row of tiny category buttons.
 //!
 //! Escape returns focus to the message box rather than to the button the
 //! picker hangs off (`tg_core::interaction::emoji_picker_return`): the picker

@@ -702,7 +702,8 @@ fn primary_username(v: &Value) -> String {
 fn offers_editing(kind: ChatKind, permissions: ChatPermissions, group: &Value) -> bool {
     crate::chat_admin::edit_sections_for(crate::chat_admin::SectionFacts {
         kind,
-        // Unigram's `HasActiveUsername`, from the same field the editor reads.
+        // Public means any active username, read from the same field the
+        // editor reads.
         is_public: group["usernames"]["active_usernames"]
             .as_array()
             .is_some_and(|names| !names.is_empty()),
@@ -1104,8 +1105,7 @@ impl Store {
     }
 }
 
-/// Errors surfaced to auth screens, mapped per
-/// `subsystem-error-handling-concurrency.md`.
+/// Errors surfaced to auth screens, mapped to the words they show.
 pub fn describe_auth_error(error: &TdError) -> String {
     let TdError::Api { message, .. } = error else {
         return t!("core-auth-error-connection");
@@ -1552,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_photo_download_requests_use_unigram_priorities() {
+    fn profile_photo_download_requests_use_fixed_priorities() {
         assert_eq!(
             download_file_request(7, 1, false),
             json!({

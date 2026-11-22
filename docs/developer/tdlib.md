@@ -130,7 +130,7 @@ codes never reach TDLib at all (see [payments](security.md#payments)).
   level each send is logged as its `@type` and `@extra`; a failed detached
   request is logged as its `@type` and TDLib's error. Keep it that way in
   any new code: name the `@type`, never the object.
-- **TDLib's own log is set up before any client exists**, as Unigram does.
+- **TDLib's own log is set up before any client exists.**
   `main.rs` calls `init_logging` with `tdlib.log` in the data directory at
   verbosity 1 (errors only), with an 8 MiB size limit and TDLib's standard
   error left alone (`crates/td-client/src/lib.rs`, `init_logging`).
@@ -250,9 +250,8 @@ when an end has been reached. Three rules from it:
   An initial load around the read marker asks for only half a page newer than
   the marker, so "something newer than the marker arrived" is not "caught up".
   `reached_present` compares against the newest message of the chat, topic or
-  thread as it stood when the load began, as Unigram's
-  `DialogViewModel.IsEndReached` does; `apply_newer` takes the scope's newest
-  message again at each call, because it moves.
+  thread as it stood when the load began; `apply_newer` takes the scope's
+  newest message again at each call, because it moves.
 - **The newest edge must not latch early.** `newest_loaded` also decides
   whether a live message may be inserted, and it blocks `begin_newer`.
   Setting it too early freezes the history; never setting it silences live

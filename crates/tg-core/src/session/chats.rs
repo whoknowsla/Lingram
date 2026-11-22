@@ -5,7 +5,7 @@
 use super::*;
 
 impl Session {
-    /// The `loadChats` contract (`shared-architecture.md §4`): ask TDLib to
+    /// The `loadChats` contract: ask TDLib to
     /// extend the ordered index when it is short; chats arrive as updates
     /// (the response is only a completion signal); error 404 = end of list.
     pub async fn ensure_chat_list(&self, list: ChatListKey, target_len: usize) {
@@ -87,8 +87,7 @@ impl Session {
     /// Contacts alone are not enough: an account that has never added one
     /// still has conversations, and those are the people it would actually
     /// invite. So this walks the loaded chat lists for private chats and
-    /// merges them with the address book, exactly the source Unigram's
-    /// `ChooseChatsPopup` picks from. Groups and channels are skipped —
+    /// merges them with the address book. Groups and channels are skipped —
     /// a chat cannot be a member of a chat. A secret chat contributes the
     /// person behind it: TDLib adds members by user id, so someone you only
     /// ever spoke to secretly is still a person you can invite, and the
@@ -141,11 +140,11 @@ impl Session {
 
     // -- Search ----------------------------------------------------------
 
-    /// Runs the three chat searches Unigram issues and returns them grouped
-    /// (`SearchChatsViewModel.LoadChatsAndContacts*`, `LoadGlobalSearch`).
-    /// Errors in one section never blank the others — a failed global lookup
-    /// still leaves the local matches usable — but they are not hidden
-    /// either: [`RawResults::incomplete`](crate::search::RawResults::incomplete)
+    /// Runs the three chat searches (`searchChats`, `searchChatsOnServer`,
+    /// `searchPublicChats`) and returns them grouped. Errors in one section
+    /// never blank the others — a failed global lookup still leaves the local
+    /// matches usable — but they are not hidden either:
+    /// [`RawResults::incomplete`](crate::search::RawResults::incomplete)
     /// says one failed, so an empty answer is not reported as "no results".
     pub async fn search_chats(&self, query: &str) -> crate::search::RawResults {
         let query = crate::search::normalize_query(query);
@@ -376,7 +375,7 @@ impl Session {
     }
 
     /// Preserves every per-chat notification flag while changing only the
-    /// mute duration, as Unigram's notification service does.
+    /// mute duration.
     ///
     /// `setChatNotificationSettings` replaces the whole object and TDLib has
     /// no request that changes one field, so this reads the current object
@@ -395,7 +394,7 @@ impl Session {
             ));
         }
         settings["use_default_mute_for"] = Value::Bool(false);
-        // Unigram uses this long-but-valid duration for "mute indefinitely".
+        // A long-but-valid duration that stands for "mute indefinitely".
         settings["mute_for"] = Value::from(if muted { 632_053_052_i64 } else { 0 });
         self.handle
             .send_raw(json!({
@@ -407,19 +406,18 @@ impl Session {
             .map(drop)
     }
 
-    /// Unigram's chat-list mark command: real unread counters are cleared
-    /// with their dedicated requests; otherwise the manual unread flag is
-    /// toggled.
+    /// The chat-list mark command: real unread counters are cleared with
+    /// their dedicated requests; otherwise the manual unread flag is toggled.
     ///
     /// The counters are independent, so their requests go out together and
     /// one refusal does not leave the others uncleared; the first failure is
     /// what is reported.
     ///
     /// The unread counter is cleared by viewing the newest message, and
-    /// `chat.last_message` "may be null if none or unknown". Unigram simply
-    /// sends nothing then; here the newest message is asked for instead, so
-    /// "marked as read" is never said over a counter nothing touched. When
-    /// there is none to view, that is the failure reported.
+    /// `chat.last_message` "may be null if none or unknown". Then the newest
+    /// message is asked for instead of sending nothing, so "marked as read"
+    /// is never said over a counter nothing touched. When there is none to
+    /// view, that is the failure reported.
     pub async fn toggle_chat_read(&self, chat: &Chat) -> TdResult<()> {
         let has_counters = chat.unread_count > 0
             || chat.unread_mention_count > 0
@@ -461,10 +459,9 @@ impl Session {
             .ok_or_else(|| TdError::Decode("getChatHistory returned no message to read".into()))
     }
 
-    /// Delete/leave semantics ported from Unigram's `DeleteChat`: groups and
-    /// channels are left; private chats remove their history; secret chats
-    /// use TDLib's dedicated deletion. [`delete_chat_requests`] says which
-    /// requests each shape takes.
+    /// Delete/leave semantics: groups and channels are left; private chats
+    /// remove their history; secret chats use TDLib's dedicated deletion.
+    /// [`delete_chat_requests`] says which requests each shape takes.
     ///
     /// `revoke` is the "Also delete for {name}" choice and only reaches
     /// TDLib on a private chat — the only shape where
@@ -518,8 +515,7 @@ impl Session {
     }
 
     /// Loads the server-owned information behind the clickable conversation
-    /// title. This mirrors Unigram's profile navigation while keeping raw
-    /// TDLib objects below the GTK boundary.
+    /// title, keeping raw TDLib objects below the GTK boundary.
     pub async fn chat_profile(&self, chat_id: ChatId) -> TdResult<ChatProfile> {
         let chat = self.chat_or_fetch(chat_id).await?;
         let is_saved_messages = match chat.kind {
@@ -724,10 +720,9 @@ impl Session {
     /// Blocks or unblocks the person on the other side of a one-to-one chat.
     ///
     /// Telegram blocks a *sender*, so a secret chat blocks the user behind it
-    /// rather than the secret chat — Unigram's `ToggleIsBlocked` resolves
-    /// `ChatTypeSecret` to `secret.UserId` for exactly that reason. A group or
-    /// channel has no such peer and is refused here rather than sent as a
-    /// `messageSenderChat` the user never asked for.
+    /// rather than the secret chat: `chatTypeSecret` resolves to its
+    /// `user_id`. A group or channel has no such peer and is refused here
+    /// rather than sent as a `messageSenderChat` the user never asked for.
     pub async fn set_chat_blocked(&self, chat: &Chat, blocked: bool) -> TdResult<()> {
         let Some(user_id) = chat.kind.peer_user_id().filter(|id| *id != 0) else {
             return Err(TdError::Decode(

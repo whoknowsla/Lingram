@@ -2,12 +2,10 @@
 //! about first.
 //!
 //! Two surfaces, one rule: a file or a URI chosen by a stranger must not
-//! reach `gio` unexamined. Unigram can be unguarded here because the UWP
-//! `Launcher` API refuses executable types *itself*
-//! (`Telegram/Services/StorageService.cs:165`); `gio::AppInfo::
-//! launch_default_for_uri` and `gtk::UriLauncher` refuse nothing, so the
-//! platform guarantee the reference client leans on does not exist here and
-//! the rule has to be ported rather than inherited.
+//! reach `gio` unexamined. `gio::AppInfo::launch_default_for_uri` and
+//! `gtk::UriLauncher` refuse nothing, executable types included, so no
+//! platform guarantee stands behind them and the rule has to be enforced
+//! here rather than inherited.
 //!
 //! It matters more than in a sighted client. Enter on a document downloads it
 //! and launches the desktop's handler for whatever extension the sender

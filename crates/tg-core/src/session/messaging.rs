@@ -58,10 +58,10 @@ impl Session {
     }
 
     /// Sends what the user composed: parses markdown via TDLib `execute`
-    /// (local, synchronous — the Unigram pattern), splits at
-    /// `message_text_length_max`, and sends one `sendMessage` per part; the
-    /// first part carries the reply header. No optimistic UI: TDLib emits the
-    /// pending message via `updateNewMessage`.
+    /// (local, synchronous), splits at `message_text_length_max`, and sends
+    /// one `sendMessage` per part; the first part carries the reply header.
+    /// No optimistic UI: TDLib emits the pending message via
+    /// `updateNewMessage`.
     ///
     /// **A long message can be sent in part.** The parts go out one after
     /// another and the first refusal stops the rest, so when a later part
@@ -260,7 +260,7 @@ impl Session {
             .map(drop)
     }
 
-    /// Drafts are entirely TDLib/server state (`subsystem-drafts.md`).
+    /// Drafts are entirely TDLib/server state.
     ///
     /// Fire-and-forget, and still in order: [`Session::spawn_send`] hands
     /// each request to TDLib before returning, so a cleared draft can never

@@ -3,22 +3,19 @@
 //! Telegram's block is per *sender*, not per chat: TDLib takes a
 //! `MessageSender` in `setMessageSenderBlockList` and reports the answer back
 //! on the chat as `chat.block_list` (and again on `updateChatBlockList`).
-//! Unigram asks the same three questions this module answers — may this peer
-//! be blocked at all, is the entry point a block or an unblock, and what does
-//! it say — in `ProfileHeader.ChatFlyout` and `DialogViewModel.Unblock`.
+//! This module answers three questions: may this peer be blocked at all, is
+//! the entry point a block or an unblock, and what does it say.
 //!
-//! Two rules are ported rather than invented:
+//! Two rules decide the answers:
 //!
-//! - **Only a person can be blocked from here.** Unigram offers the item on a
+//! - **Only a person can be blocked from here.** The item is offered on a
 //!   private or secret chat, never on a group or channel row, and never on
-//!   oneself (`userId != ClientService.Options.MyId`). Blocking a group's
-//!   sender is a different surface Telegram reaches from a message, and
-//!   offering it on a chat row would send TDLib a `messageSenderChat` the
-//!   user never asked for.
-//! - **A bot is blocked in the bot's words.** Unigram's same item reads
-//!   "Block Bot" / "Restart Bot" (`Strings.BotStop` / `Strings.BotRestart`)
-//!   rather than "Block user", because stopping a bot is how Telegram
-//!   describes it everywhere else.
+//!   oneself. Blocking a group's sender is a different surface Telegram
+//!   reaches from a message, and offering it on a chat row would send TDLib a
+//!   `messageSenderChat` the user never asked for.
+//! - **A bot is blocked in the bot's words.** The same item reads "Block Bot"
+//!   / "Restart Bot" rather than "Block user", because stopping a bot is how
+//!   Telegram describes it everywhere else.
 
 use crate::types::{BlockList, ChatKind, UserId};
 
@@ -27,9 +24,8 @@ use crate::types::{BlockList, ChatKind, UserId};
 ///
 /// A group, a channel and Saved Messages answer `false`, so the menu item is
 /// absent rather than present and refused. Every kind of person answers
-/// `true` — a bot, and a deleted account too: TDLib accepts both, and
-/// Unigram's flyout excludes neither. Bot-ness changes only the wording,
-/// which is [`crate::actions::ChatAction`]'s job.
+/// `true` — a bot, and a deleted account too: TDLib accepts both. Bot-ness
+/// changes only the wording, which is [`crate::actions::ChatAction`]'s job.
 ///
 /// Until the `my_id` option has arrived (`0`), nobody is offered: Saved
 /// Messages cannot yet be told apart from another person's chat, and a block

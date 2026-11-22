@@ -312,8 +312,8 @@ crate of its own:
 
 `assets/sounds/` holds the sent and received message cues and six call
 effects (`voip_busy.mp3`, `voip_connecting.mp3`, `voip_end.mp3`,
-`voip_failed.mp3`, `voip_incoming.mp3`, `voip_ringback.mp3`). They are
-Unigram's, under the same GPL-3.0 licence (`assets/sounds/README.md`), and
+`voip_failed.mp3`, `voip_incoming.mp3`, `voip_ringback.mp3`). Their origin
+and GPL-3.0 licence are recorded in `assets/sounds/README.md`, and
 `crates/tg-gtk/src/sounds.rs` embeds them with `include_bytes!`, so a release
 needs no asset directory.
 

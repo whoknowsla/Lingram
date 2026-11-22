@@ -5,8 +5,8 @@
 //! and sends the next request. Three things it does deliberately:
 //!
 //! - **One page at a time, with a real heading.** The heading is the option
-//!   that led here, the way Unigram titles its popup, so a screen reader that
-//!   re-reads the window says where in the questions the user is.
+//!   that led here, so a screen reader that re-reads the window says where in
+//!   the questions the user is.
 //! - **Every write reports its outcome.** A report that failed silently would
 //!   leave the user believing moderators had been told.
 //! - **`reportChatResultMessagesRequired` closes the window** and hands the
@@ -70,12 +70,11 @@ struct Dialog {
 /// Opens the report walk for `flow`, which already carries the message ids
 /// (empty for a whole-chat report).
 ///
-/// The first question is asked *before* any window appears, the way Unigram
-/// keeps its popup collapsed until the server needs something
-/// (`ReportChatPopup._collapsed`). A report that the server accepts outright,
-/// or that immediately asks for a selection, therefore never opens and closes
-/// a window under the user — which for a screen reader is a whole context
-/// switch reported for nothing.
+/// The first question is asked *before* any window appears, so no window
+/// exists until the server needs something. A report that the server accepts
+/// outright, or that immediately asks for a selection, therefore never opens
+/// and closes a window under the user — which for a screen reader is a whole
+/// context switch reported for nothing.
 ///
 /// `on_messages_required` is the conversation's selection mode; a surface
 /// that has none — a chat row, a profile — passes `None` and the answer says

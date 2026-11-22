@@ -9,8 +9,7 @@
 //! which is why none of them are hardcoded here (the same rule the message
 //! menu follows for `messageProperties`).
 //!
-//! Unigram walks it in `ReportChatPopup.xaml.cs`, and three of its decisions
-//! are ported rather than invented:
+//! Three decisions shape the walk here:
 //!
 //! - **The entry point is `chat.can_be_reported`**, and a message entry point
 //!   additionally needs `messageProperties.can_report_chat`. TDLib names both
@@ -162,10 +161,9 @@ pub fn can_report_message(chat_can_be_reported: bool, properties: &MessageProper
 
 /// Whether a whole selection can be reported together.
 ///
-/// Unigram requires every selected message to qualify
-/// (`CanReportSelectedMessages`), and so does this: a bulk entry that
-/// silently dropped the messages it could not carry would report something
-/// other than what the user chose.
+/// Every selected message must qualify: a bulk entry that silently dropped
+/// the messages it could not carry would report something other than what
+/// the user chose.
 pub fn can_report_selection(chat_can_be_reported: bool, properties: &[MessageProperties]) -> bool {
     chat_can_be_reported
         && !properties.is_empty()
@@ -202,10 +200,10 @@ pub struct ReportFlow {
     current: Option<Step>,
     history: Vec<Step>,
     /// What the user has written in the comment box, whichever page is on
-    /// screen. Unigram keeps one text box for the whole popup and only hides
-    /// it between comment pages, so a comment survives Back and a return to
-    /// the same page; this is that box's text, carried with the walk so it
-    /// also survives the trip through selection mode.
+    /// screen. One text box serves the whole walk and is only hidden between
+    /// comment pages, so a comment survives Back and a return to the same
+    /// page; this is that box's text, carried with the walk so it also
+    /// survives the trip through selection mode.
     comment_draft: String,
 }
 
@@ -233,8 +231,7 @@ impl ReportFlow {
     }
 
     /// The heading of the page on screen: the text of the option that reached
-    /// it, or "Report" before anything has been chosen. Unigram titles its
-    /// popup the same way.
+    /// it, or "Report" before anything has been chosen.
     pub fn heading(&self) -> &str {
         match &self.current {
             Some(step) => &step.heading,
@@ -296,7 +293,7 @@ impl ReportFlow {
     }
 
     /// The user picked an option. The message ids and any comment already
-    /// entered travel with it, as they do in Unigram's `Continue`.
+    /// entered travel with it.
     ///
     /// Returns `false`, changing nothing, unless the page on screen is a
     /// choice page offering this very option — which also covers a report

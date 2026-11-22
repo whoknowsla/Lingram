@@ -1,16 +1,15 @@
 //! Group calls (video chats) — coordinator and accessible call window.
 //!
-//! Unigram's lifecycle is preserved (`VoipGroupCall.cs`): one group call at a
-//! time, the engine's join payload exchanged through TDLib rather than
-//! signaled directly, an administrator's mute forced onto the local
-//! microphone, and a call that TDLib says needs rejoining treated as not
-//! joined — and joined again, in place. What is deliberately absent is
-//! everything a screen-reader user cannot use and this client cannot
-//! honestly provide: incoming video (there is no grid to look at), RTMP
-//! streams, recording, and the local-only "mute for me" and per-participant
-//! volume, which the loaded media engine gives no way to apply — see
-//! invariant 27 in `docs/developer/design-decisions.md`. Sharing this
-//! user's *own* screen is here, because it points outward: it shows a
+//! The lifecycle: one group call at a time, the engine's join payload
+//! exchanged through TDLib rather than signaled directly, an administrator's
+//! mute forced onto the local microphone, and a call that TDLib says needs
+//! rejoining treated as not joined — and joined again, in place. What is
+//! deliberately absent is everything a screen-reader user cannot use and
+//! this client cannot honestly provide: incoming video (there is no grid to
+//! look at), RTMP streams, recording, and the local-only "mute for me" and
+//! per-participant volume, which the loaded media engine gives no way to
+//! apply — see invariant 27 in `docs/developer/design-decisions.md`. Sharing
+//! this user's *own* screen is here, because it points outward: it shows a
 //! sighted participant what the user cannot describe.
 //!
 //! The decisions live in `tg_core::group_call`; this file is the surface.
@@ -799,9 +798,8 @@ impl Coordinator {
     }
 
     /// TDLib changed the call. Two of its fields decide whether this client is
-    /// still in it at all, and both are Unigram's rule: `need_rejoin` means
-    /// the join was lost, and losing `is_joined` without it means the call was
-    /// left somewhere else or ended.
+    /// still in it at all: `need_rejoin` means the join was lost, and losing
+    /// `is_joined` without it means the call was left somewhere else or ended.
     fn apply_call(self: &Rc<Self>, group_call_id: GroupCallId) {
         if !self.is_in(group_call_id) {
             return;
@@ -835,11 +833,11 @@ impl Coordinator {
     /// the window went on as if nothing had happened, so the user sat in a
     /// call that was no longer carrying them.
     ///
-    /// Unigram joins again in place (`VoipGroupCall.Update` → `Rejoin`), and
-    /// so does this: a fresh join behind the same window, with the
-    /// microphone as the user left it. The engine is replaced rather than
-    /// asked for a second offer, because NTgCalls refuses another connection
-    /// on the same instance (`GroupCall::init`: "Connection already made").
+    /// So the call is joined again in place: a fresh join behind the same
+    /// window, with the microphone as the user left it. The engine is
+    /// replaced rather than asked for a second offer, because NTgCalls
+    /// refuses another connection on the same instance (`GroupCall::init`:
+    /// "Connection already made").
     /// `joined` goes back to false, so the updates that keep arriving until the
     /// new join lands do not start another. A screen share does not survive
     /// it — the presentation went with the old connection — and is said to
@@ -1092,9 +1090,9 @@ impl Coordinator {
         }
         self.refresh_controls();
 
-        // The server half. Unigram sends the same request from its own mute
-        // setter, so other participants see the state this client is in — but
-        // a forced mute is already the server's own decision, so echoing it
+        // The server half. A mute change the user makes is sent to the server
+        // too, so other participants see the state this client is in — but a
+        // forced mute is already the server's own decision, so echoing it
         // back would be a write for nothing.
         if forced {
             return;

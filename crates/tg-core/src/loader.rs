@@ -1,16 +1,16 @@
 //! History loading state machine (sans-io): decides *what* to request and
 //! applies results to the `HistoryWindow`; the caller performs the actual
 //! TDLib call. This keeps re-entrancy guards and edge flags testable without
-//! a network (`subsystem-message-history.md`).
+//! a network.
 
 use crate::history::{HistoryWindow, WindowDelta};
 use crate::types::{Message, MessageId};
 
-/// One page (Unigram loads 20-50; 50 keeps keyboard navigation fluid).
+/// One page (50 keeps keyboard navigation fluid).
 pub const PAGE_SIZE: i64 = 50;
 /// Initial-load continuation bound: keep requesting older slices until this
-/// many messages arrived or the end was hit (bounded like Unigram's
-/// non-scrollable loop, `interaction-invariants.md §3`).
+/// many messages arrived or the end was hit (a bounded loop for a window
+/// that cannot scroll yet).
 pub const INITIAL_TARGET: usize = 30;
 const INITIAL_MAX_ATTEMPTS: u32 = 8;
 /// How many times one edge request is repeated before its answer is taken at
@@ -263,9 +263,8 @@ impl HistoryLoader {
     /// that way latched `newest_loaded`, and `begin_newer` then refused every
     /// page for the life of the conversation: the history stopped advancing
     /// until the chat was closed and reopened, which is exactly how far the
-    /// reader got each time. Unigram asks the answerable question instead,
-    /// comparing the last loaded message against the chat's own newest one
-    /// (`DialogViewModel.IsEndReached`), and so does this.
+    /// reader got each time. This asks the answerable question instead,
+    /// comparing the last loaded message against the chat's own newest one.
     fn reached_present(&self, messages: &[Message]) -> bool {
         match self.anchor {
             // The request ran from the newest message down.
@@ -277,7 +276,7 @@ impl HistoryLoader {
     }
 
     /// Requests the next older page (anchor = oldest shown message,
-    /// offset 0 — Unigram's Backward branch).
+    /// offset 0).
     pub fn begin_older(&mut self) -> Option<HistoryRequest> {
         self.edge_attempts = 0;
         self.request_older()
@@ -303,15 +302,15 @@ impl HistoryLoader {
             return PageOutcome::IGNORED;
         }
         self.settle();
-        // An empty answer is the start of the history (Unigram's rule). A
-        // short one is not, and is repeated below rather than believed.
+        // An empty answer is the start of the history. A short one is not,
+        // and is repeated below rather than believed.
         let end = messages.is_empty();
         let delta = self.window.prepend_older(messages, end);
         self.edge_outcome(delta, false)
     }
 
     /// Requests the next newer page (anchor = newest shown message,
-    /// offset -limit — Unigram's Forward branch).
+    /// offset -limit).
     pub fn begin_newer(&mut self) -> Option<HistoryRequest> {
         self.edge_attempts = 0;
         self.request_newer()

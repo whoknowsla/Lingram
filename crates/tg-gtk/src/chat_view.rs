@@ -1,7 +1,6 @@
 //! Open-chat controller: history window rendering, pagination, read
 //! tracking, composer with reply/edit headers, drafts, deletion, resend, and
-//! the keyboard map (`subsystem-message-history.md`,
-//! `interaction-invariants.md`, `subsystem-message-operations.md`).
+//! the keyboard map.
 //!
 //! One controller instance is reused across chats; per-chat state resets on
 //! open. Rows are reconciled by key so focus and Orca reading position
@@ -51,9 +50,9 @@ use crate::sounds::{Effect, Sounds};
 use crate::voice::{Player, PlayerState, Recorder};
 use crate::{attach, emoji, focus, forward, media, menu, payment, poll, style};
 
-/// Edge threshold for triggering older/newer loads (Unigram's base 800 px).
+/// Edge threshold for triggering older/newer loads.
 const LOAD_THRESHOLD_PX: f64 = 800.0;
-/// Read-marking debounce (Unigram `Constants.AnimatedThrottle`).
+/// Read-marking debounce.
 const READ_DEBOUNCE_MS: u64 = 200;
 /// Draft save debounce.
 const DRAFT_DEBOUNCE_MS: u64 = 1000;
@@ -94,8 +93,8 @@ struct Inner {
     search_button: gtk::Button,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
-    /// Empty-thread status, matching Unigram's “No comments” header without
-    /// inventing a focusable fake message row.
+    /// Empty-thread status: a “No comments” header, without inventing a
+    /// focusable fake message row.
     empty_discussion_label: gtk::Label,
     /// Reactions for the focused message. Hidden during ordinary arrow
     /// reading and materialized only when Tab leaves the history.
@@ -203,7 +202,7 @@ struct Inner {
     dialog_open: Cell<bool>,
     /// Suppress draft mirroring while the app itself writes the buffer.
     programmatic_edit: Cell<bool>,
-    /// Multi-select state (`interaction-invariants.md §9`).
+    /// Multi-select state.
     selection: RefCell<Selection>,
     /// A report walk paused on `reportChatResultMessagesRequired`: the
     /// moderators asked which messages, so the dialog closed and selection
@@ -1766,8 +1765,8 @@ fn sync_conversation_header(inner: &Rc<Inner>, chat: &Chat) {
         );
     }
     if let Some(photo) = &chat.photo {
-        // Unigram starts only the current header's small avatar at priority 1.
-        // It does not bulk-download profile pictures or their full-size files.
+        // Only the current header's small avatar is downloaded, at priority 1.
+        // Profile pictures and their full-size files are never bulk-downloaded.
         let cached = inner.session.store.file(photo.small.id);
         let ready = cached
             .as_ref()
@@ -2654,7 +2653,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
     let newest_loaded = inner.loader.borrow().window.newest_loaded();
 
     // Incoming cue for the chat on screen, skipped for muted chats and while
-    // the window is in the background (Unigram's PlaySound conditions).
+    // the window is in the background.
     if !is_own && view_window_is_active(inner) {
         let muted = inner
             .session
@@ -2668,8 +2667,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
 
     if !newest_loaded {
         if is_own {
-            // Own pending message while scrolled up → jump to present
-            // (`interaction-invariants.md §7`).
+            // Own pending message while scrolled up → jump to present.
             jump_to_present(inner, id);
         } else {
             let n = inner.unseen_below.get() + 1;
@@ -2711,11 +2709,10 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
 }
 
 fn on_deleted(inner: &Rc<Inner>, ids: &[MessageId]) {
-    // The selection must never outlive the messages it names
-    // (`interaction-invariants.md §9`).
+    // The selection must never outlive the messages it names.
     inner.selection.borrow_mut().remove_deleted(ids);
 
-    // Focus restoration rule (`interaction-invariants.md §8`): move focus to
+    // Focus restoration rule: move focus to
     // the adjacent row and announce; never let focus fall to the window.
     let focused_key = current_focus_key(inner);
     let focused_deleted = focused_key
@@ -3192,8 +3189,9 @@ fn set_download_bar(bar: &gtk::ProgressBar, percent: Option<u8>) {
 /// edge. Older rows are inserted above what is on screen; a newer page that
 /// fills the window cap has the same number of rows trimmed from above it
 /// instead (`HistoryWindow::trim`). Either way the history slides under the
-/// reader unless the offset is corrected afterwards, because GTK has no
-/// KeepLastItemInView (`interaction-invariants.md §4`).
+/// reader unless the offset is corrected afterwards, because GTK's list has
+/// no mode that keeps the visible rows in place while others are added or
+/// removed around them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScrollAnchor {
     /// Nothing above the viewport moved.
@@ -5659,8 +5657,8 @@ fn scroll_to_row(inner: &Rc<Inner>, index: usize) {
     });
 }
 
-/// Debounced visible-message scan → `viewMessages`
-/// (`interaction-invariants.md §1-2`): fully visible rows only, the bottom
+/// Debounced visible-message scan → `viewMessages`: fully visible rows
+/// only, the bottom
 /// partially visible row counts only when it is the final row; sent only
 /// while the window is active; synthetic and unsent rows excluded.
 fn schedule_read_scan(inner: &Rc<Inner>) {
@@ -5714,8 +5712,9 @@ fn run_read_scan(inner: &Rc<Inner>) {
 }
 
 fn wire_focus_rescan(inner: &Rc<Inner>) {
-    // Re-run the visibility scan when the window regains focus — the
-    // documented Unigram gap, fixed (`interaction-invariants.md §2`).
+    // Re-run the visibility scan when the window regains focus: nothing is
+    // sent or queued while it is inactive, so messages left on screen would
+    // otherwise never be marked read.
     inner.window.connect_is_active_notify(clone!(
         #[strong]
         inner,
@@ -7406,7 +7405,7 @@ fn resend(inner: &Rc<Inner>, message_id: MessageId) {
 /// everyone" is offered; rows disappear only on the server-confirmed
 /// `updateDeleteMessages` (never optimistically). With several messages the
 /// options are intersected — "for everyone" is offered only when it is true
-/// of every one of them, which is how Unigram's popup computes it.
+/// of every one of them.
 fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
     if ids.is_empty() {
         return;
@@ -7431,10 +7430,9 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             let dialog =
                 adw::AlertDialog::new(Some(&heading), Some(&t!("chat-view-delete-cannot-undo")));
 
-            // The moderator's three extras, offered in the same dialog the
-            // way Unigram offers them: they are what somebody deleting spam
-            // wants in the same breath, and each is a box they can leave
-            // alone.
+            // The moderator's three extras, offered in the same dialog: they
+            // are what somebody deleting spam wants in the same breath, and
+            // each is a box they can leave alone.
             let extras = build_delete_extras(&inner, chat_id, &ids, &properties, &dialog);
 
             dialog.add_response("cancel", &t!("common-cancel"));
@@ -7512,7 +7510,7 @@ fn build_delete_extras(
         senders
     };
     // Every sender must be somebody else: sweeping or banning oneself is not
-    // what this dialog is for, and Unigram excludes the account the same way.
+    // what this dialog is for.
     let others_only = !senders.is_empty()
         && senders
             .iter()
@@ -8583,8 +8581,8 @@ fn run_selection_action(inner: &Rc<Inner>, id: &str, ids: &[MessageId]) {
         "forward-all" => forward_flow(inner, ids.to_vec()),
         "delete-all" => delete_flow(inner, ids.to_vec()),
         "copy-all" => {
-            // Unigram leaves selection mode once a bulk copy lands; keeping
-            // the check boxes up after the work is done only adds a step.
+            // Selection mode ends once a bulk copy lands; keeping the check
+            // boxes up after the work is done only adds a step.
             let after = Rc::clone(inner);
             copy_flow(inner, ids.to_vec(), move || {
                 after.selection.borrow_mut().clear();

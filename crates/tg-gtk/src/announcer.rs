@@ -1,7 +1,6 @@
-//! Announcer: the single gateway for screen-reader announcements
-//! (`rust-architecture.md` "Accessibility as architecture"). Implements the
-//! politeness + anti-chattiness policy matrix from
-//! `accessibility-observations.md §6`: every class has a window inside which
+//! Announcer: the single gateway for screen-reader announcements. Implements
+//! the politeness + anti-chattiness policy matrix: every class has a window
+//! inside which
 //! it is paced — repeats dropped, a count throttled, a burst of messages or a
 //! flapping connection held and said once when the window ends.
 
@@ -100,7 +99,7 @@ impl Class {
     }
 
     /// The lowest verbosity tier at which this class is still spoken. The
-    /// matrix in `accessibility-observations.md §6` prescribes exactly this:
+    /// policy matrix prescribes exactly this:
     /// the default tier announces new messages, failures, jump results,
     /// draft restore and connection loss — nothing else.
     fn min_verbosity(self) -> Verbosity {

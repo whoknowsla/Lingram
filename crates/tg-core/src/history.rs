@@ -1,7 +1,7 @@
-//! History window: the visible slice of one chat as an explicit row list
-//! (`subsystem-message-history.md`). All separator, grouping, divider, and
-//! trimming rules are pure functions here — testable headless, unlike
-//! Unigram's collection-embedded version.
+//! History window: the visible slice of one chat as an explicit row list.
+//! All separator, grouping, divider, and
+//! trimming rules are pure functions here, testable headless rather than
+//! embedded in a widget collection.
 //!
 //! Invariants maintained after every mutation:
 //! - messages ascending by id; no duplicates;
@@ -18,11 +18,11 @@
 
 use crate::types::{Message, MessageId, SendingState};
 
-/// Window cap proven by Unigram (ADR-5).
+/// Window cap (ADR-5).
 pub const MAX_WINDOW: usize = 200;
 
 /// Messages within this many seconds of the same sender attach into one
-/// visual group (`AreTogether`, 900 s).
+/// visual group (`are_together`, 900 s).
 const ATTACH_WINDOW_SECS: i64 = 900;
 
 // Variant size skew is fine: the window holds ≤ ~210 rows, and boxing the
@@ -180,7 +180,7 @@ impl HistoryWindow {
     }
 
     /// Builds the initial window from an ascending slice, inserting the
-    /// unread divider per `interaction-invariants.md §6`.
+    /// unread divider.
     pub fn reset_initial(
         &mut self,
         mut messages: Vec<Message>,
@@ -306,9 +306,8 @@ impl HistoryWindow {
     }
 
     /// Inserts a message at its place in id order, scanning from the tail
-    /// (messages almost always arrive newest-last, mirroring Unigram's
-    /// `NextIndexOf`). Rows before the insertion point that are separators
-    /// belong to the previous block.
+    /// (messages almost always arrive newest-last). Rows before the
+    /// insertion point that are separators belong to the previous block.
     ///
     /// A message whose id is already in the window replaces that row rather
     /// than standing beside it: one id, one row, or every lookup by id finds
@@ -331,7 +330,7 @@ impl HistoryWindow {
     }
 
     /// Inserts one live message. Caller must ensure `newest_loaded` — live
-    /// messages are discarded otherwise (`interaction-invariants.md §7`).
+    /// messages are discarded otherwise.
     pub fn push_live(&mut self, message: Message) -> bool {
         if !self.newest_loaded || self.contains(message.id) {
             return false;
@@ -393,8 +392,7 @@ impl HistoryWindow {
     }
 
     /// Window-cap trimming: drop rows at the edge opposite the load
-    /// direction and clear that edge's "fully loaded" flag (Unigram
-    /// `DialogViewModel.cs:927-942`).
+    /// direction and clear that edge's "fully loaded" flag.
     fn trim(&mut self, direction: LoadDirection) {
         let overflow = self.message_count().saturating_sub(MAX_WINDOW);
         if overflow == 0 {
@@ -461,11 +459,10 @@ impl HistoryWindow {
             .collect();
 
         // 2. Rebuild with date separators + attach flags. A date separator
-        // ends a sender group, as Unigram's does (`UpdateAttach(null, prev)`
-        // when `UpdateSeparatorOnInsert` adds one): two messages a minute
-        // apart across midnight are two groups, so the first message of the
-        // new day names its sender instead of reading as a continuation of a
-        // group the separator has already interrupted.
+        // ends a sender group: two messages a minute apart across midnight
+        // are two groups, so the first message of the new day names its
+        // sender instead of reading as a continuation of a group the
+        // separator has already interrupted.
         let mut entries: Vec<MessageEntry> = messages;
         let len = entries.len();
         let attached =
@@ -509,7 +506,7 @@ impl HistoryWindow {
     }
 }
 
-/// Unigram's `AreTogether` core rule: same sender, both plain messages
+/// The core grouping rule: same sender, both plain messages
 /// (service rows always break groups), sent within 900 s, same direction.
 fn are_together(a: &Message, b: &Message) -> bool {
     if a.is_service || b.is_service {

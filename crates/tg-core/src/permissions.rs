@@ -4,12 +4,10 @@
 //! that silently refuses everything typed into it is worse than no field,
 //! and a screen-reader user has no visual cue that it is inert.
 //!
-//! The rule is Unigram's, ported rather than copied
-//! (`TdExtensions.CanSendBasicMessages`, `ClientService.GetChatMemberStatus`):
-//! the chat-wide permissions apply to ordinary members, an administrator of a
-//! *broadcast channel* needs the explicit post right, and anyone who has left
-//! or been banned may not write at all. Private chats have no member status,
-//! so they fall back to the chat permissions exactly as Unigram does.
+//! The rule: the chat-wide permissions apply to ordinary members, an
+//! administrator of a *broadcast channel* needs the explicit post right, and
+//! anyone who has left or been banned may not write at all. Private chats
+//! have no member status, so they fall back to the chat permissions.
 
 use crate::types::{ChatKind, ChatMemberStatus, ChatPermissions};
 
@@ -107,9 +105,8 @@ pub fn send_rights(
         ChatMemberStatus::Restricted {
             is_member: false, ..
         } => (false, false),
-        // The member's own permissions, as Unigram reads them
-        // (`CanSendBasicMessages`); [`attach_rights`] says why they are not
-        // intersected with the chat's here.
+        // The member's own permissions; [`attach_rights`] says why they are
+        // not intersected with the chat's here.
         ChatMemberStatus::Restricted { permissions, .. } => (
             permissions.can_send_basic_messages,
             permissions.can_send_voice_notes,
@@ -141,7 +138,7 @@ pub fn send_rights(
     }
 }
 
-/// Unigram's thread-only membership exception: a public discussion group can
+/// The thread-only membership exception: a public discussion group can
 /// allow comments without joining it. TDLib signals that with a left member
 /// status plus `join_to_send_messages == false`; treating that as an ordinary
 /// left chat would hide a composer that the server accepts. Someone
@@ -205,8 +202,7 @@ pub fn discussion_join(
 ///
 /// Kept apart from [`SendRights`] because it answers a different question:
 /// `SendRights` decides whether the message box exists at all, this decides
-/// what goes *into* it. Gating mirrors Unigram's attach flyout
-/// (`ChatView.xaml.cs:2010-2051`): one chat permission per entry, and polls
+/// what goes *into* it. One chat permission gates each entry, and polls are
 /// additionally restricted by where a poll is meaningful at all.
 ///
 /// Its `Default` offers nothing, which is a real answer — no Attach button —
@@ -230,8 +226,7 @@ impl AttachRights {
 }
 
 /// The extra facts a *private* chat needs before it may carry a poll.
-/// Groups always may; a one-to-one chat only with a bot or with oneself
-/// (Unigram `ChatView.xaml.cs:2019-2024`).
+/// Groups always may; a one-to-one chat only with a bot or with oneself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PrivatePeer {
     pub is_bot: bool,
@@ -256,8 +251,7 @@ pub fn attach_rights(
         ChatMemberStatus::Creator { .. } | ChatMemberStatus::Administrator { .. } => {
             ChatPermissions::ALL
         }
-        // The member's own permissions alone, as Unigram's `CanSendPhotos`
-        // and `CanSendDocuments` read them. TDLib's effective rule intersects
+        // The member's own permissions alone. TDLib's effective rule intersects
         // them with the chat's (`DialogParticipantStatus::apply_restrictions`)
         // — except for a member who boosted the group past its
         // `unrestrict_boost_count`, whom the chat's restrictions do not bind,
@@ -280,8 +274,8 @@ pub fn attach_rights(
 }
 
 /// Where a poll can exist at all, independently of permissions. A broadcast
-/// channel is excluded for the same reason Unigram excludes it: the poll UI
-/// is a group affordance, and a subscriber list cannot answer one.
+/// channel is excluded because the poll UI is a group affordance, and a
+/// subscriber list cannot answer one.
 fn polls_are_meaningful(kind: &ChatKind, peer: PrivatePeer) -> bool {
     match kind {
         ChatKind::BasicGroup => true,
@@ -294,12 +288,11 @@ fn polls_are_meaningful(kind: &ChatKind, peer: PrivatePeer) -> bool {
 /// Whether deleting this chat can also delete it for the other person, i.e.
 /// whether the delete dialog offers the "Also delete for {name}" choice.
 ///
-/// Unigram's rule (`DeleteChatPopup.xaml.cs:43`): a real user on the other
-/// side, not oneself, the server says `can_be_deleted_for_all_users`, and not
-/// a secret chat — a secret chat is deleted through `deleteChat`, which has
-/// no revoke flag to offer. Groups and channels are excluded because their
-/// delete path leaves the chat first; "for everyone" is not what it means
-/// there.
+/// The rule: a real user on the other side, not oneself, the server says
+/// `can_be_deleted_for_all_users`, and not a secret chat — a secret chat is
+/// deleted through `deleteChat`, which has no revoke flag to offer. Groups and
+/// channels are excluded because their delete path leaves the chat first;
+/// "for everyone" is not what it means there.
 pub fn delete_offers_revoke(
     kind: &ChatKind,
     can_be_deleted_for_all_users: bool,
@@ -315,11 +308,10 @@ pub fn delete_offers_revoke(
 
 /// Whether this chat's auto-delete timer can be changed from here.
 ///
-/// Ported from Unigram's flyout gate (`ProfileHeader.xaml.cs:1492`): anyone
-/// may set it in a one-to-one chat that is not their own Saved Messages, and
-/// in a group or channel only someone who may change its info. TDLib would
-/// refuse the rest, and a control that is always refused is worse than no
-/// control for a user who cannot see it grey out.
+/// Anyone may set it in a one-to-one chat that is not their own Saved
+/// Messages, and in a group or channel only someone who may change its info.
+/// TDLib would refuse the rest, and a control that is always refused is worse
+/// than no control for a user who cannot see it grey out.
 ///
 /// "May change its info" is TDLib's own answer
 /// (`set_dialog_message_ttl` asks `can_change_info_and_settings` of the

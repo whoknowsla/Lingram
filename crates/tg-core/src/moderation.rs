@@ -1,30 +1,27 @@
 //! Group and channel moderation: who may act on whom, and what the action is.
 //!
-//! Every decision here is a port of Unigram's, and every one of them is a
-//! *pure* function for the same reason the message menu is: the popup menu,
-//! the member list, the rights editor and the tests all have to agree about
-//! what this account may do, and a rule that lives in a widget callback
-//! cannot be checked.
+//! Every decision here is a *pure* function for the same reason the message
+//! menu is: the popup menu, the member list, the rights editor and the tests
+//! all have to agree about what this account may do, and a rule that lives in
+//! a widget callback cannot be checked.
 //!
-//! The three gating predicates are `ProfileMembersTabPage.xaml.cs`'s
-//! `MemberPromote_Loaded`, `MemberRestrict_Loaded` and `MemberRemove_Loaded`
-//! ported line for line. They read shorter here only because
-//! `ChatMemberStatus::rights` already reports a creator as holding every
-//! right, which is what TDLib's own description of `chatMemberStatusCreator`
-//! says it is — Unigram spells the owner out as a separate arm each time.
+//! The three gating predicates are `can_promote`, `can_restrict` and
+//! `can_remove`. They stay short because `ChatMemberStatus::rights` already
+//! reports a creator as holding every right, which is what TDLib's own
+//! description of `chatMemberStatusCreator` says it is, so the owner needs no
+//! separate arm.
 //!
 //! Two rules are worth stating outright, because breaking either is silent:
 //!
 //! - **A right that is not applicable to this chat is written as `false`,
-//!   never carried over.** Unigram's promote does exactly this
-//!   (`channel && _canEditMessages`, `!channel && _canPinMessages`), and it
-//!   matters because a supergroup that was once a channel, or a draft built
-//!   from a member of another chat, would otherwise send TDLib a right the
-//!   chat cannot honour.
+//!   never carried over** (editing messages exists only in a channel, pinning
+//!   them only outside one). It matters because a supergroup that was once a
+//!   channel, or a draft built from a member of another chat, would otherwise
+//!   send TDLib a right the chat cannot honour.
 //! - **An administrator left holding nothing is a demotion**, not an
-//!   administrator with an empty menu — Unigram's `hasNoRights` turns the
-//!   write into `chatMemberStatusMember`, which is what the server would do
-//!   with it anyway.
+//!   administrator with an empty menu: the write becomes
+//!   `chatMemberStatusMember`, which is what the server would do with it
+//!   anyway.
 
 use crate::actions::MenuEntry;
 use crate::types::{ChatAdministratorRights, ChatKind, ChatMemberStatus, ChatPermissions, UserId};
@@ -39,9 +36,8 @@ pub enum MemberAction {
     Promote { editing: bool },
     /// Restrict what they may send, or change an existing restriction.
     Restrict { editing: bool },
-    /// Remove them from the chat. TDLib has no "remove": Unigram writes
-    /// `chatMemberStatusBanned` and so does this, which is also what lets
-    /// them be added back.
+    /// Remove them from the chat. TDLib has no "remove": this writes
+    /// `chatMemberStatusBanned`, which is also what lets them be added back.
     Remove,
     /// Lift a ban or a restriction, from the Removed and Restricted lists.
     Reinstate,
@@ -58,8 +54,8 @@ impl MemberAction {
         }
     }
 
-    /// `is_channel` changes only the wording, as it does in Unigram
-    /// (`ChannelRemoveUser` against `KickFromGroup`).
+    /// `is_channel` changes only the wording: "Remove from channel" against
+    /// "Remove from group".
     pub fn label(self, is_channel: bool) -> String {
         match self {
             MemberAction::OpenChat => t!("core-member-open-chat"),
@@ -160,7 +156,7 @@ pub fn can_remove(context: &MemberContext) -> bool {
     if context.member_status.is_creator() || context.member_is_locked() || context.is_self() {
         return false;
     }
-    // Unigram's one basic-group exception: an administrator there may remove
+    // The one basic-group exception: an administrator there may remove
     // only the members they invited themselves, whatever their rights say.
     if matches!(context.kind, ChatKind::BasicGroup) && context.my_status.is_administrator() {
         return context.invited_by_me;
@@ -209,8 +205,8 @@ pub fn member_menu(context: &MemberContext) -> Vec<MenuEntry<MemberAction>> {
 }
 
 /// One editable administrator right. `can_manage_chat` is deliberately not
-/// here: Unigram does not offer it either, TDLib derives it, and the field is
-/// still carried through the round trip by `ChatAdministratorRights`.
+/// here: TDLib derives it, and the field is still carried through the round
+/// trip by `ChatAdministratorRights`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminRight {
     ChangeInfo,
@@ -299,12 +295,13 @@ impl AdminRight {
     }
 }
 
-/// Which rights exist at all in this chat, in the order Unigram lists them.
+/// Which rights exist at all in this chat, in the order the rights editor
+/// lists them.
 ///
 /// A basic group answers with none: TDLib's own schema says "in basic groups,
-/// administrators have all applicable rights", and Unigram hides the whole
-/// panel there. A rights editor of unmovable check boxes would be a screenful
-/// of tab stops that change nothing.
+/// administrators have all applicable rights", so the whole panel is hidden
+/// there. A rights editor of unmovable check boxes would be a screenful of
+/// tab stops that change nothing.
 pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
     let is_channel = match kind {
         ChatKind::Supergroup { is_channel } => *is_channel,
@@ -346,12 +343,11 @@ pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
 /// An existing administrator keeps what they hold of the rights this chat
 /// has — one it does not offer has no check box, and [`promotion_status`]
 /// writes it as `false` whatever the draft says, so the draft starts without
-/// it rather than disagreeing with what Save will write. Anybody else starts with
-/// everything applicable *except* the power to appoint further
-/// administrators, which is Unigram's rule
-/// (`CanPromoteMembers = member.Status is ChatMemberStatusCreator`) and
-/// Telegram's convention: handing out the right to hand out rights is the one
-/// thing a new administrator does not get by default.
+/// it rather than disagreeing with what Save will write. Anybody else starts
+/// with everything applicable *except* the power to appoint further
+/// administrators, which is Telegram's convention: handing out the right to
+/// hand out rights is the one thing a new administrator does not get by
+/// default.
 pub fn initial_promotion_rights(
     kind: &ChatKind,
     is_forum: bool,
@@ -382,8 +378,8 @@ pub fn initial_promotion_rights(
             continue;
         }
         if right == AdminRight::IsAnonymous {
-            // Anonymity is a choice about how they appear, not a power. It
-            // starts off, as it does in Unigram.
+            // Anonymity is a choice about how they appear, not a power, so
+            // it starts off.
             continue;
         }
         // Never more than the account doing the promoting holds: TDLib
@@ -424,8 +420,8 @@ fn intersect(
 /// to `false`, every right `actor` does not hold left out, and an empty set
 /// turned into a demotion.
 ///
-/// The masking and the demotion are Unigram's: its `channel && …` /
-/// `!channel && …` write, and its `hasNoRights`. Two things are not:
+/// The masking and the demotion are the two rules stated at the top of this
+/// module. Two more apply here:
 ///
 /// - The draft is capped by the actor's own rights here as well as where it
 ///   starts, because TDLib rejects the whole request for one right too many.
@@ -487,10 +483,9 @@ pub fn promotion_status(
 /// from the current time" is restricted forever.
 const SHORTEST_RESTRICTION: i64 = 30;
 
-/// How long a restriction or a ban lasts. Unigram's list verbatim
-/// (`SupergroupEditRestrictedViewModel`), minus its custom-date entry — a
-/// date picker is a surface this client does not have, and is recorded as a
-/// gap rather than approximated.
+/// How long a restriction or a ban lasts: a fixed list of durations, with no
+/// custom-date entry — a date picker is a surface this client does not have,
+/// and is recorded as a gap rather than approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestrictionDuration {
     /// Keep the expiry the restriction already has. Offered only when there
@@ -653,9 +648,9 @@ pub fn restriction_until(status: ChatMemberStatus) -> i64 {
 /// Whether this account may hand the chat over to this member.
 ///
 /// Only an owner may, never to another owner, never to a bot or a deleted
-/// account, and — Unigram's rule, which is really Telegram's — only once the
-/// member already holds every right the chat has, so ownership is never the
-/// first privilege somebody is given.
+/// account, and — Telegram's rule — only once the member already holds every
+/// right the chat has, so ownership is never the first privilege somebody is
+/// given.
 pub fn can_transfer_ownership(
     kind: &ChatKind,
     is_forum: bool,
@@ -681,10 +676,9 @@ pub fn can_transfer_ownership(
 /// What a moderator may do to the *senders* of the messages being deleted,
 /// beside deleting them.
 ///
-/// Unigram puts all three in its delete dialog (`DeleteMessagesPopup`) rather
-/// than in a menu of their own, and that is the right place: they are the
-/// things somebody deleting spam wants in the same breath, and each is a
-/// check box they can leave alone.
+/// All three sit in the delete dialog rather than in a menu of their own,
+/// and that is the right place: they are the things somebody deleting spam
+/// wants in the same breath, and each is a check box they can leave alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeleteExtras {
     /// Sweep every message these senders have posted here.
@@ -706,8 +700,7 @@ impl DeleteExtras {
 /// All of them need a supergroup: `deleteChatMessagesBySender` and
 /// `reportSupergroupSpam` are supergroup requests, and a basic group's
 /// administrator cannot ban at all. None of them is offered for one's own
-/// messages — Unigram excludes the account itself from the sender list it
-/// builds these from.
+/// messages: the account itself is never among the senders they act on.
 pub fn delete_extras(
     kind: &ChatKind,
     my_status: ChatMemberStatus,
@@ -753,7 +746,8 @@ pub fn slow_mode_options(current: i64) -> Vec<i64> {
 }
 
 /// Which member list a page is showing. TDLib's `SupergroupMembersFilter`,
-/// narrowed to the four Unigram gives a page of its own.
+/// narrowed to the four a moderator works from: recent members,
+/// administrators, restricted and removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemberFilter {
     #[default]
@@ -815,10 +809,9 @@ impl MemberFilter {
 
 /// Why one person could not be added to a chat.
 ///
-/// Unigram turns the server's refusal into a sentence per cause
-/// (`AlertsService.ShowAddUserAlert`). Reporting every refusal as a privacy
-/// setting — what this client once did — blames the person for a full group,
-/// a spam limit or a dropped connection.
+/// The server's refusal becomes a sentence per cause. Reporting every
+/// refusal as a privacy setting — what this client once did — blames the
+/// person for a full group, a spam limit or a dropped connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddMemberRefusal {
     /// `USER_PRIVACY_RESTRICTED`: they do not let people add them.
@@ -935,9 +928,8 @@ mod tests {
         let c = context(GROUP, ChatMemberStatus::OWNER, locked);
         assert!(!can_restrict(&c));
         assert!(!can_remove(&c));
-        // Promotion is deliberately *not* gated on can_be_edited, exactly as
-        // Unigram leaves it: the server decides, and the editor it opens is
-        // read-only in that case.
+        // Promotion is deliberately *not* gated on can_be_edited: the server
+        // decides, and the editor it opens is read-only in that case.
         assert!(can_promote(&c));
     }
 

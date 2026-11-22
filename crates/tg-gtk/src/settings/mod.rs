@@ -12,7 +12,7 @@
 //!
 //! * **Server settings are read back, never assumed.** A category loads from
 //!   TDLib each time it is opened, because another device can change any of
-//!   it at any moment (`design-lessons.md`).
+//!   it at any moment.
 //! * **One accessible control per setting.** Rows are libadwaita rows
 //!   (`SwitchRow`, `EntryRow`), which carry their own labels, roles and
 //!   states, so a screen reader reads "Message preview, switch, on" without
@@ -503,8 +503,7 @@ impl Category {
 /// Registers the reload a category runs every time its page is opened.
 ///
 /// Named for what it guarantees rather than for the widget event behind it:
-/// server settings are read back on every visit, never cached and assumed
-/// (`design-lessons.md`).
+/// server settings are read back on every visit, never cached and assumed.
 pub(crate) fn on_open(category: &Category, load: impl Fn() + 'static) {
     *category.0.load.borrow_mut() = Some(Rc::new(load));
 }

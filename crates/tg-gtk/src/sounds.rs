@@ -1,13 +1,13 @@
 //! In-app sound cues for sent and received messages.
 //!
-//! Unigram's rule (`DialogViewModel.PlaySound`, `Common/SoundEffects.cs`):
-//! play only while the window is active, and skip the cue for muted chats.
-//! The audio itself is Unigram's (see `assets/sounds/README.md`); it is
-//! embedded so a release artifact needs no asset directory.
+//! The rule: play only while the window is active, and skip the cue for
+//! muted chats. The audio is embedded so a release artifact needs no asset
+//! directory; for where it comes from and its licence, see
+//! `assets/sounds/README.md`.
 //!
 //! A sound is a cue, never a substitute for speech — every event that plays
-//! one is also announced or readable on the row (design-lessons.md: "sound as
-//! the only new-message cue is insufficient for AT").
+//! one is also announced or readable on the row, because a sound alone is
+//! not enough for someone using a screen reader.
 
 use std::cell::RefCell;
 use std::num::NonZeroU32;

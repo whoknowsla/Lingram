@@ -364,8 +364,7 @@ rules are added or removed.
 45. **The file chooser is the desktop's own.** `gtk::FileDialog` is
     portal-backed and already keyboard-complete and known to Orca; a
     hand-built browser would be a worse copy. It cannot carry extra fields,
-    so the caption is a second dialog, the same split Unigram makes between
-    its picker and `SendFilesPopup`.
+    so the caption is a second dialog that follows the picker.
 
 46. **A form refuses bad input before it closes, and says why.** An error
     from TDLib after a dialog has closed cannot be connected back to what was
@@ -389,13 +388,12 @@ rules are added or removed.
 
 48. **The group and channel editor works from decisions, and never traps the
     user.** `tg_core::chat_admin` decides who may edit what (`edit_sections`,
-    after Unigram's `CanChangeInfo`, `CanInviteUsers` and
-    `CanRestrictMembers`), whether a public link is valid (`username_problem`,
-    after Unigram's `IsValidUsername`) and which writes a save needs in which
-    order (`plan`). The profile's Edit entry is offered only when at least one
-    section would be visible, so nobody meets an empty page. "Public" means
-    `usernames.active_usernames` is not empty, never `editable_username`, as
-    Unigram's `HasActiveUsername` reads it. A basic group is upgraded with
+    from the rights to change information, invite users and restrict
+    members), whether a public link is valid (`username_problem`) and which
+    writes a save needs in which order (`plan`). The profile's Edit entry is
+    offered only when at least one section would be visible, so nobody meets
+    an empty page. "Public" means `usernames.active_usernames` is not empty,
+    never `editable_username`. A basic group is upgraded with
     `upgradeBasicGroupChatToSupergroupChat` before a write that needs a
     supergroup, every later request uses the new chat id, and the profile and
     conversation follow it. A partial save re-reads the chat before Save is
@@ -440,13 +438,12 @@ rules are added or removed.
 
 ## Conversation features
 
-54. **Reactions are outside the message narration.** Unigram appends every
-    reaction to the row's automation name; here `message_row_label` leaves
-    them out so arrowing through a busy history stays concise. `Tab` from a
-    message with reactions reveals one bounded list; its rows say the emoji,
-    the count and whether the user chose it (`tg_summary::reaction_label`),
-    `Up` and `Down` move inside it, and `Shift+Tab` returns to the same
-    message (invariant 18).
+54. **Reactions are outside the message narration.** `message_row_label`
+    leaves reactions out of the row's name so arrowing through a busy history
+    stays concise. `Tab` from a message with reactions reveals one bounded
+    list; its rows say the emoji, the count and whether the user chose it
+    (`tg_summary::reaction_label`), `Up` and `Down` move inside it, and
+    `Shift+Tab` returns to the same message (invariant 18).
 
 55. **A bot's buttons and a message's links are one focus region.** `Tab` from
     the message reveals it, `prepare_focused_bot_items` returning `None` means
@@ -471,24 +468,22 @@ rules are added or removed.
     composer, **Attach**, **Emoji picker** and the record button together, a
     `Status` label states the reason from `tg_summary::send_restriction_reason`,
     and the `Escape` ladder is told there is no composer. The decision is
-    `tg_core::permissions::send_rights`, after Unigram's
-    `CanSendBasicMessages`; `Store::send_rights` answers `SecretChatPending`
-    or `SecretChatClosed` for a secret chat that is not ready and `Blocked`
-    for a blocked person, before any chat permission is read. Where the
-    **Join discussion** or unblock button takes the message box's place, it is
-    the composer's tab stop.
+    `tg_core::permissions::send_rights`; `Store::send_rights` answers
+    `SecretChatPending` or `SecretChatClosed` for a secret chat that is not
+    ready and `Blocked` for a blocked person, before any chat permission is
+    read. Where the **Join discussion** or unblock button takes the message
+    box's place, it is the composer's tab stop.
 
 59. **A secret chat's key exchange is spoken where the user already is.**
-    Unigram draws a banner; here `tg_summary::secret_chat_state_label` is the
+    There is no separate banner: `tg_summary::secret_chat_state_label` is the
     chat row's preview (a secret row never speaks message content) and the
     header status. The header form omits the person's name, because the title
     is read just before it.
 
-60. **The encryption key is text, not a picture.** Unigram's `IdenticonPopup`
-    draws an identicon; here only the hexadecimal fingerprint is shown,
-    grouped four bytes at a time for checking by ear
-    (`tg_summary::encryption_key_text`), in a selectable `TextView` with a
-    copy button. A pending chat says it has no key yet.
+60. **The encryption key is text, not a picture.** No identicon is drawn;
+    only the hexadecimal fingerprint is shown, grouped four bytes at a time
+    for checking by ear (`tg_summary::encryption_key_text`), in a selectable
+    `TextView` with a copy button. A pending chat says it has no key yet.
 
 61. **A timer set elsewhere is shown, not rounded away.**
     `tg_core::secret::self_destruct_options_for` inserts the chat's current

@@ -14,8 +14,7 @@ pub struct SecretChatFailure {
 }
 
 impl Session {
-    /// Creates a secret chat with a user and returns the chat to open, the
-    /// port of Unigram's `CreateSecretChat` (`ProfileViewModel.cs:918`). Like
+    /// Creates a secret chat with a user and returns the chat to open. Like
     /// Saved Messages this subscribes *before* the request: TDLib emits
     /// `updateNewChat` (and `updateSecretChat`) ahead of the response, and
     /// opening the returned id before the reducer has applied them would find

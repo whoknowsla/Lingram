@@ -1,17 +1,16 @@
 //! Keyboard shortcuts: which commands have one, what each defaults to, where
 //! its key is heard, and which keys the user may give it instead.
 //!
-//! Unigram keeps the same table in `ShortcutsService.cs` — a command enum, a
-//! default per command, overrides read back from a `shortcuts.json` — and its
-//! answer to a key that is already taken is to take it (`Update` replaces
-//! whatever the chord held). This module ports that model and adds the two
-//! things a keyboard-only user needs from it that Unigram leaves out:
+//! The model is one table — a command enum, a default per command, overrides
+//! read back from the settings file — and a key that is already taken is
+//! taken: assigning it replaces whatever the chord held. On top of that come
+//! the two things a keyboard-only user needs from it:
 //!
 //! * **A key that would break typing or moving is refused outright**
-//!   ([`accepts`]). Unigram refuses a bare modifier and a bare key other than
-//!   F1–F24 (`TryGetShortcut`); here that is the rule for every command heard
-//!   while a text field may have focus, and the message history — a list,
-//!   where `r` has always meant Reply — may also have plain keys.
+//!   ([`accepts`]). A bare modifier and a bare key other than F1–F24 are
+//!   refused for every command heard while a text field may have focus; the
+//!   message history — a list, where `r` has always meant Reply — may also
+//!   have plain keys.
 //! * **Nothing loses its key in silence.** Taking a chord reports who held it
 //!   ([`Keymap::conflicts`]), so the editor can say so before the user
 //!   confirms and the settings file records the loser as having none.
@@ -709,7 +708,8 @@ fn is_modifier_key(key: &str) -> bool {
     )
 }
 
-/// F1 to F24, the one kind of plain key Unigram lets any shortcut have.
+/// F1 to F24, the one kind of plain key any shortcut may have, wherever it
+/// is heard.
 fn is_function_key(key: &str) -> bool {
     key.strip_prefix('F')
         .filter(|number| !number.starts_with('0'))
@@ -1358,8 +1358,8 @@ mod tests {
         assert!(Keymap::new(&overrides).is_default(Command::Reply));
     }
 
-    /// Unigram's rule: a chord that is taken is taken. Here the command it was
-    /// taken from is returned, so it can be said, and left without one.
+    /// A chord that is taken is taken. The command it was taken from is
+    /// returned, so it can be said, and left without one.
     #[test]
     fn taking_a_chord_leaves_its_holder_without_one() {
         let mut overrides = Overrides::default();

@@ -1,10 +1,9 @@
 //! This client's own preferences, persisted as JSON.
 //!
-//! Unigram splits the same surface in two — `SettingsService` for local
-//! preferences, TDLib calls for account settings — and that split matters
-//! here too: these are ours to persist, everything in `account.rs` is server
-//! state that must be read back rather than assumed
-//! (`subsystem-application-state.md`, `design-lessons.md`).
+//! Settings are split in two — this file for local preferences, TDLib calls
+//! for account settings — and the split matters: these are ours to persist,
+//! everything in `account.rs` is server state that must be read back rather
+//! than assumed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +17,7 @@ use crate::types::UserId;
 use tg_i18n::t;
 
 /// How much the client says out loud. The tiers come from the announcement
-/// policy matrix (`accessibility-observations.md §6`), which prescribes a
-/// user-selectable verbosity with "important" as the default.
+/// policy: a user-selectable verbosity with "important" as the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Verbosity {
@@ -315,11 +313,11 @@ fn read_field<T: serde::de::DeserializeOwned>(
 ///
 /// TDLib takes these (`setAutoDownloadSettings`) but cannot give them back —
 /// it offers only presets (`getAutoDownloadSettingsPresets`) — so a switch
-/// drawn from the server can only ever show a guess. Unigram keeps what it
-/// wrote (`SettingsService.AutoDownload`) and so does this: the switch shows
-/// the last answer that the server accepted, and a preset only until there
-/// is one. Keyed by the account's Telegram user id, because the setting
-/// belongs to an account while this file is shared by all of them.
+/// drawn from the server can only ever show a guess. What was written is
+/// kept here instead: the switch shows the last answer that the server
+/// accepted, and a preset only until there is one. Keyed by the account's
+/// Telegram user id, because the setting belongs to an account while this
+/// file is shared by all of them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AutoDownloadChoices(BTreeMap<String, bool>);

@@ -156,10 +156,9 @@ Two ordering rules hold this together:
 
 - **Never publish before writing.** The reducer writes the store and then
   publishes, so any consumer that reads after receiving an event sees at
-  least the state the event describes. This is Unigram's "cache consistent
-  before events fire" rule (`ClientService.OnResult`), without running
-  subscriber code on the receive thread (`crates/tg-core/src/reducer.rs`,
-  module comment).
+  least the state the event describes: the cache is consistent before an
+  event fires, without running subscriber code on the receive thread
+  (`crates/tg-core/src/reducer.rs`, module comment).
 - **Subscribe before taking the snapshot.** A surface subscribes first and
   then loads its initial state; events that arrive during the load queue up
   and are applied afterwards, so nothing can fall between the snapshot and
@@ -182,9 +181,9 @@ answer, and completes the waiting `oneshot`. An answer whose `@type` is
 `error` becomes `TdError::Api` with TDLib's code and message.
 
 `@extra` is managed entirely by `td-client`; callers must not set it. This is
-TDLib's stock correlation mechanism. Unigram uses an out-of-band request
-identifier that only exists in a modified tdjson, and that must not be
-reproduced (`crates/td-client/src/ffi.rs`, module comment).
+TDLib's stock correlation mechanism; an out-of-band request identifier that
+only exists in a modified tdjson must not be used
+(`crates/td-client/src/ffi.rs`, module comment).
 
 Details, including detached requests and shutdown, are in
 [working with TDLib](tdlib.md).
@@ -308,30 +307,26 @@ screens' error label).
 
 ### ADR-5: A bounded history window
 
-An open conversation holds at most 200 messages in memory, the window size
-proven by Unigram (`crates/tg-core/src/history.rs`, `MAX_WINDOW`). When a page
-pushes the window over the cap, rows are trimmed from the end opposite the
-load and that end's "fully loaded" flag is cleared, so it can be loaded again
-(`HistoryWindow::trim`, after Unigram's `DialogViewModel`). The GTK layer
-corrects the scroll position for rows that move as a page lands
-(`ScrollAnchor` in `crates/tg-gtk/src/chat_view.rs`). This keeps memory and
-the accessibility tree small, which matters because Orca walks the tree.
+An open conversation holds at most 200 messages in memory
+(`crates/tg-core/src/history.rs`, `MAX_WINDOW`). When a page pushes the window
+over the cap, rows are trimmed from the end opposite the load and that end's
+"fully loaded" flag is cleared, so it can be loaded again
+(`HistoryWindow::trim`). The GTK layer corrects the scroll position for rows
+that move as a page lands (`ScrollAnchor` in `crates/tg-gtk/src/chat_view.rs`).
+This keeps memory and the accessibility tree small, which matters because Orca
+walks the tree.
 
 Nothing else about a closed conversation is retained on the client: there is
 no cache of conversation controllers and no saved scroll position; the
 history is loaded from TDLib again when the conversation is reopened.
 
-## Unigram as the behavioural reference
+## Choices TDLib leaves to the client
 
 Where TDLib leaves a choice to the client (request order at start-up, how
 to page a history, what counts as the end of a list, which options to set
-before `setTdlibParameters`), Lingram does what Unigram does and says so in
-a comment naming the Unigram source file, for example `ClientService.cs`
-in `crates/tg-core/src/reducer.rs` or `DialogViewModel.cs` in
-`crates/tg-core/src/history.rs`. Where Lingram deliberately differs, the
-comment says why. The account registry, for example, adopts unknown
-database directories where Unigram deletes them, so that a lost registry file
-can never cost the user a message database (`crates/tg-core/src/accounts.rs`,
-module comment). Numbered
-invariants, including the recorded divergences, are listed in
+before `setTdlibParameters`), a comment at the code says what Lingram chose
+and why. The account registry, for example, adopts unknown database
+directories rather than deleting them, so that a lost registry file can never
+cost the user a message database (`crates/tg-core/src/accounts.rs`, module
+comment). Numbered invariants are listed in
 [design decisions](design-decisions.md).

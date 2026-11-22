@@ -480,8 +480,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                                 }
                             ));
                             // Its address and sign-in details go with it, and
-                            // nothing here brings them back: asked first, as
-                            // Unigram does (`SettingsProxyViewModel`).
+                            // nothing here brings them back: asked first.
                             remove.connect_clicked(clone!(
                                 #[strong]
                                 ctx,

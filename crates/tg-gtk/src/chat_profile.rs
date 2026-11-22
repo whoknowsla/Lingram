@@ -1,17 +1,17 @@
 //! Conversation profile/details surface opened from the chat title.
 //!
-//! Unigram's profile is a set of tabs (`ProfileTabsViewModel`) and so is this
-//! one: the facts, who is in the chat, and what has been sent in it. Which
-//! tabs exist is `tg_core::profile::profile_tabs` — a tab that could only
-//! ever say "not available" is a tab stop that costs a keystroke for
-//! nothing, so a channel that hides its members simply has no Members tab.
+//! The profile is a set of tabs: the facts, who is in the chat, and what has
+//! been sent in it. Which tabs exist is `tg_core::profile::profile_tabs` — a
+//! tab that could only ever say "not available" is a tab stop that costs a
+//! keystroke for nothing, so a channel that hides its members simply has no
+//! Members tab.
 //!
-//! Two divergences from Unigram, both deliberate:
+//! Two deliberate choices:
 //!
-//! - Unigram gives every media kind its own tab and hides the ones whose
-//!   count is zero, so the tab list changes shape between chats. Here there
-//!   is one Media tab with a filter chooser: the tab list is stable, and the
-//!   kind is a value the user sets rather than a place they have to find.
+//! - One Media tab with a filter chooser, rather than a tab per media kind
+//!   with the empty ones hidden, which would make the tab list change shape
+//!   between chats. The tab list is stable, and the kind is a value the user
+//!   sets rather than a place they have to find.
 //! - Rows that carry an identifier — a username, a phone number, an invite
 //!   link — copy it on Enter. That is the only thing anyone does with them,
 //!   and the row says so in its own name rather than leaving the keyboard

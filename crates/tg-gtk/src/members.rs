@@ -1,7 +1,7 @@
 //! The profile's Members tab: the lists, and what a moderator may do from
 //! them.
 //!
-//! There is one list with a chooser rather than Unigram's four separate pages
+//! There is one list with a chooser rather than four separate pages
 //! (Members, Administrators, Restricted, Removed). It is the same decision the
 //! Media tab already made here and for the same reason: a stable list of tabs
 //! whose *value* changes is one thing to learn, where a tab strip that grows
