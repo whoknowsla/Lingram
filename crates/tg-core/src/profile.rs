@@ -133,27 +133,8 @@ mod tests {
 
     fn profile(kind: ChatKind, can_get_members: bool) -> ChatProfile {
         ChatProfile {
-            title: "Chat".to_owned(),
-            kind,
-            user_kind: None,
-            is_saved_messages: false,
-            username: String::new(),
-            phone_number: String::new(),
-            about: String::new(),
-            presence: None,
-            is_premium: false,
-            member_count: None,
-            invite_link: String::new(),
-            message_auto_delete_time: 0,
-            can_set_auto_delete: false,
-            can_edit: false,
             can_get_members,
-            secret_chat: None,
-            can_block: false,
-            is_blocked: false,
-            can_report: false,
-            can_read_event_log: false,
-            supergroup_id: 0,
+            ..ChatProfile::bare(1, kind, "Chat".to_owned())
         }
     }
 

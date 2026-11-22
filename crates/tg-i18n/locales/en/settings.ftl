@@ -246,6 +246,8 @@ settings-calls-unavailable = Call media unavailable
 # $script is the path of the script that installs the engine, which the
 # user types to run it: it is never translated.
 settings-calls-unavailable-subtitle = Run { $script }, then restart Lingram
+settings-calls-join-unmuted = Join video chats with the microphone on
+settings-calls-join-unmuted-subtitle = Off: you join muted and unmute yourself. A chat whose administrators mute new participants keeps you muted either way.
 settings-calls-engine = Call media engine
 settings-calls-engine-no-version = NTgCalls, version not reported
 settings-calls-camera = Camera
@@ -315,6 +317,11 @@ settings-devices-remove-proxy-body = Its address, port and sign-in details are d
 settings-devices-direct = Connect directly
 settings-devices-direct-subtitle = Stop using any proxy
 settings-devices-direct-button = Use no proxy
+settings-devices-remove-all-proxies = Remove all proxies
+settings-devices-remove-all-proxies-subtitle = Removes every saved proxy, and Lingram connects directly
+settings-devices-remove-all-proxies-button = Remove all…
+settings-devices-remove-all-proxies-heading = Remove all proxies?
+settings-devices-remove-all-proxies-body = Every saved proxy is removed, with its address and sign-in details, and Lingram connects to Telegram directly. This cannot be undone.
 settings-devices-connecting-directly = Connecting directly
 
 ## Adding a proxy.

@@ -296,7 +296,8 @@ Otherwise the **Share screen** button is not shown, and `Ctrl+Shift+S` says
    window. Lingram says "Starting screen sharing", then "Sharing your screen
    with the call" once it runs.
 2. The button becomes **Stop sharing screen**.
-3. To stop, press it or `Ctrl+Shift+S` again. Lingram says urgently "Screen
+3. To stop, press it or `Ctrl+Shift+S` again. Once the call library confirms
+   that your screen is no longer captured, Lingram says urgently "Screen
    sharing stopped. Your screen is no longer shared".
 
 The way to stop is always offered while you share, whatever happens to the
@@ -312,6 +313,16 @@ send.
 
 If sharing could not start, Lingram says "The screen could not be shared. The
 call is still connected".
+
+### If sharing stops by itself
+
+Sharing can stop without you asking: when the screen capture ends, for
+example because ffmpeg quits, or when the share's own connection to the
+video chat is lost. Lingram then says urgently "Screen sharing stopped
+because the screen capture ended. Your screen is no longer shared" or
+"Screen sharing stopped because its connection was lost. Your screen is no
+longer shared". The button becomes **Share screen** again, and you can start
+a new share.
 
 ## Audio and camera devices
 
@@ -345,6 +356,16 @@ If the device you chose in Settings is unplugged, it stays in the list as its
 name followed by "not connected", and Lingram uses the system default
 meanwhile. When you plug it back in, Lingram uses it again. Your choice is
 never silently replaced by **System default**.
+
+## If the call engine stops responding
+
+When a call or video chat ends, Lingram waits up to five seconds for the call
+library to stop. If it does not, Lingram leaves it running in the background,
+so that Lingram itself keeps responding, and says urgently "The call engine
+stopped responding and is still running. Your microphone, or a screen you
+were sharing, may still be in use until you quit Lingram". In that case
+Lingram does not say that screen sharing stopped, because it cannot be sure.
+Quit Lingram to be certain that the microphone and the screen are released.
 
 ## When calls are unavailable
 

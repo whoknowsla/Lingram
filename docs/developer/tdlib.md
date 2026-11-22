@@ -284,3 +284,13 @@ TDLib applies the queued options when it initialises
 `send_language_options`). `Session::close` puts its own `close` request
 inside its time limit for the same reason. Start-up as a whole is described
 in [state and sessions](state-and-sessions.md#start-up-of-a-client).
+
+### Some Telegram links have no internal link type
+
+`getInternalLinkType` answers a `tg:` link it does not know, such as
+`tg://user?id=…`, with `internalLinkTypeUnknownDeepLink` and the link
+itself. Lingram reads the person out of that link
+(`tg_core::links::link_user_id`, read the way TDLib's own
+`LinkManager::get_link_user_id` reads it when such a link becomes a mention)
+and opens their chat; any other unknown link is said to be unsupported. See
+invariant 158 in [design decisions](design-decisions.md).

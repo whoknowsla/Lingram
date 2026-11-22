@@ -3,35 +3,40 @@
 //! Every field is a real labelled row, every changing validation message is a
 //! status, and every irreversible send has a cancel-default review dialog.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::gio;
+use tg_core::mini_app::InvoiceStatus;
 use tg_core::payment::{
-    self, Address, CardInput, Invoice, OrderInfo, PaymentForm, PaymentFormKind, PaymentProvider,
-    RegularPaymentForm, ShippingOption, TokenizedCard, ValidatedOrderInfo,
+    self, Address, CardInput, InputInvoice, Invoice, OrderInfo, PaymentCredentials, PaymentForm,
+    PaymentFormKind, PaymentProvider, RegularPaymentForm, SavedCredentials, ShippingOption,
+    ValidatedOrderInfo,
 };
 use tg_core::session::PaymentSubmission;
 use tg_core::types::{ChatId, MessageId};
+use tg_core::web::WebPurpose;
 use tg_core::Session;
 use tg_i18n::t;
 use zeroize::Zeroizing;
 
 use crate::announcer::{Announcer, Class};
+use crate::web_window::{WebWindow, WebWindowConfig};
 
 struct Ctx {
     window: gtk::Window,
     session: Arc<Session>,
     announcer: Announcer,
-    chat_id: ChatId,
-    message_id: MessageId,
+    invoice: InputInvoice,
     set_modal: Rc<dyn Fn(bool)>,
     restore_focus: Rc<dyn Fn()>,
 }
 
-/// Starts checkout without blocking GTK. `set_modal` plugs the whole flow
-/// into the chat's Escape ladder, including the short provider-network step.
+/// Starts checkout for an invoice message without blocking GTK. `set_modal`
+/// plugs the whole flow into the chat's Escape ladder, including the short
+/// provider-network step.
 pub(crate) fn start(
     window: &gtk::Window,
     session: &Arc<Session>,
@@ -41,32 +46,67 @@ pub(crate) fn start(
     set_modal: Rc<dyn Fn(bool)>,
     restore_focus: Rc<dyn Fn()>,
 ) {
+    start_invoice(
+        window,
+        session,
+        announcer,
+        InputInvoice::Message {
+            chat_id,
+            message_id,
+        },
+        set_modal,
+        restore_focus,
+        None,
+    );
+}
+
+/// Starts checkout for any invoice: a message's, one named by a link, or a
+/// mini app's. `on_finished` is told how it ended — a mini app waits for that
+/// answer.
+pub(crate) fn start_invoice(
+    window: &gtk::Window,
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    invoice: InputInvoice,
+    set_modal: Rc<dyn Fn(bool)>,
+    restore_focus: Rc<dyn Fn()>,
+    on_finished: Option<Rc<dyn Fn(InvoiceStatus)>>,
+) {
     let ctx = Rc::new(Ctx {
         window: window.clone(),
         session: Arc::clone(session),
         announcer: announcer.clone(),
-        chat_id,
-        message_id,
+        invoice,
         set_modal,
         restore_focus,
     });
     (ctx.set_modal)(true);
     ctx.announcer.announce(Class::Info, &t!("payment-loading"));
     glib::spawn_future_local(async move {
-        let result = match ctx.session.payment_form(chat_id, message_id).await {
+        // The provider's own form, if there is one, follows the light or
+        // dark appearance in force.
+        let theme = tg_core::web::theme_parameters(adw::StyleManager::default().is_dark());
+        let result = match ctx.session.payment_form(&ctx.invoice, Some(theme)).await {
             Ok(form) => checkout(&ctx, form).await,
             Err(error) => Err(t!("payment-form-failed", error = error.to_string())),
         };
         (ctx.set_modal)(false);
         (ctx.restore_focus)();
+        let status = match &result {
+            Ok(status) => *status,
+            Err(_) => InvoiceStatus::Failed,
+        };
         if let Err(message) = result {
-            tracing::warn!(chat_id, message_id, "payment flow failed");
+            tracing::warn!("payment flow failed");
             ctx.announcer.announce(Class::Urgent, &message);
+        }
+        if let Some(on_finished) = on_finished {
+            on_finished(status);
         }
     });
 }
 
-async fn checkout(ctx: &Rc<Ctx>, form: PaymentForm) -> Result<(), String> {
+async fn checkout(ctx: &Rc<Ctx>, form: PaymentForm) -> Result<InvoiceStatus, String> {
     match form.kind.clone() {
         PaymentFormKind::Regular(regular) => regular_checkout(ctx, &form, *regular).await,
         PaymentFormKind::Stars { star_count } => stars_checkout(ctx, &form, star_count, None).await,
@@ -82,7 +122,7 @@ async fn stars_checkout(
     form: &PaymentForm,
     star_count: i64,
     period: Option<i32>,
-) -> Result<(), String> {
+) -> Result<InvoiceStatus, String> {
     // Two sentences of their own: the cost, then how often it renews.
     let cost = t!("payment-stars-cost", count = star_count);
     let cost = match period.filter(|seconds| *seconds > 0) {
@@ -96,7 +136,7 @@ async fn stars_checkout(
         &t!("payment-stars-pay", count = star_count),
     );
     if dialog.choose_future(Some(&ctx.window)).await != "pay" {
-        return Ok(());
+        return Ok(InvoiceStatus::Cancelled);
     }
     // A Stars form: no order information, nothing shipped, no credentials.
     submit(
@@ -116,7 +156,7 @@ async fn regular_checkout(
     ctx: &Rc<Ctx>,
     form: &PaymentForm,
     regular: RegularPaymentForm,
-) -> Result<(), String> {
+) -> Result<InvoiceStatus, String> {
     let invoice = &regular.invoice;
     let initial_total = payment::format_amount(invoice.subtotal(), &invoice.currency);
     let test_notice = if invoice.is_test {
@@ -136,47 +176,48 @@ async fn regular_checkout(
         &t!("payment-continue-amount", amount = initial_total),
     );
     if dialog.choose_future(Some(&ctx.window)).await != "continue" {
-        return Ok(());
+        return Ok(InvoiceStatus::Cancelled);
     }
 
-    let provider = regular.provider.clone();
-    if matches!(provider, PaymentProvider::Other { .. }) {
-        return Err(t!("payment-provider-web-form"));
-    }
-    if matches!(provider, PaymentProvider::Unsupported(_)) {
-        return Err(t!("payment-provider-unknown"));
+    // Asked before anything is collected: an invoice paid only in a way this
+    // client has no means for is said so at once.
+    let methods = payment_methods(&regular);
+    if methods.is_empty() {
+        return Err(match regular.provider {
+            PaymentProvider::Other { .. } => t!("payment-provider-web-form"),
+            _ => t!("payment-provider-unknown"),
+        });
     }
 
     if !accept_terms(ctx, invoice).await {
-        return Ok(());
+        return Ok(InvoiceStatus::Cancelled);
     }
 
     let Some((order_info_id, shipping_id, shipping_amount)) =
         collect_order(ctx, invoice, regular.saved_order_info.as_ref()).await?
     else {
-        return Ok(());
+        return Ok(InvoiceStatus::Cancelled);
+    };
+    let Some(tip) = choose_tip(ctx, invoice).await else {
+        return Ok(InvoiceStatus::Cancelled);
     };
     // Checked, not saturated: a capped total would be reviewed as a sum the
     // server will not charge. Worked out before any card is asked for.
     let total = invoice
         .subtotal()
         .checked_add(shipping_amount)
+        .and_then(|total| total.checked_add(tip))
         .ok_or_else(|| t!("payment-total-invalid"))?;
 
-    let Some((card, allow_save)) = collect_card(ctx, &provider, regular.can_save_credentials).await
-    else {
-        return Ok(());
+    let Some(method) = choose_method(ctx, &methods).await else {
+        return Ok(InvoiceStatus::Cancelled);
     };
-    ctx.announcer
-        .announce(Class::Info, &t!("payment-checking-card"));
-    let tokenized = tg_core::runtime()
-        .spawn(payment::tokenize_card(provider, card, allow_save))
-        .await
-        .map_err(|_| t!("payment-provider-task-stopped"))?
-        .map_err(|error| error.to_string())?;
+    let Some((credentials, card_title)) = credentials_for(ctx, &regular, method).await? else {
+        return Ok(InvoiceStatus::Cancelled);
+    };
 
-    if !review_regular_payment(ctx, form, &regular, &tokenized, total).await {
-        return Ok(());
+    if !review_regular_payment(ctx, form, &regular, &card_title, total, tip).await {
+        return Ok(InvoiceStatus::Cancelled);
     }
     submit(
         ctx,
@@ -184,11 +225,424 @@ async fn regular_checkout(
             payment_form_id: form.id,
             order_info_id: &order_info_id,
             shipping_option_id: &shipping_id,
-            credentials: Some(&tokenized.credentials),
-            tip_amount: 0,
+            credentials: Some(&credentials),
+            tip_amount: tip,
         },
     )
     .await
+}
+
+/// One way to pay a regular invoice.
+#[derive(Debug, Clone)]
+enum PaymentMethod {
+    /// A card saved with Telegram before; needs the temporary password.
+    Saved(SavedCredentials),
+    /// A new card typed into Lingram's own form, for a provider whose
+    /// tokenization this client performs.
+    NewCard,
+    /// The provider's own web form, or one of the invoice's additional
+    /// payment options: title and address.
+    WebForm { title: String, url: String },
+}
+
+/// Every way the invoice can be paid here, saved cards first.
+fn payment_methods(regular: &RegularPaymentForm) -> Vec<PaymentMethod> {
+    let mut methods: Vec<PaymentMethod> = regular
+        .saved_credentials
+        .iter()
+        .filter(|saved| !saved.id.is_empty())
+        .cloned()
+        .map(PaymentMethod::Saved)
+        .collect();
+    match &regular.provider {
+        PaymentProvider::Stripe { .. } | PaymentProvider::SmartGlocal { .. } => {
+            methods.push(PaymentMethod::NewCard);
+        }
+        PaymentProvider::Other { url } if !url.is_empty() => methods.push(PaymentMethod::WebForm {
+            title: t!("payment-method-new-card"),
+            url: url.clone(),
+        }),
+        PaymentProvider::Other { .. } | PaymentProvider::Unsupported(_) => {}
+    }
+    methods.extend(
+        regular
+            .additional_options
+            .iter()
+            .filter(|option| !option.url.is_empty())
+            .map(|option| PaymentMethod::WebForm {
+                title: tg_core::text::sanitize_spoken(&option.title),
+                url: option.url.clone(),
+            }),
+    );
+    methods
+}
+
+fn method_label(method: &PaymentMethod) -> String {
+    match method {
+        PaymentMethod::Saved(saved) => {
+            let card = tg_core::text::sanitize_spoken(&saved.title);
+            t!("payment-method-saved", card = card.as_str())
+        }
+        PaymentMethod::NewCard => t!("payment-method-new-card"),
+        PaymentMethod::WebForm { title, .. } => title.clone(),
+    }
+}
+
+/// Asks how to pay when there is more than one way; one way is taken as it
+/// is. `None` when the user cancelled.
+async fn choose_method(ctx: &Rc<Ctx>, methods: &[PaymentMethod]) -> Option<PaymentMethod> {
+    if let [only] = methods {
+        return Some(only.clone());
+    }
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("payment-method-heading")),
+        Some(&t!("payment-method-body")),
+    );
+    dialog.add_response("cancel", &t!("common-cancel"));
+    for (index, method) in methods.iter().enumerate() {
+        dialog.add_response(&format!("method-{index}"), &method_label(method));
+    }
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    let answer = dialog.choose_future(Some(&ctx.window)).await;
+    let index: usize = answer.strip_prefix("method-")?.parse().ok()?;
+    methods.get(index).cloned()
+}
+
+/// The credentials and the card's title for the chosen method. `Ok(None)`
+/// when the user stopped.
+async fn credentials_for(
+    ctx: &Rc<Ctx>,
+    regular: &RegularPaymentForm,
+    method: PaymentMethod,
+) -> Result<Option<(PaymentCredentials, String)>, String> {
+    match method {
+        PaymentMethod::Saved(saved) => {
+            let title = tg_core::text::sanitize_spoken(&saved.title);
+            if !unlock_saved_card(ctx, &title).await? {
+                return Ok(None);
+            }
+            Ok(Some((PaymentCredentials::Saved { id: saved.id }, title)))
+        }
+        PaymentMethod::NewCard => {
+            let Some((card, allow_save)) =
+                collect_card(ctx, &regular.provider, regular.can_save_credentials).await
+            else {
+                return Ok(None);
+            };
+            ctx.announcer
+                .announce(Class::Info, &t!("payment-checking-card"));
+            let tokenized = tg_core::runtime()
+                .spawn(payment::tokenize_card(
+                    regular.provider.clone(),
+                    card,
+                    allow_save,
+                ))
+                .await
+                .map_err(|_| t!("payment-provider-task-stopped"))?
+                .map_err(|error| error.to_string())?;
+            Ok(Some((tokenized.credentials, tokenized.title)))
+        }
+        PaymentMethod::WebForm { url, .. } => {
+            web_form_credentials(ctx, &url, regular.can_save_credentials).await
+        }
+    }
+}
+
+/// Opens the provider's own card form in Lingram's web window and waits for
+/// it to hand back its token (`payment_form_submit`), or for the window to
+/// close. The card number is typed into the provider's page and never seen
+/// by Lingram; what comes back is the provider's token for Telegram.
+async fn web_form_credentials(
+    ctx: &Rc<Ctx>,
+    url: &str,
+    can_save: bool,
+) -> Result<Option<(PaymentCredentials, String)>, String> {
+    let (sender, receiver) =
+        tokio::sync::oneshot::channel::<Option<tg_core::web::WebFormCredentials>>();
+    let sender = Rc::new(RefCell::new(Some(sender)));
+    let handle: Rc<RefCell<Option<crate::web_window::WeakWebWindow>>> = Rc::new(RefCell::new(None));
+    let window = WebWindow::open(
+        &ctx.window,
+        &ctx.announcer,
+        WebWindowConfig {
+            purpose: WebPurpose::PaymentForm,
+            heading: t!("payment-web-form-heading"),
+            // A provider that sends the page back to Telegram has finished
+            // without a card for this checkout.
+            on_telegram_link: Rc::new({
+                let handle = Rc::clone(&handle);
+                move |_| {
+                    if let Some(window) = handle.borrow().as_ref().and_then(|weak| weak.upgrade()) {
+                        window.close();
+                    }
+                }
+            }),
+            on_bridge: Some(Rc::new({
+                let sender = Rc::clone(&sender);
+                let handle = Rc::clone(&handle);
+                move |raw: String| {
+                    let Some(relayed) = tg_core::web::parse_relay(&raw) else {
+                        return;
+                    };
+                    let Some(credentials) = tg_core::web::payment_form_submit(&relayed.message)
+                    else {
+                        return;
+                    };
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(Some(credentials));
+                    }
+                    if let Some(window) = handle.borrow().as_ref().and_then(|weak| weak.upgrade()) {
+                        window.close();
+                    }
+                }
+            })),
+        },
+    )
+    .map_err(|error| t!("payment-web-unavailable", error = error.as_str()))?;
+    *handle.borrow_mut() = Some(window.weak());
+    // Escape is the window's key before it is the page's, so the one press
+    // meant for a suggestion list in the form would throw the card away.
+    // Closing is asked, and staying is the default; the provider finishing
+    // closes it without asking.
+    window.set_close_guard(Some(Rc::new({
+        let handle = Rc::clone(&handle);
+        let asking = Rc::new(std::cell::Cell::new(false));
+        move || {
+            let Some(window) = handle.borrow().as_ref().and_then(|weak| weak.upgrade()) else {
+                return true;
+            };
+            if asking.replace(true) {
+                return false;
+            }
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("payment-web-form-close-heading")),
+                Some(&t!("payment-web-form-close-body")),
+            );
+            dialog.add_response("stay", &t!("web-stay"));
+            dialog.add_response("close", &t!("payment-web-form-close-confirm"));
+            dialog.set_default_response(Some("stay"));
+            dialog.set_close_response("stay");
+            let parent = window.window();
+            let weak = window.weak();
+            let asking = Rc::clone(&asking);
+            glib::spawn_future_local(async move {
+                let answer = dialog.choose_future(Some(&parent)).await;
+                asking.set(false);
+                if answer == "close" {
+                    if let Some(window) = weak.upgrade() {
+                        window.close();
+                    }
+                }
+            });
+            false
+        }
+    })));
+    window.connect_closed({
+        let sender = Rc::clone(&sender);
+        move || {
+            if let Some(sender) = sender.borrow_mut().take() {
+                let _ = sender.send(None);
+            }
+        }
+    });
+    window.load_uri(url);
+    let Some(credentials) = receiver.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let title = if credentials.title.is_empty() {
+        t!("payment-web-card")
+    } else {
+        credentials.title.clone()
+    };
+    let allow_save = can_save && ask_save_card(ctx, &title).await;
+    Ok(Some((
+        PaymentCredentials::New {
+            data: credentials.data.as_str().to_owned(),
+            allow_save,
+        },
+        title,
+    )))
+}
+
+/// Whether to keep a card typed into a provider's form for later payments.
+/// No is the default: keeping it is a choice to make, not a side effect.
+async fn ask_save_card(ctx: &Rc<Ctx>, title: &str) -> bool {
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("payment-save-card-heading")),
+        Some(&t!("payment-save-card-body", card = title)),
+    );
+    dialog.add_response("no", &t!("payment-save-card-no"));
+    dialog.add_response("yes", &t!("payment-save-card-yes"));
+    dialog.set_default_response(Some("no"));
+    dialog.set_close_response("no");
+    dialog.choose_future(Some(&ctx.window)).await == "yes"
+}
+
+/// A saved card is paid with only while a temporary password is set, made
+/// from the account's two-step verification password. Asks for it when none
+/// is valid; a wrong password is said and asked again. `Ok(false)` when the
+/// user cancelled.
+async fn unlock_saved_card(ctx: &Rc<Ctx>, card: &str) -> Result<bool, String> {
+    if ctx
+        .session
+        .temporary_password_is_valid()
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    let mut problem: Option<String> = None;
+    loop {
+        let dialog = adw::AlertDialog::new(
+            Some(&t!("payment-password-heading")),
+            Some(&t!("payment-password-body", card = card)),
+        );
+        dialog.add_response("cancel", &t!("common-cancel"));
+        dialog.add_response("continue", &t!("common-continue"));
+        dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("continue"));
+        dialog.set_close_response("cancel");
+        let entry = gtk::PasswordEntry::builder()
+            .show_peek_icon(false)
+            .activates_default(true)
+            .build();
+        entry.update_property(&[gtk::accessible::Property::Label(&t!(
+            "payment-password-field"
+        ))]);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        if let Some(problem) = &problem {
+            let label = status_label();
+            label.set_label(problem);
+            // Re-readable, not only said once.
+            label.set_visible(true);
+            content.append(&label);
+        }
+        content.append(&entry);
+        dialog.set_extra_child(Some(&content));
+        if let Some(problem) = &problem {
+            ctx.announcer.announce(Class::Urgent, problem);
+        }
+        let answer = dialog.choose_future(Some(&ctx.window)).await;
+        let password = secret_text(&entry);
+        crate::member_edit::wipe_password(&entry);
+        if answer != "continue" {
+            return Ok(false);
+        }
+        if password.is_empty() {
+            problem = Some(t!("payment-password-empty"));
+            continue;
+        }
+        match ctx.session.create_temporary_password(password).await {
+            Ok(()) => return Ok(true),
+            Err(error) if error.to_string().contains("PASSWORD_HASH_INVALID") => {
+                problem = Some(t!("payment-password-wrong"));
+            }
+            Err(error) => {
+                return Err(t!("payment-password-failed", error = error.to_string()));
+            }
+        }
+    }
+}
+
+/// The tip, when the invoice takes one: no tip, a suggested amount or
+/// another amount up to the invoice's maximum. `None` when the user
+/// cancelled.
+async fn choose_tip(ctx: &Rc<Ctx>, invoice: &Invoice) -> Option<i64> {
+    if invoice.max_tip_amount <= 0 {
+        return Some(0);
+    }
+    let maximum = payment::format_amount(invoice.max_tip_amount, &invoice.currency);
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("payment-tip-heading")),
+        Some(&t!("payment-tip-body", maximum = maximum.as_str())),
+    );
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("none", &t!("payment-tip-none"));
+    let suggested: Vec<i64> = invoice
+        .suggested_tip_amounts
+        .iter()
+        .copied()
+        .filter(|tip| payment::valid_tip(*tip, invoice) && *tip > 0)
+        .take(4)
+        .collect();
+    for (index, tip) in suggested.iter().enumerate() {
+        dialog.add_response(
+            &format!("tip-{index}"),
+            &payment::format_amount(*tip, &invoice.currency),
+        );
+    }
+    dialog.add_response("other", &t!("payment-tip-other"));
+    dialog.set_default_response(Some("none"));
+    dialog.set_close_response("cancel");
+    let answer = dialog.choose_future(Some(&ctx.window)).await;
+    match answer.as_str() {
+        "none" => Some(0),
+        "other" => custom_tip(ctx, invoice).await,
+        other => other
+            .strip_prefix("tip-")
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| suggested.get(index).copied()),
+    }
+}
+
+/// Another tip, typed in the currency's ordinary units and checked against
+/// the maximum before the dialog closes.
+async fn custom_tip(ctx: &Rc<Ctx>, invoice: &Invoice) -> Option<i64> {
+    let maximum = payment::format_amount(invoice.max_tip_amount, &invoice.currency);
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("payment-tip-other-heading")),
+        Some(&t!("payment-tip-body", maximum = maximum.as_str())),
+    );
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("continue", &t!("common-continue"));
+    dialog.set_response_appearance("continue", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("continue"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_enabled("continue", false);
+    let entry = adw::EntryRow::builder()
+        .title(t!(
+            "payment-tip-amount",
+            currency = invoice.currency.to_ascii_uppercase()
+        ))
+        .build();
+    let status = status_label();
+    let group = form_group(&t!("payment-tip-heading"));
+    group.append(&entry);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.append(&group);
+    content.append(&status);
+    dialog.set_extra_child(Some(&content));
+    let invoice_for_check = invoice.clone();
+    entry.connect_changed({
+        let dialog = dialog.downgrade();
+        let status = status.downgrade();
+        move |entry| {
+            let (Some(dialog), Some(status)) = (dialog.upgrade(), status.upgrade()) else {
+                return;
+            };
+            let parsed = payment::parse_amount(&entry.text(), &invoice_for_check.currency);
+            let problem = match parsed {
+                None if entry.text().trim().is_empty() => Some(String::new()),
+                None => Some(t!("payment-tip-not-a-number")),
+                Some(tip) if !payment::valid_tip(tip, &invoice_for_check) => {
+                    Some(t!("payment-tip-too-high"))
+                }
+                Some(_) => None,
+            };
+            let text = problem.as_deref().unwrap_or("");
+            status.set_label(text);
+            // A hidden label is not in the accessibility tree: the reason
+            // Continue cannot be pressed has to be there to be read.
+            status.set_visible(!text.is_empty());
+            dialog.set_response_enabled("continue", problem.is_none());
+        }
+    });
+    if dialog.choose_future(Some(&ctx.window)).await != "continue" {
+        return None;
+    }
+    payment::parse_amount(&entry.text(), &invoice.currency)
+        .filter(|tip| payment::valid_tip(*tip, invoice))
 }
 
 fn continue_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
@@ -423,7 +877,7 @@ async fn collect_order(
     let order = order();
     let validated = ctx
         .session
-        .validate_order_info(ctx.chat_id, ctx.message_id, &order, save.is_active())
+        .validate_order_info(&ctx.invoice, &order, save.is_active())
         .await
         .map_err(|error| t!("payment-order-refused", error = error.to_string()))?;
     choose_shipping(ctx, invoice, validated).await
@@ -840,17 +1294,27 @@ async fn review_regular_payment(
     ctx: &Rc<Ctx>,
     form: &PaymentForm,
     regular: &RegularPaymentForm,
-    card: &TokenizedCard,
+    card_title: &str,
     total: i64,
+    tip: i64,
 ) -> bool {
     let amount = payment::format_amount(total, &regular.invoice.currency);
-    let body = review_body(
+    let mut body = review_body(
         &amount,
         user_name(ctx, form.seller_bot_user_id).as_deref(),
         &form.product.title,
-        &card.title,
+        card_title,
         user_name(ctx, regular.payment_provider_user_id).as_deref(),
     );
+    if tip > 0 {
+        body = format!(
+            "{body} {}",
+            t!(
+                "payment-review-tip",
+                tip = payment::format_amount(tip, &regular.invoice.currency)
+            )
+        );
+    }
     review_dialog(
         &t!("payment-review-heading"),
         &body,
@@ -901,18 +1365,18 @@ fn user_name(ctx: &Rc<Ctx>, user_id: i64) -> Option<String> {
         .filter(|name| !name.trim().is_empty())
 }
 
-async fn submit(ctx: &Rc<Ctx>, submission: PaymentSubmission<'_>) -> Result<(), String> {
+async fn submit(ctx: &Rc<Ctx>, submission: PaymentSubmission<'_>) -> Result<InvoiceStatus, String> {
     ctx.announcer
         .announce(Class::Info, &t!("payment-submitting"));
     let result = ctx
         .session
-        .send_payment_form(ctx.chat_id, ctx.message_id, &submission)
+        .send_payment_form(&ctx.invoice, &submission)
         .await
         .map_err(|error| t!("payment-failed", error = error.to_string()))?;
     if result.success {
         ctx.announcer
             .announce(Class::Info, &t!("payment-successful"));
-        return Ok(());
+        return Ok(InvoiceStatus::Paid);
     }
     if result.verification_url.is_empty() {
         return Err(t!("payment-not-completed"));
@@ -920,10 +1384,72 @@ async fn submit(ctx: &Rc<Ctx>, submission: PaymentSubmission<'_>) -> Result<(), 
     let Some(verification_url) = tg_core::launch::web_url(&result.verification_url) else {
         return Err(t!("payment-verification-not-web"));
     };
-    gio::AppInfo::launch_default_for_uri(verification_url, None::<&gio::AppLaunchContext>)
-        .map_err(|error| t!("payment-verification-failed", error = error.to_string()))?;
+    verify(ctx, verification_url).await?;
+    Ok(InvoiceStatus::Pending)
+}
+
+/// The bank's check after a card payment (3-D Secure), in Lingram's web
+/// window, or in the browser when no web engine is installed. Its outcome is
+/// not reported to this client: the seller's bot confirms a payment that
+/// went through in the chat, so that is what is said when the check closes.
+async fn verify(ctx: &Rc<Ctx>, url: &str) -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
+    let sender = Rc::new(RefCell::new(Some(sender)));
+    let handle: Rc<RefCell<Option<crate::web_window::WeakWebWindow>>> = Rc::new(RefCell::new(None));
+    let opened = WebWindow::open(
+        &ctx.window,
+        &ctx.announcer,
+        WebWindowConfig {
+            purpose: WebPurpose::PaymentVerification,
+            heading: t!("payment-verification-heading"),
+            // The bank sends the page back to Telegram when it is done.
+            on_telegram_link: Rc::new({
+                let sender = Rc::clone(&sender);
+                let handle = Rc::clone(&handle);
+                move |_| {
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(true);
+                    }
+                    if let Some(window) = handle.borrow().as_ref().and_then(|weak| weak.upgrade()) {
+                        window.close();
+                    }
+                }
+            }),
+            on_bridge: None,
+        },
+    );
+    let window = match opened {
+        Ok(window) => window,
+        Err(_) => {
+            // No web engine: the browser, as before.
+            gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>)
+                .map_err(|error| t!("payment-verification-failed", error = error.to_string()))?;
+            ctx.announcer
+                .announce(Class::Info, &t!("payment-verification-opened"));
+            return Ok(());
+        }
+    };
+    *handle.borrow_mut() = Some(window.weak());
+    window.connect_closed({
+        let sender = Rc::clone(&sender);
+        move || {
+            if let Some(sender) = sender.borrow_mut().take() {
+                let _ = sender.send(false);
+            }
+        }
+    });
     ctx.announcer
-        .announce(Class::Info, &t!("payment-verification-opened"));
+        .announce(Class::Info, &t!("payment-verification-in-app"));
+    window.load_uri(url);
+    let returned = receiver.await.unwrap_or(false);
+    ctx.announcer.announce(
+        Class::Info,
+        &if returned {
+            t!("payment-verification-returned")
+        } else {
+            t!("payment-verification-closed")
+        },
+    );
     Ok(())
 }
 

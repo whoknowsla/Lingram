@@ -2,7 +2,7 @@
 
 This page lists every key Lingram responds to. It has two parts:
 
-- [Changeable shortcuts](#changeable-shortcuts): the 25 shortcuts you can
+- [Changeable shortcuts](#changeable-shortcuts): the 28 shortcuts you can
   give other keys in Settings. The tables show their default keys.
 - [Keys that cannot be changed](#keys-that-cannot-be-changed): the keys that
   belong to lists, text boxes, menus, dialogs, players and call windows.
@@ -55,6 +55,8 @@ conversation is open.
 | --- | --- | --- | --- |
 | Attach | `Ctrl+Shift+A` | Main window | No |
 | Emoji picker | `Ctrl+Shift+E` | Main window | No |
+| Pinned messages | `Ctrl+Shift+P` | Main window | No |
+| Recent actions | `Ctrl+Shift+R` | Main window | No |
 | Record a voice message | `Ctrl+R` | Main window | No |
 
 - **Attach** opens the Attach menu. It does nothing in a chat where you cannot
@@ -62,6 +64,11 @@ conversation is open.
   call instead (see [Call shortcuts](#call-shortcuts)).
 - **Emoji picker** opens the emoji picker, or closes it if it is open. It
   works only in chats where you can write.
+- **Pinned messages** opens the search window with the chat's pinned
+  messages.
+- **Recent actions** opens a group's or channel's recent actions, where you
+  are an administrator who may read them; elsewhere Lingram says they are
+  only for administrators.
 - **Record a voice message** starts recording; pressing it again stops and
   sends the recording. `Escape` cancels the recording.
 
@@ -91,6 +98,8 @@ mode, Delete, Copy text and Forward act on all selected messages.
 - **Open comments** works on a channel post that has comments.
 - **Start or end selection mode** starts selection mode with the focused
   message selected; pressed again, it clears the selection and ends the mode.
+  In the chat list it does the same with chats; see
+  [Choosing several chats](chats.md#choosing-several-chats).
 - **Delete** opens the delete question for the focused message, or for every
   selected message in selection mode. On the **Contacts** tab the same key
   deletes the focused contact.
@@ -155,7 +164,10 @@ replace it while you search.
 | `Up`, `Down` | Move between chats. |
 | `Home`, `End` | Move to the first or last chat in the list. |
 | `Enter` | Open the chat. |
-| `Menu`, `Shift+F10` | Open the chat's context menu. |
+| `Menu`, `Shift+F10` | Open the chat's context menu, or the menu for the selected chats. |
+| `Ctrl+Space` | Start choosing several chats with the focused one ticked, or stop. |
+| `Space`, `Enter` while choosing | Tick or untick the focused chat. |
+| `Escape` while choosing | Clear the selection and stop choosing. |
 | `Left`, `Right` | Do nothing, so that a chat is never opened by accident. |
 
 ### Contacts tab
@@ -352,10 +364,24 @@ conversation, a chat list or Settings.
 | `Up`, `Down`, `Enter` | React | Move between reactions and add or remove one. |
 | Arrow keys, `Shift` with arrows, `Ctrl+A`, `Ctrl+C` | Message text | Read, select and copy. Protected text cannot be selected or copied. |
 | `Escape` | Topic list | Close the topic list and return to the chat list. |
-| `Menu`, `Shift+F10` | Topic list, members list, recent actions | Open the menu for the focused row. |
+| `Menu`, `Shift+F10` | Topic list, members list, recent actions, join requests | Open the menu for the focused row. In recent actions it acts on the person who did it. |
+| `Enter` | Join requests | Open the menu for the focused request: approve, decline, or decline and ban. |
+| `Enter` | Chat information | Copy a row that says "press Enter to copy", or follow a link from the bio. |
 | `Escape` | Group or channel editing | Go back one page; on the first page, close the window. |
 | `Alt+Left` | Report | Go back to the previous question. |
 | `Escape` | Sign-in screen of an account being added | Cancel adding the account. |
+
+### Web page windows
+
+These keys work in the windows that show payment forms, bank checks, mini
+apps and articles; see [Web pages in Lingram](messages.md#web-pages-in-lingram).
+
+| Key | Action |
+| --- | --- |
+| `Escape` | Go back in a mini app that has a back button; otherwise close the window. |
+| `Ctrl+W` | Close the window. |
+| `F5` | Reload the page. |
+| `Alt+Left` | Go back. |
 
 ### Call window
 

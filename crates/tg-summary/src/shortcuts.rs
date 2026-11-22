@@ -30,6 +30,8 @@ pub fn shortcut_command_label(command: Command) -> String {
         Command::Attach => t!("shortcuts-command-attach"),
         Command::EmojiPicker => t!("shortcuts-command-emoji-picker"),
         Command::RecordVoice => t!("shortcuts-command-record-voice"),
+        Command::PinnedMessages => t!("shortcuts-command-pinned-messages"),
+        Command::RecentActions => t!("shortcuts-command-recent-actions"),
         Command::Reply => t!("shortcuts-command-reply"),
         Command::Edit => t!("shortcuts-command-edit"),
         Command::Forward => t!("shortcuts-command-forward"),
@@ -432,6 +434,15 @@ pub fn history_key_description(keymap: &Keymap) -> String {
     .flatten()
     .collect();
     t!("shortcuts-history-description", keys = clauses.join(", "))
+}
+
+/// The chat list's description: its fixed keys, and the selection key while
+/// the user still has one.
+pub fn chat_list_key_description(keymap: &Keymap) -> String {
+    match spoken(keymap, Command::SelectMessages) {
+        Some(chord) => t!("shortcuts-chat-list-keys-select", chord = chord),
+        None => t!("chat-list-keys"),
+    }
 }
 
 /// What Space on a message that has nothing to play says outside selection

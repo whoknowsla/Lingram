@@ -67,13 +67,34 @@ The menu holds, in this order:
 - **Archived Chats**: show the list of archived chats.
 - **Saved Messages**: open your Saved Messages chat, the chat with yourself.
   Lingram says **Opening Saved Messages**.
+- **Mark All as Read**: mark every chat in the list on screen as read, after
+  a question whose default is **Cancel**.
 - **New Group** and **New Channel**: open the window for creating a group or
   a channel (see [Creating a group or channel](chats.md#creating-a-group-or-channel)).
+- **Telegram Premium**: open the Telegram Premium window (see
+  [Telegram Premium](#telegram-premium)).
 - **Accounts**: a section with one entry for each signed-in account. The
   entries are radio items, so your screen reader says which account is the
   current one.
 - **Add Account**: sign in to another account. It is present only while
-  fewer than four accounts are signed in.
+  fewer than ten accounts are signed in.
+
+### Telegram Premium
+
+The **Telegram Premium** window says whether your account has Premium, then
+lists what Premium includes and the limits it raises, one sentence per row:
+for example "Voice-to-text conversion. Read the transcript of any incoming
+voice message." and "Pinned chats: 5, with Premium 10". Move through the
+lists with `Up` and `Down`.
+
+Without Premium, a button for each way to subscribe follows, naming its
+length, price and any saving, such as "Subscribe for 12 months, 47.99 USD, 20
+percent off". Pressing one closes the window and follows Telegram's payment
+link, which leads to the ordinary checkout or to the bot that sells it. Most
+often it opens the chat with Telegram's Premium bot and starts it for you, and
+Lingram says the bot was started; the bot then sends an invoice to pay in that
+chat. See [Paying a bot's invoice](messages.md#paying-a-bots-invoice). `Escape`
+or **Close** closes the window.
 
 ## Searching for chats
 
@@ -240,7 +261,7 @@ Lingram uses two kinds of secondary window.
 
 ## Several accounts
 
-Up to four Telegram accounts can be signed in at once. All of them stay
+Up to ten Telegram accounts can be signed in at once. All of them stay
 connected and receive notifications, whichever one is on screen. An account
 that is not on screen does not move focus, and its connection changes and
 sign-in progress are not announced. Activating a notification switches to the
@@ -257,7 +278,7 @@ named after the account you will return to, "Cancel and return to" followed
 by that account's name. `Escape` does the same. Cancelling removes the
 unfinished account and returns you to the other one.
 
-When four accounts are signed in, **Add Account** is no longer in the menu.
+When ten accounts are signed in, **Add Account** is no longer in the menu.
 Log out of one from its Settings tab before adding another.
 
 ### Switching accounts

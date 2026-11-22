@@ -16,6 +16,9 @@ media-download-in-progress = { $kind ->
    *[document] Belge zaten indiriliyor
 }
 media-download-progress = { $state }. { $progress }
+media-download-pending-open = İndirme bitince açılır
+media-download-pending-save = İndirme bitince kaydetme penceresi açılır
+media-download-pending-play = İndirme bitince oynatılır
 media-downloading = { $kind ->
     [photo] Fotoğraf indiriliyor
     [video] Video indiriliyor
@@ -93,6 +96,7 @@ media-no-application = Bu sistemde o dosyayı açabilecek bir uygulama yok
 media-file-unavailable = Dosya kullanılamıyor
 # Mesajın medyasını kaydeden dosya seçicinin başlığı.
 media-save-as = Farklı kaydet
+media-save-choose = Nereye kaydedileceğini seçin
 media-location-not-writable = O konuma yazılamıyor
 # $path kaydedilen dosyanın tam yoludur.
 media-saved-as = Kaydedildi: { $path }
@@ -160,3 +164,17 @@ voice-recording-incomplete = Kayıt tamamlanamadı, bu yüzden gönderilmedi
 
 # Kendi adını bildirmeyen bir ses kartına ya da kulaklığa verilen ad.
 audio-device-unnamed = Ses cihazı
+
+attach-location-heading = Konum gönder
+attach-location-body = Yerin enlem ve boylamını ondalık derece olarak yazın, örneğin 41,0082 ve 28,9784.
+attach-location-latitude = Enlem
+attach-location-longitude = Boylam
+attach-location-send = Konumu gönder
+attach-location-sent = Konum gönderildi
+attach-location-failed = Konum gönderilemedi: { $error }
+attach-location-latitude-missing = Enlemi yazın
+attach-location-latitude-invalid = Enlem bir derece değeri değil
+attach-location-latitude-range = Enlem -90 ile 90 arasında olmalı
+attach-location-longitude-missing = Boylamı yazın
+attach-location-longitude-invalid = Boylam bir derece değeri değil
+attach-location-longitude-range = Boylam -180 ile 180 arasında olmalı

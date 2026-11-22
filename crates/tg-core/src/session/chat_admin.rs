@@ -78,18 +78,15 @@ impl Session {
                     failed,
                 )
             }
-            NewChatKind::Channel => {
+            NewChatKind::Forum | NewChatKind::Channel => {
                 let response = self
                     .handle
-                    .send_raw(json!({
-                        "@type": "createNewSupergroupChat",
-                        "title": title,
-                        "is_forum": false,
-                        "is_channel": true,
-                        "description": description,
-                        "message_auto_delete_time": message_auto_delete_time,
-                        "for_import": false,
-                    }))
+                    .send_raw(new_supergroup_request(
+                        kind,
+                        title,
+                        description,
+                        message_auto_delete_time,
+                    ))
                     .await?;
                 (
                     created_chat_id(&response, "id", "createNewSupergroupChat")?,
@@ -107,9 +104,22 @@ impl Session {
                 description_error = Some(error);
             }
         }
+        // A forum is created empty; its people are invited now, one request
+        // each, as the Members tab adds people, so a refusal is the
+        // person's own and is reported with its reason. The forum exists
+        // whatever they answer.
+        let mut refused = Vec::new();
+        if kind == NewChatKind::Forum {
+            for user_id in members {
+                if let Err(error) = self.add_chat_member(chat_id, *user_id).await {
+                    refused.push((*user_id, crate::moderation::add_member_refusal(&error)));
+                }
+            }
+        }
         Ok(CreatedChat {
             chat_id,
             failed_to_add,
+            refused,
             description_error,
         })
     }
@@ -445,9 +455,44 @@ fn created_chat_id(response: &Value, field: &str, request: &str) -> TdResult<Cha
         .ok_or_else(|| TdError::Decode(format!("{request} returned no chat identifier")))
 }
 
+/// `createNewSupergroupChat` for a channel or a group with topics. TDLib
+/// ignores `is_channel` when `is_forum` is set, so each kind sets exactly
+/// the one it means. `location` is left out, which is TDLib's "an ordinary
+/// supergroup rather than a location-based one".
+fn new_supergroup_request(
+    kind: NewChatKind,
+    title: &str,
+    description: &str,
+    message_auto_delete_time: i64,
+) -> Value {
+    json!({
+        "@type": "createNewSupergroupChat",
+        "title": title,
+        "is_forum": kind == NewChatKind::Forum,
+        "is_channel": kind == NewChatKind::Channel,
+        "description": description,
+        "message_auto_delete_time": message_auto_delete_time,
+        "for_import": false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_with_topics_is_a_forum_and_a_channel_is_not() {
+        let forum = new_supergroup_request(NewChatKind::Forum, "Team", "Ours", 0);
+        assert_eq!(forum["@type"], "createNewSupergroupChat");
+        assert_eq!(forum["is_forum"], true);
+        assert_eq!(forum["is_channel"], false);
+        assert_eq!(forum["description"], "Ours");
+        let channel = new_supergroup_request(NewChatKind::Channel, "News", "", 86_400);
+        assert_eq!(channel["is_forum"], false);
+        assert_eq!(channel["is_channel"], true);
+        assert_eq!(channel["message_auto_delete_time"], 86_400);
+        assert!(channel.get("location").is_none());
+    }
 
     #[test]
     fn a_created_chat_without_an_id_names_the_request() {

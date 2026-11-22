@@ -23,7 +23,7 @@ that reach them.
 
 Lingram signs in to an ordinary Telegram account. Your chats, groups and
 channels are the same ones you see in Telegram on your phone or in any other
-Telegram app, and messages you send from Lingram appear there too. Up to four
+Telegram app, and messages you send from Lingram appear there too. Up to ten
 accounts can be signed in at once.
 
 ## Current status

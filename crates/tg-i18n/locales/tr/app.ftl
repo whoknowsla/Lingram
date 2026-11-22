@@ -8,6 +8,14 @@ app-menu-archived-chats = Arşivlenmiş sohbetler
 app-menu-saved-messages = Kayıtlı Mesajlar
 app-menu-new-group = Yeni grup
 app-menu-new-channel = Yeni kanal
+app-menu-read-all = Tümünü okundu say
+app-read-all-heading = Tüm sohbetler okundu sayılsın mı?
+app-read-all-archive-heading = Arşivlenmiş tüm sohbetler okundu sayılsın mı?
+app-read-all-body = Ekrandaki listedeki sohbetlerin tüm okunmamış mesajları ve okunmadı olarak işaretlenmiş tüm sohbetler okundu sayılır. Bu işlem geri alınamaz.
+app-read-all-confirm = Okundu say
+app-read-all-done = Tüm sohbetler okundu sayıldı
+app-read-all-failed = Sohbetler okundu sayılamadı: { $error }
+app-menu-premium = Telegram Premium
 app-menu-accounts = Hesaplar
 app-menu-add-account = Hesap ekle
 app-navigation-menu = Gezinme menüsü
@@ -102,14 +110,37 @@ chat-list-deleted-both = Sohbet ikiniz için de silindi
 chat-list-deleted = Sohbet silindi
 chat-list-delete-failed = Sohbet silinemedi: { $error }
 
+## Sohbet listesinde birden fazla sohbet seçmek
+
+chat-list-selected = Seçildi, { $count } sohbet seçili
+chat-list-deselected = Seçim kaldırıldı, { $count } sohbet seçili
+chat-list-selection-cleared = Seçim temizlendi
+chat-list-chat-gone = sohbet artık listede değil
+chat-list-selection-actions = Seçili { $count } sohbet için işlemler
+chat-list-selection-empty = Seçili sohbet yok. Boşluk tuşu odaktaki sohbeti işaretler.
+chat-list-delete-many-heading = { $count } sohbet silinsin mi?
+chat-list-delete-many-body = Tek kişiyle olan sohbetler yalnızca sizin için, gizli sohbetler ise iki cihazda da silinir. Aralarındaki gruplardan ve kanallardan çıkılır. Bu işlem geri alınamaz.
+chat-list-clear-many-heading = { $count } sohbetin geçmişi temizlensin mi?
+chat-list-clear-many-body = Mesajları yalnızca sizin için, gizli sohbetlerde ise iki cihazda da silinir; sohbetler listenizde kalır. Bu işlem geri alınamaz.
+chat-list-clear-many-confirm = Geçmişi temizle
+
 ## Mesaj iletmek
 
 forward-title = { $count } mesajı ilet
 forward-search-placeholder = Sohbet ya da @kullanıcıadı ara
 forward-search-label = Şuraya ilet
-forward-search-description = Bir ad yazın, ardından bir sohbet seçmek için Aşağı ok ve Enter tuşlarına basın.
+forward-search-description = Bir ad yazın, ardından Aşağı tuşuna basın. Enter odaktaki sohbete, Boşluk ile sohbetler işaretlendiyse işaretli tüm sohbetlere iletir.
+forward-search-description-single = Bir ad yazın, ardından Aşağı tuşuna basıp Enter ile bir sohbet seçin.
 forward-results = Sohbetler
 forward-without-author = Gönderenin adını göstermeden ilet
+forward-remove-captions = Açıklamaları kaldır
+forward-to-chosen = { $chats } sohbete ilet
+forward-chat-ticked = Seçildi, { $chats } sohbet seçili
+forward-chat-unticked = Seçim kaldırıldı, { $chats } sohbet seçili
+forward-done-many = { $count } mesaj { $chats } sohbete iletildi
+forward-done-some = { $chats } sohbetten { $done } tanesine iletildi.
+forward-failed-chats = İletilemeyen sohbetler: { $names }.
+forward-unnamed-chat = adsız bir sohbet
 forward-done = { $count } mesaj şuraya iletildi: { $title }
 forward-done-unnamed = { $count } mesaj sohbete iletildi
 forward-failed = İletilemedi: { $error }

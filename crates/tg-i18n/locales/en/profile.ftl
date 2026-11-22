@@ -10,7 +10,7 @@ profile-loaded = Chat information loaded
 profile-load-failed = Chat information could not be loaded
 profile-load-failed-detail = Chat information could not be loaded: { $error }
 profile-information-list = Chat information
-profile-information-help = Use Up and Down to read each detail. Enter copies a username, phone number or link.
+profile-information-help = Use Up and Down to read each detail. Enter copies a username, phone number, ID or invite link, and follows a link from the bio.
 # One detail as shown on screen: { $name } is what it is ("Username"),
 # { $value } the detail itself.
 profile-row = { $name }: { $value }
@@ -25,6 +25,17 @@ profile-edit-help = Opens the name, description, type, permissions and history s
 profile-recent-actions-button = Recent actions…
 profile-recent-actions-help = What administrators have done here in the last 48 hours
 profile-report-help = Asks Telegram's moderators to look at this chat
+profile-open-discussion = Open discussion group
+profile-open-discussion-help = Opens the group where this channel's posts are discussed
+profile-open-linked-channel = Open linked channel
+profile-open-linked-channel-help = Opens the channel whose posts this group discusses
+profile-linked-chat-failed = The linked chat could not be opened: { $error }
+# Said after a link to a message, followed from a bio, opened the chat the
+# message is in.
+profile-link-message-chat = Opened the chat the linked message is in
+# The button to the people waiting to be let in; { $count } is how many.
+profile-join-requests = Join requests, { $count } waiting…
+profile-join-requests-help = Lists the people asking to join, to approve or decline them
 profile-block-person-help = Stops this person messaging and calling you
 profile-block-bot-help = Stops this bot sending messages
 profile-unblock-person-help = Lets this person message and call you again

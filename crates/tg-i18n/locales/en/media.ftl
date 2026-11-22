@@ -18,6 +18,11 @@ media-download-in-progress = { $kind ->
 # Said when a download is asked for again while it is under way. $state
 # is the sentence above, $progress how far it has come.
 media-download-progress = { $state }. { $progress }
+# Said after media-download-in-progress or media-downloading: what the
+# download will do when it is done.
+media-download-pending-open = It opens when the download is done
+media-download-pending-save = The save dialog opens when the download is done
+media-download-pending-play = It plays when the download is done
 media-downloading = { $kind ->
     [photo] Downloading photo
     [video] Downloading video
@@ -95,6 +100,8 @@ media-no-application = No application on this system can open that file
 media-file-unavailable = The file is unavailable
 # The title of the file chooser that saves a message's media.
 media-save-as = Save as
+# Said when a file downloaded for saving is complete, before the dialog.
+media-save-choose = Choose where to save it
 media-location-not-writable = That location cannot be written to
 # $path is the whole path of the saved file.
 media-saved-as = Saved as { $path }
@@ -162,3 +169,19 @@ voice-recording-incomplete = The recording could not be finished, so it was not 
 
 # The name given to a sound card or headset that reports no name of its own.
 audio-device-unnamed = Audio device
+
+## Sending a location typed as coordinates.
+
+attach-location-heading = Send a location
+attach-location-body = Type the place's latitude and longitude in decimal degrees, for example 41.0082 and 28.9784.
+attach-location-latitude = Latitude
+attach-location-longitude = Longitude
+attach-location-send = Send location
+attach-location-sent = Location sent
+attach-location-failed = The location could not be sent: { $error }
+attach-location-latitude-missing = Type the latitude
+attach-location-latitude-invalid = The latitude is not a number of degrees
+attach-location-latitude-range = The latitude must be between -90 and 90
+attach-location-longitude-missing = Type the longitude
+attach-location-longitude-invalid = The longitude is not a number of degrees
+attach-location-longitude-range = The longitude must be between -180 and 180

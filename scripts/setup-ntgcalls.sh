@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # Pinned Linux x86_64 NTgCalls build. TDLib provides call signaling but not
-# WebRTC media; Lingram loads this LGPL-3.0-or-later library at runtime.
-version="2.2.5"
+# WebRTC media; Lingram loads this LGPL-3.0-or-later library at runtime. The
+# binding in crates/tg-gtk/src/call_native.rs is written against this
+# version's C header, so the two change together.
+version="3.0.6"
 archive="ntgcalls.linux-x86_64-shared_libs.zip"
 url="https://github.com/pytgcalls/ntgcalls/releases/download/v${version}/${archive}"
-sha256="35ab2eff25e6d64e79b3fc537bca970ad4d9a63f4d7ab893fb0bba7f3c1e3987"
+sha256="b98b24d883f629d3285bfa9d46e5728759e5c346b05c904de06b2ffc9f3602b8"
 
 fail() {
   printf 'setup-ntgcalls: %s\n' "$1" >&2
@@ -51,5 +53,12 @@ partial="$(mktemp "${destination}/lib/.libntgcalls.so.XXXXXX")"
 install -m 0755 "${library}" "${partial}"
 mv -f "${partial}" "${destination}/lib/libntgcalls.so"
 partial=""
+
+# The library's licence and the notices for what it bundles travel with it.
+for notice in LICENSE THIRD_PARTY_NOTICES.md; do
+  if [[ -f "${temporary}/unpacked/${notice}" ]]; then
+    install -m 0644 "${temporary}/unpacked/${notice}" "${destination}/${notice}"
+  fi
+done
 
 printf 'Installed NTgCalls %s at %s\n' "${version}" "${destination}/lib/libntgcalls.so"

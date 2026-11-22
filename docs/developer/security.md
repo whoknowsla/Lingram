@@ -262,9 +262,95 @@ tokenizer; TDLib receives only the resulting token
   `rustls-tls-native-roots`, so a root the distribution or an administrator
   distrusts stops being trusted when the system updates (workspace
   `Cargo.toml`).
-- **No external browser for card entry.** A provider that needs an embedded
-  web form is reported as unsupported rather than sent to an ordinary
-  browser, which could not return the token.
+- **No external browser for card entry.** A provider's own card form opens
+  in Lingram's web window (below), never in an ordinary browser, which could
+  not return the token; without a web engine it is reported as unavailable.
+- **Saved cards need the temporary password.** `inputCredentialsSaved` is
+  sent only after `getTemporaryPasswordState` says one is valid or
+  `createTemporaryPassword` made one, the two-step password going out through
+  `send_secret` in a wiped buffer.
+- **What a form hands back is a token.** `payment_form_submit` carries the
+  provider's token and a card title (`tg_core::web::payment_form_submit`);
+  the token is held in a wiped buffer until it becomes `inputCredentialsNew`,
+  and its `Debug` is redacted.
+
+## Web pages
+
+WebKitGTK 6.0 is opened with `dlopen` (`crates/tg-gtk/src/webkit.rs`), never
+linked, and only for four purposes (`tg_core::web::WebPurpose`): a payment
+provider's form, a bank's 3-D Secure page, a bot's mini app, and an Instant
+View article Lingram rendered itself.
+
+- **One ephemeral session per window.** Every view has its own
+  `webkit_network_session_new_ephemeral`: no cookie, cache or storage
+  outlives the window or is shared with another. TLS errors fail
+  (`WEBKIT_TLS_ERRORS_POLICY_FAIL`) and no exception is offered.
+- **Hardened settings.** Developer tools, file access from file pages,
+  universal access, data URLs in the top frame, script-opened windows,
+  script clipboard access, WebRTC, camera and microphone, encrypted media,
+  hyperlink auditing, DNS prefetching and full screen are off for every
+  purpose (hyperlink auditing and DNS prefetching where the running WebKit
+  still has them: from 2.50 auditing is always on, which gives a page that
+  runs script nothing it could not send itself); script, WebGL and media only where the purpose needs them
+  (`Hardening`). Every permission request is denied, the file chooser is
+  cancelled, notifications are dropped, and nothing is downloaded: a
+  top-document response the engine would download is refused, and every
+  download the session starts any other way (a `download` link, the
+  context menu's download items) is cancelled in `download-started`,
+  before it chooses a file.
+- **HTTPS only.** `decide_navigation` lets a view load only `https`
+  addresses, its own `about:blank`/`about:srcdoc` and `blob:` documents.
+  Plain HTTP, `file:`, `data:` and unknown schemes are refused; Telegram
+  links are never loaded, and in a mini app are followed only after a
+  click. A navigation does not say which frame it is for, so in a payment
+  page an HTTPS Telegram link the page went to by itself is acted on only
+  when its response turns out to be the top document's
+  (`decide_main_response`): an embedded `t.me` post cannot end a payment.
+  A `tg:` link has no response, so one the page went to by itself is
+  refused: a frame from another origin was seen doing exactly that.
+  No second window is ever created.
+- **The bridge is the top frame's alone.** `window.TelegramWebviewProxy`
+  exists only in the top frame, and the message handler only in Lingram's
+  own script world, reached through a relay in that world: a frame from
+  another origin can neither call the handler nor touch the top document.
+  Messages over 256 KiB, malformed ones and ones whose event name is not a
+  short identifier are dropped (`parse_bridge`). The relay sends each
+  message with the address of the document that left it and whether the
+  user had just acted in the page (`parse_relay`), because the view's own
+  address is already the next page's while it loads. A mini app whose
+  `webAppUrl.require_same_origin` is set is heard only from a document on
+  that origin, never from a non-HTTPS one, and its answers go only to a
+  shown document that could have asked. A link it opens in the browser
+  needs a click in the page or on one of its buttons, at most one every two
+  seconds.
+- **Answers are data, never script, and never a click.** An event goes
+  back to the page as one JSON string literal (`receive_event_script`),
+  with U+2028 and U+2029 escaped, so no string from anywhere becomes code.
+  WebKit runs anything Lingram evaluates as a user gesture, so it is
+  evaluated in Lingram's own script world only; the relay passes the answer
+  on through a `MessageChannel`, whose task carries no activation, and the
+  page's receiver runs there. A page that asks for an answer cannot use it
+  to open links or claim a press (invariant 166).
+- **Consent before anything reaches someone.** Opening a bot's app (once per
+  bot per run), letting it message the account, sending it the phone number
+  (a blocked bot is refused, never unblocked), paying from it and closing an
+  app that asked to be confirmed all ask first; the clipboard, location,
+  sensors, biometrics and device storage are refused with the answer the
+  page waits for (`tg_core::mini_app`).
+- **Instant View has no script.** The article is Lingram's own escaped HTML
+  (`tg_core::instant_view`), shown with JavaScript off under a
+  Content-Security-Policy that loads nothing but pictures and media, set both
+  on the view and in the document. Embedded third-party HTML is never run:
+  it is offered as a link.
+- **The host is the identity.** The window's title and status line name the
+  host the engine actually loaded, never anything the page chose. It is
+  the host of the shown document's origin, so a `blob:` document is named
+  by the origin that made it, and a document without one is named by none,
+  never by the page before it.
+- **A page cannot hold the keyboard.** From a page's second question
+  (`alert`, `confirm`, `prompt`) on, the dialog offers **Stop this page's
+  questions**, after which the rest are dismissed until the page loads
+  again.
 
 ## Native code
 

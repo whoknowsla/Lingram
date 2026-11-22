@@ -32,6 +32,8 @@ shortcuts-command-search-conversation = Bu sohbette ara
 shortcuts-command-attach = Ekle
 shortcuts-command-emoji-picker = Emoji seçici
 shortcuts-command-record-voice = Sesli mesaj kaydet
+shortcuts-command-pinned-messages = Sabitlenmiş mesajlar
+shortcuts-command-recent-actions = Son işlemler
 shortcuts-command-reply = Yanıtla
 shortcuts-command-edit = Düzenle
 shortcuts-command-forward = İlet
@@ -194,6 +196,8 @@ shortcuts-reset-all-nothing = Tüm kısayollar zaten varsayılan durumunda
 shortcuts-hint = Kısayol: { $chord }
 shortcuts-selection-hint-key = { $chord } seçim modunu başlatır, ardından Boşluk mesajları seçer
 shortcuts-selection-hint = Seçim modunu başlatmak için mesaj menüsünden Seç'i seçin, ardından Boşluk mesajları seçer
+# The chat list's description while the selection key is assigned.
+shortcuts-chat-list-keys-select = Yukarı ve Aşağı oklar sohbetler arasında gezinir, Enter odaktaki sohbeti açar, { $chord } birden fazla sohbet seçmeyi başlatır veya bitirir ve ardından Boşluk sohbetleri işaretler, Menü tuşu veya Shift F10 sohbet işlemlerini açar, Tab listeden çıkar
 # Mesaj geçmişinin açıklaması bu cümleciklerin virgülle birleşmesidir
 # (shortcuts-history-description). Her $chord, ardından geleni yapar.
 shortcuts-history-move = Yukarı ve Aşağı oklar mesajlar arasında gezinir

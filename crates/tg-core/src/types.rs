@@ -27,6 +27,7 @@ pub(crate) fn test_message(id: MessageId, date: i64, sender: UserId, outgoing: b
         chat_id: 1,
         sender_user_id: Some(sender),
         sender_chat_id: None,
+        via_bot_user_id: None,
         date,
         edit_date: 0,
         is_outgoing: outgoing,
@@ -1397,6 +1398,79 @@ pub struct ChatProfile {
     /// The supergroup behind this chat, 0 for anything else. The event log
     /// and the spam reports address the supergroup, not the chat.
     pub supergroup_id: i64,
+    /// The chat's own identifier: the number TDLib, bots and other clients
+    /// address it by. A sighted user reads it off the screen; here it is a
+    /// row that can be copied.
+    pub id: ChatId,
+    /// Why Telegram restricts what this person or this channel shows,
+    /// cleaned for speech (`restrictionInfo.restriction_reason` of the user
+    /// or the supergroup). Empty when nothing is restricted.
+    pub restriction_reason: String,
+    /// The same object's `has_sensitive_content`: content Telegram marks as
+    /// sensitive, with or without a reason.
+    pub has_sensitive_content: bool,
+    /// For a bot, whether it reads every message of the groups it is in
+    /// ([`User::reads_all_group_messages`]). False for anything else.
+    pub reads_all_group_messages: bool,
+    /// What can be activated in a person's bio, in reading order
+    /// (`links::profile_links` over `userFullInfo.bio`, which is formatted
+    /// text). A group's description is plain text and has none.
+    pub about_links: Vec<crate::links::MessageLink>,
+    /// The channel's discussion group, or the channel a group discusses
+    /// (`supergroupFullInfo.linked_chat_id`); 0 when there is none.
+    pub linked_chat_id: ChatId,
+    /// How many people are waiting to be let in
+    /// (`chat.pending_join_requests`), read only for someone who may answer
+    /// them (`join_requests::can_manage`); 0 otherwise.
+    pub pending_join_requests: i64,
+    /// Whether this account may answer them.
+    pub can_manage_join_requests: bool,
+}
+
+impl ChatProfile {
+    /// Whether the profile offers the join requests: only to someone who may
+    /// answer them, and only while somebody is waiting.
+    pub fn offers_join_requests(&self) -> bool {
+        self.can_manage_join_requests && self.pending_join_requests > 0
+    }
+
+    /// A profile that knows only the chat's identity: every server fact
+    /// absent and every entry point closed. The starting point for a profile
+    /// a full read could not complete, so a surface built from it offers
+    /// nothing it was not told it may.
+    pub fn bare(id: ChatId, kind: ChatKind, title: String) -> ChatProfile {
+        ChatProfile {
+            title,
+            kind,
+            user_kind: None,
+            is_saved_messages: false,
+            username: String::new(),
+            phone_number: String::new(),
+            about: String::new(),
+            presence: None,
+            is_premium: false,
+            member_count: None,
+            invite_link: String::new(),
+            message_auto_delete_time: 0,
+            can_set_auto_delete: false,
+            can_edit: false,
+            can_get_members: false,
+            secret_chat: None,
+            can_block: false,
+            is_blocked: false,
+            can_report: false,
+            can_read_event_log: false,
+            supergroup_id: 0,
+            id,
+            restriction_reason: String::new(),
+            has_sensitive_content: false,
+            reads_all_group_messages: false,
+            about_links: Vec::new(),
+            linked_chat_id: 0,
+            pending_join_requests: 0,
+            can_manage_join_requests: false,
+        }
+    }
 }
 
 /// One member of a group or channel, as the profile's Members tab shows them.
@@ -1422,6 +1496,9 @@ pub struct ChatMemberEntry {
     pub username: String,
     pub status: ChatMemberStatus,
     pub is_bot: bool,
+    /// A bot that reads every message here, not only what is addressed to
+    /// it ([`User::reads_all_group_messages`]): a privacy fact the row says.
+    pub reads_all_group_messages: bool,
 }
 
 /// One page of `getSupergroupMembers`, or the whole membership of a basic
@@ -1450,6 +1527,10 @@ pub struct User {
     /// In this account's contacts, and this account in theirs
     /// (`user.is_mutual_contact`).
     pub is_mutual_contact: bool,
+    /// A bot that reads every message of the groups it is in, not only the
+    /// commands and replies addressed to it
+    /// (`userTypeBot.can_read_all_group_messages`). False for a person.
+    pub reads_all_group_messages: bool,
 }
 
 /// A sender performing a transient action in a conversation header.
@@ -1995,6 +2076,10 @@ impl User {
             is_premium: v["is_premium"].as_bool().unwrap_or(false),
             is_contact: v["is_contact"].as_bool().unwrap_or(false),
             is_mutual_contact: v["is_mutual_contact"].as_bool().unwrap_or(false),
+            reads_all_group_messages: v["type"]["@type"] == "userTypeBot"
+                && v["type"]["can_read_all_group_messages"]
+                    .as_bool()
+                    .unwrap_or(false),
         }
     }
 
@@ -2443,6 +2528,9 @@ pub enum MessageContent {
     Poll(Poll),
     /// A contact card (`messageContact`).
     Contact(SharedContact),
+    /// A place: a location, a live location or a venue (`messageLocation`,
+    /// `messageLiveLocation`, `messageVenue`).
+    Place(Place),
     /// Any content this milestone does not render. `kind` is a human label
     /// derived from the TDLib constructor ("Poll", "Contact"…), `caption` the
     /// attached caption text when present.
@@ -2484,6 +2572,81 @@ impl SharedContact {
             (false, true) => self.first_name.clone(),
             _ => self.last_name.clone(),
         }
+    }
+}
+
+/// A place a message shares (`location`, with what the kind of message adds
+/// to it). Everything in it is as the sender's device set it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub latitude: f64,
+    pub longitude: f64,
+    /// In metres; 0 when the sender's device did not say.
+    pub horizontal_accuracy: f64,
+    pub kind: PlaceKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceKind {
+    Location,
+    /// A location its sender's device keeps moving, for `expires_in` more
+    /// seconds; 0 once it can no longer change. TDLib does not send an
+    /// update as that count falls, so it is the value when the message was
+    /// last loaded.
+    LiveLocation {
+        expires_in: i64,
+    },
+    /// A named place: its name and address as the sender gave them,
+    /// cleaned for speech.
+    Venue {
+        title: String,
+        address: String,
+    },
+}
+
+impl Place {
+    fn parse(location: &Value, kind: PlaceKind) -> Place {
+        Place {
+            latitude: location["latitude"].as_f64().unwrap_or(0.0),
+            longitude: location["longitude"].as_f64().unwrap_or(0.0),
+            horizontal_accuracy: location["horizontal_accuracy"]
+                .as_f64()
+                .filter(|metres| metres.is_finite() && *metres > 0.0)
+                .unwrap_or(0.0),
+            kind,
+        }
+    }
+
+    /// Whether the coordinates are a real point on the Earth. Anything else
+    /// is a malformed message, never sent to a map.
+    pub fn is_valid(&self) -> bool {
+        self.latitude.is_finite()
+            && self.longitude.is_finite()
+            && (-90.0..=90.0).contains(&self.latitude)
+            && (-180.0..=180.0).contains(&self.longitude)
+    }
+
+    /// The coordinates as they are said and put in a map address: degrees
+    /// to five decimal places (about a metre), with a point, never grouped.
+    pub fn coordinates(&self) -> (String, String) {
+        (
+            format!("{:.5}", self.latitude),
+            format!("{:.5}", self.longitude),
+        )
+    }
+
+    /// The OpenStreetMap page that shows this place, with a marker on it.
+    /// An `https` address, so `launch::uri_policy` hands it to the browser
+    /// without asking; built only from the two numbers, so nothing the
+    /// sender wrote reaches it. `None` for coordinates that are no place.
+    pub fn map_url(&self) -> Option<String> {
+        if !self.is_valid() {
+            return None;
+        }
+        let (latitude, longitude) = self.coordinates();
+        Some(format!(
+            "https://www.openstreetmap.org/?mlat={latitude}&mlon={longitude}#map=17/{latitude}/{longitude}"
+        ))
     }
 }
 
@@ -2556,6 +2719,22 @@ impl MessageContent {
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageContact" => MessageContent::Contact(SharedContact::parse(&v["contact"])),
+            "messageLocation" => {
+                MessageContent::Place(Place::parse(&v["location"], PlaceKind::Location))
+            }
+            "messageLiveLocation" => MessageContent::Place(Place::parse(
+                &v["location"]["location"],
+                PlaceKind::LiveLocation {
+                    expires_in: v["expires_in"].as_i64().unwrap_or(0).max(0),
+                },
+            )),
+            "messageVenue" => MessageContent::Place(Place::parse(
+                &v["venue"]["location"],
+                PlaceKind::Venue {
+                    title: spoken(&v["venue"]["title"]),
+                    address: spoken(&v["venue"]["address"]),
+                },
+            )),
             "messageUnsupported" => MessageContent::Unsupported,
             _ if is_service_content(type_name) => {
                 MessageContent::Service(service_text(v, is_channel_post))
@@ -2899,6 +3078,9 @@ pub struct Message {
     pub chat_id: ChatId,
     pub sender_user_id: Option<UserId>,
     pub sender_chat_id: Option<ChatId>,
+    /// The bot a person sent this through (an inline result), which owns
+    /// its buttons: a mini app button on it opens that bot's app.
+    pub via_bot_user_id: Option<UserId>,
     pub date: i64,
     pub edit_date: i64,
     pub is_outgoing: bool,
@@ -2930,9 +3112,14 @@ pub struct Message {
 /// the surface can say *what* it cannot do rather than failing silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ButtonAction {
-    /// Opens a web address. `inlineKeyboardButtonTypeWebApp` lands here too:
-    /// a mini app is a URL, and a browser is a better answer than nothing.
+    /// Opens a web address.
     Url(String),
+    /// Opens a bot's mini app from an inline button (`openWebApp`).
+    WebApp(String),
+    /// Opens a bot's mini app from a reply keyboard button
+    /// (`getWebAppUrl`); its answer is sent as the button's message, which
+    /// TDLib matches by the button's exact text.
+    KeyboardWebApp { url: String, button_text: String },
     /// Answers the bot with an opaque payload (`getCallbackQueryAnswer`).
     /// `data` stays base64 exactly as TDLib gave it.
     Callback(String),
@@ -3047,10 +3234,14 @@ fn parse_inline_button(v: &Value) -> Option<MenuButton> {
     let text = button_text(v)?;
     let kind = v["type"]["@type"].as_str().unwrap_or("");
     let action = match kind {
-        "inlineKeyboardButtonTypeUrl"
-        | "inlineKeyboardButtonTypeLoginUrl"
-        | "inlineKeyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
-            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+        "inlineKeyboardButtonTypeUrl" | "inlineKeyboardButtonTypeLoginUrl" => {
+            match v["type"]["url"].as_str() {
+                Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+                _ => ButtonAction::Unsupported(kind.to_owned()),
+            }
+        }
+        "inlineKeyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
+            Some(url) if !url.is_empty() => ButtonAction::WebApp(url.to_owned()),
             _ => ButtonAction::Unsupported(kind.to_owned()),
         },
         // `data` is a `bytes` field, which the JSON interface base64-encodes
@@ -3093,12 +3284,32 @@ fn parse_keyboard_button(v: &Value) -> Option<MenuButton> {
                 .map_or_else(|| text.clone(), str::to_owned),
         ),
         "keyboardButtonTypeWebApp" => match v["type"]["url"].as_str() {
-            Some(url) if !url.is_empty() => ButtonAction::Url(url.to_owned()),
+            Some(url) if !url.is_empty() => ButtonAction::KeyboardWebApp {
+                url: url.to_owned(),
+                button_text: v["text"]
+                    .as_str()
+                    .map_or_else(|| text.clone(), str::to_owned),
+            },
             _ => ButtonAction::Unsupported(kind.to_owned()),
         },
         other => ButtonAction::Unsupported(other.to_owned()),
     };
     Some(MenuButton { text, action })
+}
+
+/// What narrows an in-chat search beyond its words: one sender, or the
+/// pinned messages only. With either, an empty query lists every message
+/// that matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchNarrowing {
+    pub sender: Option<MessageSender>,
+    pub pinned: bool,
+}
+
+impl SearchNarrowing {
+    pub fn is_narrowed(&self) -> bool {
+        self.sender.is_some() || self.pinned
+    }
 }
 
 /// Opaque pagination marker for one in-chat message search. Ordinary chats
@@ -3154,6 +3365,7 @@ impl Message {
             chat_id: v["chat_id"].as_i64().unwrap_or(0),
             sender_user_id,
             sender_chat_id,
+            via_bot_user_id: v["via_bot_user_id"].as_i64().filter(|id| *id > 0),
             date: v["date"].as_i64().unwrap_or(0),
             edit_date: v["edit_date"].as_i64().unwrap_or(0),
             is_outgoing: v["is_outgoing"].as_bool().unwrap_or(false),
@@ -3285,6 +3497,24 @@ mod message_thread_tests {
         assert_eq!(message.reply_info.unwrap().reply_count, 3);
     }
 
+    /// An inline result names the bot it came through, which owns its
+    /// buttons; TDLib's 0 means none.
+    #[test]
+    fn the_bot_a_message_came_through_is_kept() {
+        let text = json!({
+            "@type": "messageText",
+            "text": {"@type": "formattedText", "text": "Result", "entities": []}
+        });
+        let via = Message::parse(&json!({
+            "id": 1, "chat_id": 7, "via_bot_user_id": 77, "content": text.clone()
+        }));
+        assert_eq!(via.via_bot_user_id, Some(77));
+        let direct = Message::parse(&json!({
+            "id": 2, "chat_id": 7, "via_bot_user_id": 0, "content": text
+        }));
+        assert_eq!(direct.via_bot_user_id, None);
+    }
+
     #[test]
     fn parses_message_thread_snapshot() {
         let info = MessageThreadInfo::parse(&json!({
@@ -3358,6 +3588,9 @@ pub struct MessageProperties {
     pub can_be_deleted_for_all_users: bool,
     pub can_be_replied: bool,
     pub can_be_forwarded: bool,
+    /// The content may be sent again as a copy (`forwardMessages` with
+    /// `send_copy`).
+    pub can_be_copied: bool,
     pub can_be_pinned: bool,
     pub can_be_saved: bool,
     pub can_get_link: bool,
@@ -3392,11 +3625,80 @@ impl MessageProperties {
             can_report_chat: flag("can_report_chat"),
             can_report_reactions: flag("can_report_reactions"),
             can_report_supergroup_spam: flag("can_report_supergroup_spam"),
+            can_be_copied: flag("can_be_copied"),
         }
     }
 
     pub fn can_be_deleted(&self) -> bool {
         self.can_be_deleted_only_for_self || self.can_be_deleted_for_all_users
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn place(v: Value) -> Place {
+        match MessageContent::parse(&v) {
+            MessageContent::Place(place) => place,
+            other => panic!("not a place: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_three_kinds_of_place_are_read_with_their_details() {
+        let location = place(json!({
+            "@type": "messageLocation",
+            "location": {"latitude": 41.008_24, "longitude": 28.978_36, "horizontal_accuracy": 20.0},
+        }));
+        assert_eq!(location.kind, PlaceKind::Location);
+        assert_eq!(location.horizontal_accuracy, 20.0);
+        let live = place(json!({
+            "@type": "messageLiveLocation",
+            "location": {"location": {"latitude": 1.5, "longitude": -2.25}, "live_period": 900},
+            "expires_in": 300,
+        }));
+        assert_eq!(live.kind, PlaceKind::LiveLocation { expires_in: 300 });
+        assert_eq!((live.latitude, live.longitude), (1.5, -2.25));
+        // A venue's name and address are the sender's words, cleaned.
+        let venue = place(json!({
+            "@type": "messageVenue",
+            "venue": {
+                "location": {"latitude": 0.0, "longitude": 0.0},
+                "title": "Caf\u{202e}é",
+                "address": "1 Main Street",
+            },
+        }));
+        assert_eq!(
+            venue.kind,
+            PlaceKind::Venue {
+                title: "Café".into(),
+                address: "1 Main Street".into(),
+            }
+        );
+    }
+
+    /// The map address is built from the two numbers alone, and only for a
+    /// point that exists.
+    #[test]
+    fn a_place_opens_on_openstreetmap_only_when_it_is_one() {
+        let place = |latitude, longitude| Place {
+            latitude,
+            longitude,
+            horizontal_accuracy: 0.0,
+            kind: PlaceKind::Location,
+        };
+        assert_eq!(
+            place(41.008_24, -28.978_36).map_url().as_deref(),
+            Some(
+                "https://www.openstreetmap.org/?mlat=41.00824&mlon=-28.97836\
+                 #map=17/41.00824/-28.97836"
+            )
+        );
+        assert!(place(91.0, 0.0).map_url().is_none());
+        assert!(place(0.0, -180.5).map_url().is_none());
+        assert!(place(f64::NAN, 0.0).map_url().is_none());
     }
 }
 
@@ -5161,7 +5463,7 @@ mod i18n_tests {
         let channel =
             serde_json::json!({"@type": "messageSupergroupChatCreate", "title": "Haberler"});
         let renamed = serde_json::json!({"@type": "messageChatChangeTitle", "title": "Ekip"});
-        let unknown = serde_json::json!({"@type": "messageVenue"});
+        let unknown = serde_json::json!({"@type": "messageGame"});
         tg_i18n::with_language("tr", || {
             assert_eq!(
                 MessageContent::parse_in(&channel, true),
@@ -5173,7 +5475,7 @@ mod i18n_tests {
             );
             assert!(matches!(
                 MessageContent::parse(&unknown),
-                MessageContent::Other { kind, .. } if kind == "Mekân"
+                MessageContent::Other { kind, .. } if kind == "Oyun"
             ));
             assert_eq!(MediaKind::Voice.open_label(), "Sesli mesajı oynat");
         });

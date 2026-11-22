@@ -10,6 +10,14 @@ app-menu-archived-chats = Archived Chats
 app-menu-saved-messages = Saved Messages
 app-menu-new-group = New Group
 app-menu-new-channel = New Channel
+app-menu-read-all = Mark All as Read
+app-read-all-heading = Mark every chat as read?
+app-read-all-archive-heading = Mark every archived chat as read?
+app-read-all-body = Every unread message in the chats of the list on screen is marked as read, and so is every chat marked as unread. This cannot be undone.
+app-read-all-confirm = Mark as read
+app-read-all-done = All chats marked as read
+app-read-all-failed = Could not mark the chats as read: { $error }
+app-menu-premium = Telegram Premium
 # The heading over the list of signed-in accounts.
 app-menu-accounts = Accounts
 app-menu-add-account = Add Account
@@ -127,6 +135,39 @@ chat-list-deleted-both = Chat deleted for both of you
 chat-list-deleted = Chat deleted
 chat-list-delete-failed = Could not delete the chat: { $error }
 
+## Choosing several chats in the chat list
+
+# A chat was ticked or unticked; $count is how many chats are selected now.
+chat-list-selected = { $count ->
+    [one] Selected, { $count } chat selected
+   *[other] Selected, { $count } chats selected
+}
+chat-list-deselected = { $count ->
+    [one] Deselected, { $count } chat selected
+   *[other] Deselected, { $count } chats selected
+}
+chat-list-selection-cleared = Selection cleared
+# A chosen chat vanished from this account before it could be changed.
+chat-list-chat-gone = the chat is no longer in the list
+# The name of the menu shown while chats are selected.
+chat-list-selection-actions = { $count ->
+    [one] Actions for { $count } selected chat
+   *[other] Actions for { $count } selected chats
+}
+chat-list-selection-empty = No chats are selected. Space ticks the focused chat.
+# The confirmation before several chats are deleted or cleared.
+chat-list-delete-many-heading = { $count ->
+    [one] Delete { $count } chat?
+   *[other] Delete { $count } chats?
+}
+chat-list-delete-many-body = Chats with one person are deleted for you only, and secret chats on both devices. Groups and channels among them are left. This cannot be undone.
+chat-list-clear-many-heading = { $count ->
+    [one] Clear the history of { $count } chat?
+   *[other] Clear the history of { $count } chats?
+}
+chat-list-clear-many-body = Their messages are removed for you only, and in secret chats on both devices; the chats stay in your list. This cannot be undone.
+chat-list-clear-many-confirm = Clear history
+
 ## Forwarding messages
 
 # The window's title.
@@ -136,10 +177,35 @@ forward-title = { $count ->
 }
 forward-search-placeholder = Search chats or @username
 forward-search-label = Forward to
-forward-search-description = Type a name, then press Down and Enter to choose a chat.
+forward-search-description = Type a name, then press Down. Enter forwards to the focused chat, or, once chats are ticked with Space, to every ticked chat.
+forward-search-description-single = Type a name, then press Down and Enter to choose a chat.
 # The name of the list of chats to forward to.
 forward-results = Chats
 forward-without-author = Forward without quoting the author
+forward-remove-captions = Remove captions
+# The button that forwards to every ticked chat; $chats is how many.
+forward-to-chosen = { $chats ->
+    [one] Forward to { $chats } chat
+   *[other] Forward to { $chats } chats
+}
+forward-chat-ticked = { $chats ->
+    [one] Chosen, { $chats } chat chosen
+   *[other] Chosen, { $chats } chats chosen
+}
+forward-chat-unticked = { $chats ->
+    [one] Not chosen, { $chats } chat chosen
+   *[other] Not chosen, { $chats } chats chosen
+}
+# $count is how many messages, $chats how many chats they went to.
+forward-done-many = { $count ->
+    [one] Forwarded { $count } message to { $chats } chats
+   *[other] Forwarded { $count } messages to { $chats } chats
+}
+# Said before the first problem when only some chats received the messages.
+forward-done-some = Forwarded to { $done } of { $chats } chats.
+# The chats a forward to several did not fully reach; $names is a list.
+forward-failed-chats = Not forwarded to { $names }.
+forward-unnamed-chat = an unnamed chat
 # $title is the chat the messages went to.
 forward-done = { $count ->
     [one] Forwarded { $count } message to { $title }

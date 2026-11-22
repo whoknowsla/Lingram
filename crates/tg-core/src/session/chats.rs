@@ -289,6 +289,21 @@ impl Session {
         Ok(chat_id)
     }
 
+    /// Makes a chat named by id openable: one this account has heard of
+    /// through another object — a channel's discussion group, the channel a
+    /// group discusses — but whose `updateNewChat` the store may not have
+    /// applied yet. `getChat` is asked, TDLib sends the chat before
+    /// answering, and the id is handed back once the reducer holds it.
+    pub async fn openable_chat(&self, chat_id: ChatId) -> TdResult<ChatId> {
+        if self.store.with_chat(chat_id, |_| ()).is_some() {
+            return Ok(chat_id);
+        }
+        let events = self.subscribe(EventFilter::ChatList);
+        self.get_chat(chat_id).await?;
+        self.wait_for_chat(chat_id, events).await?;
+        Ok(chat_id)
+    }
+
     /// Waits until the reducer holds `chat_id`, so the id can be opened.
     /// `events` is a [`EventFilter::ChatList`] subscription taken before the
     /// request that returned the id. Bounded like every such wait
@@ -467,6 +482,29 @@ impl Session {
         Ok(())
     }
 
+    /// Marks every chat in a list as read (`readChatList`).
+    pub async fn read_chat_list(&self, list: ChatListKey) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({"@type": "readChatList", "chat_list": list.to_json()}))
+            .await
+            .map(drop)
+    }
+
+    /// Removes a chat's messages for this account and keeps the chat in the
+    /// list (`deleteChatHistory` with `remove_from_chat_list` false). Nothing
+    /// is revoked: the other side keeps its copy.
+    pub async fn clear_chat_history(&self, chat_id: ChatId) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "deleteChatHistory",
+                "chat_id": chat_id,
+                "remove_from_chat_list": false,
+                "revoke": false,
+            }))
+            .await
+            .map(drop)
+    }
+
     /// Returns the private chat with the signed-in user: Telegram's Saved
     /// Messages. Subscribe before requesting it because TDLib guarantees
     /// `updateNewChat` before the response, and the reducer must apply that
@@ -544,7 +582,10 @@ impl Session {
                     is_saved_messages,
                     username: primary_username(&raw_user),
                     phone_number: user.phone_number,
-                    about: full["bio"]["text"].as_str().unwrap_or("").to_owned(),
+                    // Somebody else's text, read aloud as a row of its own:
+                    // stripped of the bidi controls and invisible characters
+                    // that could make it say something other than it shows.
+                    about: crate::text::sanitize_spoken(full["bio"]["text"].as_str().unwrap_or("")),
                     presence: Some(UserPresence::parse(&raw_user["status"])),
                     is_premium: user.is_premium,
                     member_count: None,
@@ -563,10 +604,24 @@ impl Session {
                     // A one-to-one chat has no administrators and no log.
                     can_read_event_log: false,
                     supergroup_id: 0,
+                    id: chat.id,
+                    restriction_reason: restriction_reason(&raw_user),
+                    has_sensitive_content: has_sensitive_content(&raw_user),
+                    reads_all_group_messages: user.reads_all_group_messages,
+                    // From the bio exactly as TDLib sent it: entity offsets
+                    // count UTF-16 units of that text, not of the cleaned
+                    // one above.
+                    about_links: crate::links::profile_links(&FormattedText::parse(&full["bio"])),
+                    linked_chat_id: 0,
+                    // Nobody asks to join a one-to-one chat.
+                    pending_join_requests: 0,
+                    can_manage_join_requests: false,
                 })
             }
             ChatKind::BasicGroup => {
                 let (group, full) = self.basic_group_with_full_info(chat.basic_group_id).await?;
+                let (can_manage_join_requests, pending_join_requests) =
+                    self.join_request_facts(&chat, &group).await;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -574,7 +629,7 @@ impl Session {
                     is_saved_messages: false,
                     username: String::new(),
                     phone_number: String::new(),
-                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    about: crate::text::sanitize_spoken(full["description"].as_str().unwrap_or("")),
                     presence: None,
                     is_premium: false,
                     member_count: group["member_count"].as_i64(),
@@ -594,10 +649,23 @@ impl Session {
                     // `getChatEventLog` is a supergroup request.
                     can_read_event_log: false,
                     supergroup_id: 0,
+                    id: chat.id,
+                    // `basicGroup` carries no restriction information.
+                    restriction_reason: String::new(),
+                    has_sensitive_content: false,
+                    reads_all_group_messages: false,
+                    // A description is plain text, and only a supergroup
+                    // can be linked to a channel.
+                    about_links: Vec::new(),
+                    linked_chat_id: 0,
+                    pending_join_requests,
+                    can_manage_join_requests,
                 })
             }
             ChatKind::Supergroup { .. } => {
                 let (group, full) = self.supergroup_with_full_info(chat.supergroup_id).await?;
+                let (can_manage_join_requests, pending_join_requests) =
+                    self.join_request_facts(&chat, &group).await;
                 Ok(ChatProfile {
                     title: chat.title,
                     kind: chat.kind,
@@ -605,7 +673,7 @@ impl Session {
                     is_saved_messages: false,
                     username: primary_username(&group),
                     phone_number: String::new(),
-                    about: full["description"].as_str().unwrap_or("").to_owned(),
+                    about: crate::text::sanitize_spoken(full["description"].as_str().unwrap_or("")),
                     presence: None,
                     is_premium: false,
                     member_count: full["member_count"]
@@ -622,7 +690,33 @@ impl Session {
                     can_report: crate::report::can_report_chat(chat.can_be_reported, false),
                     can_read_event_log: ChatMemberStatus::parse(&group["status"]).is_privileged(),
                     supergroup_id: chat.supergroup_id,
+                    id: chat.id,
+                    restriction_reason: restriction_reason(&group),
+                    has_sensitive_content: has_sensitive_content(&group),
+                    reads_all_group_messages: false,
+                    about_links: Vec::new(),
+                    linked_chat_id: full["linked_chat_id"].as_i64().unwrap_or(0),
+                    pending_join_requests,
+                    can_manage_join_requests,
                 })
+            }
+        }
+    }
+
+    /// Whether this account may answer the chat's join requests, and how
+    /// many are waiting. The count is asked only of someone who may answer
+    /// them; a read that fails leaves the entry closed rather than the
+    /// profile unopened.
+    async fn join_request_facts(&self, chat: &Chat, group: &Value) -> (bool, i64) {
+        let status = ChatMemberStatus::parse(&group["status"]);
+        if !crate::join_requests::can_manage(chat.kind, status) {
+            return (false, 0);
+        }
+        match self.pending_join_requests(chat.id).await {
+            Ok(pending) => (true, pending),
+            Err(error) => {
+                tracing::warn!(%error, "reading the pending join requests failed");
+                (true, 0)
             }
         }
     }
@@ -653,6 +747,9 @@ impl Session {
     /// Searches one conversation with TDLib-owned pagination. Secret chats
     /// use their dedicated string-offset request; every other chat uses the
     /// `next_from_message_id` returned by `searchChatMessages`.
+    /// `narrowing` limits the search to one sender or to pinned messages;
+    /// with it, an empty `query` lists all of them. A sender cannot be
+    /// searched for in a secret chat, which TDLib does not support.
     pub async fn search_chat_messages(
         &self,
         chat_id: ChatId,
@@ -660,10 +757,21 @@ impl Session {
         query: &str,
         next: Option<&ChatMessageSearchOffset>,
         limit: i64,
+        narrowing: crate::types::SearchNarrowing,
     ) -> TdResult<ChatMessageSearchPage> {
         let chat = self.chat_or_fetch(chat_id).await?;
-        let secret = matches!(chat.kind, ChatKind::Secret { .. });
-        let request = chat_message_search_request(chat_id, topic, query, secret, next, limit, None);
+        let secret_chat = matches!(chat.kind, ChatKind::Secret { .. });
+        if secret_chat && narrowing.sender.is_some() {
+            return Err(TdError::Decode(
+                "a secret chat cannot be searched by sender".into(),
+            ));
+        }
+        // An empty query goes to `searchChatMessages` in every chat, as the
+        // shared-media lists do: that is the request TDLib names for it.
+        let secret = secret_chat && !query.trim().is_empty();
+        let request = chat_message_search_request(
+            chat_id, topic, query, secret, next, limit, None, narrowing,
+        );
         let response = self.handle.send_raw(request).await?;
         Ok(parse_chat_message_search_page(&response, secret))
     }
@@ -690,8 +798,16 @@ impl Session {
         // "with a non-empty query". Shared media is an empty query, so this
         // is the request for it, and routing secret chats away from it is
         // what TDLib rejects.
-        let request =
-            chat_message_search_request(chat_id, None, "", false, next, limit, Some(filter));
+        let request = chat_message_search_request(
+            chat_id,
+            None,
+            "",
+            false,
+            next,
+            limit,
+            Some(filter),
+            Default::default(),
+        );
         let response = self.handle.send_raw(request).await?;
         Ok(parse_chat_message_search_page(&response, false))
     }
@@ -787,51 +903,16 @@ impl Session {
 
         let mut members = Vec::with_capacity(raw_members.len());
         for raw in &raw_members {
-            let status = ChatMemberStatus::parse(&raw["status"]);
-            let inviter_user_id = raw["inviter_user_id"].as_i64().unwrap_or(0);
-            let tag = raw["tag"].as_str().unwrap_or("").to_owned();
-            let entry = match MessageSender::parse(&raw["member_id"]) {
-                Some(MessageSender::User(user_id)) => {
-                    let user = users.remove(&user_id);
-                    ChatMemberEntry {
-                        user_id,
-                        member_id: MessageSender::User(user_id),
-                        inviter_user_id,
-                        tag,
-                        name: user
-                            .as_ref()
-                            .map(User::full_name)
-                            .filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                t!("core-user-fallback-name", id = user_id.to_string())
-                            }),
-                        username: user.as_ref().map(User::first_username).unwrap_or_default(),
-                        status,
-                        is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
-                    }
-                }
-                // A chat posting as itself: name it from the store if it is
-                // known, and give it no user id so nothing tries to open a
-                // private chat with a channel.
-                Some(MessageSender::Chat(sender_chat_id)) => ChatMemberEntry {
-                    user_id: 0,
-                    member_id: MessageSender::Chat(sender_chat_id),
-                    inviter_user_id,
-                    tag,
-                    name: self
-                        .store
-                        .with_chat(sender_chat_id, |chat| chat.title.clone())
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            t!("core-chat-fallback-name", id = sender_chat_id.to_string())
-                        }),
-                    username: String::new(),
-                    status,
-                    is_bot: false,
-                },
-                None => continue,
+            let user = match MessageSender::parse(&raw["member_id"]) {
+                Some(MessageSender::User(user_id)) => users.remove(&user_id),
+                _ => None,
             };
-            members.push(entry);
+            let entry = member_entry(raw, user, |chat_id| {
+                self.store.with_chat(chat_id, |chat| chat.title.clone())
+            });
+            if let Some(entry) = entry {
+                members.push(entry);
+            }
         }
         Ok(ChatMemberPage {
             total_count,
@@ -839,6 +920,76 @@ impl Session {
             has_more,
         })
     }
+}
+
+/// Why Telegram restricts a user's or a supergroup's content, from its
+/// `restriction_info` (null when there is none), cleaned for speech.
+fn restriction_reason(object: &Value) -> String {
+    crate::text::sanitize_spoken(
+        object["restriction_info"]["restriction_reason"]
+            .as_str()
+            .unwrap_or("")
+            .trim(),
+    )
+}
+
+/// Whether the same `restriction_info` marks the content as sensitive.
+fn has_sensitive_content(object: &Value) -> bool {
+    object["restriction_info"]["has_sensitive_content"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// One `chatMember` as the Members tab and the moderation menus show it.
+///
+/// `user` is the person behind a user member, when TDLib could describe
+/// them; `chat_title` names a chat that is a member, posting as itself. A
+/// member TDLib sent no sender for is left out (`None`).
+pub(crate) fn member_entry(
+    raw: &Value,
+    user: Option<User>,
+    chat_title: impl FnOnce(ChatId) -> Option<String>,
+) -> Option<ChatMemberEntry> {
+    let status = ChatMemberStatus::parse(&raw["status"]);
+    let inviter_user_id = raw["inviter_user_id"].as_i64().unwrap_or(0);
+    // An administrator's custom title is spoken in the member's row, so it
+    // is a label like their name and is cleaned the same way.
+    let tag = crate::text::sanitize_spoken(raw["tag"].as_str().unwrap_or(""));
+    Some(match MessageSender::parse(&raw["member_id"])? {
+        MessageSender::User(user_id) => ChatMemberEntry {
+            user_id,
+            member_id: MessageSender::User(user_id),
+            inviter_user_id,
+            tag,
+            name: user
+                .as_ref()
+                .map(User::full_name)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| t!("core-user-fallback-name", id = user_id.to_string())),
+            username: user.as_ref().map(User::first_username).unwrap_or_default(),
+            status,
+            reads_all_group_messages: user
+                .as_ref()
+                .is_some_and(|user| user.reads_all_group_messages),
+            is_bot: user.is_some_and(|user| user.kind == UserKind::Bot),
+        },
+        // A chat posting as itself: named from the store if it is known, and
+        // given no user id so nothing tries to open a private chat with a
+        // channel.
+        MessageSender::Chat(sender_chat_id) => ChatMemberEntry {
+            user_id: 0,
+            member_id: MessageSender::Chat(sender_chat_id),
+            inviter_user_id,
+            tag,
+            name: chat_title(sender_chat_id)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| t!("core-chat-fallback-name", id = sender_chat_id.to_string())),
+            username: String::new(),
+            status,
+            is_bot: false,
+            reads_all_group_messages: false,
+        },
+    })
 }
 
 /// One page of a basic group's members, which TDLib hands over whole, and
@@ -960,6 +1111,77 @@ fn delete_chat_requests(chat: &Chat, still_member: bool, revoke: bool) -> Vec<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A custom title is spoken in the member's row, so a right-to-left
+    /// override hidden in it must not reorder what the row says.
+    #[test]
+    fn a_member_tag_is_cleaned_before_it_is_spoken() {
+        let raw = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 7},
+            "tag": "boss\u{202e}nimda",
+            "inviter_user_id": 0,
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&raw, None, |_| None).expect("a user member");
+        assert_eq!(entry.tag, "bossnimda");
+        assert_eq!(entry.member_id, MessageSender::User(7));
+        // A chat posting as itself is named from the store and has no user.
+        let channel = json!({
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderChat", "chat_id": -100},
+            "tag": "",
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&channel, None, |_| Some("News".into())).expect("a chat");
+        assert_eq!((entry.user_id, entry.name.as_str()), (0, "News"));
+        assert!(member_entry(&json!({"@type": "chatMember"}), None, |_| None).is_none());
+    }
+
+    /// A restriction is a remote sentence and is cleaned like one; a null
+    /// `restriction_info`, TDLib's "none", restricts nothing.
+    #[test]
+    fn a_restriction_reason_is_read_and_cleaned() {
+        let restricted = json!({
+            "@type": "supergroup",
+            "restriction_info": {
+                "@type": "restrictionInfo",
+                "restriction_reason": " Blocked here\u{200b} ",
+                "has_sensitive_content": true,
+            },
+        });
+        assert_eq!(restriction_reason(&restricted), "Blocked here");
+        assert!(has_sensitive_content(&restricted));
+        let open = json!({"@type": "user", "restriction_info": null});
+        assert_eq!(restriction_reason(&open), "");
+        assert!(!has_sensitive_content(&open));
+    }
+
+    /// The bot's privacy fact is read from its type, and only a bot has it.
+    #[test]
+    fn a_bot_that_reads_every_message_says_so() {
+        let bot = |reads: bool| {
+            User::parse(&json!({
+                "@type": "user",
+                "id": 9,
+                "type": {"@type": "userTypeBot", "can_read_all_group_messages": reads},
+            }))
+        };
+        assert!(bot(true).reads_all_group_messages);
+        assert!(!bot(false).reads_all_group_messages);
+        let person = User::parse(&json!({
+            "@type": "user",
+            "id": 3,
+            "type": {"@type": "userTypeRegular", "can_read_all_group_messages": true},
+        }));
+        assert!(!person.reads_all_group_messages);
+        let raw = json!({
+            "member_id": {"@type": "messageSenderUser", "user_id": 9},
+            "status": {"@type": "chatMemberStatusMember", "member_until_date": 0},
+        });
+        let entry = member_entry(&raw, Some(bot(true)), |_| None).expect("a member");
+        assert!(entry.is_bot && entry.reads_all_group_messages);
+    }
 
     /// Unarchiving from the action bar hands every setting back to the
     /// default, and writes the chat's own values back as they were.

@@ -17,8 +17,12 @@ the reason is given. Use another Telegram app for these tasks when you need them
   be sent, and there is no sticker picker.
 - Some kinds of message are read only as a short label naming their kind,
   with their caption if they have one, and offer nothing more: for example
-  locations, venues, games, dice, stories, paid media and giveaways.
-  Checklists are read as an attachment.
+  games, dice, stories, paid media and giveaways. Checklists are read as an
+  attachment.
+- A location is read as coordinates, not as an address: Telegram gives no
+  address for a bare location, and Lingram does not send where the sender
+  is to another service to find one. **Open in map** shows it in your
+  browser. How long a live location will go on updating is not said.
 - Several photos or videos sent together as an album appear as separate
   messages.
 - Typing an emoji's name does not suggest emoji. Paid reactions are not
@@ -27,8 +31,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 ## Sending media and polls
 
-- The Attach menu sends photos, files, polls and contacts. Videos, music and
-  other media can be sent only as files; locations cannot be sent.
+- The Attach menu sends photos, files, polls, contacts and locations typed as
+  coordinates. Videos, music and other media can be sent only as files.
+  Lingram cannot find your position, and live locations and venues cannot be
+  sent.
 - A contact can be sent only when you can see their phone number. Someone
   saved by their username whose number is hidden from you cannot be shared.
 - There is no camera capture.
@@ -48,17 +54,26 @@ the reason is given. Use another Telegram app for these tasks when you need them
 
 - Inline bots (typing a bot's @username followed by a query) are not
   supported.
-- A mini app opens its address in your web browser instead of inside
-  Lingram.
+- Mini apps cannot use your location, the clipboard, sensors, biometrics,
+  full screen or storage on this computer, and cannot send prepared
+  messages, set an emoji status or open a chat chooser. Bots' attachment
+  and side menus are not shown.
+- Opening a mini app is confirmed once per bot in each session of Lingram,
+  not remembered between sessions.
+- Pictures and videos in an Instant View article are named, not shown or
+  played.
+- Web pages need WebKitGTK 6.0; see [Installing Lingram](installation.md).
+  Once it is installed, the next page opens without restarting Lingram.
+- In a web window, `Escape` belongs to the window: a page's own use of the
+  key, other than closing a drop-down list, is not reached.
 - A bot's menu button is not shown, and keyboard buttons that ask for your
   contact, location or a poll, or that switch to an inline query, are not
   supported. Pressing an unsupported button says "This button is not
   supported yet".
 - Chats that need a bot's approval to join cannot be joined; Lingram says so.
-- Payment providers that need an embedded web form are not supported;
-  Lingram says "This payment provider requires an embedded web form, which
-  Lingram cannot yet complete securely". Telegram Stars and card payments
-  through the providers Lingram supports work.
+- Telegram Premium can be bought only through the payment link Telegram
+  offers; gifting Premium and gift codes are not supported.
+- Receipts of past payments cannot be viewed.
 
 ## Chats, contacts and accounts
 
@@ -67,24 +82,29 @@ the reason is given. Use another Telegram app for these tasks when you need them
 - A photo or video chosen in the Media tab of a profile opened from the
   Contacts tab opens the conversation, not that message. The same profile
   opened from the conversation goes to the message.
+- A link to a message followed from a person's bio opens the chat the
+  message is in, not the message itself.
 - Chat folders can be created and deleted in Settings, but not edited, and
   the chat list cannot be switched to show one folder. The chat list shows
   your chats and your archived chats.
 - The blocked list in Settings > Privacy and security can unblock people but
   not add them. People are blocked from their own chat; a group member
   cannot be blocked from one of their messages.
-- Up to four accounts can be signed in at once. The account menu does not
+- Up to ten accounts can be signed in at once. The account menu does not
   show how many unread messages each account has, and the order of accounts
   cannot be changed.
 
 ## Groups, channels and topics
 
 - A group's or channel's photo cannot be set or removed.
-- A group's linked discussion chat, its sticker set, profile colours, boosts,
-  statistics and revenue cannot be managed.
+- A channel's discussion group, or the channel a group discusses, can be
+  opened from the chat information window, but which group is linked cannot
+  be changed. A group's sticker set, profile colours, boosts, statistics and
+  revenue cannot be managed.
 - Only the chat's primary invite link can be created and copied. Named
-  links, expiry dates, member limits, join requests and revoking links are
-  not available.
+  links, expiry dates, member limits and revoking links are not available.
+  Join requests can be answered, but not searched or listed by the link
+  they came through.
 - A public link that can only be bought is refused rather than bought.
 - A public group or channel opened from the search results cannot be joined
   from its conversation, which only says **Join this chat to send
@@ -116,7 +136,10 @@ the reason is given. Use another Telegram app for these tasks when you need them
   available under Wayland.
 - The call library is installed separately, and the provided setup script
   installs a build for Linux on x86_64 computers only. After installing it,
-  Lingram has to be restarted.
+  Lingram has to be restarted. Only version 3 of the call library works.
+- If the call library stops responding when a call ends, Lingram cannot stop
+  it: it is left running in the background until you quit Lingram, and
+  Lingram says so.
 
 ## Settings and security
 

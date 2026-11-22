@@ -34,6 +34,10 @@ pub enum NewChatKind {
     /// A group: everyone may post, and it starts as a basic group so it can
     /// be created with no members at all.
     Group,
+    /// A group with topics: a forum, which only a supergroup can be, so it
+    /// is created as one (`createNewSupergroupChat` with `is_forum` set).
+    /// That request takes no members, so they are added once it exists.
+    Forum,
     /// A channel: a broadcast supergroup, created with `is_channel` set.
     Channel,
 }
@@ -41,6 +45,17 @@ pub enum NewChatKind {
 impl NewChatKind {
     pub fn is_channel(self) -> bool {
         matches!(self, NewChatKind::Channel)
+    }
+
+    /// What the New Group window creates: a group with topics when that
+    /// box is ticked, an ordinary group otherwise. A channel has no such
+    /// choice.
+    pub fn group(with_topics: bool) -> NewChatKind {
+        if with_topics {
+            NewChatKind::Forum
+        } else {
+            NewChatKind::Group
+        }
     }
 }
 
@@ -171,6 +186,11 @@ pub struct CreatedChat {
     /// People whose privacy settings refused the invitation. Unigram shows
     /// the same list rather than pretending they joined.
     pub failed_to_add: Vec<crate::types::UserId>,
+    /// For a group with topics, whose members are added one request each
+    /// after it exists: everyone who was not, with the reason, so the
+    /// announcement can say why rather than blame their privacy for a full
+    /// chat or a dropped connection.
+    pub refused: Vec<(crate::types::UserId, crate::moderation::AddMemberRefusal)>,
     /// Why the description could not be set, when the chat itself was
     /// created. `createNewBasicGroupChat` has no room for one, so a group's
     /// description is a second request that can fail on its own — and a
@@ -332,6 +352,11 @@ pub struct EditSections {
     /// The Topics switch. Owner only — TDLib requires owner privileges — and
     /// never on a discussion group, which cannot become a forum.
     pub topics: bool,
+    /// Converting a basic group into a supergroup on its own, rather than
+    /// as the first step of a save that needs one. Owner only, as
+    /// `upgradeBasicGroupChatToSupergroupChat` requires, and only for a basic
+    /// group.
+    pub upgrade: bool,
 }
 
 impl EditSections {
@@ -352,6 +377,7 @@ impl EditSections {
             || self.invite_link
             || self.delete
             || self.topics
+            || self.upgrade
     }
 }
 
@@ -409,6 +435,7 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // A basic group is not a supergroup, and Telegram does not offer
             // the conversion in one step.
             topics: false,
+            upgrade: creator,
         },
         // A one-to-one chat has nothing this surface edits.
         ChatKind::Private { .. } | ChatKind::Secret { .. } => EditSections::default(),
@@ -427,6 +454,8 @@ pub fn edit_sections_for(facts: SectionFacts) -> EditSections {
             // Owner only, as TDLib requires, and never on a discussion group:
             // "Discussion supergroups can't be converted to forums".
             topics: !is_channel && creator && !facts.has_linked_chat,
+            // Already one.
+            upgrade: false,
         },
     }
 }
@@ -450,22 +479,28 @@ pub enum PermissionFlag {
     SendPolls,
     AddLinkPreviews,
     ReactToMessages,
+    /// `can_edit_tag`: a member may set their own tag, the title shown
+    /// beside their messages.
+    EditTag,
     InviteUsers,
     PinMessages,
     ChangeInfo,
+    /// `can_create_topics`. Means something only in a forum, and is offered
+    /// only there ([`permission_flags`]).
+    CreateTopics,
 }
 
-/// Unigram's `SupergroupPermissionsPage` order.
+/// Every row of the permissions page, one per `ChatPermissions` field, in
+/// Unigram's `SupergroupPermissionsPage` order with the member's own tag
+/// after reactions and topics last.
 ///
-/// Two `ChatPermissions` fields are deliberately not rows here:
-/// `can_edit_tag` and `can_create_topics`. They are not lost by a save
-/// either: `setChatPermissions` replaces the whole object, and the draft
-/// starts as a copy of the server's ([`ChatEditDraft::from_state`]), so
-/// both go back exactly as they came. The test
-/// `the_rows_cover_every_permission_but_the_two_carried_through` keeps this
-/// list honest: a new `ChatPermissions` field fails it until it is given a
-/// row or named as carried through.
-pub const PERMISSION_FLAGS: [PermissionFlag; 14] = [
+/// The test `the_rows_cover_every_permission` keeps this list honest: a new
+/// `ChatPermissions` field fails it until it is given a row. A row a chat
+/// does not show ([`permission_flags`]) is not lost by a save either:
+/// `setChatPermissions` replaces the whole object, and the draft starts as a
+/// copy of the server's ([`ChatEditDraft::from_state`]), so it goes back
+/// exactly as it came.
+pub const PERMISSION_FLAGS: [PermissionFlag; 16] = [
     PermissionFlag::SendBasicMessages,
     PermissionFlag::SendPhotos,
     PermissionFlag::SendVideos,
@@ -477,10 +512,23 @@ pub const PERMISSION_FLAGS: [PermissionFlag; 14] = [
     PermissionFlag::SendPolls,
     PermissionFlag::AddLinkPreviews,
     PermissionFlag::ReactToMessages,
+    PermissionFlag::EditTag,
     PermissionFlag::InviteUsers,
     PermissionFlag::PinMessages,
     PermissionFlag::ChangeInfo,
+    PermissionFlag::CreateTopics,
 ];
+
+/// The rows a chat's permissions page shows. Creating topics is a switch
+/// only in a forum: anywhere else it would be a row that changes nothing the
+/// members can do.
+pub fn permission_flags(is_forum: bool) -> Vec<PermissionFlag> {
+    PERMISSION_FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| is_forum || *flag != PermissionFlag::CreateTopics)
+        .collect()
+}
 
 impl PermissionFlag {
     pub fn get(self, permissions: &ChatPermissions) -> bool {
@@ -496,9 +544,11 @@ impl PermissionFlag {
             PermissionFlag::SendPolls => permissions.can_send_polls,
             PermissionFlag::AddLinkPreviews => permissions.can_add_link_previews,
             PermissionFlag::ReactToMessages => permissions.can_react_to_messages,
+            PermissionFlag::EditTag => permissions.can_edit_tag,
             PermissionFlag::InviteUsers => permissions.can_invite_users,
             PermissionFlag::PinMessages => permissions.can_pin_messages,
             PermissionFlag::ChangeInfo => permissions.can_change_info,
+            PermissionFlag::CreateTopics => permissions.can_create_topics,
         }
     }
 
@@ -515,17 +565,19 @@ impl PermissionFlag {
             PermissionFlag::SendPolls => permissions.can_send_polls = value,
             PermissionFlag::AddLinkPreviews => permissions.can_add_link_previews = value,
             PermissionFlag::ReactToMessages => permissions.can_react_to_messages = value,
+            PermissionFlag::EditTag => permissions.can_edit_tag = value,
             PermissionFlag::InviteUsers => permissions.can_invite_users = value,
             PermissionFlag::PinMessages => permissions.can_pin_messages = value,
             PermissionFlag::ChangeInfo => permissions.can_change_info = value,
+            PermissionFlag::CreateTopics => permissions.can_create_topics = value,
         }
     }
 }
 
-/// How many of the switches are on, for the "3/14" summary Unigram shows on
-/// the row that opens the page.
-pub fn granted_permission_count(permissions: &ChatPermissions) -> usize {
-    PERMISSION_FLAGS
+/// How many of the switches a chat shows are on, for the "3/15" summary
+/// Unigram shows on the row that opens the page.
+pub fn granted_permission_count(permissions: &ChatPermissions, is_forum: bool) -> usize {
+    permission_flags(is_forum)
         .iter()
         .filter(|flag| flag.get(permissions))
         .count()
@@ -883,6 +935,38 @@ mod tests {
         );
     }
 
+    /// The New Group window's check box chooses a forum; a channel is never
+    /// one.
+    #[test]
+    fn a_group_with_topics_is_created_as_a_forum() {
+        assert_eq!(NewChatKind::group(true), NewChatKind::Forum);
+        assert_eq!(NewChatKind::group(false), NewChatKind::Group);
+        assert!(!NewChatKind::Forum.is_channel());
+    }
+
+    /// Converting on its own is the owner's, and only a basic group has
+    /// anything to convert.
+    #[test]
+    fn only_a_basic_groups_owner_is_offered_the_conversion() {
+        let mut state = supergroup(false);
+        assert!(!edit_sections(&state).upgrade);
+        state.kind = ChatKind::BasicGroup;
+        assert!(edit_sections(&state).upgrade);
+        state.status = ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_change_info: true,
+            can_restrict_members: true,
+            can_invite_users: true,
+            ..ChatAdministratorRights::default()
+        });
+        assert!(!edit_sections(&state).upgrade);
+        assert!(!edit_sections(&supergroup(true)).upgrade);
+        // Asking for it plans nothing of its own: a conversion is a separate
+        // request, never part of a save that did not need it.
+        let mut owner = supergroup(false);
+        owner.kind = ChatKind::BasicGroup;
+        assert!(plan(&owner, &ChatEditDraft::from_state(&owner)).is_empty());
+    }
+
     /// A live collectible username keeps a chat public even with no editable
     /// one, and an editable username that is not active does not make it
     /// public. Conflating the two hid the history row on private chats and
@@ -931,9 +1015,10 @@ mod tests {
     /// the default for `can_edit_tag` would quietly revoke it.
     #[test]
     fn a_permission_the_page_does_not_show_survives_a_save() {
+        // Not a forum, so the topics row is not on the page.
         let mut state = supergroup(false);
         state.permissions = ChatPermissions {
-            can_edit_tag: true,
+            can_create_topics: true,
             ..ChatPermissions::NONE
         };
         let mut draft = ChatEditDraft::from_state(&state);
@@ -944,7 +1029,7 @@ mod tests {
             panic!("expected exactly one permissions write, got {changes:?}");
         };
         assert!(written.can_send_polls);
-        assert!(written.can_edit_tag);
+        assert!(written.can_create_topics);
         // And a flag the page *does* show keeps the answer it was given.
         assert!(!written.can_send_basic_messages);
     }
@@ -1036,11 +1121,10 @@ mod tests {
     }
 
     /// Every row is one `ChatPermissions` field, no field has two rows, and
-    /// the only fields without one are the two the page carries through
-    /// untouched. A field added to `ChatPermissions` fails this until it is
-    /// given a row or named here.
+    /// every field has one. A field added to `ChatPermissions` fails this
+    /// until it is given a row.
     #[test]
-    fn the_rows_cover_every_permission_but_the_two_carried_through() {
+    fn the_rows_cover_every_permission() {
         let mut covered = ChatPermissions::NONE;
         for (index, flag) in PERMISSION_FLAGS.iter().enumerate() {
             assert!(
@@ -1052,15 +1136,13 @@ mod tests {
             assert_ne!(covered, before, "{flag:?} shares a field with another row");
             assert!(flag.get(&covered));
         }
-        assert_eq!(
-            covered,
-            ChatPermissions {
-                can_edit_tag: false,
-                can_create_topics: false,
-                ..ChatPermissions::ALL
-            }
-        );
-        assert_eq!(granted_permission_count(&ChatPermissions::ALL), 14);
+        assert_eq!(covered, ChatPermissions::ALL);
+        assert_eq!(granted_permission_count(&ChatPermissions::ALL, true), 16);
+        // Outside a forum the topics row is not shown, and not counted.
+        assert_eq!(granted_permission_count(&ChatPermissions::ALL, false), 15);
+        assert!(!permission_flags(false).contains(&PermissionFlag::CreateTopics));
+        assert!(permission_flags(false).contains(&PermissionFlag::EditTag));
+        assert_eq!(permission_flags(true), PERMISSION_FLAGS.to_vec());
     }
 
     /// A section the user cannot reach must not be written either: the plan

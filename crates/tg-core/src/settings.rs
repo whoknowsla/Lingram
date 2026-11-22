@@ -226,6 +226,11 @@ pub struct AppSettings {
     pub language: Option<String>,
     /// The order the Contacts tab lists people in.
     pub contacts_sort: ContactSort,
+    /// Join video chats with the microphone on rather than muted. Off by
+    /// default: a microphone that goes live on joining is the surprise this
+    /// client most wants to avoid. A chat whose administrators mute new
+    /// participants keeps this account muted regardless.
+    pub join_video_chats_unmuted: bool,
 }
 
 /// Each field on its own: one value this version cannot read — a colour
@@ -256,6 +261,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             auto_download,
             language,
             contacts_sort,
+            join_video_chats_unmuted,
         } = &mut settings;
         read_field(&fields, &["sound_cues"], sound_cues);
         read_field(&fields, &["verbosity"], verbosity);
@@ -275,6 +281,11 @@ impl<'de> Deserialize<'de> for AppSettings {
         read_field(&fields, &["auto_download"], auto_download);
         read_field(&fields, &["language"], language);
         read_field(&fields, &["contacts_sort"], contacts_sort);
+        read_field(
+            &fields,
+            &["join_video_chats_unmuted"],
+            join_video_chats_unmuted,
+        );
         Ok(settings)
     }
 }
@@ -346,6 +357,7 @@ impl Default for AppSettings {
             auto_download: AutoDownloadChoices::default(),
             language: None,
             contacts_sort: ContactSort::default(),
+            join_video_chats_unmuted: false,
         }
     }
 }
@@ -518,6 +530,7 @@ mod tests {
             },
             language: Some("tr".into()),
             contacts_sort: ContactSort::LastSeen,
+            join_video_chats_unmuted: true,
         }
     }
 

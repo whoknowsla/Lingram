@@ -32,6 +32,12 @@ content-downloading = İndiriliyor, yüzde { $percent }, { $total }'ın { $done 
 content-downloading-unsized = İndiriliyor, şimdiye kadar { $done }
 content-download-bar = İndirme ilerlemesi
 content-contact = Kişi
+content-location = Konum
+content-live-location = Canlı konum
+content-venue = Mekân
+content-place-coordinates = enlem { $latitude }, boylam { $longitude }
+content-place-accuracy = { $metres } metre hassasiyetle
+content-live-location-ended = artık güncellenmiyor
 content-poll = Anket
 content-poll-final = Kesin sonuçlar
 content-poll-votes = { $count } oy
@@ -69,10 +75,17 @@ content-profile-members = Üyeler
 content-profile-subscribers = Aboneler
 content-profile-account = Hesap
 content-profile-about = Hakkında
+content-profile-bio-link = Biyografide, { $link }
 content-profile-invite-link = Davet bağlantısı
 content-profile-encryption = Şifreleme
 content-profile-self-destruct = Yok etme zamanlayıcısı
 content-profile-auto-delete = Otomatik silme
+content-profile-id = Kimlik
+content-profile-restriction = Kısıtlama
+content-profile-sensitive = İçerik hassas olarak işaretlenmiş
+content-profile-group-messages = Grup mesajları
+content-profile-bot-reads-all = Gruplarındaki her mesajı okur
+content-profile-bot-reads-addressed = Yalnızca komutları ve kendisine yazılan mesajları okur
 content-type-bot = Bot
 content-type-secret-chat = Gizli sohbet
 content-type-person = Kişi
@@ -107,6 +120,7 @@ content-media-all = { $shown } { $kind }
 ## Üyeler
 
 content-member-bot = bot
+content-member-bot-reads-all = her mesajı okuyan bot
 content-member-creator = sahip
 content-member-administrator = yönetici
 content-member-restricted = kısıtlı
@@ -275,3 +289,10 @@ content-size-gb = { $size } GB
 content-size-mb = { $size } MB
 content-size-kb = { $size } KB
 content-size-bytes = { $count } bayt
+
+## Katılma istekleri
+
+content-join-request-asked = istek zamanı { $when }
+content-join-requests-none = Katılmayı bekleyen kimse yok
+content-join-requests-count = { $count } katılma isteği
+content-join-requests-partial = { $total } katılma isteğinden { $shown } tanesi

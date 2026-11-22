@@ -169,6 +169,8 @@ mod report;
 mod secret_chats;
 pub use secret_chats::SecretChatFailure;
 mod topics;
+mod web;
+pub use web::{FoundWebApp, PhoneShare, WebAppPage};
 
 impl Session {
     /// Creates the TDLib client, spawns the reducer, and nudges TDLib so the
@@ -718,6 +720,7 @@ fn invite_link(v: &Value) -> String {
         .to_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chat_message_search_request(
     chat_id: ChatId,
     topic: Option<MessageTopic>,
@@ -726,12 +729,15 @@ fn chat_message_search_request(
     next: Option<&ChatMessageSearchOffset>,
     limit: i64,
     filter: Option<crate::profile::MediaFilter>,
+    narrowing: crate::types::SearchNarrowing,
 ) -> Value {
     let limit = limit.clamp(1, 100);
-    let filter = match filter {
-        Some(filter) => json!({"@type": filter.td_type()}),
-        None => Value::Null,
+    let filter = match (narrowing.pinned, filter) {
+        (true, _) => json!({"@type": "searchMessagesFilterPinned"}),
+        (false, Some(filter)) => json!({"@type": filter.td_type()}),
+        (false, None) => Value::Null,
     };
+    let sender = narrowing.sender.map(crate::types::MessageSender::to_json);
     if secret {
         let offset = match next {
             Some(ChatMessageSearchOffset::Secret(offset)) => offset.as_str(),
@@ -755,7 +761,7 @@ fn chat_message_search_request(
             "chat_id": chat_id,
             "topic_id": topic.map(MessageTopic::to_json),
             "query": query,
-            "sender_id": null,
+            "sender_id": sender,
             "from_message_id": from_message_id,
             "offset": 0,
             "limit": limit,
@@ -939,31 +945,24 @@ fn join_chat_by_invite_request(invite_link: &str) -> Value {
     })
 }
 
-fn invoice_message(chat_id: ChatId, message_id: MessageId) -> Value {
-    json!({
-        "@type": "inputInvoiceMessage",
-        "chat_id": chat_id,
-        "message_id": message_id,
-    })
-}
-
-fn payment_form_request(chat_id: ChatId, message_id: MessageId) -> Value {
+/// `theme` is a `themeParameters` object for a provider's web form to
+/// follow, or `None`.
+fn payment_form_request(invoice: &payment::InputInvoice, theme: Option<Value>) -> Value {
     json!({
         "@type": "getPaymentForm",
-        "input_invoice": invoice_message(chat_id, message_id),
-        "theme": null,
+        "input_invoice": invoice.to_json(),
+        "theme": theme,
     })
 }
 
 fn validate_order_info_request(
-    chat_id: ChatId,
-    message_id: MessageId,
+    invoice: &payment::InputInvoice,
     order_info: &payment::OrderInfo,
     allow_save: bool,
 ) -> Value {
     json!({
         "@type": "validateOrderInfo",
-        "input_invoice": invoice_message(chat_id, message_id),
+        "input_invoice": invoice.to_json(),
         "order_info": order_info.to_json(),
         "allow_save": allow_save,
     })
@@ -989,13 +988,12 @@ pub struct PaymentSubmission<'a> {
 }
 
 fn send_payment_form_request(
-    chat_id: ChatId,
-    message_id: MessageId,
+    invoice: &payment::InputInvoice,
     submission: &PaymentSubmission<'_>,
 ) -> Value {
     json!({
         "@type": "sendPaymentForm",
-        "input_invoice": invoice_message(chat_id, message_id),
+        "input_invoice": invoice.to_json(),
         "payment_form_id": submission.payment_form_id,
         "order_info_id": submission.order_info_id,
         "shipping_option_id": submission.shipping_option_id,
@@ -1395,8 +1393,12 @@ mod tests {
 
     #[test]
     fn invoice_requests_match_tdlib_and_submit_only_provider_credentials() {
+        let invoice = payment::InputInvoice::Message {
+            chat_id: 12,
+            message_id: 34,
+        };
         assert_eq!(
-            payment_form_request(12, 34),
+            payment_form_request(&invoice, None),
             json!({
                 "@type": "getPaymentForm",
                 "input_invoice": {
@@ -1412,8 +1414,7 @@ mod tests {
             allow_save: false,
         };
         let request = send_payment_form_request(
-            12,
-            34,
+            &invoice,
             &PaymentSubmission {
                 payment_form_id: 56,
                 order_info_id: "order",
@@ -1439,8 +1440,14 @@ mod tests {
             email_address: "ada@example.com".into(),
             ..payment::OrderInfo::default()
         };
-        let request = validate_order_info_request(12, 34, &order, true);
+        let request = validate_order_info_request(&invoice, &order, true);
         assert_eq!(request["@type"], "validateOrderInfo");
+        let named = payment::InputInvoice::Name("shop-item".into());
+        assert_eq!(
+            payment_form_request(&named, Some(json!({"@type": "themeParameters"})))
+                ["input_invoice"],
+            json!({"@type": "inputInvoiceName", "name": "shop-item"})
+        );
         assert_eq!(request["order_info"]["@type"], "orderInfo");
         assert_eq!(request["order_info"]["name"], "Ada");
         assert_eq!(request["allow_save"], true);
@@ -1573,7 +1580,16 @@ mod tests {
     fn ordinary_chat_search_uses_tdlibs_message_id_cursor() {
         let next = ChatMessageSearchOffset::MessageId(900);
         assert_eq!(
-            chat_message_search_request(42, None, "needle", false, Some(&next), 500, None),
+            chat_message_search_request(
+                42,
+                None,
+                "needle",
+                false,
+                Some(&next),
+                500,
+                None,
+                Default::default()
+            ),
             json!({
                 "@type": "searchChatMessages",
                 "chat_id": 42,
@@ -1600,6 +1616,7 @@ mod tests {
             None,
             50,
             Some(crate::profile::MediaFilter::Audio),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchChatMessages");
         assert_eq!(request["query"], "");
@@ -1617,6 +1634,7 @@ mod tests {
             Some(&next),
             50,
             Some(crate::profile::MediaFilter::PhotoAndVideo),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchSecretMessages");
         assert_eq!(request["offset"], "cursor");
@@ -1642,6 +1660,7 @@ mod tests {
             None,
             50,
             Some(crate::profile::MediaFilter::Video),
+            Default::default(),
         );
         assert_eq!(request["@type"], "searchChatMessages");
         assert_eq!(request["query"], "");
@@ -1649,8 +1668,51 @@ mod tests {
     }
 
     #[test]
+    fn a_narrowed_search_names_its_sender_or_the_pinned_filter() {
+        let request = chat_message_search_request(
+            42,
+            None,
+            "",
+            false,
+            None,
+            50,
+            None,
+            crate::types::SearchNarrowing {
+                sender: Some(crate::types::MessageSender::User(7)),
+                pinned: false,
+            },
+        );
+        assert_eq!(request["sender_id"]["@type"], "messageSenderUser");
+        assert_eq!(request["sender_id"]["user_id"], 7);
+        let request = chat_message_search_request(
+            42,
+            None,
+            "",
+            false,
+            None,
+            50,
+            Some(crate::profile::MediaFilter::Audio),
+            crate::types::SearchNarrowing {
+                sender: None,
+                pinned: true,
+            },
+        );
+        assert_eq!(request["filter"]["@type"], "searchMessagesFilterPinned");
+        assert!(request["sender_id"].is_null());
+    }
+
+    #[test]
     fn an_unfiltered_search_still_sends_a_null_filter() {
-        let request = chat_message_search_request(42, None, "needle", false, None, 50, None);
+        let request = chat_message_search_request(
+            42,
+            None,
+            "needle",
+            false,
+            None,
+            50,
+            None,
+            Default::default(),
+        );
         assert!(request["filter"].is_null());
     }
 
@@ -1669,7 +1731,16 @@ mod tests {
         assert_eq!(history["@type"], "getMessageThreadHistory");
         assert_eq!(history["message_id"], 90);
 
-        let search = chat_message_search_request(70, topic, "needle", false, None, 50, None);
+        let search = chat_message_search_request(
+            70,
+            topic,
+            "needle",
+            false,
+            None,
+            50,
+            None,
+            Default::default(),
+        );
         assert_eq!(search["topic_id"]["@type"], "messageTopicThread");
         assert_eq!(search["topic_id"]["message_thread_id"], 90);
 
@@ -1686,7 +1757,16 @@ mod tests {
     fn secret_chat_search_preserves_the_opaque_cursor() {
         let next = ChatMessageSearchOffset::Secret("opaque-next".into());
         assert_eq!(
-            chat_message_search_request(7, None, "needle", true, Some(&next), 50, None),
+            chat_message_search_request(
+                7,
+                None,
+                "needle",
+                true,
+                Some(&next),
+                50,
+                None,
+                Default::default()
+            ),
             json!({
                 "@type": "searchSecretMessages",
                 "chat_id": 7,

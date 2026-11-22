@@ -131,9 +131,18 @@ pinned archive holds an x86_64 build only; a library of the wrong
 architecture could not load. Build NTgCalls for your machine from its
 sources and point `LINGRAM_NTGCALLS_LIB` at the result.
 
+If the loader's report says the library is the wrong version
+(`call-native-library-version` or `call-native-library-version-2`), a
+library other than NTgCalls 3 was found first, often an old 2.x copy in
+`/usr/local/lib`. The binding is written against the 3.0.6 header, and 2.x
+exports many of the same names with other signatures, so it is refused
+rather than called. Remove it, or point `LINGRAM_NTGCALLS_LIB` at the
+library the setup script installed.
+
 If calls work but screen sharing or the engine version is missing, the
-library is older and lacks an optional symbol (`ntg_init_presentation`,
-`ntg_stop_presentation`, `ntg_get_version` or `ntg_get_state`); see
+library lacks an optional symbol (`ntg_init_presentation`,
+`ntg_stop_presentation`, `ntg_get_version`, `ntg_get_state` or
+`ntg_on_stream_end_callback`); see
 [loading NTgCalls](media-and-calls.md#loading-ntgcalls).
 
 ## libmpv does not load

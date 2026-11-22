@@ -1023,6 +1023,12 @@ impl ChatView {
         self.inner.search_button.clone().upcast()
     }
 
+    /// Follows a link Telegram gave as an object rather than an address, as
+    /// a link in a message would be followed.
+    pub fn follow_link(&self, link: TelegramLink) {
+        follow_telegram_link(&self.inner, link);
+    }
+
     pub fn open_message_search(&self) {
         present_message_search(&self.inner);
     }
@@ -2020,6 +2026,15 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
 }
 
 fn present_message_search(inner: &Rc<Inner>) {
+    present_narrowed_search(inner, None);
+}
+
+/// The in-chat search, narrowed to one sender or to pinned messages when
+/// `narrowing` says so.
+fn present_narrowed_search(
+    inner: &Rc<Inner>,
+    narrowing: Option<(tg_core::types::SearchNarrowing, String)>,
+) {
     let chat_id = inner.chat_id.get();
     let Some(chat) = inner.session.store.chat(chat_id) else {
         return;
@@ -2037,6 +2052,7 @@ fn present_message_search(inner: &Rc<Inner>) {
             chat_id,
             topic: current_topic(inner),
             chat_title: &title,
+            narrowing,
         },
         move |message_id| jump_to_message(&jumping, message_id, None),
         move || closing.dialog_open.set(false),
@@ -3758,6 +3774,205 @@ fn clear_bot_list(inner: &Rc<Inner>) {
     }
 }
 
+/// Who sent a message, as a search can name them.
+fn message_sender(message: &Message) -> Option<tg_core::types::MessageSender> {
+    match (message.sender_user_id, message.sender_chat_id) {
+        (Some(user_id), _) => Some(tg_core::types::MessageSender::User(user_id)),
+        (None, Some(chat_id)) => Some(tg_core::types::MessageSender::Chat(chat_id)),
+        (None, None) => None,
+    }
+}
+
+/// The conversation's pinned messages in the search window.
+fn present_pinned_messages(inner: &Rc<Inner>) {
+    present_narrowed_search(
+        inner,
+        Some((
+            tg_core::types::SearchNarrowing {
+                sender: None,
+                pinned: true,
+            },
+            t!("search-messages-pinned"),
+        )),
+    );
+}
+
+/// The group's or channel's recent actions, when this account may read them.
+fn present_recent_actions(inner: &Rc<Inner>) {
+    let chat_id = inner.chat_id.get();
+    // Held from the key press, so a second press while the profile is read
+    // opens no second window.
+    inner.dialog_open.set(true);
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let profile = match inner.session.chat_profile(chat_id).await {
+            Ok(profile) => profile,
+            Err(error) => {
+                inner.dialog_open.set(false);
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-recent-actions-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        // The user moved to another chat meanwhile: nothing is said about a
+        // chat they are no longer in.
+        if inner.chat_id.get() != chat_id {
+            inner.dialog_open.set(false);
+            return;
+        }
+        if !profile.can_read_event_log {
+            inner.dialog_open.set(false);
+            inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-recent-actions-unavailable"));
+            return;
+        }
+        let closing = Rc::clone(&inner);
+        let opening = Rc::downgrade(&inner);
+        crate::event_log::present(
+            &inner.session,
+            &inner.announcer,
+            &view_window(&inner),
+            chat_id,
+            profile.supergroup_id,
+            &tg_summary::profile_display_title(&profile),
+            Rc::new(move |member_chat| {
+                if let Some(inner) = opening.upgrade() {
+                    open_chat(&inner, member_chat);
+                }
+            }),
+            Rc::new(move || closing.dialog_open.set(false)),
+        );
+    });
+}
+
+/// Forwards one message to Saved Messages, quoting its author as a forward
+/// does, and says where it went.
+fn save_to_saved_messages(inner: &Rc<Inner>, message_id: MessageId) {
+    let chat_id = inner.chat_id.get();
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let result = match inner.session.saved_messages_chat_id().await {
+            Ok(saved) => {
+                inner
+                    .session
+                    .forward_messages(saved, None, chat_id, vec![message_id], false, false)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(1) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-saved-to-saved")),
+            Ok(_) => inner
+                .announcer
+                .announce(Class::Urgent, &t!("forward-none", count = 1)),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("forward-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Sends this account's copy of a message to the same conversation, in the
+/// same thread or topic.
+fn send_again(inner: &Rc<Inner>, message_id: MessageId) {
+    let chat_id = inner.chat_id.get();
+    let topic = current_topic(inner);
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        match inner
+            .session
+            .forward_messages(chat_id, topic, chat_id, vec![message_id], true, false)
+            .await
+        {
+            Ok(1) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-sent-again")),
+            Ok(_) => inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-send-again-refused")),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-could-not-send", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// The message's identifiers and exact times, one per row; `Enter` copies a
+/// row's value.
+fn present_message_details(inner: &Rc<Inner>, message: &Message) {
+    let sender = inner.session.store.sender_name(message);
+    let lines = tg_summary::message_details(message, Some(sender.as_str()));
+    let parent = view_window(inner);
+    let window = gtk::Window::builder()
+        .transient_for(&parent)
+        .modal(true)
+        .title(t!("chat-view-details-title"))
+        .default_width(420)
+        .default_height(420)
+        .build();
+    inner.announcer.add_root(&window);
+    focus::wire_escape(&window);
+    let content = crate::widgets::dialog_content(12);
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["boxed-list"])
+        .build();
+    list.update_property(&[
+        gtk::accessible::Property::Label(&t!("chat-view-details-title")),
+        gtk::accessible::Property::Description(&t!("chat-view-details-keys")),
+    ]);
+    for (label, value) in &lines {
+        let text = t!(
+            "chat-view-details-line",
+            label = label.as_str(),
+            value = value.as_str()
+        );
+        crate::widgets::append_labelled_row(&list, &text, &text, true);
+    }
+    let values: Vec<String> = lines.into_iter().map(|(_, value)| value).collect();
+    let announcer = inner.announcer.clone();
+    list.connect_row_activated(move |list, row| {
+        let Some(value) = usize::try_from(row.index())
+            .ok()
+            .and_then(|index| values.get(index))
+        else {
+            return;
+        };
+        list.clipboard().set_text(value);
+        announcer.announce(Class::Chatter, &t!("common-copied"));
+    });
+    content.append(&list);
+    let buttons = crate::widgets::button_row();
+    let close = gtk::Button::with_label(&t!("common-close"));
+    crate::widgets::close_on_click(&close, &window);
+    buttons.append(&close);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+    window.present();
+    focus::focus_list(&list);
+}
+
+/// The first web address a message's text links to: the article its Instant
+/// View would show.
+fn first_web_link(message: &Message) -> Option<String> {
+    let text = message.formatted_text()?;
+    links::message_links(text)
+        .into_iter()
+        .find_map(|link| match link.action {
+            LinkAction::Open(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                Some(url)
+            }
+            _ => None,
+        })
+}
+
 /// Everything activatable in a message, menu first: a bot's buttons are what
 /// the message is *for*, while its links are incidental to the text.
 fn bot_items_of(message: &Message) -> Vec<BotItem> {
@@ -3768,9 +3983,11 @@ fn bot_items_of(message: &Message) -> Vec<BotItem> {
         .cloned()
         .map(BotItem::Button)
         .collect();
-    if let Some(text) = message.formatted_text() {
-        items.extend(links::message_links(text).into_iter().map(BotItem::Link));
-    }
+    items.extend(
+        links::message_activatables(message)
+            .into_iter()
+            .map(BotItem::Link),
+    );
     items
 }
 
@@ -3841,6 +4058,52 @@ fn current_bot_message(inner: &Rc<Inner>) -> Option<Message> {
     inner.loader.borrow().window.get_message(id).cloned()
 }
 
+/// The bot a message's mini app button belongs to: the message's sender,
+/// when that is a bot.
+fn mini_app_bot(inner: &Rc<Inner>) -> Option<tg_core::types::UserId> {
+    let message = current_bot_message(inner)?;
+    // An inline result a person sent belongs to the bot it came through,
+    // buttons and all; the sender is only who chose it.
+    let owner = message.via_bot_user_id.or(message.sender_user_id)?;
+    inner
+        .session
+        .store
+        .user(owner)
+        .filter(|user| user.kind == tg_core::types::UserKind::Bot)
+        .map(|_| owner)
+}
+
+/// What a mini app opened from this conversation goes back to.
+fn mini_app_host(inner: &Rc<Inner>) -> crate::web_app::MiniAppHost {
+    let links = Rc::downgrade(inner);
+    let modal = Rc::downgrade(inner);
+    let focus_back = Rc::downgrade(inner);
+    crate::web_app::MiniAppHost {
+        parent: view_window(inner),
+        session: Arc::clone(&inner.session),
+        announcer: inner.announcer.clone(),
+        open_telegram_link: Rc::new(move |link| {
+            if let Some(inner) = links.upgrade() {
+                open_url(&inner, &link);
+            }
+        }),
+        set_modal: Rc::new(move |open| {
+            if let Some(inner) = modal.upgrade() {
+                inner.dialog_open.set(open);
+            }
+        }),
+        restore_focus: Rc::new(move || {
+            if let Some(inner) = focus_back.upgrade() {
+                if let Some(row) = inner.bot_list.selected_row() {
+                    row.grab_focus();
+                } else {
+                    focus::focus_list(&inner.list);
+                }
+            }
+        }),
+    }
+}
+
 fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
     let chat_id = inner.chat_id.get();
     let topic = current_topic(inner);
@@ -3898,6 +4161,28 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                 });
             }
             ButtonAction::Url(url) => open_url(inner, &url),
+            ButtonAction::WebApp(url) => match mini_app_bot(inner) {
+                Some(bot) => crate::web_app::open(
+                    mini_app_host(inner),
+                    bot,
+                    crate::web_app::MiniAppSource::InlineButton {
+                        chat_id,
+                        url,
+                        topic,
+                    },
+                ),
+                // A post with no bot behind it to open the app for: the
+                // address is still a web page.
+                None => open_url(inner, &url),
+            },
+            ButtonAction::KeyboardWebApp { url, button_text } => match mini_app_bot(inner) {
+                Some(bot) => crate::web_app::open(
+                    mini_app_host(inner),
+                    bot,
+                    crate::web_app::MiniAppSource::KeyboardButton { url, button_text },
+                ),
+                None => open_url(inner, &url),
+            },
             ButtonAction::Copy(text) => {
                 view_window(inner).clipboard().set_text(&text);
                 inner
@@ -3981,22 +4266,295 @@ fn open_url(inner: &Rc<Inner>, url: &str) {
     let inner = Rc::clone(inner);
     glib::spawn_future_local(async move {
         match inner.session.telegram_link(&url).await {
-            Ok(TelegramLink::PublicChat {
-                username,
-                draft_text,
-                open_profile,
-            }) => open_public_chat(&inner, &username, open_profile, &draft_text),
-            Ok(TelegramLink::ChatInvite { invite_link }) => open_chat_invite(&inner, invite_link),
-            Ok(TelegramLink::Message { url }) => open_message_link(&inner, url),
-            Ok(TelegramLink::Unsupported { .. }) => inner
-                .announcer
-                .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+            Ok(link) => follow_telegram_link(&inner, link),
             Err(error) => inner.announcer.announce(
                 Class::Urgent,
                 &t!("chat-view-link-failed", error = error.to_string()),
             ),
         }
     });
+}
+
+/// Goes where a link TDLib has already read leads. A link Telegram hands
+/// over as an object, such as a Premium payment link, comes here directly:
+/// turning it back into an address loses what only the object says (an
+/// autostart bot link has no address at all).
+fn follow_telegram_link(inner: &Rc<Inner>, link: TelegramLink) {
+    match link {
+        TelegramLink::PublicChat {
+            username,
+            draft_text,
+            open_profile,
+        } => open_public_chat(inner, &username, open_profile, &draft_text),
+        TelegramLink::ChatInvite { invite_link } => open_chat_invite(inner, invite_link),
+        TelegramLink::Message { url } => open_message_link(inner, url),
+        TelegramLink::Invoice { name } => open_named_invoice(inner, name),
+        TelegramLink::WebApp {
+            bot_username,
+            short_name,
+            start_parameter,
+        } => open_named_web_app(inner, bot_username, short_name, start_parameter),
+        TelegramLink::MainWebApp {
+            bot_username,
+            start_parameter,
+        } => open_main_web_app(inner, bot_username, start_parameter),
+        TelegramLink::BotStart {
+            bot_username,
+            start_parameter,
+            autostart,
+        } => start_bot(inner, bot_username, start_parameter, autostart),
+        TelegramLink::PremiumFeatures => open_premium(inner),
+        TelegramLink::InstantView { url, fallback_url } => {
+            open_instant_view(inner, url, fallback_url)
+        }
+        TelegramLink::User { user_id } => open_private_chat(inner, user_id),
+        TelegramLink::Unsupported { .. } => inner
+            .announcer
+            .announce(Class::Urgent, &t!("chat-view-link-unsupported")),
+    }
+}
+
+/// Pays an invoice named by a link, through the ordinary checkout.
+fn open_named_invoice(inner: &Rc<Inner>, name: String) {
+    let modal = Rc::downgrade(inner);
+    let focus_back = Rc::downgrade(inner);
+    payment::start_invoice(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        tg_core::payment::InputInvoice::Name(name),
+        Rc::new(move |open| {
+            if let Some(inner) = modal.upgrade() {
+                inner.dialog_open.set(open);
+            }
+        }),
+        Rc::new(move || {
+            if let Some(inner) = focus_back.upgrade() {
+                focus::focus_list(&inner.list);
+            }
+        }),
+        None,
+    );
+}
+
+/// The bot a link names by username, read as a user only when it is one.
+async fn bot_by_username(inner: &Rc<Inner>, username: &str) -> Option<tg_core::types::UserId> {
+    match inner.session.search_public_chat(username).await {
+        Ok(chat) => match chat.kind {
+            ChatKind::Private { user_id }
+                if inner
+                    .session
+                    .store
+                    .user(user_id)
+                    .is_some_and(|user| user.kind == tg_core::types::UserKind::Bot) =>
+            {
+                Some(user_id)
+            }
+            _ => {
+                inner
+                    .announcer
+                    .announce(Class::Urgent, &t!("chat-view-link-not-a-bot"));
+                None
+            }
+        },
+        Err(error) => {
+            inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-link-failed", error = error.to_string()),
+            );
+            None
+        }
+    }
+}
+
+/// A bot's named mini app. When the app asks to message the user, the
+/// question comes first, with Don't allow the default.
+fn open_named_web_app(
+    inner: &Rc<Inner>,
+    bot_username: String,
+    short_name: String,
+    start_parameter: String,
+) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        let found = match inner.session.find_web_app(bot, &short_name).await {
+            Ok(found) => found,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("web-app-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        // The open question first, before the server launches anything —
+        // unless Telegram says this app needs none.
+        if !found.skip_confirmation
+            && !crate::web_app::ensure_consent(&mini_app_host(&inner), bot).await
+        {
+            return;
+        }
+        let mut allow_write_access = false;
+        if found.request_write_access {
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("web-app-write-heading")),
+                Some(&t!("web-app-write-body", bot = bot_username.as_str())),
+            );
+            dialog.add_response("deny", &t!("web-app-deny"));
+            dialog.add_response("allow", &t!("web-app-allow"));
+            dialog.set_default_response(Some("deny"));
+            dialog.set_close_response("deny");
+            inner.dialog_open.set(true);
+            allow_write_access = dialog.choose_future(Some(&view_window(&inner))).await == "allow";
+            inner.dialog_open.set(false);
+        }
+        let dark = adw::StyleManager::default().is_dark();
+        match inner
+            .session
+            .web_app_link_url(
+                inner.chat_id.get(),
+                bot,
+                &short_name,
+                &start_parameter,
+                allow_write_access,
+                dark,
+            )
+            .await
+        {
+            Ok(page) => crate::web_app::open(
+                mini_app_host(&inner),
+                bot,
+                crate::web_app::MiniAppSource::Page(page),
+            ),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("web-app-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_main_web_app(inner: &Rc<Inner>, bot_username: String, start_parameter: String) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        if !crate::web_app::ensure_consent(&mini_app_host(&inner), bot).await {
+            return;
+        }
+        let dark = adw::StyleManager::default().is_dark();
+        match inner
+            .session
+            .main_web_app(inner.chat_id.get(), bot, &start_parameter, dark)
+            .await
+        {
+            Ok(page) => crate::web_app::open(
+                mini_app_host(&inner),
+                bot,
+                crate::web_app::MiniAppSource::Page(page),
+            ),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("web-app-failed", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+/// Opens a bot's chat and starts it with the link's parameter — the way a
+/// Premium subscription or a shop link reaches the bot that sends the
+/// invoice.
+fn start_bot(inner: &Rc<Inner>, bot_username: String, start_parameter: String, autostart: bool) {
+    let inner = Rc::clone(inner);
+    glib::spawn_future_local(async move {
+        let Some(bot) = bot_by_username(&inner, &bot_username).await else {
+            return;
+        };
+        let chat_id = match inner.session.private_chat_id(bot).await {
+            Ok(chat_id) => chat_id,
+            Err(error) => {
+                inner.announcer.announce(
+                    Class::Urgent,
+                    &t!("chat-view-link-failed", error = error.to_string()),
+                );
+                return;
+            }
+        };
+        open_chat(&inner, chat_id);
+        if start_parameter.is_empty() {
+            return;
+        }
+        // The link's parameter goes to the bot as this account's /start, so
+        // it is sent only after the user says so — unless TDLib says the
+        // link starts the bot by itself. Cancel is the default.
+        if !autostart {
+            let name = tg_core::text::sanitize_spoken(&bot_username);
+            let dialog = adw::AlertDialog::new(
+                Some(&t!("chat-view-bot-start-heading", bot = name.as_str())),
+                Some(&t!("chat-view-bot-start-body")),
+            );
+            dialog.add_response("cancel", &t!("common-cancel"));
+            dialog.add_response("start", &t!("chat-view-bot-start-confirm"));
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            inner.dialog_open.set(true);
+            let answer = dialog.choose_future(Some(&view_window(&inner))).await;
+            inner.dialog_open.set(false);
+            if answer != "start" {
+                return;
+            }
+        }
+        match inner
+            .session
+            .send_bot_start(bot, chat_id, &start_parameter)
+            .await
+        {
+            Ok(()) => inner
+                .announcer
+                .announce(Class::Info, &t!("chat-view-bot-started")),
+            Err(error) => inner.announcer.announce(
+                Class::Urgent,
+                &t!("chat-view-could-not-send", error = error.to_string()),
+            ),
+        }
+    });
+}
+
+fn open_premium(inner: &Rc<Inner>) {
+    let links = Rc::downgrade(inner);
+    crate::premium::present(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        Rc::new(move |link| {
+            if let Some(inner) = links.upgrade() {
+                follow_telegram_link(&inner, link);
+            }
+        }),
+    );
+}
+
+/// Reads an article in Lingram's web window, rendered from its Instant
+/// View; an article without one opens `fallback_url` (or itself) in the
+/// browser instead.
+fn open_instant_view(inner: &Rc<Inner>, url: String, fallback_url: String) {
+    let links = Rc::downgrade(inner);
+    crate::instant_view::open(
+        &view_window(inner),
+        &inner.session,
+        &inner.announcer,
+        url,
+        fallback_url,
+        Rc::new(move |url| {
+            if let Some(inner) = links.upgrade() {
+                open_url(&inner, &url);
+            }
+        }),
+    );
 }
 
 fn open_public_chat(inner: &Rc<Inner>, username: &str, open_profile: bool, draft_text: &str) {
@@ -4108,27 +4666,8 @@ async fn present_public_chat_join(inner: &Rc<Inner>, chat: Chat) {
         Err(error) => {
             tracing::warn!(%error, chat_id = chat.id, "loading public chat preview failed");
             ChatProfile {
-                title: chat.title.clone(),
-                kind: chat.kind,
-                user_kind: None,
-                is_saved_messages: false,
-                username: String::new(),
-                phone_number: String::new(),
-                about: String::new(),
-                presence: None,
-                is_premium: false,
-                member_count: None,
-                invite_link: String::new(),
                 message_auto_delete_time: chat.message_auto_delete_time,
-                can_set_auto_delete: false,
-                can_edit: false,
-                can_get_members: false,
-                secret_chat: None,
-                can_block: false,
-                is_blocked: false,
-                can_report: false,
-                can_read_event_log: false,
-                supergroup_id: 0,
+                ..ChatProfile::bare(chat.id, chat.kind, chat.title.clone())
             }
         }
     };
@@ -5239,15 +5778,20 @@ fn escape_context(inner: &Rc<Inner>) -> EscapeContext {
         recording: inner.recorder.borrow().is_some(),
         completion_open: completion_is_open(inner),
         composer_present: inner.rights.get().text,
-        // Filled in by the shell, which owns the search surface.
+        // Filled in by the shell, which owns the search surface and the
+        // chat list.
         focus_in_search: false,
         search_active: false,
+        chat_list_selecting: false,
     }
 }
 
 fn perform_escape(inner: &Rc<Inner>, action: EscapeAction) {
     match action {
-        EscapeAction::Propagate | EscapeAction::ClearSearch => {}
+        // The shell's own rungs: the search and the chat list are not here.
+        EscapeAction::Propagate
+        | EscapeAction::ClearSearch
+        | EscapeAction::ClearChatListSelection => {}
         EscapeAction::CloseCompletion => {
             close_command_completion(inner);
             inner
@@ -5755,25 +6299,24 @@ fn toggle_voice_playback(inner: &Rc<Inner>, message: &Message) {
     let file_id = file.id;
     let needs_download = file.ready_path().is_none();
     let pending_download = if needs_download {
-        let Some(pending) = inner.pending_media_downloads.begin(file_id) else {
-            let said = t!("chat-view-voice-already-downloading");
-            let said = match inner
-                .session
-                .store
-                .file(file_id)
-                .and_then(|file| file.download_progress())
-            {
-                Some(progress) => t!(
-                    "media-download-progress",
-                    state = said,
-                    progress = tg_summary::download_progress_text(progress)
-                ),
-                None => said,
-            };
-            inner.announcer.announce(Class::Info, &said);
-            return;
-        };
-        Some(pending)
+        match inner
+            .pending_media_downloads
+            .begin(file_id, media::DownloadPurpose::Play)
+        {
+            Ok(pending) => Some(pending),
+            Err(purpose) => {
+                inner.announcer.announce(
+                    Class::Info,
+                    &media::still_downloading(
+                        &inner.session,
+                        file_id,
+                        t!("chat-view-voice-already-downloading"),
+                        purpose,
+                    ),
+                );
+                return;
+            }
+        }
     } else {
         None
     };
@@ -6136,6 +6679,18 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
                 if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
                     picker.present();
                 }
+                glib::Propagation::Stop
+            } else if inner.chat_id.get() != 0
+                && !inner.dialog_open.get()
+                && pressed(&inner, Command::PinnedMessages, controller, key, state)
+            {
+                present_pinned_messages(&inner);
+                glib::Propagation::Stop
+            } else if inner.chat_id.get() != 0
+                && !inner.dialog_open.get()
+                && pressed(&inner, Command::RecentActions, controller, key, state)
+            {
+                present_recent_actions(&inner);
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -7008,6 +7563,37 @@ fn build_delete_extras(
             &t!("chat-view-delete-extra-sweep-description"),
         )
     });
+    // How much "delete all" would remove, for one sender: Telegram's count
+    // is approximate, so it is said as "about", and left out when unknown.
+    if let (Some(check), [sender]) = (&delete_all, senders.as_slice()) {
+        let check = check.downgrade();
+        let sender = *sender;
+        let session = Arc::clone(&inner.session);
+        glib::spawn_future_local(async move {
+            let narrowing = tg_core::types::SearchNarrowing {
+                sender: Some(sender),
+                pinned: false,
+            };
+            // The whole chat, not the topic in view: the sweep it counts
+            // (`deleteChatMessagesBySender`) deletes from the whole chat.
+            let Ok(page) = session
+                .search_chat_messages(chat_id, None, "", None, 1, narrowing)
+                .await
+            else {
+                return;
+            };
+            if page.total_count < 0 {
+                return;
+            }
+            if let Some(check) = check.upgrade() {
+                check.set_label(Some(&t!(
+                    "chat-view-delete-extra-sweep-count",
+                    label = sweep_label.as_str(),
+                    count = page.total_count
+                )));
+            }
+        });
+    }
     let ban = allowed
         .ban
         .then(|| check(&ban_label, &t!("chat-view-delete-extra-ban-description")));
@@ -7156,6 +7742,7 @@ async fn combined_properties(
                     && properties.can_be_deleted_for_all_users,
                 can_be_replied: previous.can_be_replied && properties.can_be_replied,
                 can_be_forwarded: previous.can_be_forwarded && properties.can_be_forwarded,
+                can_be_copied: previous.can_be_copied && properties.can_be_copied,
                 can_be_pinned: previous.can_be_pinned && properties.can_be_pinned,
                 can_be_saved: previous.can_be_saved && properties.can_be_saved,
                 can_get_link: previous.can_get_link && properties.can_get_link,
@@ -7361,6 +7948,7 @@ fn save_flow(inner: &Rc<Inner>, message: Message) {
         media::save(
             &inner.session,
             &inner.announcer,
+            &inner.pending_media_downloads,
             &view_window(&inner),
             &message,
         );
@@ -7578,6 +8166,21 @@ fn open_context_menu(inner: &Rc<Inner>, point: Option<(f64, f64)>) {
                             &properties,
                         ),
                         contact: contact_card(&inner, &message),
+                        has_web_link: first_web_link(&message).is_some(),
+                        in_saved_messages: inner.session.store.chat(chat_id).is_some_and(|chat| {
+                            chat.is_saved_messages(inner.session.store.my_id())
+                        }),
+                        // `forwardMessages` takes forum topics, not comment
+                        // threads, so a copy cannot be sent again into one.
+                        can_send_here: inner.rights.get().text
+                            && !matches!(current_topic(&inner), Some(MessageTopic::Thread(_))),
+                        can_search_sender: message_sender(&message).is_some()
+                            && inner.session.store.chat(chat_id).is_some_and(|chat| {
+                                matches!(
+                                    chat.kind,
+                                    ChatKind::BasicGroup | ChatKind::Supergroup { .. }
+                                )
+                            }),
                     };
                     (
                         message_lines(&message_menu(&context), &inner.prefs.keymap()),
@@ -7681,6 +8284,35 @@ fn run_message_action(
             );
         }
         "open-poll" => open_poll(inner, message),
+        "save-to-saved" => save_to_saved_messages(inner, message.id),
+        "send-again" => send_again(inner, message.id),
+        "details" => present_message_details(inner, message),
+        "search-from-sender" => {
+            if let Some(sender) = message_sender(message) {
+                let name =
+                    tg_core::text::sanitize_spoken(&inner.session.store.sender_name(message));
+                let name = if name.trim().is_empty() {
+                    t!("chat-view-this-sender")
+                } else {
+                    name.trim().to_owned()
+                };
+                present_narrowed_search(
+                    inner,
+                    Some((
+                        tg_core::types::SearchNarrowing {
+                            sender: Some(sender),
+                            pinned: false,
+                        },
+                        t!("search-messages-from", name = name.as_str()),
+                    )),
+                );
+            }
+        }
+        "instant-view" => {
+            if let Some(url) = first_web_link(message) {
+                open_instant_view(inner, url, String::new());
+            }
+        }
         "save-media" => save_flow(inner, message.clone()),
         "retry" => resend(inner, message.id),
         "pin" | "unpin" => set_pinned(inner, message.id, id == "pin"),
@@ -7993,7 +8625,24 @@ fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
         inner,
         async move {
             let result = if pin {
-                inner.session.pin_message(chat_id, message_id, false).await
+                let choices = inner
+                    .session
+                    .store
+                    .chat(chat_id)
+                    .map(|chat| {
+                        tg_core::actions::pin_choices(
+                            &chat.kind,
+                            chat.is_saved_messages(inner.session.store.my_id()),
+                        )
+                    })
+                    .unwrap_or_default();
+                let Some((notify, only_for_self)) = ask_pin(&inner, choices).await else {
+                    return;
+                };
+                inner
+                    .session
+                    .pin_message(chat_id, message_id, notify, only_for_self)
+                    .await
             } else {
                 inner.session.unpin_message(chat_id, message_id).await
             };
@@ -8013,6 +8662,44 @@ fn set_pinned(inner: &Rc<Inner>, message_id: MessageId, pin: bool) {
             }
         }
     ));
+}
+
+/// The pin question, where the chat has one to ask: whether to notify a
+/// group's members, or whether to pin only for this account in a chat with
+/// one person. `None` when the user cancelled; where nothing is asked, the
+/// message is pinned as Telegram pins it there.
+async fn ask_pin(inner: &Rc<Inner>, choices: tg_core::actions::PinChoices) -> Option<(bool, bool)> {
+    if !choices.asks_anything() {
+        return Some((false, false));
+    }
+    let dialog = adw::AlertDialog::new(Some(&t!("chat-view-pin-heading")), None);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let notify = choices.notify.then(|| {
+        let check = gtk::CheckButton::with_label(&t!("chat-view-pin-notify"));
+        check.set_active(true);
+        content.append(&check);
+        check
+    });
+    let only_for_self = choices.only_for_self.then(|| {
+        let check = gtk::CheckButton::with_label(&t!("chat-view-pin-only-for-me"));
+        content.append(&check);
+        check
+    });
+    dialog.set_extra_child(Some(&content));
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("pin", &t!("core-message-pin"));
+    dialog.set_response_appearance("pin", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("pin"));
+    dialog.set_close_response("cancel");
+    inner.dialog_open.set(true);
+    let answer = dialog.choose_future(Some(&view_window(inner))).await;
+    inner.dialog_open.set(false);
+    (answer == "pin").then(|| {
+        (
+            notify.is_some_and(|check| check.is_active()),
+            only_for_self.is_some_and(|check| check.is_active()),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------

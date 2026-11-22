@@ -5,34 +5,46 @@
 //! still start and expose an accessible installation error when it is absent.
 //! All native commands run on a dedicated worker thread. Callback threads copy
 //! their payload before publishing it and never touch GTK.
+//!
+//! The binding is written against the C header NTgCalls 3.0.6 ships
+//! (`include/ntgcalls.h`, generated from `schema/ntgcalls.ntl`). Every call
+//! in that API blocks until it is done and answers with an `ntg_result`; the
+//! layout of every struct crossing the boundary is pinned by
+//! `ntgcalls_ffi_layouts_match_the_pinned_c_header`.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use tg_core::call::{RemoteMediaChange, RemoteStream, RemoteStreamState};
 use tg_core::settings::DevicePreference;
 use tg_core::types::{Call, CallProtocol, CallServerType, CallState, UserId};
 use tg_i18n::t;
 
-const NTG_DEVICE: i32 = 1 << 3;
-/// `ntg_media_source_enum`'s `NTG_SHELL`. NTgCalls runs the string through
-/// `boost::process::shell` — `/bin/sh -c` here — and reads raw frames from its
-/// standard output.
+/// `ntg_media_source`. A plain sequence since NTgCalls 3, no longer bit
+/// flags: a 2.x value such as `NTG_DEVICE = 8` reaches the engine as
+/// `NTG_MEDIA_SOURCE_UNKNOWN`, and the source is refused.
+const NTG_MEDIA_SOURCE_DEVICE: c_int = 4;
+/// `NTG_MEDIA_SOURCE_SHELL`. NTgCalls runs the string through a shell —
+/// `/bin/sh -c` here — and reads raw frames from its standard output.
 ///
 /// This is how a screen is shared, and not for want of trying the obvious
-/// route: the pinned build refuses `NTG_DESKTOP` outright on this platform
-/// (`ntg_set_stream_sources` answers `-204: Unsupported platform for desktop
-/// capture`, a compile-time gate rather than a capture failure — the libwebrtc
-/// inside it does carry `ScreenCapturerX` and PipeWire), and
-/// `ntg_get_media_devices` enumerates no screens at all. The shell source is
-/// not a way around that; it is the engine's primary video path, the one
-/// tgcalls builds every one of its own video sources on (`Media::video`,
-/// `Media::av`, `src/media.rs`). `probe_presentation_*` pins both answers.
-const NTG_SHELL: i32 = 1 << 1;
-const NTG_EXTERNAL: i32 = 1 << 5;
+/// route: the engine's own desktop source (`NTG_MEDIA_SOURCE_DESKTOP`) is
+/// refused on this desktop. `ntg_set_stream_sources` answers `-404:
+/// Unsupported platform for desktop capture` and `ntg_get_media_devices`
+/// enumerates no screens, because libwebrtc's generic desktop capturer is
+/// created only for a Wayland session with PipeWire: it is a check the
+/// library makes at run time on the session type, and an X11 session — the
+/// only kind `screen_sharing_support` accepts — never passes it. The shell
+/// source is not a way around that; it is the engine's primary video path,
+/// the one tgcalls builds every one of its own video sources on
+/// (`Media::video`, `Media::av`, `src/media.rs`). `probe_presentation_*`
+/// pins both answers.
+const NTG_MEDIA_SOURCE_SHELL: c_int = 2;
+const NTG_MEDIA_SOURCE_EXTERNAL: c_int = 6;
 /// The format every call device is opened in.
 ///
 /// Telegram's voice path is mono at 48 kHz end to end — that is what Opus
@@ -52,20 +64,51 @@ const SCREEN_SHARE_WIDTH: i16 = 1280;
 const SCREEN_SHARE_HEIGHT: i16 = 720;
 const SCREEN_SHARE_FPS: u8 = 30;
 
-const NTG_STREAM_CAPTURE: i32 = 0;
-const NTG_STREAM_PLAYBACK: i32 = 1;
-const NTG_STREAM_MICROPHONE: i32 = 0;
-const NTG_STREAM_CAMERA: i32 = 2;
-const NTG_STREAM_SCREEN: i32 = 3;
-/// `ntg_stream_status_enum`. The peer's microphone reports `Idling` when it
-/// is muted and `Active` when it is not; a camera adds `Paused`.
-const NTG_STATUS_ACTIVE: i32 = 0;
-const NTG_STATUS_PAUSED: i32 = 1;
-const NTG_STATE_CONNECTING: i32 = 0;
-const NTG_STATE_CONNECTED: i32 = 1;
-const NTG_STATE_TIMEOUT: i32 = 2;
-const NTG_STATE_FAILED: i32 = 3;
-const NTG_STATE_CLOSED: i32 = 4;
+/// `ntg_stream_mode`.
+const NTG_STREAM_MODE_CAPTURE: c_int = 0;
+const NTG_STREAM_MODE_PLAYBACK: c_int = 1;
+/// `ntg_stream_device`.
+const NTG_STREAM_DEVICE_MICROPHONE: c_int = 0;
+const NTG_STREAM_DEVICE_CAMERA: c_int = 2;
+const NTG_STREAM_DEVICE_SCREEN: c_int = 3;
+/// `ntg_stream_status`. The peer's microphone reports `Idling` when it is
+/// muted and `Active` when it is not; a camera adds `Paused`.
+const NTG_STREAM_STATUS_ACTIVE: c_int = 0;
+const NTG_STREAM_STATUS_PAUSED: c_int = 1;
+/// `ntg_connection_state`. NTgCalls 3 swapped `FAILED` and `TIMEOUT` from
+/// their 2.x values; both end a call here, so only the numbers moved.
+const NTG_CONNECTION_STATE_CONNECTING: c_int = 0;
+const NTG_CONNECTION_STATE_CONNECTED: c_int = 1;
+const NTG_CONNECTION_STATE_FAILED: c_int = 2;
+const NTG_CONNECTION_STATE_TIMEOUT: c_int = 3;
+const NTG_CONNECTION_STATE_CLOSED: c_int = 4;
+/// `ntg_connection_kind`: the call's own connection, or a screen share's
+/// second connection onto the same group call.
+const NTG_CONNECTION_KIND_NORMAL: c_int = 0;
+const NTG_CONNECTION_KIND_PRESENTATION: c_int = 1;
+/// `ntg_video_rotation`: an index of quarter turns, not degrees.
+const NTG_VIDEO_ROTATION_90: c_int = 1;
+const NTG_VIDEO_ROTATION_180: c_int = 2;
+const NTG_VIDEO_ROTATION_270: c_int = 3;
+/// `ntg_result`. Every other value is a failure; `ntg_last_error` carries its
+/// text, except for a null pointer, which the binding refuses before it sets
+/// anything.
+const NTG_OK: c_int = 0;
+const NTG_ERR_NULL_POINTER: c_int = -2;
+
+/// The NTgCalls major version this binding is written for. The C header is
+/// generated, and 3.0 reordered fields and renumbered enums under unchanged
+/// symbol names, so another major version is refused rather than called.
+const SUPPORTED_MAJOR_VERSION: &str = "3";
+
+/// How long dropping an engine waits for its worker to finish before giving
+/// up on it (invariant 156).
+///
+/// The wait holds the GTK main thread. A healthy engine is done in a fraction
+/// of a second — the step in flight, `ntg_stop`, `ntg_instance_destroy` — so
+/// this is long enough never to abandon one that is merely slow, and short
+/// enough that a hung one costs the window a pause rather than its life.
+const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -298,9 +341,10 @@ fn device_id(metadata: &str) -> Option<String> {
             .get("id")
             .and_then(|id| id.as_str())
             .map(str::to_owned),
-        // NTgCalls 2.2.5 serializes Linux camera metadata from
-        // `json{{"id", id}}` as this two-item array. Accept it and normalize
-        // before the media engine sees it.
+        // NTgCalls serializes Linux camera metadata from `json{{"id", id}}`,
+        // which 2.2.5 was seen to turn into this two-item array; 3.0.6 builds
+        // it with the same unchanged code. Accept it and normalize before the
+        // media engine sees it.
         serde_json::Value::Array(values)
             if values.first().and_then(|value| value.as_str()) == Some("id") =>
         {
@@ -340,6 +384,24 @@ pub enum Control {
     /// urgent of the two.
     StopScreenShare,
 }
+
+/// Why a screen share ended, which is what the sentence saying so names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareEnd {
+    /// The user stopped it.
+    Requested,
+    /// The capture command exited — ffmpeg died, or the display went away —
+    /// so the engine had nothing more to send. NTgCalls reports it through
+    /// its stream-end callback.
+    CaptureEnded,
+    /// The presentation's own connection to the call failed or timed out.
+    ConnectionLost,
+}
+
+/// What an engine does, on the GTK main thread, to tell the user it stopped
+/// responding and had to be left running (invariant 156). Called at most
+/// once, from the engine's `Drop` or its explicit shutdown.
+pub type Unresponsive = Box<dyn FnOnce()>;
 
 #[derive(Debug, Clone)]
 pub enum NativeEvent {
@@ -406,6 +468,13 @@ pub enum NativeEvent {
     /// and the announcement wait for this rather than the request, for the
     /// same reason mute does: a share nobody can see is invisible from here.
     PresentationStarted,
+    /// The screen is out of the capture, confirmed by the engine's own state
+    /// (`ntg_media_state.presentation_stopped`) wherever it can report one.
+    /// A stop that cannot be confirmed is a `ControlFailed` for
+    /// [`Control::StopScreenShare`] instead, never this.
+    PresentationStopped {
+        cause: ShareEnd,
+    },
     Error(String),
 }
 
@@ -511,18 +580,23 @@ impl NativeLibrary {
         }
     }
 
+    /// Starts the media side of a one-to-one call. `unresponsive` is how the
+    /// engine tells the user if, when it is dropped, its worker does not stop
+    /// in time.
     pub fn start(
         &self,
         call: &Call,
         microphone: &DevicePreference,
         speaker: &DevicePreference,
         camera: &DevicePreference,
+        unresponsive: Unresponsive,
     ) -> Result<Engine, String> {
         let CallState::Ready {
             protocol,
             servers,
             encryption_key,
             allow_p2p,
+            custom_parameters,
             ..
         } = &call.state
         else {
@@ -539,11 +613,12 @@ impl NativeLibrary {
             servers: servers.clone(),
             encryption_key: encryption_key.clone(),
             allow_p2p: *allow_p2p,
+            custom_parameters: engine_custom_parameters(custom_parameters),
             microphone: inventory.resolve(DeviceKind::Microphone, microphone),
             speaker: inventory.resolve(DeviceKind::Speaker, speaker),
             camera: inventory.resolve(DeviceKind::Camera, camera),
         };
-        Engine::spawn(Arc::clone(&self.api), config)
+        Engine::spawn(Arc::clone(&self.api), config, unresponsive)
     }
 
     /// Starts the media side of a group call (a video chat).
@@ -562,6 +637,7 @@ impl NativeLibrary {
         microphone: &DevicePreference,
         speaker: &DevicePreference,
         muted: bool,
+        unresponsive: Unresponsive,
     ) -> Result<GroupEngine, String> {
         let inventory = self.devices();
         GroupEngine::spawn(
@@ -573,8 +649,39 @@ impl NativeLibrary {
                 speaker: inventory.resolve(DeviceKind::Speaker, speaker),
                 sharing: false,
             },
+            unresponsive,
         )
     }
+}
+
+/// TDLib's `callStateReady.custom_parameters`, in the form the engine may be
+/// given it, or `None` to give it nothing.
+///
+/// The string is the server's tuning for this call — which reflectors to use,
+/// whether to skip the initial ping — and NTgCalls reads it as a JSON object
+/// of booleans. Only an object is passed on. NTgCalls parses the text with no
+/// fallback, so an empty or malformed string would fail the connection, and
+/// it looks keys up later, on its own network threads, where anything that is
+/// valid JSON but not an object throws with nothing to catch it. Without the
+/// parameters the call still works, on the engine's defaults.
+fn engine_custom_parameters(raw: &str) -> Option<CString> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let is_object = matches!(
+        serde_json::from_str::<serde_json::Value>(raw),
+        Ok(serde_json::Value::Object(_))
+    );
+    // Never the text itself: it is server configuration, and a log is no
+    // place for request payloads.
+    let parameters = is_object.then(|| CString::new(raw).ok()).flatten();
+    if parameters.is_none() {
+        tracing::warn!(
+            length = raw.len(),
+            "the call's custom parameters are not a JSON object and were not passed on"
+        );
+    }
+    parameters
 }
 
 #[derive(Clone)]
@@ -612,6 +719,15 @@ enum GroupCommand {
     /// share with "Screen sharing already initialized" while it exists
     /// (`GroupCall::initPresentation`).
     AbandonPresentation,
+    /// The share ended without being asked to: the capture command exited,
+    /// or the presentation's connection was lost. Sent by the engine's own
+    /// callbacks, so it reaches the worker in order with everything the
+    /// surface asked for.
+    PresentationEnded(ShareEnd),
+    /// The presentation's own connection came up, which is when NTgCalls
+    /// opens the capture (`CallInterface::set_connection_observer` starts the
+    /// stream manager only then). Sent by the connection callback.
+    PresentationConnected,
     Stop,
 }
 
@@ -625,11 +741,15 @@ pub struct GroupEngine {
     can_share_screen: bool,
     /// Raised by `Drop`; see [`Stopping`].
     stopping: Stopping,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Worker,
 }
 
 impl GroupEngine {
-    fn spawn(api: Arc<Api>, config: GroupEngineConfig) -> Result<Self, String> {
+    fn spawn(
+        api: Arc<Api>,
+        config: GroupEngineConfig,
+        unresponsive: Unresponsive,
+    ) -> Result<Self, String> {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let can_share_screen = api.init_presentation.is_some()
@@ -638,35 +758,34 @@ impl GroupEngine {
         let callback = Box::new(CallbackContext {
             events: events_tx.clone(),
             frames: Arc::new(Mutex::new(LatestFrames::default())),
+            presentation: Some(commands_tx.clone()),
         });
         let stopping = Stopping::default();
         let worker_stopping = stopping.clone();
-        let worker = std::thread::Builder::new()
-            .name("lingram-group-call".into())
-            .spawn(move || {
-                let callback = CallbackGuard::new(callback);
-                let result = unsafe {
-                    run_group_engine(
-                        &api,
-                        &config,
-                        commands_rx,
-                        &events_tx,
-                        callback.as_ptr(),
-                        &worker_stopping,
-                    )
-                };
-                if let Err(error) = result {
-                    let _ = events_tx.send(NativeEvent::Error(error));
-                }
-            })
-            .map_err(|error| t!("call-native-group-thread-failed", error = error.to_string()))?;
+        let worker = Worker::spawn("lingram-group-call", unresponsive, move || {
+            let callback = CallbackGuard::new(callback);
+            let result = unsafe {
+                run_group_engine(
+                    &api,
+                    &config,
+                    commands_rx,
+                    &events_tx,
+                    callback.as_ptr(),
+                    &worker_stopping,
+                )
+            };
+            if let Err(error) = result {
+                let _ = events_tx.send(NativeEvent::Error(error));
+            }
+        })
+        .map_err(|error| t!("call-native-group-thread-failed", error = error.to_string()))?;
 
         Ok(Self {
             commands: commands_tx,
             events: events_rx,
             can_share_screen,
             stopping,
-            worker: Some(worker),
+            worker,
         })
     }
 
@@ -677,6 +796,12 @@ impl GroupEngine {
 
     pub fn set_muted(&self, muted: bool) {
         let _ = self.commands.send(GroupCommand::Mute(muted));
+    }
+
+    /// The engine has been inside one native command for longer than it
+    /// should: whatever was last asked of it has not been carried out.
+    pub fn is_stalled(&self) -> bool {
+        self.stopping.stalled()
     }
 
     pub fn set_devices(&self, microphone: Option<MediaDevice>, speaker: Option<MediaDevice>) {
@@ -718,15 +843,110 @@ impl GroupEngine {
     pub fn try_event(&self) -> Option<NativeEvent> {
         self.events.try_recv().ok()
     }
+
+    /// Stops the engine, as dropping it does, and says whether it really
+    /// stopped: `false` when its worker did not finish in time and was left
+    /// running (invariant 156). Whatever the engine was sending — the
+    /// microphone, a shared screen — may then still be going out, so a
+    /// caller must not say otherwise.
+    pub fn shut_down(mut self) -> bool {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> bool {
+        self.stopping.raise();
+        let _ = self.commands.send(GroupCommand::Stop);
+        self.worker.finish()
+    }
 }
 
 impl Drop for GroupEngine {
     fn drop(&mut self) {
-        self.stopping.raise();
-        let _ = self.commands.send(GroupCommand::Stop);
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                tracing::warn!("group call media thread panicked during shutdown");
+        self.stop();
+    }
+}
+
+/// An engine's worker thread, and how long its owner waits for it.
+///
+/// The owner is on the GTK main thread, and NTgCalls' calls block until they
+/// are done with no way to bound them from outside. So the owner waits for
+/// the worker's own word that it has finished, for [`WORKER_EXIT_TIMEOUT`],
+/// and only then joins it. A worker that has not answered by then is stuck
+/// inside a native call: it is detached rather than waited on, keeping its
+/// native instance and callback context, which nothing else frees — they are
+/// leaked on purpose, because the thread may still be using them. If the
+/// stuck call ever returns, the worker sees the stop flag and finishes its
+/// own teardown, releasing the devices. The owner is told, once, through
+/// [`Unresponsive`] (invariant 156).
+struct Worker {
+    thread: Option<std::thread::JoinHandle<()>>,
+    exited: mpsc::Receiver<()>,
+    unresponsive: Option<Unresponsive>,
+}
+
+/// Says the worker has finished, from its last frame: a panic unwinding out
+/// of the worker drops it too, so a worker that died still answers.
+struct ExitSignal(mpsc::Sender<()>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl Worker {
+    fn spawn(
+        name: &str,
+        unresponsive: Unresponsive,
+        body: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _exit = ExitSignal(exit_tx);
+                body();
+            })?;
+        Ok(Self {
+            thread: Some(thread),
+            exited: exit_rx,
+            unresponsive: Some(unresponsive),
+        })
+    }
+
+    /// Waits for the worker to finish, as long as [`WORKER_EXIT_TIMEOUT`]
+    /// allows. `true` when it did — and also on a second call, when there is
+    /// nothing left to wait for.
+    fn finish(&mut self) -> bool {
+        self.finish_within(WORKER_EXIT_TIMEOUT)
+    }
+
+    fn finish_within(&mut self, timeout: Duration) -> bool {
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        let name = thread.thread().name().unwrap_or("call media").to_owned();
+        match self.exited.recv_timeout(timeout) {
+            // Finished, or gone without a word, which only a thread that has
+            // ended can do: either way the join below does not wait.
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if thread.join().is_err() {
+                    tracing::warn!(thread = %name, "call media thread panicked during shutdown");
+                }
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::error!(
+                    thread = %name,
+                    waited = ?timeout,
+                    "call media thread did not stop in time; it is left running, \
+                     and its native instance and callback context are leaked"
+                );
+                drop(thread);
+                if let Some(tell) = self.unresponsive.take() {
+                    tell();
+                }
+                false
             }
         }
     }
@@ -734,25 +954,68 @@ impl Drop for GroupEngine {
 
 /// Tells an engine's worker that the engine is being dropped.
 ///
-/// `Drop` runs on the GTK main thread and joins the worker — it must, so the
-/// native instance and its callbacks are gone before anything they use is
+/// `Drop` runs on the GTK main thread and waits for the worker, so the native
+/// instance and its callbacks are gone before anything they use is
 /// (invariant 32). The worker only reads `Stop` after everything queued in
 /// front of it, though, and each queued step — a device push, a mute, a
-/// presentation — may wait up to `ASYNC_TIMEOUT` on a struggling engine, as
-/// may every setup step before the command loop. Raised first, this flag
-/// makes the worker skip whatever is left of both and go straight to
+/// presentation — is a native call that blocks for as long as the engine
+/// takes, as is every setup step before the command loop. Raised first, this
+/// flag makes the worker skip whatever is left of both and go straight to
 /// teardown, so the window waits for the one step already in flight and the
 /// stop, not for the whole backlog.
+///
+/// It also carries when the worker took up the command it is on, so the
+/// window can tell an engine stuck inside a native call — which never
+/// answers — from one that is merely between commands.
 #[derive(Clone, Default)]
-struct Stopping(Arc<std::sync::atomic::AtomicBool>);
+struct Stopping {
+    raised: Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds since `epoch()` at which the current command began, or
+    /// zero while the worker waits for one.
+    busy_since: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// How long one native command may run before the user is told the engine
+/// is not answering.
+const STALL_AFTER: Duration = Duration::from_secs(10);
+
+fn epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
 
 impl Stopping {
     fn raise(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.raised
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn raised(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.raised.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks a command as running until the returned guard drops.
+    fn busy(&self) -> BusyGuard<'_> {
+        let now = epoch().elapsed().as_millis().max(1) as u64;
+        self.busy_since
+            .store(now, std::sync::atomic::Ordering::Release);
+        BusyGuard(self)
+    }
+
+    /// Whether the command in hand has run longer than `STALL_AFTER`.
+    fn stalled(&self) -> bool {
+        let since = self.busy_since.load(std::sync::atomic::Ordering::Acquire);
+        since != 0 && epoch().elapsed().as_millis() as u64 >= since + STALL_AFTER.as_millis() as u64
+    }
+}
+
+struct BusyGuard<'a>(&'a Stopping);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .busy_since
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -764,19 +1027,27 @@ unsafe fn run_group_engine(
     callback: *mut CallbackContext,
     stopping: &Stopping,
 ) -> Result<(), String> {
-    let ptr = (api.init)();
-    if ptr == 0 {
+    let handle = (api.instance_create)();
+    if handle.is_null() {
         return Err(t!("call-native-init-failed"));
     }
-    let _guard = InstanceGuard { api, ptr };
-    check_immediate((api.on_connection)(
-        ptr,
-        connection_callback,
-        callback.cast(),
-    ))?;
+    let _guard = InstanceGuard { api, handle };
+    // Every callback before the call exists: the instance reads the pointers
+    // it was given without a lock, from its own threads, as soon as a call
+    // can produce events.
+    check(
+        api,
+        (api.on_connection)(handle, connection_callback, callback.cast()),
+    )?;
+    if let Some(on_stream_end) = api.on_stream_end {
+        check(
+            api,
+            on_stream_end(handle, stream_end_callback, callback.cast()),
+        )?;
+    }
 
     let key = config.chat_id;
-    let payload = create_group_call(api, ptr, key)?;
+    let payload = create_group_call(api, handle, key)?;
     let audio_source_id =
         join_payload_source(&payload).ok_or_else(|| t!("call-native-join-without-source"))?;
     // An engine dropped during setup goes no further: `InstanceGuard`
@@ -787,16 +1058,19 @@ unsafe fn run_group_engine(
     // Sources have to be attached after the connection exists — NTgCalls
     // refuses a description for a call it does not have yet — and the
     // playback pass is what makes it accept incoming audio at all.
-    set_group_sources(api, ptr, key, config, NTG_STREAM_CAPTURE)?;
+    set_group_sources(api, handle, key, config, NTG_STREAM_MODE_CAPTURE)?;
     if stopping.raised() {
         return Ok(());
     }
-    set_group_sources(api, ptr, key, config, NTG_STREAM_PLAYBACK)?;
+    set_group_sources(api, handle, key, config, NTG_STREAM_MODE_PLAYBACK)?;
     if stopping.raised() {
         return Ok(());
     }
     if config.muted {
-        wait_async(|future| (api.mute)(ptr, key, future))?;
+        // Whether this changed anything is beside the point: a microphone
+        // already quiet is what was asked for.
+        let mut changed = false;
+        check(api, (api.mute)(handle, key, &mut changed))?;
     }
     events
         .send(NativeEvent::JoinPayload {
@@ -809,22 +1083,26 @@ unsafe fn run_group_engine(
     // are both part of it, so each change re-sends the whole thing rather than
     // dropping whichever half it did not name.
     let mut current = config.clone();
+    // A share negotiated and waiting for its own connection to come up.
+    let mut presentation_connecting = false;
     while let Ok(command) = commands.recv() {
         // Whatever is still queued behind a drop is for a call that is over.
         if stopping.raised() {
             break;
         }
+        let _busy = stopping.busy();
         match command {
             GroupCommand::Connect(response) => {
                 let response = c_string(&response)?;
-                wait_async(|future| {
-                    (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), false, future)
-                })?;
+                check(
+                    api,
+                    (api.connect_group)(handle, key, response.as_ptr(), false),
+                )?;
             }
             // An administrator's mute is forced onto this microphone here, so
             // a failure that went unreported would say "muted by an
             // administrator" while the microphone kept transmitting.
-            GroupCommand::Mute(muted) => apply_mute(api, ptr, key, muted, events),
+            GroupCommand::Mute(muted) => apply_mute(api, handle, key, muted, events),
             GroupCommand::Devices {
                 microphone,
                 speaker,
@@ -833,11 +1111,13 @@ unsafe fn run_group_engine(
                 current.speaker = speaker;
                 // No camera in a video chat, so there is nothing here the
                 // read-back could confirm; the return code is all there is.
-                let result = set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
-                    .and_then(|()| set_group_sources(api, ptr, key, &current, NTG_STREAM_PLAYBACK));
+                let result = set_group_sources(api, handle, key, &current, NTG_STREAM_MODE_CAPTURE)
+                    .and_then(|()| {
+                        set_group_sources(api, handle, key, &current, NTG_STREAM_MODE_PLAYBACK)
+                    });
                 report_control(events, Control::Devices, result);
             }
-            GroupCommand::StartPresentation => match presentation_payload(api, ptr, key) {
+            GroupCommand::StartPresentation => match presentation_payload(api, handle, key) {
                 Ok((payload, audio_source_id)) => {
                     let _ = events.send(NativeEvent::PresentationPayload {
                         payload,
@@ -850,16 +1130,17 @@ unsafe fn run_group_engine(
                     // connection left behind refuses every later share. One
                     // that is on the wire is not this attempt's to close.
                     if !current.sharing {
-                        close_presentation(api, ptr, key);
+                        close_presentation(api, handle, key);
                     }
                     report_control(events, Control::StartScreenShare, Err(message));
                 }
             },
             GroupCommand::ConnectPresentation(response) => {
                 let connected = c_string(&response).and_then(|response| {
-                    wait_async(|future| {
-                        (api.connect_group)(ptr, key, response.as_ptr().cast_mut(), true, future)
-                    })
+                    check(
+                        api,
+                        (api.connect_group)(handle, key, response.as_ptr(), true),
+                    )
                 });
                 // The capturer only starts once the screen is in the capture
                 // description, so a failure past the connection is a share
@@ -867,12 +1148,14 @@ unsafe fn run_group_engine(
                 let described = connected.is_ok();
                 let result = connected.and_then(|()| {
                     current.sharing = true;
-                    set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
+                    set_group_sources(api, handle, key, &current, NTG_STREAM_MODE_CAPTURE)
                 });
                 match result {
-                    Ok(()) => {
-                        let _ = events.send(NativeEvent::PresentationStarted);
-                    }
+                    // Negotiated, but nothing is on the network until the
+                    // presentation's connection comes up; `PresentationStarted`
+                    // waits for it. One that never does reports a failure or
+                    // a timeout, which ends the share as a lost connection.
+                    Ok(()) => presentation_connecting = true,
                     Err(message) => {
                         // Taken down here rather than left to the surface: the
                         // surface ends the share on the server, but only the
@@ -882,11 +1165,15 @@ unsafe fn run_group_engine(
                         // description too, in case the refused one applied in
                         // part.
                         current.sharing = false;
-                        close_presentation(api, ptr, key);
+                        close_presentation(api, handle, key);
                         if described {
-                            if let Err(error) =
-                                set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE)
-                            {
+                            if let Err(error) = set_group_sources(
+                                api,
+                                handle,
+                                key,
+                                &current,
+                                NTG_STREAM_MODE_CAPTURE,
+                            ) {
                                 tracing::warn!(%error, "screen could not be taken out of the capture");
                             }
                         }
@@ -894,8 +1181,14 @@ unsafe fn run_group_engine(
                     }
                 }
             }
+            GroupCommand::PresentationConnected if presentation_connecting && current.sharing => {
+                presentation_connecting = false;
+                let _ = events.send(NativeEvent::PresentationStarted);
+            }
+            // A reconnect of a share already said, or a share already over.
+            GroupCommand::PresentationConnected => {}
             GroupCommand::AbandonPresentation if !current.sharing => {
-                close_presentation(api, ptr, key);
+                close_presentation(api, handle, key);
             }
             // A share is on the wire: whatever asked for this is stale.
             GroupCommand::AbandonPresentation => {}
@@ -904,23 +1197,87 @@ unsafe fn run_group_engine(
                 // does the same, because leaving the flag set on a failed stop
                 // blocks every later share until something retries it.
                 current.sharing = false;
-                let stopped = match api.stop_presentation {
-                    Some(stop) => wait_async(|future| stop(ptr, key, future)),
-                    None => Err("This media engine cannot stop a screen share".to_owned()),
-                };
-                // Take the screen back out of the capture description even
-                // when the presentation would not stop, so the ffmpeg capturer
-                // is not left running against a connection that is going away.
-                // Chaining these would skip the removal on exactly the failure
-                // that most needs it.
-                let removed = set_group_sources(api, ptr, key, &current, NTG_STREAM_CAPTURE);
-                report_control(events, Control::StopScreenShare, stopped.and(removed));
+                presentation_connecting = false;
+                stop_sharing(api, handle, key, &current, ShareEnd::Requested, events);
+            }
+            // The callbacks cannot tell one share from the next, so a notice
+            // about a share that is already over is dropped here.
+            GroupCommand::PresentationEnded(cause) if !current.sharing => {
+                tracing::debug!(?cause, "a screen share that is already over ended");
+            }
+            GroupCommand::PresentationEnded(cause) => {
+                // A capture's end can also be reported late, for the command
+                // an earlier share started. Whether *this* capture is gone is
+                // what the engine's own state says, where it can say it.
+                let still_capturing = cause == ShareEnd::CaptureEnded
+                    && engine_media(api, handle, key).is_some_and(|state| state.screen_shared);
+                if still_capturing {
+                    tracing::debug!("a screen capture ended, but not the one in use");
+                } else {
+                    current.sharing = false;
+                    presentation_connecting = false;
+                    stop_sharing(api, handle, key, &current, cause, events);
+                }
             }
             GroupCommand::Stop => break,
         }
     }
-    let _ = wait_teardown(|future| (api.stop)(ptr, key, future));
+    if let Err(error) = check(api, (api.stop)(handle, key)) {
+        tracing::debug!(%error, "the video chat's media was already stopped");
+    }
     Ok(())
+}
+
+/// Takes a screen share down and says whether it is really down.
+///
+/// The two halves run independently: the presentation's connection is
+/// closed, and the screen leaves the capture description even when closing
+/// refused, so the ffmpeg capturer is not left running against a connection
+/// that is going away — chaining them would skip the removal on exactly the
+/// failure that most needs it.
+///
+/// What is said afterwards is the engine's state, not either return code
+/// (invariant 66): `presentation_stopped` is true only once no screen capture
+/// is feeding the call, which is the one thing the user needs to know. Only
+/// where the engine cannot report it do the return codes decide.
+unsafe fn stop_sharing(
+    api: &Api,
+    handle: Handle,
+    key: i64,
+    current: &GroupEngineConfig,
+    cause: ShareEnd,
+    events: &EventSink,
+) {
+    let closed = match api.stop_presentation {
+        Some(stop) => check(api, stop(handle, key)),
+        None => Err("This media engine cannot stop a screen share".to_owned()),
+    };
+    let removed = set_group_sources(api, handle, key, current, NTG_STREAM_MODE_CAPTURE);
+    let requested = closed.and(removed);
+    match engine_media(api, handle, key) {
+        Some(state) if !state.screen_shared => {
+            if let Err(error) = requested {
+                // Out of the capture all the same; a presentation connection
+                // left open sends nothing, though it may refuse the next
+                // share until the call is left.
+                tracing::warn!(%error, "screen sharing stopped, though a step of it was refused");
+            }
+            let _ = events.send(NativeEvent::PresentationStopped { cause });
+        }
+        Some(_) => report_control(
+            events,
+            Control::StopScreenShare,
+            Err(requested
+                .err()
+                .unwrap_or_else(|| "the media engine did not apply the change".to_owned())),
+        ),
+        None => match requested {
+            Ok(()) => {
+                let _ = events.send(NativeEvent::PresentationStopped { cause });
+            }
+            Err(message) => report_control(events, Control::StopScreenShare, Err(message)),
+        },
+    }
 }
 
 /// Closes the presentation connection, if there is one, saying nothing.
@@ -928,11 +1285,11 @@ unsafe fn run_group_engine(
 /// For a share that never reached the screen: there is nothing to announce,
 /// and `ntg_stop_presentation` refuses ("Presentation not initialized") when
 /// no connection was opened, which here only means there was nothing to do.
-unsafe fn close_presentation(api: &Api, ptr: usize, key: i64) {
+unsafe fn close_presentation(api: &Api, handle: Handle, key: i64) {
     let Some(stop) = api.stop_presentation else {
         return;
     };
-    if let Err(error) = wait_async(|future| stop(ptr, key, future)) {
+    if let Err(error) = check(api, stop(handle, key)) {
         tracing::debug!(%error, "no screen-sharing connection to close");
     }
 }
@@ -942,15 +1299,16 @@ unsafe fn close_presentation(api: &Api, ptr: usize, key: i64) {
 ///
 /// The payload is allocated by the library, so it is copied out and freed here,
 /// the same as the main join's.
-unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(String, i32), String> {
+unsafe fn presentation_payload(
+    api: &Api,
+    handle: Handle,
+    key: i64,
+) -> Result<(String, i32), String> {
     let init = api
         .init_presentation
         .ok_or("This media engine cannot share a screen")?;
-    let buffer = wait_async_output(
-        ASYNC_TIMEOUT,
-        ptr::null_mut::<c_char>(),
-        |buffer, future| init(ptr, key, buffer, future),
-    )?;
+    let mut buffer: *mut c_char = ptr::null_mut();
+    check(api, init(handle, key, &mut buffer))?;
     let payload = api
         .take_string(buffer)
         .ok_or("The media engine produced no screen sharing payload")?;
@@ -961,12 +1319,9 @@ unsafe fn presentation_payload(api: &Api, ptr: usize, key: i64) -> Result<(Strin
 
 /// Creates the connection and returns its join payload. The string is
 /// allocated by the library, so it is copied out and freed here.
-unsafe fn create_group_call(api: &Api, ptr: usize, key: i64) -> Result<String, String> {
-    let buffer = wait_async_output(
-        ASYNC_TIMEOUT,
-        ptr::null_mut::<c_char>(),
-        |buffer, future| (api.create_group)(ptr, key, buffer, future),
-    )?;
+unsafe fn create_group_call(api: &Api, handle: Handle, key: i64) -> Result<String, String> {
+    let mut buffer: *mut c_char = ptr::null_mut();
+    check(api, (api.create_group)(handle, key, &mut buffer))?;
     let payload = api
         .take_string(buffer)
         .ok_or_else(|| t!("call-native-no-join-payload"))?;
@@ -999,7 +1354,7 @@ fn join_payload_source(payload: &str) -> Option<i32> {
 /// receive audio at all from that slot alone.
 unsafe fn set_group_sources(
     api: &Api,
-    ptr: usize,
+    handle: Handle,
     key: i64,
     config: &GroupEngineConfig,
     mode: c_int,
@@ -1026,11 +1381,11 @@ unsafe fn set_group_sources(
     // Sending a screen-only description — as tgcalls' `join_presentation`
     // does — would replace the capture sources this call is already using and
     // take the microphone with it.
-    let capture_command = (config.sharing && mode == NTG_STREAM_CAPTURE)
+    let capture_command = (config.sharing && mode == NTG_STREAM_MODE_CAPTURE)
         .then(|| c_string(&screen_capture_command()))
         .transpose()?;
     let mut screen = capture_command.as_ref().map(|command| NtgVideoDescription {
-        media_source: NTG_SHELL,
+        media_source: NTG_MEDIA_SOURCE_SHELL,
         input: command.as_ptr().cast_mut(),
         width: SCREEN_SHARE_WIDTH,
         height: SCREEN_SHARE_HEIGHT,
@@ -1047,7 +1402,7 @@ unsafe fn set_group_sources(
             .as_mut()
             .map_or(ptr::null_mut(), |value| value as *mut _),
     };
-    wait_async(|future| (api.set_sources)(ptr, key, mode, description, future))
+    check(api, (api.set_sources)(handle, key, mode, description))
 }
 
 struct EngineConfig {
@@ -1059,6 +1414,8 @@ struct EngineConfig {
     servers: Vec<tg_core::types::CallServer>,
     encryption_key: Vec<u8>,
     allow_p2p: bool,
+    /// See [`engine_custom_parameters`].
+    custom_parameters: Option<CString>,
     microphone: Option<MediaDevice>,
     speaker: Option<MediaDevice>,
     camera: Option<MediaDevice>,
@@ -1083,46 +1440,50 @@ pub struct Engine {
     frames: Arc<Mutex<LatestFrames>>,
     /// Raised by `Drop`; see [`Stopping`].
     stopping: Stopping,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Worker,
 }
 
 impl Engine {
-    fn spawn(api: Arc<Api>, config: EngineConfig) -> Result<Self, String> {
+    fn spawn(
+        api: Arc<Api>,
+        config: EngineConfig,
+        unresponsive: Unresponsive,
+    ) -> Result<Self, String> {
         let (commands_tx, commands_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let frames = Arc::new(Mutex::new(LatestFrames::default()));
         let callback = Box::new(CallbackContext {
             events: events_tx.clone(),
             frames: Arc::clone(&frames),
+            // A private call shares no screen.
+            presentation: None,
         });
         let stopping = Stopping::default();
         let worker_stopping = stopping.clone();
-        let worker = std::thread::Builder::new()
-            .name("lingram-call".into())
-            .spawn(move || {
-                let callback = CallbackGuard::new(callback);
-                let result = unsafe {
-                    run_engine(
-                        &api,
-                        &config,
-                        commands_rx,
-                        &events_tx,
-                        callback.as_ptr(),
-                        &worker_stopping,
-                    )
-                };
-                if let Err(error) = result {
-                    let _ = events_tx.send(NativeEvent::Error(error));
-                }
-            })
-            .map_err(|error| t!("call-native-thread-failed", error = error.to_string()))?;
+        let worker = Worker::spawn("lingram-call", unresponsive, move || {
+            let callback = CallbackGuard::new(callback);
+            let result = unsafe {
+                run_engine(
+                    &api,
+                    &config,
+                    commands_rx,
+                    &events_tx,
+                    callback.as_ptr(),
+                    &worker_stopping,
+                )
+            };
+            if let Err(error) = result {
+                let _ = events_tx.send(NativeEvent::Error(error));
+            }
+        })
+        .map_err(|error| t!("call-native-thread-failed", error = error.to_string()))?;
 
         Ok(Self {
             commands: commands_tx,
             events: events_rx,
             frames,
             stopping,
-            worker: Some(worker),
+            worker,
         })
     }
 
@@ -1132,6 +1493,11 @@ impl Engine {
 
     pub fn set_muted(&self, muted: bool) {
         let _ = self.commands.send(Command::Mute(muted));
+    }
+
+    /// See [`GroupEngine::is_stalled`].
+    pub fn is_stalled(&self) -> bool {
+        self.stopping.stalled()
     }
 
     pub fn set_devices(
@@ -1172,17 +1538,17 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stopping.raise();
         let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                tracing::warn!("call media thread panicked during shutdown");
-            }
-        }
+        self.worker.finish();
     }
 }
 
 struct CallbackContext {
     events: mpsc::Sender<NativeEvent>,
     frames: Arc<Mutex<LatestFrames>>,
+    /// The group engine's own command queue, for the callbacks that end a
+    /// screen share: the worker has to take the share down, and it reads
+    /// nothing but this queue. `None` for a private call.
+    presentation: Option<mpsc::Sender<GroupCommand>>,
 }
 
 /// Owns the userdata pointer registered with NTgCalls. It is constructed on
@@ -1191,28 +1557,27 @@ struct CallbackContext {
 ///
 /// **The allocation is deliberately never freed.** The Rust-side ordering is
 /// correct and careful — this guard is constructed before the engine loop is
-/// entered, so it outlives `InstanceGuard`'s `ntg_destroy`, and `ntg_destroy`
-/// is fully synchronous in the pinned build. What that ordering cannot
-/// establish is whether `NTgCalls::~NTgCalls()` **joins** every WebRTC and
-/// media thread able to enter `frame_callback`, `connection_callback`,
-/// `signaling_callback` or `remote_source_callback`. If one of them is in
+/// entered, so it outlives `InstanceGuard`'s `ntg_instance_destroy`, which is
+/// synchronous. What that ordering cannot establish is whether
+/// `NTgCalls::~NTgCalls()` **joins** every WebRTC and media thread able to
+/// enter `frame_callback`, `connection_callback`, `signaling_callback`,
+/// `remote_source_callback` or `stream_end_callback`. If one of them is in
 /// flight when the destructor returns, freeing here is a use-after-free on a
 /// media thread — the callbacks dereference this very pointer — and it would
 /// land in a foreign thread's stack trace with nothing pointing back here.
 ///
-/// The ntgcalls 2.2.5 source says it does not. `~NTgCalls`,
-/// `CallInterface::stop` and `StreamManager::close` each *assign `nullptr`*
-/// to their callbacks under a mutex, and none joins the threads that invoke
-/// them. `framesCallback` is called straight from the media thread with no
-/// lock at all — the C build's `THREAD_SAFE` is an empty scope — so nothing
-/// orders an in-flight callback before the destructor returns. Calling
-/// `ntg_stop` first, as both engines do, closes the connection before the
-/// instance goes, which narrows the window but was not written as a fence.
+/// The ntgcalls 3.0.6 source does not show that it does. `~NTgCalls` clears
+/// its callbacks under a mutex, stops every connection and then its update
+/// thread, but the frame callback is entered from media threads, and the C
+/// binding's trampolines read the registered function and this pointer
+/// without a lock. Calling `ntg_stop` first, as both engines do, closes the
+/// connection before the instance goes, which narrows the window but was not
+/// written as a fence.
 ///
-/// The cost of not freeing is one `CallbackContext` per call: two handles,
-/// tens of bytes, bounded by how many calls a session makes. That is the
-/// cheaper side of the trade by a wide margin, and it is the fix rather than
-/// a stopgap.
+/// The cost of not freeing is one `CallbackContext` per call: a few channel
+/// handles, tens of bytes, bounded by how many calls a session makes. That is
+/// the cheaper side of the trade by a wide margin, and it is the fix rather
+/// than a stopgap.
 struct CallbackGuard(*mut CallbackContext);
 
 impl CallbackGuard {
@@ -1233,53 +1598,66 @@ unsafe fn run_engine(
     callback: *mut CallbackContext,
     stopping: &Stopping,
 ) -> Result<(), String> {
-    let ptr = (api.init)();
-    if ptr == 0 {
+    let handle = (api.instance_create)();
+    if handle.is_null() {
         return Err(t!("call-native-init-failed"));
     }
-    let _guard = InstanceGuard { api, ptr };
+    let _guard = InstanceGuard { api, handle };
 
-    check_immediate((api.on_signaling)(ptr, signaling_callback, callback.cast()))?;
-    check_immediate((api.on_connection)(
-        ptr,
-        connection_callback,
-        callback.cast(),
-    ))?;
-    check_immediate((api.on_frames)(ptr, frame_callback, callback.cast()))?;
-    check_immediate((api.on_remote_source)(
-        ptr,
-        remote_source_callback,
-        callback.cast(),
-    ))?;
+    // Every callback before the call exists: the instance reads the pointers
+    // it was given without a lock, from its own threads, as soon as a call
+    // can produce events.
+    check(
+        api,
+        (api.on_signaling)(handle, signaling_callback, callback.cast()),
+    )?;
+    check(
+        api,
+        (api.on_connection)(handle, connection_callback, callback.cast()),
+    )?;
+    check(
+        api,
+        (api.on_frames)(handle, frame_callback, callback.cast()),
+    )?;
+    check(
+        api,
+        (api.on_remote_source)(handle, remote_source_callback, callback.cast()),
+    )?;
 
     // Between setup steps, an engine that is being dropped goes no further;
     // `InstanceGuard` destroys what was built, as when a step fails.
-    wait_async(|future| (api.create_p2p)(ptr, config.user_id, future))?;
+    check(api, (api.create_p2p)(handle, config.user_id))?;
     if stopping.raised() {
         return Ok(());
     }
-    set_sources(api, ptr, config.user_id, config, NTG_STREAM_CAPTURE)?;
+    set_sources(api, handle, config.user_id, config, NTG_STREAM_MODE_CAPTURE)?;
     if stopping.raised() {
         return Ok(());
     }
-    set_sources(api, ptr, config.user_id, config, NTG_STREAM_PLAYBACK)?;
+    set_sources(
+        api,
+        handle,
+        config.user_id,
+        config,
+        NTG_STREAM_MODE_PLAYBACK,
+    )?;
     if stopping.raised() {
         return Ok(());
     }
-    wait_async(|future| {
+    check(
+        api,
         (api.skip_exchange)(
-            ptr,
+            handle,
             config.user_id,
             config.encryption_key.as_ptr(),
-            config.encryption_key.len() as c_int,
+            config.encryption_key.len(),
             config.is_outgoing,
-            future,
-        )
-    })?;
+        ),
+    )?;
     if stopping.raised() {
         return Ok(());
     }
-    connect(api, ptr, config)?;
+    connect(api, handle, config)?;
 
     // Past this point the call is up, and nothing here ends it: a control that
     // fails is reported and the conversation continues. Only the setup above
@@ -1289,25 +1667,21 @@ unsafe fn run_engine(
         if stopping.raised() {
             break;
         }
+        let _busy = stopping.busy();
         match command {
-            Command::Signal(mut data) => {
+            Command::Signal(data) => {
                 // A late or malformed packet from the other side must not tear
                 // the call down. If the connection really is broken the
                 // connection callback says so, and that is the path that ends
                 // it — the same division tgcalls draws between its signaling
                 // pump and its connection state.
-                let result = wait_async(|future| {
-                    (api.send_signaling)(
-                        ptr,
-                        config.user_id,
-                        data.as_mut_ptr(),
-                        data.len() as c_int,
-                        future,
-                    )
-                });
+                let result = check(
+                    api,
+                    (api.send_signaling)(handle, config.user_id, data.as_ptr(), data.len()),
+                );
                 report_control(events, Control::Signaling, result);
             }
-            Command::Mute(muted) => apply_mute(api, ptr, config.user_id, muted, events),
+            Command::Mute(muted) => apply_mute(api, handle, config.user_id, muted, events),
             Command::Devices {
                 microphone,
                 speaker,
@@ -1324,6 +1698,7 @@ unsafe fn run_engine(
                     servers: config.servers.clone(),
                     encryption_key: config.encryption_key.clone(),
                     allow_p2p: config.allow_p2p,
+                    custom_parameters: config.custom_parameters.clone(),
                     microphone,
                     speaker,
                     camera,
@@ -1336,13 +1711,25 @@ unsafe fn run_engine(
                 // goes through the read-back: a capture description that did
                 // not apply would otherwise leave the camera transmitting
                 // under a button that says it is off.
-                let requested = set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_CAPTURE)
-                    .and_then(|()| {
-                        set_sources(api, ptr, config.user_id, &updated, NTG_STREAM_PLAYBACK)
-                    });
+                let requested = set_sources(
+                    api,
+                    handle,
+                    config.user_id,
+                    &updated,
+                    NTG_STREAM_MODE_CAPTURE,
+                )
+                .and_then(|()| {
+                    set_sources(
+                        api,
+                        handle,
+                        config.user_id,
+                        &updated,
+                        NTG_STREAM_MODE_PLAYBACK,
+                    )
+                });
                 apply_media_control(
                     api,
-                    ptr,
+                    handle,
                     config.user_id,
                     Control::Devices,
                     MediaRequest {
@@ -1356,7 +1743,9 @@ unsafe fn run_engine(
             Command::Stop => break,
         }
     }
-    let _ = wait_teardown(|future| (api.stop)(ptr, config.user_id, future));
+    if let Err(error) = check(api, (api.stop)(handle, config.user_id)) {
+        tracing::debug!(%error, "the call's media was already stopped");
+    }
     Ok(())
 }
 
@@ -1413,6 +1802,10 @@ fn executable_on_path(name: &str) -> bool {
 struct EngineMedia {
     muted: bool,
     camera_enabled: bool,
+    /// Whether a screen capture is feeding the call. It reads the capture
+    /// description, not the presentation connection, which is the half that
+    /// decides whether a screen can still be going out.
+    screen_shared: bool,
 }
 
 /// What a media control asked for. A field left `None` is one the request did
@@ -1461,14 +1854,14 @@ impl MediaRequest {
 /// the speaker) a refused return code is reported as well.
 unsafe fn apply_media_control(
     api: &Api,
-    ptr: usize,
+    handle: Handle,
     key: i64,
     control: Control,
     request: MediaRequest,
     requested: Result<(), String>,
     events: &EventSink,
 ) {
-    let observed = engine_media(api, ptr, key);
+    let observed = engine_media(api, handle, key);
     let confirmed = observed
         .as_ref()
         .is_some_and(|state| request.confirmed_by(state));
@@ -1529,17 +1922,19 @@ unsafe fn apply_media_control(
 ///
 /// `None` when the library does not export `ntg_get_state` or refuses the
 /// query — callers then fall back to the request they made, never past it.
-unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
+unsafe fn engine_media(api: &Api, handle: Handle, key: i64) -> Option<EngineMedia> {
     let get_state = api.get_state?;
-    let state = wait_async_output(ASYNC_TIMEOUT, NtgMediaState::default(), |state, future| {
-        get_state(ptr, key, state, future)
-    })
-    .ok()?;
+    let mut state = NtgMediaState::default();
+    if let Err(error) = check(api, get_state(handle, key, &mut state)) {
+        tracing::debug!(%error, "the media engine did not report its state");
+        return None;
+    }
     Some(EngineMedia {
         muted: state.muted,
         // An audio-only call reports its video stopped, so this reads false
         // there rather than claiming a camera that was never opened.
         camera_enabled: !state.video_stopped,
+        screen_shared: !state.presentation_stopped,
     })
 }
 
@@ -1547,14 +1942,19 @@ unsafe fn engine_media(api: &Api, ptr: usize, key: i64) -> Option<EngineMedia> {
 /// the microphone is doing afterwards — never what the request returned
 /// (invariant 65).
 ///
+/// The engine answers a microphone already in the asked-for state with
+/// `NTG_OK` and "nothing changed", which is success here: the read-back is
+/// what says where the microphone stands.
+///
 /// # Safety
-/// `ptr` must be a live engine pointer owned by the calling worker.
-unsafe fn apply_mute(api: &Api, ptr: usize, key: i64, muted: bool, events: &EventSink) {
+/// `handle` must be a live engine instance owned by the calling worker.
+unsafe fn apply_mute(api: &Api, handle: Handle, key: i64, muted: bool, events: &EventSink) {
     let function = if muted { api.mute } else { api.unmute };
-    let requested = wait_async(|future| function(ptr, key, future));
+    let mut changed = false;
+    let requested = check(api, function(handle, key, &mut changed));
     apply_media_control(
         api,
-        ptr,
+        handle,
         key,
         Control::Mute,
         MediaRequest {
@@ -1578,7 +1978,7 @@ type EventSink = mpsc::Sender<NativeEvent>;
 /// The device whose descriptor belongs in the media description's *first
 /// audio slot*, for this stream mode.
 ///
-/// The slots in `ntg_media_description_struct` do not name local hardware.
+/// The slots in `ntg_media_description` do not name local hardware.
 /// They name a stream, and which stream depends on the mode: capturing, the
 /// `microphone` slot is this machine's microphone; playing back, it is the
 /// **other party's** audio, and the descriptor in it says which local device
@@ -1594,7 +1994,7 @@ fn audio_device_for<'a>(
     microphone: Option<&'a MediaDevice>,
     speaker: Option<&'a MediaDevice>,
 ) -> Option<&'a MediaDevice> {
-    if mode == NTG_STREAM_PLAYBACK {
+    if mode == NTG_STREAM_MODE_PLAYBACK {
         speaker
     } else {
         microphone
@@ -1604,7 +2004,7 @@ fn audio_device_for<'a>(
 /// Which way this stream runs, for the log line that says which device it
 /// reached.
 fn stream_direction(mode: c_int) -> &'static str {
-    if mode == NTG_STREAM_PLAYBACK {
+    if mode == NTG_STREAM_MODE_PLAYBACK {
         "playback"
     } else {
         "capture"
@@ -1615,7 +2015,7 @@ fn stream_direction(mode: c_int) -> &'static str {
 /// `input`'s buffer, so that `CString` has to outlive it.
 fn device_audio(input: &CString) -> NtgAudioDescription {
     NtgAudioDescription {
-        media_source: NTG_DEVICE,
+        media_source: NTG_MEDIA_SOURCE_DEVICE,
         input: input.as_ptr().cast_mut(),
         sample_rate: CALL_SAMPLE_RATE,
         channel_count: CALL_CHANNELS,
@@ -1625,7 +2025,7 @@ fn device_audio(input: &CString) -> NtgAudioDescription {
 
 unsafe fn set_sources(
     api: &Api,
-    ptr: usize,
+    handle: Handle,
     user_id: UserId,
     config: &EngineConfig,
     mode: c_int,
@@ -1642,12 +2042,12 @@ unsafe fn set_sources(
 
     let mut audio = audio_input.as_ref().map(device_audio);
     let mut camera = if config.is_video {
-        if mode == NTG_STREAM_CAPTURE {
+        if mode == NTG_STREAM_MODE_CAPTURE {
             config
                 .camera_enabled
                 .then(|| {
                     camera_input.as_ref().map(|input| NtgVideoDescription {
-                        media_source: NTG_DEVICE,
+                        media_source: NTG_MEDIA_SOURCE_DEVICE,
                         input: input.as_ptr().cast_mut(),
                         width: 1280,
                         height: 720,
@@ -1658,7 +2058,7 @@ unsafe fn set_sources(
                 .flatten()
         } else {
             Some(NtgVideoDescription {
-                media_source: NTG_EXTERNAL,
+                media_source: NTG_MEDIA_SOURCE_EXTERNAL,
                 input: ptr::null_mut(),
                 width: 1280,
                 height: 720,
@@ -1696,16 +2096,20 @@ unsafe fn set_sources(
             .map_or(ptr::null_mut(), |value| value as *mut _),
         screen: ptr::null_mut(),
     };
-    wait_async(|future| (api.set_sources)(ptr, user_id, mode, description, future))
+    check(api, (api.set_sources)(handle, user_id, mode, description))
 }
 
-unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), String> {
+unsafe fn connect(api: &Api, handle: Handle, config: &EngineConfig) -> Result<(), String> {
+    /// What one server's description points into. A field the server does
+    /// not have stays `None` and reaches the engine as null, which is also
+    /// how the engine tells the two kinds of server apart: a peer tag at all,
+    /// even an empty one, makes a server a Telegram reflector.
     struct OwnedServer {
         ipv4: CString,
         ipv6: CString,
-        username: CString,
-        password: CString,
-        peer_tag: Vec<u8>,
+        username: Option<CString>,
+        password: Option<CString>,
+        peer_tag: Option<Vec<u8>>,
         turn: bool,
         stun: bool,
         tcp: bool,
@@ -1716,7 +2120,7 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
         .map(|server| {
             let (username, password, peer_tag, turn, stun, tcp) = match &server.kind {
                 CallServerType::TelegramReflector { peer_tag, is_tcp } => {
-                    ("", "", peer_tag.clone(), false, false, *is_tcp)
+                    (None, None, Some(peer_tag.clone()), false, false, *is_tcp)
                 }
                 CallServerType::Webrtc {
                     username,
@@ -1724,20 +2128,20 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
                     supports_turn,
                     supports_stun,
                 } => (
-                    username.as_str(),
-                    password.as_str(),
-                    Vec::new(),
+                    Some(c_string(username)?),
+                    Some(c_string(password)?),
+                    None,
                     *supports_turn,
                     *supports_stun,
                     false,
                 ),
-                CallServerType::Unsupported => ("", "", Vec::new(), false, false, false),
+                CallServerType::Unsupported => (None, None, None, false, false, false),
             };
             Ok(OwnedServer {
                 ipv4: c_string(&server.ip_address)?,
                 ipv6: c_string(&server.ipv6_address)?,
-                username: c_string(username)?,
-                password: c_string(password)?,
+                username,
+                password,
                 peer_tag,
                 turn,
                 stun,
@@ -1745,7 +2149,12 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
             })
         })
         .collect::<Result<_, String>>()?;
-    let mut servers: Vec<NtgRtcServer> = config
+    let optional_text = |value: &Option<CString>| {
+        value
+            .as_ref()
+            .map_or(ptr::null_mut(), |value| value.as_ptr().cast_mut())
+    };
+    let servers: Vec<NtgRtcServer> = config
         .servers
         .iter()
         .zip(&owned)
@@ -1753,14 +2162,17 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
             id: server.id as u64,
             ipv4: owned.ipv4.as_ptr().cast_mut(),
             ipv6: owned.ipv6.as_ptr().cast_mut(),
-            username: owned.username.as_ptr().cast_mut(),
-            password: owned.password.as_ptr().cast_mut(),
             port: server.port.clamp(0, u16::MAX as i32) as u16,
+            username: optional_text(&owned.username),
+            password: optional_text(&owned.password),
             turn: owned.turn,
             stun: owned.stun,
             tcp: owned.tcp,
-            peer_tag: owned.peer_tag.as_ptr().cast_mut(),
-            peer_tag_size: owned.peer_tag.len() as c_int,
+            peer_tag: owned
+                .peer_tag
+                .as_ref()
+                .map_or(ptr::null_mut(), |tag| tag.as_ptr().cast_mut()),
+            peer_tag_len: owned.peer_tag.as_ref().map_or(0, Vec::len),
         })
         .collect();
     let versions: Vec<CString> = config
@@ -1769,163 +2181,51 @@ unsafe fn connect(api: &Api, ptr: usize, config: &EngineConfig) -> Result<(), St
         .iter()
         .map(|version| c_string(version))
         .collect::<Result<_, _>>()?;
-    let mut version_ptrs: Vec<*mut c_char> = versions
-        .iter()
-        .map(|version| version.as_ptr().cast_mut())
-        .collect();
-    wait_async(|future| {
+    let version_ptrs: Vec<*const c_char> =
+        versions.iter().map(|version| version.as_ptr()).collect();
+    check(
+        api,
         (api.connect_p2p)(
-            ptr,
+            handle,
             config.user_id,
-            servers.as_mut_ptr(),
-            servers.len() as c_int,
-            version_ptrs.as_mut_ptr(),
-            version_ptrs.len() as c_int,
+            servers.as_ptr(),
+            servers.len(),
+            version_ptrs.as_ptr(),
+            version_ptrs.len(),
             config.allow_p2p,
-            future,
-        )
-    })
+            config
+                .custom_parameters
+                .as_ref()
+                .map_or(ptr::null(), |parameters| parameters.as_ptr()),
+        ),
+    )
 }
 
 fn c_string(value: &str) -> Result<CString, String> {
     CString::new(value).map_err(|_| t!("call-native-nul-byte"))
 }
 
-/// How long a native engine operation may take before it is reported as
-/// failed rather than waited on. See [`wait_async`].
-const ASYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long the final `ntg_stop` of an engine being dropped is waited on.
+/// An `ntg_result` as a `Result`, carrying the engine's own text on failure.
 ///
-/// That wait runs while `Engine::drop` / `GroupEngine::drop` hold the GTK
-/// main thread, after whatever step was already in flight has had its own
-/// [`ASYNC_TIMEOUT`]; a full second timeout there doubled the longest freeze
-/// a struggling engine could cause on closing a call. A healthy stop answers
-/// in milliseconds. Giving up early is safe for the same reason any timeout
-/// is (see [`wait_async_output`]), and it does not let the instance go before
-/// the stop does: `ntg_destroy` first stops NTgCalls' own async worker, which
-/// finishes the operation it is running before it returns (`~NTgCalls`,
-/// `DESTROY_ASYNC`, ntgcalls 2.2.5).
-const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-unsafe extern "C" fn async_callback(user_data: *mut c_void) {
-    crate::ffi::guard("async_callback", (), || {
-        let sender = Box::from_raw(user_data.cast::<mpsc::Sender<()>>());
-        let _ = sender.send(());
-    });
-}
-
-/// Runs one NTgCalls operation and waits for its promise.
+/// That text is `ntg_last_error`, a per-thread buffer the binding fills when
+/// it catches an exception. It is read here, on the thread that made the
+/// call and before any other NTgCalls call can replace it, and copied. It is
+/// never cleared, so after a success it describes some earlier failure, and
+/// `NTG_ERR_NULL_POINTER` is returned before it is set: in both cases it is
+/// not read.
 ///
-/// For an operation with nothing to hand back; see [`wait_async_output`].
-unsafe fn wait_async(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
-    wait_async_output(ASYNC_TIMEOUT, (), |_, future| invoke(future))
-}
-
-/// The engine's final stop, waited on for [`TEARDOWN_TIMEOUT`] only.
-unsafe fn wait_teardown(invoke: impl FnOnce(NtgAsync) -> c_int) -> Result<(), String> {
-    wait_async_output(TEARDOWN_TIMEOUT, (), |_, future| invoke(future))
-}
-
-/// Runs one NTgCalls operation that answers through an out-parameter, waits
-/// for its promise, and returns what the engine wrote there (`output` itself
-/// when it wrote nothing).
-///
-/// The wait is **bounded**, and everything the engine can still write to is
-/// heap-allocated because of it. This is reached from `Engine::drop` and
-/// `GroupEngine::drop`, which run on the GTK main thread: a promise NTgCalls
-/// never resolves used to park the worker forever and freeze the window,
-/// which is the one outcome this project's "announce failure, never hang"
-/// posture does not allow.
-///
-/// Giving up on a wait is not the same as the operation being over, and that
-/// is what shapes the allocation. NTgCalls holds `user_data`, `error_code`
-/// and `error_message` for as long as the operation is outstanding — and the
-/// out-parameter too: `ntg_create` and `ntg_init_presentation` capture their
-/// `char**` and `ntg_get_state` its state pointer in the completion, and write
-/// through them only when the promise fires (`bindings/ntgcalls.cpp`,
-/// ntgcalls 2.2.5). Were any of them a stack local, a late promise would
-/// write through it after this frame had gone — trading a frozen window for
-/// corrupted stack, which is worse. They are boxed instead, and a timeout
-/// leaks all four deliberately: small allocations, once, on a path that is
-/// already reporting the engine as broken.
-///
-/// The operations' *inputs* need none of this. Every binding copies what it
-/// is given — strings into `std::string`, signaling bytes, media
-/// descriptions, servers and versions — while it evaluates its arguments,
-/// before it returns, so they may be freed as soon as `invoke` has.
-unsafe fn wait_async_output<T>(
-    timeout: std::time::Duration,
-    output: T,
-    invoke: impl FnOnce(*mut T, NtgAsync) -> c_int,
-) -> Result<T, String> {
-    let (tx, rx) = mpsc::channel();
-    let user_data = Box::into_raw(Box::new(tx));
-    let error_code = Box::into_raw(Box::new(-4 as c_int));
-    let error_message = Box::into_raw(Box::new(ptr::null_mut::<c_char>()));
-    let output = Box::into_raw(Box::new(output));
-    // Reclaims everything but the sender. Only ever called once the engine
-    // can no longer write through any of it.
-    let reclaim = |code: *mut c_int, message: *mut *mut c_char, output: *mut T| {
-        let code = *Box::from_raw(code);
-        let message = *Box::from_raw(message);
-        let output = *Box::from_raw(output);
-        (code, message, output)
-    };
-
-    let immediate = invoke(
-        output,
-        NtgAsync {
-            user_data: user_data.cast(),
-            error_code,
-            error_message,
-            promise: async_callback,
-        },
-    );
-    if immediate != 0 {
-        // A non-zero return means the operation never started, so nothing
-        // will be written and nothing will call the promise.
-        drop(Box::from_raw(user_data));
-        reclaim(error_code, error_message, output);
-        return Err(engine_error(immediate, ""));
+/// # Safety
+/// `code` must be the answer of the NTgCalls call made last on this thread.
+unsafe fn check(api: &Api, code: c_int) -> Result<(), String> {
+    if code == NTG_OK {
+        return Ok(());
     }
-    match rx.recv_timeout(timeout) {
-        Ok(()) => {}
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // The operation is still outstanding: the sender inside NTgCalls
-            // owns `user_data`, and the engine may still write the error
-            // out-parameters and `output`. Everything stays allocated.
-            return Err(t!("call-native-timeout"));
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(t!("call-native-ended-unexpectedly"));
-        }
-    }
-    // The promise fired, so the engine is done with all of it.
-    let (error_code, error_message, output) = reclaim(error_code, error_message, output);
-    let message = if error_message.is_null() {
+    let message = if code == NTG_ERR_NULL_POINTER {
         String::new()
     } else {
-        let message = CStr::from_ptr(error_message).to_string_lossy().into_owned();
-        // Unlike NTgCalls' normal output arrays (C++ new[]), its exception
-        // bridge creates errorMessage with strdup, so free is the matching
-        // allocator here.
-        libc::free(error_message.cast());
-        message
+        api.last_error()
     };
-    if error_code == 0 {
-        Ok(output)
-    } else {
-        Err(engine_error(error_code, &message))
-    }
-}
-
-fn check_immediate(code: c_int) -> Result<(), String> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(engine_error(code, ""))
-    }
+    Err(engine_error(code, &message))
 }
 
 /// NTgCalls' refusal as a sentence: its code, and its own message when it
@@ -1942,47 +2242,94 @@ fn engine_error(code: impl std::fmt::Display, message: &str) -> String {
     }
 }
 
+/// What an `ntg_connection_state` means here. Failing and timing out are two
+/// ways of giving up, and both end what they belong to.
+fn connection_state(state: c_int) -> Option<ConnectionState> {
+    match state {
+        NTG_CONNECTION_STATE_CONNECTING => Some(ConnectionState::Connecting),
+        NTG_CONNECTION_STATE_CONNECTED => Some(ConnectionState::Connected),
+        NTG_CONNECTION_STATE_FAILED | NTG_CONNECTION_STATE_TIMEOUT => Some(ConnectionState::Failed),
+        NTG_CONNECTION_STATE_CLOSED => Some(ConnectionState::Closed),
+        _ => None,
+    }
+}
+
+/// `ntg_video_rotation` in degrees, which is what the renderer turns a frame
+/// by. The engine sends quarter turns as an index; anything else is drawn as
+/// it came.
+fn frame_rotation_degrees(rotation: c_int) -> u16 {
+    match rotation {
+        NTG_VIDEO_ROTATION_90 => 90,
+        NTG_VIDEO_ROTATION_180 => 180,
+        NTG_VIDEO_ROTATION_270 => 270,
+        _ => 0,
+    }
+}
+
+/// Whether a version string the library reports is one this binding can
+/// call into. See [`SUPPORTED_MAJOR_VERSION`].
+fn supported_version(version: &str) -> bool {
+    version.trim().split('.').next() == Some(SUPPORTED_MAJOR_VERSION)
+}
+
 unsafe extern "C" fn signaling_callback(
-    _ptr: usize,
+    _handle: Handle,
     _user_id: i64,
-    data: *mut u8,
-    size: c_int,
+    data: *const u8,
+    size: usize,
     user_data: *mut c_void,
 ) {
     crate::ffi::guard("signaling_callback", (), || {
-        if data.is_null() || size <= 0 || user_data.is_null() {
+        if data.is_null() || size == 0 || user_data.is_null() {
             return;
         }
         let context = &*user_data.cast::<CallbackContext>();
-        let data = std::slice::from_raw_parts(data, size as usize).to_vec();
+        let data = std::slice::from_raw_parts(data, size).to_vec();
         let _ = context.events.send(NativeEvent::Signaling(data));
     });
 }
 
 unsafe extern "C" fn connection_callback(
-    _ptr: usize,
-    _user_id: i64,
-    info: NtgNetworkInfo,
+    _handle: Handle,
+    _chat_id: i64,
+    info: NtgConnectionInfo,
     user_data: *mut c_void,
 ) {
     crate::ffi::guard("connection_callback", (), || {
         if user_data.is_null() {
             return;
         }
-        let state = match info.state {
-            NTG_STATE_CONNECTING => ConnectionState::Connecting,
-            NTG_STATE_CONNECTED => ConnectionState::Connected,
-            NTG_STATE_TIMEOUT | NTG_STATE_FAILED => ConnectionState::Failed,
-            NTG_STATE_CLOSED => ConnectionState::Closed,
-            _ => return,
+        let Some(state) = connection_state(info.state) else {
+            return;
         };
         let context = &*user_data.cast::<CallbackContext>();
-        let _ = context.events.send(NativeEvent::Connection(state));
+        match info.kind {
+            NTG_CONNECTION_KIND_NORMAL => {
+                let _ = context.events.send(NativeEvent::Connection(state));
+            }
+            // A screen share's own connection says nothing about the call's.
+            // Closing it is what stopping a share does, and reading that as
+            // the call closing would end the video chat for someone who only
+            // stopped sharing. Only a connection that gave up ends the share.
+            NTG_CONNECTION_KIND_PRESENTATION if state == ConnectionState::Failed => {
+                if let Some(presentation) = &context.presentation {
+                    let _ = presentation
+                        .send(GroupCommand::PresentationEnded(ShareEnd::ConnectionLost));
+                }
+            }
+            // Only now is the screen on the network.
+            NTG_CONNECTION_KIND_PRESENTATION if state == ConnectionState::Connected => {
+                if let Some(presentation) = &context.presentation {
+                    let _ = presentation.send(GroupCommand::PresentationConnected);
+                }
+            }
+            _ => {}
+        }
     });
 }
 
 unsafe extern "C" fn remote_source_callback(
-    _ptr: usize,
+    _handle: Handle,
     _user_id: i64,
     source: NtgRemoteSource,
     user_data: *mut c_void,
@@ -1992,17 +2339,17 @@ unsafe extern "C" fn remote_source_callback(
             return;
         }
         let stream = match source.device {
-            NTG_STREAM_MICROPHONE => RemoteStream::Microphone,
-            NTG_STREAM_CAMERA => RemoteStream::Camera,
-            NTG_STREAM_SCREEN => RemoteStream::Screen,
+            NTG_STREAM_DEVICE_MICROPHONE => RemoteStream::Microphone,
+            NTG_STREAM_DEVICE_CAMERA => RemoteStream::Camera,
+            NTG_STREAM_DEVICE_SCREEN => RemoteStream::Screen,
             // The speaker slot names a local rendering device, never a stream
             // the peer sends, so nothing about it can be reported as their
             // doing.
             _ => return,
         };
         let state = match source.state {
-            NTG_STATUS_ACTIVE => RemoteStreamState::Active,
-            NTG_STATUS_PAUSED => RemoteStreamState::Paused,
+            NTG_STREAM_STATUS_ACTIVE => RemoteStreamState::Active,
+            NTG_STREAM_STATUS_PAUSED => RemoteStreamState::Paused,
             _ => RemoteStreamState::Inactive,
         };
         let context = &*user_data.cast::<CallbackContext>();
@@ -2016,31 +2363,35 @@ unsafe extern "C" fn remote_source_callback(
 }
 
 unsafe extern "C" fn frame_callback(
-    _ptr: usize,
+    _handle: Handle,
     _user_id: i64,
     mode: c_int,
     device: c_int,
-    frames: *mut NtgFrame,
-    size: u64,
+    frames: *const NtgFrame,
+    size: usize,
     user_data: *mut c_void,
 ) {
     crate::ffi::guard("frame_callback", (), || {
-        if device != NTG_STREAM_CAMERA || frames.is_null() || size == 0 || user_data.is_null() {
+        if device != NTG_STREAM_DEVICE_CAMERA
+            || frames.is_null()
+            || size == 0
+            || user_data.is_null()
+        {
             return;
         }
         let context = &*user_data.cast::<CallbackContext>();
-        let frames = std::slice::from_raw_parts(frames, size as usize);
+        let frames = std::slice::from_raw_parts(frames, size);
         let Some(frame) = frames
             .iter()
-            .find(|frame| !frame.data.is_null() && frame.size_data > 0)
+            .find(|frame| !frame.data.is_null() && frame.data_len > 0)
         else {
             return;
         };
         let copied = VideoFrame {
             width: frame.frame_data.width,
             height: frame.frame_data.height,
-            rotation: frame.frame_data.rotation,
-            data: std::slice::from_raw_parts(frame.data, frame.size_data as usize).to_vec(),
+            rotation: frame_rotation_degrees(frame.frame_data.rotation),
+            data: std::slice::from_raw_parts(frame.data, frame.data_len).to_vec(),
         };
         // Poisoning is adopted: the slots hold only the latest frame, which
         // the next frame replaces whole, so there is no invariant a panic
@@ -2049,7 +2400,7 @@ unsafe extern "C" fn frame_callback(
             .frames
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if mode == NTG_STREAM_CAPTURE {
+        if mode == NTG_STREAM_MODE_CAPTURE {
             latest.local = Some(copied);
         } else {
             latest.remote = Some(copied);
@@ -2057,31 +2408,56 @@ unsafe extern "C" fn frame_callback(
     });
 }
 
+/// A source ran out: a shell command exited, a file ended. The screen's
+/// capture command is the only such source this client starts, so its end is
+/// a share that has stopped sending, and the worker takes it down.
+unsafe extern "C" fn stream_end_callback(
+    _handle: Handle,
+    _chat_id: i64,
+    stream_type: c_int,
+    device: c_int,
+    user_data: *mut c_void,
+) {
+    crate::ffi::guard("stream_end_callback", (), || {
+        if user_data.is_null() {
+            return;
+        }
+        let context = &*user_data.cast::<CallbackContext>();
+        match (&context.presentation, device) {
+            (Some(presentation), NTG_STREAM_DEVICE_SCREEN) => {
+                let _ = presentation.send(GroupCommand::PresentationEnded(ShareEnd::CaptureEnded));
+            }
+            _ => tracing::warn!(stream_type, device, "a call media source ended"),
+        }
+    });
+}
+
 struct InstanceGuard<'a> {
     api: &'a Api,
-    ptr: usize,
+    handle: Handle,
 }
 
 impl Drop for InstanceGuard<'_> {
     fn drop(&mut self) {
         unsafe {
-            (self.api.destroy)(self.ptr);
+            (self.api.instance_destroy)(self.handle);
         }
     }
 }
 
+/// `ntg_instance`, which only the library sees inside.
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct NtgAsync {
-    user_data: *mut c_void,
-    error_code: *mut c_int,
-    error_message: *mut *mut c_char,
-    promise: unsafe extern "C" fn(*mut c_void),
+struct NtgInstance {
+    _private: [u8; 0],
 }
 
-/// `ntg_media_state_struct` — what the engine believes its own streams are
-/// doing. Only `muted` is read here; the video fields are declared because the
-/// library writes the whole struct.
+/// An engine instance. Created on, used on and destroyed on its worker; the
+/// callbacks are handed it too, and ignore it.
+type Handle = *mut NtgInstance;
+
+/// `ntg_media_state` — what the engine believes its own streams are doing.
+/// The library writes the whole struct through a pointer this side owns, so
+/// every field is declared, read or not.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NtgMediaState {
@@ -2089,27 +2465,33 @@ struct NtgMediaState {
     video_paused: bool,
     video_stopped: bool,
     presentation_paused: bool,
+    /// No screen capture in the call's capture description.
+    presentation_stopped: bool,
 }
 
+/// `ntg_audio_description`.
 #[repr(C)]
 struct NtgAudioDescription {
     media_source: c_int,
-    input: *mut c_char,
     sample_rate: u32,
     channel_count: u8,
+    input: *mut c_char,
     keep_open: bool,
 }
 
+/// `ntg_video_description`.
 #[repr(C)]
 struct NtgVideoDescription {
     media_source: c_int,
-    input: *mut c_char,
     width: i16,
     height: i16,
     fps: u8,
+    input: *mut c_char,
     keep_open: bool,
 }
 
+/// `ntg_media_description`, passed by value. Its slots name streams, not
+/// hardware; see [`audio_device_for`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NtgMediaDescription {
@@ -2119,21 +2501,24 @@ struct NtgMediaDescription {
     screen: *mut NtgVideoDescription,
 }
 
+/// `ntg_rtc_server`. `username`, `password` and `peer_tag` are optional, and
+/// null when absent.
 #[repr(C)]
 struct NtgRtcServer {
     id: u64,
     ipv4: *mut c_char,
     ipv6: *mut c_char,
+    port: u16,
     username: *mut c_char,
     password: *mut c_char,
-    port: u16,
     turn: bool,
     stun: bool,
     tcp: bool,
     peer_tag: *mut u8,
-    peer_tag_size: c_int,
+    peer_tag_len: usize,
 }
 
+/// `ntg_protocol`. Filled by the library, released with `ntg_protocol_free`.
 #[repr(C)]
 struct NtgProtocol {
     min_layer: i32,
@@ -2141,45 +2526,51 @@ struct NtgProtocol {
     udp_p2p: bool,
     udp_reflector: bool,
     library_versions: *mut *mut c_char,
-    library_versions_size: c_int,
+    library_versions_len: usize,
 }
 
+/// `ntg_device_info`.
 #[repr(C)]
 struct NtgDeviceInfo {
     name: *mut c_char,
     metadata: *mut c_char,
 }
 
+/// `ntg_media_devices`. Filled by the library, released with
+/// `ntg_media_devices_free`.
 #[repr(C)]
 struct NtgMediaDevices {
     microphone: *mut NtgDeviceInfo,
-    size_microphone: c_int,
+    microphone_len: usize,
     speaker: *mut NtgDeviceInfo,
-    size_speaker: c_int,
+    speaker_len: usize,
     camera: *mut NtgDeviceInfo,
-    size_camera: c_int,
+    camera_len: usize,
     screen: *mut NtgDeviceInfo,
-    size_screen: c_int,
+    screen_len: usize,
 }
 
+/// `ntg_connection_info`, passed by value. The state comes first: NTgCalls 2
+/// had the two the other way round.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NtgNetworkInfo {
-    kind: c_int,
+struct NtgConnectionInfo {
     state: c_int,
+    kind: c_int,
 }
 
+/// `ntg_frame_data`. `rotation` is an `ntg_video_rotation` index.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NtgFrameData {
     absolute_capture_timestamp_ms: i64,
+    rotation: c_int,
     width: u16,
     height: u16,
-    rotation: u16,
 }
 
-/// `ntg_remote_source_struct`. `ssrc` is zero in a one-to-one call, where
-/// the change describes the single peer.
+/// `ntg_remote_source`. `ssrc` is zero in a one-to-one call, where the change
+/// describes the single peer.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NtgRemoteSource {
@@ -2188,59 +2579,62 @@ struct NtgRemoteSource {
     device: c_int,
 }
 
+/// `ntg_frame`. Valid only while the callback that receives it runs; the
+/// library frees it afterwards.
 #[repr(C)]
 struct NtgFrame {
     ssrc: i64,
     data: *mut u8,
-    size_data: c_int,
+    data_len: usize,
     frame_data: NtgFrameData,
 }
 
-type FnInit = unsafe extern "C" fn() -> usize;
-type FnDestroy = unsafe extern "C" fn(usize) -> c_int;
-type FnSimple = unsafe extern "C" fn(usize, i64, NtgAsync) -> c_int;
-type FnCreateP2p = FnSimple;
-type FnSkipExchange = unsafe extern "C" fn(usize, i64, *const u8, c_int, bool, NtgAsync) -> c_int;
+type FnInstanceCreate = unsafe extern "C" fn() -> Handle;
+type FnInstanceDestroy = unsafe extern "C" fn(Handle);
+/// `ntg_create_p2p_call`, `ntg_stop` and `ntg_stop_presentation`.
+type FnChat = unsafe extern "C" fn(Handle, i64) -> c_int;
+type FnSkipExchange = unsafe extern "C" fn(Handle, i64, *const u8, usize, bool) -> c_int;
 type FnConnectP2p = unsafe extern "C" fn(
-    usize,
+    Handle,
     i64,
-    *mut NtgRtcServer,
-    c_int,
-    *mut *mut c_char,
-    c_int,
+    *const NtgRtcServer,
+    usize,
+    *const *const c_char,
+    usize,
     bool,
-    NtgAsync,
+    *const c_char,
 ) -> c_int;
-type FnSignaling = unsafe extern "C" fn(usize, i64, *mut u8, c_int, NtgAsync) -> c_int;
-type FnCreateGroup = unsafe extern "C" fn(usize, i64, *mut *mut c_char, NtgAsync) -> c_int;
-type FnConnectGroup = unsafe extern "C" fn(usize, i64, *mut c_char, bool, NtgAsync) -> c_int;
-type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
-type FnSetSources = unsafe extern "C" fn(usize, i64, c_int, NtgMediaDescription, NtgAsync) -> c_int;
+type FnSendSignaling = unsafe extern "C" fn(Handle, i64, *const u8, usize) -> c_int;
+/// `ntg_create_call` and `ntg_init_presentation`. The string they write is
+/// the library's, released with `ntg_string_free`.
+type FnStringOut = unsafe extern "C" fn(Handle, i64, *mut *mut c_char) -> c_int;
+type FnConnectGroup = unsafe extern "C" fn(Handle, i64, *const c_char, bool) -> c_int;
+type FnSetSources = unsafe extern "C" fn(Handle, i64, c_int, NtgMediaDescription) -> c_int;
+/// `ntg_mute` and `ntg_unmute`; the flag says whether anything changed.
+type FnMuteToggle = unsafe extern "C" fn(Handle, i64, *mut bool) -> c_int;
+type FnGetState = unsafe extern "C" fn(Handle, i64, *mut NtgMediaState) -> c_int;
 type FnDevices = unsafe extern "C" fn(*mut NtgMediaDevices) -> c_int;
-type FnGetState = unsafe extern "C" fn(usize, i64, *mut NtgMediaState, NtgAsync) -> c_int;
-type FnInitPresentation = unsafe extern "C" fn(usize, i64, *mut *mut c_char, NtgAsync) -> c_int;
-type FnVersion = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
-type FnOnSignaling = unsafe extern "C" fn(
-    usize,
-    unsafe extern "C" fn(usize, i64, *mut u8, c_int, *mut c_void),
-    *mut c_void,
-) -> c_int;
-type FnOnConnection = unsafe extern "C" fn(
-    usize,
-    unsafe extern "C" fn(usize, i64, NtgNetworkInfo, *mut c_void),
-    *mut c_void,
-) -> c_int;
-type FnOnFrames = unsafe extern "C" fn(
-    usize,
-    unsafe extern "C" fn(usize, i64, c_int, c_int, *mut NtgFrame, u64, *mut c_void),
-    *mut c_void,
-) -> c_int;
-type FnOnRemoteSource = unsafe extern "C" fn(
-    usize,
-    unsafe extern "C" fn(usize, i64, NtgRemoteSource, *mut c_void),
-    *mut c_void,
-) -> c_int;
-type FnDeleteArray = unsafe extern "C" fn(*mut c_void);
+type FnDevicesFree = unsafe extern "C" fn(*mut NtgMediaDevices);
+type FnProtocol = unsafe extern "C" fn(*mut NtgProtocol) -> c_int;
+type FnProtocolFree = unsafe extern "C" fn(*mut NtgProtocol);
+type FnStringFree = unsafe extern "C" fn(*mut c_char);
+/// `ntg_get_version` and `ntg_last_error`: text the library keeps, static or
+/// per thread, which is copied and never freed.
+type FnStaticString = unsafe extern "C" fn() -> *const c_char;
+/// NTgCalls 2's `ntg_init`. Looked up only to name a library that is too old;
+/// never called.
+type FnLegacyInit = unsafe extern "C" fn() -> usize;
+type CbSignaling = unsafe extern "C" fn(Handle, i64, *const u8, usize, *mut c_void);
+type CbConnection = unsafe extern "C" fn(Handle, i64, NtgConnectionInfo, *mut c_void);
+type CbFrames =
+    unsafe extern "C" fn(Handle, i64, c_int, c_int, *const NtgFrame, usize, *mut c_void);
+type CbRemoteSource = unsafe extern "C" fn(Handle, i64, NtgRemoteSource, *mut c_void);
+type CbStreamEnd = unsafe extern "C" fn(Handle, i64, c_int, c_int, *mut c_void);
+type FnOnSignaling = unsafe extern "C" fn(Handle, CbSignaling, *mut c_void) -> c_int;
+type FnOnConnection = unsafe extern "C" fn(Handle, CbConnection, *mut c_void) -> c_int;
+type FnOnFrames = unsafe extern "C" fn(Handle, CbFrames, *mut c_void) -> c_int;
+type FnOnRemoteSource = unsafe extern "C" fn(Handle, CbRemoteSource, *mut c_void) -> c_int;
+type FnOnStreamEnd = unsafe extern "C" fn(Handle, CbStreamEnd, *mut c_void) -> c_int;
 
 /// The resolved NTgCalls entry points. Function pointers only: the `dlopen`
 /// handle is deliberately not kept, because the binding lives as long as the
@@ -2248,36 +2642,41 @@ type FnDeleteArray = unsafe extern "C" fn(*mut c_void);
 /// worker threads may still be winding down is the race this project avoids
 /// everywhere else.
 struct Api {
-    /// C++ `operator delete[](void*)` from the same DSO which allocated all
-    /// array outputs. NTgCalls 2.2.5 exposes no C deallocator of its own.
-    delete_array: FnDeleteArray,
-    init: FnInit,
-    destroy: FnDestroy,
-    create_p2p: FnCreateP2p,
+    instance_create: FnInstanceCreate,
+    instance_destroy: FnInstanceDestroy,
+    last_error: FnStaticString,
+    /// Every string the library hands over is `malloc`ed, and this is the
+    /// one function that may free it.
+    string_free: FnStringFree,
+    create_p2p: FnChat,
     skip_exchange: FnSkipExchange,
     connect_p2p: FnConnectP2p,
-    create_group: FnCreateGroup,
+    create_group: FnStringOut,
     connect_group: FnConnectGroup,
-    send_signaling: FnSignaling,
+    send_signaling: FnSendSignaling,
     get_protocol: FnProtocol,
+    protocol_free: FnProtocolFree,
     set_sources: FnSetSources,
-    mute: FnSimple,
-    unmute: FnSimple,
-    stop: FnSimple,
+    mute: FnMuteToggle,
+    unmute: FnMuteToggle,
+    stop: FnChat,
     get_devices: FnDevices,
+    devices_free: FnDevicesFree,
     on_signaling: FnOnSignaling,
     on_connection: FnOnConnection,
     on_frames: FnOnFrames,
     on_remote_source: FnOnRemoteSource,
-    /// Optional, so a library that predates them still loads and only loses
-    /// the feature: a call that works without a version string is worth more
-    /// than a refusal to start one.
+    /// Optional, so a library that lacks them still loads and only loses the
+    /// feature: a call that works without a version string, a state
+    /// read-back or word of a capture that ended is worth more than a refusal
+    /// to start one.
+    on_stream_end: Option<FnOnStreamEnd>,
     get_state: Option<FnGetState>,
-    get_version: Option<FnVersion>,
-    /// Screen sharing. Optional for the same reason as the two above: a
+    get_version: Option<FnStaticString>,
+    /// Screen sharing. Optional for the same reason as the three above: a
     /// library without it still runs a call, only without a presentation.
-    init_presentation: Option<FnInitPresentation>,
-    stop_presentation: Option<FnSimple>,
+    init_presentation: Option<FnStringOut>,
+    stop_presentation: Option<FnChat>,
 }
 
 impl Api {
@@ -2306,32 +2705,57 @@ impl Api {
                     continue;
                 }
                 let loaded: Result<Self, String> = (|| {
+                    // NTgCalls 2 exports most of the same names with other
+                    // signatures, so a library without the 3.x instance API
+                    // is named for what it is rather than half-resolved.
+                    let instance_create = match symbol(handle, b"ntg_instance_create\0") {
+                        Ok(instance_create) => instance_create,
+                        Err(error) => {
+                            let legacy: Option<FnLegacyInit> =
+                                optional_symbol(handle, b"ntg_init\0");
+                            return Err(if legacy.is_some() {
+                                t!("call-native-library-version-2")
+                            } else {
+                                error
+                            });
+                        }
+                    };
+                    let get_version: Option<FnStaticString> =
+                        optional_symbol(handle, b"ntg_get_version\0");
+                    if let Some(version) = get_version.and_then(|get| copy_c_string(get())) {
+                        if !supported_version(&version) {
+                            return Err(t!("call-native-library-version", version = version));
+                        }
+                    }
                     Ok(Self {
-                        // The pinned Linux build exports the Itanium C++ ABI
-                        // symbol. Resolving it from this handle is essential:
-                        // libc::free is not an ownership-compatible stand-in
-                        // for memory returned by C++ new[].
-                        delete_array: symbol(handle, b"_ZdaPv\0")?,
-                        init: symbol(handle, b"ntg_init\0")?,
-                        destroy: symbol(handle, b"ntg_destroy\0")?,
-                        create_p2p: symbol(handle, b"ntg_create_p2p\0")?,
+                        instance_create,
+                        instance_destroy: symbol(handle, b"ntg_instance_destroy\0")?,
+                        last_error: symbol(handle, b"ntg_last_error\0")?,
+                        string_free: symbol(handle, b"ntg_string_free\0")?,
+                        create_p2p: symbol(handle, b"ntg_create_p2p_call\0")?,
                         skip_exchange: symbol(handle, b"ntg_skip_exchange\0")?,
                         connect_p2p: symbol(handle, b"ntg_connect_p2p\0")?,
-                        create_group: symbol(handle, b"ntg_create\0")?,
+                        create_group: symbol(handle, b"ntg_create_call\0")?,
                         connect_group: symbol(handle, b"ntg_connect\0")?,
                         send_signaling: symbol(handle, b"ntg_send_signaling_data\0")?,
                         get_protocol: symbol(handle, b"ntg_get_protocol\0")?,
+                        protocol_free: symbol(handle, b"ntg_protocol_free\0")?,
                         set_sources: symbol(handle, b"ntg_set_stream_sources\0")?,
                         mute: symbol(handle, b"ntg_mute\0")?,
                         unmute: symbol(handle, b"ntg_unmute\0")?,
                         stop: symbol(handle, b"ntg_stop\0")?,
                         get_devices: symbol(handle, b"ntg_get_media_devices\0")?,
-                        on_signaling: symbol(handle, b"ntg_on_signaling_data\0")?,
-                        on_connection: symbol(handle, b"ntg_on_connection_change\0")?,
-                        on_frames: symbol(handle, b"ntg_on_frames\0")?,
-                        on_remote_source: symbol(handle, b"ntg_on_remote_source_change\0")?,
+                        devices_free: symbol(handle, b"ntg_media_devices_free\0")?,
+                        on_signaling: symbol(handle, b"ntg_on_signaling_data_callback\0")?,
+                        on_connection: symbol(handle, b"ntg_on_connection_change_callback\0")?,
+                        on_frames: symbol(handle, b"ntg_on_frames_callback\0")?,
+                        on_remote_source: symbol(
+                            handle,
+                            b"ntg_on_remote_source_change_callback\0",
+                        )?,
+                        on_stream_end: optional_symbol(handle, b"ntg_on_stream_end_callback\0"),
                         get_state: optional_symbol(handle, b"ntg_get_state\0"),
-                        get_version: optional_symbol(handle, b"ntg_get_version\0"),
+                        get_version,
                         init_presentation: optional_symbol(handle, b"ntg_init_presentation\0"),
                         stop_presentation: optional_symbol(handle, b"ntg_stop_presentation\0"),
                     })
@@ -2362,17 +2786,16 @@ impl Api {
     /// `None` when the library does not export it. Settings reports this so a
     /// call problem can be told apart from the wrong library being picked up
     /// off the system path — until now the only thing that surface could say
-    /// was to run the setup script again.
+    /// was to run the setup script again. The string is the library's own
+    /// constant, copied and never freed.
     fn version(&self) -> Option<String> {
         let get_version = self.get_version?;
-        let mut buffer: *mut c_char = ptr::null_mut();
-        unsafe {
-            if get_version(&mut buffer) != 0 {
-                return None;
-            }
-            self.take_string(buffer)
-                .filter(|version| !version.is_empty())
-        }
+        unsafe { copy_c_string(get_version()) }.filter(|version| !version.is_empty())
+    }
+
+    /// The engine's text for the last failure on this thread. See [`check`].
+    fn last_error(&self) -> String {
+        unsafe { copy_c_string((self.last_error)()) }.unwrap_or_default()
     }
 
     fn protocol(&self) -> Result<CallProtocol, String> {
@@ -2382,93 +2805,63 @@ impl Api {
             udp_p2p: false,
             udp_reflector: false,
             library_versions: ptr::null_mut(),
-            library_versions_size: 0,
+            library_versions_len: 0,
         };
-        check_immediate(unsafe { (self.get_protocol)(&mut protocol) })?;
-        let versions = unsafe {
-            copy_string_array(
-                self,
-                protocol.library_versions,
-                protocol.library_versions_size,
-            )
-        };
-        Ok(CallProtocol {
-            udp_p2p: protocol.udp_p2p,
-            udp_reflector: protocol.udp_reflector,
-            min_layer: protocol.min_layer,
-            max_layer: protocol.max_layer,
-            library_versions: versions,
-        })
+        unsafe {
+            check(self, (self.get_protocol)(&mut protocol))?;
+            let versions = copy_strings(protocol.library_versions, protocol.library_versions_len);
+            // Frees the strings and their array; the struct itself is ours.
+            (self.protocol_free)(&mut protocol);
+            Ok(CallProtocol {
+                udp_p2p: protocol.udp_p2p,
+                udp_reflector: protocol.udp_reflector,
+                min_layer: protocol.min_layer,
+                max_layer: protocol.max_layer,
+                library_versions: versions,
+            })
+        }
     }
 
     fn devices(&self) -> Result<DeviceInventory, String> {
         let mut devices = NtgMediaDevices {
             microphone: ptr::null_mut(),
-            size_microphone: 0,
+            microphone_len: 0,
             speaker: ptr::null_mut(),
-            size_speaker: 0,
+            speaker_len: 0,
             camera: ptr::null_mut(),
-            size_camera: 0,
+            camera_len: 0,
             screen: ptr::null_mut(),
-            size_screen: 0,
+            screen_len: 0,
         };
-        check_immediate(unsafe { (self.get_devices)(&mut devices) })?;
         unsafe {
-            let microphones = copy_devices(
-                self,
-                devices.microphone,
-                devices.size_microphone,
-                DeviceKind::Microphone,
-            );
-            let speakers = copy_devices(
-                self,
-                devices.speaker,
-                devices.size_speaker,
-                DeviceKind::Speaker,
-            );
-            let cameras = copy_devices(
-                self,
-                devices.camera,
-                devices.size_camera,
-                DeviceKind::Camera,
-            );
-            // Screen devices are not exposed by Lingram yet, but NTgCalls
-            // allocates their array and nested strings on every enumeration.
-            // Copying is unnecessary; releasing them is not.
-            drop(copy_devices(
-                self,
-                devices.screen,
-                devices.size_screen,
-                DeviceKind::Camera,
-            ));
-            Ok(DeviceInventory {
-                microphones,
-                speakers,
-                cameras,
-            })
-        }
-    }
-
-    unsafe fn delete_array<T>(&self, value: *mut T) {
-        if !value.is_null() {
-            (self.delete_array)(value.cast());
+            check(self, (self.get_devices)(&mut devices))?;
+            let inventory = DeviceInventory {
+                microphones: copy_devices(
+                    devices.microphone,
+                    devices.microphone_len,
+                    DeviceKind::Microphone,
+                ),
+                speakers: copy_devices(devices.speaker, devices.speaker_len, DeviceKind::Speaker),
+                cameras: copy_devices(devices.camera, devices.camera_len, DeviceKind::Camera),
+            };
+            // One call frees every list, the screens Lingram does not read
+            // among them, and every string inside; the struct itself is ours.
+            (self.devices_free)(&mut devices);
+            Ok(inventory)
         }
     }
 
     /// Copies a string the library allocated and frees it with the library's
-    /// own deleter, which is the only one that may free it. `None` for a null
-    /// pointer, which every one of these calls can return.
+    /// own `ntg_string_free`, the only function that may. `None` for a null
+    /// pointer.
     ///
     /// # Safety
     /// `value` must be null or a live NUL-terminated string this library
     /// allocated and has not freed; it is freed here, so no caller may use it
     /// afterwards.
     unsafe fn take_string(&self, value: *mut c_char) -> Option<String> {
-        if value.is_null() {
-            return None;
-        }
-        let copied = CStr::from_ptr(value).to_string_lossy().into_owned();
-        self.delete_array(value);
+        let copied = copy_c_string(value)?;
+        (self.string_free)(value);
         Some(copied)
     }
 }
@@ -2551,46 +2944,52 @@ unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String>
     crate::ffi::symbol(handle, name, &no_dl_detail())
 }
 
-unsafe fn copy_string_array(api: &Api, values: *mut *mut c_char, size: c_int) -> Vec<String> {
-    if values.is_null() {
-        return Vec::new();
-    }
-    let mut copied = Vec::with_capacity(size.max(0) as usize);
-    if size > 0 {
-        for value in std::slice::from_raw_parts(values, size as usize) {
-            if let Some(copied_value) = api.take_string(*value) {
-                copied.push(copied_value);
-            }
-        }
-    }
-    api.delete_array(values);
-    copied
+/// A copy of a C string the library still owns, or `None` for null.
+///
+/// # Safety
+/// `value` must be null or a live NUL-terminated string.
+unsafe fn copy_c_string(value: *const c_char) -> Option<String> {
+    (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
 }
 
-unsafe fn copy_devices(
-    api: &Api,
-    values: *mut NtgDeviceInfo,
-    size: c_int,
-    kind: DeviceKind,
-) -> Vec<MediaDevice> {
-    if values.is_null() {
+/// Copies an array of library strings. Nothing is freed here: the struct the
+/// array belongs to has its own release function, which frees the strings
+/// and the array together.
+///
+/// # Safety
+/// `values` must be null or point to `len` entries, each null or a live
+/// NUL-terminated string.
+unsafe fn copy_strings(values: *const *mut c_char, len: usize) -> Vec<String> {
+    if values.is_null() || len == 0 {
         return Vec::new();
     }
-    let mut copied = Vec::with_capacity(size.max(0) as usize);
-    if size > 0 {
-        for device in std::slice::from_raw_parts(values, size as usize) {
-            let name = api
-                .take_string(device.name)
-                .unwrap_or_else(|| t!("calls-device-unnamed"));
-            let metadata = api.take_string(device.metadata).unwrap_or_default();
-            copied.push(MediaDevice {
-                name,
-                metadata: normalized_metadata(kind, metadata),
-            });
-        }
+    std::slice::from_raw_parts(values, len)
+        .iter()
+        .filter_map(|value| copy_c_string(*value))
+        .collect()
+}
+
+/// Copies one list of an `ntg_media_devices`. As with [`copy_strings`],
+/// nothing is freed here; `ntg_media_devices_free` releases every list.
+///
+/// # Safety
+/// `values` must be null or point to `len` entries whose strings are each
+/// null or live and NUL-terminated.
+unsafe fn copy_devices(
+    values: *const NtgDeviceInfo,
+    len: usize,
+    kind: DeviceKind,
+) -> Vec<MediaDevice> {
+    if values.is_null() || len == 0 {
+        return Vec::new();
     }
-    api.delete_array(values);
-    copied
+    std::slice::from_raw_parts(values, len)
+        .iter()
+        .map(|device| MediaDevice {
+            name: copy_c_string(device.name).unwrap_or_else(|| t!("calls-device-unnamed")),
+            metadata: normalized_metadata(kind, copy_c_string(device.metadata).unwrap_or_default()),
+        })
+        .collect()
 }
 
 unsafe fn dl_error() -> String {
@@ -2601,19 +3000,162 @@ unsafe fn dl_error() -> String {
 mod tests {
     use super::*;
 
+    /// `NTG_MEDIA_SOURCE_DESKTOP`, the engine's own desktop capture. Only
+    /// the presentation diagnostic sends it, to pin the refusal that is the
+    /// reason this client captures through a shell command instead.
+    const NTG_MEDIA_SOURCE_DESKTOP: c_int = 5;
+
     #[test]
     fn engine_errors_wrap_the_engines_own_text() {
-        assert_eq!(engine_error(-204, ""), "Native call engine error -204");
+        assert_eq!(engine_error(-404, ""), "Native call engine error -404");
         assert_eq!(
-            engine_error(3, "Unsupported platform"),
-            "Native call engine error 3: Unsupported platform"
+            engine_error(-404, "Unsupported platform for desktop capture"),
+            "Native call engine error -404: Unsupported platform for desktop capture"
         );
         tg_i18n::with_language("tr", || {
             assert_eq!(
-                engine_error(-204, "Unsupported platform"),
-                "Yerel arama motoru hatası -204: Unsupported platform"
+                engine_error(-404, "Unsupported platform"),
+                "Yerel arama motoru hatası -404: Unsupported platform"
             );
         });
+    }
+
+    /// NTgCalls 3 numbers its connection states differently from 2.x, with
+    /// failing and timing out swapped; both have to end what they belong to.
+    #[test]
+    fn every_way_a_connection_gives_up_is_a_failure() {
+        assert_eq!(connection_state(0), Some(ConnectionState::Connecting));
+        assert_eq!(connection_state(1), Some(ConnectionState::Connected));
+        assert_eq!(connection_state(2), Some(ConnectionState::Failed));
+        assert_eq!(connection_state(3), Some(ConnectionState::Failed));
+        assert_eq!(connection_state(4), Some(ConnectionState::Closed));
+        assert_eq!(connection_state(5), None);
+        assert_eq!(connection_state(-1), None);
+    }
+
+    /// The engine sends quarter turns as an index, and the renderer turns by
+    /// degrees; reading the index as degrees would leave every frame upright.
+    #[test]
+    fn a_frame_rotation_index_becomes_degrees() {
+        assert_eq!(frame_rotation_degrees(0), 0);
+        assert_eq!(frame_rotation_degrees(1), 90);
+        assert_eq!(frame_rotation_degrees(2), 180);
+        assert_eq!(frame_rotation_degrees(3), 270);
+        // Out of range, as a 2.x engine's degrees would be: drawn as it came.
+        assert_eq!(frame_rotation_degrees(90), 0);
+        assert_eq!(frame_rotation_degrees(-1), 0);
+    }
+
+    #[test]
+    fn only_a_json_object_reaches_the_engine_as_custom_parameters() {
+        let passed = engine_custom_parameters(r#"{"network_use_default_route":true}"#)
+            .expect("an object is passed on");
+        assert_eq!(
+            passed.to_str().expect("text"),
+            r#"{"network_use_default_route":true}"#
+        );
+        assert!(engine_custom_parameters("{}").is_some());
+        // Nothing to pass: the engine's defaults apply.
+        assert!(engine_custom_parameters("").is_none());
+        assert!(engine_custom_parameters("  ").is_none());
+        // Would fail the connection, or throw later on a network thread.
+        assert!(engine_custom_parameters("not json").is_none());
+        assert!(engine_custom_parameters("[true]").is_none());
+        assert!(engine_custom_parameters("true").is_none());
+        assert!(engine_custom_parameters(r#""text""#).is_none());
+    }
+
+    #[test]
+    fn only_ntgcalls_3_is_called_into() {
+        assert!(supported_version("3.0.6"));
+        assert!(supported_version("3.1.0"));
+        assert!(supported_version(" 3.0.6\n"));
+        assert!(!supported_version("2.2.5"));
+        assert!(!supported_version("4.0.0"));
+        assert!(!supported_version("30.0.0"));
+        assert!(!supported_version(""));
+    }
+
+    /// The words for a library that is the wrong version reach the user
+    /// inside the "calling needs" sentence, in every language.
+    #[test]
+    fn a_library_of_another_version_is_named_as_one() {
+        assert_eq!(
+            t!("call-native-library-version", version = "2.2.5"),
+            "this NTgCalls is version 2.2.5, and Lingram needs version 3"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                t!("call-native-library-version", version = "4.0.0"),
+                "bu NTgCalls 4.0.0 sürümü, Lingram ise 3. sürümü gerektiriyor"
+            );
+        });
+    }
+
+    /// A worker that finishes is joined, and a second wait has nothing left
+    /// to do; neither tells anyone the engine stopped responding.
+    #[test]
+    fn a_worker_that_finishes_is_joined_and_reports_nothing() {
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told_by_worker = Arc::clone(&told);
+        let mut worker = Worker::spawn(
+            "lingram-test-worker",
+            Box::new(move || told_by_worker.store(true, std::sync::atomic::Ordering::SeqCst)),
+            || {},
+        )
+        .expect("thread");
+        assert!(worker.finish());
+        assert!(worker.finish());
+        assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A worker that panics still says it has finished, so its owner joins
+    /// it at once instead of waiting out the timeout and leaking it.
+    #[test]
+    fn a_worker_that_panics_still_answers() {
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told_by_worker = Arc::clone(&told);
+        let mut worker = Worker::spawn(
+            "lingram-test-worker",
+            Box::new(move || told_by_worker.store(true, std::sync::atomic::Ordering::SeqCst)),
+            || panic!("a worker that dies"),
+        )
+        .expect("thread");
+        let started = std::time::Instant::now();
+        assert!(worker.finish());
+        assert!(started.elapsed() < WORKER_EXIT_TIMEOUT);
+        assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The other side of invariant 156: a worker stuck past the timeout is
+    /// left behind, and its owner is told, once.
+    #[test]
+    fn a_worker_that_does_not_stop_is_left_behind_and_said_to_be() {
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let told_by_worker = Arc::clone(&told);
+        let (release, stuck) = mpsc::channel::<()>();
+        let mut worker = Worker::spawn(
+            "lingram-test-worker",
+            Box::new(move || {
+                told_by_worker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            move || {
+                let _ = stuck.recv();
+            },
+        )
+        .expect("thread");
+        let waited = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        assert!(!worker.finish_within(waited));
+        assert!(started.elapsed() >= waited);
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Asked again, there is nothing left to wait for, and nobody is told
+        // twice.
+        assert!(worker.finish());
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Let the abandoned thread go, so the test leaves nothing running.
+        let _ = release.send(());
     }
 
     /// The library, script and variable reach the sentence as they are
@@ -2948,6 +3490,7 @@ mod tests {
             servers: Vec::new(),
             encryption_key: Vec::new(),
             allow_p2p: true,
+            custom_parameters: None,
             microphone: Some(MediaDevice {
                 name: "Headset microphone".into(),
                 metadata: r#"{"is_microphone":true,"id":"in"}"#.into(),
@@ -2961,7 +3504,7 @@ mod tests {
 
         assert_eq!(
             audio_device_for(
-                NTG_STREAM_PLAYBACK,
+                NTG_STREAM_MODE_PLAYBACK,
                 config.microphone.as_ref(),
                 config.speaker.as_ref()
             )
@@ -2970,7 +3513,7 @@ mod tests {
         );
         assert_eq!(
             audio_device_for(
-                NTG_STREAM_CAPTURE,
+                NTG_STREAM_MODE_CAPTURE,
                 config.microphone.as_ref(),
                 config.speaker.as_ref()
             )
@@ -2984,6 +3527,7 @@ mod tests {
         let muted = EngineMedia {
             muted: true,
             camera_enabled: false,
+            screen_shared: false,
         };
         let asked_mute = MediaRequest {
             muted: Some(true),
@@ -3011,6 +3555,7 @@ mod tests {
         assert!(both.confirmed_by(&EngineMedia {
             muted: true,
             camera_enabled: true,
+            screen_shared: false,
         }));
     }
 
@@ -3036,96 +3581,237 @@ mod tests {
         assert!(command.contains("-i '"), "{command}");
     }
 
+    /// Every struct that crosses the boundary, field by field, against the
+    /// NTgCalls 3.0.6 header on x86_64. The numbers were printed by a C
+    /// program compiled against that header, not worked out by hand.
+    ///
+    /// The header is generated, and 3.0 moved fields under unchanged names —
+    /// the connection info's two fields swapped, the descriptions' `input`
+    /// moved behind the scalars, the media state grew a fifth flag — so a
+    /// layout that drifts again fails here rather than in a callback reading
+    /// the wrong bytes, or a library writing past the end of a local.
     #[test]
-    fn ntgcalls_ffi_struct_sizes_match_the_pinned_c_header() {
-        // The callback structs are passed by value, so a layout drift would
-        // shift subsequent arguments and turn an otherwise valid callback
-        // into a native out-of-bounds read/write.
-        assert_eq!(std::mem::size_of::<NtgAsync>(), 32);
-        assert_eq!(std::mem::size_of::<NtgAudioDescription>(), 24);
-        assert_eq!(std::mem::size_of::<NtgVideoDescription>(), 24);
-        assert_eq!(std::mem::size_of::<NtgMediaDescription>(), 32);
-        assert_eq!(std::mem::size_of::<NtgRtcServer>(), 64);
-        assert_eq!(std::mem::size_of::<NtgProtocol>(), 32);
-        assert_eq!(std::mem::size_of::<NtgMediaDevices>(), 64);
-        assert_eq!(std::mem::size_of::<NtgNetworkInfo>(), 8);
-        assert_eq!(std::mem::size_of::<NtgFrameData>(), 16);
-        assert_eq!(std::mem::size_of::<NtgFrame>(), 40);
-        // `ntg_media_state_struct` is written by the library through a pointer
-        // this side allocates, so a shorter struct here would let it write past
-        // the end of the local.
-        assert_eq!(std::mem::size_of::<NtgMediaState>(), 4);
+    fn ntgcalls_ffi_layouts_match_the_pinned_c_header() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<NtgMediaState>(), 5);
+        assert_eq!(offset_of!(NtgMediaState, muted), 0);
+        assert_eq!(offset_of!(NtgMediaState, video_paused), 1);
+        assert_eq!(offset_of!(NtgMediaState, video_stopped), 2);
+        assert_eq!(offset_of!(NtgMediaState, presentation_paused), 3);
+        assert_eq!(offset_of!(NtgMediaState, presentation_stopped), 4);
+
+        assert_eq!(size_of::<NtgAudioDescription>(), 32);
+        assert_eq!(offset_of!(NtgAudioDescription, media_source), 0);
+        assert_eq!(offset_of!(NtgAudioDescription, sample_rate), 4);
+        assert_eq!(offset_of!(NtgAudioDescription, channel_count), 8);
+        assert_eq!(offset_of!(NtgAudioDescription, input), 16);
+        assert_eq!(offset_of!(NtgAudioDescription, keep_open), 24);
+
+        assert_eq!(size_of::<NtgVideoDescription>(), 32);
+        assert_eq!(offset_of!(NtgVideoDescription, media_source), 0);
+        assert_eq!(offset_of!(NtgVideoDescription, width), 4);
+        assert_eq!(offset_of!(NtgVideoDescription, height), 6);
+        assert_eq!(offset_of!(NtgVideoDescription, fps), 8);
+        assert_eq!(offset_of!(NtgVideoDescription, input), 16);
+        assert_eq!(offset_of!(NtgVideoDescription, keep_open), 24);
+
+        assert_eq!(size_of::<NtgMediaDescription>(), 32);
+        assert_eq!(offset_of!(NtgMediaDescription, microphone), 0);
+        assert_eq!(offset_of!(NtgMediaDescription, speaker), 8);
+        assert_eq!(offset_of!(NtgMediaDescription, camera), 16);
+        assert_eq!(offset_of!(NtgMediaDescription, screen), 24);
+
+        assert_eq!(size_of::<NtgRtcServer>(), 72);
+        assert_eq!(offset_of!(NtgRtcServer, id), 0);
+        assert_eq!(offset_of!(NtgRtcServer, ipv4), 8);
+        assert_eq!(offset_of!(NtgRtcServer, ipv6), 16);
+        assert_eq!(offset_of!(NtgRtcServer, port), 24);
+        assert_eq!(offset_of!(NtgRtcServer, username), 32);
+        assert_eq!(offset_of!(NtgRtcServer, password), 40);
+        assert_eq!(offset_of!(NtgRtcServer, turn), 48);
+        assert_eq!(offset_of!(NtgRtcServer, stun), 49);
+        assert_eq!(offset_of!(NtgRtcServer, tcp), 50);
+        assert_eq!(offset_of!(NtgRtcServer, peer_tag), 56);
+        assert_eq!(offset_of!(NtgRtcServer, peer_tag_len), 64);
+
+        assert_eq!(size_of::<NtgProtocol>(), 32);
+        assert_eq!(offset_of!(NtgProtocol, min_layer), 0);
+        assert_eq!(offset_of!(NtgProtocol, max_layer), 4);
+        assert_eq!(offset_of!(NtgProtocol, udp_p2p), 8);
+        assert_eq!(offset_of!(NtgProtocol, udp_reflector), 9);
+        assert_eq!(offset_of!(NtgProtocol, library_versions), 16);
+        assert_eq!(offset_of!(NtgProtocol, library_versions_len), 24);
+
+        assert_eq!(size_of::<NtgDeviceInfo>(), 16);
+        assert_eq!(offset_of!(NtgDeviceInfo, name), 0);
+        assert_eq!(offset_of!(NtgDeviceInfo, metadata), 8);
+
+        assert_eq!(size_of::<NtgMediaDevices>(), 64);
+        assert_eq!(offset_of!(NtgMediaDevices, microphone), 0);
+        assert_eq!(offset_of!(NtgMediaDevices, microphone_len), 8);
+        assert_eq!(offset_of!(NtgMediaDevices, speaker), 16);
+        assert_eq!(offset_of!(NtgMediaDevices, speaker_len), 24);
+        assert_eq!(offset_of!(NtgMediaDevices, camera), 32);
+        assert_eq!(offset_of!(NtgMediaDevices, camera_len), 40);
+        assert_eq!(offset_of!(NtgMediaDevices, screen), 48);
+        assert_eq!(offset_of!(NtgMediaDevices, screen_len), 56);
+
+        assert_eq!(size_of::<NtgConnectionInfo>(), 8);
+        assert_eq!(offset_of!(NtgConnectionInfo, state), 0);
+        assert_eq!(offset_of!(NtgConnectionInfo, kind), 4);
+
+        assert_eq!(size_of::<NtgFrameData>(), 16);
+        assert_eq!(offset_of!(NtgFrameData, absolute_capture_timestamp_ms), 0);
+        assert_eq!(offset_of!(NtgFrameData, rotation), 8);
+        assert_eq!(offset_of!(NtgFrameData, width), 12);
+        assert_eq!(offset_of!(NtgFrameData, height), 14);
+
+        assert_eq!(size_of::<NtgRemoteSource>(), 12);
+        assert_eq!(offset_of!(NtgRemoteSource, ssrc), 0);
+        assert_eq!(offset_of!(NtgRemoteSource, state), 4);
+        assert_eq!(offset_of!(NtgRemoteSource, device), 8);
+
+        assert_eq!(size_of::<NtgFrame>(), 40);
+        assert_eq!(offset_of!(NtgFrame, ssrc), 0);
+        assert_eq!(offset_of!(NtgFrame, data), 8);
+        assert_eq!(offset_of!(NtgFrame, data_len), 16);
+        assert_eq!(offset_of!(NtgFrame, frame_data), 24);
+
+        // A C enum is an `int` here; `ntg_result` and every enum argument are
+        // declared as one.
+        assert_eq!(size_of::<c_int>(), 4);
+        // An opaque handle is one pointer, as `ntg_instance*` is.
+        assert_eq!(size_of::<Handle>(), size_of::<*mut c_void>());
     }
 
+    /// The enum values this binding sends or matches, as the 3.0.6 header
+    /// numbers them. The media sources stopped being bit flags in 3.0, which
+    /// a source left at its 2.x value would only show as a refused device.
+    #[test]
+    fn ntgcalls_enum_values_match_the_pinned_c_header() {
+        assert_eq!(NTG_MEDIA_SOURCE_SHELL, 2);
+        assert_eq!(NTG_MEDIA_SOURCE_DEVICE, 4);
+        assert_eq!(NTG_MEDIA_SOURCE_DESKTOP, 5);
+        assert_eq!(NTG_MEDIA_SOURCE_EXTERNAL, 6);
+        assert_eq!((NTG_STREAM_MODE_CAPTURE, NTG_STREAM_MODE_PLAYBACK), (0, 1));
+        assert_eq!(
+            (
+                NTG_STREAM_DEVICE_MICROPHONE,
+                NTG_STREAM_DEVICE_CAMERA,
+                NTG_STREAM_DEVICE_SCREEN
+            ),
+            (0, 2, 3)
+        );
+        assert_eq!((NTG_STREAM_STATUS_ACTIVE, NTG_STREAM_STATUS_PAUSED), (0, 1));
+        assert_eq!(
+            (
+                NTG_CONNECTION_STATE_CONNECTING,
+                NTG_CONNECTION_STATE_CONNECTED,
+                NTG_CONNECTION_STATE_FAILED,
+                NTG_CONNECTION_STATE_TIMEOUT,
+                NTG_CONNECTION_STATE_CLOSED
+            ),
+            (0, 1, 2, 3, 4)
+        );
+        assert_eq!(
+            (NTG_CONNECTION_KIND_NORMAL, NTG_CONNECTION_KIND_PRESENTATION),
+            (0, 1)
+        );
+        assert_eq!(
+            (
+                NTG_VIDEO_ROTATION_90,
+                NTG_VIDEO_ROTATION_180,
+                NTG_VIDEO_ROTATION_270
+            ),
+            (1, 2, 3)
+        );
+        assert_eq!((NTG_OK, NTG_ERR_NULL_POINTER), (0, -2));
+    }
+
+    /// `ntg_create_call` allocates its payload with `malloc`; this frees it
+    /// with `ntg_string_free` against the installed library and checks the
+    /// payload carries the source TDLib needs.
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
-    fn probe_group_payload_uses_the_native_array_deallocator() {
+    fn probe_group_payload_is_freed_by_the_library() {
         let _globals = crate::process_globals::lock();
         let api = Api::load().expect("installed NTgCalls library");
         unsafe {
-            let ptr = (api.init)();
-            assert_ne!(ptr, 0);
-            let _instance = InstanceGuard { api: &api, ptr };
-            let payload = create_group_call(&api, ptr, -1).expect("group join payload");
+            let handle = (api.instance_create)();
+            assert!(!handle.is_null());
+            let _instance = InstanceGuard { api: &api, handle };
+            let payload = create_group_call(&api, handle, -1).expect("group join payload");
             assert!(join_payload_source(&payload).is_some());
-            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+            check(&api, (api.stop)(handle, -1)).expect("stop group call");
         }
     }
 
-    /// Exercises the two symbols this binding resolves optionally, against the
-    /// library actually installed. Their signatures were read out of the pinned
-    /// build's DWARF rather than a header, so the round trip is the check that
-    /// the reading was right.
+    /// Exercises the version, the state read-back and mute against the
+    /// library actually installed, and the error path: a call the engine does
+    /// not have is refused with its own text, read from `ntg_last_error` on
+    /// this thread.
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
     fn probe_engine_reports_its_version_and_media_state() {
         let _globals = crate::process_globals::lock();
         let api = Api::load().expect("installed NTgCalls library");
         let version = api.version().expect("engine version");
-        assert!(!version.is_empty());
         assert!(
-            version
-                .chars()
-                .next()
-                .is_some_and(|first| first.is_ascii_digit()),
-            "version does not start with a number: {version:?}"
+            supported_version(&version),
+            "unexpected version {version:?}"
         );
         unsafe {
-            let ptr = (api.init)();
-            assert_ne!(ptr, 0);
-            let _instance = InstanceGuard { api: &api, ptr };
-            create_group_call(&api, ptr, -1).expect("group join payload");
+            let handle = (api.instance_create)();
+            assert!(!handle.is_null());
+            let _instance = InstanceGuard { api: &api, handle };
+
+            let mut changed = false;
+            let refused =
+                check(&api, (api.mute)(handle, -2, &mut changed)).expect_err("no such call");
+            assert!(
+                refused.starts_with("Native call engine error -201: "),
+                "unexpected refusal: {refused}"
+            );
+
+            create_group_call(&api, handle, -1).expect("group join payload");
             // An audio-only call reports its camera stopped, which is what
             // lets a device change observe the camera without inventing a
-            // failure for every call that never had one.
+            // failure for every call that never had one, and no screen.
             assert_eq!(
-                engine_media(&api, ptr, -1),
+                engine_media(&api, handle, -1),
                 Some(EngineMedia {
                     muted: false,
-                    camera_enabled: false
+                    camera_enabled: false,
+                    screen_shared: false,
                 })
             );
-            wait_async(|future| (api.mute)(ptr, -1, future)).expect("mute");
+            check(&api, (api.mute)(handle, -1, &mut changed)).expect("mute");
             assert_eq!(
-                engine_media(&api, ptr, -1).map(|state| state.muted),
+                engine_media(&api, handle, -1).map(|state| state.muted),
                 Some(true)
             );
-            wait_async(|future| (api.unmute)(ptr, -1, future)).expect("unmute");
+            // Asking again changes nothing, and is not a failure.
+            check(&api, (api.mute)(handle, -1, &mut changed)).expect("mute again");
+            assert!(!changed, "a second mute reported a change");
+            check(&api, (api.unmute)(handle, -1, &mut changed)).expect("unmute");
             assert_eq!(
-                engine_media(&api, ptr, -1).map(|state| state.muted),
+                engine_media(&api, handle, -1).map(|state| state.muted),
                 Some(false)
             );
-            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+            check(&api, (api.stop)(handle, -1)).expect("stop group call");
         }
     }
 
     /// Checks the screen-sharing path as far as it can go without a server:
-    /// the presentation produces its own offer with its own synchronization
-    /// source, and the desktop capturer starts.
+    /// the presentation needs the call's own connection first, the engine's
+    /// desktop source is refused, the shell source is accepted, and the state
+    /// read-back follows the screen into the capture description and out.
     ///
-    /// NTgCalls enumerates no desktop devices on Linux, so an empty `input` is
-    /// the only way to name a screen; this is what confirms the capturer
-    /// accepts it rather than the description being silently ignored.
+    /// Nothing is captured: the engine opens its sources only once a
+    /// connection is up, and none is made here, so the capture command never
+    /// runs. For the same reason the stream-end callback can be registered
+    /// here but not made to fire; that takes a live call.
     #[test]
     #[ignore = "diagnostic: initializes the installed native media engine"]
     fn probe_presentation_offers_its_own_source_and_starts_a_capturer() {
@@ -3133,7 +3819,15 @@ mod tests {
         let api = Api::load().expect("installed NTgCalls library");
         assert!(api.init_presentation.is_some(), "no ntg_init_presentation");
         assert!(api.stop_presentation.is_some(), "no ntg_stop_presentation");
-        let config = GroupEngineConfig {
+        let on_stream_end = api.on_stream_end.expect("no ntg_on_stream_end_callback");
+        let (presentation_tx, presentation_rx) = mpsc::channel();
+        let (events_tx, _events_rx) = mpsc::channel();
+        let context = CallbackGuard::new(Box::new(CallbackContext {
+            events: events_tx,
+            frames: Arc::default(),
+            presentation: Some(presentation_tx),
+        }));
+        let mut config = GroupEngineConfig {
             chat_id: -1,
             muted: true,
             microphone: None,
@@ -3141,17 +3835,23 @@ mod tests {
             sharing: true,
         };
         unsafe {
-            let ptr = (api.init)();
-            assert_ne!(ptr, 0);
-            let _instance = InstanceGuard { api: &api, ptr };
-            create_group_call(&api, ptr, -1).expect("group join payload");
+            let handle = (api.instance_create)();
+            assert!(!handle.is_null());
+            let _instance = InstanceGuard { api: &api, handle };
+            check(
+                &api,
+                on_stream_end(handle, stream_end_callback, context.as_ptr().cast()),
+            )
+            .expect("stream-end callback registered");
+            create_group_call(&api, handle, -1).expect("group join payload");
 
             // A presentation is a second connection onto the first, so it
             // cannot be offered before the call's own RTC connection is up.
             // `screen_share_entry` keeps the control hidden until then.
-            let refused = presentation_payload(&api, ptr, -1).expect_err("no RTC connection yet");
+            let refused =
+                presentation_payload(&api, handle, -1).expect_err("no RTC connection yet");
             assert!(
-                refused.contains("requires RTC connection"),
+                refused.contains("-205") && refused.contains("requires RTC connection"),
                 "unexpected refusal: {refused}"
             );
 
@@ -3159,37 +3859,54 @@ mod tests {
             // than the engine's own desktop source.
             let empty = c_string("").expect("input");
             let mut desktop = NtgVideoDescription {
-                media_source: 1 << 4,
+                media_source: NTG_MEDIA_SOURCE_DESKTOP,
                 input: empty.as_ptr().cast_mut(),
                 width: SCREEN_SHARE_WIDTH,
                 height: SCREEN_SHARE_HEIGHT,
                 fps: SCREEN_SHARE_FPS,
                 keep_open: false,
             };
-            let refused = wait_async(|future| {
+            let refused = check(
+                &api,
                 (api.set_sources)(
-                    ptr,
+                    handle,
                     -1,
-                    NTG_STREAM_CAPTURE,
+                    NTG_STREAM_MODE_CAPTURE,
                     NtgMediaDescription {
                         microphone: ptr::null_mut(),
                         speaker: ptr::null_mut(),
                         camera: ptr::null_mut(),
                         screen: &mut desktop,
                     },
-                    future,
-                )
-            })
+                ),
+            )
             .expect_err("desktop capture is refused on this platform");
             assert!(
-                refused.contains("Unsupported platform"),
+                refused.contains("-404") && refused.contains("Unsupported platform"),
                 "unexpected refusal: {refused}"
             );
 
             // What this client actually sends, and the engine accepts.
-            set_group_sources(&api, ptr, -1, &config, NTG_STREAM_CAPTURE)
+            set_group_sources(&api, handle, -1, &config, NTG_STREAM_MODE_CAPTURE)
                 .expect("shell capture source accepted");
-            wait_async(|future| (api.stop)(ptr, -1, future)).expect("stop group call");
+            assert_eq!(
+                engine_media(&api, handle, -1).map(|state| state.screen_shared),
+                Some(true),
+                "the screen is not in the capture description"
+            );
+            assert!(
+                presentation_rx.try_recv().is_err(),
+                "a capture that never ran was reported as ended"
+            );
+            config.sharing = false;
+
+            set_group_sources(&api, handle, -1, &config, NTG_STREAM_MODE_CAPTURE)
+                .expect("screen taken out of the capture");
+            assert_eq!(
+                engine_media(&api, handle, -1).map(|state| state.screen_shared),
+                Some(false)
+            );
+            check(&api, (api.stop)(handle, -1)).expect("stop group call");
         }
     }
 

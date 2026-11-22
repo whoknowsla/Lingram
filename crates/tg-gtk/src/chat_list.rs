@@ -12,9 +12,13 @@ use adw::prelude::*;
 use glib::clone;
 use tg_core::actions::{chat_menu, ChatAction, ChatContext, MenuEntry};
 use tg_core::call::{call_choices, CallMedia, CallOffer, RunningCall};
+use tg_core::chat_selection::{
+    chat_selection_menu, targets, BulkOutcome, ChatSelectionAction, SelectedChat,
+};
 use tg_core::events::{ChatListChangeKind, EventFilter, SemanticEvent};
 use tg_core::localtime::now_unix;
-use tg_core::shortcuts::Keymap;
+use tg_core::selection::Selection;
+use tg_core::shortcuts::{Command, Keymap};
 use tg_core::types::{Chat, ChatId, ChatKind, ChatListKey, UserKind};
 use tg_core::Session;
 use tg_i18n::t;
@@ -26,6 +30,8 @@ use crate::prefs::Prefs;
 use crate::{calls, focus, menu, style};
 
 const PAGE: usize = 40;
+/// Telegram's service-notifications account, whose chat cannot be archived.
+const SERVICE_NOTIFICATIONS_USER_ID: i64 = 777_000;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
 type ModalHandler = Rc<dyn Fn(bool)>;
 type CallHandler = Rc<dyn Fn(CallMedia, ChatId)>;
@@ -84,6 +90,15 @@ impl ChatList {
         self.controller.running_call.set(running);
     }
 
+    /// What the shell's Escape needs from the list: whether chats are being
+    /// chosen, and a way to stop. Weak, because the shell keeps it in a
+    /// handler that outlives nothing it should keep alive.
+    pub fn selection_handle(&self) -> ChatListSelection {
+        ChatListSelection {
+            controller: Rc::downgrade(&self.controller),
+        }
+    }
+
     /// The chat whose row has keyboard focus, if focus is on one.
     pub fn chat_with_focus(&self) -> Option<ChatId> {
         let focus = self.list.root()?.focus()?;
@@ -99,6 +114,48 @@ impl ChatList {
                 .ok()?
         };
         Some(row_chat_id(&row)).filter(|chat_id| *chat_id != 0)
+    }
+}
+
+/// See [`ChatList::selection_handle`].
+#[derive(Clone)]
+pub struct ChatListSelection {
+    controller: std::rc::Weak<Controller>,
+}
+
+impl ChatListSelection {
+    /// True while the list's rows are check boxes.
+    pub fn is_active(&self) -> bool {
+        self.controller
+            .upgrade()
+            .is_some_and(|controller| controller.selection.borrow().is_active())
+    }
+
+    /// Whether keyboard focus is on the list or one of its rows.
+    pub fn has_focus_within(&self) -> bool {
+        self.controller.upgrade().is_some_and(|controller| {
+            controller
+                .list
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| {
+                    focus.is_ancestor(&controller.list) || focus == controller.list
+                })
+                && !crate::focus::focus_is_inside_popover(&controller.window)
+        })
+    }
+
+    pub fn leave(&self) {
+        if let Some(controller) = self.controller.upgrade() {
+            controller.leave_selection();
+        }
+    }
+
+    /// The list on screen: the main list, the archive or a folder.
+    pub fn current_list(&self) -> Option<ChatListKey> {
+        self.controller
+            .upgrade()
+            .map(|controller| controller.current_list.get())
     }
 }
 
@@ -126,6 +183,10 @@ struct Controller {
     on_modal: RefCell<Option<ModalHandler>>,
     on_call: RefCell<Option<CallHandler>>,
     running_call: Cell<Option<RunningCall>>,
+    /// The chats ticked while several are being chosen. Rows are check
+    /// boxes only while it is active, and a row's role is fixed when it is
+    /// built, so entering or leaving rebuilds them.
+    selection: RefCell<Selection>,
 }
 
 impl Controller {
@@ -163,8 +224,22 @@ pub fn build(
         .build();
     list.update_property(&[
         gtk::accessible::Property::Label(&t!("chat-list-label")),
-        gtk::accessible::Property::Description(&t!("chat-list-keys")),
+        gtk::accessible::Property::Description(&tg_summary::chat_list_key_description(
+            &prefs.keymap(),
+        )),
     ]);
+    // The description names the selection key, which the user may change.
+    prefs.connect_changed({
+        let list = list.downgrade();
+        let prefs = prefs.clone();
+        move |_| {
+            if let Some(list) = list.upgrade() {
+                list.update_property(&[gtk::accessible::Property::Description(
+                    &tg_summary::chat_list_key_description(&prefs.keymap()),
+                )]);
+            }
+        }
+    });
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -189,6 +264,7 @@ pub fn build(
         on_modal: RefCell::new(None),
         on_call: RefCell::new(None),
         running_call: Cell::new(None),
+        selection: RefCell::new(Selection::default()),
     });
 
     // Weak, here and on the scroller below: the controller owns the list, so
@@ -197,10 +273,19 @@ pub fn build(
     list.connect_row_activated(clone!(
         #[weak]
         controller,
-        move |_, row| controller.open(row_chat_id(row))
+        move |_, row| {
+            // While chats are being chosen a row is a check box: activating it
+            // ticks it, and never opens a chat the user meant to choose.
+            if controller.selection.borrow().is_active() {
+                controller.toggle_selection(row_chat_id(row));
+            } else {
+                controller.open(row_chat_id(row));
+            }
+        }
     ));
 
     wire_context_menu(&controller);
+    wire_selection_keys(&controller);
 
     // Load more when scrolled near the bottom (Layer B incremental load).
     let vadj = scroller.vadjustment();
@@ -289,6 +374,10 @@ fn wire_context_menu(controller: &Rc<Controller>) {
 }
 
 fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
+    if controller.selection.borrow().is_active() {
+        open_selection_menu(controller, point);
+        return;
+    }
     let focused = controller
         .list
         .focus_child()
@@ -314,10 +403,7 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         list,
         is_pinned: position.is_some_and(|position| position.is_pinned),
         is_muted: chat.is_muted,
-        is_unread: chat.unread_count > 0
-            || chat.unread_mention_count > 0
-            || chat.unread_reaction_count > 0
-            || chat.is_marked_as_unread,
+        is_unread: chat_is_unread(&chat),
         can_delete: chat.can_be_deleted(),
         can_start_secret_chat: tg_core::secret::can_start_secret_chat(
             &chat.kind,
@@ -370,6 +456,267 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
             }
         },
     );
+}
+
+/// What Mark as read acts on: any unread counter, or the manual mark.
+fn chat_is_unread(chat: &Chat) -> bool {
+    chat.unread_count > 0
+        || chat.unread_mention_count > 0
+        || chat.unread_reaction_count > 0
+        || chat.is_marked_as_unread
+}
+
+/// The selection key, and Space while chats are being chosen.
+///
+/// Capture phase, as in the history: `gtk::ListBox` binds Space and Return
+/// to "activate the cursor row" at class level, and Space must tick the row
+/// rather than open its chat.
+fn wire_selection_keys(controller: &Rc<Controller>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(controller);
+    keys.connect_key_pressed(move |key_controller, key, _, state| {
+        use gtk::gdk::Key;
+        let Some(controller) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        // A menu over the list is parented into it, so its keys pass through
+        // here first: they are the menu's, not the list's.
+        if crate::focus::focus_is_inside_popover(&controller.window) {
+            return glib::Propagation::Proceed;
+        }
+        let focused = controller
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .map(|row| row_chat_id(&row))
+            .filter(|chat_id| *chat_id != 0);
+        let control_or_alt = state
+            .intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK);
+        if matches!(key, Key::space | Key::KP_Space)
+            && !control_or_alt
+            && controller.selection.borrow().is_active()
+        {
+            match focused {
+                Some(chat_id) => controller.toggle_selection(chat_id),
+                None => controller
+                    .announcer
+                    .announce(Class::Info, &t!("chat-list-selection-empty")),
+            }
+            return glib::Propagation::Stop;
+        }
+        let Some(chord) = crate::keymap::chord_of(key_controller, key, state) else {
+            return glib::Propagation::Proceed;
+        };
+        if !controller
+            .prefs
+            .keymap()
+            .matches(Command::SelectMessages, &chord)
+        {
+            return glib::Propagation::Proceed;
+        }
+        if controller.selection.borrow().is_active() {
+            controller.leave_selection();
+        } else if let Some(chat_id) = focused {
+            // Entered with the chat the user is on ticked: the one they meant.
+            controller.toggle_selection(chat_id);
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
+    });
+    controller.list.add_controller(keys);
+}
+
+/// The menu shown on the Menu key while chats are being chosen: what can be
+/// done to all of them, each entry counting the chats it changes.
+fn open_selection_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
+    let list = controller.current_list.get();
+    let chats = controller.selected_chats();
+    if chats.is_empty() {
+        controller
+            .announcer
+            .announce(Class::Info, &t!("chat-list-selection-empty"));
+        return;
+    }
+    let entries = chat_selection_menu(list, &chats);
+    let lines = menu::lines(&entries, |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label(targets(action, list, &chats).len()),
+        accelerator: match action {
+            ChatSelectionAction::ClearSelection => controller
+                .prefs
+                .keymap()
+                .chord(Command::SelectMessages)
+                .map(tg_core::shortcuts::Chord::to_accelerator),
+            _ => None,
+        },
+    });
+    let focused = controller
+        .list
+        .focus_child()
+        .and_downcast::<gtk::ListBoxRow>()
+        .or_else(|| controller.list.row_at_index(0));
+    let anchor = match (point, focused.as_ref()) {
+        (Some((x, y)), _) => Anchor::Point(x, y),
+        (None, Some(row)) => Anchor::Widget(row.upcast_ref()),
+        (None, None) => Anchor::Widget(controller.list.upcast_ref()),
+    };
+    let acting = Rc::clone(controller);
+    let closing = Rc::clone(controller);
+    let focused_chat = focused.as_ref().map(row_chat_id);
+    // While the menu is up it owns Escape: without this, Escape would reach
+    // the chat list's own rung and clear the selection under the open menu.
+    controller.set_modal(true);
+    menu::present(
+        &controller.list,
+        anchor,
+        lines,
+        &t!("chat-list-selection-actions", count = chats.len()),
+        move |id| {
+            if let Some(action) = ChatSelectionAction::from_id(id) {
+                run_selection_action(&acting, action, &chats);
+            }
+        },
+        move || {
+            closing.set_modal(false);
+            let index = focused_chat
+                .and_then(|chat_id| closing.order.borrow().iter().position(|id| *id == chat_id));
+            match index.and_then(|index| closing.list.row_at_index(index as i32)) {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => {
+                    focus::focus_list(&closing.list);
+                }
+            }
+        },
+    );
+}
+
+/// Carries out one entry of the selection menu on every chosen chat it
+/// changes, one request after another, then leaves the mode and says what was
+/// done — and, urgently, what was refused, since the rows alone do not show
+/// which chats were left as they were.
+fn run_selection_action(
+    controller: &Rc<Controller>,
+    action: ChatSelectionAction,
+    chats: &[SelectedChat],
+) {
+    if action == ChatSelectionAction::ClearSelection {
+        controller.leave_selection();
+        return;
+    }
+    let list = controller.current_list.get();
+    let ids = targets(action, list, chats);
+    if ids.is_empty() {
+        return;
+    }
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        if action.needs_confirmation() && !confirm_bulk(&controller, action, ids.len()).await {
+            return;
+        }
+        let mut outcome = BulkOutcome::new();
+        let mut deleted = Vec::new();
+        // The selection as it is now, after the question: a chat that left
+        // the list meanwhile left the selection, and is not acted on.
+        let ids: Vec<ChatId> = ids
+            .into_iter()
+            .filter(|chat_id| controller.selection.borrow().contains(*chat_id))
+            .collect();
+        for chat_id in ids {
+            let Some(chat) = controller.session.store.chat(chat_id) else {
+                outcome.record(Err(t!("chat-list-chat-gone")));
+                continue;
+            };
+            let session = &controller.session;
+            let result = match action {
+                ChatSelectionAction::Archive => {
+                    session
+                        .move_chat_to_list(chat_id, ChatListKey::Archive)
+                        .await
+                }
+                ChatSelectionAction::Unarchive => {
+                    session.move_chat_to_list(chat_id, ChatListKey::Main).await
+                }
+                ChatSelectionAction::Pin => session.set_chat_pinned(chat_id, list, true).await,
+                ChatSelectionAction::Unpin => session.set_chat_pinned(chat_id, list, false).await,
+                ChatSelectionAction::Mute => session.set_chat_muted(chat_id, true).await,
+                ChatSelectionAction::Unmute => session.set_chat_muted(chat_id, false).await,
+                // `toggle_chat_read` flips the chat's current state, so it is
+                // asked only of a chat still in the state the menu saw: one
+                // read elsewhere since is already where the user wanted it.
+                ChatSelectionAction::MarkRead if chat_is_unread(&chat) => {
+                    session.toggle_chat_read(&chat).await
+                }
+                ChatSelectionAction::MarkUnread if !chat_is_unread(&chat) => {
+                    session.toggle_chat_read(&chat).await
+                }
+                ChatSelectionAction::MarkRead | ChatSelectionAction::MarkUnread => Ok(()),
+                ChatSelectionAction::ClearHistory => session.clear_chat_history(chat_id).await,
+                ChatSelectionAction::Delete => {
+                    let result = session.delete_chat(&chat, false).await;
+                    if result.is_ok() {
+                        deleted.push(chat_id);
+                    }
+                    result
+                }
+                ChatSelectionAction::ClearSelection => Ok(()),
+            };
+            outcome.record(result);
+        }
+        // The chats were acted on, so the choice is spent.
+        if controller.selection.borrow_mut().clear() {
+            controller.rebuild_keeping_focus();
+        }
+        let handler = controller.on_deleted.borrow().clone();
+        if let Some(handler) = handler {
+            for chat_id in deleted {
+                handler(chat_id);
+            }
+        }
+        controller.announcer.announce(
+            if outcome.has_failures() {
+                Class::Urgent
+            } else {
+                Class::Info
+            },
+            &outcome.sentence(action),
+        );
+    });
+}
+
+/// The question before chats are deleted or their history cleared. Cancel is
+/// the default: Enter on a dialog the user did not mean to open removes
+/// nothing.
+async fn confirm_bulk(
+    controller: &Rc<Controller>,
+    action: ChatSelectionAction,
+    count: usize,
+) -> bool {
+    let (heading, body, confirm) = match action {
+        ChatSelectionAction::Delete => (
+            t!("chat-list-delete-many-heading", count = count),
+            t!("chat-list-delete-many-body"),
+            action.label(count),
+        ),
+        _ => (
+            t!("chat-list-clear-many-heading", count = count),
+            t!("chat-list-clear-many-body"),
+            t!("chat-list-clear-many-confirm"),
+        ),
+    };
+    let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("confirm", &confirm);
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    controller.set_modal(true);
+    let answer = dialog.choose_future(Some(&controller.window)).await;
+    controller.set_modal(false);
+    answer == "confirm"
 }
 
 /// `video_chat_label` is the group's entry as its header control reads —
@@ -497,6 +844,7 @@ fn run_chat_action(controller: &Rc<Controller>, id: &str, chat: &Chat) {
         "start-secret-chat" => start_secret_chat_flow(controller, chat),
         "block" | "unblock" => block_chat_flow(controller, chat, id == "block"),
         "report" => report_chat_flow(controller, chat),
+        "select" => controller.toggle_selection(chat.id),
         "delete" => delete_chat_flow(controller, chat),
         other => tracing::debug!(action = other, "unhandled chat action"),
     }
@@ -728,6 +1076,10 @@ impl Controller {
             focus::focus_list(&controller.list);
             return;
         }
+        // A choice made in one list means nothing in another: Pin and Archive
+        // act on the list the chats were chosen in. The rows are rebuilt
+        // just below, as check boxes no longer.
+        controller.selection.borrow_mut().clear();
         controller.rendered_cap.set(PAGE);
         controller
             .list
@@ -958,6 +1310,9 @@ impl Controller {
     }
 
     fn remove_row(&self, chat_id: ChatId) {
+        // A chat that left the list — archived, deleted, moved elsewhere — is
+        // no longer one the user can see ticked, so it is not acted on.
+        self.selection.borrow_mut().remove_deleted(&[chat_id]);
         // The mirror is updated and its borrow released before any widget is
         // touched: removing a row and moving focus both emit GTK signals, and
         // a handler that reads `order` must not find it borrowed.
@@ -1129,7 +1484,17 @@ impl Controller {
     }
 
     fn make_row(&self, chat: &Chat) -> gtk::ListBoxRow {
-        let row = gtk::ListBoxRow::new();
+        // While chats are being chosen the row *is* a check box to assistive
+        // technology, so Orca says "checked" or "not checked" itself. The
+        // role is fixed at construction, hence the rebuild on entering and
+        // leaving the mode.
+        let row = if self.selection.borrow().is_active() {
+            gtk::ListBoxRow::builder()
+                .accessible_role(gtk::AccessibleRole::Checkbox)
+                .build()
+        } else {
+            gtk::ListBoxRow::new()
+        };
         row.set_widget_name(&chat.id.to_string());
         self.populate_row(&row, chat);
         row
@@ -1138,10 +1503,142 @@ impl Controller {
     fn populate_row(&self, row: &gtk::ListBoxRow, chat: &Chat) {
         let facts = self.facts_for(chat);
         let now = now_unix();
-        row.set_child(Some(&row_content(chat, &facts, now)));
+        let content = row_content(chat, &facts, now);
+        let checked = {
+            let selection = self.selection.borrow();
+            selection.is_active().then(|| selection.contains(chat.id))
+        };
+        match checked {
+            Some(checked) => {
+                // Visual affordance only: the row carries the check box
+                // semantics, so the button stays out of the focus chain and
+                // the accessibility tree.
+                let check = gtk::CheckButton::builder()
+                    .active(checked)
+                    .can_focus(false)
+                    .can_target(false)
+                    .valign(gtk::Align::Center)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .build();
+                let hbox = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(8)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .build();
+                hbox.append(&check);
+                content.set_hexpand(true);
+                hbox.append(&content);
+                row.set_child(Some(&hbox));
+                row.update_state(&[gtk::accessible::State::Checked(if checked {
+                    gtk::AccessibleTristate::True
+                } else {
+                    gtk::AccessibleTristate::False
+                })]);
+            }
+            None => row.set_child(Some(&content)),
+        }
         // The row is ONE accessible item; its name is the full narration.
         let label = tg_summary::chat_row_label(chat, &facts, now);
         row.update_property(&[gtk::accessible::Property::Label(&label)]);
+    }
+
+    /// Ticks or unticks one chat, entering the mode first if it is off.
+    fn toggle_selection(&self, chat_id: ChatId) {
+        if chat_id == 0 {
+            return;
+        }
+        let was_active = self.selection.borrow().is_active();
+        let now_selected = self.selection.borrow_mut().toggle(chat_id);
+        if was_active {
+            // Only one row changed: patch it in place so reading stays put.
+            let index = self.order.borrow().iter().position(|id| *id == chat_id);
+            if let Some(chat) = self.session.store.chat(chat_id) {
+                if let Some(index) = index {
+                    self.refresh_row_widget(index, &chat);
+                }
+            }
+        } else {
+            self.rebuild_keeping_focus();
+        }
+        let count = self.selection.borrow().len();
+        self.announcer.announce(
+            Class::Info,
+            &if now_selected {
+                t!("chat-list-selected", count = count)
+            } else {
+                t!("chat-list-deselected", count = count)
+            },
+        );
+    }
+
+    /// Leaves the mode, unticking everything. Says so only if it was on.
+    fn leave_selection(&self) {
+        if !self.selection.borrow_mut().clear() {
+            return;
+        }
+        self.rebuild_keeping_focus();
+        self.announcer
+            .announce(Class::Info, &t!("chat-list-selection-cleared"));
+    }
+
+    /// Rebuilds every row — their role changed — with focus back on the chat
+    /// it was on.
+    fn rebuild_keeping_focus(&self) {
+        let focused = self
+            .list
+            .focus_child()
+            .and_downcast::<gtk::ListBoxRow>()
+            .map(|row| row_chat_id(&row));
+        let selected = self.list.selected_row().map(|row| row_chat_id(&row));
+        self.rebuild_from_store();
+        let row_of = |chat_id: ChatId| {
+            let index = self.order.borrow().iter().position(|id| *id == chat_id)?;
+            self.list.row_at_index(index as i32)
+        };
+        if let Some(row) = selected.and_then(row_of) {
+            self.list.select_row(Some(&row));
+        }
+        if let Some(row) = focused.and_then(row_of) {
+            row.grab_focus();
+        }
+    }
+
+    /// The chosen chats as the selection menu reads them, in list order.
+    fn selected_chats(&self) -> Vec<SelectedChat> {
+        let list = self.current_list.get();
+        let my_id = self.session.store.my_id();
+        let ids = self.selection.borrow().ids();
+        let mut chats: Vec<(usize, SelectedChat)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let chat = self.session.store.chat(id)?;
+                let position = self
+                    .session
+                    .store
+                    .with_chat_list(list, |index| index.position_of(id))
+                    .unwrap_or(usize::MAX);
+                Some((
+                    position,
+                    SelectedChat {
+                        id,
+                        kind: chat.kind,
+                        is_pinned: chat
+                            .position_in(list)
+                            .is_some_and(|position| position.is_pinned),
+                        is_muted: chat.is_muted,
+                        is_unread: chat_is_unread(&chat),
+                        can_be_deleted: chat.can_be_deleted(),
+                        is_saved_messages: chat.is_saved_messages(my_id),
+                        // Saved Messages and Telegram's service notifications
+                        // cannot be archived; TDLib refuses both.
+                        can_be_archived: !chat.is_saved_messages(my_id)
+                            && chat.kind.peer_user_id() != Some(SERVICE_NOTIFICATIONS_USER_ID),
+                    },
+                ))
+            })
+            .collect();
+        chats.sort_by_key(|(position, _)| *position);
+        chats.into_iter().map(|(_, chat)| chat).collect()
     }
 
     fn facts_for(&self, chat: &Chat) -> ChatRowFacts {

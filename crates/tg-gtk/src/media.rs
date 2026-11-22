@@ -16,7 +16,7 @@
 //! a permanent button, not only a failure path.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -44,36 +44,93 @@ use crate::voice::{Player as GstPlayer, PlayerState};
 /// the screen reader, fast enough for a usable slider.
 const TICK_MS: u64 = 500;
 
-/// Files whose open action is waiting for a download in one chat view.
+/// What a download in one chat view will do once the file is complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadPurpose {
+    /// Open the picture, video, audio or document.
+    Open,
+    /// Ask where to save a copy.
+    Save,
+    /// Play the voice message in place.
+    Play,
+}
+
+/// Files whose action is waiting for a download in one chat view, each with
+/// the one thing it will do when the file is complete.
 ///
 /// The reservation is made synchronously, before yielding to the main loop,
 /// so a double activation cannot start a second future before TDLib publishes
-/// its first progress update. Different files remain independent.
+/// its first progress update. A download carries one purpose only: asked
+/// again while it runs — to open a file being downloaded for saving, say —
+/// the view says how far it has come and what will happen, instead of
+/// queueing a second action that would fire together with the first when the
+/// file arrives (a save dialog over a video that started playing). Different
+/// files remain independent.
 #[derive(Clone, Default)]
 pub(crate) struct PendingDownloads {
-    files: Rc<RefCell<HashSet<FileId>>>,
+    files: Rc<RefCell<HashMap<FileId, DownloadPurpose>>>,
 }
 
 impl PendingDownloads {
-    pub(crate) fn begin(&self, file_id: FileId) -> Option<PendingDownload> {
-        self.files
-            .borrow_mut()
-            .insert(file_id)
-            .then(|| PendingDownload {
-                file_id,
-                files: Rc::clone(&self.files),
-            })
+    /// Reserves the file for `purpose`, or returns the purpose it is already
+    /// downloading for.
+    pub(crate) fn begin(
+        &self,
+        file_id: FileId,
+        purpose: DownloadPurpose,
+    ) -> Result<PendingDownload, DownloadPurpose> {
+        let mut files = self.files.borrow_mut();
+        if let Some(existing) = files.get(&file_id) {
+            return Err(*existing);
+        }
+        files.insert(file_id, purpose);
+        Ok(PendingDownload {
+            file_id,
+            files: Rc::clone(&self.files),
+        })
     }
 }
 
 pub(crate) struct PendingDownload {
     file_id: FileId,
-    files: Rc<RefCell<HashSet<FileId>>>,
+    files: Rc<RefCell<HashMap<FileId, DownloadPurpose>>>,
 }
 
 impl Drop for PendingDownload {
     fn drop(&mut self) {
         self.files.borrow_mut().remove(&self.file_id);
+    }
+}
+
+/// What is said when a file is asked for while it is still downloading: that
+/// it is, how far it has come, and what will happen when it is done.
+/// `in_progress` is the first of those, worded for the kind of media.
+pub(crate) fn still_downloading(
+    session: &Session,
+    file_id: FileId,
+    in_progress: String,
+    purpose: DownloadPurpose,
+) -> String {
+    let said = match session
+        .store
+        .file(file_id)
+        .and_then(|file| file.download_progress())
+    {
+        Some(progress) => t!(
+            "media-download-progress",
+            state = in_progress,
+            progress = tg_summary::download_progress_text(progress)
+        ),
+        None => in_progress,
+    };
+    format!("{said}. {}", pending_purpose_sentence(purpose))
+}
+
+fn pending_purpose_sentence(purpose: DownloadPurpose) -> String {
+    match purpose {
+        DownloadPurpose::Open => t!("media-download-pending-open"),
+        DownloadPurpose::Save => t!("media-download-pending-save"),
+        DownloadPurpose::Play => t!("media-download-pending-play"),
     }
 }
 
@@ -129,25 +186,19 @@ pub fn open(
     let needs_download = ready_existing_path(file).is_none();
 
     let pending_download = if needs_download {
-        let Some(pending) = pending_downloads.begin(file_id) else {
-            // Asked again while it downloads: how far it has come.
-            let said = t!("media-download-in-progress", kind = kind_key(kind));
-            let said = match session
-                .store
-                .file(file_id)
-                .and_then(|file| file.download_progress())
-            {
-                Some(progress) => t!(
-                    "media-download-progress",
-                    state = said,
-                    progress = tg_summary::download_progress_text(progress)
-                ),
-                None => said,
-            };
-            announcer.announce(Class::Info, &said);
-            return;
-        };
-        Some(pending)
+        match pending_downloads.begin(file_id, DownloadPurpose::Open) {
+            Ok(pending) => Some(pending),
+            Err(purpose) => {
+                // Asked again while it downloads: how far it has come, and
+                // what it is downloading for. Nothing more is queued.
+                let in_progress = t!("media-download-in-progress", kind = kind_key(kind));
+                announcer.announce(
+                    Class::Info,
+                    &still_downloading(session, file_id, in_progress, purpose),
+                );
+                return;
+            }
+        }
     } else {
         None
     };
@@ -702,10 +753,17 @@ fn launch_file(path: &str, announcer: &Announcer) {
     }
 }
 
-/// Copies the message's media out of TDLib's cache to a user-chosen path.
-pub fn save(
+/// Copies the message's media out of TDLib's cache to a user-chosen path,
+/// downloading it first when it is not complete.
+///
+/// A download started here is announced, reserved for saving and followed to
+/// the end like one started by opening the file, and the save dialog comes
+/// when it is done. While it runs, opening the same file says how far it has
+/// come instead of opening it as well when it arrives.
+pub(crate) fn save(
     session: &Arc<Session>,
     announcer: &Announcer,
+    pending_downloads: &PendingDownloads,
     parent: &gtk::Window,
     message: &Message,
 ) {
@@ -713,11 +771,40 @@ pub fn save(
         return;
     };
     let file_id = file.id;
+    let needs_download = ready_existing_path(file).is_none();
+    let pending_download = if needs_download {
+        match pending_downloads.begin(file_id, DownloadPurpose::Save) {
+            Ok(pending) => Some(pending),
+            Err(purpose) => {
+                let in_progress = t!("media-download-in-progress", kind = kind_key(kind));
+                announcer.announce(
+                    Class::Info,
+                    &still_downloading(session, file_id, in_progress, purpose),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if needs_download {
+        announcer.announce(
+            Class::Info,
+            &format!(
+                "{}. {}",
+                t!("media-downloading", kind = kind_key(kind)),
+                pending_purpose_sentence(DownloadPurpose::Save)
+            ),
+        );
+    }
     let suggested = message.content.suggested_file_name();
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
+        // Held until the dialog has been answered: while it is up, Enter on
+        // the message must not start another action on the same file.
+        let _pending_download = pending_download;
         let file = match session.ensure_local_file(file_id).await {
             Ok(file) => file,
             Err(e) => {
@@ -733,6 +820,17 @@ pub fn save(
             announcer.announce(Class::Urgent, &t!("media-file-unavailable"));
             return;
         };
+        if needs_download {
+            // The dialog may come long after the request: say why it is here.
+            announcer.announce(
+                Class::Info,
+                &format!(
+                    "{}. {}",
+                    t!("media-ready", kind = kind_key(kind)),
+                    t!("media-save-choose")
+                ),
+            );
+        }
         let dialog = gtk::FileDialog::builder()
             .title(t!("media-save-as"))
             .initial_name(&suggested)
@@ -2327,7 +2425,7 @@ pub(crate) fn playback_failure_message(
 mod tests {
     use super::{
         is_missing_decoder, playback_failure_message, prefers_mpv_audio, timestamp_seconds,
-        PendingDownloads, DISCOVERY_POLL, DISCOVERY_POLLS, DISCOVERY_TIMEOUT,
+        DownloadPurpose, PendingDownloads, DISCOVERY_POLL, DISCOVERY_POLLS, DISCOVERY_TIMEOUT,
     };
     use gstreamer as gst;
     use tg_core::types::MediaKind;
@@ -2342,13 +2440,39 @@ mod tests {
     #[test]
     fn duplicate_download_activation_is_blocked_until_the_first_finishes() {
         let downloads = PendingDownloads::default();
-        let first = downloads.begin(7).expect("first activation is accepted");
+        let first = downloads
+            .begin(7, DownloadPurpose::Open)
+            .expect("first activation is accepted");
 
-        assert!(downloads.begin(7).is_none());
-        assert!(downloads.begin(8).is_some());
+        assert_eq!(
+            downloads.begin(7, DownloadPurpose::Open).err(),
+            Some(DownloadPurpose::Open)
+        );
+        assert!(downloads.begin(8, DownloadPurpose::Open).is_ok());
 
         drop(first);
-        assert!(downloads.begin(7).is_some());
+        assert!(downloads.begin(7, DownloadPurpose::Open).is_ok());
+    }
+
+    /// The reported bug: Save as on a video still to download, then Enter on
+    /// it, both fired when the download ended — the video played and the save
+    /// dialog came up over it. The second request now finds the first.
+    #[test]
+    fn a_download_for_saving_is_not_also_opened_when_it_arrives() {
+        let downloads = PendingDownloads::default();
+        let saving = downloads
+            .begin(7, DownloadPurpose::Save)
+            .expect("saving reserves the file");
+        assert_eq!(
+            downloads.begin(7, DownloadPurpose::Open).err(),
+            Some(DownloadPurpose::Save)
+        );
+        assert_eq!(
+            downloads.begin(7, DownloadPurpose::Play).err(),
+            Some(DownloadPurpose::Save)
+        );
+        drop(saving);
+        assert!(downloads.begin(7, DownloadPurpose::Open).is_ok());
     }
 
     #[test]

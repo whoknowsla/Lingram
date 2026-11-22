@@ -190,8 +190,10 @@ call-native-nul-byte = A media device or server name contains a NUL byte
 call-native-engine-error = Native call engine error { $code }
 # $code is the engine's error number; $message is the engine's own text.
 call-native-engine-error-detail = Native call engine error { $code }: { $message }
-call-native-timeout = The native call engine did not answer in time
-call-native-ended-unexpectedly = The native call engine ended an operation unexpectedly
+# Spoken urgently when a call or video chat is closed and its media engine
+# does not stop within a few seconds, so it is left running in the background.
+call-native-not-answering = The call engine has not answered for ten seconds. Your microphone, or a screen you were sharing, may not be in the state you asked for.
+call-native-unresponsive = The call engine stopped responding and is still running. Your microphone, or a screen you were sharing, may still be in use until you quit Lingram
 # The engine library could not be loaded, so calls are unavailable. $library
 # is the library's file name, $script the path of the script that installs it
 # and $variable the environment variable that points to a library elsewhere:
@@ -200,3 +202,9 @@ call-native-ended-unexpectedly = The native call engine ended an operation unexp
 call-native-library-missing = Calling needs { $library }. Run { $script }, or set { $variable }. { $errors }
 # Used inside call-native-library-missing when the loader gave no reason.
 call-native-no-loader-detail = unknown dynamic-loader error
+# Used inside call-native-library-missing when the library found is a version
+# of NTgCalls this Lingram cannot call into. $version is the library's own
+# version number.
+call-native-library-version = this NTgCalls is version { $version }, and Lingram needs version 3
+# The same, for a library too old to report its version the current way.
+call-native-library-version-2 = this NTgCalls is version 2 or older, and Lingram needs version 3

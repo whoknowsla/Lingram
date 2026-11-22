@@ -18,6 +18,8 @@ chat-create-members-chosen = { $count ->
    *[other] Üyeler: { $count } kişi seçildi
 }
 chat-create-members-help = Kişilerinizin ve konuştuğunuz diğer kişilerin listesini açar. Grup, içinde kimse olmadan da oluşturulabilir.
+chat-create-with-topics = Konularla
+chat-create-with-topics-help = Grubun mesajlarını bir forum gibi konulara ayırır. Seçtiğiniz üyeler grup oluşturulduktan sonra eklenir.
 chat-create-creating = Oluşturuluyor…
 chat-create-user-fallback = Kullanıcı { $id }
 chat-create-description-failed = Açıklama ayarlanamadı: { $error }
@@ -83,6 +85,16 @@ chat-edit-invite-copied = Davet bağlantısı kopyalandı
 chat-edit-channel-deleted = Kanal silindi
 chat-edit-group-deleted = Grup silindi
 chat-edit-delete-failed = Sohbet silinemedi: { $error }
+chat-edit-upgrade = Süper gruba dönüştür…
+chat-edit-upgrade-help = Bu temel grubu, herkese açık bağlantısı, konuları ve çok daha fazla üyesi olabilen bir süper gruba dönüştürür. Geri alınamaz.
+chat-edit-upgrade-heading = Süper gruba dönüştürülsün mü?
+chat-edit-upgrade-body = { $title } bir süper gruba dönüşür. Üyeleri ve mesajları kalır. Bir süper grubun herkese açık bağlantısı, yeni üyeler için geçmişi, yavaş modu, konuları ve çok daha fazla üyesi olabilir; tekrar temel gruba dönüştürülemez.
+chat-edit-upgrade-confirm = Dönüştür
+chat-edit-upgrade-done = Bu grup zaten bir süper grup
+chat-edit-upgrade-unsaved = Grubu dönüştürmeden önce değişikliklerinizi kaydedin ya da iptal edin.
+chat-edit-upgrading = Dönüştürülüyor…
+chat-edit-upgraded = { $title } artık bir süper grup
+chat-edit-upgrade-failed = Grup dönüştürülemedi: { $error }
 
 ## Son işlemler kaydı.
 
@@ -103,6 +115,7 @@ event-log-truncated = { $summary }. Liste daha fazlasını gösteremiyor
 event-log-no-actions = Bu kayıt okunabilir, ancak üzerinde yapılabilecek bir şey yok
 event-log-not-spam = Bu spam değildi
 event-log-entry-actions = Bu kayıt için işlemler
+event-log-member-failed = Üye okunamadı: { $error }
 event-log-reported = Telegram'a bildirildi. Telegram bu mesajın neden silindiğini inceleyecek.
 event-log-report-failed = Telegram'a bildirilemedi: { $error }
 event-log-filter-title = Son işlemleri filtrele
@@ -203,3 +216,39 @@ members-nothing-to-do = Buradan { $name } için yapılabilecek bir şey yok
 members-menu-title = { $name } için işlemler
 members-open-chat-failed = { $name } ile sohbet açılamadı: { $error }
 members-user-fallback = Kullanıcı { $id }
+
+## Katılma istekleri
+
+join-requests-title = Katılma istekleri
+join-requests-heading = { $chat } için katılma isteyen kişiler
+join-requests-list = Katılma istekleri
+join-requests-list-help = Yukarı ve Aşağı istekleri okur. Enter ya da Menü tuşu Onayla, Reddet ve kişileri yasaklayabiliyorsanız Reddet ve yasakla seçeneklerini sunar.
+join-requests-load-failed = Katılma istekleri yüklenemedi: { $error }
+join-requests-load-more = Daha fazla istek yükle
+join-requests-approve-all = Tümünü onayla…
+join-requests-decline-all = Tümünü reddet…
+join-requests-busy = Son isteğe hâlâ yanıt veriliyor
+join-requests-menu-title = { $name } kişisinin isteği
+join-requests-approve = Onayla
+join-requests-decline = Reddet
+join-requests-decline-ban = Reddet ve yasakla
+join-requests-approved = { $name } içeri alındı
+join-requests-declined = { $name } kişisinin isteği reddedildi
+join-requests-declined-banned = { $name } kişisinin isteği reddedildi ve kişi yasaklandı
+join-requests-declined-not-banned = { $name } kişisinin isteği reddedildi, ancak kişi yasaklanamadı ve yeniden isteyebilir: { $error }
+join-requests-answer-failed = { $name } kişisinin isteği yanıtlanamadı: { $error }
+join-requests-approve-all-heading = { $count ->
+    [one] İstek onaylansın mı?
+   *[other] { $count } isteğin tümü onaylansın mı?
+}
+join-requests-approve-all-body = Katılmayı bekleyen herkes içeri alınır.
+join-requests-approve-all-confirm = Tümünü onayla
+join-requests-decline-all-heading = { $count ->
+    [one] İstek reddedilsin mi?
+   *[other] { $count } isteğin tümü reddedilsin mi?
+}
+join-requests-decline-all-body = Katılmayı bekleyen herkes geri çevrilir. Yeniden isteyebilirler.
+join-requests-decline-all-confirm = Tümünü reddet
+join-requests-all-approved = Tüm istekler onaylandı
+join-requests-all-declined = Tüm istekler reddedildi
+join-requests-all-failed = İstekler yanıtlanamadı: { $error }

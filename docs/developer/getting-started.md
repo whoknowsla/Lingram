@@ -149,12 +149,15 @@ report that the engine is missing.
   NTgCalls yourself and install `libntgcalls.so` in `/usr/local/lib` or point
   `LINGRAM_NTGCALLS_LIB` at it.
 - It needs `curl`, `sha256sum`, `unzip` and `install`.
-- It downloads NTgCalls 2.2.5 (`ntgcalls.linux-x86_64-shared_libs.zip`) from
+- It downloads NTgCalls 3.0.6 (`ntgcalls.linux-x86_64-shared_libs.zip`) from
   the project's GitHub releases over HTTPS only, retries transient failures,
-  and verifies the archive's SHA-256 against the value in the script.
+  and verifies the archive's SHA-256 against the value in the script. The
+  binding in `crates/tg-gtk/src/call_native.rs` is written against this
+  version's C header, so the script and the binding change together.
 - It installs `third_party/ntgcalls/lib/libntgcalls.so` (mode `0755`),
   copying to a temporary name first and renaming it into place, so an
-  interrupted run never leaves a truncated library.
+  interrupted run never leaves a truncated library. The archive's `LICENSE`
+  and `THIRD_PARTY_NOTICES.md` go beside it, in `third_party/ntgcalls/`.
 
 Where Lingram looks for the library is described in
 [loading NTgCalls](media-and-calls.md#loading-ntgcalls).

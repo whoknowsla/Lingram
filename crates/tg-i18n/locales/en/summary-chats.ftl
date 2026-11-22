@@ -158,6 +158,7 @@ chats-button-opens-host = { $text }, opens { $host }
 chats-button-copies = { $text }, copies text
 chats-button-opens-chat = { $text }, opens a chat
 chats-button-checkout = { $text }, opens secure checkout
+chats-button-mini-app = { $text }, opens a mini app
 chats-button-unsupported = { $text }, not supported yet
 chats-bot-items-region = Buttons and links in focused message
 chats-bot-items-region-description = Up and Down move between them, Enter activates. Shift Tab returns to the message.
@@ -322,6 +323,12 @@ chats-screen-share-stop = Stop sharing screen
 chats-screen-share-start = Share screen
 chats-screen-share-started = Sharing your screen with the call
 chats-screen-share-stopped = Screen sharing stopped. Your screen is no longer shared
+# Spoken when a screen share stops without the user asking, because the
+# program capturing the screen exited.
+chats-screen-share-capture-ended = Screen sharing stopped because the screen capture ended. Your screen is no longer shared
+# Spoken when a screen share stops without the user asking, because its own
+# connection to the video chat failed.
+chats-screen-share-connection-lost = Screen sharing stopped because its connection was lost. Your screen is no longer shared
 # Menu entries for a participant; $name is the participant's name.
 chats-participant-action-mute = Mute { $name } for everyone
 chats-participant-action-allow = Allow { $name } to speak
@@ -373,6 +380,7 @@ chats-channel-name = Channel name
 # $title is the new chat's name.
 chats-group-created = Group { $title } created
 chats-channel-created = Channel { $title } created
+chats-forum-created = Group { $title } created, with topics
 # How many people were added to a group or channel.
 chats-members-added = { $count ->
     [0] Nobody was added
@@ -430,9 +438,12 @@ chats-permission-send-video-messages = Send Video Messages
 chats-permission-send-polls = Send Polls
 chats-permission-embed-links = Embed Links
 chats-permission-send-reactions = Send Reactions
+# A member may change the tag shown beside their own messages.
+chats-permission-edit-tag = Change Their Own Tag
 chats-permission-add-users = Add Users
 chats-permission-pin-messages = Pin Messages
 chats-permission-change-info = Change Chat Info
+chats-permission-create-topics = Create Topics
 # A public link's name (t.me/name), checked before Telegram is asked.
 chats-username-empty = Enter a link.
 chats-username-too-short = Links must have at least 5 characters.
@@ -462,3 +473,14 @@ chats-edit-saved = { $count ->
     [one] { $count } change saved
    *[other] { $count } changes saved
 }
+
+## A message's details window: one label per row, followed by its value.
+
+details-message-id = Message ID
+details-chat-id = Chat ID
+details-sent = Sent
+details-edited = Edited
+details-sender = From
+details-sender-id = Sender ID
+details-forwarded-from = Forwarded from
+details-replies = Replies

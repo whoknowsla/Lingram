@@ -217,6 +217,8 @@ settings-calls-unavailable = Arama medyası kullanılamıyor
 # $script motoru kuran betiğin yoludur; kullanıcı onu çalıştırmak için bu
 # yolu yazar, bu yüzden hiç çevrilmez.
 settings-calls-unavailable-subtitle = { $script } betiğini çalıştırın, ardından Lingram'ı yeniden başlatın
+settings-calls-join-unmuted = Görüntülü sohbetlere mikrofon açık katıl
+settings-calls-join-unmuted-subtitle = Kapalıyken sessiz katılırsınız ve sesinizi kendiniz açarsınız. Yöneticilerin yeni katılımcıları sessize aldığı bir sohbette her durumda sessiz kalırsınız.
 settings-calls-engine = Arama medya motoru
 settings-calls-engine-no-version = NTgCalls, sürüm bildirilmedi
 settings-calls-camera = Kamera
@@ -277,6 +279,11 @@ settings-devices-remove-proxy-body = Adresi, portu ve giriş bilgileri silinir v
 settings-devices-direct = Doğrudan bağlan
 settings-devices-direct-subtitle = Hiçbir proxy kullanma
 settings-devices-direct-button = Proxy kullanma
+settings-devices-remove-all-proxies = Tüm proxy'leri kaldır
+settings-devices-remove-all-proxies-subtitle = Kayıtlı her proxy'yi kaldırır ve Lingram doğrudan bağlanır
+settings-devices-remove-all-proxies-button = Tümünü kaldır…
+settings-devices-remove-all-proxies-heading = Tüm proxy'ler kaldırılsın mı?
+settings-devices-remove-all-proxies-body = Kayıtlı her proxy, adresi ve oturum açma bilgileriyle birlikte kaldırılır ve Lingram Telegram'a doğrudan bağlanır. Bu geri alınamaz.
 settings-devices-connecting-directly = Doğrudan bağlanılıyor
 
 ## Proxy eklemek.

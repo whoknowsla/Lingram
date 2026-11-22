@@ -63,6 +63,129 @@ impl Session {
         })
     }
 
+    /// One member as the Members tab would list them, read from the server:
+    /// for acting on somebody met outside that list, such as on a line of
+    /// the event log. The status is read as [`Session::chat_member`] reads
+    /// it, so a menu built from this is as fresh as an editor's.
+    pub async fn chat_member_entry(
+        &self,
+        chat_id: ChatId,
+        member_id: MessageSender,
+    ) -> TdResult<ChatMemberEntry> {
+        let raw = self
+            .handle
+            .send_raw(json!({
+                "@type": "getChatMember",
+                "chat_id": chat_id,
+                "member_id": member_id.to_json(),
+            }))
+            .await?;
+        if known_member_status(&raw["status"]).is_none() {
+            return Err(TdError::Decode(format!(
+                "getChatMember returned an unknown status: {}",
+                raw["status"]["@type"].as_str().unwrap_or("none")
+            )));
+        }
+        let user = match member_id {
+            MessageSender::User(user_id) => self.fetch_user(user_id).await.ok(),
+            MessageSender::Chat(_) => None,
+        };
+        super::chats::member_entry(&raw, user, |id| {
+            self.store.with_chat(id, |chat| chat.title.clone())
+        })
+        .ok_or_else(|| TdError::Decode("getChatMember returned no member".into()))
+    }
+
+    /// How many people are waiting to join, read from TDLib rather than the
+    /// store: `chat.pending_join_requests` is not mirrored there.
+    pub async fn pending_join_requests(&self, chat_id: ChatId) -> TdResult<i64> {
+        let raw = self
+            .handle
+            .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
+            .await?;
+        Ok(crate::join_requests::pending_count(&raw))
+    }
+
+    /// One page of the people waiting to join, every invite link's at once
+    /// (`invite_link` empty), continuing after `after` when given.
+    pub async fn join_requests(
+        &self,
+        chat_id: ChatId,
+        after: Option<&crate::join_requests::JoinRequest>,
+        limit: i64,
+    ) -> TdResult<crate::join_requests::JoinRequestPage> {
+        let raw = self
+            .handle
+            .send_raw(json!({
+                "@type": "getChatJoinRequests",
+                "chat_id": chat_id,
+                "invite_link": "",
+                "query": "",
+                "offset_request": after.map_or(Value::Null, |request| request.to_json()),
+                "limit": limit.clamp(1, 100),
+            }))
+            .await?;
+        Ok(crate::join_requests::JoinRequestPage::parse(&raw))
+    }
+
+    /// Approves or declines one request. When `ban` is set the person is
+    /// then removed for good (`chatMemberStatusBanned` with no end), which
+    /// is what stops them asking again; the two requests are reported
+    /// separately, because the second can fail after the first did not.
+    pub async fn answer_join_request(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+        action: crate::join_requests::JoinRequestAction,
+    ) -> crate::join_requests::JoinRequestOutcome {
+        use crate::join_requests::{JoinRequestAction, JoinRequestOutcome};
+        let approve = action == JoinRequestAction::Approve;
+        let answered = self
+            .handle
+            .send_raw(json!({
+                "@type": "processChatJoinRequest",
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "approve": approve,
+            }))
+            .await;
+        if let Err(error) = answered {
+            return JoinRequestOutcome::Failed(error.to_string());
+        }
+        match action {
+            JoinRequestAction::Approve => JoinRequestOutcome::Approved,
+            JoinRequestAction::Decline => JoinRequestOutcome::Declined,
+            // The banned status carries one field, its end, and 0 is never:
+            // there is nothing else of theirs to carry through.
+            JoinRequestAction::DeclineAndBan => match self
+                .set_chat_member_status(
+                    chat_id,
+                    MessageSender::User(user_id),
+                    ChatMemberStatus::Banned {
+                        banned_until_date: 0,
+                    },
+                )
+                .await
+            {
+                Ok(()) => JoinRequestOutcome::DeclinedAndBanned,
+                Err(error) => JoinRequestOutcome::DeclinedNotBanned(error.to_string()),
+            },
+        }
+    }
+
+    /// Approves or declines every pending request at once.
+    pub async fn answer_all_join_requests(&self, chat_id: ChatId, approve: bool) -> TdResult<()> {
+        self.handle
+            .send_raw(json!({
+                "@type": "processChatJoinRequests",
+                "chat_id": chat_id,
+                "invite_link": "",
+                "approve": approve,
+            }))
+            .await
+            .map(drop)
+    }
+
     /// Adds one person to a group or channel.
     ///
     /// `addChatMember` answers `failedToAddMembers` rather than an error when

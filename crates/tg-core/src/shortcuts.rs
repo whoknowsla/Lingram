@@ -154,6 +154,24 @@ commands! {
         layer: Always,
         keys: Modified,
     }
+    /// The conversation's pinned messages, in the search window.
+    PinnedMessages {
+        id: "pinned-messages",
+        category: Conversation,
+        default: "<Control><Shift>p",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
+    /// The group's or channel's recent actions, for its administrators.
+    RecentActions {
+        id: "recent-actions",
+        category: Conversation,
+        default: "<Control><Shift>r",
+        heard_in: [Main],
+        layer: Always,
+        keys: Modified,
+    }
     RecordVoice {
         id: "record-voice",
         category: Conversation,

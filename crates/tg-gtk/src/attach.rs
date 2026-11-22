@@ -92,6 +92,7 @@ pub fn present_menu(anchor: &gtk::Widget, ctx: Ctx) {
                 Some(AttachAction::File) => choose_and_send(Rc::clone(&ctx), Kind::File),
                 Some(AttachAction::Poll) => create_poll(Rc::clone(&ctx)),
                 Some(AttachAction::Contact) => choose_contact(Rc::clone(&ctx)),
+                Some(AttachAction::Location) => send_location(Rc::clone(&ctx)),
                 None => {}
             }
         }
@@ -320,6 +321,101 @@ fn confirm_and_send(ctx: Rc<Ctx>, kind: Kind, path: String, file_name: String) {
             ctx.announcer
                 .announce(Class::Urgent, &sent_as.not_sent(&error.to_string()));
         }
+    });
+}
+
+/// Asks for a location as latitude and longitude, checks it as it is typed,
+/// and sends it. **Send** stays insensitive while the first problem is said
+/// in the status line; Cancel is the closing answer.
+fn send_location(ctx: Rc<Ctx>) {
+    (ctx.set_modal)(true);
+    let dialog = adw::AlertDialog::new(
+        Some(&t!("attach-location-heading")),
+        Some(&t!("attach-location-body")),
+    );
+    dialog.add_response("cancel", &t!("common-cancel"));
+    dialog.add_response("send", &t!("attach-location-send"));
+    dialog.set_response_appearance("send", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("send"));
+    dialog.set_close_response("cancel");
+    dialog.set_response_enabled("send", false);
+    let latitude = adw::EntryRow::builder()
+        .title(t!("attach-location-latitude"))
+        .build();
+    let longitude = adw::EntryRow::builder()
+        .title(t!("attach-location-longitude"))
+        .build();
+    let fields = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    fields.update_property(&[gtk::accessible::Property::Label(&t!(
+        "attach-location-heading"
+    ))]);
+    fields.append(&latitude);
+    fields.append(&longitude);
+    let status = crate::widgets::status_label("");
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    content.append(&fields);
+    content.append(&status);
+    dialog.set_extra_child(Some(&content));
+
+    let check = {
+        let dialog = dialog.downgrade();
+        let latitude = latitude.downgrade();
+        let longitude = longitude.downgrade();
+        let status = status.downgrade();
+        move || {
+            let (Some(dialog), Some(latitude), Some(longitude), Some(status)) = (
+                dialog.upgrade(),
+                latitude.upgrade(),
+                longitude.upgrade(),
+                status.upgrade(),
+            ) else {
+                return;
+            };
+            let result = tg_core::location::parse_coordinates(&latitude.text(), &longitude.text());
+            status.set_label(&match result {
+                Ok(_) => String::new(),
+                Err(problem) => tg_summary::coordinate_problem(problem),
+            });
+            dialog.set_response_enabled("send", result.is_ok());
+        }
+    };
+    let check = Rc::new(check);
+    for field in [&latitude, &longitude] {
+        let check = Rc::clone(&check);
+        field.connect_changed(move |_| check());
+    }
+    // Once at the start, so the status line says what is missing while Send
+    // is still unavailable.
+    check();
+    glib::spawn_future_local(async move {
+        let answer = dialog.choose_future(Some(&ctx.window)).await;
+        (ctx.set_modal)(false);
+        let coordinates = tg_core::location::parse_coordinates(&latitude.text(), &longitude.text());
+        let (answer, Ok((lat, lon))) = (answer, coordinates) else {
+            (ctx.restore_focus)();
+            return;
+        };
+        if answer != "send" {
+            (ctx.restore_focus)();
+            return;
+        }
+        match ctx
+            .session
+            .send_location(ctx.chat_id, ctx.topic, ctx.reply_to, lat, lon)
+            .await
+        {
+            Ok(()) => ctx
+                .announcer
+                .announce(Class::Info, &t!("attach-location-sent")),
+            Err(error) => ctx.announcer.announce(
+                Class::Urgent,
+                &t!("attach-location-failed", error = error.to_string()),
+            ),
+        }
+        (ctx.restore_focus)();
     });
 }
 

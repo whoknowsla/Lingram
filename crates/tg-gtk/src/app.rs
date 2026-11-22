@@ -773,6 +773,7 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
         Some(&t!("app-menu-saved-messages")),
         Some("nav.saved-messages"),
     );
+    places.append(Some(&t!("app-menu-read-all")), Some("nav.read-all"));
     menu.append_section(None, &places);
 
     // Creating a chat is where Telegram Desktop and Unigram both put it: in
@@ -782,6 +783,10 @@ pub(crate) fn fill_navigation_menu(menu: &gio::Menu, accounts: &[AccountRecord],
     create.append(Some(&t!("app-menu-new-group")), Some("nav.new-group"));
     create.append(Some(&t!("app-menu-new-channel")), Some("nav.new-channel"));
     menu.append_section(None, &create);
+
+    let premium = gio::Menu::new();
+    premium.append(Some(&t!("app-menu-premium")), Some("nav.premium"));
+    menu.append_section(None, &premium);
 
     let switcher = gio::Menu::new();
     for (position, record) in accounts.iter().enumerate() {
@@ -1276,6 +1281,82 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
         navigation_actions.add_action(&action);
     }
+
+    // -- Mark all as read -----------------------------------------------------
+    //
+    // Acts on the list on screen, after a question: every unread chat in it
+    // changes at once, and nothing undoes that.
+    let read_all = gio::SimpleAction::new("read-all", None);
+    read_all.connect_activate({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let window = gtk_window.downgrade();
+        let chats_selection = chats.selection_handle();
+        move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let list = chats_selection
+                .current_list()
+                .unwrap_or(tg_core::types::ChatListKey::Main);
+            let session = Arc::clone(&session);
+            let announcer = announcer.clone();
+            glib::spawn_future_local(async move {
+                let dialog = adw::AlertDialog::new(
+                    Some(&if list == tg_core::types::ChatListKey::Archive {
+                        t!("app-read-all-archive-heading")
+                    } else {
+                        t!("app-read-all-heading")
+                    }),
+                    Some(&t!("app-read-all-body")),
+                );
+                dialog.add_response("cancel", &t!("common-cancel"));
+                dialog.add_response("read", &t!("app-read-all-confirm"));
+                dialog.set_default_response(Some("cancel"));
+                dialog.set_close_response("cancel");
+                if dialog.choose_future(Some(&window)).await != "read" {
+                    return;
+                }
+                match session.read_chat_list(list).await {
+                    Ok(()) => announcer.announce(Class::Info, &t!("app-read-all-done")),
+                    Err(error) => announcer.announce(
+                        Class::Urgent,
+                        &t!("app-read-all-failed", error = error.to_string()),
+                    ),
+                }
+            });
+        }
+    });
+    navigation_actions.add_action(&read_all);
+
+    // -- Telegram Premium ----------------------------------------------------
+    //
+    // Per surface: the page is the account's own, and its payment link opens
+    // in this account's conversation.
+    let premium = gio::SimpleAction::new("premium", None);
+    premium.connect_activate({
+        let session = Arc::clone(session);
+        let announcer = announcer.clone();
+        let window = gtk_window.downgrade();
+        let chat_view = Rc::downgrade(&chat_view);
+        move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let chat_view = chat_view.clone();
+            crate::premium::present(
+                &window,
+                &session,
+                &announcer,
+                Rc::new(move |link| {
+                    if let Some(chat_view) = chat_view.upgrade() {
+                        chat_view.follow_link(link);
+                    }
+                }),
+            );
+        }
+    });
+    navigation_actions.add_action(&premium);
 
     // -- Tabs: Chats | Contacts | Settings --------------------------------
     // `adw::ViewStack` + `ViewSwitcher` give a real tab list to assistive
@@ -1934,6 +2015,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let search = Rc::clone(&search);
         let shell_window: gtk::Window = window.clone().upcast();
         let chats_list = chats.list.clone();
+        let chats_selection = chats.selection_handle();
         let announcer = announcer.clone();
         let settings_for_escape = Rc::clone(&settings_view);
         let contacts_for_escape = Rc::clone(&contacts_view);
@@ -1990,9 +2072,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                     &[search.entry.clone().upcast(), search.list.clone().upcast()],
                 );
             context.search_active = search.has_query();
+            context.chat_list_selecting = !in_conversation_window
+                && chats_selection.is_active()
+                && chats_selection.has_focus_within();
 
             match tg_core::interaction::resolve_escape(context) {
                 EscapeAction::Propagate => glib::Propagation::Proceed,
+                EscapeAction::ClearChatListSelection => {
+                    chats_selection.leave();
+                    glib::Propagation::Stop
+                }
                 EscapeAction::ClearSearch => {
                     search.reset();
                     focus::focus_list(&chats_list);
@@ -2367,8 +2456,14 @@ mod tests {
         assert_eq!(
             sections,
             vec![
-                vec!["Chats", "Archived Chats", "Saved Messages"],
+                vec![
+                    "Chats",
+                    "Archived Chats",
+                    "Saved Messages",
+                    "Mark All as Read"
+                ],
                 vec!["New Group", "New Channel"],
+                vec!["Telegram Premium"],
                 vec!["Ada", "Grace"],
                 vec!["Add Account"],
             ]
@@ -2385,8 +2480,8 @@ mod tests {
             .collect();
         fill_navigation_menu(&menu, &full, false);
         let sections = labels(&menu);
-        assert_eq!(sections.len(), 3);
-        assert_eq!(sections[2].len(), MAX_ACCOUNTS);
+        assert_eq!(sections.len(), 4);
+        assert_eq!(sections[3].len(), MAX_ACCOUNTS);
     }
 
     /// The menu's own words follow the language; the account names are data
@@ -2400,8 +2495,14 @@ mod tests {
         assert_eq!(
             labels(&menu),
             vec![
-                vec!["Sohbetler", "Arşivlenmiş sohbetler", "Kayıtlı Mesajlar"],
+                vec![
+                    "Sohbetler",
+                    "Arşivlenmiş sohbetler",
+                    "Kayıtlı Mesajlar",
+                    "Tümünü okundu say"
+                ],
                 vec!["Yeni grup", "Yeni kanal"],
+                vec!["Telegram Premium"],
                 vec!["Ada"],
                 vec!["Hesap ekle"],
             ]
@@ -2415,9 +2516,10 @@ mod tests {
         use gtk::prelude::*;
         let menu = gio::Menu::new();
         fill_navigation_menu(&menu, &[account(0, "Ada"), account(3, "Grace")], true);
-        // Section 0 is the places, section 1 the two create entries.
+        // Section 0 is the places, section 1 the two create entries,
+        // section 2 Telegram Premium.
         let accounts = menu
-            .item_link(2, gio::MENU_LINK_SECTION)
+            .item_link(3, gio::MENU_LINK_SECTION)
             .expect("accounts section");
         let targets: Vec<u32> = (0..accounts.n_items())
             .filter_map(|i| {

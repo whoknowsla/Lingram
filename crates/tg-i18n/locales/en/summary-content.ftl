@@ -39,6 +39,19 @@ content-downloading-unsized = Downloading, { $done } so far
 # The progress bar of a download, inside its message.
 content-download-bar = Download progress
 content-contact = Contact
+content-location = Location
+content-live-location = Live location
+content-venue = Venue
+# A place's coordinates, in degrees with a point: "latitude 41.00824,
+# longitude 28.97836". Negative is south or west.
+content-place-coordinates = latitude { $latitude }, longitude { $longitude }
+# How exact the sender's device says the coordinates are.
+content-place-accuracy = { $metres ->
+    [one] accurate to { $metres } metre
+   *[other] accurate to { $metres } metres
+}
+# A live location whose sender has stopped sharing it.
+content-live-location-ended = no longer updating
 content-poll = Poll
 # A closed poll, whose results will not change any more.
 content-poll-final = Final results
@@ -94,10 +107,22 @@ content-profile-members = Members
 content-profile-subscribers = Subscribers
 content-profile-account = Account
 content-profile-about = About
+# A row for something in the bio that can be followed; { $link } says what
+# it is and where it goes ("example.com", "@news, open chat").
+content-profile-bio-link = In the bio, { $link }
 content-profile-invite-link = Invite link
 content-profile-encryption = Encryption
 content-profile-self-destruct = Self-destruct timer
 content-profile-auto-delete = Auto-delete
+# The chat's own number, as bots and other clients address it.
+content-profile-id = ID
+# Why Telegram restricts this person's or this channel's content.
+content-profile-restriction = Restriction
+content-profile-sensitive = Content marked as sensitive
+# A bot's row: what it can read in the groups it is in.
+content-profile-group-messages = Group messages
+content-profile-bot-reads-all = Reads every message in its groups
+content-profile-bot-reads-addressed = Reads only commands and messages addressed to it
 content-type-bot = Bot
 content-type-secret-chat = Secret chat
 content-type-person = Person
@@ -161,6 +186,8 @@ content-media-all = { $shown } { $kind }
 ## Members
 
 content-member-bot = bot
+# A bot that can read every message in the group, not only commands.
+content-member-bot-reads-all = bot that reads every message
 content-member-creator = creator
 content-member-administrator = administrator
 content-member-restricted = restricted
@@ -384,3 +411,14 @@ content-size-bytes = { $count ->
     [one] { $count } byte
    *[other] { $count } bytes
 }
+
+## Join requests
+
+# When a person asked to join; { $when } is "today at 14:05" or a date.
+content-join-request-asked = asked { $when }
+content-join-requests-none = Nobody is waiting to join
+content-join-requests-count = { $count ->
+    [one] { $count } request to join
+   *[other] { $count } requests to join
+}
+content-join-requests-partial = { $shown } of { $total } requests to join

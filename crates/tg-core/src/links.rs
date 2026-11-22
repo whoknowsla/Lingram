@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 
-use crate::types::FormattedText;
+use crate::types::{FormattedText, Message, MessageContent};
 
 /// What activating one of these should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,42 @@ pub enum TelegramLink {
     Message {
         url: String,
     },
+    /// An invoice by name, paid through the ordinary checkout.
+    Invoice {
+        name: String,
+    },
+    /// A bot's named mini app (`t.me/bot/app`).
+    WebApp {
+        bot_username: String,
+        short_name: String,
+        start_parameter: String,
+    },
+    /// A bot's main mini app (`t.me/bot?startapp`).
+    MainWebApp {
+        bot_username: String,
+        start_parameter: String,
+    },
+    /// A bot's chat, started with a parameter (`t.me/bot?start=…`).
+    BotStart {
+        bot_username: String,
+        start_parameter: String,
+        /// TDLib says the start may be sent without asking; otherwise the
+        /// user is asked first, as a START button would.
+        autostart: bool,
+    },
+    /// The Telegram Premium page.
+    PremiumFeatures,
+    /// An article's Instant View; `fallback_url` is opened if it has none.
+    InstantView {
+        url: String,
+        fallback_url: String,
+    },
+    /// `tg://user?id=…`: a person named by their id. TDLib has no internal
+    /// link type for it and answers `internalLinkTypeUnknownDeepLink`, so the
+    /// id is read from the link that answer carries ([`link_user_id`]).
+    User {
+        user_id: i64,
+    },
     Unsupported {
         kind: String,
     },
@@ -99,11 +135,134 @@ impl TelegramLink {
                     TelegramLink::Message { url }
                 }
             }
+            "internalLinkTypeInvoice" => match text(v, "invoice_name") {
+                name if !name.is_empty() => TelegramLink::Invoice { name },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypeWebApp" => {
+                let bot_username = text(v, "bot_username");
+                let short_name = text(v, "web_app_short_name");
+                if bot_username.is_empty() || short_name.is_empty() {
+                    TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    }
+                } else {
+                    TelegramLink::WebApp {
+                        bot_username,
+                        short_name,
+                        start_parameter: text(v, "start_parameter"),
+                    }
+                }
+            }
+            "internalLinkTypeMainWebApp" => match text(v, "bot_username") {
+                bot_username if !bot_username.is_empty() => TelegramLink::MainWebApp {
+                    bot_username,
+                    start_parameter: text(v, "start_parameter"),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypeBotStart" => match text(v, "bot_username") {
+                bot_username if !bot_username.is_empty() => TelegramLink::BotStart {
+                    bot_username,
+                    start_parameter: text(v, "start_parameter"),
+                    autostart: v["autostart"].as_bool().unwrap_or(false),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypePremiumFeaturesPage" => TelegramLink::PremiumFeatures,
+            "internalLinkTypeInstantView" => match text(v, "url") {
+                url if !url.is_empty() => TelegramLink::InstantView {
+                    url,
+                    fallback_url: text(v, "fallback_url"),
+                },
+                _ => TelegramLink::Unsupported {
+                    kind: kind.to_owned(),
+                },
+            },
+            "internalLinkTypeUnknownDeepLink" => {
+                match link_user_id(v["link"].as_str().unwrap_or("")) {
+                    Some(user_id) => TelegramLink::User { user_id },
+                    None => TelegramLink::Unsupported {
+                        kind: kind.to_owned(),
+                    },
+                }
+            }
             _ => TelegramLink::Unsupported {
                 kind: kind.to_owned(),
             },
         }
     }
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or("").to_owned()
+}
+
+/// The person a `tg://user?id=…` link names, read the way TDLib reads one
+/// when such a link becomes a mention (`LinkManager::get_link_user_id`):
+/// the `tg:` scheme in any letter case, an optional `//`, the host `user`
+/// followed by an optional `/` and the query, and the first `id` parameter
+/// as a whole number. Anything else, and an id that is not positive, names
+/// nobody.
+pub fn link_user_id(url: &str) -> Option<i64> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("tg:")?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let rest = rest.strip_prefix("user")?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let query = rest.strip_prefix('?')?;
+    let query = query.split('#').next().unwrap_or_default();
+    let id = query
+        .split('&')
+        .find_map(|parameter| {
+            let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+            (key == "id").then_some(value)
+        })?
+        .parse::<i64>()
+        .ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Everything in a message that can be followed, in reading order: the
+/// links in its text, and after them, for a place, **Open in map**.
+///
+/// The map is OpenStreetMap's page for the coordinates (`Place::map_url`),
+/// an ordinary `https` link that the launch policy opens in the browser.
+/// TDLib has no address for a bare location, and asking an outside service
+/// for one would hand it where the sender is; the map is opened only when
+/// the user asks.
+pub fn message_activatables(message: &Message) -> Vec<MessageLink> {
+    let mut links = message
+        .formatted_text()
+        .map(message_links)
+        .unwrap_or_default();
+    if let MessageContent::Place(place) = &message.content {
+        if let Some(url) = place.map_url() {
+            links.push(MessageLink {
+                label: tg_i18n::t!("core-link-open-map"),
+                action: LinkAction::Open(url),
+            });
+        }
+    }
+    links
+}
+
+/// The activatable entities of a person's bio, in reading order.
+///
+/// The same entities a message's links come from, less the bot commands: a
+/// `/command` in a message sends it to that chat, and a bio has no chat to
+/// send it to.
+pub fn profile_links(text: &FormattedText) -> Vec<MessageLink> {
+    message_links(text)
+        .into_iter()
+        .filter(|link| !matches!(link.action, LinkAction::Command(_)))
+        .collect()
 }
 
 /// Destination returned by `getMessageLinkInfo`. A topic-only link can have
@@ -756,6 +915,121 @@ mod tests {
             TelegramLink::parse(&json!({"@type": "internalLinkTypeStickerSet"})),
             TelegramLink::Unsupported { .. }
         ));
+    }
+
+    /// TDLib answers `tg://user?id=` as an unknown deep link; the person is
+    /// read out of the link it hands back, and any other unknown link stays
+    /// unsupported.
+    #[test]
+    fn a_user_link_names_the_person_tdlib_did_not_resolve() {
+        assert_eq!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeUnknownDeepLink",
+                "link": "tg://user?id=123456",
+            })),
+            TelegramLink::User { user_id: 123_456 }
+        );
+        assert!(matches!(
+            TelegramLink::parse(&json!({
+                "@type": "internalLinkTypeUnknownDeepLink",
+                "link": "tg://something?id=5",
+            })),
+            TelegramLink::Unsupported { .. }
+        ));
+    }
+
+    /// The shapes TDLib's own reading accepts, and the near misses it does
+    /// not.
+    #[test]
+    fn a_user_link_is_read_as_tdlib_reads_it() {
+        for (link, id) in [
+            ("tg://user?id=42", 42),
+            ("TG://USER?ID=42", 42),
+            ("tg:user?id=42", 42),
+            ("tg://user/?id=42", 42),
+            ("tg://user?x=1&id=42&id=7", 42),
+            ("tg://user?id=42#fragment", 42),
+        ] {
+            assert_eq!(link_user_id(link), Some(id), "{link}");
+        }
+        for link in [
+            "tg://username?id=42",
+            "tg://user",
+            "tg://user#?id=42",
+            "tg://user?id=",
+            "tg://user?id=abc",
+            "tg://user?id=-5",
+            "tg://user?id=0",
+            "https://t.me/user?id=42",
+        ] {
+            assert_eq!(link_user_id(link), None, "{link}");
+        }
+    }
+
+    /// A place offers its map after whatever its text links to; a text
+    /// message offers only its links; a place that is no point offers none.
+    #[test]
+    fn a_place_offers_its_map() {
+        let message =
+            |content: Value| Message::parse(&json!({"id": 5, "chat_id": 9, "content": content}));
+        let venue = message(json!({
+            "@type": "messageVenue",
+            "venue": {
+                "location": {"latitude": 51.5, "longitude": -0.125},
+                "title": "Square",
+                "address": "",
+            },
+        }));
+        assert_eq!(
+            message_activatables(&venue),
+            vec![MessageLink {
+                label: "Open in map".into(),
+                action: LinkAction::Open(
+                    "https://www.openstreetmap.org/?mlat=51.50000&mlon=-0.12500\
+                     #map=17/51.50000/-0.12500"
+                        .into()
+                ),
+            }]
+        );
+        let nowhere = message(json!({
+            "@type": "messageLocation",
+            "location": {"latitude": 123.0, "longitude": 0.0},
+        }));
+        assert!(message_activatables(&nowhere).is_empty());
+        let text = message(json!({
+            "@type": "messageText",
+            "text": {
+                "@type": "formattedText",
+                "text": "see example.com",
+                "entities": [entity(4, 11, json!({"@type": "textEntityTypeUrl"}))],
+            },
+        }));
+        assert_eq!(message_activatables(&text).len(), 1);
+    }
+
+    /// A bio keeps its links, mentions, mail and phone numbers, but a
+    /// command there has no chat to be sent to.
+    #[test]
+    fn a_bio_offers_its_links_but_not_its_commands() {
+        let bio = formatted(
+            "@news /start a@b.co",
+            vec![
+                entity(0, 5, json!({"@type": "textEntityTypeMention"})),
+                entity(6, 6, json!({"@type": "textEntityTypeBotCommand"})),
+                entity(13, 6, json!({"@type": "textEntityTypeEmailAddress"})),
+            ],
+        );
+        let actions: Vec<LinkAction> = profile_links(&bio)
+            .into_iter()
+            .map(|link| link.action)
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                LinkAction::Mention("@news".into()),
+                LinkAction::Email("a@b.co".into()),
+            ]
+        );
     }
 
     #[test]

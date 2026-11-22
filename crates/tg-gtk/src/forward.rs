@@ -3,9 +3,15 @@
 //! Unigram routes every forward through a chat chooser and then calls
 //! `forwardMessages` per target with the `send_copy` / `remove_caption`
 //! options (`ChooseChatsViewModel.cs:728`,
-//! `subsystem-message-operations.md`). This is the same flow with one target
-//! at a time: a search box over the same three searches the sidebar uses, a
-//! result list, and the "without quoting" option.
+//! `subsystem-message-operations.md`). Here: a search box over the same
+//! three searches the sidebar uses, a result list, and the "without quoting"
+//! and "remove captions" options.
+//!
+//! Forwarding takes one chat or several. `Enter` forwards to the focused
+//! chat at once, as it always has. Each chat row is also a check box: `Space`
+//! ticks it, and once anything is ticked `Enter` and the **Forward** button
+//! send to every ticked chat instead, one request per chat, and the outcome
+//! is said for all of them together.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,15 +36,22 @@ struct Picker {
     session: Arc<Session>,
     announcer: Announcer,
     list: gtk::ListBox,
+    /// Rows are check boxes and several chats may be chosen.
+    multiple: bool,
+    /// The ticked chats, in the order they were ticked; kept across
+    /// searches, so a chat found in one search stays chosen in the next.
+    chosen: RefCell<Vec<ChatId>>,
+    /// Sends to every ticked chat; shown while any is.
+    send_chosen: RefCell<Option<gtk::Button>>,
     /// Chat id per rendered row; `None` for section headers.
     rows: RefCell<Vec<Option<ChatId>>>,
     generation: std::cell::Cell<u64>,
     timer: RefCell<Option<glib::SourceId>>,
 }
 
-/// What a chosen chat is handed: the session and announcer that outlive the
-/// picker, the chat, and its title when it has one.
-type OnChosen = Box<dyn Fn(Arc<Session>, Announcer, ChatId, Option<String>)>;
+/// What the chosen chats are handed: the session and announcer that outlive
+/// the picker, and each chat with its title when it has one.
+type OnChosen = Box<dyn Fn(Arc<Session>, Announcer, Vec<(ChatId, Option<String>)>)>;
 
 /// Opens the picker. `message_ids` are forwarded from `from_chat_id` to
 /// whichever chat the user activates.
@@ -56,24 +69,48 @@ pub fn present(
     send_copy.update_property(&[gtk::accessible::Property::Label(&t!(
         "forward-without-author"
     ))]);
-    let option = send_copy.downgrade();
+    // Captions can be left out only of copies: a forward that quotes its
+    // author always carries the message as it was.
+    let remove_caption = gtk::CheckButton::with_label(&t!("forward-remove-captions"));
+    remove_caption.set_sensitive(false);
+    send_copy.connect_toggled({
+        let remove_caption = remove_caption.downgrade();
+        move |check| {
+            if let Some(remove_caption) = remove_caption.upgrade() {
+                remove_caption.set_sensitive(check.is_active());
+                if !check.is_active() {
+                    remove_caption.set_active(false);
+                }
+            }
+        }
+    });
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    options.append(&send_copy);
+    options.append(&remove_caption);
+    let copy_option = send_copy.downgrade();
+    let caption_option = remove_caption.downgrade();
     open_picker(
         session,
         announcer,
         parent,
         &t!("forward-title", count = message_ids.len()),
         &t!("forward-search-label"),
-        Some(send_copy.upcast_ref()),
-        Box::new(move |session, announcer, chat_id, title| {
-            let send_copy = option.upgrade().is_some_and(|check| check.is_active());
+        Some(options.upcast_ref()),
+        true,
+        Box::new(move |session, announcer, targets| {
+            let send_copy = copy_option.upgrade().is_some_and(|check| check.is_active());
+            let remove_caption = send_copy
+                && caption_option
+                    .upgrade()
+                    .is_some_and(|check| check.is_active());
             forward(
                 session,
                 announcer,
-                chat_id,
-                title,
+                targets,
                 from_chat_id,
                 message_ids.clone(),
                 send_copy,
+                remove_caption,
             );
         }),
     );
@@ -94,7 +131,11 @@ pub fn present_contact(
         &t!("contacts-share-title", name = name.as_str()),
         &t!("contacts-share-search-label", name = name.as_str()),
         None,
-        Box::new(move |session, announcer, chat_id, title| {
+        false,
+        Box::new(move |session, announcer, targets| {
+            let Some((chat_id, title)) = targets.into_iter().next() else {
+                return;
+            };
             let user = user.clone();
             let name = name.clone();
             glib::spawn_future_local(async move {
@@ -133,6 +174,7 @@ pub fn present_contact(
 /// uses, the result list, and `option` under it when the purpose has one.
 /// `search_label` names the search field by what choosing a chat will do,
 /// since the field is where focus starts.
+#[allow(clippy::too_many_arguments)]
 fn open_picker(
     session: &Arc<Session>,
     announcer: &Announcer,
@@ -140,6 +182,7 @@ fn open_picker(
     title: &str,
     search_label: &str,
     option: Option<&gtk::Widget>,
+    multiple: bool,
     on_chosen: OnChosen,
 ) {
     let window = gtk::Window::builder()
@@ -158,7 +201,11 @@ fn open_picker(
         .build();
     entry.update_property(&[
         gtk::accessible::Property::Label(search_label),
-        gtk::accessible::Property::Description(&t!("forward-search-description")),
+        gtk::accessible::Property::Description(&if multiple {
+            t!("forward-search-description")
+        } else {
+            t!("forward-search-description-single")
+        }),
     ]);
 
     let list = gtk::ListBox::builder()
@@ -182,12 +229,24 @@ fn open_picker(
     if let Some(option) = option {
         content.append(option);
     }
+    let send_chosen = multiple.then(|| {
+        let button = gtk::Button::builder()
+            .halign(gtk::Align::End)
+            .visible(false)
+            .css_classes(["suggested-action"])
+            .build();
+        content.append(&button);
+        button
+    });
     window.set_child(Some(&content));
 
     let picker = Rc::new(Picker {
         session: Arc::clone(session),
         announcer: announcer.clone(),
         list: list.clone(),
+        multiple,
+        chosen: RefCell::new(Vec::new()),
+        send_chosen: RefCell::new(send_chosen.clone()),
         rows: RefCell::new(Vec::new()),
         generation: std::cell::Cell::new(0),
         timer: RefCell::new(None),
@@ -254,97 +313,242 @@ fn open_picker(
         }
     ));
 
-    list.connect_row_activated(clone!(
-        #[weak]
-        picker,
-        #[strong]
-        announcer,
-        #[weak]
-        window,
-        move |_, row| {
-            let Ok(index) = usize::try_from(row.index()) else {
+    let on_chosen: Rc<OnChosen> = Rc::new(on_chosen);
+    let choose = {
+        let picker = Rc::downgrade(&picker);
+        let announcer = announcer.clone();
+        let window = window.downgrade();
+        let on_chosen = Rc::clone(&on_chosen);
+        Rc::new(move |focused: Option<ChatId>| {
+            let (Some(picker), Some(window)) = (picker.upgrade(), window.upgrade()) else {
                 return;
             };
-            let Some(chat_id) = picker.rows.borrow().get(index).copied().flatten() else {
-                return;
+            // Ticked chats win over the focused one: they are what the
+            // check boxes led the user to expect.
+            let chosen = picker.chosen.borrow().clone();
+            let targets: Vec<ChatId> = if chosen.is_empty() {
+                focused.into_iter().collect()
+            } else {
+                chosen
             };
-            let title = picker
-                .session
-                .store
-                .chat(chat_id)
-                .map(|c| c.title)
-                .filter(|t| !t.is_empty());
+            if targets.is_empty() {
+                return;
+            }
+            let targets = targets
+                .into_iter()
+                .map(|chat_id| {
+                    let title = picker
+                        .session
+                        .store
+                        .chat(chat_id)
+                        .map(|c| c.title)
+                        .filter(|t| !t.is_empty());
+                    (chat_id, title)
+                })
+                .collect();
             // The session, not the picker: the picker goes with the window
             // closed below, and the request outlives both. Read before the
             // window closes, so an option inside it still answers.
             let session = Arc::clone(&picker.session);
-            on_chosen(session, announcer.clone(), chat_id, title);
+            on_chosen(session, announcer.clone(), targets);
             window.close();
+        })
+    };
+    list.connect_row_activated(clone!(
+        #[weak]
+        picker,
+        #[strong]
+        choose,
+        move |_, row| {
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
+            let chat_id = picker.rows.borrow().get(index).copied().flatten();
+            if chat_id.is_some() || !picker.chosen.borrow().is_empty() {
+                choose(chat_id);
+            }
         }
     ));
+    if let Some(button) = &send_chosen {
+        let choose = Rc::clone(&choose);
+        button.connect_clicked(move |_| choose(None));
+    }
+    if multiple {
+        // Capture phase: `gtk::ListBox` binds Space to "activate the cursor
+        // row" at class level, and Space must tick the row instead.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&picker);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            use gtk::gdk::{Key, ModifierType};
+            let Some(picker) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if !matches!(key, Key::space | Key::KP_Space)
+                || state.intersects(ModifierType::CONTROL_MASK | ModifierType::ALT_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let row = picker.list.focus_child().and_downcast::<gtk::ListBoxRow>();
+            let chat_id = row
+                .and_then(|row| usize::try_from(row.index()).ok())
+                .and_then(|index| picker.rows.borrow().get(index).copied().flatten());
+            if let Some(chat_id) = chat_id {
+                toggle_chosen(&picker, chat_id);
+            }
+            glib::Propagation::Stop
+        });
+        list.add_controller(keys);
+    }
 
     focus::ignore_horizontal_arrows(&list);
     window.present();
     entry.grab_focus();
 }
 
-/// Forwards the messages and says what really went.
+/// Ticks or unticks a chat, redraws its row and says how many are chosen.
+fn toggle_chosen(picker: &Rc<Picker>, chat_id: ChatId) {
+    let now_chosen = {
+        let mut chosen = picker.chosen.borrow_mut();
+        match chosen.iter().position(|id| *id == chat_id) {
+            Some(index) => {
+                chosen.remove(index);
+                false
+            }
+            None => {
+                chosen.push(chat_id);
+                true
+            }
+        }
+    };
+    let count = picker.chosen.borrow().len();
+    let index = picker
+        .rows
+        .borrow()
+        .iter()
+        .position(|row| *row == Some(chat_id));
+    if let Some(row) = index.and_then(|index| picker.list.row_at_index(index as i32)) {
+        set_checked(&row, now_chosen);
+    }
+    if let Some(button) = picker.send_chosen.borrow().as_ref() {
+        button.set_visible(count > 0);
+        button.set_label(&t!("forward-to-chosen", chats = count));
+    }
+    picker.announcer.announce(
+        Class::Info,
+        &if now_chosen {
+            t!("forward-chat-ticked", chats = count)
+        } else {
+            t!("forward-chat-unticked", chats = count)
+        },
+    );
+}
+
+fn set_checked(row: &gtk::ListBoxRow, checked: bool) {
+    row.update_state(&[gtk::accessible::State::Checked(if checked {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    })]);
+    if checked {
+        row.add_css_class("checked");
+    } else {
+        row.remove_css_class("checked");
+    }
+}
+
+/// Forwards the messages to every target, one after another, and says what
+/// really went: all of it in one sentence, or how far it got and why not.
 fn forward(
     session: Arc<Session>,
     announcer: Announcer,
-    chat_id: ChatId,
-    title: Option<String>,
+    targets: Vec<(ChatId, Option<String>)>,
     from_chat_id: ChatId,
     ids: Vec<MessageId>,
     send_copy: bool,
+    remove_caption: bool,
 ) {
     let count = ids.len();
-    // Captions travel with the messages: the only option this picker
-    // offers is "without quoting" (`send_copy`).
-    let remove_caption = false;
     glib::spawn_future_local(async move {
-        match session
-            .forward_messages(chat_id, from_chat_id, ids, send_copy, remove_caption)
-            .await
-        {
-            Ok(sent) if sent == count => {
-                announcer.announce(Class::Info, &forwarded(count, title.as_deref()))
-            }
-            // TDLib refuses single messages with a null in the
-            // answer, not with an error: say what really went.
-            Ok(sent) => {
-                tracing::warn!(
-                    to_chat_id = chat_id,
+        let chats = targets.len();
+        let mut complete = 0;
+        let mut first_problem: Option<String> = None;
+        let mut only_title = None;
+        // The chats that did not get everything, named so the user knows
+        // where to try again.
+        let mut failed: Vec<String> = Vec::new();
+        for (chat_id, title) in targets {
+            let name = title
+                .as_deref()
+                .map(tg_core::text::sanitize_spoken)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| t!("forward-unnamed-chat"));
+            match session
+                .forward_messages(
+                    chat_id,
+                    None,
                     from_chat_id,
-                    count,
-                    sent,
-                    "some messages could not be forwarded"
-                );
-                announcer.announce(
-                    Class::Urgent,
-                    &if sent == 0 {
-                        t!("forward-none", count = count)
-                    } else {
-                        t!("forward-partial", sent = sent, count = count)
-                    },
+                    ids.clone(),
+                    send_copy,
+                    remove_caption,
                 )
+                .await
+            {
+                Ok(sent) if sent == count => {
+                    complete += 1;
+                    only_title = title;
+                }
+                // TDLib refuses single messages with a null in the answer,
+                // not with an error: say what really went.
+                Ok(sent) => {
+                    tracing::warn!(
+                        to_chat_id = chat_id,
+                        from_chat_id,
+                        count,
+                        sent,
+                        "some messages could not be forwarded"
+                    );
+                    failed.push(name.clone());
+                    first_problem.get_or_insert_with(|| {
+                        if sent == 0 {
+                            t!("forward-none", count = count)
+                        } else {
+                            t!("forward-partial", sent = sent, count = count)
+                        }
+                    });
+                }
+                Err(error) => {
+                    // The announcement carries the reason; the log keeps
+                    // what is needed to find out why. Never the titles:
+                    // those are the user's chats.
+                    tracing::warn!(
+                        %error,
+                        to_chat_id = chat_id,
+                        from_chat_id,
+                        count,
+                        "forwarding messages failed"
+                    );
+                    failed.push(name.clone());
+                    first_problem
+                        .get_or_insert_with(|| t!("forward-failed", error = error.to_string()));
+                }
             }
-            Err(error) => {
-                // The announcement carries the reason; the log keeps what is
-                // needed to find out why. Never the titles: those are the
-                // user's chats.
-                tracing::warn!(
-                    %error,
-                    to_chat_id = chat_id,
-                    from_chat_id,
-                    count,
-                    "forwarding messages failed"
-                );
-                announcer.announce(
-                    Class::Urgent,
-                    &t!("forward-failed", error = error.to_string()),
-                )
-            }
+        }
+        match (first_problem, chats) {
+            (None, 1) => announcer.announce(Class::Info, &forwarded(count, only_title.as_deref())),
+            (None, _) => announcer.announce(
+                Class::Info,
+                &t!("forward-done-many", count = count, chats = chats),
+            ),
+            (Some(problem), 1) => announcer.announce(Class::Urgent, &problem),
+            (Some(problem), _) => announcer.announce(
+                Class::Urgent,
+                &format!(
+                    "{} {} {problem}",
+                    t!("forward-done-some", done = complete, chats = chats),
+                    t!("forward-failed-chats", names = failed.join(", "))
+                ),
+            ),
         }
     });
 }
@@ -453,9 +657,21 @@ fn render(picker: &Rc<Picker>, rows: &[SearchRow]) {
                     .margin_end(8)
                     .accessible_role(gtk::AccessibleRole::Presentation)
                     .build();
-                let widget_row = gtk::ListBoxRow::builder().child(&label).build();
+                // A check box to assistive technology where several chats
+                // can be chosen; the role is fixed when the row is built.
+                let widget_row = if picker.multiple {
+                    gtk::ListBoxRow::builder()
+                        .accessible_role(gtk::AccessibleRole::Checkbox)
+                        .child(&label)
+                        .build()
+                } else {
+                    gtk::ListBoxRow::builder().child(&label).build()
+                };
                 // One accessible node per row, like every other list here.
                 widget_row.update_property(&[gtk::accessible::Property::Label(&title)]);
+                if picker.multiple {
+                    set_checked(&widget_row, picker.chosen.borrow().contains(&chat.id));
+                }
                 picker.list.append(&widget_row);
                 ids.push(Some(chat.id));
             }

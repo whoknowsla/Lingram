@@ -103,29 +103,95 @@ impl Controller {
             .unwrap_or(MemberFilter::Recent)
     }
 
-    /// The chat facts every decision and every editor needs, re-read from the
-    /// store rather than captured: an account promoted or demoted while the
-    /// window is open must not keep the menu it had.
     fn facts(&self) -> Option<ChatFacts> {
-        let chat = self.session.store.chat(self.chat_id)?;
-        Some(ChatFacts {
-            chat_id: self.chat_id,
-            kind: chat.kind,
-            title: chat.title.clone(),
-            // The topic-management right exists only in a forum, so the
-            // rights editor asks the supergroup rather than assuming.
-            is_forum: self
-                .session
-                .store
-                .supergroup(chat.supergroup_id)
-                .is_some_and(|group| group.is_forum),
-            permissions: chat.permissions,
-            my_status: self
-                .session
-                .store
-                .member_status(&chat)
-                .unwrap_or(ChatMemberStatus::Member),
-        })
+        chat_facts(&self.session, self.chat_id)
+    }
+}
+
+/// The chat facts every decision and every editor needs, re-read from the
+/// store rather than captured: an account promoted or demoted while a window
+/// is open must not keep the menu it had.
+pub(crate) fn chat_facts(session: &Session, chat_id: ChatId) -> Option<ChatFacts> {
+    let chat = session.store.chat(chat_id)?;
+    Some(ChatFacts {
+        chat_id,
+        kind: chat.kind,
+        title: chat.title.clone(),
+        // The topic-management right exists only in a forum, so the rights
+        // editor asks the supergroup rather than assuming.
+        is_forum: session
+            .store
+            .supergroup(chat.supergroup_id)
+            .is_some_and(|group| group.is_forum),
+        permissions: chat.permissions,
+        my_status: session
+            .store
+            .member_status(&chat)
+            .unwrap_or(ChatMemberStatus::Member),
+    })
+}
+
+/// What this account may do about `member`, as menu lines: the pure
+/// `moderation::member_menu`, so every surface that offers it offers the
+/// same and the editors accept what it offers.
+pub(crate) fn member_menu_lines(
+    session: &Session,
+    facts: &ChatFacts,
+    member: &ChatMemberEntry,
+) -> Vec<menu::MenuLine> {
+    let my_id = session.store.my_id();
+    let context = MemberContext {
+        kind: facts.kind,
+        my_status: facts.my_status,
+        member_status: member.status,
+        member_user_id: member.user_id,
+        invited_by_me: member.inviter_user_id != 0 && member.inviter_user_id == my_id,
+        my_id,
+    };
+    let is_channel = facts.kind.is_channel();
+    menu::lines(&moderation::member_menu(&context), |action| MenuItem {
+        id: action.id().to_owned(),
+        label: action.label(is_channel).to_owned(),
+        accelerator: None,
+    })
+}
+
+/// Carries out one of [`member_menu_lines`]' entries. The editors open over
+/// `window`; `after` runs once an editor has closed, and `open_chat` opens
+/// the member's private chat.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_member_menu_action(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    window: &gtk::Window,
+    id: &str,
+    member: &ChatMemberEntry,
+    facts: ChatFacts,
+    after: Rc<dyn Fn()>,
+    open_chat: impl FnOnce(&ChatMemberEntry) + 'static,
+) {
+    match id {
+        _ if id == MemberAction::OpenChat.id() => open_chat(member),
+        _ if id == (MemberAction::Promote { editing: false }).id() => {
+            member_edit::present_admin(session, announcer, window, facts, member.clone(), after)
+        }
+        _ if id == (MemberAction::Restrict { editing: false }).id() => {
+            member_edit::present_restriction(
+                session,
+                announcer,
+                window,
+                facts,
+                member.clone(),
+                after,
+            )
+        }
+        _ if id == MemberAction::Remove.id() => {
+            member_edit::confirm_removal(session, announcer, window, facts, member.clone(), after)
+        }
+        _ if id == MemberAction::Reinstate.id() => {
+            member_edit::reinstate(session, announcer, facts, member.clone(), after)
+        }
+        other => tracing::debug!(action = other, "unhandled member action"),
     }
 }
 
@@ -560,20 +626,7 @@ fn open_member_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
     let Some(facts) = controller.facts() else {
         return;
     };
-    let context = MemberContext {
-        kind: facts.kind,
-        my_status: facts.my_status,
-        member_status: member.status,
-        member_user_id: member.user_id,
-        invited_by_me: member.inviter_user_id != 0
-            && member.inviter_user_id == controller.session.store.my_id(),
-        my_id: controller.session.store.my_id(),
-    };
-    let lines = menu::lines(&moderation::member_menu(&context), |action| MenuItem {
-        id: action.id().to_owned(),
-        label: action.label(controller.is_channel).to_owned(),
-        accelerator: None,
-    });
+    let lines = member_menu_lines(&controller.session, &facts, &member);
     if lines.is_empty() {
         // Nothing this account may do about this person. Saying so is better
         // than a menu key that appears broken.
@@ -651,61 +704,52 @@ fn run_member_action(
             reload(&controller);
         }
     });
-    match id {
-        _ if id == MemberAction::OpenChat.id() => open_member_chat(controller, member),
-        _ if id == (MemberAction::Promote { editing: false }).id() => member_edit::present_admin(
-            &controller.session,
-            &controller.announcer,
-            &window,
-            facts,
-            member.clone(),
-            after,
-        ),
-        _ if id == (MemberAction::Restrict { editing: false }).id() => {
-            member_edit::present_restriction(
-                &controller.session,
-                &controller.announcer,
-                &window,
-                facts,
-                member.clone(),
-                after,
+    let opening = Rc::clone(controller);
+    run_member_menu_action(
+        &controller.session,
+        &controller.announcer,
+        &window,
+        id,
+        member,
+        facts,
+        after,
+        move |member| {
+            let closing = opening.window.clone();
+            let (session, announcer) = (Arc::clone(&opening.session), opening.announcer.clone());
+            open_member_chat(
+                &session,
+                &announcer,
+                member,
+                Rc::new(move |chat_id| {
+                    if let Some(window) = closing.upgrade() {
+                        window.close();
+                    }
+                    (opening.on_open_chat)(chat_id);
+                }),
             )
-        }
-        _ if id == MemberAction::Remove.id() => member_edit::confirm_removal(
-            &controller.session,
-            &controller.announcer,
-            &window,
-            facts,
-            member.clone(),
-            after,
-        ),
-        _ if id == MemberAction::Reinstate.id() => member_edit::reinstate(
-            &controller.session,
-            &controller.announcer,
-            facts,
-            member.clone(),
-            after,
-        ),
-        other => tracing::debug!(action = other, "unhandled member action"),
-    }
+        },
+    );
 }
 
-fn open_member_chat(controller: &Rc<Controller>, member: &ChatMemberEntry) {
+/// Opens a member's private chat once TDLib has it; `open_chat` closes
+/// whatever window the member was chosen in and opens the conversation.
+pub(crate) fn open_member_chat(
+    session: &Arc<Session>,
+    announcer: &Announcer,
+    member: &ChatMemberEntry,
+    open_chat: Rc<dyn Fn(ChatId)>,
+) {
     let user_id = member.user_id;
     if user_id == 0 {
         return;
     }
-    let controller = Rc::clone(controller);
+    let session = Arc::clone(session);
+    let announcer = announcer.clone();
     let name = member.name.clone();
     glib::spawn_future_local(async move {
-        match controller.session.private_chat_id(user_id).await {
-            Ok(chat_id) => {
-                if let Some(window) = controller.window.upgrade() {
-                    window.close();
-                }
-                (controller.on_open_chat)(chat_id);
-            }
-            Err(error) => controller.announcer.announce(
+        match session.private_chat_id(user_id).await {
+            Ok(chat_id) => open_chat(chat_id),
+            Err(error) => announcer.announce(
                 Class::Urgent,
                 &t!(
                     "members-open-chat-failed",

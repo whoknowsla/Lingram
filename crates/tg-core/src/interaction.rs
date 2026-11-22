@@ -21,6 +21,8 @@ pub enum EscapeAction {
     CloseCompletion,
     /// Clear the search query and leave the results.
     ClearSearch,
+    /// Leave the chat list's multi-select mode, unticking every chat.
+    ClearChatListSelection,
     /// Leave multi-select mode (`interaction-invariants.md §9`: selection
     /// unwinds before anything else on the chat surface).
     ClearSelection,
@@ -58,6 +60,10 @@ pub struct EscapeContext {
     pub focus_in_search: bool,
     /// A search query is currently entered.
     pub search_active: bool,
+    /// The chat list is choosing several chats and keyboard focus is in it,
+    /// in the window Escape was pressed in. Filled in by the shell, which
+    /// owns the chat list.
+    pub chat_list_selecting: bool,
     /// The history is in multi-select mode.
     pub selection_active: bool,
     /// A voice message is being recorded.
@@ -89,16 +95,19 @@ pub struct EscapeContext {
 ///    key must not reach past the search to the conversation behind it —
 ///    a completion list left showing over the message box included, since
 ///    Ctrl+K moves focus into the search without closing it;
-/// 4. the composer's completion list →
+/// 4. chats being chosen in the chat list, with focus there →
+///    [`ClearChatListSelection`](EscapeAction::ClearChatListSelection): the
+///    check boxes come off before anything behind the list is undone;
+/// 5. the composer's completion list →
 ///    [`CloseCompletion`](EscapeAction::CloseCompletion);
-/// 5. no conversation open → `Propagate`;
-/// 6. multi-select → [`ClearSelection`](EscapeAction::ClearSelection);
-/// 7. a reply or edit header → [`CancelHeader`](EscapeAction::CancelHeader);
-/// 8. focus in the history → [`JumpBack`](EscapeAction::JumpBack) while the
+/// 6. no conversation open → `Propagate`;
+/// 7. multi-select → [`ClearSelection`](EscapeAction::ClearSelection);
+/// 8. a reply or edit header → [`CancelHeader`](EscapeAction::CancelHeader);
+/// 9. focus in the history → [`JumpBack`](EscapeAction::JumpBack) while the
 ///    jump stack holds an origin, else
 ///    [`FocusComposer`](EscapeAction::FocusComposer), or
 ///    [`CloseChat`](EscapeAction::CloseChat) in a chat with no message box;
-/// 9. anywhere else in the conversation → `CloseChat`.
+/// 10. anywhere else in the conversation → `CloseChat`.
 pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
     if context.dialog_open {
         return EscapeAction::Propagate;
@@ -115,6 +124,9 @@ pub fn resolve_escape(context: EscapeContext) -> EscapeAction {
         } else {
             EscapeAction::Propagate
         };
+    }
+    if context.chat_list_selecting {
+        return EscapeAction::ClearChatListSelection;
     }
     if context.completion_open {
         return EscapeAction::CloseCompletion;
@@ -583,6 +595,38 @@ mod tests {
     #[test]
     fn escape_from_composer_closes_the_conversation() {
         assert_eq!(resolve_escape(open()), EscapeAction::CloseChat);
+    }
+
+    #[test]
+    fn chosen_chats_are_unticked_before_anything_behind_the_list() {
+        // With a conversation open and its history selecting too, Escape in
+        // the chat list unwinds the list's own mode first.
+        let context = EscapeContext {
+            chat_list_selecting: true,
+            selection_active: true,
+            completion_open: true,
+            ..open()
+        };
+        assert_eq!(
+            resolve_escape(context),
+            EscapeAction::ClearChatListSelection
+        );
+        // And with no conversation at all.
+        let context = EscapeContext {
+            chat_list_selecting: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_escape(context),
+            EscapeAction::ClearChatListSelection
+        );
+        // A dialog over the list answers the key itself.
+        let context = EscapeContext {
+            chat_list_selecting: true,
+            dialog_open: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_escape(context), EscapeAction::Propagate);
     }
 
     #[test]

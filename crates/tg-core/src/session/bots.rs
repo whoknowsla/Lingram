@@ -265,12 +265,12 @@ impl Session {
     /// message identity rather than data from the buy button itself.
     pub async fn payment_form(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
+        theme: Option<Value>,
     ) -> TdResult<payment::PaymentForm> {
         let response = self
             .handle
-            .send_raw(payment_form_request(chat_id, message_id))
+            .send_raw(payment_form_request(invoice, theme))
             .await?;
         payment::PaymentForm::parse(&response).map_err(|error| TdError::Decode(error.to_string()))
     }
@@ -279,16 +279,13 @@ impl Session {
     /// plus any delivery methods the bot offers.
     pub async fn validate_order_info(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
         order_info: &payment::OrderInfo,
         allow_save: bool,
     ) -> TdResult<payment::ValidatedOrderInfo> {
         let response = self
             .handle
-            .send_raw(validate_order_info_request(
-                chat_id, message_id, order_info, allow_save,
-            ))
+            .send_raw(validate_order_info_request(invoice, order_info, allow_save))
             .await?;
         // Read leniently, an answer of any other kind would come out as an
         // order with no id and no delivery methods: a seller's answer this
@@ -306,13 +303,12 @@ impl Session {
     /// card number or security code.
     pub async fn send_payment_form(
         &self,
-        chat_id: ChatId,
-        message_id: MessageId,
+        invoice: &payment::InputInvoice,
         submission: &PaymentSubmission<'_>,
     ) -> TdResult<payment::PaymentResult> {
         let response = self
             .handle
-            .send_raw(send_payment_form_request(chat_id, message_id, submission))
+            .send_raw(send_payment_form_request(invoice, submission))
             .await?;
         // Read leniently, an answer of any other kind would come out as
         // "not completed, nothing to verify" — a decline the server never
@@ -399,9 +395,12 @@ impl Session {
     /// forward with `null` in its place rather than with an error, so the
     /// request succeeding says nothing about each message; the caller says
     /// what really happened.
+    /// `topic` is the thread or forum topic the messages go to in the target
+    /// chat; `None` for the chat itself.
     pub async fn forward_messages(
         &self,
         to_chat_id: ChatId,
+        topic: Option<MessageTopic>,
         from_chat_id: ChatId,
         mut message_ids: Vec<MessageId>,
         send_copy: bool,
@@ -413,6 +412,7 @@ impl Session {
             .send_raw(json!({
                 "@type": "forwardMessages",
                 "chat_id": to_chat_id,
+                "topic_id": topic.map(MessageTopic::to_json),
                 "from_chat_id": from_chat_id,
                 "message_ids": message_ids,
                 "send_copy": send_copy,
@@ -444,6 +444,7 @@ impl Session {
         &self,
         chat_id: ChatId,
         message_id: MessageId,
+        notify: bool,
         only_for_self: bool,
     ) -> TdResult<()> {
         self.handle
@@ -451,7 +452,7 @@ impl Session {
                 "@type": "pinChatMessage",
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "disable_notification": false,
+                "disable_notification": !notify,
                 "only_for_self": only_for_self,
             }))
             .await

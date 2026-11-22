@@ -5,8 +5,12 @@
 //! Pure functions over `tg-core` types; no GTK, no I/O.
 
 mod contacts;
+mod details;
+mod premium;
 mod shortcuts;
 pub use contacts::*;
+pub use details::*;
+pub use premium::*;
 pub use shortcuts::*;
 
 use tg_core::accounts::AccountRecord;
@@ -384,11 +388,16 @@ pub fn message_search_result_label(msg: &Message, sender_name: &str, now_unix: i
 /// on. It is deliberately not the *displayed* value everywhere: copying
 /// "Last seen recently" is nothing anyone wants, and a row that silently
 /// does nothing on Enter is worse than one that is plainly inert.
+///
+/// `link` is set instead on a row that stands for something in the bio a
+/// person can follow: Enter on it does what activating that link in a
+/// message does, and the row is a link rather than a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRow {
     pub name: String,
     pub value: String,
     pub copy: Option<String>,
+    pub link: Option<MessageLink>,
 }
 
 impl ProfileRow {
@@ -397,6 +406,7 @@ impl ProfileRow {
             name,
             value: value.into(),
             copy: None,
+            link: None,
         }
     }
 
@@ -405,13 +415,28 @@ impl ProfileRow {
             name,
             value: value.into(),
             copy: Some(copy.into()),
+            link: None,
+        }
+    }
+
+    fn followable(link: &MessageLink) -> ProfileRow {
+        ProfileRow {
+            name: t!("content-profile-about"),
+            value: message_link_label(link),
+            copy: None,
+            link: Some(link.clone()),
         }
     }
 
     /// How the row is spoken: the name, the value, and — where activation
     /// copies — the fact that it does, because a keyboard promise that is
-    /// not announced is a keyboard promise nobody uses.
+    /// not announced is a keyboard promise nobody uses. A link row's role
+    /// already promises Enter, so it says where the link is and where it
+    /// goes.
     pub fn narration(&self) -> String {
+        if self.link.is_some() {
+            return t!("content-profile-bio-link", link = self.value.as_str());
+        }
         match &self.copy {
             Some(_) => t!(
                 "content-profile-row-copyable",
@@ -449,6 +474,36 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         }
     };
     rows.push(ProfileRow::plain(t!("content-profile-type"), type_name));
+    // Straight after the type: a restriction explains why the rest of the
+    // chat may be missing, and nothing else on the page would say so.
+    let restriction: Vec<String> = [
+        profile.restriction_reason.trim().to_owned(),
+        if profile.has_sensitive_content {
+            t!("content-profile-sensitive")
+        } else {
+            String::new()
+        },
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect();
+    if !restriction.is_empty() {
+        rows.push(ProfileRow::plain(
+            t!("content-profile-restriction"),
+            restriction.join(". "),
+        ));
+    }
+    // What a bot can see of a group is a privacy fact about everyone in it.
+    if profile.user_kind == Some(UserKind::Bot) {
+        rows.push(ProfileRow::plain(
+            t!("content-profile-group-messages"),
+            if profile.reads_all_group_messages {
+                t!("content-profile-bot-reads-all")
+            } else {
+                t!("content-profile-bot-reads-addressed")
+            },
+        ));
+    }
 
     if !profile.username.trim().is_empty() {
         let username = format!("@{}", profile.username.trim().trim_start_matches('@'));
@@ -507,6 +562,9 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
             about.clone(),
             about,
         ));
+        // Each thing in the bio that can be followed, straight after the
+        // bio it was heard in. The bio row itself still copies.
+        rows.extend(profile.about_links.iter().map(ProfileRow::followable));
     }
     if !profile.invite_link.trim().is_empty() {
         rows.push(ProfileRow::copyable(
@@ -528,6 +586,17 @@ pub fn chat_profile_rows(profile: &ChatProfile, now_unix: i64) -> Vec<ProfileRow
         rows.push(ProfileRow::plain(
             t!("content-profile-auto-delete"),
             self_destruct_timer_label(profile.message_auto_delete_time),
+        ));
+    }
+    // Last: the number is for passing on, to a bot or another client, and
+    // the least of what a listener arrowing down the page wants first. As
+    // digits, never grouped, so what is copied is what TDLib reads.
+    if profile.id != 0 {
+        let id = profile.id.to_string();
+        rows.push(ProfileRow::copyable(
+            t!("content-profile-id"),
+            id.clone(),
+            id,
         ));
     }
     rows
@@ -628,7 +697,13 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
     // items of a list.
     if member.is_bot {
         label.push_str(", ");
-        label.push_str(&t!("content-member-bot"));
+        // A bot that reads every message is the one fact about it that
+        // concerns everybody else in the chat.
+        label.push_str(&if member.reads_all_group_messages {
+            t!("content-member-bot-reads-all")
+        } else {
+            t!("content-member-bot")
+        });
     }
     let standing = match member.status {
         ChatMemberStatus::Creator { .. } => Some(t!("content-member-creator")),
@@ -643,6 +718,44 @@ pub fn chat_member_label(member: &ChatMemberEntry) -> String {
         label.push_str(&standing);
     }
     label
+}
+
+/// One request to join, as a single sentence: who, when they asked, and the
+/// bio the request carries, which is all an administrator has to decide on.
+pub fn join_request_label(
+    name: &str,
+    username: &str,
+    request: &tg_core::join_requests::JoinRequest,
+    now_unix: i64,
+) -> String {
+    let mut parts = vec![tg_core::text::sanitize_spoken(name.trim())];
+    let username = username.trim().trim_start_matches('@');
+    if !username.is_empty() {
+        parts.push(format!("@{username}"));
+    }
+    let when = relative_time(request.date, now_unix);
+    if !when.is_empty() {
+        parts.push(t!("content-join-request-asked", when = when));
+    }
+    parts.push(request.bio.clone());
+    parts.retain(|part| !part.is_empty());
+    parts.join(", ")
+}
+
+/// What the join request list says about itself once a page has loaded.
+pub fn join_request_summary(shown: usize, total: i64) -> String {
+    if shown == 0 {
+        return t!("content-join-requests-none");
+    }
+    if total > shown as i64 {
+        t!(
+            "content-join-requests-partial",
+            shown = shown,
+            total = total
+        )
+    } else {
+        t!("content-join-requests-count", count = shown)
+    }
 }
 
 /// What the Members list says about itself once a page has loaded.
@@ -1129,6 +1242,7 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
                 parts.push(phone_number_display(&contact.phone_number));
             }
         }
+        MessageContent::Place(place) => push_place(&mut parts, place, details),
         MessageContent::Other { kind, caption } => {
             parts.push(kind.clone());
             push_caption(&mut parts, caption);
@@ -1136,6 +1250,43 @@ fn compose_summary(content: &MessageContent, details: bool) -> String {
     }
     parts.retain(|p| !p.is_empty());
     parts.join(", ")
+}
+
+/// A place as a preview names it — its kind, and a venue's name — and as a
+/// message reads it: the venue's address, the coordinates and how exact they
+/// are. A live location that has stopped says so; while it runs no time is
+/// promised, because TDLib does not update the count it sent.
+fn push_place(parts: &mut Vec<String>, place: &tg_core::types::Place, details: bool) {
+    use tg_core::types::PlaceKind;
+    match &place.kind {
+        PlaceKind::Location => parts.push(t!("content-location")),
+        PlaceKind::LiveLocation { .. } => parts.push(t!("content-live-location")),
+        PlaceKind::Venue { title, address } => {
+            parts.push(t!("content-venue"));
+            parts.push(title.trim().to_owned());
+            if details {
+                parts.push(address.trim().to_owned());
+            }
+        }
+    }
+    if !details {
+        return;
+    }
+    if place.is_valid() {
+        let (latitude, longitude) = place.coordinates();
+        parts.push(t!(
+            "content-place-coordinates",
+            latitude = latitude,
+            longitude = longitude
+        ));
+        let metres = place.horizontal_accuracy.round() as i64;
+        if metres > 0 {
+            parts.push(t!("content-place-accuracy", metres = metres));
+        }
+    }
+    if place.kind == (PlaceKind::LiveLocation { expires_in: 0 }) {
+        parts.push(t!("content-live-location-ended"));
+    }
 }
 
 /// A phone number as TDLib keeps it (digits only) written the way it is
@@ -2153,6 +2304,11 @@ pub fn message_link_label(link: &MessageLink) -> String {
     // it), so it is cleaned here, where it becomes a label.
     let label = tg_core::text::sanitize_spoken(&link.label);
     match &link.action {
+        // A `tg://user?id=` link opens a person's chat like a mention does;
+        // its "host" would be the word "user".
+        LinkAction::Open(url) if tg_core::links::link_user_id(url).is_some() => {
+            t!("chats-link-open-chat", name = label)
+        }
         LinkAction::Open(url) => {
             if label_reveals_target(&label, url) {
                 label
@@ -2188,6 +2344,9 @@ pub fn menu_button_label(button: &MenuButton) -> String {
         ButtonAction::Copy(_) => t!("chats-button-copies", text = text),
         ButtonAction::User(_) => t!("chats-button-opens-chat", text = text),
         ButtonAction::Buy => t!("chats-button-checkout", text = text),
+        ButtonAction::WebApp(_) | ButtonAction::KeyboardWebApp { .. } => {
+            t!("chats-button-mini-app", text = text)
+        }
         ButtonAction::Unsupported(_) => t!("chats-button-unsupported", text = text),
         // A callback or a text button simply does what it says.
         ButtonAction::Callback(_) | ButtonAction::SendText(_) => text,
@@ -2700,6 +2859,33 @@ pub fn screen_share_announcement(sharing: bool) -> String {
     }
 }
 
+/// Spoken, `Class::Urgent` as every screen-share announcement is, once the
+/// engine confirms a share has ended, naming why when the user did not ask.
+///
+/// A share that stops by itself is the case that most needs saying: nothing
+/// the user did prompted it, and without this the button would just change
+/// back. Every cause ends the same way the plain stop does, because "your
+/// screen is no longer shared" is the question the user has open.
+pub fn screen_share_ended(cause: ScreenShareEnd) -> String {
+    match cause {
+        ScreenShareEnd::Stopped => t!("chats-screen-share-stopped"),
+        ScreenShareEnd::CaptureEnded => t!("chats-screen-share-capture-ended"),
+        ScreenShareEnd::ConnectionLost => t!("chats-screen-share-connection-lost"),
+    }
+}
+
+/// Why a screen share ended. Mirrors `tg_gtk::call_native::ShareEnd`, kept
+/// here so the sentence and the reason cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenShareEnd {
+    /// The user stopped it, or the call it belonged to ended.
+    Stopped,
+    /// The program capturing the screen exited.
+    CaptureEnded,
+    /// The share's own connection to the call failed.
+    ConnectionLost,
+}
+
 /// Which control a call refused. Mirrors `tg_gtk::call_native::Control`, kept
 /// here so the sentence and the reason cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2861,7 +3047,7 @@ pub fn remote_media_status(microphone_muted: bool, camera_on: Option<bool>) -> S
 /// The window title of the create flow.
 pub fn new_chat_title(kind: NewChatKind) -> String {
     match kind {
-        NewChatKind::Group => t!("chats-new-group"),
+        NewChatKind::Group | NewChatKind::Forum => t!("chats-new-group"),
         NewChatKind::Channel => t!("chats-new-channel"),
     }
 }
@@ -2879,6 +3065,7 @@ pub fn chat_name_label(is_channel: bool) -> String {
 pub fn chat_created_announcement(kind: NewChatKind, title: &str) -> String {
     match kind {
         NewChatKind::Group => t!("chats-group-created", title = title),
+        NewChatKind::Forum => t!("chats-forum-created", title = title),
         NewChatKind::Channel => t!("chats-channel-created", title = title),
     }
 }
@@ -3017,9 +3204,11 @@ pub fn permission_label(flag: PermissionFlag) -> String {
         PermissionFlag::SendPolls => t!("chats-permission-send-polls"),
         PermissionFlag::AddLinkPreviews => t!("chats-permission-embed-links"),
         PermissionFlag::ReactToMessages => t!("chats-permission-send-reactions"),
+        PermissionFlag::EditTag => t!("chats-permission-edit-tag"),
         PermissionFlag::InviteUsers => t!("chats-permission-add-users"),
         PermissionFlag::PinMessages => t!("chats-permission-pin-messages"),
         PermissionFlag::ChangeInfo => t!("chats-permission-change-info"),
+        PermissionFlag::CreateTopics => t!("chats-permission-create-topics"),
     }
 }
 
@@ -3169,6 +3358,7 @@ mod chats_turkish_tests {
             chat_id: 1,
             sender_user_id: Some(5),
             sender_chat_id: None,
+            via_bot_user_id: None,
             date: now,
             edit_date: now,
             is_outgoing: true,
@@ -3323,6 +3513,29 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_ends_by_itself_says_why_and_that_the_screen_is_private() {
+        let causes = [
+            ScreenShareEnd::Stopped,
+            ScreenShareEnd::CaptureEnded,
+            ScreenShareEnd::ConnectionLost,
+        ];
+        let sentences: Vec<String> = causes.into_iter().map(screen_share_ended).collect();
+        for sentence in &sentences {
+            assert!(sentence.contains("no longer shared"), "{sentence}");
+        }
+        assert_eq!(sentences[0], screen_share_announcement(false));
+        assert!(sentences[1].contains("capture ended"), "{}", sentences[1]);
+        assert!(
+            sentences[2].contains("connection was lost"),
+            "{}",
+            sentences[2]
+        );
+        for (index, sentence) in sentences.iter().enumerate() {
+            assert!(!sentences[index + 1..].contains(sentence), "{sentence}");
+        }
+    }
+
+    #[test]
     fn a_share_that_would_not_stop_says_the_screen_may_still_be_out() {
         // The one control failure that is not merely something that did not
         // happen. "Could not be stopped" alone leaves the user with no idea
@@ -3448,6 +3661,7 @@ mod tests {
             chat_id: 1,
             sender_user_id: Some(5),
             sender_chat_id: None,
+            via_bot_user_id: None,
             date: 1_700_000_000,
             edit_date: 0,
             is_outgoing: outgoing,
@@ -3806,6 +4020,28 @@ mod tests {
         assert_eq!(profile_tab_label(ProfileTab::Media, true), "Media");
     }
 
+    /// A request is one sentence: who, when, and the bio it carries.
+    #[test]
+    fn a_join_request_says_who_when_and_their_bio() {
+        let request = tg_core::join_requests::JoinRequest {
+            user_id: 5,
+            date: NOW - 60,
+            bio: "Photographer".into(),
+        };
+        let label = join_request_label("Ada", "@ada", &request, NOW);
+        assert!(label.starts_with("Ada, @ada, asked "), "{label}");
+        assert!(label.ends_with(", Photographer"), "{label}");
+        let quiet = tg_core::join_requests::JoinRequest {
+            user_id: 5,
+            date: 0,
+            bio: String::new(),
+        };
+        assert_eq!(join_request_label("Ada", "", &quiet, NOW), "Ada");
+        assert_eq!(join_request_summary(0, 0), "Nobody is waiting to join");
+        assert_eq!(join_request_summary(2, 2), "2 requests to join");
+        assert_eq!(join_request_summary(50, 80), "50 of 80 requests to join");
+    }
+
     #[test]
     fn a_member_row_carries_the_standing_that_explains_it() {
         let member = |name: &str, status, is_bot| ChatMemberEntry {
@@ -3817,6 +4053,7 @@ mod tests {
             username: String::new(),
             status,
             is_bot,
+            reads_all_group_messages: false,
         };
         assert_eq!(
             chat_member_label(&member(
@@ -3838,6 +4075,12 @@ mod tests {
         assert_eq!(
             chat_member_label(&member("Helper", ChatMemberStatus::Member, true)),
             "Helper, bot"
+        );
+        let mut reader = member("Logger", ChatMemberStatus::Member, true);
+        reader.reads_all_group_messages = true;
+        assert_eq!(
+            chat_member_label(&reader),
+            "Logger, bot that reads every message"
         );
         let mut named = member("Cleo", ChatMemberStatus::Member, false);
         named.username = "cleo".into();
@@ -3896,6 +4139,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name);
@@ -3935,6 +4179,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         let rows = chat_profile_rows(&profile, NOW);
         let row = |name: &str| rows.iter().find(|row| row.name == name).expect(name);
@@ -3954,6 +4199,99 @@ mod tests {
         );
         assert_eq!(row("Type").narration(), "Type, Channel");
         assert_eq!(profile_row_copied(row("Username")), "Username copied");
+    }
+
+    /// The bio still copies, and each thing in it that can be followed is
+    /// a row of its own straight after it.
+    #[test]
+    fn a_bio_lists_what_can_be_followed_after_it() {
+        let profile = ChatProfile {
+            about: "Writing at example.com, news in @daily".into(),
+            about_links: vec![
+                MessageLink {
+                    label: "example.com".into(),
+                    action: LinkAction::Open("example.com".into()),
+                },
+                MessageLink {
+                    label: "@daily".into(),
+                    action: LinkAction::Mention("@daily".into()),
+                },
+            ],
+            ..ChatProfile::bare(5, ChatKind::Private { user_id: 5 }, "Ada".into())
+        };
+        let rows = chat_profile_rows(&profile, NOW);
+        let about = rows
+            .iter()
+            .position(|row| row.name == "About" && row.link.is_none())
+            .expect("the bio row");
+        assert!(rows[about].copy.is_some());
+        let links = &rows[about + 1..about + 3];
+        assert_eq!(links[0].narration(), "In the bio, example.com");
+        assert_eq!(links[1].narration(), "In the bio, @daily, open chat");
+        assert!(links
+            .iter()
+            .all(|row| row.copy.is_none() && row.link.is_some()));
+        // A tg://user link names the person it opens, not the word "user".
+        assert_eq!(
+            message_link_label(&MessageLink {
+                label: "Ada".into(),
+                action: LinkAction::Open("tg://user?id=5".into()),
+            }),
+            "Ada, open chat"
+        );
+    }
+
+    /// The id is the last row and copies as plain digits; a restriction is
+    /// said right after the type; a bot says what it can read.
+    #[test]
+    fn the_id_restriction_and_bot_access_rows() {
+        let channel = ChatProfile {
+            restriction_reason: "Unavailable in your country".into(),
+            has_sensitive_content: true,
+            ..ChatProfile::bare(
+                -1_001_234_567_890,
+                ChatKind::Supergroup { is_channel: true },
+                "News".into(),
+            )
+        };
+        let rows = chat_profile_rows(&channel, NOW);
+        assert_eq!(rows[1].name, "Restriction");
+        assert_eq!(
+            rows[1].value,
+            "Unavailable in your country. Content marked as sensitive"
+        );
+        let id = rows.last().expect("an id row");
+        assert_eq!(id.copy.as_deref(), Some("-1001234567890"));
+        assert_eq!(id.narration(), "ID, -1001234567890, press Enter to copy");
+
+        let bot = |reads| ChatProfile {
+            user_kind: Some(UserKind::Bot),
+            reads_all_group_messages: reads,
+            ..ChatProfile::bare(9, ChatKind::Private { user_id: 9 }, "Helper".into())
+        };
+        let access = |profile: &ChatProfile| {
+            chat_profile_rows(profile, NOW)
+                .into_iter()
+                .find(|row| row.name == "Group messages")
+                .map(|row| row.value)
+        };
+        assert_eq!(
+            access(&bot(true)).as_deref(),
+            Some("Reads every message in its groups")
+        );
+        assert_eq!(
+            access(&bot(false)).as_deref(),
+            Some("Reads only commands and messages addressed to it")
+        );
+        let person = ChatProfile {
+            user_kind: Some(UserKind::Regular),
+            ..bot(true)
+        };
+        assert_eq!(access(&person), None);
+        // Nothing restricted, nothing said.
+        assert!(chat_profile_rows(&person, NOW)
+            .iter()
+            .all(|row| row.name != "Restriction"));
     }
 
     #[test]
@@ -4815,6 +5153,7 @@ mod tests {
             can_report: false,
             can_read_event_log: false,
             supergroup_id: 0,
+            ..ChatProfile::bare(0, ChatKind::BasicGroup, String::new())
         };
         assert_eq!(profile_display_title(&profile), "Deleted account");
         profile.title = "  Alice  ".to_owned();
@@ -4822,6 +5161,62 @@ mod tests {
         profile.title = String::new();
         profile.kind = ChatKind::Supergroup { is_channel: false };
         assert_eq!(profile_display_title(&profile), "Unnamed chat");
+    }
+
+    /// A preview names the kind and a venue; the message reads the address,
+    /// the coordinates and how exact they are, and a stopped live location.
+    #[test]
+    fn a_place_is_read_in_full_and_previewed_short() {
+        use tg_core::types::{Place, PlaceKind};
+        let place = |kind| {
+            MessageContent::Place(Place {
+                latitude: 41.008_24,
+                longitude: -28.978_36,
+                horizontal_accuracy: 19.6,
+                kind,
+            })
+        };
+        let venue = place(PlaceKind::Venue {
+            title: "Old Bazaar".into(),
+            address: "Market Street 1".into(),
+        });
+        assert_eq!(content_summary(&venue), "Venue, Old Bazaar");
+        assert_eq!(
+            content_details(&venue),
+            "Venue, Old Bazaar, Market Street 1, latitude 41.00824, longitude -28.97836, \
+             accurate to 20 metres"
+        );
+        assert_eq!(content_summary(&place(PlaceKind::Location)), "Location");
+        assert_eq!(
+            content_details(&place(PlaceKind::LiveLocation { expires_in: 0 })),
+            "Live location, latitude 41.00824, longitude -28.97836, accurate to 20 metres, \
+             no longer updating"
+        );
+        assert_eq!(
+            content_details(&place(PlaceKind::LiveLocation { expires_in: 60 })),
+            "Live location, latitude 41.00824, longitude -28.97836, accurate to 20 metres"
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                content_details(&place(PlaceKind::Location)),
+                "Konum, enlem 41.00824, boylam -28.97836, 20 metre hassasiyetle"
+            );
+        });
+    }
+
+    /// A group with topics is created from the New Group window and says
+    /// what it became.
+    #[test]
+    fn a_forum_is_announced_as_a_group_with_topics() {
+        assert_eq!(new_chat_title(NewChatKind::Forum), "New Group");
+        assert_eq!(
+            chat_created_announcement(NewChatKind::Forum, "Team"),
+            "Group Team created, with topics"
+        );
+        assert_eq!(
+            chat_created_announcement(NewChatKind::Group, "Team"),
+            "Group Team created"
+        );
     }
 
     #[test]

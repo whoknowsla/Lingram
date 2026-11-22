@@ -111,6 +111,7 @@ chats-button-opens-host = { $text }, { $host } sitesini açar
 chats-button-copies = { $text }, metni kopyalar
 chats-button-opens-chat = { $text }, bir sohbet açar
 chats-button-checkout = { $text }, güvenli ödeme sayfasını açar
+chats-button-mini-app = { $text }, mini uygulama açar
 chats-button-unsupported = { $text }, henüz desteklenmiyor
 chats-bot-items-region = Odaktaki mesajın düğmeleri ve bağlantıları
 chats-bot-items-region-description = Yukarı ok ve Aşağı ok aralarında gezinir, Enter etkinleştirir. Shift Tab mesaja döner.
@@ -230,6 +231,12 @@ chats-screen-share-stop = Ekran paylaşımını durdur
 chats-screen-share-start = Ekranı paylaş
 chats-screen-share-started = Ekranınız aramada paylaşılıyor
 chats-screen-share-stopped = Ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
+# Ekranı yakalayan program kapandığı için ekran paylaşımı kullanıcı istemeden
+# durduğunda söylenir.
+chats-screen-share-capture-ended = Ekran yakalama sona erdiği için ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
+# Ekran paylaşımının görüntülü sohbete kendi bağlantısı koptuğu için paylaşım
+# kullanıcı istemeden durduğunda söylenir.
+chats-screen-share-connection-lost = Bağlantısı koptuğu için ekran paylaşımı durdu. Ekranınız artık paylaşılmıyor
 chats-participant-action-mute = { $name } adlı katılımcının sesini herkes için kapat
 chats-participant-action-allow = { $name } adlı katılımcıya konuşma izni ver
 chats-participant-action-lower-hand = { $name } adlı katılımcının elini indir
@@ -273,6 +280,7 @@ chats-group-name = Grup adı
 chats-channel-name = Kanal adı
 chats-group-created = Grup oluşturuldu: { $title }
 chats-channel-created = Kanal oluşturuldu: { $title }
+chats-forum-created = Konulu grup oluşturuldu: { $title }
 chats-members-added = { $count ->
     [0] Kimse eklenmedi
    *[other] { $count } üye eklendi
@@ -319,9 +327,11 @@ chats-permission-send-video-messages = Görüntülü mesaj gönderme
 chats-permission-send-polls = Anket gönderme
 chats-permission-embed-links = Bağlantı önizlemesi ekleme
 chats-permission-send-reactions = Tepki gönderme
+chats-permission-edit-tag = Kendi etiketini değiştirme
 chats-permission-add-users = Kullanıcı ekleme
 chats-permission-pin-messages = Mesaj sabitleme
 chats-permission-change-info = Sohbet bilgilerini değiştirme
+chats-permission-create-topics = Konu oluşturma
 chats-username-empty = Bir bağlantı girin.
 chats-username-too-short = Bağlantı en az 5 karakter olmalıdır.
 chats-username-too-long = Bağlantı 32 karakterden uzun olamaz.
@@ -345,3 +355,12 @@ chats-edit-saved = { $count ->
     [0] Hiçbir şey değiştirilmedi
    *[other] { $count } değişiklik kaydedildi
 }
+
+details-message-id = Mesaj kimliği
+details-chat-id = Sohbet kimliği
+details-sent = Gönderilme
+details-edited = Düzenlenme
+details-sender = Gönderen
+details-sender-id = Gönderen kimliği
+details-forwarded-from = İletildiği yer
+details-replies = Yanıtlar

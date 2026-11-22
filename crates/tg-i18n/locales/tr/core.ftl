@@ -7,6 +7,7 @@ core-attach-photo = Fotoğraf…
 core-attach-file = Dosya…
 core-attach-poll = Anket oluştur…
 core-attach-contact = Kişi…
+core-attach-location = Konum…
 
 ## Mesajın bağlam menüsü.
 
@@ -21,6 +22,11 @@ core-message-copy-phone = Telefon numarasını kopyala
 core-message-select = Seç
 core-message-copy-text = Metni kopyala
 core-message-copy-link = Bağlantıyı kopyala
+core-message-save-to-saved = Kayıtlı Mesajlara kaydet
+core-message-send-again = Burada yeniden gönder
+core-message-search-from-sender = Bu gönderenin mesajları
+core-message-details = Mesaj ayrıntıları
+core-message-instant-view = Makaleyi Lingram'da oku
 core-message-open-poll = Anketi aç
 core-message-save-as = Farklı kaydet…
 core-message-retry = Yeniden göndermeyi dene
@@ -57,6 +63,33 @@ core-chat-unblock-bot = Botun engelini kaldır
 core-chat-report = Şikâyet et…
 core-chat-delete = Sohbeti sil
 core-chat-call-submenu = Ara
+
+## Sohbet listesinde sohbetler seçiliyken açılan menü. $count, girişin
+## değiştireceği seçili sohbet sayısıdır.
+
+core-chat-select = Seç
+core-chats-archive = { $count } sohbeti arşivle
+core-chats-unarchive = { $count } sohbeti arşivden çıkar
+core-chats-pin = { $count } sohbeti en üste sabitle
+core-chats-unpin = { $count } sohbetin sabitlemesini kaldır
+core-chats-mute = { $count } sohbeti sessize al
+core-chats-unmute = { $count } sohbetin sesini aç
+core-chats-mark-read = { $count } sohbeti okundu olarak işaretle
+core-chats-mark-unread = { $count } sohbeti okunmadı olarak işaretle
+core-chats-clear-history = { $count } sohbetin geçmişini temizle
+core-chats-delete = { $count } sohbeti sil
+core-chats-clear-selection = Seçimi temizle
+core-chats-archived = { $count } sohbet arşivlendi
+core-chats-unarchived = { $count } sohbet arşivden çıkarıldı
+core-chats-pinned = { $count } sohbet sabitlendi
+core-chats-unpinned = { $count } sohbetin sabitlemesi kaldırıldı
+core-chats-muted = { $count } sohbet sessize alındı
+core-chats-unmuted = { $count } sohbetin sesi açıldı
+core-chats-marked-read = { $count } sohbet okundu olarak işaretlendi
+core-chats-marked-unread = { $count } sohbet okunmadı olarak işaretlendi
+core-chats-cleared = { $count } sohbetin geçmişi temizlendi
+core-chats-deleted = { $count } sohbet silindi
+core-chats-failed = { $count } sohbet değiştirilemedi: { $error }
 
 ## Kişiler sekmesi: sıralama ve bir kişinin menüsü.
 
@@ -158,6 +191,13 @@ core-password-on-no-email = Açık, kurtarma e-postası yok
 
 core-proxy-summary = { $server }:{ $port }, { $kind }
 core-proxy-summary-in-use = { $server }:{ $port }, { $kind }, kullanımda
+core-proxies-none-to-remove = Kaldırılacak proxy yoktu
+core-proxies-all-removed = { $count ->
+    [one] Proxy kaldırıldı. Lingram doğrudan bağlanıyor
+   *[other] { $count } proxy'nin tümü kaldırıldı. Lingram doğrudan bağlanıyor
+}
+core-proxies-partly-removed = { $total } proxy'den { $removed } tanesi kaldırıldı
+core-proxy-not-removed = { $proxy } kaldırılamadı: { $error }
 core-proxy-kind-unknown = bilinmeyen tür
 
 core-network-wifi = Wi-Fi
@@ -218,6 +258,7 @@ core-kind-poll = Anket
 core-kind-contact = Kişi
 core-kind-location = Konum
 core-kind-venue = Mekân
+core-link-open-map = Haritada aç
 core-kind-game = Oyun
 core-kind-invoice = Fatura
 core-kind-dice = Zar
@@ -307,3 +348,19 @@ core-keystore-not-saved = anahtar parola deposuna kaydedilemedi ({ $error })
 core-database-not-encrypted = veritabanı şifrelenemedi ({ $error })
 core-keystore-item-label = Lingram mesaj veritabanı ({ $account })
 core-keystore-item-label-unnamed = Lingram mesaj veritabanı (hesap)
+
+## Anında Görünüm makaleleri: Lingram'ın indirmediği medyanın yerine geçenler.
+
+instant-view-loading = Makale yükleniyor
+instant-view-none = Bu sayfanın Anında Görünümü yok; tarayıcınızda açılıyor
+instant-view-failed = Anında Görünüm yüklenemedi: { $error }. Sayfa bunun yerine tarayıcınızda açılıyor.
+instant-view-heading = Makale
+instant-view-photo = Fotoğraf
+instant-view-video = Video, { $duration }
+instant-view-animation = GIF
+instant-view-audio = Ses, { $title }
+instant-view-voice = Sesli mesaj, { $duration }
+instant-view-embedded = Gömülü içerik, tarayıcınızda açılır
+instant-view-embedded-unavailable = Gösterilemeyen gömülü içerik
+instant-view-related = İlgili makaleler
+instant-view-map = Enlem { $latitude }, boylam { $longitude } konumundaki harita, tarayıcınızda açılır

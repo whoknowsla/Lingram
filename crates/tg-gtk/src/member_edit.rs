@@ -802,12 +802,13 @@ fn build_restriction_editor(
         status,
     )));
     // Only the permissions the chat itself grants can be taken away: a box
-    // for something nobody may do would be inert.
-    let flags: Vec<tg_core::chat_admin::PermissionFlag> = tg_core::chat_admin::PERMISSION_FLAGS
-        .iter()
-        .copied()
-        .filter(|flag| flag.get(&facts.permissions))
-        .collect();
+    // for something nobody may do would be inert — as is creating topics
+    // outside a forum.
+    let flags: Vec<tg_core::chat_admin::PermissionFlag> =
+        tg_core::chat_admin::permission_flags(facts.is_forum)
+            .into_iter()
+            .filter(|flag| flag.get(&facts.permissions))
+            .collect();
     for flag in &flags {
         let check = gtk::CheckButton::with_label(&tg_summary::permission_label(*flag));
         check.set_active(flag.get(&draft.borrow()));

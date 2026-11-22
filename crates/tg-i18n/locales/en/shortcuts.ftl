@@ -30,6 +30,8 @@ shortcuts-command-search-conversation = Search this conversation
 shortcuts-command-attach = Attach
 shortcuts-command-emoji-picker = Emoji picker
 shortcuts-command-record-voice = Record a voice message
+shortcuts-command-pinned-messages = Pinned messages
+shortcuts-command-recent-actions = Recent actions
 shortcuts-command-reply = Reply
 shortcuts-command-edit = Edit
 shortcuts-command-forward = Forward
@@ -190,6 +192,8 @@ shortcuts-hint = Shortcut: { $chord }
 # selection mode is off.
 shortcuts-selection-hint-key = { $chord } starts selection mode, then Space selects messages
 shortcuts-selection-hint = Choose Select in the message menu to start selection mode, then Space selects messages
+# The chat list's description while the selection key is assigned.
+shortcuts-chat-list-keys-select = Up and Down move between chats, Enter opens the focused chat, { $chord } starts or ends choosing several chats and Space then ticks them, the Menu key or Shift F10 opens chat actions, Tab leaves the list
 # The message history's description is these clauses, joined by commas
 # (shortcuts-history-description). Each $chord does what follows it.
 shortcuts-history-move = Up and Down move between messages

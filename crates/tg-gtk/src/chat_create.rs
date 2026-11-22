@@ -145,6 +145,17 @@ pub fn present(
         });
     }
 
+    // A group with topics is a forum from the start. A check box rather than
+    // a third kind of chat in the menu: it is the same group, organised
+    // differently, and its name and members are asked for the same way.
+    let with_topics = gtk::CheckButton::with_label(&t!("chat-create-with-topics"));
+    with_topics.update_property(&[gtk::accessible::Property::Description(&t!(
+        "chat-create-with-topics-help"
+    ))]);
+    if !is_channel {
+        root.append(&with_topics);
+    }
+
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);
     let cancel = gtk::Button::with_label(&t!("common-cancel"));
@@ -213,6 +224,7 @@ pub fn present(
         let on_created = Rc::clone(&on_created);
         let ttl_options = ttl_options.clone();
         let creating = Rc::clone(&creating);
+        let with_topics = with_topics.downgrade();
         move |button| {
             let (Some(window), Some(name), Some(description), Some(ttl), Some(status)) = (
                 window.upgrade(),
@@ -226,6 +238,11 @@ pub fn present(
             if creating.replace(true) {
                 return;
             }
+            let kind = if kind.is_channel() {
+                kind
+            } else {
+                NewChatKind::group(with_topics.upgrade().is_some_and(|check| check.is_active()))
+            };
             let title = name.text().to_string();
             let about = description.text().to_string();
             let seconds = ttl_options
@@ -251,6 +268,16 @@ pub fn present(
                     Ok(created) => {
                         let mut sentences =
                             vec![tg_summary::chat_created_announcement(kind, title.trim())];
+                        let name_of = |id: UserId| {
+                            session
+                                .store
+                                .user(id)
+                                .map(|user| user.full_name())
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    t!("chat-create-user-fallback", id = id.to_string())
+                                })
+                        };
                         // Somebody's privacy settings can refuse the
                         // invitation; saying nothing would leave the user
                         // believing they had added them.
@@ -258,18 +285,24 @@ pub fn present(
                             let names: Vec<String> = created
                                 .failed_to_add
                                 .iter()
-                                .map(|id| {
-                                    session
-                                        .store
-                                        .user(*id)
-                                        .map(|user| user.full_name())
-                                        .filter(|name| !name.trim().is_empty())
-                                        .unwrap_or_else(|| {
-                                            t!("chat-create-user-fallback", id = id.to_string())
-                                        })
-                                })
+                                .map(|id| name_of(*id))
                                 .collect();
                             sentences.push(tg_summary::failed_to_add_members_message(&names));
+                        }
+                        // A group with topics adds its people after it
+                        // exists, and says who joined and why anyone did not.
+                        if !created.refused.is_empty() {
+                            let refused: Vec<(String, tg_core::moderation::AddMemberRefusal)> =
+                                created
+                                    .refused
+                                    .iter()
+                                    .map(|(id, refusal)| (name_of(*id), refusal.clone()))
+                                    .collect();
+                            sentences.push(tg_summary::add_members_result(
+                                chosen.len().saturating_sub(refused.len()),
+                                &refused,
+                                false,
+                            ));
                         }
                         if let Some(error) = &created.description_error {
                             sentences.push(t!(

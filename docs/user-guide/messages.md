@@ -21,7 +21,11 @@ come in this order, and a part that does not apply is left out:
 3. "Forwarded", or "Forwarded from" and the original sender;
 4. the content: the text, or the kind of attachment with its details, such
    as a voice message's length and "Not played", or a file's size while it is
-   not yet downloaded;
+   not yet downloaded. A location, live location or venue is read with the
+   venue's name and address, its latitude and longitude in degrees, and how
+   exact the sender's device says they are; a live location that has
+   stopped says "no longer updating". The chat list's preview names only
+   the kind and a venue's name;
 5. for a channel post with a discussion, **Leave a comment** or the number of
    comments;
 6. "Pinned", if the message is pinned;
@@ -187,11 +191,25 @@ that moment, grouped in this order:
 - **Reply**, **Edit**, **React**, **Open comments**,
   **Go to the original message** (on a reply);
 - opening the attachment, for example **Open photo** or **Play voice message**,
-  **Open poll**, and **Save as…**;
-- **Forward…**, **Pin** or **Unpin**, **Try sending again**, **Delete**, and
-  **Select**;
-- **Copy text** and **Copy link**;
+  **Open poll**, **Read article in Lingram** for a message with a web link,
+  and **Save as…**;
+- **Forward…**, **Save to Saved Messages**, **Send again here**, **Pin** or
+  **Unpin**, **Try sending again**, **Delete**, and **Select**;
+- **Copy text**, **Copy link**, **Messages from this sender** (in groups and
+  channels) and **Message details**;
 - **Report…**.
+
+**Save to Saved Messages** forwards the message to your Saved Messages in one
+step. **Send again here** sends your own copy of the message to the same
+chat, in the same topic or thread, without quoting its author. **Messages
+from this sender** opens the search window with every message the sender has
+in this chat; typing narrows it.
+
+**Message details** opens a list you read with `Up` and `Down`: the message's
+ID (the number in its link), the chat's ID, the date and time it was sent and
+edited to the second, who sent it and their ID, where it was forwarded from
+and how many replies it has. `Enter` copies a row's value, and `Escape`
+closes the window.
 
 Entries that have a key show it beside the entry, and the menu follows the
 keys you have set.
@@ -207,10 +225,17 @@ keys you have set.
 4. Press `Down` to move into the **Chats** list, then `Enter` on the chat to
    forward to.
 
+To forward to several chats, press `Space` on each one instead: every chat
+row is a check box, and Lingram says how many chats are chosen. The chats
+stay chosen when you search again. `Enter`, or the **Forward to** button that
+names how many chats, then forwards to all of them, one after another.
+
 To forward without showing who wrote the messages, tick
-**Forward without quoting the author** before choosing the chat. Lingram says
-how many messages were forwarded and where, and says so if some could not be
-forwarded. `Escape` closes the window without forwarding.
+**Forward without quoting the author** before choosing. **Remove captions**,
+offered only then, leaves the captions of photos and files out of the copies.
+Lingram says how many messages were forwarded and where, and says so if some
+chats or messages could not be forwarded, with the first reason. `Escape`
+closes the window without forwarding.
 
 ## Deleting messages
 
@@ -245,6 +270,15 @@ Lingram says **This message is protected and cannot be copied or saved**.
 Choose **Pin** in a message's menu to pin it to the top of the chat, or
 **Unpin** to remove it. The entries are offered only where you may pin
 messages. A pinned message says "Pinned" when it is read.
+
+In a group, pinning first asks **Pin this message?** with a
+**Notify all members** check box, ticked by default; untick it to pin
+silently. In a chat with one person, the check box is **Pin only for me**,
+which pins the message for you alone. Channels and Saved Messages pin
+without a question.
+
+`Ctrl+Shift+P` (the **Pinned messages** shortcut) opens the search window
+with the chat's pinned messages; `Enter` on one goes to it.
 
 ## Saving files
 
@@ -323,6 +357,10 @@ its emoji, how many people reacted with it, and whether you did.
 Lingram says how many results it found. The last row, **Load more results**,
 fetches older results. `Escape` closes the search.
 
+Opened for one sender's messages or for the pinned messages, the window is
+titled with what it lists, focus starts on the results, and typing in the
+box narrows them.
+
 ## Channel comments
 
 A channel post that has a discussion says **Leave a comment**, or the number
@@ -362,13 +400,17 @@ at the most talkative announcement level; see
 
 When the focused message has bot buttons or links, `Tab` from it moves to the
 **Buttons and links in focused message** list. Buttons come first, then links.
+A location, live location or venue has one more link, **Open in map**, which
+opens the place on OpenStreetMap in your web browser. Lingram looks up
+nothing about the place by itself: the map is opened only when you ask.
 
 - `Up` and `Down` move between them, and `Enter` activates one.
 - `Shift+Tab` returns to the message.
 
 Each item's name says what it does, unless all it does is send something to
 the bot: a button "opens" a web address with its host named, "copies
-text", "opens a chat", "opens secure checkout", or is "not supported yet". A
+text", "opens a chat", "opens secure checkout", "opens a mini app", or is
+"not supported yet". A
 link's name is its text, followed by the host when the text does not show the
 address. A mention reads "open chat", an email address "write mail", a phone
 number "call" and a bot command "send command".
@@ -385,14 +427,103 @@ Telegram links stay in Lingram:
 - an `@username`, or a `t.me`, `telegram.me` or `tg:` link to a person,
   group or channel, opens that chat. A public group or channel you have not
   joined first asks "Join" and its name, with a **Join** button;
+- a `tg://user?id=` link, which names a person by their number, opens your
+  chat with them. Its name says "open chat" after the link's text. If
+  Telegram does not let this account reach that person, Lingram says the
+  chat could not be opened;
 - a link to a message opens the chat at that message;
 - an invitation link to a private group or channel shows the chat's name,
   kind, description, number of members and whether an administrator must
   approve you, with a **Join** or **Request to join** button. If you are
   already a member, the chat opens directly.
 
+- an invoice link opens the checkout described in
+  [Paying a bot's invoice](#paying-a-bots-invoice);
+- a link to a bot's mini app opens the app; see [Mini apps](#mini-apps);
+- a link that starts a bot opens the bot's chat and starts it, and Lingram
+  says **Bot started**;
+- a link to Telegram Premium opens the **Telegram Premium** window; see
+  [Telegram Premium](navigation.md#telegram-premium);
+- an Instant View link opens the article; see
+  [Reading an article in Lingram](#reading-an-article-in-lingram).
+
 A kind of Telegram link that Lingram does not handle yet says
 **This kind of Telegram link is not supported yet**.
+
+## Reading an article in Lingram
+
+A message with a web link has **Read article in Lingram** in its menu. It
+opens the linked page's Instant View, Telegram's plain version of an
+article, in a Lingram window: headings, paragraphs, lists, tables and quotes,
+which your screen reader's browse mode moves through like any web page.
+Pictures and videos are named with their captions rather than shown, and
+embedded content from other sites is offered as a link. A link in the
+article opens through the same rules as a link in a message; a link to a
+Telegram chat closes the article first, so the chat can be reached. When
+the page has no Instant View, Lingram says so and opens it in your browser.
+When the article cannot be loaded, Lingram says why, then opens the page in
+your browser.
+
+The window is the web window described in [Web pages in Lingram](#web-pages-in-lingram).
+
+## Mini apps
+
+A bot's button that "opens a mini app", or a link to one, opens the bot's
+app in a Lingram window.
+
+1. The first time in a session that you open a bot's app, Lingram asks
+   whether to open it, and says that the app is a web page run by the bot
+   that can see your IP address and basic information about your device.
+2. The app loads, and focus moves into it.
+3. Buttons the app shows under its page, such as its main button, are real
+   buttons in the **App buttons** group after the page: `Tab` reaches them.
+   Lingram says when the app shows a button, and its name. A button you
+   pressed keeps the focus while the app works on it; its description says
+   so, and pressing it again does nothing until the app is ready.
+4. If the app has a back button, **Back**, `Alt+Left` and `Escape` press
+   it. Otherwise `Escape` closes the app.
+
+Opening the app, letting it send you messages and sending it your phone
+number are all asked first, and **Cancel** or **Don't allow** is the
+default. Lingram says your number was sent only once it reached the bot's
+chat, or that it is still on its way; a bot you blocked is not sent it, and
+you are told to unblock it first. An app opens a web link in your browser
+only right after you clicked in it or pressed one of its buttons, and not
+again and again; otherwise Lingram says it did not open the link. An app that asks to be
+confirmed before closing asks **Close anyway** first. Paying from an app
+opens the ordinary checkout. Lingram does not let apps read your clipboard,
+learn your location, use sensors or keep data on this computer; when an app
+asks for something Lingram does not offer, Lingram says so.
+
+## Web pages in Lingram
+
+Payment forms, bank checks, mini apps and articles open in the same kind of
+window. Its header holds **Back**, the page's title over the host the page
+comes from, **Reload page** and **Close**, and a status line under it says
+what the page is doing: **Loading a secure page from** and the host, then the
+page's title and host once it has loaded. The host is always the real
+server: a page cannot change it.
+
+| Key | Action |
+| --- | --- |
+| `Escape` | Go back in a mini app that has a back button; otherwise close the window. A drop-down list on the page closes first. A provider's card form asks before it closes, with **Stay** the default. |
+| `Ctrl+W` | Close the window. |
+| `F5` | Reload the page. |
+| `Alt+Left` | Go back. |
+| `Tab` | Move through the page's links and fields, then the window's own buttons. |
+
+Only secure (`https`) pages load. A page cannot open a second window, start
+a download, choose a file, use the camera or microphone, show notifications
+or go full screen, and nothing it stores outlives its window. A page whose
+certificate is not trusted is not loaded, and Lingram says so; a page that
+fails to load says why, and is never announced as loaded. When a page asks
+you one question after another, each question from the second on offers
+**Stop this page's questions**, which answers the rest for you until the
+page loads again.
+
+A payment page or a bank check goes back to Telegram, and closes, only when
+the page itself returns to Telegram or you clicked a Telegram link on it;
+something embedded in the page, such as an advertisement, cannot end it.
 
 Other links open outside Lingram:
 
@@ -446,26 +577,39 @@ opens a checkout made of a few dialogs, each completed with the keyboard.
    **Save order information** lets Telegram fill them in next time.
 5. If there is a choice of shipping, the **Shipping method** drop-down lists
    each method with its price.
-6. For a card payment, the **Card information** dialog asks for the card
-   number, the expiry date as month slash year, the security code, and the
-   other details the payment provider needs. **Save card with Telegram** is
-   optional.
-7. The **Review payment** dialog says what you will pay, to whom, for what,
-   with which card, and who processes the payment. **Cancel** is the default,
-   so `Enter` alone never pays; press the **Pay** button that names the amount
-   to pay.
+6. If the seller accepts a tip, the **Add a tip?** dialog says the most it
+   accepts and offers **No tip** (the default), the seller's suggested
+   amounts and **Other amount…**, which asks for an amount and checks it.
+7. When there is more than one way to pay, **How do you want to pay?** lists
+   them: each card saved with Telegram, **New card**, and any other way the
+   seller offers.
+8. For a new card through a provider Lingram works with directly, the
+   **Card information** dialog asks for the card number, the expiry date as
+   month slash year, the security code, and the other details the payment
+   provider needs. **Save card with Telegram** is optional. For any other
+   provider, its own card form opens in a Lingram window titled
+   **Card details**; see [Web pages in Lingram](#web-pages-in-lingram). When
+   you finish it, the window closes by itself, and if Telegram can keep the
+   card, Lingram asks **Save this card?**, with **Don't save** the default.
+9. Paying with a saved card asks for your two-step verification password,
+   which then allows saved cards for half an hour.
+10. The **Review payment** dialog says what you will pay, to whom, for what,
+    with which card, any tip, and who processes the payment. **Cancel** is
+    the default, so `Enter` alone never pays; press the **Pay** button that
+    names the amount to pay.
 
 In every dialog, a missing or wrong field is named in a status line that is
-spoken, and you cannot continue until it is fixed. If your bank asks for
-extra verification, Lingram opens it in your web browser. Lingram then says
-**Payment successful**, or **Payment failed** with the reason.
+spoken, and you cannot continue until it is fixed. If your bank asks to
+confirm the payment, its page opens in a Lingram window titled
+**Payment check**. When it is done, or when you close it, Lingram says that
+the seller's bot confirms a payment that went through in the chat. Otherwise
+Lingram says **Payment successful**, or **Payment failed** with the reason.
 
 Payments in Telegram Stars are a single dialog that states the cost in
 Stars, with a **Pay** button that names the number of Stars.
 
-Card payments work with the payment providers Stripe and SmartGlocal. Your
-card details go directly to the provider over an encrypted connection;
-Lingram does not store them and Telegram receives only the provider's token.
-Providers that need their own web form inside the app are not supported, and
-Lingram says
-**This payment provider requires an embedded web form, which Lingram cannot yet complete securely**.
+Card details typed into Lingram go directly to Stripe or SmartGlocal over
+an encrypted connection; a provider's own form receives them itself.
+Lingram never stores them, and Telegram receives only the provider's token.
+Without WebKitGTK 6.0, providers' own forms cannot be opened, and Lingram
+says so; see [Installing Lingram](installation.md).

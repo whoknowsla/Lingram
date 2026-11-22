@@ -47,6 +47,8 @@ Press the `Menu` key or `Shift+F10` on a chat to open its menu, named
 - **Block user** or **Unblock user**, or **Block bot** or **Unblock bot**; see
   [Blocking and unblocking](#blocking-and-unblocking).
 - **Report…**; see [Reporting chats and messages](#reporting-chats-and-messages).
+- **Select**, which starts choosing several chats with this one ticked; see
+  [Choosing several chats](#choosing-several-chats).
 - **Delete chat**; see [Deleting or leaving a chat](#deleting-or-leaving-a-chat).
 
 Lingram confirms each change, for example **Chat archived**, **Chat pinned**,
@@ -56,6 +58,39 @@ it.
 `Alt+V` on a focused chat calls the person, or starts, joins or returns to a
 group's video chat; `Alt+Shift+V` makes a video call. See
 [Calls and video chats](calls.md).
+
+### Choosing several chats
+
+To act on several chats at once:
+
+1. On a chat, press `Ctrl+Space` (the **Start or end selection mode**
+   shortcut) or choose **Select** in its menu. Each chat in the list becomes a
+   check box, and the chat you were on is ticked.
+2. Move with `Up` and `Down` and press `Space` or `Enter` on each chat you
+   want. Lingram says how many chats are selected after each one. `Enter`
+   ticks a chat instead of opening it while you are choosing.
+3. Press the `Menu` key or `Shift+F10` for the actions on the selected chats.
+   Each entry says how many of them it changes, for example **Mute 3 chats**.
+   When some of the chats are muted and some are not, both **Mute** and
+   **Unmute** are offered, each for the chats it would change. The menu can
+   hold:
+   - **Archive** in the main list, or **Unarchive** in the archive;
+   - **Pin to top** and **Unpin from top**;
+   - **Mute** and **Unmute** (Saved Messages is never muted);
+   - **Mark as read** and **Mark as unread**;
+   - **Clear history**, for chats with one person, secret chats and basic
+     groups: their messages are removed for you only and the chats stay in
+     your list;
+   - **Delete**: private chats are deleted for you only, and groups and
+     channels among them are left;
+   - **Clear selection**.
+4. **Clear history** and **Delete** ask first, and **Cancel** is the default.
+   When the action is done, the check boxes go away and Lingram says what was
+   done, for example **Archived 3 chats**. If Telegram refused some of the
+   chats, it says how many and why.
+
+`Escape` or `Ctrl+Space` stops choosing and clears the selection. Switching
+between the chat list and the archive clears it too.
 
 ### Deleting or leaving a chat
 
@@ -225,16 +260,38 @@ The **Chat information** list has one row for each detail, read as the
 detail's name and its value: the kind of chat, the username, the phone
 number, the person's status, the number of members or subscribers, the
 description or bio, the invite link, and, for a secret chat, its encryption
-state and self-destruct timer, or an ordinary chat's auto-delete timer.
+state and self-destruct timer, or an ordinary chat's auto-delete timer. The
+last row is the chat's **ID**, the number bots and other Telegram apps know
+it by.
+
+Two rows appear only when they apply, straight after the kind of chat:
+
+- **Restriction**, when Telegram restricts what a person or a channel shows
+  you, with the reason Telegram gives, and "Content marked as sensitive"
+  when Telegram marks it so;
+- **Group messages**, for a bot: "Reads every message in its groups", or
+  "Reads only commands and messages addressed to it". A bot that reads every
+  message sees everything written in any group it is added to.
 
 - `Up` and `Down` read the rows.
 - Rows that say "press Enter to copy", such as the username, phone number,
-  bio and invite link, copy their value when you press `Enter`. Lingram says
-  what was copied.
+  bio, invite link and ID, copy their value when you press `Enter`. Lingram
+  says what was copied.
+- After a person's bio, each link, `@username`, email address or phone
+  number in it is a link row of its own, read as "In the bio" followed by the
+  link's name, the same name it has in a message. `Enter` follows it the way
+  it would from a message (see [Opening links](messages.md#opening-links)):
+  a chat it reaches opens in the conversation and this window closes. A
+  public group or channel you have not joined first asks "Join" and its
+  name. A link to a message opens the chat it is in, and Lingram says so. The bio row
+  itself still copies the whole bio.
 
 Below the list are the buttons that apply to the chat and to what you are
 allowed to do in it:
 
+- **Open discussion group**, for a channel with a group where its posts are
+  discussed, or **Open linked channel**, for that group. Either opens the
+  other chat in the conversation and closes this window;
 - **Self-destruct timer…** (secret chats) or **Auto-delete messages…**;
 - **Encryption key…** (secret chats);
 - **Edit…**, for a group or channel you may edit; see
@@ -244,6 +301,9 @@ allowed to do in it:
   [Contacts](contacts.md);
 - **Block user**, **Unblock user**, **Block bot** or **Unblock bot**;
 - **Recent actions…**, for administrators; see [Recent actions](#recent-actions);
+- **Join requests**, followed by how many people are waiting, for an owner
+  or an administrator who may add members, while someone is waiting; see
+  [Join requests](#join-requests);
 - **Report…**; see [Reporting chats and messages](#reporting-chats-and-messages).
 
 ### Members tab
@@ -254,7 +314,8 @@ The **Show** drop-down chooses which people are listed: **Members** (or
 
 - `Up` and `Down` move between people. Each row says the person's name and
   their role, such as creator, administrator, bot or restricted, and any
-  title they have.
+  title they have. A bot that can read every message in the group is said
+  as "bot that reads every message".
 - `Enter` copies the person's username.
 - The `Menu` key or `Shift+F10` opens what you can do about them; see
   [Moderating members](#moderating-members).
@@ -307,11 +368,18 @@ You can still read the history, and the **Attach** and
    people you have talked with and your contacts, including bots. `Space`
    adds or removes a person, and **Done** closes the list. A group can also be
    created with nobody in it.
-5. Press **Create**. It is available once the name is valid, and the status
+5. For a group, tick **With topics** to organise its messages into
+   [forum topics](#forum-topics) from the start.
+6. Press **Create**. It is available once the name is valid, and the status
    line says **Ready to create the group.** (or channel).
 
 Lingram says the group or channel was created and opens it. Subscribers for a
 new channel can be added afterwards from its **Subscribers** tab.
+
+A group with topics is created first and its members are added straight
+afterwards, one by one. Lingram says "created, with topics"; if anyone could
+not be added, it also says how many members were added and names the others
+with the reason, such as their privacy settings.
 
 ## Editing a group or channel
 
@@ -333,6 +401,7 @@ The sections are:
 - **Permissions**, **Slow mode** and **Aggressive anti-spam**, for groups;
 - **Sign messages** and **Show the author's profile**, for channels;
 - **Copy invite link**;
+- **Convert to supergroup…** (owner of a basic group only);
 - **Delete Group** or **Delete Channel** (owner only), which removes every
   member and deletes all messages after asking you to confirm.
 
@@ -340,6 +409,18 @@ In a basic group, which is Telegram's simplest kind of group, making it
 public or changing who can see its history first converts it into a
 supergroup, as Telegram requires. Lingram does this as part of saving and
 keeps the conversation open on the converted group.
+
+**Convert to supergroup…** makes the same conversion on its own, so that the
+group can then have topics, slow mode or a public link:
+
+1. Save or cancel any other changes first; Lingram refuses to convert while
+   there are changes not yet saved, and says so.
+2. Press **Convert to supergroup…**. A dialog asks "Convert to a
+   supergroup?" and says that members and messages stay and that it cannot
+   be turned back. **Cancel** is the default; press **Convert**.
+3. Lingram says the group "is now a supergroup", closes the edit window and
+   the information window, and keeps the conversation open on the converted
+   group. If Telegram refuses, Lingram says why and nothing changes.
 
 ### Type, public link and invite link
 
@@ -365,8 +446,10 @@ creating one if there is none, and says **Invite link copied**.
 The permissions row, "Permissions:" followed by how many are allowed, opens
 the **Member permissions** page: one switch for each thing everyone in the
 group may do, such as **Send Messages**, **Send Photos**, **Send Polls**,
-**Add Users** or **Pin Messages**. `Space` allows or forbids one. **Back** or
-`Escape` returns.
+**Change Their Own Tag** (the title shown beside a member's messages),
+**Add Users** or **Pin Messages**, and, in a group with topics,
+**Create Topics**. `Space` allows or forbids one. **Back** or `Escape`
+returns.
 
 **Slow mode** sets how long a member must wait between messages: **Off**, 10
 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes or 1 hour.
@@ -475,13 +558,42 @@ in the last 48 hours.
 3. `Up` and `Down` read the actions. A final **Load older actions** row
    fetches earlier ones.
 4. The `Menu` key or `Shift+F10` on an action offers what can be done about
-   it. For a message that the anti-spam filter deleted, **This was not spam**
-   reports the mistake to Telegram.
+   it. Lingram first reads the person who did it from Telegram, then opens
+   "Actions for" and their name, with the same choices as in the
+   [Members tab](#moderating-members): **Open chat**, **Promote to
+   administrator…**, **Restrict…**, **Remove from group** and the others you
+   are allowed. For a message that the anti-spam filter deleted,
+   **This was not spam** comes first and reports the mistake to Telegram.
+   When nothing can be done, Lingram says so. After an editor closes, focus
+   returns to the same action.
 
 **Filters…** opens **Filter recent actions**, with a **Kinds of action** list
 and an **Administrators** list. `Space` includes or excludes one; with
 nothing ticked, everything is shown. **Show everything** clears the filter and
 **Apply** uses it.
+
+### Join requests
+
+An invite link, or a public group or channel, can make people ask an
+administrator before they join. While someone is waiting, the chat
+information window of an owner, or of an administrator who may add members,
+has a **Join requests** button saying how many are waiting.
+
+1. Press **Join requests**. The **Join requests** window lists the people
+   asking, and a status line says how many there are.
+2. `Up` and `Down` read the requests. Each says the person's name, their
+   username, when they asked and the bio their request carries.
+3. `Enter`, the `Menu` key or `Shift+F10` on a request offers **Approve**,
+   **Decline** and, if you may ban people, **Decline and ban**, which also
+   stops them asking again.
+4. Lingram says what happened, for example that the person was let in, and
+   the request leaves the list. If the request was declined but the ban
+   failed, Lingram says so: that person can ask again.
+5. **Approve all…** and **Decline all…** answer everyone at once after
+   asking, with **Cancel** as the default.
+
+A final **Load more requests** row fetches more of a long list. When the
+window closes, the button's count is read again from Telegram.
 
 ### Moderator options when deleting messages
 
@@ -489,7 +601,8 @@ When you delete other people's messages in a group (not a channel), the
 delete dialog can offer extra check boxes:
 
 - "Also delete everything else" the sender "posted here", for moderators who
-  may delete messages and restrict members;
+  may delete messages and restrict members. For one sender, Telegram's count
+  is added once it is known, as "about" so many messages;
 - "Remove" the sender "from the group", for moderators who may restrict
   members;
 - **Report as spam to Telegram**, wherever Telegram allows the messages to be

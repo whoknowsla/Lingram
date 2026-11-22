@@ -17,10 +17,12 @@
 //!   through the store, falling back to `getUser` — and to "Someone" when
 //!   even that fails, because a line that says nothing is worse than one that
 //!   says a person it could not name.
-//! - **The one actionable event carries its action.** A message the
-//!   aggressive anti-spam filter deleted is the sole entry point for
-//!   `reportSupergroupAntiSpamFalsePositive`, so those rows — and only those
-//!   — offer it from the context menu.
+//! - **A line's menu acts on the person who did it.** The member is read
+//!   from the server when the menu is asked for (`getChatMember`), and the
+//!   menu is the Members tab's (`moderation::member_menu`), with the same
+//!   editors behind it. A message the aggressive anti-spam filter deleted is
+//!   also the sole entry point for `reportSupergroupAntiSpamFalsePositive`,
+//!   so those lines — and only those — offer it first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,7 +33,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use tg_core::localtime::now_unix;
 use tg_core::types::{
-    ChatEvent, ChatEventAction, ChatEventLogFilters, ChatId, MessageSender, UserId,
+    ChatEvent, ChatEventAction, ChatEventLogFilters, ChatId, ChatMemberEntry, MessageSender, UserId,
 };
 use tg_core::Session;
 use tg_i18n::t;
@@ -147,6 +149,8 @@ struct Row {
     /// The supergroup message this row's event deleted, when the anti-spam
     /// filter deleted it and Telegram will take a correction.
     anti_spam_message: Option<i64>,
+    /// Who did what the row records, whom the row's menu acts on.
+    member: Option<MessageSender>,
     /// Kept so the "Load more" row can be told apart without a second list.
     is_more: bool,
 }
@@ -189,9 +193,17 @@ struct Controller {
     /// actions" removes the row it was activated from, and focus left on a
     /// removed row is focus nowhere.
     resume: Cell<Option<usize>>,
+    /// A line's menu is waiting for the member it is about to be read; a
+    /// second Menu press meanwhile would open a second menu.
+    menu_pending: Cell<bool>,
+    /// Opens a member's chat in the conversation, closing the windows this
+    /// one sits over.
+    on_open_chat: Rc<dyn Fn(ChatId)>,
 }
 
-/// Opens the log.
+/// Opens the log. `on_open_chat` opens a member's chat in the
+/// conversation, for the Open chat entry of a line's menu.
+#[allow(clippy::too_many_arguments)]
 pub fn present(
     session: &Arc<Session>,
     announcer: &Announcer,
@@ -199,6 +211,7 @@ pub fn present(
     chat_id: ChatId,
     supergroup_id: i64,
     chat_title: &str,
+    on_open_chat: Rc<dyn Fn(ChatId)>,
     on_close: Rc<dyn Fn()>,
 ) {
     let window = gtk::Window::builder()
@@ -289,6 +302,8 @@ pub fn present(
         generation: Cell::new(0),
         search_timer: RefCell::new(None),
         resume: Cell::new(None),
+        menu_pending: Cell::new(false),
+        on_open_chat,
     });
 
     focus::make_single_tab_stop(
@@ -444,6 +459,7 @@ fn load(controller: &Rc<Controller>) {
                     *controller.more_row.borrow_mut() = Some(row);
                     controller.rows.borrow_mut().push(Row {
                         anti_spam_message: None,
+                        member: None,
                         is_more: true,
                     });
                 }
@@ -480,6 +496,7 @@ fn load(controller: &Rc<Controller>) {
             *controller.more_row.borrow_mut() = Some(row);
             controller.rows.borrow_mut().push(Row {
                 anti_spam_message: None,
+                member: None,
                 is_more: true,
             });
         }
@@ -630,6 +647,7 @@ fn append_event(
     };
     controller.rows.borrow_mut().push(Row {
         anti_spam_message,
+        member: event.member_id,
         is_more: false,
     });
 }
@@ -655,41 +673,188 @@ fn open_event_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         return;
     };
     let index = row.index().max(0) as usize;
-    let message_id = controller
+    let (message_id, member_id) = controller
         .rows
         .borrow()
         .get(index)
-        .and_then(|row| row.anti_spam_message);
-    let Some(message_id) = message_id else {
-        // Every other line of the log is a record, not an action. Saying so
-        // is better than a menu key that appears broken.
-        controller
-            .announcer
-            .announce(Class::Info, &t!("event-log-no-actions"));
+        .map_or((None, None), |row| (row.anti_spam_message, row.member));
+    let mut lines = Vec::new();
+    if message_id.is_some() {
+        lines.push(MenuLine::Item(MenuItem {
+            id: REPORT_ANTI_SPAM.to_owned(),
+            label: t!("event-log-not-spam"),
+            accelerator: None,
+        }));
+    }
+    let Some(member_id) = member_id else {
+        present_event_menu(controller, &row, point, lines, None, message_id);
         return;
     };
+    // What may be done about the person is decided from their standing now,
+    // read from the server, not from the line of the log, which is history:
+    // the same freshness the member editors keep.
+    if controller.menu_pending.replace(true) {
+        return;
+    }
+    let controller = Rc::clone(controller);
+    glib::spawn_future_local(async move {
+        let entry = controller
+            .session
+            .chat_member_entry(controller.chat_id, member_id)
+            .await;
+        controller.menu_pending.set(false);
+        // The page was reloaded while the member was read: the row the menu
+        // was asked for is gone.
+        if row.parent().is_none() {
+            return;
+        }
+        let facts = crate::members::chat_facts(&controller.session, controller.chat_id);
+        let member = match (entry, facts) {
+            (Ok(member), Some(facts)) => {
+                lines.extend(crate::members::member_menu_lines(
+                    &controller.session,
+                    &facts,
+                    &member,
+                ));
+                Some((member, facts))
+            }
+            (Ok(_), None) => None,
+            (Err(error), _) => {
+                tracing::warn!(%error, "reading the member behind a log entry failed");
+                controller.announcer.announce(
+                    Class::Urgent,
+                    &t!("event-log-member-failed", error = error.to_string()),
+                );
+                // Nothing else to offer: the failure is the whole answer,
+                // not followed by a claim that the line cannot be acted on.
+                if lines.is_empty() {
+                    return;
+                }
+                None
+            }
+        };
+        present_event_menu(&controller, &row, point, lines, member, message_id);
+    });
+}
+
+/// The id of the one entry that is not a member action.
+const REPORT_ANTI_SPAM: &str = "report-anti-spam";
+
+/// Shows a log line's menu: the anti-spam correction where it applies, and
+/// what this account may do about the person who did it.
+fn present_event_menu(
+    controller: &Rc<Controller>,
+    row: &gtk::ListBoxRow,
+    point: Option<(f64, f64)>,
+    lines: Vec<MenuLine>,
+    member: Option<(ChatMemberEntry, crate::member_edit::ChatFacts)>,
+    message_id: Option<i64>,
+) {
+    if lines.is_empty() {
+        // Saying so is better than a menu key that appears broken.
+        let text = match &member {
+            Some((member, _)) => t!("members-nothing-to-do", name = member.name.as_str()),
+            None => t!("event-log-no-actions"),
+        };
+        controller.announcer.announce(Class::Info, &text);
+        return;
+    }
     let anchor = match point {
         Some((x, y)) => Anchor::Point(x, y),
         None => Anchor::Widget(row.upcast_ref()),
     };
-    let acting = Rc::clone(controller);
-    let closing = Rc::clone(controller);
+    let title = match &member {
+        Some((member, _)) => t!("members-menu-title", name = member.name.as_str()),
+        None => t!("event-log-entry-actions"),
+    };
+    let acting = Rc::downgrade(controller);
+    let closing = Rc::downgrade(controller);
+    let index = row.index();
     menu::present(
         &controller.list,
         anchor,
-        vec![MenuLine::Item(MenuItem {
-            id: "report-anti-spam".to_owned(),
-            label: t!("event-log-not-spam"),
-            accelerator: None,
-        })],
-        &t!("event-log-entry-actions"),
-        move |_| report_false_positive(&acting, message_id),
+        lines,
+        &title,
+        move |id| {
+            let Some(acting) = acting.upgrade() else {
+                return;
+            };
+            if id == REPORT_ANTI_SPAM {
+                if let Some(message_id) = message_id {
+                    report_false_positive(&acting, message_id);
+                }
+                return;
+            }
+            if let Some((member, facts)) = &member {
+                act_on_member(&acting, id, member, facts.clone(), index);
+            }
+        },
         move || {
+            let Some(closing) = closing.upgrade() else {
+                return;
+            };
             if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
                 row.grab_focus();
             } else {
                 focus::focus_list(&closing.list);
             }
+        },
+    );
+}
+
+/// Runs a member action chosen from a log line, with the editors the
+/// Members tab uses. Focus comes back to the same line once an editor
+/// closes; opening the person's chat closes this window first.
+fn act_on_member(
+    controller: &Rc<Controller>,
+    id: &str,
+    member: &ChatMemberEntry,
+    facts: crate::member_edit::ChatFacts,
+    index: i32,
+) {
+    let Some(window) = controller.window.upgrade() else {
+        return;
+    };
+    let after: Rc<dyn Fn()> = Rc::new({
+        let controller = Rc::downgrade(controller);
+        move || {
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            match controller.list.row_at_index(index) {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => {
+                    focus::focus_list(&controller.list);
+                }
+            }
+        }
+    });
+    let session = Arc::clone(&controller.session);
+    let announcer = controller.announcer.clone();
+    let on_open_chat = Rc::clone(&controller.on_open_chat);
+    let closing = controller.window.clone();
+    crate::members::run_member_menu_action(
+        &controller.session,
+        &controller.announcer,
+        &window,
+        id,
+        member,
+        facts,
+        after,
+        move |member| {
+            crate::members::open_member_chat(
+                &session,
+                &announcer,
+                member,
+                Rc::new(move |chat_id| {
+                    if let Some(window) = closing.upgrade() {
+                        window.close();
+                    }
+                    on_open_chat(chat_id);
+                }),
+            )
         },
     );
 }
