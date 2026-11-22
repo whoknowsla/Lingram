@@ -435,7 +435,9 @@ This table lists the keys of the Settings tab.
 ### Shortcut capture window
 
 While the window that captures a new shortcut is open, every key belongs to
-it; `Tab` does not move focus and no button takes `Enter`.
+it; `Tab` does not move focus and no button takes `Enter`. The `Enter` or
+`Space` that opened it counts only once you have let go of it, so holding it
+a moment too long does not restore the default.
 
 | Key | Action |
 | --- | --- |

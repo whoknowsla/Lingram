@@ -429,11 +429,20 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // Not armed until a key is released or another key pressed: the Enter
+    // or Space that opened the editor may still be held, repeating
+    // (`shortcuts::may_be_opening_key`).
+    let armed = Rc::new(Cell::new(false));
     keys.connect_key_pressed({
         let apply = Rc::clone(&apply);
         let capture = Rc::clone(&capture);
+        let armed = Rc::clone(&armed);
         move |controller, key, _, state| {
             let chord = crate::keymap::chord_of(controller, key, state);
+            if !armed.get() && tg_core::shortcuts::may_be_opening_key(chord.as_ref()) {
+                return glib::Propagation::Stop;
+            }
+            armed.set(true);
             let step = capture.borrow().step(command, chord.as_ref());
             apply(step);
             // Every key is the editor's, refused ones too: Tab must not walk
@@ -441,6 +450,7 @@ fn edit(env: &Rc<Env>, command_row: &Rc<CommandRow>, editing: &Rc<Cell<bool>>) {
             glib::Propagation::Stop
         }
     });
+    keys.connect_key_released(move |_, _, _, _| armed.set(true));
     window.add_controller(keys);
 
     cancel.connect_clicked({
