@@ -306,7 +306,10 @@ To save a message's photo, video, file or audio to a folder you choose:
    name if you want, and save.
 
 When it is saved, Lingram says "Saved as" followed by the whole path, so you
-know where it went.
+know where it went. If the save dialog itself cannot open, for example
+because the desktop's file chooser failed, Lingram says urgently "Could not
+save the file" and the reason. Closing the dialog without saving says
+nothing.
 
 The suggested name is the file's own name as the sender gave it, for a file
 or a video; for music, its title. Folder separators and other characters

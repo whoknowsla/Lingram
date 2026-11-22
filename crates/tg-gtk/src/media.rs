@@ -836,8 +836,27 @@ pub(crate) fn save(
             .initial_name(&suggested)
             .modal(true)
             .build();
-        let Ok(destination) = dialog.save_future(Some(&parent)).await else {
-            return; // cancelled
+        let destination = match dialog.save_future(Some(&parent)).await {
+            Ok(destination) => destination,
+            // Dismissing the dialog is the user's answer, and says nothing.
+            Err(error)
+                if error.matches(gtk::DialogError::Dismissed)
+                    || error.matches(gtk::DialogError::Cancelled) =>
+            {
+                return;
+            }
+            // A dialog that could not open, a file-chooser portal that
+            // failed, arrives the same way, after the user pressed Save or
+            // heard "choose where to save it": silence would leave them
+            // waiting for a dialog that never comes.
+            Err(error) => {
+                tracing::warn!(%error, "the save dialog failed");
+                announcer.announce(
+                    Class::Urgent,
+                    &t!("media-save-failed", error = error.message()),
+                );
+                return;
+            }
         };
         let Some(destination) = destination.path() else {
             announcer.announce(Class::Urgent, &t!("media-location-not-writable"));
