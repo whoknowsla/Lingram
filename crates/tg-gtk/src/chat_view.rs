@@ -2372,6 +2372,7 @@ fn return_from_discussion(inner: &Rc<Inner>) {
 }
 
 async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: MessageId) {
+    let generation = inner.scope_generation.get();
     let request = HistoryRequest {
         from_message_id: message_id,
         offset: -(PAGE_SIZE / 2),
@@ -2389,15 +2390,10 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             return;
         }
     };
-    if inner.chat_id.get() != chat.id {
+    if inner.chat_id.get() != chat.id || inner.scope_generation.get() != generation {
         return;
     }
-    inner
-        .loader
-        .borrow_mut()
-        .window
-        .reset_initial(messages, 0, false, false);
-    reconcile(inner, ScrollAnchor::Free);
+    install_slice(inner, messages);
 
     let index = inner.loader.borrow().window.index_of(message_id);
     match index {
@@ -2414,6 +2410,28 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             .announce(Class::Info, &t!("chat-view-linked-message-gone")),
     }
     schedule_read_scan(inner);
+}
+
+/// Replaces the window with a slice fetched around one message and draws it.
+///
+/// Whether the slice reaches the present is settled here, against the
+/// scope's newest message as it stands now (`slice_reaches_present`), not
+/// left for a scroll: a slice short enough to fit the pane never scrolls,
+/// and an edge never settled keeps live messages out of the list for good.
+/// A scope that names no newest message is asked for a newer page instead,
+/// which the loader settles.
+fn install_slice(inner: &Rc<Inner>, messages: Vec<Message>) {
+    let newest = scope_last_message_id(inner);
+    let at_present = tg_core::loader::slice_reaches_present(&messages, newest);
+    {
+        let mut loader = inner.loader.borrow_mut();
+        *loader = HistoryLoader::new();
+        loader.window.reset_initial(messages, 0, false, at_present);
+    }
+    reconcile(inner, ScrollAnchor::Free);
+    if !at_present && newest.is_none() {
+        load_newer(inner);
+    }
 }
 
 /// The application-wide services a media window is built against.
@@ -8913,12 +8931,7 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
             if inner.chat_id.get() != chat_id || inner.scope_generation.get() != generation {
                 return;
             }
-            {
-                let mut loader = inner.loader.borrow_mut();
-                *loader = HistoryLoader::new();
-                loader.window.reset_initial(messages, 0, false, false);
-            }
-            reconcile(&inner, ScrollAnchor::Free);
+            install_slice(&inner, messages);
             let index = inner.loader.borrow().window.index_of(target);
             match index {
                 Some(index) => {
