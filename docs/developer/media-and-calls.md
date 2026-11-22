@@ -100,7 +100,13 @@ change, not the one it had when the call started.
 The device menus in a call window change only the current call, and a device
 chosen there holds against Settings for the rest of that call
 (`microphone_chosen_here`, `speaker_chosen_here` on both coordinators'
-`ActiveCall`).
+`ActiveCall`). After every device change, moved or not, both coordinators
+hand the window's menus the device list and the preferences again
+(`DeviceChoice::show` in `crates/tg-gtk/src/calls.rs`): the button's name is
+the answer to which device the call follows, so it must not go on naming the
+old one, and a device plugged in mid-call must be offered. A chosen device
+that is not connected keeps its name with "not connected" and checks no
+item, as Settings does.
 
 ## Media players
 

@@ -389,8 +389,8 @@ impl Coordinator {
         };
         native.refresh_devices();
         let inventory = native.devices();
-        let mut active = self.inner.active.borrow_mut();
-        let Some(active) = active.as_mut() else {
+        let mut active_ref = self.inner.active.borrow_mut();
+        let Some(active) = active_ref.as_mut() else {
             return;
         };
         // The join copied Settings once; a change made there since is the
@@ -400,18 +400,30 @@ impl Coordinator {
             audio.preference(crate::audio::Direction::Input),
             audio.preference(crate::audio::Direction::Output),
         );
-        let Some((microphone, speaker)) = next_devices(
+        if let Some((microphone, speaker)) = next_devices(
             &inventory,
             &active.microphone,
             &active.speaker,
             active.applied_microphone.as_ref(),
             active.applied_speaker.as_ref(),
-        ) else {
-            return;
-        };
-        let microphone = microphone.or_else(|| active.applied_microphone.clone());
-        let speaker = speaker.or_else(|| active.applied_speaker.clone());
-        send_devices(active, microphone, speaker);
+        ) {
+            let microphone = microphone.or_else(|| active.applied_microphone.clone());
+            let speaker = speaker.or_else(|| active.applied_speaker.clone());
+            send_devices(active, microphone, speaker);
+        }
+        let shown = (active.microphone.clone(), active.speaker.clone());
+        drop(active_ref);
+        // Whether or not the call moved, the window names what it follows
+        // and offers the devices there are now.
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            for choice in &window.device_choices {
+                match choice.kind() {
+                    DeviceKind::Microphone => choice.show(&inventory, &shown.0),
+                    DeviceKind::Speaker => choice.show(&inventory, &shown.1),
+                    DeviceKind::Camera => {}
+                }
+            }
+        }
     }
 
     /// Hands the engine the devices the call should be using now, resolving
@@ -2108,6 +2120,9 @@ struct CallWindow {
     /// Which participants the list currently shows, so a refresh that changes
     /// nothing does not rebuild rows under the reading cursor.
     shown: RefCell<Vec<(MessageSender, String)>>,
+    /// The device menus, kept so they can follow a call that moves to
+    /// another device without them.
+    device_choices: Vec<crate::calls::DeviceChoice>,
 }
 
 impl CallWindow {
@@ -2214,6 +2229,7 @@ impl CallWindow {
         actions.append(&end);
 
         let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let mut device_choices = Vec::new();
         if let Some(inventory) = inventory {
             for (kind, preference) in [
                 (DeviceKind::Microphone, microphone),
@@ -2229,6 +2245,7 @@ impl CallWindow {
                     }
                 });
                 devices.append(&choice.row);
+                device_choices.push(choice);
             }
         }
 
@@ -2344,6 +2361,7 @@ impl CallWindow {
             share,
             end,
             shown: RefCell::new(Vec::new()),
+            device_choices,
         }
     }
 

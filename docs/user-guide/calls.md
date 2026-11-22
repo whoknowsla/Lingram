@@ -360,11 +360,16 @@ rest of the call, even if you change Settings meanwhile.
 Lingram says "Call device changed", and the button's name shows the new
 device.
 
+The buttons follow the call when it moves without them, for example after a
+change in Settings, and the menus offer a device you plug in during the
+call.
+
 ### A device that is unplugged
 
 If the device you chose in Settings is unplugged, it stays in the list as its
 name followed by "not connected", and Lingram uses the system default
-meanwhile. When you plug it back in, Lingram uses it again. Your choice is
+meanwhile. A call window's button names it the same way, for example
+"Microphone: USB headset, not connected", with nothing checked in its menu. When you plug it back in, Lingram uses it again. Your choice is
 never silently replaced by **System default**.
 
 ## If the call engine stops responding
