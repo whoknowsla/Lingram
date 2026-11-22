@@ -3758,6 +3758,9 @@ fn message_facts(
             facts.reply_preview = reply.quote_text.clone();
         }
     }
+    if let Some(origin) = &msg.forward_origin {
+        facts.forward_source = inner.session.store.forward_source_name(origin);
+    }
     facts.is_read_by_recipient = msg.is_outgoing && msg.id <= chat.last_read_outbox_message_id;
     facts
 }
@@ -3919,7 +3922,12 @@ fn send_again(inner: &Rc<Inner>, message_id: MessageId) {
 /// row's value.
 fn present_message_details(inner: &Rc<Inner>, message: &Message) {
     let sender = inner.session.store.sender_name(message);
-    let lines = tg_summary::message_details(message, Some(sender.as_str()));
+    let forward_source = message
+        .forward_origin
+        .as_ref()
+        .map(|origin| inner.session.store.forward_source_name(origin));
+    let lines =
+        tg_summary::message_details(message, Some(sender.as_str()), forward_source.as_deref());
     let parent = view_window(inner);
     let window = gtk::Window::builder()
         .transient_for(&parent)

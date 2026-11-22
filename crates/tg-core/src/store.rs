@@ -653,6 +653,20 @@ impl Store {
             .and_then(|id| self.with_chat(id, |chat| chat.title.clone()))
             .unwrap_or_default()
     }
+
+    /// The name of the person or chat a forwarded message first came from;
+    /// empty when the store does not know them. A hidden user's name is the
+    /// one the origin carries.
+    pub fn forward_source_name(&self, origin: &ForwardOrigin) -> String {
+        match origin {
+            ForwardOrigin::User(user_id) => self.with_user(*user_id, User::full_name),
+            ForwardOrigin::Chat { chat_id, .. } => {
+                self.with_chat(*chat_id, |chat| chat.title.clone())
+            }
+            ForwardOrigin::HiddenUser { name } => Some(name.clone()),
+        }
+        .unwrap_or_default()
+    }
 }
 
 /// Write facade owned exclusively by the reducer task (ADR-3 mitigation:

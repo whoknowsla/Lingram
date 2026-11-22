@@ -1890,6 +1890,40 @@ pub struct MessageRowFacts {
     /// Own message already read by the recipient
     /// (`id <= chat.last_read_outbox_message_id`).
     pub is_read_by_recipient: bool,
+    /// The person or chat a forwarded message first came from, as the store
+    /// names them (`Store::forward_source_name`); empty when unknown.
+    pub forward_source: String,
+}
+
+/// Where a forwarded message came from: "Forwarded from" the person or chat
+/// it was first sent from, then who signed it in a chat that signs its
+/// messages. The signer is never named as the source. `source` is the name
+/// the store gives the origin's person or chat (`Store::forward_source_name`).
+pub fn forward_label(origin: &tg_core::types::ForwardOrigin, source: &str) -> String {
+    let source = tg_core::text::sanitize_spoken(source);
+    let author = forward_author(origin);
+    match (source.trim().is_empty(), author.is_empty()) {
+        (true, _) => t!("chats-message-forwarded"),
+        (false, true) => t!("chats-message-forwarded-from", name = source),
+        (false, false) => t!(
+            "chats-message-forwarded-from-by",
+            name = source,
+            author = author
+        ),
+    }
+}
+
+/// The signature of whoever wrote a forwarded post, cleaned for speech;
+/// empty where there is none.
+pub fn forward_author(origin: &tg_core::types::ForwardOrigin) -> String {
+    match origin {
+        tg_core::types::ForwardOrigin::Chat {
+            author_signature, ..
+        } => tg_core::text::sanitize_spoken(author_signature)
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// Message row narration, composed in a fixed order: sender → unread →
@@ -1920,14 +1954,7 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         });
     }
     if let Some(origin) = &msg.forward_origin {
-        if origin.is_empty() {
-            parts.push(t!("chats-message-forwarded"));
-        } else {
-            parts.push(t!(
-                "chats-message-forwarded-from",
-                name = tg_core::text::sanitize_spoken(origin)
-            ));
-        }
+        parts.push(forward_label(origin, &facts.forward_source));
     }
 
     parts.push(content_details(&msg.content));
@@ -3397,6 +3424,7 @@ mod chats_turkish_tests {
             reply_sender: "Ali".to_owned(),
             reply_preview: "Yarın?".to_owned(),
             is_read_by_recipient: false,
+            forward_source: String::new(),
         };
         let label = tr(|| message_row_label(&msg, &facts, now));
         let clock = format_clock(now);
@@ -4462,12 +4490,59 @@ mod tests {
             reply_sender: "Alice".into(),
             reply_preview: "the question".into(),
             is_read_by_recipient: true,
+            forward_source: String::new(),
         };
         let label = message_row_label(&m, &facts, NOW);
         let reply_pos = label.find("Replying to Alice: the question").unwrap();
         let content_pos = label.find("the answer").unwrap();
         assert!(reply_pos < content_pos);
         assert!(label.ends_with("Seen"));
+    }
+
+    /// A channel post is forwarded from the channel; whoever signed it is
+    /// named as its author, never as its source.
+    #[test]
+    fn a_forward_names_its_source_and_then_its_signer() {
+        use tg_core::types::ForwardOrigin;
+        let channel = ForwardOrigin::Chat {
+            chat_id: -1001,
+            author_signature: "Alice".into(),
+        };
+        assert_eq!(
+            forward_label(&channel, "Tech News"),
+            "Forwarded from Tech News, by Alice"
+        );
+        let unsigned = ForwardOrigin::Chat {
+            chat_id: -1001,
+            author_signature: String::new(),
+        };
+        assert_eq!(
+            forward_label(&unsigned, "Tech News"),
+            "Forwarded from Tech News"
+        );
+        assert_eq!(
+            forward_label(&ForwardOrigin::User(5), "Bob"),
+            "Forwarded from Bob"
+        );
+        // Unknown to the store: the signer does not stand in for the source.
+        assert_eq!(forward_label(&channel, ""), "Forwarded");
+        assert_eq!(
+            tg_i18n::with_language("tr", || forward_label(&channel, "Tech News")),
+            "Şuradan iletildi: Tech News, yazan: Alice"
+        );
+
+        let mut m = text_message(10, "news", false);
+        m.forward_origin = Some(channel);
+        let facts = MessageRowFacts {
+            forward_source: "Tech News".into(),
+            ..Default::default()
+        };
+        let label = message_row_label(&m, &facts, NOW);
+        let forward = label.find("Forwarded from Tech News, by Alice").unwrap();
+        assert!(forward < label.find("news,").unwrap(), "{label}");
+        let details = message_details(&m, None, Some("Tech News"));
+        assert!(details.contains(&("Forwarded from".into(), "Tech News".into())));
+        assert!(details.contains(&("Signed by".into(), "Alice".into())));
     }
 
     /// Delivery state must never precede the message text.

@@ -3148,7 +3148,7 @@ pub struct Message {
     /// Full service text is derivable only from the raw content; keep the
     /// constructor name for the summary layer.
     pub content_type: String,
-    pub forward_origin: Option<String>,
+    pub forward_origin: Option<ForwardOrigin>,
     /// Reactions are deliberately kept out of the row narration. The GTK
     /// layer exposes them as a separate list reached with Tab.
     pub reactions: Vec<MessageReaction>,
@@ -3410,7 +3410,7 @@ impl Message {
             },
             _ => SendingState::Sent,
         };
-        let forward_origin = forward_origin_label(&v["forward_info"]["origin"]);
+        let forward_origin = forward_origin(&v["forward_info"]["origin"]);
         Message {
             id: v["id"].as_i64().unwrap_or(0),
             chat_id: v["chat_id"].as_i64().unwrap_or(0),
@@ -3461,13 +3461,60 @@ impl Message {
     }
 }
 
-fn forward_origin_label(origin: &Value) -> Option<String> {
-    match origin["@type"].as_str()? {
-        "messageOriginUser" => Some(String::new()), // resolved via store (user name)
-        "messageOriginChat" | "messageOriginChannel" => Some(spoken(&origin["author_signature"])),
-        "messageOriginHiddenUser" => Some(spoken(&origin["sender_name"])),
-        _ => None,
+/// Where a forwarded message was first sent from (`messageForwardInfo.origin`).
+///
+/// The source is kept as an identifier, not a name: TDLib makes sure the
+/// user or chat is known before it names one here, and its name is read from
+/// the store when the message is narrated, so a rename is heard too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardOrigin {
+    /// A person (`messageOriginUser`).
+    User(UserId),
+    /// A group or channel: a message sent on the chat's behalf
+    /// (`messageOriginChat`) or a channel post (`messageOriginChannel`).
+    /// `author_signature` is the person who wrote it, when the chat signs
+    /// its messages; it is never the source itself.
+    Chat {
+        chat_id: ChatId,
+        author_signature: String,
+    },
+    /// A person who keeps their account out of forwards
+    /// (`messageOriginHiddenUser`): only the name they gave.
+    HiddenUser { name: String },
+}
+
+impl ForwardOrigin {
+    fn parse(origin: &Value) -> Option<ForwardOrigin> {
+        Some(match origin["@type"].as_str()? {
+            "messageOriginUser" => ForwardOrigin::User(origin["sender_user_id"].as_i64()?),
+            "messageOriginChat" => ForwardOrigin::Chat {
+                chat_id: origin["sender_chat_id"].as_i64()?,
+                author_signature: spoken(&origin["author_signature"]),
+            },
+            "messageOriginChannel" => ForwardOrigin::Chat {
+                chat_id: origin["chat_id"].as_i64()?,
+                author_signature: spoken(&origin["author_signature"]),
+            },
+            "messageOriginHiddenUser" => ForwardOrigin::HiddenUser {
+                name: spoken(&origin["sender_name"]),
+            },
+            _ => return None,
+        })
     }
+}
+
+/// A forwarded message's origin. One whose source this client cannot read is
+/// still a forward, so it is kept as a hidden one with no name rather than
+/// dropped, and is narrated "Forwarded".
+fn forward_origin(origin: &Value) -> Option<ForwardOrigin> {
+    if !origin.is_object() {
+        return None;
+    }
+    Some(
+        ForwardOrigin::parse(origin).unwrap_or(ForwardOrigin::HiddenUser {
+            name: String::new(),
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5543,6 +5590,58 @@ mod forum_parsing_tests {
         assert_eq!(topic.unread_poll_vote_count, 3);
         // `order` is an int64 too, so it takes the same string encoding.
         assert_eq!(topic.order, 900);
+    }
+
+    /// A forward keeps the identifier of where it came from; a channel's
+    /// signature is its author, kept apart from the channel.
+    #[test]
+    fn a_forward_origin_keeps_its_source() {
+        let forwarded = |origin: Value| {
+            Message::parse(&json!({
+                "id": 1,
+                "chat_id": 2,
+                "content": {"@type": "messageText", "text": {"text": "hi"}},
+                "forward_info": {"@type": "messageForwardInfo", "origin": origin},
+            }))
+            .forward_origin
+        };
+        assert_eq!(
+            forwarded(json!({
+                "@type": "messageOriginChannel",
+                "chat_id": -1001,
+                "message_id": 5,
+                "author_signature": "Alice",
+            })),
+            Some(ForwardOrigin::Chat {
+                chat_id: -1001,
+                author_signature: "Alice".into()
+            })
+        );
+        assert_eq!(
+            forwarded(
+                json!({"@type": "messageOriginChat", "sender_chat_id": -1002, "author_signature": ""})
+            ),
+            Some(ForwardOrigin::Chat {
+                chat_id: -1002,
+                author_signature: String::new()
+            })
+        );
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginUser", "sender_user_id": 9})),
+            Some(ForwardOrigin::User(9))
+        );
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginHiddenUser", "sender_name": "Ann"})),
+            Some(ForwardOrigin::HiddenUser { name: "Ann".into() })
+        );
+        // A constructor this client does not know is still a forward.
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginSomethingNew"})),
+            Some(ForwardOrigin::HiddenUser {
+                name: String::new()
+            })
+        );
+        assert_eq!(forwarded(Value::Null), None);
     }
 
     /// `mute_for` is the chat's or topic's own value even while it follows

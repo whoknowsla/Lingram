@@ -18,7 +18,9 @@ come in this order, and a part that does not apply is left out:
 1. the sender's name;
 2. what it replies to: "Replying to" with the original's sender and the
    beginning of its text, or the part of it that was quoted;
-3. "Forwarded", or "Forwarded from" and the original sender;
+3. "Forwarded", or "Forwarded from" and the person, group or channel it was
+   first sent from, then "by" and the name the post was signed with when the
+   channel signs its posts;
 4. the content: the text, or the kind of attachment with its details, such
    as a voice message's length and "Not played", or a file's size while it is
    not yet downloaded. A location, live location or venue is read with the
@@ -210,7 +212,7 @@ in this chat; typing narrows it.
 **Message details** opens a list you read with `Up` and `Down`: the message's
 ID (the number in its link), the chat's ID, the date and time it was sent and
 edited to the second, who sent it and their ID, where it was forwarded from
-and how many replies it has. `Enter` copies a row's value, and `Escape`
+and who signed it there, and how many replies it has. `Enter` copies a row's value, and `Escape`
 closes the window.
 
 Entries that have a key show it beside the entry, and the menu follows the

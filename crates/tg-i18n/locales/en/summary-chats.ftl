@@ -63,6 +63,9 @@ chats-message-reply-to-preview = Replying to { $name }: { $preview }
 chats-message-forwarded = Forwarded
 # $name is the original sender or channel.
 chats-message-forwarded-from = Forwarded from { $name }
+# $name is the channel or group the post came from; $author is the person
+# who signed it there.
+chats-message-forwarded-from-by = Forwarded from { $name }, by { $author }
 chats-message-pinned = Pinned
 chats-message-edited = Edited
 chats-message-sending = Sending…
@@ -483,4 +486,5 @@ details-edited = Edited
 details-sender = From
 details-sender-id = Sender ID
 details-forwarded-from = Forwarded from
+details-forward-author = Signed by
 details-replies = Replies
