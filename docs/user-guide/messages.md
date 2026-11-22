@@ -68,7 +68,9 @@ You pass them with `Up` and `Down` like any other item.
   **Search messages** button.
 
 When you open a chat, focus starts on the first message you have not read,
-or on the newest message when you have read everything.
+or on the newest message when you have read everything. If you press a key
+before the messages arrive, for example to Tab into the message box and start
+typing, focus stays where you moved it.
 
 ### Older and newer messages
 
@@ -81,7 +83,9 @@ New messages in the open chat are spoken as they arrive, with the sender's
 name. When you are reading further back and the newest messages are not
 loaded, Lingram instead says how many new messages are below; `Ctrl+End`
 takes you to them. When you send a message while reading further back, the
-history moves to the newest messages so that you hear your own.
+history moves to the newest messages, and focus stays in the message box so
+you can go on typing. A message you send from another device counts as a new
+message like anyone else's and does not move the history.
 
 While you read, the messages that come into view are marked as read. This can
 be turned off in Settings, Accessibility and behaviour (see

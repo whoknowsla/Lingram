@@ -22,7 +22,7 @@ use tg_core::actions::{
 use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
-use tg_core::history::Row;
+use tg_core::history::{LiveArrival, Row};
 use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
@@ -260,6 +260,10 @@ struct Inner {
     rights: Cell<SendRights>,
     /// What the attach menu may offer here; recomputed with `rights`.
     attach_rights: Cell<AttachRights>,
+    /// Whether a key has been pressed in this view's windows since the
+    /// conversation on screen was opened: once one has, the first page of
+    /// its history no longer moves focus (`first_page_takes_focus`).
+    keyed_since_open: Cell<bool>,
 }
 
 /// Everything a message row needs to know about its chat.
@@ -885,6 +889,7 @@ pub fn build(
         rights: Cell::new(SendRights::default()),
         call_in_progress: Cell::new(false),
         attach_rights: Cell::new(AttachRights::default()),
+        keyed_since_open: Cell::new(false),
     });
 
     {
@@ -968,6 +973,7 @@ pub fn build(
     focus::ignore_horizontal_arrows(&reaction_list);
     wire_context_menu(&inner);
     wire_focus_rescan(&inner);
+    wire_key_watch(&inner, &root);
     wire_recording(&inner, &record_button, &root);
     wire_attach(&inner, &root);
     wire_emoji_navigation(&inner, &root);
@@ -2153,6 +2159,9 @@ fn open_scope(
     inner.replies_stack.borrow_mut().clear();
     inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
+    // The key that opened this conversation, if one did, has been seen
+    // already; only keys from here on are the user moving on.
+    inner.keyed_since_open.set(false);
     inner.empty_discussion_label.set_visible(false);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         inner.discussion_source_label.set_label(&t!(
@@ -2393,7 +2402,9 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
     match index {
         Some(index) => {
             if let Some(row) = inner.list.row_at_index(index as i32) {
-                row.grab_focus();
+                if first_page_takes_focus(inner) {
+                    row.grab_focus();
+                }
                 scroll_to_row(inner, index);
             }
         }
@@ -2493,7 +2504,9 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
     }
 
     // Focus: first unread message if any, else the newest row; screen
-    // reader announces the focused row (jump-focus rule).
+    // reader announces the focused row (jump-focus rule). Not when the user
+    // has moved on while the page was out: the page is shown, and focus
+    // stays where they put it.
     let focus_index = {
         let loader = inner.loader.borrow();
         loader
@@ -2501,20 +2514,25 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             .first_unread_index()
             .or_else(|| (!loader.window.rows().is_empty()).then(|| loader.window.rows().len() - 1))
     };
+    let take_focus = first_page_takes_focus(inner);
     if let Some(index) = focus_index {
         if let Some(row) = inner.list.row_at_index(index as i32) {
-            row.grab_focus();
+            if take_focus {
+                row.grab_focus();
+            }
             scroll_to_row(inner, index);
         }
-    } else if inner.rights.get().text {
-        inner.composer_view.grab_focus();
-    } else if inner.discussion_join_button.is_visible() {
-        inner.discussion_join_button.grab_focus();
-    } else if inner.unblock_button.is_visible() {
-        inner.unblock_button.grab_focus();
-    } else {
-        // An empty read-only channel has nowhere else to put focus.
-        focus::focus_list(&inner.list);
+    } else if take_focus {
+        if inner.rights.get().text {
+            inner.composer_view.grab_focus();
+        } else if inner.discussion_join_button.is_visible() {
+            inner.discussion_join_button.grab_focus();
+        } else if inner.unblock_button.is_visible() {
+            inner.unblock_button.grab_focus();
+        } else {
+            // An empty read-only channel has nowhere else to put focus.
+            focus::focus_list(&inner.list);
+        }
     }
     schedule_read_scan(inner);
 }
@@ -2664,6 +2682,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
     }
     let is_own = message.is_outgoing;
     let newest_loaded = inner.loader.borrow().window.newest_loaded();
+    let arrival = tg_core::history::live_arrival(&message, newest_loaded, is_at_bottom(inner));
 
     // Incoming cue for the chat on screen, skipped for muted chats and while
     // the window is in the background.
@@ -2678,20 +2697,21 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         }
     }
 
-    if !newest_loaded {
-        if is_own {
-            // Own pending message while scrolled up → jump to present.
+    let follow = match arrival {
+        LiveArrival::JumpToPresent => {
             jump_to_present(inner, id);
-        } else {
+            return;
+        }
+        LiveArrival::CountBelow => {
             let n = inner.unseen_below.get() + 1;
             inner.unseen_below.set(n);
             let text = t!("chat-view-new-below", count = n);
             inner.announcer.announce(Class::NewBelow, &text);
+            return;
         }
-        return;
-    }
+        LiveArrival::Insert { follow } => follow,
+    };
 
-    let at_bottom = is_at_bottom(inner);
     let sender = inner.session.store.sender_name(&message);
     let summary = tg_summary::content_summary(&message.content);
     let pushed = inner.loader.borrow_mut().window.push_live(message);
@@ -2706,7 +2726,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
             sync_conversation_header(inner, &chat);
         }
         reconcile(inner, ScrollAnchor::Free);
-        if is_own || at_bottom {
+        if follow {
             scroll_to_bottom(inner);
         }
         if !is_own {
@@ -5852,6 +5872,59 @@ fn focus_is_in_history(inner: &Rc<Inner>) -> bool {
     focus::is_within(&view_window(inner), &[inner.list.clone().upcast()])
 }
 
+/// Notes every key pressed in the shell window or in the conversation, which
+/// is all the first page of a history needs to know to leave focus alone.
+/// The conversation's own root covers split view's window; the shell window
+/// covers the chat list. Captured, so a key a widget then handles counts too.
+/// The key that opens a chat counts as well, but `open_scope` clears the note
+/// after it.
+fn wire_key_watch(inner: &Rc<Inner>, root: &gtk::Box) {
+    for widget in [root.upcast_ref::<gtk::Widget>(), inner.window.upcast_ref()] {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(inner);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            // A modifier held on its own moves nothing.
+            let modifier = matches!(
+                key,
+                Key::Shift_L
+                    | Key::Shift_R
+                    | Key::Control_L
+                    | Key::Control_R
+                    | Key::Alt_L
+                    | Key::Alt_R
+                    | Key::Super_L
+                    | Key::Super_R
+                    | Key::Meta_L
+                    | Key::Meta_R
+                    | Key::ISO_Level3_Shift
+                    | Key::Caps_Lock
+            );
+            if !modifier {
+                if let Some(inner) = weak.upgrade() {
+                    inner.keyed_since_open.set(true);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(keys);
+    }
+}
+
+/// Whether the first page of the conversation just opened may move focus to
+/// its first unread or newest row (`tg_core::interaction::first_page_takes_focus`).
+fn first_page_takes_focus(inner: &Rc<Inner>) -> bool {
+    use tg_core::interaction::FocusOnArrival;
+    let focus = match gtk::prelude::GtkWindowExt::focus(&view_window(inner)) {
+        None => FocusOnArrival::Nowhere,
+        Some(widget) if !widget.is_mapped() => FocusOnArrival::Nowhere,
+        Some(_) if focus_is_in_history(inner) => FocusOnArrival::InHistory,
+        Some(_) => FocusOnArrival::Elsewhere,
+    };
+    tg_core::interaction::first_page_takes_focus(inner.keyed_since_open.get(), focus)
+}
+
 fn wire_composer(inner: &Rc<Inner>) {
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
@@ -8814,6 +8887,10 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
     ));
 }
 
+/// Replaces the window with the newest page and puts `focus_message` on
+/// screen. Focus goes to it only from the history, whose rows the new page
+/// replaces: after a send from the message box focus stays in the box, or
+/// the next letters typed would run the history's single-key commands.
 fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
     let chat_id = inner.chat_id.get();
     let topic = current_topic(inner);
@@ -8833,6 +8910,9 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
             if inner.chat_id.get() != chat_id || inner.scope_generation.get() != generation {
                 return;
             }
+            // Asked before the rows go: a focused row that is replaced takes
+            // the answer with it.
+            let take_focus = focus_is_in_history(&inner);
             {
                 let mut loader = inner.loader.borrow_mut();
                 *loader = HistoryLoader::new();
@@ -8841,9 +8921,9 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
             reconcile(&inner, ScrollAnchor::Free);
             inner.unseen_below.set(0);
             scroll_to_bottom(&inner);
-            let index = inner.loader.borrow().window.index_of(focus_message);
-            if let Some(index) = index {
-                if let Some(row) = inner.list.row_at_index(index as i32) {
+            if take_focus {
+                let index = inner.loader.borrow().window.index_of(focus_message);
+                if let Some(row) = index.and_then(|index| inner.list.row_at_index(index as i32)) {
                     row.grab_focus();
                 }
             }

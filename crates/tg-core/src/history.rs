@@ -530,6 +530,41 @@ pub fn is_failed(message: &Message) -> bool {
     matches!(message.sending_state, SendingState::Failed { .. })
 }
 
+/// What a message arriving live in the open conversation does to the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveArrival {
+    /// Insert it; `follow` scrolls the view down to it.
+    Insert { follow: bool },
+    /// The window stops short of the present and this client has just sent
+    /// the message: load the newest page so the user can see what they
+    /// sent. Focus stays where it is unless it was in the history, whose
+    /// rows the new page replaces.
+    JumpToPresent,
+    /// The window stops short of the present: count it as new below.
+    CountBelow,
+}
+
+/// Decides [`LiveArrival`] for `message`.
+///
+/// Only a message this client is sending follows the user to the present.
+/// Such a message arrives `Pending`; one this account sent from another
+/// device arrives already `Sent`, with `is_outgoing` set all the same, and is
+/// news like anybody else's — following it would throw a reader of old
+/// history to the bottom whenever they write from their phone.
+pub fn live_arrival(message: &Message, newest_loaded: bool, at_bottom: bool) -> LiveArrival {
+    let sent_here = message.is_outgoing && message.sending_state == SendingState::Pending;
+    if !newest_loaded {
+        return if sent_here {
+            LiveArrival::JumpToPresent
+        } else {
+            LiveArrival::CountBelow
+        };
+    }
+    LiveArrival::Insert {
+        follow: sent_here || at_bottom,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +934,43 @@ mod tests {
             .count();
         assert_eq!(seps, 1);
         assert_eq!(w.message_count(), 1);
+    }
+
+    fn pending(mut message: Message) -> Message {
+        message.sending_state = SendingState::Pending;
+        message
+    }
+
+    /// The account's own message from another device is not a send from
+    /// this screen: it must not pull a reader of old history to the bottom,
+    /// nor scroll a reader who is not at the bottom.
+    #[test]
+    fn only_a_message_sent_here_follows_the_user_to_the_present() {
+        let from_phone = msg(10, noon(1), 5, true);
+        let sent_here = pending(msg(11, noon(1), 5, true));
+        let theirs = msg(12, noon(1), 6, false);
+
+        assert_eq!(
+            live_arrival(&from_phone, false, false),
+            LiveArrival::CountBelow
+        );
+        assert_eq!(
+            live_arrival(&sent_here, false, false),
+            LiveArrival::JumpToPresent
+        );
+        assert_eq!(live_arrival(&theirs, false, true), LiveArrival::CountBelow);
+
+        assert_eq!(
+            live_arrival(&from_phone, true, false),
+            LiveArrival::Insert { follow: false }
+        );
+        assert_eq!(
+            live_arrival(&sent_here, true, false),
+            LiveArrival::Insert { follow: true }
+        );
+        assert_eq!(
+            live_arrival(&theirs, true, true),
+            LiveArrival::Insert { follow: true }
+        );
     }
 }

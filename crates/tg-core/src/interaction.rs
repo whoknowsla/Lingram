@@ -291,6 +291,38 @@ pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
 }
 
 // ---------------------------------------------------------------------------
+// A conversation's first page
+// ---------------------------------------------------------------------------
+
+/// Where keyboard focus stands when a conversation's first page of history
+/// arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusOnArrival {
+    /// Nothing has focus, or the widget that had it is no longer on screen.
+    Nowhere,
+    /// The history list, which the page has only just filled.
+    InHistory,
+    /// Anywhere else: a chat-list row, a header button, the message box.
+    Elsewhere,
+}
+
+/// Whether a conversation's first page may move focus to its first unread
+/// or newest message, the place opening a chat leads to.
+///
+/// Only while the user has not moved on. The page can take seconds to come,
+/// and a user who meanwhile pressed a key — Tabbed into the message box and
+/// began typing, or arrowed on through the chat list — is somewhere they
+/// chose: taking focus from there sends the rest of what they type to the
+/// history, whose single letters are commands. Focus that is nowhere, or
+/// already in the history, has nothing to lose.
+pub fn first_page_takes_focus(keyed_since_open: bool, focus: FocusOnArrival) -> bool {
+    match focus {
+        FocusOnArrival::Nowhere | FocusOnArrival::InHistory => true,
+        FocusOnArrival::Elsewhere => !keyed_since_open,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The account's tabs
 // ---------------------------------------------------------------------------
 
@@ -795,5 +827,19 @@ mod tests {
         assert_eq!(emoji_picker_return(true), PickerReturn::MessageBox);
         // A chat with no message box has only the button to go back to.
         assert_eq!(emoji_picker_return(false), PickerReturn::Anchor);
+    }
+
+    /// Typing into the message box while the history loads, then losing the
+    /// rest of the word to the history's single-key commands, was the bug.
+    #[test]
+    fn a_first_page_leaves_focus_where_the_user_moved_it() {
+        use FocusOnArrival::*;
+        assert!(!first_page_takes_focus(true, Elsewhere));
+        // Nobody moved: focus on the chat row the chat was opened from, or
+        // on a header button the window placed it on, goes to the history.
+        assert!(first_page_takes_focus(false, Elsewhere));
+        // Nothing to take it from.
+        assert!(first_page_takes_focus(true, Nowhere));
+        assert!(first_page_takes_focus(true, InHistory));
     }
 }
