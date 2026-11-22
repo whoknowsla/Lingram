@@ -2,10 +2,11 @@
 //! lock-cheap readers, owned clones out. No lock is ever held across an
 //! `.await`; write methods live on `StoreWriter`, which only the reducer owns.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::account::NotificationScope;
 use crate::types::*;
 
 /// Lock access that outlives a panic somewhere else.
@@ -260,9 +261,30 @@ pub struct Store {
     /// `updateChatFolders` — TDLib's only source for the whole list. `None`
     /// until the first one arrives.
     pub(crate) chat_folders: RwLock<Option<Vec<crate::account::ChatFolder>>>,
+    /// The notification scopes whose `mute_for` is above 0, from the latest
+    /// `updateScopeNotificationSettings` of each. A chat on its default mute
+    /// setting is muted exactly when its scope is here.
+    pub(crate) muted_scopes: RwLock<HashSet<NotificationScope>>,
+    /// People whose `userFullInfo.has_restricted_voice_and_video_note_messages`
+    /// is set: TDLib refuses to send them voice and video notes. Known only
+    /// once their full info has been loaded (`updateUserFullInfo`).
+    pub(crate) voice_note_refusers: RwLock<HashSet<UserId>>,
 }
 
 impl Store {
+    /// Whether a chat of this kind with this own setting has its
+    /// notifications off: the chat's choice, or its scope's when it follows
+    /// the scope. For a chat read straight from TDLib rather than from the
+    /// store, whose `is_muted` cannot have been resolved yet.
+    pub fn resolve_mute(&self, kind: &ChatKind, setting: MuteSetting) -> bool {
+        setting.resolve(self.scope_is_muted(NotificationScope::of(kind)))
+    }
+
+    /// Whether TDLib last reported this scope as muted.
+    pub fn scope_is_muted(&self, scope: NotificationScope) -> bool {
+        self.muted_scopes.read_unpoisoned().contains(&scope)
+    }
+
     pub fn chat(&self, id: ChatId) -> Option<Chat> {
         self.chats.read_unpoisoned().get(&id).cloned()
     }
@@ -439,11 +461,48 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// Whether the user's account was deleted. TDLib has no write access to
+    /// a deleted user (`have_input_peer_user`), whatever the chat's
+    /// permissions say.
+    fn is_deleted(&self, user_id: UserId) -> bool {
+        self.with_user(user_id, |user| user.kind == crate::types::UserKind::Deleted)
+            .unwrap_or(false)
+    }
+
+    /// What decides whether TDLib takes an auto-delete timer in this chat,
+    /// if it is a one-to-one chat (`permissions::can_change_auto_delete`).
+    pub fn one_to_one(&self, chat: &Chat) -> crate::permissions::OneToOne {
+        let peer = chat.kind.peer_user_id();
+        crate::permissions::OneToOne {
+            is_saved_messages: chat.is_saved_messages(self.my_id()),
+            is_service_notifications: chat.is_service_notifications(),
+            peer_deleted: peer.is_some_and(|user_id| self.is_deleted(user_id)),
+            secret_not_ready: chat.kind.secret_chat_id().is_some_and(|id| {
+                !crate::secret::can_send_in_secret_chat(
+                    self.secret_chat(id).map(|secret| secret.state),
+                )
+            }),
+        }
+    }
+
     /// What the user may send in a chat. Unknown chat → nothing is offered,
     /// because there is no conversation to write into.
     pub fn send_rights(&self, chat_id: ChatId) -> crate::permissions::SendRights {
         match self.with_chat(chat_id, RightsFacts::of) {
             Some(chat) => {
+                // A deleted account takes nothing, and nothing the user could
+                // do changes that, so it answers before the block below.
+                if chat
+                    .kind
+                    .peer_user_id()
+                    .is_some_and(|user_id| self.is_deleted(user_id))
+                {
+                    return crate::permissions::SendRights {
+                        text: false,
+                        voice: false,
+                        restriction: Some(crate::permissions::SendRestriction::DeletedAccount),
+                    };
+                }
                 // A blocked peer answers before anything else a private chat
                 // could say: Telegram takes the message box away and offers
                 // the unblock in its place, and that remedy is the same
@@ -478,7 +537,23 @@ impl Store {
                     }
                 }
                 let status = self.member_status_in(chat);
-                crate::permissions::send_rights(&chat.kind, chat.permissions, status)
+                let mut rights =
+                    crate::permissions::send_rights(&chat.kind, chat.permissions, status);
+                // A person may refuse voice notes in their privacy settings,
+                // which a user chat's permissions never show; TDLib then
+                // refuses the note ("User restricted receiving of voice note
+                // messages"). Only in the private chat: TDLib checks it for
+                // user chats, not secret ones.
+                if let ChatKind::Private { user_id } = chat.kind {
+                    if self
+                        .voice_note_refusers
+                        .read_unpoisoned()
+                        .contains(&user_id)
+                    {
+                        rights.voice = false;
+                    }
+                }
+                rights
             }
             None => crate::permissions::SendRights {
                 text: false,
@@ -578,6 +653,20 @@ impl Store {
             .and_then(|id| self.with_chat(id, |chat| chat.title.clone()))
             .unwrap_or_default()
     }
+
+    /// The name of the person or chat a forwarded message first came from;
+    /// empty when the store does not know them. A hidden user's name is the
+    /// one the origin carries.
+    pub fn forward_source_name(&self, origin: &ForwardOrigin) -> String {
+        match origin {
+            ForwardOrigin::User(user_id) => self.with_user(*user_id, User::full_name),
+            ForwardOrigin::Chat { chat_id, .. } => {
+                self.with_chat(*chat_id, |chat| chat.title.clone())
+            }
+            ForwardOrigin::HiddenUser { name } => Some(name.clone()),
+        }
+        .unwrap_or_default()
+    }
 }
 
 /// Write facade owned exclusively by the reducer task (ADR-3 mitigation:
@@ -587,12 +676,63 @@ pub struct StoreWriter {
 }
 
 impl StoreWriter {
-    pub(crate) fn upsert_chat(&self, chat: Chat) {
+    /// Stores a chat, its muted flag resolved against its scope: a parsed
+    /// chat that follows its scope cannot know whether the scope is muted.
+    pub(crate) fn upsert_chat(&self, mut chat: Chat) {
+        chat.is_muted = self.store.resolve_mute(&chat.kind, chat.mute_setting);
         let id = chat.id;
         let new = LinkKeys::of(&chat);
         let mut chats = self.store.chats.write_unpoisoned();
         let old = chats.insert(id, chat).map(|old| LinkKeys::of(&old));
         self.store.links.write_unpoisoned().relink(id, old, new);
+    }
+
+    /// Applies a chat's new own mute setting (`updateChatNotificationSettings`).
+    /// Returns whether the chat's muted flag changed; `false` too for a chat
+    /// the store does not hold.
+    pub(crate) fn set_mute_setting(&self, id: ChatId, setting: MuteSetting) -> bool {
+        // Read before the chats lock is taken: nothing takes the two the
+        // other way round, and none of them is held while the other is.
+        let muted_scopes = self.store.muted_scopes.read_unpoisoned().clone();
+        self.update_chat(id, |chat| {
+            let muted = setting.resolve(muted_scopes.contains(&NotificationScope::of(&chat.kind)));
+            chat.mute_setting = setting;
+            std::mem::replace(&mut chat.is_muted, muted) != muted
+        })
+        .unwrap_or(false)
+    }
+
+    /// Applies one scope's new mute state (`updateScopeNotificationSettings`)
+    /// to the scope and to every chat that follows it, and returns the chats
+    /// whose muted flag changed. TDLib sends nothing per chat when a scope
+    /// changes, so this is the only way a chat on its default hears of it.
+    pub(crate) fn set_scope_muted(&self, scope: NotificationScope, muted: bool) -> Vec<ChatId> {
+        let changed = {
+            let mut scopes = self.store.muted_scopes.write_unpoisoned();
+            if muted {
+                scopes.insert(scope)
+            } else {
+                scopes.remove(&scope)
+            }
+        };
+        if !changed {
+            return Vec::new();
+        }
+        // The muted flag is no link key, so the chats can be written in place
+        // without bringing the reverse lookups along.
+        let mut chats = self.store.chats.write_unpoisoned();
+        chats
+            .values_mut()
+            .filter(|chat| {
+                chat.mute_setting.follows_default
+                    && NotificationScope::of(&chat.kind) == scope
+                    && chat.is_muted != muted
+            })
+            .map(|chat| {
+                chat.is_muted = muted;
+                chat.id
+            })
+            .collect()
     }
 
     /// [`StoreWriter::update_chat`] for a closure with nothing to report;
@@ -630,6 +770,17 @@ impl StoreWriter {
 
     pub(crate) fn upsert_user(&self, user: User) {
         self.store.users.write_unpoisoned().insert(user.id, user);
+    }
+
+    /// Records whether a person refuses voice and video notes; returns
+    /// whether that changed.
+    pub(crate) fn set_refuses_voice_notes(&self, user_id: UserId, refuses: bool) -> bool {
+        let mut refusers = self.store.voice_note_refusers.write_unpoisoned();
+        if refuses {
+            refusers.insert(user_id)
+        } else {
+            refusers.remove(&user_id)
+        }
     }
 
     /// Returns whether a *known* group's member status changed. The first
@@ -875,6 +1026,8 @@ impl StoreWriter {
         self.store.chats.write_unpoisoned().clear();
         *self.store.links.write_unpoisoned() = ChatLinks::default();
         self.store.secret_chats.write_unpoisoned().clear();
+        self.store.muted_scopes.write_unpoisoned().clear();
+        self.store.voice_note_refusers.write_unpoisoned().clear();
         self.store.users.write_unpoisoned().clear();
         self.store.supergroups.write_unpoisoned().clear();
         self.store.basic_groups.write_unpoisoned().clear();
@@ -978,6 +1131,58 @@ mod tests {
         assert_eq!(store.call_signals_after(7, 298).len(), 2);
     }
 
+    /// TDLib gives a deleted account's chat all-allowed permissions but has
+    /// no write access to it, so every send there is refused.
+    #[test]
+    fn a_deleted_account_gets_no_message_box() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        writer.upsert_user(User::parse(&serde_json::json!({
+            "id": 3,
+            "first_name": "",
+            "type": {"@type": "userTypeDeleted"},
+        })));
+        writer.upsert_chat(Chat::parse(&serde_json::json!({
+            "id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "title": "Deleted Account",
+            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+        })));
+        let rights = store.send_rights(7);
+        assert!(!rights.text);
+        assert!(!rights.voice);
+        assert_eq!(
+            rights.restriction,
+            Some(crate::permissions::SendRestriction::DeletedAccount)
+        );
+    }
+
+    /// A person who refuses voice notes can still be written to, but gets no
+    /// recorder: TDLib refuses the note after it has been recorded.
+    #[test]
+    fn a_person_who_refuses_voice_notes_gets_no_recorder() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        writer.upsert_chat(Chat::parse(&serde_json::json!({
+            "id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "title": "Alice",
+            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+        })));
+        assert!(store.send_rights(7).voice);
+        assert!(writer.set_refuses_voice_notes(3, true));
+        assert!(!writer.set_refuses_voice_notes(3, true));
+        let rights = store.send_rights(7);
+        assert!(rights.text);
+        assert!(!rights.voice);
+        assert!(writer.set_refuses_voice_notes(3, false));
+        assert!(store.send_rights(7).voice);
+    }
+
     #[test]
     fn a_blocked_person_gets_no_message_box_and_a_named_reason() {
         let store = std::sync::Arc::new(Store::default());
@@ -1017,6 +1222,92 @@ mod tests {
             store.send_rights(7).restriction,
             Some(crate::permissions::SendRestriction::Blocked { bot: true })
         );
+    }
+
+    /// A chat left on its default is as muted as its scope: TDLib reports
+    /// the chat's own `mute_for` (0) even then, and says nothing per chat
+    /// when the scope changes.
+    #[test]
+    fn a_chat_on_its_default_follows_its_scopes_mute() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        let chat = |id: ChatId, kind: serde_json::Value, follows: bool, mute_for: i64| {
+            Chat::parse(&serde_json::json!({
+                "id": id,
+                "type": kind,
+                "title": "Chat",
+                "notification_settings": {
+                    "@type": "chatNotificationSettings",
+                    "use_default_mute_for": follows,
+                    "mute_for": mute_for,
+                },
+            }))
+        };
+        let channel = || serde_json::json!({"@type": "chatTypeSupergroup", "is_channel": true});
+        let group = || serde_json::json!({"@type": "chatTypeSupergroup", "is_channel": false});
+
+        // The scope is muted before the chats arrive.
+        assert!(writer
+            .set_scope_muted(NotificationScope::Channel, true)
+            .is_empty());
+        writer.upsert_chat(chat(1, channel(), true, 0));
+        writer.upsert_chat(chat(2, channel(), false, 0));
+        writer.upsert_chat(chat(3, group(), true, 0));
+        let muted = |id| store.chat(id).is_some_and(|chat| chat.is_muted);
+        assert!(muted(1), "a channel on its default follows the muted scope");
+        assert!(!muted(2), "a channel unmuted by itself stays unmuted");
+        assert!(
+            !muted(3),
+            "a group follows the group scope, not the channel one"
+        );
+
+        // Unmuting the scope reaches exactly the chats that follow it.
+        assert_eq!(
+            writer.set_scope_muted(NotificationScope::Channel, false),
+            vec![1]
+        );
+        assert!(!muted(1));
+        // Nothing changed, so nothing is reported.
+        assert!(writer
+            .set_scope_muted(NotificationScope::Channel, false)
+            .is_empty());
+        let mut changed = writer.set_scope_muted(NotificationScope::Group, true);
+        changed.sort_unstable();
+        assert_eq!(changed, vec![3]);
+        assert!(muted(3));
+
+        // A chat's own setting is resolved against its scope too.
+        assert!(writer.set_mute_setting(
+            3,
+            MuteSetting {
+                follows_default: false,
+                muted: false
+            }
+        ));
+        assert!(!muted(3));
+        assert!(writer.set_mute_setting(
+            3,
+            MuteSetting {
+                follows_default: true,
+                muted: false
+            }
+        ));
+        assert!(muted(3));
+        assert!(!writer.set_mute_setting(
+            3,
+            MuteSetting {
+                follows_default: true,
+                muted: false
+            }
+        ));
+        assert!(!writer.set_mute_setting(99, MuteSetting::default()));
+
+        // A chat read straight from TDLib is resolved the same way.
+        let fetched = chat(4, group(), true, 0);
+        assert!(!fetched.is_muted);
+        assert!(store.resolve_mute(&fetched.kind, fetched.mute_setting));
     }
 
     #[test]

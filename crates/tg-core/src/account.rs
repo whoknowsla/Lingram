@@ -11,11 +11,11 @@ use std::fmt;
 
 use serde_json::Value;
 
-use crate::types::{parse_int64, User, UserId};
+use crate::types::{parse_int64, ChatKind, User, UserId};
 use tg_i18n::t;
 
 /// The three notification scopes TDLib exposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotificationScope {
     Private,
     Group,
@@ -44,6 +44,31 @@ impl NotificationScope {
             NotificationScope::Channel => "notificationSettingsScopeChannelChats",
         };
         serde_json::json!({ "@type": name })
+    }
+
+    /// A `NotificationSettingsScope` object; `None` for a constructor this
+    /// client does not know.
+    pub(crate) fn parse(v: &Value) -> Option<NotificationScope> {
+        match v["@type"].as_str()? {
+            "notificationSettingsScopePrivateChats" => Some(NotificationScope::Private),
+            "notificationSettingsScopeGroupChats" => Some(NotificationScope::Group),
+            "notificationSettingsScopeChannelChats" => Some(NotificationScope::Channel),
+            _ => None,
+        }
+    }
+
+    /// The scope whose settings a chat of this kind follows: private and
+    /// secret chats the private one, basic groups and supergroups the group
+    /// one, broadcast channels the channel one (TDLib's
+    /// `get_dialog_notification_setting_scope`).
+    pub fn of(kind: &ChatKind) -> NotificationScope {
+        match kind {
+            ChatKind::Private { .. } | ChatKind::Secret { .. } => NotificationScope::Private,
+            ChatKind::Supergroup { is_channel: true } => NotificationScope::Channel,
+            ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => {
+                NotificationScope::Group
+            }
+        }
     }
 }
 
@@ -616,6 +641,30 @@ impl PrivacyRules {
         serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
     }
 
+    /// Replaces the always-allow (`allow`) or never-allow list with `list`
+    /// and takes everyone on it off the other list, returning how many were
+    /// taken off.
+    ///
+    /// A person on both lists is decided by whichever comes first in the
+    /// written order, and a list someone has just been added to goes first
+    /// ([`to_json`](Self::to_json)). Left on both, the person would be
+    /// decided by whichever list was edited last, for any reason: adding
+    /// Dave to "always" would let in a Bob the user had since put on
+    /// "never". The list just saved is the user's answer for everyone on
+    /// it, which is also how Telegram's own clients save it.
+    pub fn set_exceptions(&mut self, allow: bool, list: Vec<UserId>) -> usize {
+        let named: HashSet<UserId> = list.iter().copied().collect();
+        let (this, other) = if allow {
+            (&mut self.allowed_users, &mut self.restricted_users)
+        } else {
+            (&mut self.restricted_users, &mut self.allowed_users)
+        };
+        let before = other.len();
+        other.retain(|id| !named.contains(id));
+        *this = list;
+        before - other.len()
+    }
+
     /// One line for the row's subtitle: "My contacts, 2 always allowed".
     /// Rules this client has no control for (group members, Premium users,
     /// bots), set in another app, are said too: written back untouched, they
@@ -684,10 +733,41 @@ pub struct PasswordState {
     /// whether one is set, and `recovery_email_address_code_info` describes
     /// one still waiting for its confirmation code.
     pub login_email_pattern: String,
+    /// A change waiting for the code e-mailed to a new recovery address
+    /// (`recovery_email_address_code_info`). Until that code is accepted,
+    /// the `setPassword` that named the address has changed nothing.
+    pub recovery_code: Option<RecoveryEmailCode>,
+}
+
+/// The code Telegram e-mailed to confirm a new recovery address
+/// (`emailAddressAuthenticationCodeInfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEmailCode {
+    /// The masked address the code went to.
+    pub email_pattern: String,
+    /// Length of the code; 0 when unknown.
+    pub length: i32,
+}
+
+/// What a two-step verification write did, read from the `passwordState`
+/// TDLib answers it with. `setPassword` naming a new recovery address
+/// answers as if it worked without applying anything, and
+/// `checkRecoveryEmailAddressCode` answers a wrong or expired code with the
+/// state as it is rather than an error, so only the state says which it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// The password is now as asked: set, changed or removed.
+    Applied,
+    /// Nothing has changed yet: the change waits for this code.
+    AwaitingCode(RecoveryEmailCode),
+    /// No code is awaited and the change is not in force either: the
+    /// confirmation expired, or another device cancelled it.
+    NotApplied,
 }
 
 impl PasswordState {
     pub fn parse(v: &Value) -> PasswordState {
+        let code = &v["recovery_email_address_code_info"];
         PasswordState {
             has_password: v["has_password"].as_bool().unwrap_or(false),
             hint: v["password_hint"].as_str().unwrap_or("").to_owned(),
@@ -696,10 +776,57 @@ impl PasswordState {
                 .as_str()
                 .unwrap_or("")
                 .to_owned(),
+            recovery_code: code.is_object().then(|| RecoveryEmailCode {
+                email_pattern: crate::text::sanitize_spoken(
+                    code["email_address_pattern"].as_str().unwrap_or(""),
+                ),
+                length: code["length"]
+                    .as_i64()
+                    .and_then(|length| i32::try_from(length).ok())
+                    .unwrap_or(0),
+            }),
         }
     }
 
+    /// What the write that answered with this state did. `removing` is
+    /// whether the new password was empty, `with_email` whether a recovery
+    /// address was named.
+    ///
+    /// One case cannot be told apart: an account that already had a password
+    /// and a recovery address names a new address and the confirmation
+    /// expires. The state after it looks like success, because
+    /// `passwordState` never names the address.
+    pub fn change_outcome(&self, removing: bool, with_email: bool) -> PasswordChange {
+        if let Some(code) = &self.recovery_code {
+            return PasswordChange::AwaitingCode(code.clone());
+        }
+        let in_force = if removing {
+            !self.has_password
+        } else {
+            self.has_password && (!with_email || self.has_recovery_email)
+        };
+        if in_force {
+            PasswordChange::Applied
+        } else {
+            PasswordChange::NotApplied
+        }
+    }
+
+    /// The Settings row's line: what is in force, and a change still
+    /// waiting for its e-mailed code, which is otherwise invisible.
     pub fn describe(&self) -> String {
+        let in_force = self.describe_in_force();
+        match &self.recovery_code {
+            Some(code) => t!(
+                "core-password-awaiting-code",
+                state = in_force,
+                pattern = code.email_pattern.as_str()
+            ),
+            None => in_force,
+        }
+    }
+
+    fn describe_in_force(&self) -> String {
         if !self.has_password {
             return t!("core-password-off");
         }
@@ -710,6 +837,29 @@ impl PasswordState {
             (true, true) => t!("core-password-on-email"),
             (true, false) => t!("core-password-on-no-email"),
         }
+    }
+}
+
+/// Why the two-step verification form cannot be sent as typed. Checked
+/// before anything goes to TDLib, so the form stays open and says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoStepProblem {
+    /// The new password and its repetition differ.
+    Mismatch,
+    /// A recovery address with no new password, which means "turn it off":
+    /// the address would go with the password it recovers.
+    EmailWithoutPassword,
+}
+
+/// The first problem with the form's new password, its repetition and the
+/// recovery address (already trimmed), if any.
+pub fn two_step_problem(new_password: &str, repeated: &str, email: &str) -> Option<TwoStepProblem> {
+    if new_password != repeated {
+        Some(TwoStepProblem::Mismatch)
+    } else if new_password.is_empty() && !email.is_empty() {
+        Some(TwoStepProblem::EmailWithoutPassword)
+    } else {
+        None
     }
 }
 
@@ -932,11 +1082,10 @@ impl ChatFolder {
             .as_str()
             .or_else(|| v["name"].as_str())
             .or_else(|| v["title"].as_str())
-            .unwrap_or("")
-            .to_owned();
+            .unwrap_or("");
         ChatFolder {
             id: v["id"].as_i64().unwrap_or(0),
-            title,
+            title: crate::text::sanitize_spoken(title),
         }
     }
 }
@@ -1046,6 +1195,16 @@ impl AutoDownload {
     }
 }
 
+/// A name or description another party chose, filtered before a settings
+/// row speaks it ([`crate::text::sanitize_spoken`]). A signed-in client
+/// writes its own application and device names, and a sticker set or a
+/// shared folder is titled by whoever made it, so the rows that exist to
+/// let the user spot a device that is not theirs cannot be disguised with
+/// bidi overrides or invisible characters.
+fn spoken(value: &Value) -> String {
+    crate::text::sanitize_spoken(value.as_str().unwrap_or(""))
+}
+
 /// An installed sticker set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickerSet {
@@ -1058,7 +1217,7 @@ impl StickerSet {
     pub fn parse(v: &Value) -> StickerSet {
         StickerSet {
             id: parse_int64(&v["id"]),
-            title: v["title"].as_str().unwrap_or("").to_owned(),
+            title: spoken(&v["title"]),
             count: v["size"].as_i64().unwrap_or(0),
         }
     }
@@ -1078,10 +1237,10 @@ impl WebSession {
     pub fn parse(v: &Value) -> WebSession {
         WebSession {
             id: parse_int64(&v["id"]),
-            domain: v["domain_name"].as_str().unwrap_or("").to_owned(),
-            browser: v["browser"].as_str().unwrap_or("").to_owned(),
-            platform: v["platform"].as_str().unwrap_or("").to_owned(),
-            location: v["location"].as_str().unwrap_or("").to_owned(),
+            domain: spoken(&v["domain_name"]),
+            browser: spoken(&v["browser"]),
+            platform: spoken(&v["platform"]),
+            location: spoken(&v["location"]),
         }
     }
 
@@ -1132,13 +1291,13 @@ impl ActiveSession {
         ActiveSession {
             id: parse_int64(&v["id"]),
             is_current: v["is_current"].as_bool().unwrap_or(false),
-            application_name: v["application_name"].as_str().unwrap_or("").to_owned(),
-            application_version: v["application_version"].as_str().unwrap_or("").to_owned(),
-            device_model: v["device_model"].as_str().unwrap_or("").to_owned(),
-            platform: v["platform"].as_str().unwrap_or("").to_owned(),
-            system_version: v["system_version"].as_str().unwrap_or("").to_owned(),
-            ip_address: v["ip_address"].as_str().unwrap_or("").to_owned(),
-            location: v["location"].as_str().unwrap_or("").to_owned(),
+            application_name: spoken(&v["application_name"]),
+            application_version: spoken(&v["application_version"]),
+            device_model: spoken(&v["device_model"]),
+            platform: spoken(&v["platform"]),
+            system_version: spoken(&v["system_version"]),
+            ip_address: spoken(&v["ip_address"]),
+            location: spoken(&v["location"]),
             last_active_date: v["last_active_date"].as_i64().unwrap_or(0),
         }
     }
@@ -1287,6 +1446,50 @@ impl BlockedSender {
 mod tests {
     use super::*;
 
+    /// The rows that let the user spot a device that is not theirs, and the
+    /// names other people chose, are read like every other name.
+    #[test]
+    fn remote_names_in_the_settings_rows_are_cleaned() {
+        let device = ActiveSession::parse(&serde_json::json!({
+            "id": "5",
+            "application_name": "Tele\u{202E}gram",
+            "application_version": "1.0\u{200B}",
+            "device_model": "Lingram\u{202E}",
+            "platform": "Li\u{2066}nux",
+            "system_version": "6\u{200F}",
+            "ip_address": "10.0.0.1",
+            "location": "Here\u{200E}",
+        }));
+        assert_eq!(device.application_name, "Telegram");
+        assert_eq!(device.application_version, "1.0");
+        assert_eq!(device.device_model, "Lingram");
+        assert_eq!(device.platform, "Linux");
+        assert_eq!(device.system_version, "6");
+        assert_eq!(device.location, "Here");
+        assert_eq!(device.id, 5);
+
+        let site = WebSession::parse(&serde_json::json!({
+            "id": "6",
+            "domain_name": "exa\u{202E}mple.org",
+            "browser": "Fire\u{200B}fox",
+            "platform": "Linux\u{2067}",
+            "location": "There\u{061C}",
+        }));
+        assert_eq!(site.domain, "example.org");
+        assert_eq!(site.describe(), "Firefox, Linux, There");
+
+        let set =
+            StickerSet::parse(&serde_json::json!({"id": "7", "title": "Cats\u{2066}", "size": 3}));
+        assert_eq!(set.title, "Cats");
+        assert_eq!(set.id, 7);
+
+        let folder = ChatFolder::parse(&serde_json::json!({
+            "id": 2,
+            "name": {"text": {"text": "Wo\u{202E}rk"}}
+        }));
+        assert_eq!(folder.title, "Work");
+    }
+
     #[test]
     fn a_restricted_non_contact_is_offered_and_survives_an_exception_edit() {
         let contacts = [1, 2];
@@ -1331,6 +1534,44 @@ mod tests {
         assert!(settings.is_muted());
     }
 
+    /// Each chat kind follows the scope TDLib files it under, and a scope
+    /// read off an update is the one written to it.
+    #[test]
+    fn every_chat_kind_follows_its_tdlib_scope() {
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Private { user_id: 1 }),
+            NotificationScope::Private
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Secret {
+                user_id: 1,
+                secret_chat_id: 2
+            }),
+            NotificationScope::Private
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::BasicGroup),
+            NotificationScope::Group
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Supergroup { is_channel: false }),
+            NotificationScope::Group
+        );
+        assert_eq!(
+            NotificationScope::of(&ChatKind::Supergroup { is_channel: true }),
+            NotificationScope::Channel
+        );
+        for scope in NotificationScope::ALL {
+            assert_eq!(NotificationScope::parse(&scope.to_json()), Some(scope));
+        }
+        assert_eq!(
+            NotificationScope::parse(
+                &serde_json::json!({"@type": "notificationSettingsScopeOther"})
+            ),
+            None
+        );
+    }
+
     /// Removing every proxy is said as it went: all, none to remove, or how
     /// many of how many, naming each that stayed and why.
     #[test]
@@ -1358,7 +1599,7 @@ mod tests {
         assert!(partly.is_partial());
         assert_eq!(
             partly.sentence(),
-            "1 of 2 proxies were removed. proxy.example:1080 was not removed: \
+            "1 of 2 proxies was removed. proxy.example:1080 was not removed: \
              Unknown proxy identifier"
         );
     }
@@ -1783,6 +2024,81 @@ mod tests {
         assert_eq!(partial.max_other_size, defaults.max_other_size);
     }
 
+    /// The rule that decides for `user`: the first that names them or
+    /// matches everybody.
+    fn deciding_rule(rules: &Value, user: UserId) -> String {
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| {
+                let kind = rule["@type"].as_str().unwrap_or("");
+                kind.ends_with("AllowAll")
+                    || kind.ends_with("RestrictAll")
+                    || rule["user_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&Value::from(user)))
+            })
+            .map(|rule| rule["@type"].as_str().unwrap_or("").to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Adding someone to one list takes them off the other, so a later edit
+    /// that adds somebody else cannot decide for them again.
+    #[test]
+    fn a_person_added_to_one_exception_list_leaves_the_other() {
+        let bob = 1;
+        let dave = 2;
+        let mut rules = PrivacyRules::parse(&serde_json::json!({"rules": [
+            {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [bob]},
+            {"@type": "userPrivacySettingRuleAllowContacts"},
+        ]}));
+        // Bob goes on Never allow.
+        let mut never = rules.restricted_users.clone();
+        never.push(bob);
+        assert_eq!(rules.set_exceptions(false, never), 1);
+        assert!(rules.allowed_users.is_empty());
+        let written = rules.to_json();
+        assert_eq!(
+            deciding_rule(&written, bob),
+            "userPrivacySettingRuleRestrictUsers"
+        );
+
+        // Weeks later, Dave goes on Always allow; Bob stays hidden.
+        let mut rules = PrivacyRules::parse(&written);
+        assert!(!rules.allowed_users.contains(&bob));
+        let mut always = rules.allowed_users.clone();
+        always.push(dave);
+        assert_eq!(rules.set_exceptions(true, always), 0);
+        let written = rules.to_json();
+        assert_eq!(
+            deciding_rule(&written, bob),
+            "userPrivacySettingRuleRestrictUsers"
+        );
+        assert_eq!(
+            deciding_rule(&written, dave),
+            "userPrivacySettingRuleAllowUsers"
+        );
+        assert_eq!(PrivacyRules::parse(&written).restricted_users, [bob]);
+    }
+
+    /// Someone already on both lists (written by another app, or before this
+    /// rule) is decided by the list the user has just saved with them on it.
+    #[test]
+    fn saving_a_list_settles_anyone_who_was_on_both() {
+        let mut rules = PrivacyRules::parse(&serde_json::json!({"rules": [
+            {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [1, 3]},
+            {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [1, 2]},
+            {"@type": "userPrivacySettingRuleAllowAll"},
+        ]}));
+        assert_eq!(rules.set_exceptions(true, vec![1, 2]), 1);
+        assert_eq!(rules.restricted_users, [3]);
+        assert_eq!(
+            deciding_rule(&rules.to_json(), 1),
+            "userPrivacySettingRuleAllowUsers"
+        );
+    }
+
     #[test]
     fn exception_lists_stay_in_order_without_duplicates() {
         assert_eq!(exception_candidates(&[3, 1, 3], &[1, 4, 4]), vec![3, 1, 4]);
@@ -1844,6 +2160,7 @@ mod tests {
             hint: "pet".into(),
             has_recovery_email: false,
             login_email_pattern: String::new(),
+            recovery_code: None,
         };
         assert_eq!(on.describe(), "On, hint “pet”, no recovery email");
     }
@@ -1861,6 +2178,78 @@ mod tests {
         }));
         assert!(state.has_recovery_email);
         assert_eq!(state.login_email_pattern, "a***@example.com");
+        assert_eq!(state.recovery_code, None);
+    }
+
+    /// `setPassword` with a recovery address answers as if it worked, but
+    /// nothing is applied until the e-mailed code is entered. Read as
+    /// "updated", the user was told a password existed that did not.
+    #[test]
+    fn a_password_waiting_for_its_email_code_is_not_applied() {
+        let answer = PasswordState::parse(&serde_json::json!({
+            "@type": "passwordState",
+            "has_password": false,
+            "has_recovery_email_address": false,
+            "recovery_email_address_code_info": {
+                "@type": "emailAddressAuthenticationCodeInfo",
+                "email_address_pattern": "a***@exa\u{202e}mple.com",
+                "length": 6,
+            },
+        }));
+        let code = RecoveryEmailCode {
+            email_pattern: "a***@example.com".to_owned(),
+            length: 6,
+        };
+        assert_eq!(answer.recovery_code, Some(code.clone()));
+        assert_eq!(
+            answer.change_outcome(false, true),
+            PasswordChange::AwaitingCode(code)
+        );
+        // The Settings row says so rather than only "Off".
+        assert!(answer.describe().contains("a***@example.com"));
+    }
+
+    /// `checkRecoveryEmailAddressCode` swallows a wrong or expired code and
+    /// answers with the state; only the state tells the outcomes apart.
+    #[test]
+    fn a_code_check_is_judged_by_the_state_it_answers_with() {
+        let set = PasswordState {
+            has_password: true,
+            has_recovery_email: true,
+            ..PasswordState::default()
+        };
+        assert_eq!(set.change_outcome(false, true), PasswordChange::Applied);
+        // A first password whose confirmation expired: still none.
+        let expired = PasswordState::default();
+        assert_eq!(
+            expired.change_outcome(false, true),
+            PasswordChange::NotApplied
+        );
+        // No address named: TDLib applies the change at once.
+        let plain = PasswordState {
+            has_password: true,
+            ..PasswordState::default()
+        };
+        assert_eq!(plain.change_outcome(false, false), PasswordChange::Applied);
+        assert_eq!(expired.change_outcome(true, false), PasswordChange::Applied);
+        assert_eq!(
+            plain.change_outcome(true, false),
+            PasswordChange::NotApplied
+        );
+    }
+
+    #[test]
+    fn the_two_step_form_refuses_an_address_without_a_password() {
+        assert_eq!(
+            two_step_problem("a", "b", ""),
+            Some(TwoStepProblem::Mismatch)
+        );
+        assert_eq!(
+            two_step_problem("", "", "me@example.com"),
+            Some(TwoStepProblem::EmailWithoutPassword)
+        );
+        assert_eq!(two_step_problem("", "", ""), None);
+        assert_eq!(two_step_problem("pw", "pw", "me@example.com"), None);
     }
 
     /// Every setting is reachable: on a page of its own, or as the
@@ -2033,6 +2422,7 @@ mod tests {
             hint: "kedi".to_owned(),
             has_recovery_email: true,
             login_email_pattern: String::new(),
+            recovery_code: None,
         };
         let proxy = ProxyEntry {
             id: 1,

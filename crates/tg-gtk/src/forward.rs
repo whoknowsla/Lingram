@@ -400,6 +400,35 @@ fn open_picker(
         list.add_controller(keys);
     }
 
+    // The list is one Tab stop (accessibility rule 4): GTK would otherwise
+    // walk Tab through every chat before the options and the Forward button.
+    // Tab goes on to the options, else the Forward button while it is shown,
+    // else round to the search; Shift+Tab goes back to the search. All held
+    // weakly: the entry's handlers hold the picker, and the picker the list.
+    focus::make_single_tab_stop(
+        &list,
+        {
+            let entry = entry.downgrade();
+            let option = option.map(|option| option.downgrade());
+            let send = send_chosen.as_ref().map(|button| button.downgrade());
+            move || {
+                option
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade)
+                    .or_else(|| {
+                        send.as_ref()
+                            .and_then(glib::WeakRef::upgrade)
+                            .filter(|button| button.is_visible())
+                            .map(Cast::upcast)
+                    })
+                    .or_else(|| entry.upgrade().map(Cast::upcast))
+            }
+        },
+        {
+            let entry = entry.downgrade();
+            move || entry.upgrade().map(Cast::upcast)
+        },
+    );
     focus::ignore_horizontal_arrows(&list);
     window.present();
     entry.grab_focus();

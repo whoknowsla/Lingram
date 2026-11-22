@@ -177,7 +177,9 @@ pub fn present(
     // Set while one of this window's own confirmations is up: this Escape
     // runs in the capture phase, so without the guard the first Escape out of
     // a dialog would close the whole information window instead of the
-    // question it was aimed at.
+    // question it was aimed at. A popover (the Media and Members filters, a
+    // member's menu) is in this window's tree too, and its Escape is its own
+    // (invariant 62).
     let dialog_open = Rc::new(Cell::new(false));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -189,7 +191,10 @@ pub fn present(
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape && !dialog_open.get() {
+            if key == gtk::gdk::Key::Escape
+                && !dialog_open.get()
+                && !focus::focus_is_inside_popover(&window)
+            {
                 window.close();
                 glib::Propagation::Stop
             } else {
@@ -202,6 +207,9 @@ pub fn present(
         on_close();
         glib::Propagation::Proceed
     });
+    // Copy confirmations, block outcomes and load failures are spoken while
+    // the user is in this window (invariant 61).
+    announcer.add_root(&window);
     window.present();
 
     let session = Arc::clone(session);

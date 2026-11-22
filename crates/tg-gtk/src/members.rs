@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
-use tg_core::moderation::{self, MemberAction, MemberContext, MemberFilter};
+use tg_core::moderation::{self, MemberAction, MemberFilter};
 use tg_core::types::{Chat, ChatId, ChatMemberEntry, ChatMemberStatus, MessageSender};
 use tg_core::Session;
 use tg_i18n::t;
@@ -139,15 +139,7 @@ pub(crate) fn member_menu_lines(
     facts: &ChatFacts,
     member: &ChatMemberEntry,
 ) -> Vec<menu::MenuLine> {
-    let my_id = session.store.my_id();
-    let context = MemberContext {
-        kind: facts.kind,
-        my_status: facts.my_status,
-        member_status: member.status,
-        member_user_id: member.user_id,
-        invited_by_me: member.inviter_user_id != 0 && member.inviter_user_id == my_id,
-        my_id,
-    };
+    let context = facts.member_context(session.store.my_id(), member, member.status);
     let is_channel = facts.kind.is_channel();
     menu::lines(&moderation::member_menu(&context), |action| MenuItem {
         id: action.id().to_owned(),
@@ -490,6 +482,17 @@ fn load(controller: &Rc<Controller>) {
                     Class::Urgent,
                     &t!("members-load-failed-detail", error = error.to_string()),
                 );
+                // "Load more" stays where it was and asks again. A first
+                // page, or the reload after an editor, has no such row, and
+                // the tab loads only once: without one the list could not be
+                // asked again short of reopening the window, so it offers one.
+                if controller.more_row.borrow().is_none() {
+                    let again = t!("common-try-again");
+                    let row =
+                        crate::widgets::append_labelled_row(&controller.list, &again, &again, true);
+                    *controller.more_row.borrow_mut() = Some(row);
+                    controller.rows.borrow_mut().push(Row::More);
+                }
                 return;
             }
         };
@@ -585,7 +588,14 @@ fn append_member(controller: &Rc<Controller>, member: &ChatMemberEntry) {
     } else {
         format!("{narration}, {}", t!("members-row-copy-hint"))
     };
-    crate::widgets::append_labelled_row(&controller.list, &narration, &spoken, true);
+    // Enter copies the username, and does nothing for a member without one:
+    // that row is a fact whose actions are in its menu (invariant 94).
+    crate::widgets::append_labelled_row(
+        &controller.list,
+        &narration,
+        &spoken,
+        !member.username.is_empty(),
+    );
     controller
         .rows
         .borrow_mut()

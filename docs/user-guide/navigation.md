@@ -99,8 +99,9 @@ or **Close** closes the window.
 ## Searching for chats
 
 `Ctrl+K` moves focus to the **Search chats** box from anywhere in the main
-window or a conversation window. When no conversation is open, `Ctrl+F` does
-the same. Type a name, an `@username` or a Telegram link, then press `Down` to
+window or a conversation window; from the Contacts or Settings tab it returns
+to the **Chats** tab first, and says so. When no conversation is open,
+`Ctrl+F` does the same. Type a name, an `@username` or a Telegram link, then press `Down` to
 move into the results. `Escape` in the search box clears the search and
 returns focus to the chat list. The results are described in
 [Finding chats and people](chats.md#finding-chats-and-people).
@@ -164,7 +165,9 @@ lands on something that does nothing.
     **Join discussion** or **Unblock user** button, or, in a chat you cannot
     write in, a sentence saying why (see
     [Chats you cannot write in](chats.md#chats-you-cannot-write-in)).
-12. **Record voice message**: present only where voice messages are allowed.
+12. **Record voice message**: present only where voice messages are allowed,
+    and not in a chat with someone whose privacy settings refuse voice
+    messages from you.
 
 The two regions for the focused message are reached only going forward. From
 either of them, `Shift+Tab` returns to the message they belong to.
@@ -175,7 +178,13 @@ the history. `Shift+Tab` from the history moves to the last suggested action,
 or to **Search messages** when there are none.
 
 From the message box, `Page Up` jumps to the first message visible in the
-history and `Page Down` to the last one visible.
+history and `Page Down` to the last one visible. When one message is taller
+than the history pane, these keys go to that message.
+
+Coming back to the history from the header, a suggested action, a dialog or a
+menu that closed returns you to the message you were last on. Before you have
+been on one, it goes where opening the chat goes: the first message you have
+not read, or the newest message.
 
 ## Leaving a conversation with Escape
 
@@ -197,16 +206,18 @@ that applies:
 8. Anywhere else in the conversation, such as the message box or the header,
    it closes the conversation.
 
-When a conversation closes, focus returns to its row in the chat list. Two
-places unwind differently:
+When a conversation closes, focus returns to its row in the chat list, or to
+the search results when you opened it from them and the search is still
+there. Two places unwind differently:
 
 - A forum topic closes back to the group's topic list, and `Escape` there
-  returns to the chat list.
+  returns to the chat list (or to the search results, as above).
 - A channel post's comments close back to the post they belong to (see
   [Channel comments](messages.md#channel-comments)).
 
 On the **Settings** tab, `Escape` in a category's page returns to the list of
-categories, and never reaches a conversation open on the **Chats** tab.
+categories, and on that list returns to the **Chats** tab. It never reaches a
+conversation open on the **Chats** tab.
 
 ## Split view: a conversation in its own window
 
@@ -220,6 +231,12 @@ Turn it on or off with **Split view: conversations in their own window** in
 Settings, Appearance. Lingram confirms the change with
 **Split view on: conversations open in their own window** or
 **Split view off: conversations open beside the chat list**.
+
+A conversation that was open when you change the setting stays as it was,
+comments and forum topics included, and focus stays on the switch. Turned
+off, the conversation is beside the chat list again when you return to the
+**Chats** tab. Turned on, its window opens when you next go to the **Chats**
+tab, with focus in its message box.
 
 The conversation window's title is the chat's name. `Ctrl+K`, `Ctrl+Tab` and
 `Ctrl+Shift+Tab` work there as well: they bring the main window forward and
@@ -277,6 +294,12 @@ While you are adding an account, the sign-in screen has a cancel button
 named after the account you will return to, "Cancel and return to" followed
 by that account's name. `Escape` does the same. Cancelling removes the
 unfinished account and returns you to the other one.
+
+The cancel button is there only while you are signing in to an account that
+has never been signed in: at the phone number, code, password, e-mail and
+name steps. It is never offered while an account is connecting, on the page
+that says its database could not be opened, or for an account that has been
+signed in before, so `Escape` there never removes an account.
 
 When ten accounts are signed in, **Add Account** is no longer in the menu.
 Log out of one from its Settings tab before adding another.

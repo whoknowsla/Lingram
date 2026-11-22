@@ -205,7 +205,11 @@ impl Session {
             .handle
             .send_raw(json!({"@type": "getChat", "chat_id": chat_id}))
             .await?;
-        Ok(Chat::parse(&v))
+        let mut chat = Chat::parse(&v);
+        // A chat on its scope's default is as muted as the scope, which only
+        // the store knows.
+        chat.is_muted = self.store.resolve_mute(&chat.kind, chat.mute_setting);
+        Ok(chat)
     }
 
     /// Resolves an exact `@username` to a chat, creating the private chat if
@@ -524,12 +528,13 @@ impl Session {
             }
             _ => false,
         };
-        // Needs the member status, which the profile itself does not carry.
+        // Needs the member status, the peer and the secret chat's state,
+        // which the profile itself does not carry.
         let can_set_auto_delete = crate::permissions::can_change_auto_delete(
             &chat.kind,
             chat.permissions,
             self.store.member_status(&chat),
-            is_saved_messages,
+            self.store.one_to_one(&chat),
         );
 
         match chat.kind {

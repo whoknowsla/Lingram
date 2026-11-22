@@ -1,0 +1,91 @@
+name: Checks
+
+# The gates the release runs — format, clippy and the whole test suite — run
+# on every push to main and on every pull request too, so a commit that
+# breaks one is caught when it lands, not weeks later when a tag is pushed.
+#
+# Every action is pinned to a full commit SHA with its version in a trailing
+# comment; Dependabot (.github/dependabot.yml) keeps the pins current.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same pull request supersedes the run still going for
+# the old one; runs on main are each kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Keep equal to TD_COMMIT in accessibility.yml and release.yml.
+  TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
+
+jobs:
+  gates:
+    runs-on: ubuntu-24.04
+    # Covers a cache miss, which compiles TDLib from source before the
+    # workspace.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A mirror that stops answering makes apt retry every package for as
+      # long as the job allows; the step limit and apt's own timeouts turn
+      # that into a quick, readable failure.
+      - name: Install system dependencies
+        timeout-minutes: 15
+        run: |
+          apt_opts='-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30'
+          sudo apt-get $apt_opts update
+          sudo apt-get $apt_opts install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gperf cmake ninja-build zlib1g-dev libssl-dev
+
+      # The same key as the accessibility workflow, which is the only one
+      # that saves it. This job only restores: on a miss it builds TDLib for
+      # itself and keeps it to itself.
+      - name: Restore TDLib
+        id: tdlib-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/td/tdlib-install
+          key: tdlib-${{ env.TD_COMMIT }}-ubuntu-24.04-${{ runner.arch }}-release-1
+
+      - name: Build TDLib
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          git init -q third_party/td/src
+          git -C third_party/td/src fetch -q --depth 1 \
+            https://github.com/tdlib/td.git "$TD_COMMIT"
+          git -C third_party/td/src checkout -q --detach FETCH_HEAD
+          cmake -S third_party/td/src -B third_party/td/build-ci -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build third_party/td/build-ci --target tdjson
+          mkdir -p third_party/td/tdlib-install/lib
+          cp -P third_party/td/build-ci/libtdjson.so* third_party/td/tdlib-install/lib/
+
+      # The newest stable, as in the release, so a lint a new Rust adds shows
+      # up here first rather than in the release gate.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --workspace

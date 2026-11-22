@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use glib::clone;
-use tg_core::account::ProxyKind;
+use tg_core::account::{
+    two_step_problem, PasswordChange, PasswordState, ProxyKind, RecoveryEmailCode, TwoStepProblem,
+};
 use tg_core::types::{ChatId, ChatListKey, User, UserId};
 use tg_i18n::t;
 use zeroize::Zeroizing;
@@ -330,9 +332,23 @@ fn pick_chats(
 
 /// Sets, changes or removes two-step verification. Leaving the new password
 /// empty removes it, which is how every Telegram client spells "turn it off".
-pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + 'static) {
+///
+/// A change that names a recovery address applies only once the code
+/// Telegram e-mails to it is entered, so Save then moves the window to a
+/// code step instead of closing it. `state` is the state as just read: one
+/// already waiting for a code opens on that step, so a code that arrives
+/// after the window was closed can still be entered.
+pub(super) fn two_step(ctx: &Rc<Ctx>, state: &PasswordState, on_done: impl Fn() + 'static) {
+    let has_password = state.has_password;
     let (window, content) = shell(&ctx.window, &t!("settings-two-step-title"));
+    // A modal toplevel of its own: the shell window's announcements would
+    // not be heard while the user is in here.
+    ctx.announcer.add_root(&window);
     window.set_default_height(360);
+    let stages = gtk::Stack::new();
+    let form = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    stages.add_named(&form, Some("form"));
+    content.append(&stages);
 
     let explain = gtk::Label::builder()
         .label(if has_password {
@@ -343,7 +359,7 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
         .wrap(true)
         .xalign(0.0)
         .build();
-    content.append(&explain);
+    form.append(&explain);
 
     // Every field is named by its visible label alone (`labelled`): a second
     // name set as a property disagreed with what is on screen.
@@ -366,12 +382,12 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     grid.append(&labelled(&t!("settings-two-step-repeat"), &confirm));
     grid.append(&labelled(&t!("settings-two-step-hint"), &hint));
     grid.append(&labelled(&t!("settings-two-step-email-optional"), &email));
-    content.append(&grid);
+    form.append(&grid);
     let old_field = old.as_ref().map(|old| old.downgrade());
-
-    let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
-    status.set_accessible_role(gtk::AccessibleRole::Status);
-    content.append(&status);
+    let first_field: gtk::Widget = match &old {
+        Some(old) => old.clone().upcast(),
+        None => new.clone().upcast(),
+    };
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
@@ -380,17 +396,131 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
     save.add_css_class("suggested-action");
     buttons.append(&cancel);
     buttons.append(&save);
-    content.append(&buttons);
-
+    form.append(&buttons);
     crate::widgets::close_on_click(&cancel, &window);
 
+    // -- The e-mailed code ------------------------------------------------
+    let code_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let code_explain = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    code_page.append(&code_explain);
+    let code_entry = gtk::Entry::builder()
+        .input_purpose(gtk::InputPurpose::Digits)
+        .build();
+    code_page.append(&labelled(&t!("settings-two-step-code"), &code_entry));
+    let code_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    code_buttons.set_halign(gtk::Align::End);
+    let resend = gtk::Button::with_label(&t!("settings-two-step-code-resend"));
+    let discard = gtk::Button::with_label(&t!("settings-two-step-discard"));
+    let close = gtk::Button::with_label(&t!("common-close"));
+    let check = gtk::Button::with_label(&t!("settings-two-step-confirm"));
+    check.add_css_class("suggested-action");
+    for button in [&resend, &discard, &close, &check] {
+        code_buttons.append(button);
+    }
+    code_page.append(&code_buttons);
+    stages.add_named(&code_page, Some("code"));
+    crate::widgets::close_on_click(&close, &window);
+
+    let status = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    status.set_accessible_role(gtk::AccessibleRole::Status);
+    content.append(&status);
+
+    // The Settings row is read again from the server whenever the window
+    // closes after anything was sent, a change left waiting for its code
+    // included: the row must say what the server holds, not what was typed.
+    let wrote = Rc::new(Cell::new(false));
     let on_done = Rc::new(on_done);
-    // One request at a time. A second Save while the first is out would send
-    // the old password again after the first had already replaced it, and
-    // its refusal would be read out as a failure over a change that worked.
-    // A flag rather than an insensitive button: the button has focus, and an
-    // insensitive focus widget leaves the screen reader nowhere.
-    let saving = Rc::new(Cell::new(false));
+    window.connect_close_request(clone!(
+        #[strong]
+        wrote,
+        #[strong]
+        on_done,
+        move |_| {
+            if wrote.replace(false) {
+                on_done();
+            }
+            glib::Propagation::Proceed
+        }
+    ));
+
+    let to_code: Rc<dyn Fn(&RecoveryEmailCode)> = Rc::new(clone!(
+        #[strong]
+        ctx,
+        #[weak]
+        stages,
+        #[weak]
+        code_explain,
+        #[weak]
+        code_entry,
+        #[weak]
+        status,
+        move |code: &RecoveryEmailCode| {
+            let text = t!(
+                "settings-two-step-code-explain",
+                pattern = code.email_pattern.as_str()
+            );
+            code_explain.set_label(&text);
+            code_entry.set_text("");
+            status.set_label("");
+            stages.set_visible_child_name("code");
+            code_entry.grab_focus();
+            // Focus lands on the field, and its label is all that is read
+            // there: why the window stayed open has to be said.
+            ctx.announcer.announce(Class::Info, &text);
+        }
+    ));
+    let to_form: Rc<dyn Fn()> = Rc::new(clone!(
+        #[weak]
+        stages,
+        #[weak]
+        first_field,
+        move || {
+            stages.set_visible_child_name("form");
+            first_field.grab_focus();
+        }
+    ));
+    // The code step's answers, all judged by the state they carry
+    // (`PasswordState::change_outcome`): TDLib answers a wrong or expired
+    // code with the state, not with an error.
+    let settle_code: Rc<dyn Fn(PasswordChange)> = Rc::new(clone!(
+        #[strong]
+        ctx,
+        #[weak]
+        window,
+        #[weak]
+        code_explain,
+        #[weak]
+        status,
+        #[strong]
+        to_form,
+        move |change: PasswordChange| match change {
+            PasswordChange::Applied => {
+                ctx.announcer
+                    .announce(Class::Info, &t!("settings-two-step-updated"));
+                window.close();
+            }
+            PasswordChange::AwaitingCode(code) => {
+                code_explain.set_label(&t!(
+                    "settings-two-step-code-explain",
+                    pattern = code.email_pattern.as_str()
+                ));
+                refuse(&ctx, &status, &t!("settings-two-step-code-wrong"));
+            }
+            PasswordChange::NotApplied => {
+                refuse(&ctx, &status, &t!("settings-two-step-not-applied"));
+                to_form();
+            }
+        }
+    ));
+
+    // One request at a time, for the whole window. A second Save while the
+    // first is out would send the old password again after the first had
+    // already replaced it, and its refusal would be read out as a failure
+    // over a change that worked; a code check racing a resend would judge
+    // one code by the other's answer. A flag rather than insensitive
+    // buttons: the pressed button has focus, and an insensitive focus
+    // widget leaves the screen reader nowhere.
+    let busy = Rc::new(Cell::new(false));
     save.connect_clicked(clone!(
         #[strong]
         ctx,
@@ -407,40 +537,43 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
         #[weak]
         status,
         #[strong]
-        on_done,
+        busy,
         #[strong]
-        saving,
+        wrote,
+        #[strong]
+        to_code,
         move |_| {
-            if saving.get() {
+            if busy.get() {
                 return;
             }
             let new_password = Zeroizing::new(new.text().to_string());
             let repeated = Zeroizing::new(confirm.text().to_string());
-            if *new_password != *repeated {
-                let mismatch = t!("settings-two-step-mismatch");
-                status.set_label(&mismatch);
-                ctx.announcer
-                    .announce(crate::announcer::Class::Urgent, &mismatch);
-                return;
-            }
-            let old_password = match &old_field {
-                // There for as long as the window is, which is upgraded above.
-                Some(old) => {
-                    let Some(old) = old.upgrade() else {
-                        return;
-                    };
-                    Zeroizing::new(old.text().to_string())
+            let email_text = email.text().trim().to_owned();
+            match two_step_problem(&new_password, &repeated, &email_text) {
+                Some(TwoStepProblem::Mismatch) => {
+                    return refuse(&ctx, &status, &t!("settings-two-step-mismatch"));
                 }
+                Some(TwoStepProblem::EmailWithoutPassword) => {
+                    return refuse(&ctx, &status, &t!("settings-two-step-email-needs-password"));
+                }
+                None => {}
+            }
+            let old_entry = old_field.as_ref().and_then(|old| old.upgrade());
+            let old_password = match (&old_field, &old_entry) {
+                (_, Some(old)) => Zeroizing::new(old.text().to_string()),
+                // There for as long as the window is, which is upgraded above.
+                (Some(_), None) => return,
                 // No password yet: TDLib takes an empty current one.
-                None => Zeroizing::new(String::new()),
+                (None, None) => Zeroizing::new(String::new()),
             };
             let hint_text = hint.text().to_string();
-            let email_text = email.text().trim().to_owned();
             let removing = new_password.is_empty();
-            saving.set(true);
+            let with_email = !email_text.is_empty();
+            busy.set(true);
             let ctx = Rc::clone(&ctx);
-            let on_done = Rc::clone(&on_done);
-            let saving = Rc::clone(&saving);
+            let busy = Rc::clone(&busy);
+            let wrote = Rc::clone(&wrote);
+            let to_code = Rc::clone(&to_code);
             glib::spawn_future_local(async move {
                 let result = ctx
                     .session
@@ -448,14 +581,22 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
                         old_password,
                         new_password,
                         &hint_text,
-                        (!email_text.is_empty()).then_some(email_text.as_str()),
+                        with_email.then_some(email_text.as_str()),
                     )
                     .await;
-                saving.set(false);
-                match result {
-                    Ok(_) => {
+                busy.set(false);
+                let state = match result {
+                    Ok(state) => state,
+                    Err(e) => {
+                        let message = t!("common-error-detail", error = e.to_string());
+                        return refuse(&ctx, &status, &message);
+                    }
+                };
+                wrote.set(true);
+                match state.change_outcome(removing, with_email) {
+                    PasswordChange::Applied => {
                         ctx.announcer.announce(
-                            crate::announcer::Class::Info,
+                            Class::Info,
                             &if removing {
                                 t!("settings-two-step-turned-off")
                             } else {
@@ -463,24 +604,177 @@ pub(super) fn two_step(ctx: &Rc<Ctx>, has_password: bool, on_done: impl Fn() + '
                             },
                         );
                         window.close();
-                        on_done();
                     }
-                    Err(e) => {
-                        let message = t!("common-error-detail", error = e.to_string());
-                        status.set_label(&message);
-                        ctx.announcer
-                            .announce(crate::announcer::Class::Urgent, &message);
+                    PasswordChange::AwaitingCode(code) => {
+                        // TDLib holds the change now; the passwords need not
+                        // stay in the fields while the user fetches the code.
+                        if let Some(old) = &old_entry {
+                            old.set_text("");
+                        }
+                        new.set_text("");
+                        confirm.set_text("");
+                        to_code(&code);
+                    }
+                    PasswordChange::NotApplied => {
+                        refuse(&ctx, &status, &t!("settings-two-step-not-applied"));
                     }
                 }
             });
         }
     ));
 
+    let check_code = clone!(
+        #[strong]
+        ctx,
+        #[weak]
+        code_entry,
+        #[weak]
+        status,
+        #[strong]
+        busy,
+        #[strong]
+        wrote,
+        #[strong]
+        settle_code,
+        move || {
+            if busy.get() {
+                return;
+            }
+            let code = Zeroizing::new(code_entry.text().trim().to_owned());
+            if code.is_empty() {
+                return refuse(&ctx, &status, &t!("settings-two-step-code-empty"));
+            }
+            busy.set(true);
+            let ctx = Rc::clone(&ctx);
+            let busy = Rc::clone(&busy);
+            let wrote = Rc::clone(&wrote);
+            let settle_code = Rc::clone(&settle_code);
+            glib::spawn_future_local(async move {
+                let result = ctx.session.check_recovery_email_code(code).await;
+                busy.set(false);
+                match result {
+                    Ok(state) => {
+                        wrote.set(true);
+                        // A code is only ever asked for a change that names
+                        // an address and sets a password.
+                        settle_code(state.change_outcome(false, true));
+                    }
+                    Err(e) => refuse(
+                        &ctx,
+                        &status,
+                        &t!("common-error-detail", error = e.to_string()),
+                    ),
+                }
+            });
+        }
+    );
+    code_entry.connect_activate(clone!(
+        #[strong]
+        check_code,
+        move |_| check_code()
+    ));
+    check.connect_clicked(clone!(
+        #[strong]
+        check_code,
+        move |_| check_code()
+    ));
+
+    resend.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        #[weak]
+        status,
+        #[strong]
+        busy,
+        #[strong]
+        wrote,
+        #[strong]
+        settle_code,
+        move |_| {
+            if busy.get() {
+                return;
+            }
+            busy.set(true);
+            let ctx = Rc::clone(&ctx);
+            let busy = Rc::clone(&busy);
+            let wrote = Rc::clone(&wrote);
+            let settle_code = Rc::clone(&settle_code);
+            glib::spawn_future_local(async move {
+                let result = ctx.session.resend_recovery_email_code().await;
+                busy.set(false);
+                match result.map(|state| state.change_outcome(false, true)) {
+                    Ok(PasswordChange::AwaitingCode(code)) => {
+                        status.set_label("");
+                        ctx.announcer.announce(
+                            Class::Info,
+                            &t!(
+                                "settings-two-step-code-resent",
+                                pattern = code.email_pattern.as_str()
+                            ),
+                        );
+                    }
+                    // Confirmed or dropped elsewhere in the meantime.
+                    Ok(change) => {
+                        wrote.set(true);
+                        settle_code(change);
+                    }
+                    Err(e) => refuse(
+                        &ctx,
+                        &status,
+                        &t!("common-error-detail", error = e.to_string()),
+                    ),
+                }
+            });
+        }
+    ));
+
+    discard.connect_clicked(clone!(
+        #[strong]
+        ctx,
+        #[weak]
+        window,
+        #[weak]
+        status,
+        #[strong]
+        busy,
+        #[strong]
+        wrote,
+        move |_| {
+            if busy.get() {
+                return;
+            }
+            busy.set(true);
+            let ctx = Rc::clone(&ctx);
+            let busy = Rc::clone(&busy);
+            let wrote = Rc::clone(&wrote);
+            glib::spawn_future_local(async move {
+                let result = ctx.session.cancel_recovery_email_verification().await;
+                busy.set(false);
+                match result {
+                    Ok(state) if state.recovery_code.is_none() => {
+                        wrote.set(true);
+                        ctx.announcer
+                            .announce(Class::Info, &t!("settings-two-step-discarded"));
+                        window.close();
+                    }
+                    Ok(_) => refuse(&ctx, &status, &t!("settings-two-step-discard-failed")),
+                    Err(e) => refuse(
+                        &ctx,
+                        &status,
+                        &t!("common-error-detail", error = e.to_string()),
+                    ),
+                }
+            });
+        }
+    ));
+
     window.present();
-    match &old {
-        Some(old) => old.grab_focus(),
-        None => new.grab_focus(),
-    };
+    match &state.recovery_code {
+        Some(code) => to_code(code),
+        None => {
+            first_field.grab_focus();
+        }
+    }
 }
 
 /// A port as typed, when it is one: 1 to 65535. Checked here rather than
@@ -500,6 +794,8 @@ fn refuse(ctx: &Ctx, status: &gtk::Label, message: &str) {
 /// Adds a proxy.
 pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     let (window, content) = shell(&ctx.window, &t!("settings-proxy-title"));
+    // Its refusals are spoken while the user is in it (invariant 61).
+    ctx.announcer.add_root(&window);
     window.set_default_height(380);
 
     // Named by their visible labels alone (`labelled`), "optional" included,
@@ -642,6 +938,8 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 /// that is still there instead of an editor that has to be started again.
 pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     let (window, content) = shell(&ctx.window, &t!("settings-folder-new-title"));
+    // Its refusals are spoken while the user is in it (invariant 61).
+    ctx.announcer.add_root(&window);
     window.set_default_height(220);
 
     let name = gtk::Entry::new();

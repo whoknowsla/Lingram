@@ -194,3 +194,98 @@ pub fn wire_escape(window: &gtk::Window) {
 pub fn focus_is_inside_popover(window: &gtk::Window) -> bool {
     focus_and_ancestors(window).any(|widget| widget.is::<gtk::Popover>())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list box with no row still takes focus, so `focus_list` reports
+    /// success and leaves the keyboard on the bare list, where the arrows
+    /// find no row. A window that falls back to another control when the
+    /// list cannot be focused must ask `focus_list_row`, which says no.
+    #[test]
+    #[ignore = "requires a display"]
+    fn an_empty_list_is_no_place_for_focus() {
+        crate::process_globals::with_gtk(|| {
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let list = gtk::ListBox::new();
+            let done = gtk::Button::with_label("Done");
+            column.append(&list);
+            column.append(&done);
+            window.set_child(Some(&column));
+            window.present();
+
+            assert!(focus_list(&list), "an empty list box still takes focus");
+            assert_eq!(
+                GtkWindowExt::focus(&window).as_ref(),
+                Some(list.upcast_ref::<gtk::Widget>()),
+                "and the focus is the bare list, with no row under it"
+            );
+            assert!(!focus_list_row(&list));
+
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&gtk::Label::new(Some("Grace"))));
+            list.append(&row);
+            assert!(focus_list_row(&list));
+            assert_eq!(
+                GtkWindowExt::focus(&window).as_ref(),
+                Some(row.upcast_ref::<gtk::Widget>())
+            );
+            window.destroy();
+        });
+    }
+
+    /// A row's menu is parented to its list, so it is inside the list's
+    /// window: the window's focus is the menu's item, and every
+    /// capture-phase handler on that window or that list has to stand aside
+    /// for it (invariant 62).
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_menu_over_a_list_holds_the_focus_of_its_window() {
+        crate::process_globals::with_gtk(|| {
+            use crate::menu::{Anchor, MenuItem, MenuLine};
+            let window = gtk::Window::new();
+            let list = gtk::ListBox::new();
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&gtk::Label::new(Some("Grace"))));
+            list.append(&row);
+            window.set_child(Some(&list));
+            window.present();
+            focus_list(&list);
+            assert!(!focus_is_inside_popover(&window));
+
+            crate::menu::present(
+                &list,
+                Anchor::Widget(row.upcast_ref()),
+                vec![MenuLine::Item(MenuItem {
+                    id: "open-chat".to_owned(),
+                    label: "Open chat".to_owned(),
+                    accelerator: None,
+                })],
+                "Actions for Grace",
+                |_| {},
+                || {},
+            );
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !focus_is_inside_popover(&window) && std::time::Instant::now() < deadline {
+                context.iteration(false);
+            }
+            assert!(
+                focus_is_inside_popover(&window),
+                "the open menu holds the window's focus"
+            );
+            let focused = GtkWindowExt::focus(&window).expect("something has focus");
+            assert!(
+                focused.is_ancestor(&list),
+                "and it is inside the list, whose own key handlers see its keys first"
+            );
+            // Closed rather than destroyed with the window: tearing a window
+            // down under an open popover makes GTK loop on removing it.
+            if let Some(popover) = focused.ancestor(gtk::Popover::static_type()) {
+                popover.downcast::<gtk::Popover>().unwrap().popdown();
+            }
+        });
+    }
+}

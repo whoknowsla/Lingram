@@ -36,7 +36,9 @@ Lingram says "Settings" when you are back. In Keyboard shortcuts, which has
 pages of its own inside it, each of these goes back one page.
 
 While a category page is open, `Escape` only goes back within Settings; it
-does not reach a conversation open in the Chats tab.
+does not reach a conversation open in the Chats tab. On the list of
+categories, `Escape` returns to the **Chats** tab, as it does from
+**Contacts**, and leaves any conversation open there as it was.
 
 ## Values come from Telegram each time
 
@@ -52,7 +54,9 @@ Telegram still holds.
 
 The audio and camera lists are refreshed each time you open their category,
 so a device you have just plugged in is listed. The other categories are
-Lingram's own preferences; they take effect immediately.
+Lingram's own preferences; they take effect immediately. They are the same
+for every account, so a change made in one account's Settings is shown at
+once in every other account's Settings too.
 
 ## Account
 
@@ -79,7 +83,10 @@ switches:
 - "pinned messages": whether a pinned message notifies you.
 
 The rows are named with the chat type first, for example "Groups, message
-preview". Individual chats can still be muted from their own menu.
+preview". Individual chats can still be muted from their own menu. A chat
+you have never muted or unmuted by itself follows its type: while
+notifications are off for that type, its row in the chat list says
+"Notifications muted" and its menu offers **Unmute notifications**.
 
 **Sound cues** ("Play a sound when a message is sent or received") is
 Lingram's own setting. When it is on, a short sound plays when a message you
@@ -117,7 +124,10 @@ A setting's page holds:
    **Nobody**. Below the question is what is in force, exceptions included;
 2. **Exceptions**, a list of two rows: **Always allow** and **Never allow**,
    each saying how many people it holds. **Choose…** on a row opens a list
-   of people to tick. Exceptions hold whatever the answer above is.
+   of people to tick. Exceptions hold whatever the answer above is. A
+   person is on one list at most: saving **Always allow** takes everyone
+   on it off **Never allow**, and the other way round, and Lingram says how
+   many people that took off the other list.
 
 Two pages hold a second setting about the same thing, under its own heading:
 
@@ -135,6 +145,16 @@ A change is written to Telegram at once and Lingram says "Privacy updated".
 
 - **Two-step verification**: **Change…** opens a dialog to set, change or
   remove the password that Telegram asks for in addition to the login code.
+  Leave **New password** empty to turn it off; a recovery email cannot be
+  given then, and the dialog says so. When you fill in **Recovery email
+  address**, Telegram changes nothing until you confirm that address: after
+  **Save** the dialog stays open, says which address the code was sent to,
+  and asks for **Code from the email**. **Confirm** sends the code, and only
+  then does Lingram say "Two-step verification updated". A wrong code is
+  said and the field stays; **Send the code again** asks for a new email,
+  and **Discard the change** keeps the settings you had. If you close the
+  dialog first, the change keeps waiting: the row says which address it is
+  waiting for, and **Change…** opens straight on the code step.
 - **Messages stored on this device**: whether this account's message
   database is encrypted with a key kept in your desktop's password store,
   and why not if it is not. This is read-only.
@@ -161,7 +181,9 @@ Your contacts themselves are on the **Contacts** tab; see
 Cache, network use, auto-download, folders and stickers.
 
 - **Storage used**: how much space Telegram's files and database take on
-  this computer. **Clear cache** deletes the downloaded files.
+  this computer. **Clear cache** deletes every downloaded file, including
+  today's, except one that is open at that moment. Thumbnails, profile
+  pictures, stickers and wallpapers stay.
 - **Network used**: how much has been received and sent. **Reset
   statistics** starts the count again.
 - **Auto-download on wi-fi**, **Auto-download on mobile data** and

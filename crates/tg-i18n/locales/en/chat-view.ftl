@@ -69,6 +69,9 @@ chat-view-comments-opening = Opening { $comments }
 chat-view-comments-closed = Closed { $title }
 chat-view-no-comments = No comments here yet
 chat-view-no-comments-start = No comments here yet. Write a message to start the discussion
+# The forum topic open on screen was deleted, here or elsewhere.
+chat-view-topic-deleted = This topic was deleted
+chat-view-topic-reopened = This topic was reopened
 chat-view-discussion-source-deleted = The channel post for these comments was deleted
 chat-view-join-discussion = Join discussion
 chat-view-request-discussion = Request to join discussion
@@ -91,6 +94,7 @@ chat-view-history = Message history
 chat-view-history-named = Message history, { $title }
 chat-view-reactions-region = Reactions to focused message
 chat-view-reactions-region-description = Up and Down move between reactions. Shift Tab returns to the message.
+chat-view-history-load-failed = The messages could not be loaded: { $error }. Open the chat again to retry.
 chat-view-linked-message-failed = The linked message could not be loaded
 chat-view-linked-message-gone = The linked message is no longer available
 chat-view-send-failed = Message not sent
@@ -98,9 +102,18 @@ chat-view-send-failed-error = Message not sent: { $error }
 # A long message goes out in parts; $sent of $parts went before the refusal.
 # $parts is always more than $sent, and $sent at least 1.
 chat-view-send-failed-partly = { $sent ->
-    [one] Only { $sent } of { $parts } parts of the message was sent: { $error }. The rest is back in the message box.
-   *[other] Only { $sent } of { $parts } parts of the message were sent: { $error }. The rest is back in the message box.
+    [one] Only { $sent } of { $parts } parts of the message was sent: { $error }
+   *[other] Only { $sent } of { $parts } parts of the message were sent: { $error }
 }
+# A refused send, then where what was not sent is kept: $refusal is
+# chat-view-send-failed-error or chat-view-send-failed-partly, $kept one of
+# the three chat-view-send-unsent sentences below.
+chat-view-send-failed-kept = { $refusal }. { $kept }.
+chat-view-send-unsent-box = What was not sent is back in the message box
+# The user has left the conversation the text was written in.
+chat-view-send-unsent-draft = What was not sent is saved as that conversation's draft
+# The box and the draft both hold something newer.
+chat-view-send-unsent-clipboard = What was not sent is on the clipboard
 # Said while the user reads older messages and new ones arrive.
 chat-view-new-below = { $count ->
     [one] { $count } new message below
@@ -130,11 +143,25 @@ chat-view-composer = Message
 # The message box's name inside a channel post's comments.
 chat-view-composer-comment = Comment
 # The key help of the message box, for each choice of the send key, and in
-# a channel post's comments.
-chat-view-composer-keys-enter = Enter sends, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-ctrl-enter = Control Enter sends, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-comment-enter = Enter sends a comment, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
-chat-view-composer-keys-comment-ctrl-enter = Control Enter sends a comment, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+# a channel post's comments. $attach is "yes" when the Attach button is
+# there and "no" in a chat that allows no attachments, where Shift Tab
+# goes from Emoji to the messages.
+chat-view-composer-keys-enter = Enter sends, Shift Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-ctrl-enter = Control Enter sends, Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-comment-enter = Enter sends a comment, Shift Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-composer-keys-comment-ctrl-enter = Control Enter sends a comment, Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
 chat-view-record-button = Record voice message
 # The record button while recording: pressing it sends.
 chat-view-record-button-stop = Stop and send voice message
@@ -180,6 +207,9 @@ chat-view-header-cancelled = Cancelled
 chat-view-edit-refused = This message cannot be edited
 chat-view-edit-too-late = This message can no longer be edited
 chat-view-edit-failed = Edit failed: { $error }
+chat-view-edit-saved = Edit saved
+# Enter pressed again while the previous press's edit is still on its way.
+chat-view-edit-saving = The edit is still being saved
 # The message being edited was deleted (here or elsewhere): the edit is over,
 # and the next Enter sends a new message.
 chat-view-edit-target-deleted = The message you were editing was deleted, so the edit was cancelled
@@ -260,6 +290,12 @@ chat-view-delete-cannot-undo = This cannot be undone.
 chat-view-delete-for-me = Delete for me
 chat-view-delete-for-everyone = Delete for everyone
 chat-view-delete-failed = Delete failed: { $error }
+# Said after a deletion the server confirmed, when the message the reader
+# is on was not among the deleted (that one says chat-view-message-deleted).
+chat-view-deleted-count = { $count ->
+    [one] { $count } message deleted
+   *[other] { $count } messages deleted
+}
 # Stands in for a sender whose name is unknown, in the moderator's check
 # boxes ("Also delete everything this sender posted here").
 chat-view-this-sender = this sender
@@ -324,7 +360,6 @@ chat-view-join-unsupported-channel = The channel could not be joined
 chat-view-join-unsupported-group = The group could not be joined
 # The user declined to open a link.
 chat-view-link-not-opened = Not opened
-# $host is the web site the link went to.
 chat-view-recent-actions-unavailable = Recent actions are available only to administrators of groups and channels
 chat-view-recent-actions-failed = Recent actions could not be opened: { $error }
 # "Delete all from Ada" with how many messages that is, approximately.
@@ -347,6 +382,7 @@ chat-view-bot-start-heading = Start { $bot }?
 chat-view-bot-start-body = The link sends the bot a start command with its own parameter, as if you had pressed Start.
 chat-view-bot-start-confirm = Start
 chat-view-bot-started = Bot started
+# $host is the web site the link went to.
 chat-view-link-opened = Opened { $host }
 chat-view-link-open-failed = Could not open the link: { $error }
 

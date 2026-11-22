@@ -7,9 +7,10 @@
 //!
 //! A `gtk::PopoverMenu` is used rather than a hand-built list because it is
 //! already what AT-SPI expects a menu to look like: it takes focus, exposes
-//! `menu`/`menu item` roles, arrow-navigates, and closes on Escape without the
-//! window's Escape ladder ever seeing the key (the popover is its own native
-//! surface).
+//! `menu`/`menu item` roles, arrow-navigates, and closes on Escape. A window's
+//! capture-phase Escape handler still sees that key first, so every such
+//! handler stands aside while focus is inside a popover
+//! (`focus::focus_is_inside_popover`, invariant 62).
 //!
 //! A submenu slides in over its parent, GTK's default: Right, Enter or Space
 //! on its entry opens it with focus on its title row, which names it and

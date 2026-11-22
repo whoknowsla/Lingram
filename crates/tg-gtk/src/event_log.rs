@@ -170,6 +170,8 @@ struct Controller {
     list: gtk::ListBox,
     status: gtk::Label,
     search: gtk::SearchEntry,
+    /// Where focus goes when the first page lands with nothing in it.
+    close: gtk::Button,
     rows: RefCell<Vec<Row>>,
     more_row: RefCell<Option<gtk::ListBoxRow>>,
     /// Which kinds to show, or `None` for every kind. TDLib wants **null**
@@ -191,7 +193,10 @@ struct Controller {
     search_timer: RefCell<Option<glib::SourceId>>,
     /// The row to focus once the page in flight is drawn. "Load older
     /// actions" removes the row it was activated from, and focus left on a
-    /// removed row is focus nowhere.
+    /// removed row is focus nowhere. The first page is asked for with 0: put
+    /// on the list while it is still empty, focus would rest on the bare list
+    /// box, and the first arrow would leave the list instead of reading an
+    /// action.
     resume: Cell<Option<usize>>,
     /// A line's menu is waiting for the member it is about to be read; a
     /// second Menu press meanwhile would open a second menu.
@@ -290,6 +295,7 @@ pub fn present(
         list: list.clone(),
         status,
         search: search.clone(),
+        close: close.clone(),
         rows: RefCell::new(Vec::new()),
         more_row: RefCell::new(None),
         filters: Cell::new(None),
@@ -301,7 +307,7 @@ pub fn present(
         pending: Cell::new(false),
         generation: Cell::new(0),
         search_timer: RefCell::new(None),
-        resume: Cell::new(None),
+        resume: Cell::new(Some(0)),
         menu_pending: Cell::new(false),
         on_open_chat,
     });
@@ -344,6 +350,9 @@ pub fn present(
         let controller = Rc::downgrade(&controller);
         move |_| {
             if let Some(controller) = controller.upgrade() {
+                // Somebody typing is in the search box, and the page that
+                // lands meanwhile must not pull them out of it.
+                controller.resume.set(None);
                 crate::timers::debounce(
                     &controller,
                     |controller| &controller.search_timer,
@@ -377,9 +386,12 @@ pub fn present(
             glib::Propagation::Proceed
         }
     });
+    // "Not spam", a member's read failing and the Menu key finding nothing
+    // are said while the user is in this window (invariant 61).
+    announcer.add_root(&window);
     window.present();
+    // Focus goes to the first action once the first page is in (`resume`).
     load(&controller);
-    focus::focus_list(&list);
 }
 
 fn reload(controller: &Rc<Controller>) {
@@ -503,9 +515,18 @@ fn load(controller: &Rc<Controller>) {
         controller.status.set_label(&summary(&controller, capped));
         if let Some(index) = controller.resume.take() {
             let count = controller.rows.borrow().len();
-            if count > 0 {
-                if let Some(row) = controller.list.row_at_index(index.min(count - 1) as i32) {
+            match count
+                .checked_sub(1)
+                .and_then(|last| controller.list.row_at_index(index.min(last) as i32))
+            {
+                Some(row) => {
+                    controller.list.select_row(Some(&row));
                     row.grab_focus();
+                }
+                // A log with nothing in it: the status line says so, and the
+                // keyboard rests on Close rather than on an empty list.
+                None => {
+                    controller.close.grab_focus();
                 }
             }
         }
@@ -981,11 +1002,23 @@ fn present_filters(controller: &Rc<Controller>) {
     // The two lists are each other's neighbours, so each holds the other
     // weakly: held strongly from their own key handlers, neither would ever
     // be freed — nor Clear, nor the log's controller behind it.
+    //
+    // Each aims at a row of the other, never at the list itself: a focused
+    // list box has no cursor row, and the arrows would have nothing to move
+    // from. The administrators arrive after the window opens, and may not
+    // arrive at all, so until there is one Tab goes on to Clear.
     focus::make_single_tab_stop(
         &kinds,
         {
             let people = people.downgrade();
-            move || people.upgrade().map(Cast::upcast)
+            let clear = clear.clone();
+            move || match people
+                .upgrade()
+                .filter(|people| people.row_at_index(0).is_some())
+            {
+                Some(people) => Some(focus::list_focus_widget(&people)),
+                None => Some(clear.clone().upcast()),
+            }
         },
         {
             let clear = clear.clone();
@@ -1000,7 +1033,11 @@ fn present_filters(controller: &Rc<Controller>) {
         },
         {
             let kinds = kinds.downgrade();
-            move || kinds.upgrade().map(Cast::upcast)
+            move || {
+                kinds
+                    .upgrade()
+                    .map(|kinds| focus::list_focus_widget(&kinds))
+            }
         },
     );
 

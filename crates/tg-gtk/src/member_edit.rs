@@ -22,8 +22,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
+use tg_core::actions::MenuEntry;
 use tg_core::localtime::now_unix;
-use tg_core::moderation::{self, AdminRight, RestrictionDuration};
+use tg_core::moderation::{self, AdminRight, MemberContext, RestrictionDuration};
 use tg_core::types::{ChatId, ChatKind, ChatMemberEntry, ChatMemberStatus, ChatPermissions};
 use tg_core::Session;
 use tg_i18n::t;
@@ -50,6 +51,33 @@ impl ChatFacts {
     fn is_channel(&self) -> bool {
         self.kind.is_channel()
     }
+
+    /// What `moderation`'s decisions need about `member`, standing at
+    /// `status`: the row's, or one just read from the server.
+    pub(crate) fn member_context(
+        &self,
+        my_id: tg_core::types::UserId,
+        member: &ChatMemberEntry,
+        status: ChatMemberStatus,
+    ) -> MemberContext {
+        MemberContext {
+            kind: self.kind,
+            my_status: self.my_status,
+            member_status: status,
+            member_user_id: member.user_id,
+            invited_by_me: member.inviter_user_id != 0 && member.inviter_user_id == my_id,
+            my_id,
+        }
+    }
+}
+
+/// Says that a member's standing changed after their row was drawn, so the
+/// action asked for was not carried out, and where they stand `now`.
+fn announce_changed_meanwhile(announcer: &Announcer, now: &str) {
+    announcer.announce(
+        Class::Urgent,
+        &t!("member-edit-changed-meanwhile", status = now),
+    );
 }
 
 const TAG_LIMIT: usize = 16;
@@ -89,8 +117,8 @@ pub fn present_admin(
         // only collect a refusal. Saying what changed is the answer; the
         // reload shows it.
         if status.is_creator() && member.user_id != session.store.my_id() {
-            announcer.announce(
-                Class::Urgent,
+            announce_changed_meanwhile(
+                &announcer,
                 &tg_summary::member_status_announcement(&member.name, &status),
             );
             on_done();
@@ -145,7 +173,8 @@ fn build_admin_editor(
     // Capped by what this account itself holds: TDLib accepts only a subset
     // of the actor's own privileges and rejects the *whole* promotion
     // otherwise. Making a check box insensitive is not enough — a disabled
-    // box that is still ticked is still sent.
+    // box that is still ticked is still sent. An administrator who cannot be
+    // edited is shown as they stand instead, since nothing will be sent.
     let draft = Rc::new(RefCell::new(moderation::initial_promotion_rights(
         &facts.kind,
         facts.is_forum,
@@ -417,6 +446,8 @@ fn build_admin_editor(
         on_done();
         glib::Propagation::Proceed
     });
+    // A refused write is said while the editor stays open (invariant 61).
+    announcer.add_root(&window);
     window.present();
     // Focus the first thing that can actually be changed, so the first Tab
     // is not spent on a row of inert check boxes.
@@ -729,6 +760,8 @@ fn ask_password(
         }
     });
     wire_escape(&window);
+    // A wrong password is said while this window stays open (invariant 61).
+    announcer.add_root(&window);
     window.present();
     entry.grab_focus();
 }
@@ -762,6 +795,21 @@ pub fn present_restriction(
                 return;
             }
         };
+        // The menu asked `can_restrict` about the row, which is history. A
+        // member removed since then is `Banned` now, and a restriction is
+        // written as `Restricted { is_member: false }` or `Left`, either of
+        // which lifts that ban; an administrator appointed since is not this
+        // account's to restrict. So the same question is asked again of the
+        // status just read.
+        let context = facts.member_context(session.store.my_id(), &member, status);
+        if !moderation::can_restrict(&context) {
+            announce_changed_meanwhile(
+                &announcer,
+                &tg_summary::member_status_announcement(&member.name, &status),
+            );
+            on_done();
+            return;
+        }
         build_restriction_editor(
             &session, &announcer, &parent, facts, member, status, on_done,
         );
@@ -869,6 +917,11 @@ fn build_restriction_editor(
     window.set_child(Some(&scroller));
 
     crate::widgets::close_on_click(&cancel, &window);
+    // One write at a time, held from the press until its outcome. A flag
+    // rather than an insensitive Save, as in the administrator editor: an
+    // insensitive button drops the focus that is on it, and a refusal would
+    // leave the keyboard nowhere in the editor (invariant 65).
+    let busy = Rc::new(Cell::new(false));
     save.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
@@ -881,7 +934,10 @@ fn build_restriction_editor(
         let durations = durations.clone();
         let facts = facts.clone();
         let member = member.clone();
-        move |save| {
+        move |_| {
+            if busy.replace(true) {
+                return;
+            }
             let chosen = *draft.borrow();
             let picked = picked_duration(&durations, duration.selected());
             let until = picked.until(now_unix(), existing_until);
@@ -894,13 +950,12 @@ fn build_restriction_editor(
                 until,
                 moderation::restriction_is_member(status),
             );
-            save.set_sensitive(false);
             status_label.set_label(&t!("member-edit-saving"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
             let status_label = status_label.clone();
-            let save = save.clone();
+            let busy = Rc::clone(&busy);
             let name = member.name.clone();
             let chat_id = facts.chat_id;
             let member_id = member.member_id;
@@ -928,7 +983,7 @@ fn build_restriction_editor(
                         );
                         status_label.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
-                        save.set_sensitive(true);
+                        busy.set(false);
                     }
                 }
             });
@@ -940,6 +995,9 @@ fn build_restriction_editor(
         on_done();
         glib::Propagation::Proceed
     });
+    // A refused restriction is said while the editor stays open
+    // (invariant 61).
+    announcer.add_root(&window);
     window.present();
     if flags.is_empty() {
         duration.grab_focus();
@@ -1056,6 +1114,40 @@ pub fn reinstate(
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     glib::spawn_future_local(async move {
+        // The row is history, as it is for the editors. Writing `Left` for
+        // somebody another administrator has let back in since would remove
+        // them from the chat, so the ban is read first and lifted only while
+        // it is still in place.
+        let current = match session.chat_member(facts.chat_id, member.member_id).await {
+            Ok(status) => status,
+            Err(error) => {
+                announcer.announce(
+                    Class::Urgent,
+                    &t!(
+                        "member-edit-reinstate-failed",
+                        name = member.name.as_str(),
+                        error = error.to_string()
+                    ),
+                );
+                on_done();
+                return;
+            }
+        };
+        let context = facts.member_context(session.store.my_id(), &member, current);
+        let still_banned = MenuEntry::actions(&moderation::member_menu(&context))
+            .contains(&moderation::MemberAction::Reinstate);
+        if !still_banned {
+            // Somebody who has already left may join again, which is what
+            // was asked for; "removed" would say otherwise.
+            let now = if matches!(current, ChatMemberStatus::Left) {
+                t!("member-edit-reinstated", name = member.name.as_str())
+            } else {
+                tg_summary::member_status_announcement(&member.name, &current)
+            };
+            announce_changed_meanwhile(&announcer, &now);
+            on_done();
+            return;
+        }
         // `Left`, not `Member`: TDLib will not simply add somebody back to a
         // chat they are not in, and lifting the ban is what the Removed list
         // is for. Adding them is a separate, explicit act.

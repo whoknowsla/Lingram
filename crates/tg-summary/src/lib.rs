@@ -857,14 +857,22 @@ pub fn secret_chat_state_label(state: SecretChatState, is_outbound: bool, title:
 /// A self-destruct timer as a menu entry and as a sentence fragment: spelled
 /// out in full words because it is read aloud. An abbreviation ("5s") is
 /// said by a screen reader as "five ess".
+///
+/// Said in the largest unit that divides it exactly, so it is the length it
+/// is: a month's timer (31 days) is "31 days", never a rounded-down "4
+/// weeks", and a value another client set is offered as itself.
 pub fn self_destruct_timer_label(seconds: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
     match seconds {
         s if s <= 0 => t!("common-off"),
-        s if s < 60 => t!("content-seconds", count = s),
-        s if s < 60 * 60 => t!("content-minutes", count = s / 60),
-        s if s < 60 * 60 * 24 => t!("content-hours", count = s / (60 * 60)),
-        s if s < 60 * 60 * 24 * 7 => t!("content-days", count = s / (60 * 60 * 24)),
-        s => t!("content-weeks", count = s / (60 * 60 * 24 * 7)),
+        s if s % WEEK == 0 => t!("content-weeks", count = s / WEEK),
+        s if s % DAY == 0 => t!("content-days", count = s / DAY),
+        s if s % HOUR == 0 => t!("content-hours", count = s / HOUR),
+        s if s % MINUTE == 0 => t!("content-minutes", count = s / MINUTE),
+        s => t!("content-seconds", count = s),
     }
 }
 
@@ -1430,6 +1438,7 @@ pub fn send_restriction_reason(restriction: SendRestriction) -> String {
         SendRestriction::TopicClosed => t!("content-restricted-topic-closed"),
         SendRestriction::Blocked { bot: false } => t!("content-restricted-blocked-person"),
         SendRestriction::Blocked { bot: true } => t!("content-restricted-blocked-bot"),
+        SendRestriction::DeletedAccount => t!("content-restricted-deleted-account"),
     }
 }
 
@@ -1815,7 +1824,7 @@ pub fn chat_row_label(chat: &Chat, facts: &ChatRowFacts, now_unix: i64) -> Strin
     } else if let Some(draft) = &chat.draft {
         parts.push(t!(
             "chats-row-draft",
-            text = trim_preview(&draft.text.text, 80)
+            text = trim_preview(&draft_text(draft), 80)
         ));
     } else if let Some(last) = &chat.last_message {
         let summary = trim_preview(&content_summary(&last.content), 80);
@@ -1861,7 +1870,7 @@ pub fn chat_row_preview(chat: &Chat, facts: &ChatRowFacts) -> String {
             .unwrap_or_default();
     }
     if let Some(draft) = &chat.draft {
-        return t!("chats-row-draft", text = draft.text.text.as_str());
+        return t!("chats-row-draft", text = draft_text(draft));
     }
     chat.last_message
         .as_ref()
@@ -1881,6 +1890,40 @@ pub struct MessageRowFacts {
     /// Own message already read by the recipient
     /// (`id <= chat.last_read_outbox_message_id`).
     pub is_read_by_recipient: bool,
+    /// The person or chat a forwarded message first came from, as the store
+    /// names them (`Store::forward_source_name`); empty when unknown.
+    pub forward_source: String,
+}
+
+/// Where a forwarded message came from: "Forwarded from" the person or chat
+/// it was first sent from, then who signed it in a chat that signs its
+/// messages. The signer is never named as the source. `source` is the name
+/// the store gives the origin's person or chat (`Store::forward_source_name`).
+pub fn forward_label(origin: &tg_core::types::ForwardOrigin, source: &str) -> String {
+    let source = tg_core::text::sanitize_spoken(source);
+    let author = forward_author(origin);
+    match (source.trim().is_empty(), author.is_empty()) {
+        (true, _) => t!("chats-message-forwarded"),
+        (false, true) => t!("chats-message-forwarded-from", name = source),
+        (false, false) => t!(
+            "chats-message-forwarded-from-by",
+            name = source,
+            author = author
+        ),
+    }
+}
+
+/// The signature of whoever wrote a forwarded post, cleaned for speech;
+/// empty where there is none.
+pub fn forward_author(origin: &tg_core::types::ForwardOrigin) -> String {
+    match origin {
+        tg_core::types::ForwardOrigin::Chat {
+            author_signature, ..
+        } => tg_core::text::sanitize_spoken(author_signature)
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// Message row narration, composed in a fixed order: sender → unread →
@@ -1911,14 +1954,7 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
         });
     }
     if let Some(origin) = &msg.forward_origin {
-        if origin.is_empty() {
-            parts.push(t!("chats-message-forwarded"));
-        } else {
-            parts.push(t!(
-                "chats-message-forwarded-from",
-                name = tg_core::text::sanitize_spoken(origin)
-            ));
-        }
+        parts.push(forward_label(origin, &facts.forward_source));
     }
 
     parts.push(content_details(&msg.content));
@@ -1986,7 +2022,18 @@ pub fn message_row_label(msg: &Message, facts: &MessageRowFacts, now_unix: i64) 
 
 /// Draft-restored announcement.
 pub fn draft_restored_announcement(draft: &Draft) -> String {
-    t!("chats-row-draft", text = trim_preview(&draft.text.text, 40))
+    t!(
+        "chats-row-draft",
+        text = trim_preview(&draft_text(draft), 40)
+    )
+}
+
+/// A draft's text as the chat list and announcements speak it. The store
+/// keeps it verbatim (its entities index into it) and it may have been
+/// typed or pasted on another device, so it is filtered here as a message
+/// body is.
+fn draft_text(draft: &Draft) -> String {
+    tg_core::text::sanitize_spoken(&draft.text.text)
 }
 
 /// Human date separator text ("Today", "Yesterday", "12 March 2026").
@@ -2172,7 +2219,7 @@ pub fn chat_row_preview_parts(
         return (None, chat_row_preview(chat, facts));
     }
     if let Some(draft) = &chat.draft {
-        return (Some(PreviewPrefix::Draft), draft.text.text.clone());
+        return (Some(PreviewPrefix::Draft), draft_text(draft));
     }
     let Some(last) = &chat.last_message else {
         return (None, String::new());
@@ -2427,6 +2474,8 @@ pub fn command_selection_announcement(command: &BotCommand, total: Option<usize>
 /// the press succeeded and the bot chose to reply by other means, and the
 /// user needs to know the button did something.
 pub fn callback_answer_announcement(text: &str) -> String {
+    // The bot wrote it: filtered like every other string a bot chooses.
+    let text = tg_core::text::sanitize_spoken(text);
     let text = text.trim();
     if text.is_empty() {
         t!("chats-callback-sent")
@@ -3375,6 +3424,7 @@ mod chats_turkish_tests {
             reply_sender: "Ali".to_owned(),
             reply_preview: "Yarın?".to_owned(),
             is_read_by_recipient: false,
+            forward_source: String::new(),
         };
         let label = tr(|| message_row_label(&msg, &facts, now));
         let clock = format_clock(now);
@@ -3691,6 +3741,7 @@ mod tests {
             last_read_outbox_message_id: 0,
             is_marked_as_unread: false,
             is_muted: false,
+            mute_setting: Default::default(),
             online_member_count: 0,
             message_auto_delete_time: 0,
             can_be_deleted_only_for_self: false,
@@ -4310,6 +4361,30 @@ mod tests {
         assert!(!label.contains("hello there"));
     }
 
+    /// A draft can come from another device, so its text is filtered like a
+    /// message's before the row, its preview or the restored-draft
+    /// announcement speak it.
+    #[test]
+    fn a_drafts_text_is_cleaned_wherever_it_is_spoken() {
+        let mut c = chat("Alice");
+        let draft = Draft {
+            reply_to_message_id: None,
+            text: FormattedText::plain("hi\u{202E}x\u{2028}y"),
+        };
+        c.draft = Some(draft.clone());
+        let facts = ChatRowFacts::default();
+        for spoken in [
+            chat_row_label(&c, &facts, NOW),
+            chat_row_preview(&c, &facts),
+            chat_row_preview_parts(&c, &facts).1,
+            draft_restored_announcement(&draft),
+        ] {
+            assert!(!spoken.contains('\u{202E}'), "{spoken:?}");
+            assert!(!spoken.contains('\u{2028}'), "{spoken:?}");
+            assert!(spoken.contains("hix"), "{spoken:?}");
+        }
+    }
+
     #[test]
     fn empty_title_falls_back_to_user_then_placeholder() {
         let mut c = chat("");
@@ -4415,12 +4490,59 @@ mod tests {
             reply_sender: "Alice".into(),
             reply_preview: "the question".into(),
             is_read_by_recipient: true,
+            forward_source: String::new(),
         };
         let label = message_row_label(&m, &facts, NOW);
         let reply_pos = label.find("Replying to Alice: the question").unwrap();
         let content_pos = label.find("the answer").unwrap();
         assert!(reply_pos < content_pos);
         assert!(label.ends_with("Seen"));
+    }
+
+    /// A channel post is forwarded from the channel; whoever signed it is
+    /// named as its author, never as its source.
+    #[test]
+    fn a_forward_names_its_source_and_then_its_signer() {
+        use tg_core::types::ForwardOrigin;
+        let channel = ForwardOrigin::Chat {
+            chat_id: -1001,
+            author_signature: "Alice".into(),
+        };
+        assert_eq!(
+            forward_label(&channel, "Tech News"),
+            "Forwarded from Tech News, by Alice"
+        );
+        let unsigned = ForwardOrigin::Chat {
+            chat_id: -1001,
+            author_signature: String::new(),
+        };
+        assert_eq!(
+            forward_label(&unsigned, "Tech News"),
+            "Forwarded from Tech News"
+        );
+        assert_eq!(
+            forward_label(&ForwardOrigin::User(5), "Bob"),
+            "Forwarded from Bob"
+        );
+        // Unknown to the store: the signer does not stand in for the source.
+        assert_eq!(forward_label(&channel, ""), "Forwarded");
+        assert_eq!(
+            tg_i18n::with_language("tr", || forward_label(&channel, "Tech News")),
+            "Şuradan iletildi: Tech News, yazan: Alice"
+        );
+
+        let mut m = text_message(10, "news", false);
+        m.forward_origin = Some(channel);
+        let facts = MessageRowFacts {
+            forward_source: "Tech News".into(),
+            ..Default::default()
+        };
+        let label = message_row_label(&m, &facts, NOW);
+        let forward = label.find("Forwarded from Tech News, by Alice").unwrap();
+        assert!(forward < label.find("news,").unwrap(), "{label}");
+        let details = message_details(&m, None, Some("Tech News"));
+        assert!(details.contains(&("Forwarded from".into(), "Tech News".into())));
+        assert!(details.contains(&("Signed by".into(), "Alice".into())));
     }
 
     /// Delivery state must never precede the message text.
@@ -4695,6 +4817,17 @@ mod tests {
         assert_eq!(callback_answer_announcement(" Done "), "Done");
     }
 
+    /// The bot chose the answer, so it is filtered like every other string
+    /// a bot writes before it is spoken; nothing visible left is silence.
+    #[test]
+    fn a_bots_answer_is_cleaned_before_it_is_spoken() {
+        assert_eq!(callback_answer_announcement("Done\u{202E}\u{200B}"), "Done");
+        assert_eq!(
+            callback_answer_announcement(" \u{2066}\u{200B} "),
+            "Sent to the bot"
+        );
+    }
+
     #[test]
     fn region_labels_count_what_they_contain() {
         assert!(command_popup_announcement(0).contains("No matching"));
@@ -4916,6 +5049,21 @@ mod tests {
         assert_eq!(self_destruct_timer_label(60 * 60), "1 hour");
         assert_eq!(self_destruct_timer_label(60 * 60 * 24), "1 day");
         assert_eq!(self_destruct_timer_label(60 * 60 * 24 * 7), "1 week");
+    }
+
+    /// A timer is said as exactly the length it is, never rounded down to a
+    /// coarser unit: Settings' own "After 1 month" is 31 days, not 4 weeks.
+    #[test]
+    fn a_timer_is_said_in_the_largest_unit_that_divides_it() {
+        const DAY: i64 = 60 * 60 * 24;
+        assert_eq!(self_destruct_timer_label(2_678_400), "31 days");
+        assert_eq!(self_destruct_timer_label(10 * DAY), "10 days");
+        assert_eq!(self_destruct_timer_label(90 * DAY), "90 days");
+        assert_eq!(self_destruct_timer_label(365 * DAY), "365 days");
+        assert_eq!(self_destruct_timer_label(14 * DAY), "2 weeks");
+        assert_eq!(self_destruct_timer_label(90 * 60), "90 minutes");
+        assert_eq!(self_destruct_timer_label(61), "61 seconds");
+        assert_eq!(self_destruct_timer_label(-5), "Off");
     }
 
     /// The fingerprint is compared by ear or by eye against another device,
@@ -5854,6 +6002,16 @@ pub fn chat_event_sentence(event: &ChatEvent, actor: &str, subject: &str) -> Str
 /// Promotions and restrictions both come as an old and a new status, and what
 /// makes them readable is the *direction*: named as a promotion, a demotion,
 /// a restriction or its removal rather than as two lists of rights.
+/// Whether a member status puts the person in the chat.
+fn in_chat(status: ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Creator { is_member, .. }
+        | ChatMemberStatus::Restricted { is_member, .. } => is_member,
+        ChatMemberStatus::Administrator { .. } | ChatMemberStatus::Member => true,
+        ChatMemberStatus::Left | ChatMemberStatus::Banned { .. } => false,
+    }
+}
+
 fn member_rights_sentence(
     actor: &str,
     subject: &str,
@@ -5864,6 +6022,15 @@ fn member_rights_sentence(
     match (old_status, new_status) {
         (_, ChatMemberStatus::Banned { .. }) => t!(
             "admin-event-member-removed",
+            actor = actor,
+            subject = subject,
+            subject_known = subject_known
+        ),
+        // "Added back" only when the new status puts them in the chat. An
+        // unban is `chatMemberStatusLeft`, or a restriction that waits for
+        // a join: the person may join again but has not been put back.
+        (ChatMemberStatus::Banned { .. }, new) if !in_chat(new) => t!(
+            "admin-event-member-unbanned",
             actor = actor,
             subject = subject,
             subject_known = subject_known
@@ -6001,6 +6168,38 @@ mod moderation_summary_tests {
         );
         assert_eq!(
             promoted(banned, ChatMemberStatus::Member),
+            "Ada added Bob back"
+        );
+    }
+
+    /// An unban leaves the person outside the chat, free to join again
+    /// (TDLib's `chatMemberStatusLeft`); only a return to the chat is
+    /// "added back".
+    #[test]
+    fn an_unban_is_not_called_adding_someone_back() {
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+        let restricted = |is_member| ChatMemberStatus::Restricted {
+            is_member,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        let restricted_event = |new| {
+            sentence(ChatEventAction::MemberRestricted {
+                member_id: Some(MessageSender::User(9)),
+                old_status: banned,
+                new_status: new,
+            })
+        };
+        assert_eq!(
+            restricted_event(ChatMemberStatus::Left),
+            "Ada lifted Bob's ban"
+        );
+        assert_eq!(restricted_event(restricted(false)), "Ada lifted Bob's ban");
+        assert_eq!(restricted_event(restricted(true)), "Ada added Bob back");
+        assert_eq!(
+            restricted_event(ChatMemberStatus::Member),
             "Ada added Bob back"
         );
     }

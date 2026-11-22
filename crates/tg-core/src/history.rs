@@ -179,6 +179,27 @@ impl HistoryWindow {
             .map(|offset| divider + 1 + offset)
     }
 
+    /// Where focus lands when a conversation opens: the first unread
+    /// message, else the newest row. `None` for an empty window.
+    pub fn initial_focus_index(&self) -> Option<usize> {
+        self.first_unread_index()
+            .or_else(|| self.rows.len().checked_sub(1))
+    }
+
+    /// The row focus goes to when it comes back into the history from
+    /// outside it: the message the reader was last on (`last_focused`)
+    /// while it is still in the window, otherwise where opening the
+    /// conversation puts it ([`initial_focus_index`](Self::initial_focus_index)).
+    ///
+    /// The list widget cannot answer this. GTK clears its focus child as
+    /// soon as focus leaves it, and a list without a selection then offers
+    /// its first row — the oldest of up to two hundred.
+    pub fn return_index(&self, last_focused: Option<MessageId>) -> Option<usize> {
+        last_focused
+            .and_then(|id| self.index_of(id))
+            .or_else(|| self.initial_focus_index())
+    }
+
     /// Builds the initial window from an ascending slice, inserting the
     /// unread divider.
     pub fn reset_initial(
@@ -528,6 +549,91 @@ fn are_together(a: &Message, b: &Message) -> bool {
 /// True when a failed-send row should offer the retry action.
 pub fn is_failed(message: &Message) -> bool {
     matches!(message.sending_state, SendingState::Failed { .. })
+}
+
+/// What a message arriving live in the open conversation does to the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveArrival {
+    /// Insert it; `follow` scrolls the view down to it.
+    Insert { follow: bool },
+    /// The window stops short of the present and this client has just sent
+    /// the message: load the newest page so the user can see what they
+    /// sent. Focus stays where it is unless it was in the history, whose
+    /// rows the new page replaces.
+    JumpToPresent,
+    /// The window stops short of the present: count it as new below.
+    CountBelow,
+}
+
+/// Decides [`LiveArrival`] for `message`.
+///
+/// Only a message this client is sending follows the user to the present.
+/// Such a message arrives `Pending`; one this account sent from another
+/// device arrives already `Sent`, with `is_outgoing` set all the same, and is
+/// news like anybody else's — following it would throw a reader of old
+/// history to the bottom whenever they write from their phone.
+pub fn live_arrival(message: &Message, newest_loaded: bool, at_bottom: bool) -> LiveArrival {
+    let sent_here = message.is_outgoing && message.sending_state == SendingState::Pending;
+    if !newest_loaded {
+        return if sent_here {
+            LiveArrival::JumpToPresent
+        } else {
+            LiveArrival::CountBelow
+        };
+    }
+    LiveArrival::Insert {
+        follow: sent_here || at_bottom,
+    }
+}
+
+/// Where one history row lies, in the list's coordinates, for
+/// [`visible_message_row`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowExtent {
+    pub top: f64,
+    pub height: f64,
+    pub is_message: bool,
+}
+
+/// The message row a move into the history from beside it lands on
+/// (`Shift+Tab` from the composer's buttons, `Page Up` and `Page Down` in
+/// the message box): the first (`first`) or last message row wholly inside
+/// the viewport `top..bottom`.
+///
+/// When none fits — the message on screen is taller than the pane, or only
+/// parts of two show — the message row showing most of itself, the earlier
+/// of two equals for `first` and the later otherwise, so focus stays on what
+/// is on screen. `None` when no message row is on screen at all.
+pub fn visible_message_row(
+    rows: &[RowExtent],
+    top: f64,
+    bottom: f64,
+    first: bool,
+) -> Option<usize> {
+    // A row is "inside" to within a pixel of rounding.
+    const SLACK: f64 = 1.0;
+    let messages = || rows.iter().enumerate().filter(|(_, row)| row.is_message);
+    let mut whole = messages()
+        .filter(|(_, row)| row.top >= top - SLACK && row.top + row.height <= bottom + SLACK)
+        .map(|(index, _)| index);
+    let fitting = if first {
+        whole.next()
+    } else {
+        whole.next_back()
+    };
+    fitting.or_else(|| {
+        let shown = |row: &RowExtent| bottom.min(row.top + row.height) - top.max(row.top);
+        messages()
+            .map(|(index, row)| (index, shown(row)))
+            .filter(|(_, shown)| *shown > 0.0)
+            // Of two equal shares the earlier is kept for `first`, the later
+            // otherwise.
+            .fold(None::<(usize, f64)>, |best, (index, shown)| match best {
+                Some((_, most)) if shown < most || (first && shown == most) => best,
+                _ => Some((index, shown)),
+            })
+            .map(|(index, _)| index)
+    })
 }
 
 #[cfg(test)]
@@ -899,5 +1005,111 @@ mod tests {
             .count();
         assert_eq!(seps, 1);
         assert_eq!(w.message_count(), 1);
+    }
+
+    fn pending(mut message: Message) -> Message {
+        message.sending_state = SendingState::Pending;
+        message
+    }
+
+    /// The account's own message from another device is not a send from
+    /// this screen: it must not pull a reader of old history to the bottom,
+    /// nor scroll a reader who is not at the bottom.
+    #[test]
+    fn only_a_message_sent_here_follows_the_user_to_the_present() {
+        let from_phone = msg(10, noon(1), 5, true);
+        let sent_here = pending(msg(11, noon(1), 5, true));
+        let theirs = msg(12, noon(1), 6, false);
+
+        assert_eq!(
+            live_arrival(&from_phone, false, false),
+            LiveArrival::CountBelow
+        );
+        assert_eq!(
+            live_arrival(&sent_here, false, false),
+            LiveArrival::JumpToPresent
+        );
+        assert_eq!(live_arrival(&theirs, false, true), LiveArrival::CountBelow);
+
+        assert_eq!(
+            live_arrival(&from_phone, true, false),
+            LiveArrival::Insert { follow: false }
+        );
+        assert_eq!(
+            live_arrival(&sent_here, true, false),
+            LiveArrival::Insert { follow: true }
+        );
+        assert_eq!(
+            live_arrival(&theirs, true, true),
+            LiveArrival::Insert { follow: true }
+        );
+    }
+
+    /// Coming back into the history lands on the reader's own row, and
+    /// without one on the row opening the chat chose — never on the oldest
+    /// row of the window, which is what the list itself offers.
+    #[test]
+    fn focus_returns_to_the_readers_row_or_to_where_opening_put_it() {
+        let mut w = HistoryWindow::new();
+        let messages = vec![
+            msg(1, noon(1), 5, false),
+            msg(2, noon(1) + 10, 6, false),
+            msg(3, noon(1) + 20, 5, false),
+        ];
+        w.reset_initial(messages.clone(), 0, true, true);
+        // rows: sep, m1, m2, m3
+        assert_eq!(w.return_index(Some(2)), Some(2));
+        assert_eq!(w.return_index(None), Some(3), "the newest row");
+        assert_eq!(w.return_index(Some(99)), Some(3), "a row that has gone");
+
+        // Read up to 1: the first unread message is where opening put focus.
+        w.reset_initial(messages, 1, true, true);
+        // rows: sep, m1, divider, m2, m3
+        assert_eq!(w.return_index(None), Some(3));
+        assert_eq!(HistoryWindow::new().return_index(Some(1)), None);
+    }
+
+    fn extent(top: f64, height: f64) -> RowExtent {
+        RowExtent {
+            top,
+            height,
+            is_message: true,
+        }
+    }
+
+    #[test]
+    fn the_row_beside_the_composer_is_a_whole_visible_message() {
+        let separator = RowExtent {
+            top: 0.0,
+            height: 20.0,
+            is_message: false,
+        };
+        let rows = [
+            separator,
+            extent(20.0, 50.0),
+            extent(70.0, 50.0),
+            extent(120.0, 50.0),
+        ];
+        // Viewport 10..130: rows 1 and 2 fit, row 3 only partly.
+        assert_eq!(visible_message_row(&rows, 10.0, 130.0, true), Some(1));
+        assert_eq!(visible_message_row(&rows, 10.0, 130.0, false), Some(2));
+    }
+
+    /// A message taller than the pane fits nowhere; it is still the one on
+    /// screen, and focus belongs on it rather than on the first row loaded.
+    #[test]
+    fn a_message_taller_than_the_pane_is_still_the_one_on_screen() {
+        let rows = [
+            extent(0.0, 50.0),
+            extent(50.0, 1000.0),
+            extent(1050.0, 50.0),
+        ];
+        assert_eq!(visible_message_row(&rows, 300.0, 700.0, false), Some(1));
+        assert_eq!(visible_message_row(&rows, 300.0, 700.0, true), Some(1));
+        // Parts of two: the one showing more of itself.
+        assert_eq!(visible_message_row(&rows, 900.0, 1080.0, false), Some(1));
+        assert_eq!(visible_message_row(&rows, 1020.0, 1090.0, true), Some(2));
+        // Nothing allocated on screen.
+        assert_eq!(visible_message_row(&rows, 5000.0, 5400.0, false), None);
     }
 }

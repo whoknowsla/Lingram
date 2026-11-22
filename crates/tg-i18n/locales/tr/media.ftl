@@ -117,6 +117,8 @@ media-finished-video = Video bitti
 media-pause-audio = Ses dosyasını duraklat
 media-play-audio = Ses dosyasını oynat
 media-finished-audio = Ses dosyası bitti
+media-loading-video = Video yükleniyor
+media-loading-audio = Ses dosyası yükleniyor
 # Konum kaydırıcılarının adları.
 media-video-position = Videoda konum
 media-audio-position = Ses dosyasında konum
@@ -159,6 +161,7 @@ voice-microphone-failed = Mikrofon başlatılamadı
 voice-nothing-recorded = Hiçbir şey kaydedilmedi
 # Kaydedici dosyanın sonunu hiç doğrulamadı, bu yüzden dosya oynatılamazdı.
 voice-recording-incomplete = Kayıt tamamlanamadı, bu yüzden gönderilmedi
+voice-recording-interrupted = Kayıt durdu: mikrofon çalışmayı bıraktı. Hiçbir şey gönderilmedi
 
 ## Ses cihazları.
 

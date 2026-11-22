@@ -217,6 +217,8 @@ member-edit-restrict-failed = { $name } was not restricted: { $error }
 member-edit-remove-failed = { $name } was not removed: { $error }
 member-edit-reinstated = { $name } may join again
 member-edit-reinstate-failed = { $name } was not added back: { $error }
+# The member's standing changed after the list was read, so nothing was written. $status is where they stand now, a whole sentence.
+member-edit-changed-meanwhile = The list was out of date, so nothing was changed. { $status }
 
 ## The Members tab of a chat's information.
 

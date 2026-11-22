@@ -12,7 +12,7 @@ use tg_i18n::t;
 
 use super::dialogs;
 use super::{
-    action_row, button_row, category, on_open, options_with, read_back_failed, read_failed, run,
+    action_row, button_row, category, on_open, options_with, read_back_failed, read_failed,
     set_choices, ChoiceRow, Ctx, DynamicRows, Generation, Serial, WeakCategory,
 };
 use crate::announcer::Class;
@@ -142,24 +142,40 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     row.add_row(&storage_row);
     row.add_row(&network_row);
 
+    // Read back after either: the figures are the rows' own words, and a
+    // row still saying "1.5 GB" after "Cache cleared" is a row that lies.
+    // Focus stays on the button, which the reload keeps.
+    let category = row.downgrade();
     clear.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong]
+        category,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, t!("settings-data-cache-cleared"), async move {
-                ctx2.session.clear_cache().await
-            });
+            super::run_and_reload(
+                &ctx,
+                &category,
+                None,
+                t!("settings-data-cache-cleared"),
+                async move { ctx2.session.clear_cache().await },
+            );
         }
     ));
     reset.connect_clicked(clone!(
         #[strong]
         ctx,
+        #[strong]
+        category,
         move |_| {
             let ctx2 = Rc::clone(&ctx);
-            run(&ctx, t!("settings-data-statistics-reset"), async move {
-                ctx2.session.reset_network_statistics().await
-            });
+            super::run_and_reload(
+                &ctx,
+                &category,
+                None,
+                t!("settings-data-statistics-reset"),
+                async move { ctx2.session.reset_network_statistics().await },
+            );
         }
     ));
 

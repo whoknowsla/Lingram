@@ -91,6 +91,9 @@ pub fn present(
         .default_width(620)
         .default_height(520)
         .build();
+    // It speaks result counts and failures while the user is in it, and a
+    // screen reader follows the window that has focus (invariant 61).
+    announcer.add_root(&window);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.set_margin_top(12);
     root.set_margin_bottom(12);
@@ -171,7 +174,10 @@ pub fn present(
             };
             match key {
                 gtk::gdk::Key::Down | gtk::gdk::Key::KP_Down => {
-                    if focus::focus_list(&inner.list) {
+                    // A row, never the empty list: with no results the
+                    // list would take focus and the next arrow would find
+                    // no row and leave it. Down then stays in the box.
+                    if focus::focus_list_row(&inner.list) {
                         glib::Propagation::Stop
                     } else {
                         glib::Propagation::Proceed

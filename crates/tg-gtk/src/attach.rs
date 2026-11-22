@@ -700,6 +700,19 @@ fn present_contact_picker(ctx: Rc<Ctx>, users: Vec<tg_core::types::User>) {
         crate::widgets::append_narration_row(&list, &tg_summary::contact_row_label(user, now));
     }
     crate::focus::ignore_horizontal_arrows(&list);
+    // One Tab stop for the whole list (accessibility rule 4), with the search
+    // on either side of it: GTK would otherwise make every contact a stop,
+    // and the way back to the search one Shift+Tab per row. Weakly, because
+    // the search's handlers hold the list.
+    {
+        let next = search.downgrade();
+        let previous = search.downgrade();
+        crate::focus::make_single_tab_stop(
+            &list,
+            move || next.upgrade().map(Cast::upcast),
+            move || previous.upgrade().map(Cast::upcast),
+        );
+    }
     {
         let users = Rc::clone(&users);
         let query = Rc::clone(&query);

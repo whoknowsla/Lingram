@@ -1074,6 +1074,7 @@ pub fn split_formatted_text(text: &FormattedText, limit: usize) -> Vec<Formatted
                     end = start + pos + 1;
                 }
             }
+            end = character_boundary_at_or_before(&units, start, end);
         }
         let chunk = String::from_utf16_lossy(&units[start..end]);
         let entities = clip_entities(&text.entities, start as i64, end as i64);
@@ -1084,6 +1085,101 @@ pub fn split_formatted_text(text: &FormattedText, limit: usize) -> Vec<Formatted
         start = end;
     }
     parts
+}
+
+/// The last place at or before `end`, and after `start`, where a part may
+/// end without cutting a character apart: not before a combining mark or a
+/// spacing vowel sign, not inside an emoji joined with zero-width joiners or
+/// a flag's pair of regional indicators, not inside a Hangul syllable (the
+/// extended grapheme cluster rules of Unicode's UAX #29, without the Indic
+/// conjunct rule). A part that began with such a fragment is drawn as a
+/// dotted circle or half a flag, and read aloud as a symbol of its own.
+///
+/// When no such place exists — one character longer than the whole part —
+/// `end` is kept, so the text is still sent.
+fn character_boundary_at_or_before(units: &[u16], start: usize, end: usize) -> usize {
+    let mut cut = end;
+    while cut > start {
+        if is_character_boundary(units, cut) {
+            return cut;
+        }
+        // Back over one code point.
+        cut -= 1;
+        if cut > start && is_low_surrogate(units[cut]) && is_high_surrogate(units[cut - 1]) {
+            cut -= 1;
+        }
+    }
+    end
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..0xDC00).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..0xE000).contains(&unit)
+}
+
+/// The code point starting at `at`.
+fn code_point_at(units: &[u16], at: usize) -> char {
+    char::decode_utf16(units[at..].iter().copied().take(2))
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The start of the code point that ends just before `at`.
+fn previous_code_point_start(units: &[u16], at: usize) -> usize {
+    if at >= 2 && is_low_surrogate(units[at - 1]) && is_high_surrogate(units[at - 2]) {
+        at - 2
+    } else {
+        at - 1
+    }
+}
+
+/// Whether a part may end at `at` (strictly inside `units`).
+fn is_character_boundary(units: &[u16], at: usize) -> bool {
+    use icu_properties::props::{ExtendedPictographic, GraphemeClusterBreak as Gcb};
+    use icu_properties::{CodePointMapData, CodePointSetData};
+
+    if at == 0 || at >= units.len() {
+        return true;
+    }
+    // Never between the two halves of a surrogate pair.
+    if is_low_surrogate(units[at]) && is_high_surrogate(units[at - 1]) {
+        return false;
+    }
+    let breaks = CodePointMapData::<Gcb>::new();
+    let before_at = previous_code_point_start(units, at);
+    let before = breaks.get(code_point_at(units, before_at));
+    let after = breaks.get(code_point_at(units, at));
+    match (before, after) {
+        (Gcb::CR, Gcb::LF) => false,
+        (Gcb::Control | Gcb::CR | Gcb::LF, _) | (_, Gcb::Control | Gcb::CR | Gcb::LF) => true,
+        (Gcb::L, Gcb::L | Gcb::V | Gcb::LV | Gcb::LVT)
+        | (Gcb::LV | Gcb::V, Gcb::V | Gcb::T)
+        | (Gcb::LVT | Gcb::T, Gcb::T) => false,
+        (_, Gcb::Extend | Gcb::ZWJ | Gcb::SpacingMark) | (Gcb::Prepend, _) => false,
+        // An emoji joined to the one before it by a zero-width joiner.
+        (Gcb::ZWJ, _) => {
+            !CodePointSetData::new::<ExtendedPictographic>().contains(code_point_at(units, at))
+        }
+        // Regional indicators pair up from the start of their run.
+        (Gcb::RegionalIndicator, Gcb::RegionalIndicator) => {
+            let mut run = 0usize;
+            let mut cursor = at;
+            while cursor > 0 {
+                let previous = previous_code_point_start(units, cursor);
+                if breaks.get(code_point_at(units, previous)) != Gcb::RegionalIndicator {
+                    break;
+                }
+                run += 1;
+                cursor = previous;
+            }
+            run.is_multiple_of(2)
+        }
+        _ => true,
+    }
 }
 
 /// `text` from UTF-16 offset `start` to its end, entities clipped and moved
@@ -2388,6 +2484,45 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "😀😀");
         assert_eq!(parts[1].text, "😀");
+    }
+
+    /// A part never starts with a mark, half a flag or the rest of an emoji
+    /// sequence: the split moves back to where the character began.
+    #[test]
+    fn split_never_breaks_a_character_apart() {
+        let accented = format!("{}e\u{301}{}", "a".repeat(4095), "b".repeat(10));
+        let parts = split_formatted_text(&FormattedText::plain(accented), 4096);
+        assert_eq!(parts[0].text, "a".repeat(4095));
+        assert!(parts[1].text.starts_with("e\u{301}"));
+
+        // Two flags, each two regional indicators of two units: a cut after
+        // six units falls inside the second flag.
+        let flags = "\u{1F1F9}\u{1F1F7}\u{1F1E9}\u{1F1EA}";
+        let parts = split_formatted_text(&FormattedText::plain(flags), 6);
+        let texts: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, vec!["\u{1F1F9}\u{1F1F7}", "\u{1F1E9}\u{1F1EA}"]);
+
+        // A family emoji is one character of eight units, joined by
+        // zero-width joiners.
+        let family = "x\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let parts = split_formatted_text(&FormattedText::plain(family), 8);
+        assert_eq!(parts[0].text, "x");
+        assert_eq!(parts[1].text, &family[1..]);
+
+        // Thai: a vowel sign is never left at the start of a part.
+        let thai = "\u{0E01}\u{0E34}".repeat(3);
+        let parts = split_formatted_text(&FormattedText::plain(thai.clone()), 3);
+        assert!(parts.iter().all(|p| p.text.chars().count() % 2 == 0));
+        let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(joined, thai);
+
+        // One character longer than the limit is still split, as before,
+        // rather than never sent.
+        let stacked = format!("e{}", "\u{301}".repeat(9));
+        let parts = split_formatted_text(&FormattedText::plain(stacked.clone()), 4);
+        let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(joined, stacked);
+        assert!(parts.iter().all(|p| p.text.encode_utf16().count() <= 4));
     }
 
     /// A limit too small for one pair used to retreat to where it started

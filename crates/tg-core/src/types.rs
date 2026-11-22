@@ -59,10 +59,40 @@ pub(crate) fn object_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key).filter(|value| value.is_object())
 }
 
-/// TDLib's `chatNotificationSettings.mute_for`, reduced to the muted flag
-/// every surface here reads.
-pub(crate) fn parse_is_muted(v: &Value) -> bool {
-    v["notification_settings"]["mute_for"].as_i64().unwrap_or(0) > 0
+/// The mute half of a chat's or a forum topic's own
+/// `chatNotificationSettings`.
+///
+/// `mute_for` alone does not say whether the chat is muted: with
+/// `use_default_mute_for` set, TDLib uses the default instead — the scope's
+/// for a chat (`scopeNotificationSettings`), the forum chat's for a topic —
+/// and still reports the chat's own `mute_for`, which is 0 for a chat that
+/// has never been muted by itself. So both halves are kept, and the muted
+/// flag a surface reads is [`MuteSetting::resolve`] against that default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MuteSetting {
+    /// `use_default_mute_for`: the default decides, not `muted`.
+    pub follows_default: bool,
+    /// `mute_for > 0`: the chat's own choice.
+    pub muted: bool,
+}
+
+impl MuteSetting {
+    /// From a `chatNotificationSettings` object.
+    pub(crate) fn parse(settings: &Value) -> MuteSetting {
+        MuteSetting {
+            follows_default: settings["use_default_mute_for"].as_bool().unwrap_or(false),
+            muted: settings["mute_for"].as_i64().unwrap_or(0) > 0,
+        }
+    }
+
+    /// Whether notifications are off, given whether the default is muted.
+    pub fn resolve(self, default_muted: bool) -> bool {
+        if self.follows_default {
+            default_muted
+        } else {
+            self.muted
+        }
+    }
 }
 
 /// TDLib's `messageReactions.reactions`, in the order the server gave them.
@@ -1102,8 +1132,15 @@ pub struct Chat {
     pub last_read_inbox_message_id: MessageId,
     pub last_read_outbox_message_id: MessageId,
     pub is_marked_as_unread: bool,
-    /// `notification_settings.mute_for > 0`.
+    /// Whether the chat's notifications are off: its own choice, or its
+    /// scope's when it follows the scope (`mute_setting`). The store resolves
+    /// it against the scope settings it holds whenever the chat or its scope
+    /// changes; `Chat::parse` alone cannot know the scope and reads a chat
+    /// that follows it as not muted.
     pub is_muted: bool,
+    /// The chat's own mute setting, kept so a change of scope can be applied
+    /// to the chats that follow it.
+    pub mute_setting: MuteSetting,
     /// Live count from `updateChatOnlineMemberCount`; 0 means unknown.
     pub online_member_count: i64,
     /// Seconds after which sent messages delete themselves, 0 for never. In a
@@ -1232,7 +1269,8 @@ impl Chat {
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
             last_read_outbox_message_id: v["last_read_outbox_message_id"].as_i64().unwrap_or(0),
             is_marked_as_unread: v["is_marked_as_unread"].as_bool().unwrap_or(false),
-            is_muted: parse_is_muted(v),
+            is_muted: MuteSetting::parse(&v["notification_settings"]).resolve(false),
+            mute_setting: MuteSetting::parse(&v["notification_settings"]),
             // Not a field of `chat`: only `updateChatOnlineMemberCount`
             // brings it. The store takes a parsed chat from `updateNewChat`
             // alone, which TDLib sends once per chat and before any count,
@@ -1276,7 +1314,24 @@ impl Chat {
             .peer_user_id()
             .is_some_and(|user_id| user_id != 0 && user_id == my_id)
     }
+
+    /// Whether this is the private chat with Telegram's service-notifications
+    /// account.
+    pub fn is_service_notifications(&self) -> bool {
+        matches!(self.kind, ChatKind::Private { user_id } if user_id == SERVICE_NOTIFICATIONS_USER_ID)
+    }
+
+    /// Whether `addChatToList` may move this chat to the archive: TDLib
+    /// refuses Saved Messages and the service-notifications chat ("Chat
+    /// can't be archived").
+    pub fn can_be_archived(&self, my_id: UserId) -> bool {
+        !self.is_saved_messages(my_id) && !self.is_service_notifications()
+    }
 }
+
+/// Telegram's service-notifications account (login codes, security notices),
+/// whose chat TDLib refuses to archive or to give an auto-delete timer.
+pub const SERVICE_NOTIFICATIONS_USER_ID: UserId = 777_000;
 
 /// Extracts progressive sources from a nullable `chatPhotoInfo`. Kept shared
 /// with the reducer because `updateChatPhoto` carries the same shape as
@@ -2412,6 +2467,11 @@ pub struct Poll {
     /// an accessible status rather than leaving a disabled button unexplained.
     pub vote_restriction: String,
     pub kind: PollKind,
+    /// `poll.option_order`: the 0-based positions in `options`, in the order
+    /// they must be shown to this account; empty when the order is the
+    /// options' own. A poll that shuffles its answers sends each voter
+    /// their own order. Read it through [`Poll::display_order`].
+    pub option_order: Vec<usize>,
 }
 
 impl Poll {
@@ -2467,6 +2527,36 @@ impl Poll {
             is_closed: v["is_closed"].as_bool().unwrap_or(false),
             vote_restriction,
             kind,
+            option_order: v["option_order"]
+                .as_array()
+                .map(|order| {
+                    order
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|index| usize::try_from(index).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The positions in `options` in the order they are shown. The order is
+    /// for showing only: `setPollAnswer` still takes positions in
+    /// `options`, which is what this returns. TDLib's order is used only when
+    /// it names every option exactly once; anything else falls back to the
+    /// options' own order rather than hide or repeat one.
+    pub fn display_order(&self) -> Vec<usize> {
+        let count = self.options.len();
+        let mut seen = vec![false; count];
+        let valid = self.option_order.len() == count
+            && self
+                .option_order
+                .iter()
+                .all(|&index| index < count && !std::mem::replace(&mut seen[index], true));
+        if valid {
+            self.option_order.clone()
+        } else {
+            (0..count).collect()
         }
     }
 
@@ -2702,15 +2792,20 @@ impl MessageContent {
             "messageVideoNote" => MessageContent::VideoNote {
                 file: FileRef::parse(&v["video_note"]["video"]),
                 duration: v["video_note"]["duration"].as_i64().unwrap_or(0),
-                is_listened: v["is_listened"].as_bool().unwrap_or(false),
+                // A round video is "viewed", not "listened": the schema field
+                // is `is_viewed`, and reading the voice note's name left every
+                // one of them "Not played".
+                is_listened: v["is_viewed"].as_bool().unwrap_or(false),
             },
             "messageDocument" => MessageContent::Document {
                 caption: caption(),
                 file: FileRef::parse(&v["document"]["document"]),
                 file_name: spoken(&v["document"]["file_name"]),
             },
+            // Written by whoever made the sticker: an emoji label, filtered
+            // as one.
             "messageSticker" => MessageContent::Sticker {
-                emoji: v["sticker"]["emoji"].as_str().unwrap_or("").to_owned(),
+                emoji: crate::text::sanitize_emoji(v["sticker"]["emoji"].as_str().unwrap_or("")),
             },
             "messagePoll" => MessageContent::Poll(Poll::parse(&v["poll"])),
             "messageContact" => MessageContent::Contact(SharedContact::parse(&v["contact"])),
@@ -2880,14 +2975,18 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
         "messageVideoChatStarted" => t!("core-service-video-chat-started"),
         "messageVideoChatEnded" => t!("core-service-video-chat-ended"),
         "messageVideoChatScheduled" => t!("core-service-video-chat-scheduled"),
-        "messageForumTopicCreated" => {
-            if title.is_empty() {
-                t!("core-service-created-topic")
-            } else {
-                t!("core-service-created-topic-named", title = title)
+        // A topic's name is `name` in both constructors, not `title`; an
+        // edit's is empty when only the icon changed.
+        "messageForumTopicCreated" | "messageForumTopicEdited" => {
+            let name = spoken(&v["name"]);
+            let created = v["@type"] == "messageForumTopicCreated";
+            match (created, name.is_empty()) {
+                (true, true) => t!("core-service-created-topic"),
+                (true, false) => t!("core-service-created-topic-named", title = name),
+                (false, true) => t!("core-service-edited-topic"),
+                (false, false) => t!("core-service-renamed-topic", title = name),
             }
         }
-        "messageForumTopicEdited" => t!("core-service-edited-topic"),
         "messageForumTopicIsClosedToggled" => t!("core-service-topic-status"),
         "messageForumTopicIsHiddenToggled" => t!("core-service-topic-visibility"),
         "messageScreenshotTaken" => t!("core-service-screenshot"),
@@ -3088,7 +3187,7 @@ pub struct Message {
     /// Full service text is derivable only from the raw content; keep the
     /// constructor name for the summary layer.
     pub content_type: String,
-    pub forward_origin: Option<String>,
+    pub forward_origin: Option<ForwardOrigin>,
     /// Reactions are deliberately kept out of the row narration. The GTK
     /// layer exposes them as a separate list reached with Tab.
     pub reactions: Vec<MessageReaction>,
@@ -3350,7 +3449,7 @@ impl Message {
             },
             _ => SendingState::Sent,
         };
-        let forward_origin = forward_origin_label(&v["forward_info"]["origin"]);
+        let forward_origin = forward_origin(&v["forward_info"]["origin"]);
         Message {
             id: v["id"].as_i64().unwrap_or(0),
             chat_id: v["chat_id"].as_i64().unwrap_or(0),
@@ -3401,13 +3500,60 @@ impl Message {
     }
 }
 
-fn forward_origin_label(origin: &Value) -> Option<String> {
-    match origin["@type"].as_str()? {
-        "messageOriginUser" => Some(String::new()), // resolved via store (user name)
-        "messageOriginChat" | "messageOriginChannel" => Some(spoken(&origin["author_signature"])),
-        "messageOriginHiddenUser" => Some(spoken(&origin["sender_name"])),
-        _ => None,
+/// Where a forwarded message was first sent from (`messageForwardInfo.origin`).
+///
+/// The source is kept as an identifier, not a name: TDLib makes sure the
+/// user or chat is known before it names one here, and its name is read from
+/// the store when the message is narrated, so a rename is heard too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardOrigin {
+    /// A person (`messageOriginUser`).
+    User(UserId),
+    /// A group or channel: a message sent on the chat's behalf
+    /// (`messageOriginChat`) or a channel post (`messageOriginChannel`).
+    /// `author_signature` is the person who wrote it, when the chat signs
+    /// its messages; it is never the source itself.
+    Chat {
+        chat_id: ChatId,
+        author_signature: String,
+    },
+    /// A person who keeps their account out of forwards
+    /// (`messageOriginHiddenUser`): only the name they gave.
+    HiddenUser { name: String },
+}
+
+impl ForwardOrigin {
+    fn parse(origin: &Value) -> Option<ForwardOrigin> {
+        Some(match origin["@type"].as_str()? {
+            "messageOriginUser" => ForwardOrigin::User(origin["sender_user_id"].as_i64()?),
+            "messageOriginChat" => ForwardOrigin::Chat {
+                chat_id: origin["sender_chat_id"].as_i64()?,
+                author_signature: spoken(&origin["author_signature"]),
+            },
+            "messageOriginChannel" => ForwardOrigin::Chat {
+                chat_id: origin["chat_id"].as_i64()?,
+                author_signature: spoken(&origin["author_signature"]),
+            },
+            "messageOriginHiddenUser" => ForwardOrigin::HiddenUser {
+                name: spoken(&origin["sender_name"]),
+            },
+            _ => return None,
+        })
     }
+}
+
+/// A forwarded message's origin. One whose source this client cannot read is
+/// still a forward, so it is kept as a hidden one with no name rather than
+/// dropped, and is narrated "Forwarded".
+fn forward_origin(origin: &Value) -> Option<ForwardOrigin> {
+    if !origin.is_object() {
+        return None;
+    }
+    Some(
+        ForwardOrigin::parse(origin).unwrap_or(ForwardOrigin::HiddenUser {
+            name: String::new(),
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4175,6 +4321,30 @@ mod tests {
         });
     }
 
+    /// A shuffled poll is shown in the order TDLib gives this account, and a
+    /// broken order falls back to the options' own.
+    #[test]
+    fn a_shuffled_poll_is_shown_in_tdlibs_order() {
+        let poll = |order: Value| {
+            Poll::parse(&json!({
+                "id": "1",
+                "question": {"text": "Capital?"},
+                "options": [
+                    {"text": {"text": "A"}},
+                    {"text": {"text": "B"}},
+                    {"text": {"text": "C"}},
+                ],
+                "option_order": order,
+                "type": {"@type": "pollTypeQuiz", "correct_option_ids": [0]},
+            }))
+        };
+        assert_eq!(poll(json!([2, 0, 1])).display_order(), vec![2, 0, 1]);
+        assert_eq!(poll(json!([])).display_order(), vec![0, 1, 2]);
+        for broken in [json!([2, 0]), json!([0, 0, 1]), json!([0, 1, 3])] {
+            assert_eq!(poll(broken).display_order(), vec![0, 1, 2]);
+        }
+    }
+
     #[test]
     fn polls_are_typed_and_unknown_content_still_falls_back() {
         let poll = serde_json::json!({
@@ -4205,6 +4375,7 @@ mod tests {
         assert_eq!(poll.question, "Tea?");
         assert_eq!(poll.options[0].text, "Yes");
         assert!(poll.options[0].is_chosen);
+        assert_eq!(poll.display_order(), vec![0]);
 
         let unknown = serde_json::json!({"@type": "messageFutureAttachment"});
         assert!(matches!(
@@ -4215,6 +4386,32 @@ mod tests {
         assert_eq!(
             MessageContent::parse(&unsupported),
             MessageContent::Unsupported
+        );
+    }
+
+    /// A sticker's emoji is written by whoever made the sticker (in a secret
+    /// chat, by the peer's client), so it is filtered as an emoji label:
+    /// hidden characters go, the joiner that makes a family one emoji stays.
+    #[test]
+    fn a_stickers_emoji_is_cleaned_and_keeps_its_joiners() {
+        let sticker = |emoji: &str| {
+            MessageContent::parse(&serde_json::json!({
+                "@type": "messageSticker",
+                "sticker": {"emoji": emoji},
+                "is_premium": false
+            }))
+        };
+        assert_eq!(
+            sticker("\u{202E}😀\u{200B}"),
+            MessageContent::Sticker {
+                emoji: "😀".into()
+            }
+        );
+        assert_eq!(
+            sticker("👩\u{200D}👧"),
+            MessageContent::Sticker {
+                emoji: "👩\u{200D}👧".into()
+            }
         );
     }
 
@@ -4266,6 +4463,26 @@ mod tests {
                 is_listened: false,
             }
         );
+    }
+
+    #[test]
+    fn a_round_video_is_played_when_tdlib_says_viewed() {
+        let note = |viewed: bool| {
+            serde_json::json!({
+                "@type": "messageVideoNote",
+                "is_viewed": viewed,
+                "is_secret": false,
+                "video_note": {"duration": 3, "video": {"id": 4}}
+            })
+        };
+        for viewed in [false, true] {
+            let MessageContent::VideoNote { is_listened, .. } =
+                MessageContent::parse(&note(viewed))
+            else {
+                panic!("a video note decodes as one");
+            };
+            assert_eq!(is_listened, viewed);
+        }
     }
 
     #[test]
@@ -5166,9 +5383,11 @@ fn invite_link_name(v: &Value) -> String {
     spoken(&v["invite_link"])
 }
 
-/// Which kinds of event the log returns. Every field defaults to *false*,
-/// which TDLib reads as "all of them" — so an unfiltered log is the empty
-/// object, and a filtered one names only what was asked for.
+/// Which kinds of event the log returns. TDLib returns only the kinds whose
+/// field is true, so the all-false `Default` selects *nothing*: an
+/// unfiltered log is asked for with no filters object at all
+/// (`getChatEventLog.filters` null, `None` in `Session::chat_event_log`),
+/// never with this default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChatEventLogFilters {
     pub message_edits: bool,
@@ -5295,14 +5514,23 @@ pub struct ForumTopic {
     /// poll votes would otherwise read as empty and offer no way to clear it.
     pub unread_poll_vote_count: i64,
     pub last_read_inbox_message_id: MessageId,
-    /// `notification_settings.mute_for > 0`, the same reduction the chat row
-    /// makes.
+    /// Whether the topic's notifications are off: its own choice, or the
+    /// forum chat's when it follows the chat ([`MuteSetting`]).
     pub is_muted: bool,
     pub draft: Option<Draft>,
 }
 
 impl ForumTopic {
+    /// A topic read as if its forum chat were not muted; a topic that follows
+    /// the chat needs [`ForumTopic::parse_in`].
     pub fn parse(v: &Value) -> ForumTopic {
+        ForumTopic::parse_in(v, false)
+    }
+
+    /// A topic of a forum chat whose own notifications are off when
+    /// `forum_muted` is set. A topic left on its default follows the chat,
+    /// and TDLib reports only the topic's own `mute_for` either way.
+    pub fn parse_in(v: &Value, forum_muted: bool) -> ForumTopic {
         ForumTopic {
             info: ForumTopicInfo::parse(&v["info"]),
             last_message: object_field(v, "last_message").map(Message::parse),
@@ -5313,7 +5541,7 @@ impl ForumTopic {
             unread_reaction_count: v["unread_reaction_count"].as_i64().unwrap_or(0),
             unread_poll_vote_count: v["unread_poll_vote_count"].as_i64().unwrap_or(0),
             last_read_inbox_message_id: v["last_read_inbox_message_id"].as_i64().unwrap_or(0),
-            is_muted: parse_is_muted(v),
+            is_muted: MuteSetting::parse(&v["notification_settings"]).resolve(forum_muted),
             draft: object_field(v, "draft_message").map(Draft::parse),
         }
     }
@@ -5430,6 +5658,85 @@ mod forum_parsing_tests {
         assert_eq!(topic.order, 900);
     }
 
+    /// A forward keeps the identifier of where it came from; a channel's
+    /// signature is its author, kept apart from the channel.
+    #[test]
+    fn a_forward_origin_keeps_its_source() {
+        let forwarded = |origin: Value| {
+            Message::parse(&json!({
+                "id": 1,
+                "chat_id": 2,
+                "content": {"@type": "messageText", "text": {"text": "hi"}},
+                "forward_info": {"@type": "messageForwardInfo", "origin": origin},
+            }))
+            .forward_origin
+        };
+        assert_eq!(
+            forwarded(json!({
+                "@type": "messageOriginChannel",
+                "chat_id": -1001,
+                "message_id": 5,
+                "author_signature": "Alice",
+            })),
+            Some(ForwardOrigin::Chat {
+                chat_id: -1001,
+                author_signature: "Alice".into()
+            })
+        );
+        assert_eq!(
+            forwarded(
+                json!({"@type": "messageOriginChat", "sender_chat_id": -1002, "author_signature": ""})
+            ),
+            Some(ForwardOrigin::Chat {
+                chat_id: -1002,
+                author_signature: String::new()
+            })
+        );
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginUser", "sender_user_id": 9})),
+            Some(ForwardOrigin::User(9))
+        );
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginHiddenUser", "sender_name": "Ann"})),
+            Some(ForwardOrigin::HiddenUser { name: "Ann".into() })
+        );
+        // A constructor this client does not know is still a forward.
+        assert_eq!(
+            forwarded(json!({"@type": "messageOriginSomethingNew"})),
+            Some(ForwardOrigin::HiddenUser {
+                name: String::new()
+            })
+        );
+        assert_eq!(forwarded(Value::Null), None);
+    }
+
+    /// `mute_for` is the chat's or topic's own value even while it follows
+    /// its default, so the default decides.
+    #[test]
+    fn a_mute_setting_on_its_default_follows_the_default() {
+        let settings = |follows: bool, mute_for: i64| {
+            json!({
+                "@type": "chatNotificationSettings",
+                "use_default_mute_for": follows,
+                "mute_for": mute_for,
+            })
+        };
+        assert!(MuteSetting::parse(&settings(true, 0)).resolve(true));
+        assert!(!MuteSetting::parse(&settings(true, 600)).resolve(false));
+        assert!(MuteSetting::parse(&settings(false, 600)).resolve(false));
+        assert!(!MuteSetting::parse(&settings(false, 0)).resolve(true));
+
+        let topic = |follows: bool| {
+            json!({
+                "info": {"chat_id": 1, "forum_topic_id": 2, "name": "News"},
+                "notification_settings": settings(follows, 0),
+            })
+        };
+        assert!(ForumTopic::parse_in(&topic(true), true).is_muted);
+        assert!(!ForumTopic::parse_in(&topic(false), true).is_muted);
+        assert!(!ForumTopic::parse_in(&topic(true), false).is_muted);
+    }
+
     #[test]
     fn a_tabbed_forum_is_recognised_from_the_supergroup() {
         let group = Supergroup::parse(&json!({
@@ -5474,6 +5781,51 @@ mod i18n_tests {
             MessageContent::parse_in(&renamed, false),
             MessageContent::Service("changed the name to Ekip".into())
         );
+    }
+
+    /// A topic's name is `name` in the schema, not `title`.
+    #[test]
+    fn a_new_or_renamed_topic_is_named() {
+        let created = serde_json::json!({
+            "@type": "messageForumTopicCreated",
+            "name": "Releases",
+            "is_name_implicit": false,
+            "icon": {},
+        });
+        let renamed = serde_json::json!({
+            "@type": "messageForumTopicEdited",
+            "name": "Builds",
+            "edit_icon_custom_emoji_id": false,
+            "icon_custom_emoji_id": "0",
+        });
+        let icon_only = serde_json::json!({
+            "@type": "messageForumTopicEdited",
+            "name": "",
+            "edit_icon_custom_emoji_id": true,
+            "icon_custom_emoji_id": "5",
+        });
+        assert_eq!(
+            MessageContent::parse(&created),
+            MessageContent::Service("created the topic Releases".into())
+        );
+        assert_eq!(
+            MessageContent::parse(&renamed),
+            MessageContent::Service("renamed the topic to Builds".into())
+        );
+        assert_eq!(
+            MessageContent::parse(&icon_only),
+            MessageContent::Service("edited the topic".into())
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                MessageContent::parse(&created),
+                MessageContent::Service("Releases konusunu oluşturdu".into())
+            );
+            assert_eq!(
+                MessageContent::parse(&renamed),
+                MessageContent::Service("konunun adını Builds olarak değiştirdi".into())
+            );
+        });
     }
 
     /// The delivery channel completes "Enter the code sent via …"; product

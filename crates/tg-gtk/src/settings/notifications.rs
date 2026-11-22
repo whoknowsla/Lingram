@@ -142,6 +142,15 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             ctx.prefs.update(|settings| settings.sound_cues = on);
         }
     ));
+    super::follow_preferences(
+        ctx,
+        &cues,
+        clone!(
+            #[weak]
+            cues,
+            move |settings: &tg_core::settings::AppSettings| cues.set_active(settings.sound_cues)
+        ),
+    );
 
     on_open(
         &row,

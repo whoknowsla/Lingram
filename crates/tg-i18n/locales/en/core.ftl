@@ -274,6 +274,10 @@ core-password-on-hint-email = On, hint “{ $hint }”, recovery email set
 core-password-on-hint-no-email = On, hint “{ $hint }”, no recovery email
 core-password-on-email = On, recovery email set
 core-password-on-no-email = On, no recovery email
+# A password change that waits for the code e-mailed to a new recovery
+# address. $state is one of the lines above (what is in force now); $pattern
+# is the masked address, such as a***@example.com.
+core-password-awaiting-code = { $state }. A change is waiting for the code sent to { $pattern }
 
 # $server and $port are the proxy's address; $kind is its protocol
 # (SOCKS5, HTTP, MTProto).
@@ -285,7 +289,10 @@ core-proxies-all-removed = { $count ->
     [one] The proxy was removed. Lingram connects directly
    *[other] All { $count } proxies were removed. Lingram connects directly
 }
-core-proxies-partly-removed = { $removed } of { $total } proxies were removed
+core-proxies-partly-removed = { $removed ->
+    [one] { $removed } of { $total } proxies was removed
+   *[other] { $removed } of { $total } proxies were removed
+}
 # { $proxy } is the proxy's address, server and port.
 core-proxy-not-removed = { $proxy } was not removed: { $error }
 # $kind for a proxy protocol this version does not know.
@@ -414,6 +421,7 @@ core-service-video-chat-scheduled = scheduled a video chat
 core-service-created-topic = created a topic
 core-service-created-topic-named = created the topic { $title }
 core-service-edited-topic = edited the topic
+core-service-renamed-topic = renamed the topic to { $title }
 core-service-topic-status = changed the topic status
 core-service-topic-visibility = changed the topic visibility
 core-service-screenshot = took a screenshot
@@ -476,8 +484,10 @@ instant-view-photo = Photo
 # $duration is minutes and seconds, such as 3:05.
 instant-view-video = Video, { $duration }
 instant-view-animation = GIF
-# $title is the performer and title, which may be empty.
+# $title is the performer and title, whichever the article names.
 instant-view-audio = Audio, { $title }
+# An audio block that names neither a performer nor a title.
+instant-view-audio-untitled = Audio
 instant-view-voice = Voice message, { $duration }
 instant-view-embedded = Embedded content, opens in your browser
 # An embedded page whose address is not one Lingram opens.

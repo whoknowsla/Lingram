@@ -113,6 +113,10 @@ admin-event-member-added-back = { $subject_known ->
     [no] { $actor } birini yeniden ekledi
    *[yes] { $actor }, { $subject } adlı kişiyi yeniden ekledi
 }
+admin-event-member-unbanned = { $subject_known ->
+    [no] { $actor } birinin yasağını kaldırdı
+   *[yes] { $actor }, { $subject } adlı kişinin yasağını kaldırdı
+}
 admin-event-member-restricted = { $subject_known ->
     [no] { $actor } bir üyeyi kısıtladı
    *[yes] { $actor }, { $subject } adlı üyeyi kısıtladı

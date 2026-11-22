@@ -18,7 +18,9 @@ come in this order, and a part that does not apply is left out:
 1. the sender's name;
 2. what it replies to: "Replying to" with the original's sender and the
    beginning of its text, or the part of it that was quoted;
-3. "Forwarded", or "Forwarded from" and the original sender;
+3. "Forwarded", or "Forwarded from" and the person, group or channel it was
+   first sent from, then "by" and the name the post was signed with when the
+   channel signs its posts;
 4. the content: the text, or the kind of attachment with its details, such
    as a voice message's length and "Not played", or a file's size while it is
    not yet downloaded. A location, live location or venue is read with the
@@ -66,7 +68,11 @@ You pass them with `Up` and `Down` like any other item.
   **Search messages** button.
 
 When you open a chat, focus starts on the first message you have not read,
-or on the newest message when you have read everything.
+or on the newest message when you have read everything. If you press a key
+before the messages arrive, for example to Tab into the message box and start
+typing, focus stays where you moved it. If Telegram refuses to send the
+messages, Lingram says so rather than showing an empty chat; opening the chat
+again tries again.
 
 ### Older and newer messages
 
@@ -79,7 +85,9 @@ New messages in the open chat are spoken as they arrive, with the sender's
 name. When you are reading further back and the newest messages are not
 loaded, Lingram instead says how many new messages are below; `Ctrl+End`
 takes you to them. When you send a message while reading further back, the
-history moves to the newest messages so that you hear your own.
+history moves to the newest messages, and focus stays in the message box so
+you can go on typing. A message you send from another device counts as a new
+message like anyone else's and does not move the history.
 
 While you read, the messages that come into view are marked as read. This can
 be turned off in Settings, Accessibility and behaviour (see
@@ -94,16 +102,24 @@ The message box is named **Message**. Its description lists its keys.
 - `Up` in an empty message box starts editing your last message.
 - `Page Up` and `Page Down` jump to the first and last message visible in the
   history.
-- `Shift+Tab` moves to the **Emoji picker** button, then **Attach**.
+- `Shift+Tab` moves to the **Emoji picker** button, then **Attach**. A chat
+  that allows no attachments has no Attach button: `Shift+Tab` from Emoji
+  goes to the messages, and the message box's key help says so.
 - `Tab` moves to the **Record voice message** button.
 - `Escape` closes the conversation, or first cancels a reply or edit you have
   started (see
   [Leaving a conversation with Escape](navigation.md#leaving-a-conversation-with-escape)).
 
 A message longer than Telegram allows in one message is sent as several
-messages, split so that formatting is not broken. If only some of the parts
+messages, split so that formatting is not broken and no character is cut
+apart: an accented letter, a vowel sign, a flag or an emoji made of several
+stays whole in one part. If only some of the parts
 could be sent, Lingram says how many were sent and why the rest were not, and
-puts the rest back in the message box.
+puts the rest back in the message box. If by then you have moved to another
+conversation, the rest is saved as the draft of the conversation you wrote it
+in; if the message box or that draft already holds something you wrote since,
+the rest is put on the clipboard instead, so nothing is overwritten. Lingram
+says which it did.
 
 Attachments, voice messages and the **Attach** and **Record voice message**
 buttons are described in [Media and attachments](media.md).
@@ -178,6 +194,11 @@ beginning. A chat with a draft says so in the chat list.
 3. Change the text and send it with `Enter` (or `Ctrl+Enter`, if that is your
    sending key).
 
+When Telegram has saved the edit, Lingram says **Edit saved** and the message
+box returns to the draft you had before. Pressing `Enter` again while the
+edit is still on its way says **The edit is still being saved** and sends
+nothing.
+
 `Escape` cancels the edit and restores the draft you had before. If the
 message can no longer be edited, Lingram says so. If you send the text
 unchanged, nothing is sent.
@@ -208,7 +229,7 @@ in this chat; typing narrows it.
 **Message details** opens a list you read with `Up` and `Down`: the message's
 ID (the number in its link), the chat's ID, the date and time it was sent and
 edited to the second, who sent it and their ID, where it was forwarded from
-and how many replies it has. `Enter` copies a row's value, and `Escape`
+and who signed it there, and how many replies it has. `Enter` copies a row's value, and `Escape`
 closes the window.
 
 Entries that have a key show it beside the entry, and the menu follows the
@@ -223,7 +244,8 @@ keys you have set.
    the **Forward to** box, which lists your recent chats; type a name or an
    `@username` to search.
 4. Press `Down` to move into the **Chats** list, then `Enter` on the chat to
-   forward to.
+   forward to. The list is one `Tab` stop: `Tab` from it goes on to the
+   options and the **Forward to** button, and `Shift+Tab` back to the search.
 
 To forward to several chats, press `Space` on each one instead: every chat
 row is a check box, and Lingram says how many chats are chosen. The chats
@@ -253,7 +275,9 @@ for the sender of the messages; see
 [Moderator options when deleting messages](chats.md#moderator-options-when-deleting-messages).
 
 When a message is deleted while you are on it, Lingram says
-**Message deleted** and moves focus to a neighbouring message.
+**Message deleted** and moves focus to a neighbouring message. When you
+delete messages other than the one you are on, such as a selection, Lingram
+says how many were deleted once Telegram has done it.
 
 ## Copying text and links
 
@@ -487,9 +511,13 @@ Opening the app, letting it send you messages and sending it your phone
 number are all asked first, and **Cancel** or **Don't allow** is the
 default. Lingram says your number was sent only once it reached the bot's
 chat, or that it is still on its way; a bot you blocked is not sent it, and
-you are told to unblock it first. An app opens a web link in your browser
-only right after you clicked in it or pressed one of its buttons, and not
-again and again; otherwise Lingram says it did not open the link. An app that asks to be
+you are told to unblock it first. An app opens a web link in your browser,
+or follows a Telegram link to a chat, a group or a sticker set, only right
+after you clicked in it or pressed one of its buttons, and not again and
+again; otherwise Lingram says it did not open the link. An app shows one
+popup at a time; from its second popup on, the popup offers
+**Stop this app's popups**, and after that its popups are dismissed unseen
+until you open the app again. An app that asks to be
 confirmed before closing asks **Close anyway** first. Paying from an app
 opens the ordinary checkout. Lingram does not let apps read your clipboard,
 learn your location, use sensors or keep data on this computer; when an app
@@ -542,7 +570,8 @@ A poll is read with its question. Press `Enter` on it, or choose
 
 1. The **Poll answers** list holds the answers. In a poll that allows one
    answer they are radio buttons; in one that allows several they are check
-   boxes.
+   boxes. A poll whose creator shuffled its answers lists them in the order
+   Telegram chose for you, as other apps do.
 2. Move with `Up` and `Down`, and press `Enter` or `Space` to choose an
    answer.
 3. Press `Tab` to reach **Vote**, and press it.

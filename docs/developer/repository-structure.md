@@ -321,7 +321,11 @@ needs no asset directory.
 
 - `.github/workflows/accessibility.yml`: the AT-SPI check and the display
   tests, on pushes to `main` and on pull requests.
+- `.github/workflows/checks.yml`: format, Clippy and the whole test suite,
+  on pushes to `main` and on pull requests.
 - `.github/workflows/audit.yml`: `cargo audit` against `Cargo.lock`.
+- `.github/workflows/docs.yml`: the two mdBook builds and the documentation
+  check, when `docs/` changes.
 - `.github/workflows/release.yml`: the release pipeline, on `v*` tags.
 - `.github/dependabot.yml`: weekly updates for GitHub Actions and Cargo.
 

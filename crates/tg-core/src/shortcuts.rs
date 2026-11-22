@@ -1086,6 +1086,17 @@ impl Capture {
     }
 }
 
+/// Whether a press reaching the shortcut editor may still be the key that
+/// opened it: Enter or Space with no modifier, either of which activates a row
+/// of the command list. GTK does not mark a key repeat, and a held key
+/// repeats into the editor as soon as it has the keyboard, where a repeated
+/// Enter would restore the default and close it at once. So until the editor
+/// has seen a key released, or any other key pressed, these presses are not
+/// input.
+pub fn may_be_opening_key(pressed: Option<&Chord>) -> bool {
+    pressed.is_some_and(|chord| !chord.has_modifier() && matches!(chord.key(), "Return" | "space"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,6 +1563,20 @@ mod tests {
             held.step(Command::Reply, Some(&chord("<Control>Return"))),
             CaptureStep::Hold(chord("<Control>Return"))
         );
+    }
+
+    /// The editor opens on Enter or Space in the command list, and a key
+    /// held a little too long repeats into it: as input, the repeat of
+    /// Enter restored the default and closed the editor at once.
+    #[test]
+    fn the_key_that_opened_the_editor_is_not_input() {
+        for opening in ["Return", "KP_Enter", "space"] {
+            assert!(may_be_opening_key(Some(&chord(opening))), "{opening}");
+        }
+        for other in ["<Control>Return", "<Shift>space", "q", "Escape"] {
+            assert!(!may_be_opening_key(Some(&chord(other))), "{other}");
+        }
+        assert!(!may_be_opening_key(None));
     }
 
     #[test]

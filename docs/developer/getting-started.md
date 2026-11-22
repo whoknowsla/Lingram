@@ -11,8 +11,8 @@ The workspace declares its minimum Rust version in `Cargo.toml`:
 `rust-version = "1.97"`. An older toolchain is refused by name. The comment
 beside it explains the arrangement: the workspace is developed and tested
 with that toolchain, while CI installs the newest stable release
-(`rustup toolchain install stable` in `.github/workflows/accessibility.yml`
-and `.github/workflows/release.yml`). Clippy's `incompatible_msrv` lint keeps
+(`rustup toolchain install stable` in `.github/workflows/accessibility.yml`,
+`.github/workflows/checks.yml` and `.github/workflows/release.yml`). Clippy's `incompatible_msrv` lint keeps
 code from using a standard-library item newer than the declared version, so
 CI's newer standard library cannot leak into the code.
 
@@ -104,7 +104,8 @@ cp -P third_party/td/build/libtdjson.so* third_party/td/tdlib-install/lib/
 ```
 
 CI and releases build one pinned TDLib commit, named by `TD_COMMIT` in
-`.github/workflows/release.yml` and `.github/workflows/accessibility.yml`.
+`.github/workflows/release.yml`, `.github/workflows/accessibility.yml` and
+`.github/workflows/checks.yml`.
 To build what a release links against, check that commit out before running
 CMake:
 

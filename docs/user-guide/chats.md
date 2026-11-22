@@ -25,7 +25,8 @@ apply:
 4. the number of new messages, or "Marked unread";
 5. the number of unread mentions of you;
 6. "New reactions";
-7. "Notifications muted";
+7. "Notifications muted", whether the chat was muted by itself or follows a
+   chat type muted in **Settings > Notifications**;
 8. for a secret chat, where its setup has got to, in place of any message
    text; otherwise your draft ("Draft:" and its beginning), or the last
    message with "From you:" or "From" and the sender in a group;
@@ -37,9 +38,11 @@ Press the `Menu` key or `Shift+F10` on a chat to open its menu, named
 "Actions for" and the chat's name. It holds only the actions that apply:
 
 - **Archive**, or **Unarchive** in the archive: move the chat to the archive
-  or back.
+  or back. Saved Messages and Telegram's service notifications cannot be
+  archived, so they have no **Archive**.
 - **Pin to top** or **Unpin from top**.
-- **Mute notifications** or **Unmute notifications**.
+- **Mute notifications** or **Unmute notifications**, except in Saved
+  Messages, whose notifications Telegram does not let you change.
 - **Mark as read** or **Mark as unread**.
 - **Call**, a submenu with **Voice call** and **Video call** for a person,
   or the group's or channel's video chat. See [Calls and video chats](calls.md).
@@ -203,6 +206,8 @@ A secret chat can make messages disappear from both devices a set time after
 they are sent.
 
 1. In the secret chat's information window, press **Self-destruct timer…**.
+   It is there only once the other device has accepted the chat, and not
+   after the chat was cancelled.
 2. Choose a time in the **Timer** drop-down: **Off**, each second from 1 to 15
    seconds, 30 seconds, 1 minute, 1 hour, 1 day or 1 week.
 3. Press **Set timer**. Messages sent from then on use the timer; messages
@@ -210,7 +215,8 @@ they are sent.
 
 Other chats have **Auto-delete messages…** instead, which deletes messages for
 everyone after **Off**, 1 day or 1 week. It is offered in chats with a person
-(not in Saved Messages), and in groups and channels to those allowed to
+(not in Saved Messages, Telegram's service notifications or the chat of a
+deleted account), and in groups and channels to those allowed to
 change the chat's information. If another app set a time that is not on the
 list, that time is shown as well, so the drop-down never claims **Off** while
 a timer is running.
@@ -316,10 +322,13 @@ The **Show** drop-down chooses which people are listed: **Members** (or
   their role, such as creator, administrator, bot or restricted, and any
   title they have. A bot that can read every message in the group is said
   as "bot that reads every message".
-- `Enter` copies the person's username.
+- `Enter` copies the person's username. A row of someone without a username
+  does nothing on `Enter`.
 - The `Menu` key or `Shift+F10` opens what you can do about them; see
-  [Moderating members](#moderating-members).
-- A final **Load more** row fetches the next part of a long list.
+  [Moderating members](#moderating-members). `Escape` closes that menu, or an
+  open **Show** drop-down, and leaves the window open.
+- A final **Load more** row fetches the next part of a long list. When the
+  list could not be loaded, a **Try again** row asks again.
 
 **Add members…** (**Add subscribers…** in a channel) opens a list of people to
 add, where `Space` ticks each person and **Done** adds them. Lingram says how
@@ -351,6 +360,10 @@ place a sentence says why, and Lingram says it when you open the chat:
 - **This topic is closed**
 - **You blocked this person. Unblock them to send messages**, or
   **You blocked this bot. Unblock it to write here**
+- **This account was deleted, so messages cannot be sent to it**
+
+A basic group you created and then left reads **Join this chat to send
+messages**, as for anyone who left it.
 
 You can still read the history, and the **Attach** and
 **Record voice message** buttons are absent too. Without a message box,
@@ -470,7 +483,8 @@ topics, a **New topic…** button.
 - `Enter` opens the topic as a conversation of its own. Its messages, drafts,
   search and replies all stay within the topic. `Escape` from the topic
   returns to the topic list.
-- The `Menu` key or `Shift+F10` opens the topic's menu.
+- The `Menu` key or `Shift+F10` opens the topic's menu, and `Escape` there
+  closes only the menu.
 - `Escape` in the topic list returns to the chat list.
 
 The topic menu holds the entries that apply: **Open topic**,
@@ -480,6 +494,13 @@ The topic menu holds the entries that apply: **Open topic**,
 General topic), and **Delete topic**. The General topic cannot be renamed or
 deleted, only hidden. You may edit, close and reopen topics you created
 yourself even without the right to manage topics.
+
+An open topic follows changes made while you are in it, here or on another
+device. When it is closed, the message box goes and Lingram says
+**This topic is closed** (unless you may still write in it); when it is
+reopened, the message box comes back and Lingram says
+**This topic was reopened**; when it is deleted, the conversation closes and
+Lingram says **This topic was deleted**.
 
 **New topic…** and **Edit topic…** open a window with a **Name** field and a
 **Colour** drop-down.
@@ -500,6 +521,12 @@ When nothing can be done, Lingram says so. Each change is confirmed when
 Telegram has made it, for example that the person is now an administrator or
 was removed.
 
+The list is what Telegram said when it was loaded. Before restricting someone
+or adding them back, Lingram reads where they stand now; if that has changed,
+for example another administrator removed them meanwhile, nothing is changed,
+and Lingram says "The list was out of date, so nothing was changed" followed
+by where they stand.
+
 ### Administrator rights
 
 **Promote to administrator…** and **Edit administrator rights…** open a
@@ -511,7 +538,8 @@ Telegram before the window opens.
 - A right you do not hold yourself cannot be given, and says
   **This account does not hold this right, so it cannot grant it**.
 - An administrator appointed by someone else cannot be changed, and the
-  window says so.
+  window says so. Its boxes show the rights they hold, including any you do
+  not hold yourself.
 - **Custom title** is shown beside their messages instead of "admin".
 - **Promote** or **Save** applies the rights, and **Dismiss** removes the
   person's administrator rights.
@@ -555,8 +583,9 @@ in the last 48 hours.
 2. The **Recent actions** window has a **Search the log** box, a
    **Filters…** button and the list of actions, newest first, each read as one
    sentence.
-3. `Up` and `Down` read the actions. A final **Load older actions** row
-   fetches earlier ones.
+3. Focus moves to the newest action once the log has loaded, or to **Close**
+   when there is nothing to show. `Up` and `Down` read the actions. A final
+   **Load older actions** row fetches earlier ones.
 4. The `Menu` key or `Shift+F10` on an action offers what can be done about
    it. Lingram first reads the person who did it from Telegram, then opens
    "Actions for" and their name, with the same choices as in the
@@ -568,8 +597,9 @@ in the last 48 hours.
    returns to the same action.
 
 **Filters…** opens **Filter recent actions**, with a **Kinds of action** list
-and an **Administrators** list. `Space` includes or excludes one; with
-nothing ticked, everything is shown. **Show everything** clears the filter and
+and an **Administrators** list. `Tab` moves from one list to the other, and
+goes on to the buttons while the administrators have not loaded. `Space`
+includes or excludes one; with nothing ticked, everything is shown. **Show everything** clears the filter and
 **Apply** uses it.
 
 ### Join requests
@@ -632,7 +662,8 @@ The questions come from Telegram, so they can differ from report to report.
 3. If Telegram asks for a comment, type it in the comment field and press
    **Send report**.
 4. **Back**, or `Alt+Left`, returns to the previous question without sending
-   anything. **Cancel** or `Escape` abandons the report.
+   anything; `Tab` from the list reaches it first. **Cancel** or `Escape`
+   abandons the report.
 
 Lingram says **Report sent. Telegram moderators will review it.** when
 Telegram accepts it.

@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use glib::prelude::ObjectExt;
 use tg_core::settings::DevicePreference;
 use tg_i18n::t;
 
@@ -46,10 +47,21 @@ fn add_join_unmuted(ctx: &Rc<Ctx>, category: &Category) {
         .subtitle(t!("settings-calls-join-unmuted-subtitle"))
         .active(ctx.prefs.read(|settings| settings.join_video_chats_unmuted))
         .build();
-    let prefs = ctx.prefs.clone();
+    let weak_ctx = Rc::downgrade(ctx);
     switch.connect_active_notify(move |switch| {
+        let Some(ctx) = weak_ctx.upgrade().filter(|ctx| !ctx.syncing.get()) else {
+            return;
+        };
         let on = switch.is_active();
-        prefs.update(|settings| settings.join_video_chats_unmuted = on);
+        ctx.prefs
+            .update(|settings| settings.join_video_chats_unmuted = on);
+    });
+    // Another account's Settings may change it (one preference for all).
+    let weak_switch = switch.downgrade();
+    super::follow_preferences(ctx, &switch, move |settings| {
+        if let Some(switch) = weak_switch.upgrade() {
+            switch.set_active(settings.join_video_chats_unmuted);
+        }
     });
     category.add_row(&switch);
 }

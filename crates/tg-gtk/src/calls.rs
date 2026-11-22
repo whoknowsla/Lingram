@@ -105,6 +105,13 @@ struct ActiveCall {
     microphone: DevicePreference,
     speaker: DevicePreference,
     camera: DevicePreference,
+    /// The user chose this call's microphone or speaker in the call window.
+    /// That choice is for this call alone, and it holds against Settings for
+    /// the rest of the call: a device that comes or goes, or a headset that
+    /// changes profile when it is opened, must not move the call back to the
+    /// Settings device while the window still names the one chosen.
+    microphone_chosen_here: bool,
+    speaker_chosen_here: bool,
     /// What the engine was last handed, as opposed to what the user asked
     /// for. A preference is a name; this is the device behind it, and the two
     /// stop agreeing the moment hardware comes or goes mid-call.
@@ -150,6 +157,8 @@ impl ActiveCall {
             microphone: settings.audio_input,
             speaker: settings.audio_output,
             camera: settings.call_camera,
+            microphone_chosen_here: false,
+            speaker_chosen_here: false,
             applied_microphone: None,
             applied_speaker: None,
             engine: None,
@@ -255,30 +264,43 @@ impl Coordinator {
         // from it until it is read again.
         native.refresh_devices();
         let inventory = native.devices();
-        let microphone_preference = audio.preference(crate::audio::Direction::Input);
-        let speaker_preference = audio.preference(crate::audio::Direction::Output);
         let mut active_ref = self.inner.active.borrow_mut();
         let Some(active) = active_ref.as_mut() else {
             return;
         };
+        // Settings decides unless the user chose in the call window.
+        if !active.microphone_chosen_here {
+            active.microphone = audio.preference(crate::audio::Direction::Input);
+        }
+        if !active.speaker_chosen_here {
+            active.speaker = audio.preference(crate::audio::Direction::Output);
+        }
         // `next_devices` decides both whether there is anything to move to
         // and whether moving is an improvement; a hardware list that changed
         // around the devices in use is not a reason to touch the call.
-        let Some((microphone, speaker)) = next_devices(
+        if let Some((microphone, speaker)) = next_devices(
             &inventory,
-            &microphone_preference,
-            &speaker_preference,
+            &active.microphone,
+            &active.speaker,
             active.applied_microphone.as_ref(),
             active.applied_speaker.as_ref(),
-        ) else {
-            return;
-        };
-        active.microphone = microphone_preference;
-        active.speaker = speaker_preference;
-        let camera = selected_device(Some(native), DeviceKind::Camera, &active.camera);
-        let microphone = microphone.or_else(|| active.applied_microphone.clone());
-        let speaker = speaker.or_else(|| active.applied_speaker.clone());
-        self.send_devices(active, microphone, speaker, camera);
+        ) {
+            let camera = selected_device(Some(native), DeviceKind::Camera, &active.camera);
+            let microphone = microphone.or_else(|| active.applied_microphone.clone());
+            let speaker = speaker.or_else(|| active.applied_speaker.clone());
+            self.send_devices(active, microphone, speaker, camera);
+        }
+        let shown = (
+            active.microphone.clone(),
+            active.speaker.clone(),
+            active.camera.clone(),
+        );
+        drop(active_ref);
+        // Whether or not the call moved, the window names what it follows
+        // and offers the devices there are now.
+        if let Some(window) = self.inner.window.borrow().as_ref() {
+            window.show_devices(&inventory, &shown.0, &shown.1, &shown.2);
+        }
     }
 
     /// Hands the engine the devices the active call should be using now,
@@ -1383,8 +1405,14 @@ impl Coordinator {
             return;
         };
         match kind {
-            DeviceKind::Microphone => active.microphone = preference,
-            DeviceKind::Speaker => active.speaker = preference,
+            DeviceKind::Microphone => {
+                active.microphone = preference;
+                active.microphone_chosen_here = true;
+            }
+            DeviceKind::Speaker => {
+                active.speaker = preference;
+                active.speaker_chosen_here = true;
+            }
             DeviceKind::Camera => active.camera = preference,
         }
         self.push_devices(active);
@@ -1613,6 +1641,9 @@ struct CallWindow {
     camera: gtk::Button,
     end: gtk::Button,
     devices: gtk::Box,
+    /// The device menus in `devices`, kept so they can follow a call that
+    /// moves to another device without them.
+    device_choices: Vec<DeviceChoice>,
 }
 
 impl CallWindow {
@@ -1743,6 +1774,7 @@ impl CallWindow {
 
         let devices = gtk::Box::new(gtk::Orientation::Vertical, 6);
         devices.set_visible(false);
+        let mut device_choices = Vec::new();
         for (kind, preference) in [
             (DeviceKind::Microphone, microphone),
             (DeviceKind::Speaker, speaker),
@@ -1761,6 +1793,7 @@ impl CallWindow {
                 }
             });
             devices.append(&choice.row);
+            device_choices.push(choice);
         }
 
         // The person's avatar over their name on a voice call; a video call
@@ -1902,6 +1935,25 @@ impl CallWindow {
             camera,
             end,
             devices,
+            device_choices,
+        }
+    }
+
+    /// Names the devices the call now follows, from the devices there are.
+    fn show_devices(
+        &self,
+        inventory: &DeviceInventory,
+        microphone: &DevicePreference,
+        speaker: &DevicePreference,
+        camera: &DevicePreference,
+    ) {
+        for choice in &self.device_choices {
+            let preference = match choice.kind() {
+                DeviceKind::Microphone => microphone,
+                DeviceKind::Speaker => speaker,
+                DeviceKind::Camera => camera,
+            };
+            choice.show(inventory, preference);
         }
     }
 
@@ -2138,12 +2190,19 @@ pub(crate) fn return_to_main_window(parent: &gtk::Window, announcer: &Announcer,
 pub(crate) struct DeviceChoice {
     pub row: gtk::Box,
     button: gtk::MenuButton,
+    menu: gio::Menu,
     action: gio::SimpleAction,
     kind: DeviceKind,
-    choices: Rc<Vec<Option<MediaDevice>>>,
+    /// What each menu item stands for, by position: `None` is the system
+    /// default. Replaced with the menu when the devices change.
+    choices: Rc<RefCell<Vec<Option<MediaDevice>>>>,
 }
 
 impl DeviceChoice {
+    pub fn kind(&self) -> DeviceKind {
+        self.kind
+    }
+
     /// Called with the new preference whenever a menu item is activated.
     /// Never fires for the item that is already current, so re-choosing the
     /// device in use does not restart the stream.
@@ -2158,18 +2217,100 @@ impl DeviceChoice {
             if action.state().and_then(|state| state.get::<i32>()) == Some(index) {
                 return;
             }
+            let Some(choice) = usize::try_from(index)
+                .ok()
+                .and_then(|index| choices.borrow().get(index).cloned())
+            else {
+                return;
+            };
             action.set_state(&index.to_variant());
-            let choice = choices.get(index as usize).and_then(Clone::clone);
-            set_device_label(&button, kind, choice.as_ref());
-            on_change(choice.map(|device| device.preference()).unwrap_or_default());
+            let preference = choice.map(|device| device.preference()).unwrap_or_default();
+            set_device_label(&button, kind, &device_label_name(&preference, None));
+            on_change(preference);
         });
+    }
+
+    /// Shows `preference` as the call's device, from the devices there are
+    /// now. The call can move without this menu: Settings changed, or a
+    /// device came or went. The button must still name the device the call
+    /// follows, and the menu offer a device plugged in since it was built.
+    pub fn show(&self, inventory: &DeviceInventory, preference: &DevicePreference) {
+        let choices = choices_for(inventory, self.kind);
+        if *self.choices.borrow() != choices {
+            fill_device_menu(&self.menu, &choices);
+            *self.choices.borrow_mut() = choices;
+        }
+        let choices = self.choices.borrow();
+        let selected = selected_choice(&choices, preference);
+        self.action.set_state(&selected.unwrap_or(-1).to_variant());
+        set_device_label(
+            &self.button,
+            self.kind,
+            &device_label_name(preference, Some(&choices[..])),
+        );
+    }
+}
+
+/// The menu's items: the system default first, then every device of `kind`.
+fn choices_for(inventory: &DeviceInventory, kind: DeviceKind) -> Vec<Option<MediaDevice>> {
+    let mut choices = vec![None];
+    choices.extend(inventory.list(kind).iter().cloned().map(Some));
+    choices
+}
+
+/// The item that is `preference`: the first for the system default, none
+/// for a device that is not connected.
+fn selected_choice(choices: &[Option<MediaDevice>], preference: &DevicePreference) -> Option<i32> {
+    if preference.follows_system() {
+        return Some(0);
+    }
+    choices
+        .iter()
+        .position(|choice| {
+            choice
+                .as_ref()
+                .is_some_and(|device| device.id() == preference.id)
+        })
+        .and_then(|index| i32::try_from(index).ok())
+}
+
+fn fill_device_menu(menu: &gio::Menu, choices: &[Option<MediaDevice>]) {
+    menu.remove_all();
+    for (index, choice) in choices.iter().enumerate() {
+        let name = device_name(choice.as_ref());
+        let item = gio::MenuItem::new(Some(&name), None);
+        item.set_action_and_target_value(Some("device.choose"), Some(&(index as i32).to_variant()));
+        menu.append_item(&item);
+    }
+}
+
+/// How the button names `preference`. A chosen device that is not connected
+/// keeps its name, followed by "not connected", as Settings shows it: it is
+/// still the choice, and the call goes back to it when it returns. `choices`
+/// is `None` when the device was just picked from the menu, so is present.
+fn device_label_name(
+    preference: &DevicePreference,
+    choices: Option<&[Option<MediaDevice>]>,
+) -> String {
+    if preference.follows_system() {
+        return t!("calls-device-system-default");
+    }
+    let name = if preference.name.trim().is_empty() {
+        t!("calls-device-unnamed")
+    } else {
+        preference.name.clone()
+    };
+    match choices {
+        Some(choices) if selected_choice(choices, preference).is_none() => {
+            t!("settings-device-not-connected", device = name.as_str())
+        }
+        _ => name,
     }
 }
 
 /// The button's visible label and its accessible name, kept identical: the
 /// name *is* the current answer, so a screen reader and the screen agree.
-fn set_device_label(button: &gtk::MenuButton, kind: DeviceKind, device: Option<&MediaDevice>) {
-    let name = device_name(device);
+fn set_device_label(button: &gtk::MenuButton, kind: DeviceKind, name: &str) {
     let label = match kind {
         DeviceKind::Microphone => t!("calls-device-microphone", name = name),
         DeviceKind::Speaker => t!("calls-device-speaker", name = name),
@@ -2193,37 +2334,16 @@ pub(crate) fn device_choice(
     kind: DeviceKind,
     preference: &DevicePreference,
 ) -> DeviceChoice {
-    let mut choices = vec![None];
-    choices.extend(inventory.list(kind).iter().cloned().map(Some));
-    let selected = choices
-        .iter()
-        .position(|choice| {
-            choice
-                .as_ref()
-                .is_some_and(|device| device.id() == preference.id)
-        })
-        .unwrap_or(0) as i32;
-
     // A stateful action with an integer target is what makes the menu a real
     // radio group: `GtkPopoverMenu` gives each item the "radio menu item"
     // role and the checked state, so the screen reader says which device is
     // in use without the label having to repeat it.
-    let action = gio::SimpleAction::new_stateful(
-        "choose",
-        Some(glib::VariantTy::INT32),
-        &selected.to_variant(),
-    );
+    let action =
+        gio::SimpleAction::new_stateful("choose", Some(glib::VariantTy::INT32), &0.to_variant());
     let actions = gio::SimpleActionGroup::new();
     actions.add_action(&action);
 
     let menu = gio::Menu::new();
-    for (index, choice) in choices.iter().enumerate() {
-        let name = device_name(choice.as_ref());
-        let item = gio::MenuItem::new(Some(&name), None);
-        item.set_action_and_target_value(Some("device.choose"), Some(&(index as i32).to_variant()));
-        menu.append_item(&item);
-    }
-
     let button = gtk::MenuButton::builder()
         .menu_model(&menu)
         .hexpand(true)
@@ -2231,8 +2351,6 @@ pub(crate) fn device_choice(
         .build();
     button.insert_action_group("device", Some(&actions));
     crate::menu::keep_focus_in_button_menu(&button);
-    let current = choices.get(selected as usize).and_then(Clone::clone);
-    set_device_label(&button, kind, current.as_ref());
     button.update_property(&[gtk::accessible::Property::Description(&match kind {
         DeviceKind::Microphone => t!("calls-device-microphone-description"),
         DeviceKind::Speaker => t!("calls-device-speaker-description"),
@@ -2241,13 +2359,16 @@ pub(crate) fn device_choice(
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.append(&button);
-    DeviceChoice {
+    let choice = DeviceChoice {
         row,
         button,
+        menu,
         action,
         kind,
-        choices: Rc::new(choices),
-    }
+        choices: Rc::new(RefCell::new(Vec::new())),
+    };
+    choice.show(inventory, preference);
+    choice
 }
 
 fn set_picture_rgba(picture: &gtk::Picture, width: u16, height: u16, rgba: Vec<u8>) {
@@ -2469,5 +2590,75 @@ mod tests {
             "idle main loop, {window:?}, {} polling timers: {polling:?} CPU",
             always_on.len()
         );
+    }
+
+    fn microphone(id: &str) -> MediaDevice {
+        MediaDevice {
+            name: format!("{id} microphone"),
+            metadata: format!(r#"{{"id":"{id}"}}"#),
+        }
+    }
+
+    fn choice_state(choice: &DeviceChoice) -> Option<i32> {
+        choice.action.state().and_then(|state| state.get::<i32>())
+    }
+
+    fn choice_label(choice: &DeviceChoice) -> String {
+        choice
+            .button
+            .label()
+            .map(|label| label.to_string())
+            .unwrap_or_default()
+    }
+
+    /// The call can move to another device without its window's menu: a
+    /// Settings change, a device that came or went. The button is the
+    /// answer to "which device", so it has to follow, and a device plugged
+    /// in mid-call has to be offered.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_device_menu_follows_the_call_and_the_devices_there_are() {
+        crate::process_globals::with_gtk(|| {
+            let built_in = microphone("built-in");
+            let headset = microphone("headset");
+            let mut inventory = DeviceInventory {
+                microphones: vec![built_in.clone()],
+                ..DeviceInventory::default()
+            };
+            let choice = device_choice(&inventory, DeviceKind::Microphone, &built_in.preference());
+            assert_eq!(choice_label(&choice), "Microphone: built-in microphone");
+            assert_eq!(choice_state(&choice), Some(1));
+            assert_eq!(choice.menu.n_items(), 2);
+
+            // Plugged in, then chosen in Settings.
+            inventory.microphones.push(headset.clone());
+            choice.show(&inventory, &headset.preference());
+            assert_eq!(choice.menu.n_items(), 3, "the new device is offered");
+            assert_eq!(choice_label(&choice), "Microphone: headset microphone");
+            assert_eq!(
+                choice.button.accessible_role(),
+                gtk::AccessibleRole::Button,
+                "still the same control"
+            );
+            assert_eq!(choice_state(&choice), Some(2));
+
+            // Unplugged: still the choice, named as Settings names it.
+            inventory.microphones.pop();
+            choice.show(&inventory, &headset.preference());
+            assert_eq!(choice.menu.n_items(), 2);
+            assert_eq!(
+                choice_label(&choice),
+                "Microphone: headset microphone, not connected"
+            );
+            assert_eq!(
+                choice_state(&choice),
+                Some(-1),
+                "no item claims to be in use"
+            );
+
+            choice.show(&inventory, &DevicePreference::default());
+            assert_eq!(choice_label(&choice), "Microphone: System default");
+            assert_eq!(choice_state(&choice), Some(0));
+        });
     }
 }

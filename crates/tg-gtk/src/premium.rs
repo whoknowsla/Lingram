@@ -87,7 +87,7 @@ pub(crate) fn present(
                 widgets::append_labelled_row(&features, &sentence, &sentence, false);
             }
         }
-        if !page.limits.is_empty() {
+        let limits = (!page.limits.is_empty()).then(|| {
             let limits = section(&body, &t!("premium-limits"));
             for limit in &page.limits {
                 if let Some(sentence) = tg_summary::premium_limit_sentence(
@@ -98,7 +98,8 @@ pub(crate) fn present(
                     widgets::append_labelled_row(&limits, &sentence, &sentence, false);
                 }
             }
-        }
+            limits
+        });
 
         let mut first_button: Option<gtk::Button> = None;
         // One press at a time, whichever button: a second Enter, or a key
@@ -148,6 +149,44 @@ pub(crate) fn present(
             if first_button.is_none() {
                 body.append(&widgets::status_label(t!("premium-not-purchasable")));
             }
+        }
+        // Each list is one tab stop: GTK's list box walks Tab row by row, and
+        // these hold some thirty sentences. Tab goes features, limits, the
+        // first subscribe button, on to Close; Shift+Tab comes back the same
+        // way, and from the features wraps round to Close as GTK's own chain
+        // would. Neighbours are held weakly (see `make_single_tab_stop`).
+        let after_lists: gtk::Widget = match &first_button {
+            Some(button) => button.clone().upcast(),
+            None => close.clone().upcast(),
+        };
+        let row_of = |list: &glib::WeakRef<gtk::ListBox>| {
+            list.upgrade()
+                .map(|list| crate::focus::list_focus_widget(&list))
+        };
+        let features_weak = features.downgrade();
+        let limits_weak = limits.as_ref().map(|limits| limits.downgrade());
+        let after_weak = after_lists.downgrade();
+        crate::focus::make_single_tab_stop(
+            &features,
+            {
+                let limits_weak = limits_weak.clone();
+                let after_weak = after_weak.clone();
+                move || match &limits_weak {
+                    Some(limits) => row_of(limits),
+                    None => after_weak.upgrade(),
+                }
+            },
+            {
+                let close = close.downgrade();
+                move || close.upgrade().map(|close| close.upcast())
+            },
+        );
+        if let Some(limits) = &limits {
+            crate::focus::make_single_tab_stop(
+                limits,
+                move || after_weak.upgrade(),
+                move || row_of(&features_weak),
+            );
         }
         announcer.announce(Class::Info, &t!("premium-loaded", state = state.as_str()));
         match first_button {

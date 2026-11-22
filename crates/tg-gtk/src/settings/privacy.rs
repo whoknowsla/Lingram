@@ -351,8 +351,8 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
                 // Which form opens depends on the answer, so no answer opens
                 // none: taken for "no password", it offered to set one over
                 // a password that may well exist.
-                let has_password = match ctx.session.password_state().await {
-                    Ok(state) => state.has_password,
+                let state = match ctx.session.password_state().await {
+                    Ok(state) => state,
                     Err(error) => {
                         tracing::warn!(%error, "password state read failed; editor not opened");
                         ctx.announcer.announce(
@@ -364,7 +364,7 @@ pub(super) fn build(ctx: &Rc<Ctx>, view: &adw::NavigationView) -> super::Categor
                 };
                 let ctx2 = Rc::clone(&ctx);
                 let password_row = password_row.downgrade();
-                dialogs::two_step(&ctx, has_password, move || {
+                dialogs::two_step(&ctx, &state, move || {
                     // Refresh the subtitle from the server, not from what we
                     // think we just did.
                     if let Some(password_row) = password_row.upgrade() {
@@ -577,27 +577,42 @@ fn edit_exceptions(ctx: &Rc<Ctx>, rule: &Weak<RuleRow>, allow: bool) {
             // so whatever changed in between — this setting's broad answer,
             // its other list, a person added elsewhere — is not undone.
             row.queue.push(async move {
+                // Everyone on the saved list leaves the other one, so the
+                // person is decided by this choice and not by whichever list
+                // is edited next (`PrivacyRules::set_exceptions`).
                 let written = async {
                     let mut rules = ctx.session.privacy_rules(setting).await?;
-                    let list = if allow {
-                        &mut rules.allowed_users
+                    let list = edit.apply_to(if allow {
+                        &rules.allowed_users
                     } else {
-                        &mut rules.restricted_users
-                    };
-                    *list = edit.apply_to(list);
+                        &rules.restricted_users
+                    });
+                    let moved = rules.set_exceptions(allow, list);
                     ctx.session.set_privacy_rules(setting, &rules).await?;
-                    Ok::<_, tg_core::TdError>(rules)
+                    Ok::<_, tg_core::TdError>((rules, moved))
                 }
                 .await;
                 match written {
-                    Ok(rules) => {
+                    Ok((rules, moved)) => {
                         if let Some(rule) = weak.upgrade() {
                             if rule.flips.is_current(at) {
                                 show(&ctx, &rule, &rules);
                             }
                         }
-                        ctx.announcer
-                            .announce(Class::Info, &t!("settings-privacy-exceptions-updated"));
+                        // The other row's count changed too; said, since
+                        // nothing else would tell the reader.
+                        let said = match (moved, allow) {
+                            (0, _) => t!("settings-privacy-exceptions-updated"),
+                            (count, true) => t!(
+                                "settings-privacy-exceptions-updated-off-never",
+                                count = count
+                            ),
+                            (count, false) => t!(
+                                "settings-privacy-exceptions-updated-off-always",
+                                count = count
+                            ),
+                        };
+                        ctx.announcer.announce(Class::Info, &said);
                     }
                     Err(error) => {
                         tracing::warn!(%error, "privacy exceptions write failed");

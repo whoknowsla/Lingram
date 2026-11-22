@@ -45,6 +45,8 @@ chat-view-comments-opening = Açılıyor: { $comments }
 chat-view-comments-closed = Kapatıldı: { $title }
 chat-view-no-comments = Henüz yorum yok
 chat-view-no-comments-start = Henüz yorum yok. Tartışmayı başlatmak için bir mesaj yazın
+chat-view-topic-deleted = Bu konu silindi
+chat-view-topic-reopened = Bu konu yeniden açıldı
 chat-view-discussion-source-deleted = Bu yorumların ait olduğu kanal gönderisi silindi
 chat-view-join-discussion = Tartışmaya katıl
 chat-view-request-discussion = Tartışmaya katılma isteği gönder
@@ -64,11 +66,16 @@ chat-view-history = Mesaj geçmişi
 chat-view-history-named = Mesaj geçmişi, { $title }
 chat-view-reactions-region = Odaktaki mesajın tepkileri
 chat-view-reactions-region-description = Yukarı ve Aşağı oklar tepkiler arasında gezinir. Shift Tab mesaja döner.
+chat-view-history-load-failed = Mesajlar yüklenemedi: { $error }. Yeniden denemek için sohbeti tekrar açın.
 chat-view-linked-message-failed = Bağlantıdaki mesaj yüklenemedi
 chat-view-linked-message-gone = Bağlantıdaki mesaj artık yok
 chat-view-send-failed = Mesaj gönderilemedi
 chat-view-send-failed-error = Mesaj gönderilemedi: { $error }
-chat-view-send-failed-partly = Mesajın { $parts } bölümünden yalnızca { $sent } tanesi gönderildi: { $error }. Geri kalanı mesaj kutusuna geri kondu.
+chat-view-send-failed-partly = Mesajın { $parts } bölümünden yalnızca { $sent } tanesi gönderildi: { $error }
+chat-view-send-failed-kept = { $refusal }. { $kept }.
+chat-view-send-unsent-box = Gönderilemeyen kısım mesaj kutusuna geri kondu
+chat-view-send-unsent-draft = Gönderilemeyen kısım o sohbetin taslağı olarak kaydedildi
+chat-view-send-unsent-clipboard = Gönderilemeyen kısım panoya kopyalandı
 chat-view-new-below = Aşağıda { $count } yeni mesaj
 chat-view-incoming = { $sender }: { $summary }
 chat-view-message-deleted = Mesaj silindi
@@ -86,10 +93,22 @@ chat-view-original-deleted = Asıl mesaj silinmiş
 
 chat-view-composer = Mesaj
 chat-view-composer-comment = Yorum
-chat-view-composer-keys-enter = Enter gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-ctrl-enter = Kontrol Enter gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
-chat-view-composer-keys-comment-ctrl-enter = Kontrol Enter yorumu gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-enter = Enter gönderir, Shift Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-ctrl-enter = Kontrol Enter gönderir, Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-comment-ctrl-enter = Kontrol Enter yorumu gönderir, Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
 chat-view-record-button = Sesli mesaj kaydet
 chat-view-record-button-stop = Kaydı durdur ve sesli mesajı gönder
 chat-view-attach-button = Ekle
@@ -122,6 +141,8 @@ chat-view-header-cancelled = İptal edildi
 chat-view-edit-refused = Bu mesaj düzenlenemez
 chat-view-edit-too-late = Bu mesaj artık düzenlenemez
 chat-view-edit-failed = Düzenlenemedi: { $error }
+chat-view-edit-saved = Düzenleme kaydedildi
+chat-view-edit-saving = Düzenleme hâlâ kaydediliyor
 chat-view-edit-target-deleted = Düzenlediğiniz mesaj silindi, düzenleme iptal edildi
 chat-view-resending = Mesaj yeniden gönderiliyor
 chat-view-resend-failed = Yeniden gönderilemedi: { $error }
@@ -180,6 +201,7 @@ chat-view-delete-cannot-undo = Bu işlem geri alınamaz.
 chat-view-delete-for-me = Benim için sil
 chat-view-delete-for-everyone = Herkes için sil
 chat-view-delete-failed = Silinemedi: { $error }
+chat-view-deleted-count = { $count } mesaj silindi
 # Yöneticinin onay kutularında, adı bilinmeyen bir gönderenin adı yerine geçer
 # ("Şu kişiyi gruptan çıkar: adı bilinmeyen gönderen").
 chat-view-this-sender = adı bilinmeyen gönderen

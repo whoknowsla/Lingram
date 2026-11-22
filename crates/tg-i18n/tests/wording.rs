@@ -132,7 +132,7 @@ fn one_part_sent_is_singular() {
             parts = 3,
             error = "FLOOD_WAIT"
         ),
-        "Only 1 of 3 parts of the message was sent: FLOOD_WAIT. The rest is back in the message box."
+        "Only 1 of 3 parts of the message was sent: FLOOD_WAIT"
     );
     assert_eq!(
         t!(
@@ -141,6 +141,19 @@ fn one_part_sent_is_singular() {
             parts = 3,
             error = "FLOOD_WAIT"
         ),
-        "Only 2 of 3 parts of the message were sent: FLOOD_WAIT. The rest is back in the message box."
+        "Only 2 of 3 parts of the message were sent: FLOOD_WAIT"
+    );
+}
+
+/// The verb agrees with how many proxies went, not with how many there were.
+#[test]
+fn one_proxy_removed_is_singular() {
+    assert_eq!(
+        t!("core-proxies-partly-removed", removed = 1, total = 3),
+        "1 of 3 proxies was removed"
+    );
+    assert_eq!(
+        t!("core-proxies-partly-removed", removed = 2, total = 3),
+        "2 of 3 proxies were removed"
     );
 }

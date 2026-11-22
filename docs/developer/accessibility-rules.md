@@ -187,7 +187,10 @@ rules are added or removed.
     looked up from `reaction_message_id` or `bot_message_id`
     (`history_focus_widget`, `bot_owner_widget`). The list's own focus child
     is cleared as soon as focus leaves it, and a bot's edit rebuilds the row,
-    so "where the cursor was" would land on a different message.
+    so "where the cursor was" would land on a different message. Every other
+    return to the history goes through `chat_view::focus_history`, never
+    `focus::focus_list`, whose fallback there is the oldest loaded row
+    (invariant 176).
 
 23. **An inactive account is not in the tree, and never speaks or takes
     focus.** Each account is a whole surface kept parented in a `gtk::Stack`;
@@ -205,7 +208,10 @@ rules are added or removed.
 25. **A control a dialog will return to stays focusable.** Making the pressed
     button insensitive before a confirmation drops its focus, and the dialog
     then has nowhere to return it. Re-entrancy is guarded with a dialog flag
-    instead (invariant 65).
+    instead (invariant 65). The same holds for a button that starts a write:
+    Save stays sensitive while the request is out, and a flag refuses a
+    second press, so a refusal leaves the keyboard where it was
+    (invariant 171).
 
 ## Keys
 
@@ -230,8 +236,10 @@ rules are added or removed.
     capture-phase Escape controller on the account surface and one on the
     conversation host, and both ask `tg_core::interaction::resolve_escape`.
     Per-widget handlers would make the result depend on where focus drifted.
-    The Settings tab is asked first and pops an open category page
-    (`Settings::go_back`); the shell's own state is consulted only for a key
+    The Contacts and Settings tabs are asked first: Settings pops an open
+    category page (`Settings::go_back`), and on its category list, like
+    Contacts with no search, it shows the Chats tab; neither reaches the
+    conversation behind it. The shell's own state is consulted only for a key
     pressed in the shell window (invariant 140). The ladder runs innermost
     first: an open dialog keeps the key, then a recording is cancelled, then
     with focus in the search a query is cleared (an empty search lets the key
@@ -297,7 +305,8 @@ rules are added or removed.
     follows the focused window, so announcements from the shell window are
     lost while the user is in another one. A toplevel that speaks must call
     `Announcer::add_root`, as split view's conversation window, the call
-    windows and the shortcut editor do, and the announcer emits from
+    windows, the shortcut editor and every modal window that reports an
+    outcome while it stays open do, and the announcer emits from
     whichever registered window the user is in (invariant 61).
 
 37. **A notification snapshot is synchronisation, not new messages.** TDLib
@@ -346,7 +355,10 @@ rules are added or removed.
     parented inside its window's tree, so a capture-phase `Escape` on the
     window sees the key first. `focus::wire_escape` and the chat editor's
     `wire_back_escape` check `focus::focus_is_inside_popover` and leave the
-    key to the popup (invariant 62).
+    key to the popup (invariant 62). So does every hand-written capture-phase
+    handler, on a window or on a list a menu is parented to: the chat
+    information window, the topic list (which also does not open a second
+    menu from inside the first) and the report window.
 
 43. **Every in-window dialog holds that window's `Escape`.** `adw::AlertDialog`
     is presented inside its parent window, so the window's capture-phase

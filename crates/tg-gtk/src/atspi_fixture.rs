@@ -472,6 +472,7 @@ fn fixture_chat(id: i64, kind: ChatKind, title: &str, last: &str, unread: i64, n
         last_read_outbox_message_id: 0,
         is_marked_as_unread: false,
         is_muted: false,
+        mute_setting: Default::default(),
         online_member_count: 0,
         message_auto_delete_time: 0,
         can_be_deleted_only_for_self: false,

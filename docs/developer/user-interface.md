@@ -45,7 +45,9 @@ check `is_mapped()` before announcing a sign-in step, a connection change or a
 filled chat list, and switching accounts withdraws whatever the announcer was
 holding for the account just left. A surface is discarded (`Shell::discard_view`)
 when its session is replaced or its account removed, with the same teardown as
-shutdown: the draft written, calls stopped, the conversation window destroyed.
+shutdown: the draft written, the open chat released, calls stopped, the
+conversation window destroyed, and the conversation view taken off the
+preferences and the shell window (`ChatView::shutdown`, invariant 183).
 
 Inside a surface, an inner `gtk::Stack` switches between the sign-in pages
 (`auth::build`) and the main interface, which is an `adw::ViewStack` of three
@@ -121,7 +123,10 @@ can reach until `Escape` closes it and returns to the chat list.
 - The conversation widget is moved between hosts only when the preference
   changes (`tg_core::interaction::relocate_conversation`), never per chat,
   because reparenting a realised subtree makes GTK assign its accessible roles
-  again. A chat that was open is shown again in its new host.
+  again. A chat that was open is shown again in its new host without being
+  opened again, so a comment thread or a forum topic keeps its scope: inline,
+  the page is attached beside the chat list; in split view, the window is
+  presented when the user is next on that account's Chats tab (invariant 180).
 - The conversation window is an `adw::Window`, transient for the main window,
   hidden rather than destroyed on close (`hide_on_close`). It is deliberately
   not an `ApplicationWindow`: one added to the application keeps it running
@@ -226,7 +231,9 @@ one stop between the tab switcher and the page.
 and on the conversation window. A popover that has focus, a dialog presented in
 the window, and a hand-built window each own `Escape` first. On the Contacts
 tab the shell asks `Contacts::escape` and otherwise shows the Chats tab. On the
-Settings tab the shell asks `Settings::go_back`. Everything else is decided by
+Settings tab the shell asks `Settings::go_back` and otherwise shows the Chats
+tab too; neither tab ever reaches the conversation ladder below, which would
+act on a conversation hidden on the Chats tab. Everything else is decided by
 `tg_core::interaction::resolve_escape`, innermost first, and the first rung
 that applies is the whole answer:
 

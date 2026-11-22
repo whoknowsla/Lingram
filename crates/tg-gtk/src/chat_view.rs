@@ -20,10 +20,10 @@ use tg_core::actions::{
     SelectionAction, SelectionContext,
 };
 use tg_core::commands::{self as bot_commands, BotCommand};
-use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
+use tg_core::composer::{Composer, ComposerHeader, DroppedHeader, EditTicket};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
-use tg_core::history::Row;
-use tg_core::interaction::{EscapeAction, EscapeContext};
+use tg_core::history::{LiveArrival, Row, RowExtent};
+use tg_core::interaction::{EscapeAction, EscapeContext, UnsentPlace};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
 };
@@ -36,9 +36,9 @@ use tg_core::settings::step_playback_speed;
 use tg_core::shortcuts::{Category, Command, Keymap};
 use tg_core::types::{
     AvailableReaction, ButtonAction, Chat, ChatActionBar, ChatId, ChatKind, ChatMemberStatus,
-    ChatProfile, Draft, FormattedText, MediaKind, MenuButton, Message, MessageContent, MessageId,
-    MessageProperties, MessageReplyInfo, MessageSender, MessageThreadInfo, MessageTopic,
-    SendingState,
+    ChatProfile, Draft, FormattedText, ForumTopicId, MediaKind, MenuButton, Message,
+    MessageContent, MessageId, MessageProperties, MessageReplyInfo, MessageSender,
+    MessageThreadInfo, MessageTopic, SendingState,
 };
 use tg_core::Session;
 use tg_i18n::t;
@@ -57,13 +57,34 @@ const READ_DEBOUNCE_MS: u64 = 200;
 /// Draft save debounce.
 const DRAFT_DEBOUNCE_MS: u64 = 1000;
 
-fn composer_key_description(send_by_enter: bool, discussion: bool) -> String {
+/// The message box's key help. `attach` is whether the Attach button is
+/// shown: without it Shift Tab goes from Emoji to the messages, and the help
+/// must not promise a stop that is not there.
+fn composer_key_description(send_by_enter: bool, discussion: bool, attach: bool) -> String {
+    let attach = if attach { "yes" } else { "no" };
     match (send_by_enter, discussion) {
-        (true, false) => t!("chat-view-composer-keys-enter"),
-        (false, false) => t!("chat-view-composer-keys-ctrl-enter"),
-        (true, true) => t!("chat-view-composer-keys-comment-enter"),
-        (false, true) => t!("chat-view-composer-keys-comment-ctrl-enter"),
+        (true, false) => t!("chat-view-composer-keys-enter", attach = attach),
+        (false, false) => t!("chat-view-composer-keys-ctrl-enter", attach = attach),
+        (true, true) => t!("chat-view-composer-keys-comment-enter", attach = attach),
+        (false, true) => t!(
+            "chat-view-composer-keys-comment-ctrl-enter",
+            attach = attach
+        ),
     }
+}
+
+/// Rewrites the message box's key help for the current send key, scope and
+/// Attach button.
+fn describe_composer(inner: &Inner) {
+    inner
+        .composer_view
+        .update_property(&[gtk::accessible::Property::Description(
+            &composer_key_description(
+                inner.send_by_enter.get(),
+                inner.discussion.borrow().is_some(),
+                inner.attach_button.is_visible(),
+            ),
+        )]);
 }
 
 type CallHandler = Rc<dyn Fn(tg_core::types::UserId, bool)>;
@@ -180,6 +201,14 @@ struct Inner {
     /// current (`watch_download`).
     watched_downloads: RefCell<HashSet<tg_core::types::FileId>>,
     events_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// An open forum topic's own updates (`follow_open_topic`).
+    topic_task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// What this view hangs on things that outlive it — the preferences and
+    /// the shell window — taken off again by `shutdown_view`, so a discarded
+    /// surface leaves nothing behind on them.
+    prefs_listener: Cell<Option<crate::prefs::ListenerId>>,
+    window_active_handler: RefCell<Option<glib::SignalHandlerId>>,
+    window_key_watch: RefCell<Option<gtk::EventControllerKey>>,
     header_status_timer: RefCell<Option<glib::SourceId>>,
     read_timer: RefCell<Option<glib::SourceId>>,
     draft_timer: RefCell<Option<glib::SourceId>>,
@@ -239,6 +268,22 @@ struct Inner {
     rights: Cell<SendRights>,
     /// What the attach menu may offer here; recomputed with `rights`.
     attach_rights: Cell<AttachRights>,
+    /// Whether a key has been pressed in this view's windows since the
+    /// conversation on screen was opened: once one has, the first page of
+    /// its history no longer moves focus (`first_page_takes_focus`).
+    keyed_since_open: Cell<bool>,
+    /// The message the reader was last on in the history, 0 for none: where
+    /// focus goes back to when it re-enters the history from outside
+    /// (`history_return_row`).
+    history_cursor: Cell<MessageId>,
+    /// The scope generation a **Join discussion** request is out for: one
+    /// at a time, guarded here rather than by making the focused button
+    /// insensitive, which would drop its focus.
+    join_in_flight: Cell<Option<u64>>,
+    /// The edit whose `editMessageText` is out. A second Enter for the same
+    /// edit is refused: it would ask for the same text again, and TDLib's
+    /// `MESSAGE_NOT_MODIFIED` would be heard as the edit failing.
+    edit_in_flight: Cell<Option<EditTicket>>,
 }
 
 /// Everything a message row needs to know about its chat.
@@ -638,7 +683,7 @@ pub fn build(
     // key map goes in Description — which is what Orca reads today anyway.
     composer_view.update_property(&[
         gtk::accessible::Property::Label(&t!("chat-view-composer")),
-        gtk::accessible::Property::Description(&composer_key_description(true, false)),
+        gtk::accessible::Property::Description(&composer_key_description(true, false, true)),
         gtk::accessible::Property::MultiLine(true),
     ]);
     let composer_frame = gtk::Frame::builder()
@@ -840,6 +885,10 @@ pub fn build(
         rendered_rows: RefCell::new(RowRenderCache::default()),
         watched_downloads: RefCell::new(HashSet::new()),
         events_task: RefCell::new(None),
+        topic_task: RefCell::new(None),
+        prefs_listener: Cell::new(None),
+        window_active_handler: RefCell::new(None),
+        window_key_watch: RefCell::new(None),
         header_status_timer: RefCell::new(None),
         read_timer: RefCell::new(None),
         draft_timer: RefCell::new(None),
@@ -864,6 +913,10 @@ pub fn build(
         rights: Cell::new(SendRights::default()),
         call_in_progress: Cell::new(false),
         attach_rights: Cell::new(AttachRights::default()),
+        keyed_since_open: Cell::new(false),
+        history_cursor: Cell::new(0),
+        join_in_flight: Cell::new(None),
+        edit_in_flight: Cell::new(None),
     });
 
     {
@@ -899,32 +952,38 @@ pub fn build(
     }
 
     {
-        let inner = Rc::clone(&inner);
-        prefs.connect_changed(move |settings| {
+        // Held weakly: the preferences outlive every surface, and a listener
+        // holding the view would keep a discarded one, its widgets and its
+        // closed session alive for the rest of the process. Disconnected by
+        // `shutdown_view` as well, so a discarded view leaves no dead
+        // listener behind.
+        let weak = Rc::downgrade(&inner);
+        let listener = prefs.connect_changed_until(move |settings| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
             inner.send_by_enter.set(settings.send_by_enter);
             inner.mark_read_on_scroll.set(settings.mark_read_on_scroll);
             inner.default_speed.set(settings.voice_playback_speed);
             // The composer's description doubles as its instructions, so it
             // has to follow the preference too.
-            inner
-                .composer_view
-                .update_property(&[gtk::accessible::Property::Description(
-                    &composer_key_description(
-                        settings.send_by_enter,
-                        inner.discussion.borrow().is_some(),
-                    ),
-                )]);
+            describe_composer(&inner);
             describe_shortcuts(&inner);
         });
+        inner.prefs_listener.set(Some(listener));
     }
 
+    // Every handler below is attached to a widget the view owns, so each
+    // holds the view weakly: a strong one is a cycle — the widget keeps the
+    // handler, the handler the view, the view the widget — and a discarded
+    // surface was never freed (invariant 183).
     wire_scrolling(&inner);
     wire_discussion_join(&inner);
     wire_unblock(&inner);
     wire_conversation_header(&inner);
     for (button, video) in [(&voice_call_button, false), (&video_call_button, true)] {
         button.connect_clicked(clone!(
-            #[strong]
+            #[weak]
             inner,
             move |_| {
                 let Some(chat) = inner.session.store.chat(inner.chat_id.get()) else {
@@ -940,7 +999,7 @@ pub fn build(
         ));
     }
     video_chat_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let entry = inner.video_chat_entry.borrow().clone();
@@ -954,6 +1013,7 @@ pub fn build(
     focus::ignore_horizontal_arrows(&reaction_list);
     wire_context_menu(&inner);
     wire_focus_rescan(&inner);
+    wire_key_watch(&inner, &root);
     wire_recording(&inner, &record_button, &root);
     wire_attach(&inner, &root);
     wire_emoji_navigation(&inner, &root);
@@ -1071,18 +1131,17 @@ impl ChatView {
             .flatten()
     }
 
-    /// The history row that last owned focus, used when Shift+Tab returns
-    /// from the reaction list. Falling back to the list is only for an empty
-    /// history, where no concrete row exists.
+    /// The history row focus returns to from outside the history: the
+    /// message the reaction list belongs to when Shift+Tab leaves it, and
+    /// otherwise the reader's own row (`history_return_row`). Falling back
+    /// to the list is only for an empty history, where no concrete row
+    /// exists.
     pub fn history_focus_widget(&self) -> gtk::Widget {
         let reaction_message_id = self.inner.reaction_message_id.get();
         if let Some(row) = row_for_message(&self.inner, reaction_message_id) {
             return row;
         }
-        self.inner
-            .list
-            .focus_child()
-            .unwrap_or_else(|| focus::list_focus_widget(&self.inner.list))
+        history_return_row(&self.inner).unwrap_or_else(|| self.inner.list.clone().upcast())
     }
 
     /// The reaction list itself, for installing the one-tab-stop policy.
@@ -1245,6 +1304,18 @@ impl ChatView {
     pub fn flush(&self) {
         flush_draft(&self.inner);
     }
+
+    /// Ends the view for good: the surface it belongs to is being discarded,
+    /// or the application is stopping (`shutdown_view`).
+    pub fn shutdown(&self) {
+        shutdown_view(&self.inner);
+    }
+
+    /// The view's state, held weakly, for a test that has to see it freed.
+    #[cfg(test)]
+    pub(crate) fn downgrade_state(&self) -> std::rc::Weak<impl Sized> {
+        Rc::downgrade(&self.inner)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,18 +1335,7 @@ fn close_view(inner: &Rc<Inner>) {
     inner.player.stop();
     cancel_recording(inner);
     inner.session.close_chat(chat_id);
-    if let Some(task) = inner.events_task.borrow_mut().take() {
-        task.abort();
-    }
-    if let Some(timer) = inner.read_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    if let Some(timer) = inner.header_status_timer.borrow_mut().take() {
-        timer.remove();
-    }
-    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
-        timer.remove();
-    }
+    stop_conversation_work(inner);
     close_command_completion(inner);
     // Messages held for the end of their window are this conversation's;
     // said after it closes they would have nothing to belong to.
@@ -1293,6 +1353,7 @@ fn close_view(inner: &Rc<Inner>) {
     inner.replies_stack.borrow_mut().clear();
     inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
+    inner.history_cursor.set(0);
     inner.empty_discussion_label.set_visible(false);
     inner.discussion_source_label.set_visible(false);
     while let Some(child) = inner.list.first_child() {
@@ -1332,6 +1393,75 @@ fn close_view(inner: &Rc<Inner>) {
     inner
         .announcer
         .announce(Class::Chatter, &t!("chat-view-closed"));
+}
+
+/// The open conversation's subscriptions and timers. Dropping a task's
+/// handle does not stop it, nor does dropping a `glib::SourceId` remove its
+/// source, so each is stopped here.
+fn stop_conversation_work(inner: &Inner) {
+    if let Some(task) = inner.events_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(task) = inner.topic_task.borrow_mut().take() {
+        task.abort();
+    }
+    if let Some(timer) = inner.read_timer.borrow_mut().take() {
+        timer.remove();
+    }
+    if let Some(timer) = inner.header_status_timer.borrow_mut().take() {
+        timer.remove();
+    }
+    if let Some(timer) = inner.draft_timer.borrow_mut().take() {
+        timer.remove();
+    }
+}
+
+/// Ends the view for good, for a surface that is being discarded (an
+/// account signed out or removed) or an application that is stopping. The
+/// draft is written and the chat released at TDLib as `close_view` does,
+/// but nothing is said and focus is left alone: the user is not closing a
+/// conversation, the whole surface is going. Then everything that outlives
+/// the view lets go of it — the preferences, the shell window, the shell's
+/// own callbacks — so the view, its widgets, its player and its closed
+/// session are freed once the shell drops it (invariant 183). Safe to call
+/// more than once.
+fn shutdown_view(inner: &Rc<Inner>) {
+    if let Some(listener) = inner.prefs_listener.take() {
+        inner.prefs.disconnect(listener);
+    }
+    if let Some(handler) = inner.window_active_handler.take() {
+        inner.window.disconnect(handler);
+    }
+    if let Some(keys) = inner.window_key_watch.take() {
+        inner.window.remove_controller(&keys);
+    }
+    inner.on_close.take();
+    inner.on_call.take();
+    inner.on_video_chat.take();
+
+    let chat_id = inner.chat_id.get();
+    if chat_id != 0 {
+        flush_draft(inner);
+        inner.session.close_chat(chat_id);
+    }
+    inner.player.stop();
+    cancel_recording(inner);
+    stop_conversation_work(inner);
+    close_command_completion(inner);
+    // Work still out — a history page, a send, a lookup — checks the chat
+    // and the scope when it lands, and finds neither.
+    inner.chat_id.set(0);
+    inner.scope_generation.set(inner.scope_generation.get() + 1);
+}
+
+impl Drop for Inner {
+    /// The completion list was parented with `set_parent`, which nothing
+    /// undoes by itself: left attached, the message box frame is finalized
+    /// with a child still on it. The view holds the box, so the frame is
+    /// still alive here.
+    fn drop(&mut self) {
+        self.command_popup.unparent();
+    }
 }
 
 /// Chat name for the header, with the same empty-title fallbacks the chat
@@ -1563,13 +1693,10 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
     }
 }
 
-/// The history row focus belongs on: the one that last had it, or the list's
-/// own choice in an empty history.
+/// The history row focus belongs on (`history_return_row`), or the list
+/// itself in an empty history.
 fn history_focus(inner: &Inner) -> gtk::Widget {
-    inner
-        .list
-        .focus_child()
-        .unwrap_or_else(|| focus::list_focus_widget(&inner.list))
+    history_return_row(inner).unwrap_or_else(|| inner.list.clone().upcast())
 }
 
 /// One of the action bar's buttons. Each reports its own outcome; the bar
@@ -1966,7 +2093,7 @@ fn schedule_header_status_refresh(
 
 fn wire_conversation_header(inner: &Rc<Inner>) {
     inner.profile_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let chat_id = inner.chat_id.get();
@@ -1990,7 +2117,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
     ));
 
     inner.title_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| {
             let chat_id = inner.chat_id.get();
@@ -2018,7 +2145,7 @@ fn wire_conversation_header(inner: &Rc<Inner>) {
     ));
 
     inner.search_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| present_message_search(&inner)
     ));
@@ -2081,9 +2208,7 @@ fn open_chat_with_message(inner: &Rc<Inner>, chat_id: ChatId, message_id: Option
             None if inner.rights.get().text => {
                 inner.composer_view.grab_focus();
             }
-            None => {
-                focus::focus_list(&inner.list);
-            }
+            None => focus_history(inner),
         }
         return;
     }
@@ -2114,21 +2239,17 @@ fn open_scope(
     if let Some(task) = inner.events_task.borrow_mut().take() {
         task.abort();
     }
+    if let Some(task) = inner.topic_task.borrow_mut().take() {
+        task.abort();
+    }
 
     inner.chat_id.set(chat_id);
     *inner.discussion.borrow_mut() = discussion;
     *inner.forum_topic.borrow_mut() = forum_topic;
-    inner.composer_view.update_property(&[
-        gtk::accessible::Property::Label(&if inner.discussion.borrow().is_some() {
-            t!("chat-view-composer-comment")
-        } else {
-            t!("chat-view-composer")
-        }),
-        gtk::accessible::Property::Description(&composer_key_description(
-            inner.send_by_enter.get(),
-            inner.discussion.borrow().is_some(),
-        )),
-    ]);
+    inner
+        .composer_view
+        .update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
+    describe_composer(inner);
     let generation = inner.scope_generation.get() + 1;
     inner.scope_generation.set(generation);
     *inner.loader.borrow_mut() = HistoryLoader::new();
@@ -2140,6 +2261,10 @@ fn open_scope(
     inner.replies_stack.borrow_mut().clear();
     inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
+    // The key that opened this conversation, if one did, has been seen
+    // already; only keys from here on are the user moving on.
+    inner.keyed_since_open.set(false);
+    inner.history_cursor.set(0);
     inner.empty_discussion_label.set_visible(false);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         inner.discussion_source_label.set_label(&t!(
@@ -2153,6 +2278,31 @@ fn open_scope(
     }
     while let Some(child) = inner.list.first_child() {
         inner.list.remove(&child);
+    }
+
+    // Subscribed before anything is read from the store, and before
+    // `openChat`, which prompts TDLib to send the chat's state (online count,
+    // action bar, read marks): a change published between the snapshot below
+    // and a later subscription would be lost until something else changed.
+    // The events wait in the subscription until the first page is in.
+    let filter = if let Some(discussion) = inner.discussion.borrow().as_ref() {
+        // A discussion needs the linked group's history plus interaction-info
+        // updates on the source channel post (the authoritative count).
+        EventFilter::Chats(chat_id, discussion.source_chat_id)
+    } else {
+        EventFilter::Chat(chat_id)
+    };
+    let mut events = inner.session.subscribe(filter);
+    let open_topic_id = inner
+        .forum_topic
+        .borrow()
+        .as_ref()
+        .and_then(|scope| match scope.topic {
+            MessageTopic::Forum(topic_id) => Some(topic_id),
+            _ => None,
+        });
+    if let Some(topic_id) = open_topic_id {
+        follow_open_topic(inner, chat_id, topic_id, generation);
     }
 
     let Some(chat) = inner.session.store.chat(chat_id) else {
@@ -2185,19 +2335,15 @@ fn open_scope(
     };
     apply_draft_to_ui(inner, draft.as_ref(), false);
 
-    // Event subscription BEFORE the initial load (subscribe-then-snapshot).
-    let filter = if let Some(discussion) = inner.discussion.borrow().as_ref() {
-        // A discussion needs the linked group's history plus interaction-info
-        // updates on the source channel post (the authoritative count).
-        EventFilter::Chats(chat_id, discussion.source_chat_id)
-    } else {
-        EventFilter::Chat(chat_id)
-    };
-    let mut events = inner.session.subscribe(filter);
-    let task = glib::spawn_future_local(clone!(
-        #[strong]
-        inner,
-        async move {
+    // Held weakly between events: the task waits on its subscription for as
+    // long as the chat is open, and holding the view while it waits would
+    // keep a discarded one alive until something happened in that chat.
+    let weak = Rc::downgrade(inner);
+    let task = glib::spawn_future_local(async move {
+        {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
             if inner.scope_generation.get() != generation {
                 return;
             }
@@ -2205,12 +2351,101 @@ fn open_scope(
                 Some(message_id) => initial_load_at_message(&inner, &chat, message_id).await,
                 None => initial_load(&inner, &chat).await,
             }
-            while let Some(event) = events.recv().await {
-                handle_event(&inner, event).await;
+        }
+        while let Some(event) = events.recv().await {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            handle_event(&inner, event).await;
+        }
+    });
+    *inner.events_task.borrow_mut() = Some(task);
+}
+
+/// Keeps an open forum topic's own state current. Closing, reopening and
+/// deleting it arrive as `TopicUpdated`, which the conversation's chat
+/// subscription does not carry and the store does not mirror (invariant
+/// 73), so without this the message box stayed as the topic list had found
+/// it for as long as the topic was open. Subscribed first and then read once,
+/// because the list's copy may predate the subscription.
+fn follow_open_topic(inner: &Rc<Inner>, chat_id: ChatId, topic_id: ForumTopicId, generation: u64) {
+    let mut events = inner.session.subscribe(EventFilter::Topics(chat_id));
+    let weak = Rc::downgrade(inner);
+    let task = glib::spawn_future_local(async move {
+        if let Some(inner) = weak.upgrade() {
+            refresh_open_topic(&inner, chat_id, topic_id, generation).await;
+        }
+        while let Some(event) = events.recv().await {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if inner.scope_generation.get() != generation {
+                return;
+            }
+            if let SemanticEvent::TopicUpdated { topic_id: id, .. } = event {
+                if id == topic_id {
+                    refresh_open_topic(&inner, chat_id, topic_id, generation).await;
+                }
             }
         }
-    ));
-    *inner.events_task.borrow_mut() = Some(task);
+    });
+    *inner.topic_task.borrow_mut() = Some(task);
+}
+
+/// Re-reads the open topic and applies what changed: its name and closed
+/// state in the header, whether the message box is offered, and its newest
+/// message. A deleted topic closes the conversation and says so.
+async fn refresh_open_topic(
+    inner: &Rc<Inner>,
+    chat_id: ChatId,
+    topic_id: ForumTopicId,
+    generation: u64,
+) {
+    let result = inner.session.forum_topic(chat_id, topic_id).await;
+    if inner.scope_generation.get() != generation {
+        return;
+    }
+    let topic = match result {
+        Ok(topic) => topic,
+        Err(error) if crate::topics::topic_is_gone(&error) => {
+            close_view(inner);
+            inner
+                .announcer
+                .announce(Class::Urgent, &t!("chat-view-topic-deleted"));
+            return;
+        }
+        // A timeout or a lost connection says nothing about the topic.
+        Err(_) => return,
+    };
+    let reopened = {
+        let mut scope = inner.forum_topic.borrow_mut();
+        let Some(scope) = scope.as_mut() else {
+            return;
+        };
+        let was_closed = scope.is_closed;
+        scope.is_closed = topic.info.is_closed;
+        scope.name = tg_summary::topic_row_label(&topic);
+        if let Some(newest) = topic.last_message.as_ref().map(|message| message.id) {
+            if scope
+                .last_message_id
+                .get()
+                .is_none_or(|known| newest > known)
+            {
+                scope.last_message_id.set(Some(newest));
+            }
+        }
+        was_closed && !scope.is_closed
+    };
+    if let Some(chat) = inner.session.store.chat(chat_id) {
+        sync_conversation_header(inner, &chat);
+        // Says the reason itself when the box goes.
+        apply_send_rights(inner, scope_send_rights(inner, &chat));
+    }
+    if reopened {
+        inner
+            .announcer
+            .announce(Class::Info, &t!("chat-view-topic-reopened"));
+    }
 }
 
 /// A channel post carries `reply_info` whenever the channel has a linked
@@ -2349,6 +2584,7 @@ fn return_from_discussion(inner: &Rc<Inner>) {
 }
 
 async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: MessageId) {
+    let generation = inner.scope_generation.get();
     let request = HistoryRequest {
         from_message_id: message_id,
         offset: -(PAGE_SIZE / 2),
@@ -2366,21 +2602,18 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             return;
         }
     };
-    if inner.chat_id.get() != chat.id {
+    if inner.chat_id.get() != chat.id || inner.scope_generation.get() != generation {
         return;
     }
-    inner
-        .loader
-        .borrow_mut()
-        .window
-        .reset_initial(messages, 0, false, false);
-    reconcile(inner, ScrollAnchor::Free);
+    install_slice(inner, messages);
 
     let index = inner.loader.borrow().window.index_of(message_id);
     match index {
         Some(index) => {
             if let Some(row) = inner.list.row_at_index(index as i32) {
-                row.grab_focus();
+                if first_page_takes_focus(inner) {
+                    row.grab_focus();
+                }
                 scroll_to_row(inner, index);
             }
         }
@@ -2389,6 +2622,28 @@ async fn initial_load_at_message(inner: &Rc<Inner>, chat: &Chat, message_id: Mes
             .announce(Class::Info, &t!("chat-view-linked-message-gone")),
     }
     schedule_read_scan(inner);
+}
+
+/// Replaces the window with a slice fetched around one message and draws it.
+///
+/// Whether the slice reaches the present is settled here, against the
+/// scope's newest message as it stands now (`slice_reaches_present`), not
+/// left for a scroll: a slice short enough to fit the pane never scrolls,
+/// and an edge never settled keeps live messages out of the list for good.
+/// A scope that names no newest message is asked for a newer page instead,
+/// which the loader settles.
+fn install_slice(inner: &Rc<Inner>, messages: Vec<Message>) {
+    let newest = scope_last_message_id(inner);
+    let at_present = tg_core::loader::slice_reaches_present(&messages, newest);
+    {
+        let mut loader = inner.loader.borrow_mut();
+        *loader = HistoryLoader::new();
+        loader.window.reset_initial(messages, 0, false, at_present);
+    }
+    reconcile(inner, ScrollAnchor::Free);
+    if !at_present && newest.is_none() {
+        load_newer(inner);
+    }
 }
 
 /// The application-wide services a media window is built against.
@@ -2453,6 +2708,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
         .loader
         .borrow_mut()
         .begin_initial(last_read, last_message);
+    let mut failure = None;
     while let Some(req) = request.take() {
         let result = inner
             .session
@@ -2468,6 +2724,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             Err(e) => {
                 tracing::warn!(error = %e, "initial history load failed");
                 inner.loader.borrow_mut().abort(&req);
+                failure = Some(e);
                 break;
             }
         }
@@ -2480,28 +2737,38 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
     }
 
     // Focus: first unread message if any, else the newest row; screen
-    // reader announces the focused row (jump-focus rule).
-    let focus_index = {
-        let loader = inner.loader.borrow();
-        loader
-            .window
-            .first_unread_index()
-            .or_else(|| (!loader.window.rows().is_empty()).then(|| loader.window.rows().len() - 1))
-    };
+    // reader announces the focused row (jump-focus rule). Not when the user
+    // has moved on while the page was out: the page is shown, and focus
+    // stays where they put it.
+    let focus_index = inner.loader.borrow().window.initial_focus_index();
+    let take_focus = first_page_takes_focus(inner);
     if let Some(index) = focus_index {
         if let Some(row) = inner.list.row_at_index(index as i32) {
-            row.grab_focus();
+            if take_focus {
+                row.grab_focus();
+            }
             scroll_to_row(inner, index);
         }
-    } else if inner.rights.get().text {
-        inner.composer_view.grab_focus();
-    } else if inner.discussion_join_button.is_visible() {
-        inner.discussion_join_button.grab_focus();
-    } else if inner.unblock_button.is_visible() {
-        inner.unblock_button.grab_focus();
-    } else {
-        // An empty read-only channel has nowhere else to put focus.
-        focus::focus_list(&inner.list);
+    } else if take_focus {
+        if inner.rights.get().text {
+            inner.composer_view.grab_focus();
+        } else if inner.discussion_join_button.is_visible() {
+            inner.discussion_join_button.grab_focus();
+        } else if inner.unblock_button.is_visible() {
+            inner.unblock_button.grab_focus();
+        } else {
+            // An empty read-only channel has nowhere else to put focus.
+            focus::focus_list(&inner.list);
+        }
+    }
+    // After focus has settled, so the newly focused widget does not cut it
+    // off: without it a refused load reads as a chat with no messages.
+    // Reopening the chat asks again.
+    if let Some(error) = failure {
+        inner.announcer.announce(
+            Class::Urgent,
+            &t!("chat-view-history-load-failed", error = error.to_string()),
+        );
     }
     schedule_read_scan(inner);
 }
@@ -2651,6 +2918,7 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
     }
     let is_own = message.is_outgoing;
     let newest_loaded = inner.loader.borrow().window.newest_loaded();
+    let arrival = tg_core::history::live_arrival(&message, newest_loaded, is_at_bottom(inner));
 
     // Incoming cue for the chat on screen, skipped for muted chats and while
     // the window is in the background.
@@ -2665,20 +2933,21 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         }
     }
 
-    if !newest_loaded {
-        if is_own {
-            // Own pending message while scrolled up → jump to present.
+    let follow = match arrival {
+        LiveArrival::JumpToPresent => {
             jump_to_present(inner, id);
-        } else {
+            return;
+        }
+        LiveArrival::CountBelow => {
             let n = inner.unseen_below.get() + 1;
             inner.unseen_below.set(n);
             let text = t!("chat-view-new-below", count = n);
             inner.announcer.announce(Class::NewBelow, &text);
+            return;
         }
-        return;
-    }
+        LiveArrival::Insert { follow } => follow,
+    };
 
-    let at_bottom = is_at_bottom(inner);
     let sender = inner.session.store.sender_name(&message);
     let summary = tg_summary::content_summary(&message.content);
     let pushed = inner.loader.borrow_mut().window.push_live(message);
@@ -2692,8 +2961,18 @@ fn on_new_message(inner: &Rc<Inner>, id: MessageId) {
         if let Some(chat) = inner.session.store.chat(chat_id) {
             sync_conversation_header(inner, &chat);
         }
-        reconcile(inner, ScrollAnchor::Free);
-        if is_own || at_bottom {
+        // At the window cap the new row costs the oldest one, above the
+        // reader: holding the row that was newest keeps what is on screen
+        // where it was. Following the message scrolls to the bottom anyway.
+        reconcile(
+            inner,
+            if follow {
+                ScrollAnchor::Free
+            } else {
+                ScrollAnchor::NewestShown
+            },
+        );
+        if follow {
             scroll_to_bottom(inner);
         }
         if !is_own {
@@ -3329,8 +3608,56 @@ fn build_row(inner: &Rc<Inner>, row: &Row, state: &RowRenderState) -> gtk::ListB
         gtk::ListBoxRow::new()
     };
     widget_row.set_widget_name(&row_key(row));
+    if let Some(id) = row.message_id() {
+        let weak = Rc::downgrade(inner);
+        watch_row_focus(&widget_row, move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.history_cursor.set(id);
+            }
+        });
+    }
     populate_row(inner, &widget_row, row, state);
     widget_row
+}
+
+/// Calls `on_focus` whenever `row` takes keyboard focus, however it got
+/// there: arrows, a jump, a click.
+fn watch_row_focus(row: &gtk::ListBoxRow, on_focus: impl Fn(&gtk::ListBoxRow) + 'static) {
+    row.connect_has_focus_notify(move |row| {
+        if row.has_focus() {
+            on_focus(row);
+        }
+    });
+}
+
+/// The history row focus goes to when it comes back into the history from
+/// somewhere else: the row it is on now, if it is still there; otherwise the
+/// message the reader was last on, or where opening the chat put focus
+/// (`HistoryWindow::return_index`). `None` only for an empty history.
+///
+/// Never the list's own choice: GTK clears its focus child as soon as focus
+/// leaves it, and with no selection that choice is the first of up to two
+/// hundred rows.
+fn history_return_row(inner: &Inner) -> Option<gtk::Widget> {
+    if let Some(row) = inner.list.focus_child() {
+        return Some(row);
+    }
+    let remembered = Some(inner.history_cursor.get()).filter(|id| *id != 0);
+    let index = inner.loader.borrow().window.return_index(remembered)?;
+    inner.list.row_at_index(index as i32).map(Cast::upcast)
+}
+
+/// Puts focus back into the history, on [`history_return_row`]; on the list
+/// itself only when it has no row at all.
+fn focus_history(inner: &Inner) {
+    match history_return_row(inner) {
+        Some(row) => {
+            row.grab_focus();
+        }
+        None => {
+            focus::focus_list(&inner.list);
+        }
+    }
 }
 
 /// Rebuilds every row from scratch, preserving the focused row. Used when a
@@ -3381,7 +3708,7 @@ fn populate_row(
                 let click = gtk::GestureClick::new();
                 click.set_propagation_phase(gtk::PropagationPhase::Capture);
                 click.connect_pressed(clone!(
-                    #[strong]
+                    #[weak]
                     inner,
                     move |gesture, _, _, _| {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -3745,6 +4072,9 @@ fn message_facts(
             facts.reply_preview = reply.quote_text.clone();
         }
     }
+    if let Some(origin) = &msg.forward_origin {
+        facts.forward_source = inner.session.store.forward_source_name(origin);
+    }
     facts.is_read_by_recipient = msg.is_outgoing && msg.id <= chat.last_read_outbox_message_id;
     facts
 }
@@ -3906,7 +4236,12 @@ fn send_again(inner: &Rc<Inner>, message_id: MessageId) {
 /// row's value.
 fn present_message_details(inner: &Rc<Inner>, message: &Message) {
     let sender = inner.session.store.sender_name(message);
-    let lines = tg_summary::message_details(message, Some(sender.as_str()));
+    let forward_source = message
+        .forward_origin
+        .as_ref()
+        .map(|origin| inner.session.store.forward_source_name(origin));
+    let lines =
+        tg_summary::message_details(message, Some(sender.as_str()), forward_source.as_deref());
     let parent = view_window(inner);
     let window = gtk::Window::builder()
         .transient_for(&parent)
@@ -4095,7 +4430,7 @@ fn mini_app_host(inner: &Rc<Inner>) -> crate::web_app::MiniAppHost {
                 if let Some(row) = inner.bot_list.selected_row() {
                     row.grab_focus();
                 } else {
-                    focus::focus_list(&inner.list);
+                    focus_history(&inner);
                 }
             }
         }),
@@ -4217,7 +4552,7 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                         } else if let Some(row) = row_for_message(&restore_inner, message_id) {
                             row.grab_focus();
                         } else {
-                            focus::focus_list(&restore_inner.list);
+                            focus_history(&restore_inner);
                         }
                     }),
                 );
@@ -4328,7 +4663,7 @@ fn open_named_invoice(inner: &Rc<Inner>, name: String) {
         }),
         Rc::new(move || {
             if let Some(inner) = focus_back.upgrade() {
-                focus::focus_list(&inner.list);
+                focus_history(&inner);
             }
         }),
         None,
@@ -4877,14 +5212,21 @@ fn refresh_visible_bot_items(inner: &Rc<Inner>, id: MessageId) {
     let items = bot_items_of(&message);
     if items.is_empty() {
         // The bot took its menu away. Focus cannot stay on a row that is
-        // gone, so it goes back to the message the menu belonged to.
+        // gone, so it goes back to the message the menu belonged to, found
+        // by id before the list forgets it.
         let had_focus = focus_is_in_bot_list(inner);
+        let owner = row_for_message(inner, id);
         clear_bot_list(inner);
         if had_focus {
             inner
                 .announcer
                 .announce(Class::Navigation, &t!("chat-view-bot-menu-closed"));
-            focus::focus_list(&inner.list);
+            match owner {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => focus_history(inner),
+            }
         }
         return;
     }
@@ -4942,7 +5284,7 @@ fn focus_is_in_bot_list(inner: &Rc<Inner>) -> bool {
 fn wire_bot_items(inner: &Rc<Inner>) {
     focus::ignore_horizontal_arrows(&inner.bot_list);
     inner.bot_list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, row| activate_bot_item(&inner, row.index().max(0) as usize)
     ));
@@ -5250,7 +5592,7 @@ fn load_bot_commands(inner: &Rc<Inner>) {
 fn wire_command_completion(inner: &Rc<Inner>) {
     focus::ignore_horizontal_arrows(&inner.command_list);
     inner.command_list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, _| {
             accept_command_completion(&inner);
@@ -5258,14 +5600,14 @@ fn wire_command_completion(inner: &Rc<Inner>) {
     ));
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| sync_command_completion(&inner)
     ));
     // Arrowing through the text changes which word the caret is in, so the
     // list has to follow the cursor as well as the typing.
     buffer.connect_mark_set(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |buffer, _, mark| {
             if mark == &buffer.get_insert() {
@@ -5545,7 +5887,7 @@ fn refresh_outgoing_rows(inner: &Rc<Inner>, previous: MessageId, current: Messag
 fn wire_scrolling(inner: &Rc<Inner>) {
     let vadj = inner.scroller.vadjustment();
     vadj.connect_value_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |adj| {
             if inner.chat_id.get() == 0 {
@@ -5714,12 +6056,15 @@ fn run_read_scan(inner: &Rc<Inner>) {
 fn wire_focus_rescan(inner: &Rc<Inner>) {
     // Re-run the visibility scan when the window regains focus: nothing is
     // sent or queued while it is inactive, so messages left on screen would
-    // otherwise never be marked read.
-    inner.window.connect_is_active_notify(clone!(
-        #[strong]
-        inner,
-        move |_| window_activity_changed(&inner)
-    ));
+    // otherwise never be marked read. Held weakly, because the shell window
+    // outlives every account's surface.
+    let weak = Rc::downgrade(inner);
+    let handler = inner.window.connect_is_active_notify(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            window_activity_changed(&inner);
+        }
+    });
+    *inner.window_active_handler.borrow_mut() = Some(handler);
 }
 
 /// Applies "is the user looking at this conversation" to presence and read
@@ -5729,7 +6074,16 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 /// the chat list in another, and the shell window going inactive because the
 /// user moved into the conversation must not mark the account away or stop
 /// messages being read.
+///
+/// Only for a view on screen. Every account's surface is built against the
+/// one shell window, so without this a hidden account's view set its session
+/// online whenever the window was activated, and so did a discarded one,
+/// through a session already closed, scheduling read scans on it too. The
+/// shell keeps presence for the account on screen itself.
 fn window_activity_changed(inner: &Rc<Inner>) {
+    if !inner.list.is_mapped() {
+        return;
+    }
     let active = focus::user_is_in(&inner.window) || view_window_is_active(inner);
     inner.session.set_online(active);
     if active {
@@ -5831,10 +6185,66 @@ fn focus_is_in_history(inner: &Rc<Inner>) -> bool {
     focus::is_within(&view_window(inner), &[inner.list.clone().upcast()])
 }
 
+/// Notes every key pressed in the shell window or in the conversation, which
+/// is all the first page of a history needs to know to leave focus alone.
+/// The conversation's own root covers split view's window; the shell window
+/// covers the chat list. Captured, so a key a widget then handles counts too.
+/// The key that opens a chat counts as well, but `open_scope` clears the note
+/// after it.
+fn wire_key_watch(inner: &Rc<Inner>, root: &gtk::Box) {
+    for widget in [root.upcast_ref::<gtk::Widget>(), inner.window.upcast_ref()] {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(inner);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            // A modifier held on its own moves nothing.
+            let modifier = matches!(
+                key,
+                Key::Shift_L
+                    | Key::Shift_R
+                    | Key::Control_L
+                    | Key::Control_R
+                    | Key::Alt_L
+                    | Key::Alt_R
+                    | Key::Super_L
+                    | Key::Super_R
+                    | Key::Meta_L
+                    | Key::Meta_R
+                    | Key::ISO_Level3_Shift
+                    | Key::Caps_Lock
+            );
+            if !modifier {
+                if let Some(inner) = weak.upgrade() {
+                    inner.keyed_since_open.set(true);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(keys.clone());
+        if widget == inner.window.upcast_ref::<gtk::Widget>() {
+            *inner.window_key_watch.borrow_mut() = Some(keys);
+        }
+    }
+}
+
+/// Whether the first page of the conversation just opened may move focus to
+/// its first unread or newest row (`tg_core::interaction::first_page_takes_focus`).
+fn first_page_takes_focus(inner: &Rc<Inner>) -> bool {
+    use tg_core::interaction::FocusOnArrival;
+    let focus = match gtk::prelude::GtkWindowExt::focus(&view_window(inner)) {
+        None => FocusOnArrival::Nowhere,
+        Some(widget) if !widget.is_mapped() => FocusOnArrival::Nowhere,
+        Some(_) if focus_is_in_history(inner) => FocusOnArrival::InHistory,
+        Some(_) => FocusOnArrival::Elsewhere,
+    };
+    tg_core::interaction::first_page_takes_focus(inner.keyed_since_open.get(), focus)
+}
+
 fn wire_composer(inner: &Rc<Inner>) {
     let buffer = inner.composer_view.buffer();
     buffer.connect_changed(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |buffer| {
             if inner.programmatic_edit.get() || inner.chat_id.get() == 0 {
@@ -5852,8 +6262,10 @@ fn wire_composer(inner: &Rc<Inner>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             use gtk::gdk::Key;
             let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
@@ -5954,16 +6366,31 @@ fn submit_composer(inner: &Rc<Inner>) {
             // A failure is said whatever the box holds now.
             let generation = inner.scope_generation.get();
             let ticket = inner.composer.borrow().edit_ticket();
+            if ticket.is_some() && inner.edit_in_flight.get() == ticket {
+                inner
+                    .announcer
+                    .announce(Class::Info, &t!("chat-view-edit-saving"));
+                return;
+            }
+            inner.edit_in_flight.set(ticket);
             glib::spawn_future_local(clone!(
                 #[strong]
                 inner,
                 async move {
-                    match inner
+                    let result = inner
                         .session
                         .edit_formatted_text(chat_id, message_id, &edited)
-                        .await
-                    {
+                        .await;
+                    if inner.edit_in_flight.get() == ticket {
+                        inner.edit_in_flight.set(None);
+                    }
+                    match result {
                         Ok(()) => {
+                            // Said whatever the box shows now, as a failure
+                            // is: nothing else tells the user it was saved.
+                            inner
+                                .announcer
+                                .announce(Class::Info, &t!("chat-view-edit-saved"));
                             let same_scope = inner.chat_id.get() == chat_id
                                 && inner.scope_generation.get() == generation;
                             let finished = same_scope
@@ -6006,31 +6433,67 @@ fn submit_composer(inner: &Rc<Inner>) {
                         .await
                     {
                         let error = failure.error.to_string();
+                        let refusal = if failure.sent_parts == 0 {
+                            t!("chat-view-send-failed-error", error = error)
+                        } else {
+                            t!(
+                                "chat-view-send-failed-partly",
+                                sent = failure.sent_parts,
+                                parts = failure.parts,
+                                error = error
+                            )
+                        };
+                        // Keep what did not go, so nothing is lost and nothing
+                        // already in the chat is sent twice — but never in a
+                        // box that now belongs to another conversation, or
+                        // over what the user has written since.
+                        let unsent = failure.unsent;
+                        let on_screen =
+                            inner.chat_id.get() == chat_id && current_topic(&inner) == topic;
+                        let draft_taken = topic.is_none()
+                            && inner
+                                .session
+                                .store
+                                .chat(chat_id)
+                                .is_some_and(|chat| chat.draft.is_some());
+                        let place = tg_core::interaction::unsent_place(
+                            on_screen,
+                            composer_empty_at_start(&inner),
+                            draft_taken,
+                        );
+                        let kept = match place {
+                            UnsentPlace::MessageBox => {
+                                inner.programmatic_edit.set(true);
+                                let buffer = inner.composer_view.buffer();
+                                buffer.set_text(&unsent.text);
+                                apply_named_mentions_from_formatted(&buffer, &unsent);
+                                inner.programmatic_edit.set(false);
+                                inner
+                                    .composer
+                                    .borrow_mut()
+                                    .set_formatted_text_from_user(unsent);
+                                t!("chat-view-send-unsent-box")
+                            }
+                            UnsentPlace::Draft => {
+                                inner.session.set_draft(
+                                    chat_id,
+                                    topic,
+                                    Some(Draft {
+                                        reply_to_message_id: None,
+                                        text: unsent,
+                                    }),
+                                );
+                                t!("chat-view-send-unsent-draft")
+                            }
+                            UnsentPlace::Clipboard => {
+                                inner.composer_view.clipboard().set_text(&unsent.text);
+                                t!("chat-view-send-unsent-clipboard")
+                            }
+                        };
                         inner.announcer.announce(
                             Class::Urgent,
-                            &if failure.sent_parts == 0 {
-                                t!("chat-view-send-failed-error", error = error)
-                            } else {
-                                t!(
-                                    "chat-view-send-failed-partly",
-                                    sent = failure.sent_parts,
-                                    parts = failure.parts,
-                                    error = error
-                                )
-                            },
+                            &t!("chat-view-send-failed-kept", refusal = refusal, kept = kept),
                         );
-                        // Put back what did not go, so nothing is lost and
-                        // nothing already in the chat is sent twice.
-                        let unsent = failure.unsent;
-                        inner.programmatic_edit.set(true);
-                        let buffer = inner.composer_view.buffer();
-                        buffer.set_text(&unsent.text);
-                        apply_named_mentions_from_formatted(&buffer, &unsent);
-                        inner.programmatic_edit.set(false);
-                        inner
-                            .composer
-                            .borrow_mut()
-                            .set_formatted_text_from_user(unsent);
                     }
                 }
             ));
@@ -6133,6 +6596,16 @@ fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
     inner.announcer.announce(Class::Info, &text);
 }
 
+/// The message box's name with no reply or edit header: **Comment** in a
+/// channel post's comments, **Message** everywhere else.
+fn composer_name(inner: &Inner) -> String {
+    if inner.discussion.borrow().is_some() {
+        t!("chat-view-composer-comment")
+    } else {
+        t!("chat-view-composer")
+    }
+}
+
 fn sync_header_ui(inner: &Rc<Inner>) {
     let composer = inner.composer.borrow();
     match &composer.header {
@@ -6141,7 +6614,7 @@ fn sync_header_ui(inner: &Rc<Inner>) {
             inner.header_label.set_label("");
             inner
                 .composer_view
-                .update_property(&[gtk::accessible::Property::Label(&t!("chat-view-composer"))]);
+                .update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
         }
         ComposerHeader::Reply {
             sender, preview, ..
@@ -6420,7 +6893,7 @@ fn voice_message(message: Option<&Message>) -> Option<&Message> {
 
 fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
     button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| toggle_recording(&inner)
     ));
@@ -6430,8 +6903,10 @@ fn wire_recording(inner: &Rc<Inner>, button: &gtk::Button, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::RecordVoice, controller, key, state) {
                 toggle_recording(&inner);
@@ -6522,6 +6997,14 @@ fn start_recording(inner: &Rc<Inner>) {
 
     match Recorder::start(&crate::voice::recording_directory(), &inner.audio) {
         Ok(recorder) => {
+            // A microphone lost mid-recording is said when it happens, not
+            // when the user finally stops talking into it.
+            let weak = Rc::downgrade(inner);
+            recorder.connect_failure(move || {
+                if let Some(inner) = weak.upgrade() {
+                    recording_failed(&inner);
+                }
+            });
             *inner.recorder.borrow_mut() = Some(recorder);
             set_record_button(inner, true);
             inner.announcer.announce(
@@ -6589,6 +7072,19 @@ fn finish_recording(inner: &Rc<Inner>) {
     ));
 }
 
+/// The recorder's pipeline failed: nothing more is being recorded and the
+/// file cannot be finished, so it is thrown away and the button goes back.
+fn recording_failed(inner: &Rc<Inner>) {
+    let Some(recorder) = inner.recorder.borrow_mut().take() else {
+        return;
+    };
+    recorder.cancel();
+    set_record_button(inner, false);
+    inner
+        .announcer
+        .announce(Class::Urgent, &t!("voice-recording-interrupted"));
+}
+
 fn cancel_recording(inner: &Rc<Inner>) {
     let Some(recorder) = inner.recorder.borrow_mut().take() else {
         return;
@@ -6646,8 +7142,10 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             if key == gtk::gdk::Key::ISO_Left_Tab
@@ -6669,8 +7167,10 @@ fn wire_emoji_navigation(inner: &Rc<Inner>, root: &gtk::Box) {
     let shortcut = gtk::EventControllerKey::new();
     shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcut.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::EmojiPicker, controller, key, state)
                 && inner.rights.get().text
@@ -6737,7 +7237,7 @@ fn open_attach_menu(inner: &Rc<Inner>) {
 /// reason the button is not there either.
 fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     inner.attach_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_| open_attach_menu(&inner)
     ));
@@ -6747,8 +7247,10 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             use gtk::gdk::Key;
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
@@ -6770,8 +7272,10 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
     let shortcut = gtk::EventControllerKey::new();
     shortcut.set_propagation_phase(gtk::PropagationPhase::Capture);
     shortcut.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             if pressed(&inner, Command::Attach, controller, key, state) {
                 open_attach_menu(&inner);
@@ -6785,25 +7289,41 @@ fn wire_attach(inner: &Rc<Inner>, root: &gtk::Box) {
 
 fn wire_discussion_join(inner: &Rc<Inner>) {
     inner.discussion_join_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |button| {
             let chat_id = inner.chat_id.get();
             if chat_id == 0 || inner.discussion.borrow().is_none() {
                 return;
             }
-            button.set_sensitive(false);
+            // The button stays sensitive: it holds the keyboard, and an
+            // insensitive widget drops focus — after which the message box
+            // the join brings could not be focused either, since that
+            // follows the button's focus (`apply_send_rights`).
+            let generation = inner.scope_generation.get();
+            if inner.join_in_flight.get() == Some(generation) {
+                return;
+            }
+            inner.join_in_flight.set(Some(generation));
             let button = button.clone();
             let inner = Rc::clone(&inner);
             glib::spawn_future_local(async move {
-                match inner.session.join_chat(chat_id).await {
+                let result = inner.session.join_chat(chat_id).await;
+                if inner.join_in_flight.get() == Some(generation) {
+                    inner.join_in_flight.set(None);
+                }
+                match result {
                     Ok(ChatJoin::Joined(_)) => inner
                         .announcer
                         .announce(Class::Info, &t!("chat-view-discussion-joined")),
                     Ok(ChatJoin::RequestSent) => {
-                        let sent = t!("chat-view-discussion-request-button");
-                        button.set_label(&sent);
-                        button.update_property(&[gtk::accessible::Property::Label(&sent)]);
+                        // Still focused and pressable: pressing it again asks
+                        // again, which TDLib answers the same way.
+                        if inner.scope_generation.get() == generation {
+                            let sent = t!("chat-view-discussion-request-button");
+                            button.set_label(&sent);
+                            button.update_property(&[gtk::accessible::Property::Label(&sent)]);
+                        }
                         inner
                             .announcer
                             .announce(Class::Info, &t!("chat-view-discussion-request-sent"));
@@ -6826,11 +7346,10 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
                         ),
                     ),
                 }
-                if inner.chat_id.get() == chat_id && inner.discussion.borrow().is_some() {
+                if inner.scope_generation.get() == generation {
                     if let Some(chat) = inner.session.store.chat(chat_id) {
                         apply_send_rights(&inner, scope_send_rights(&inner, &chat));
                     }
-                    button.set_sensitive(true);
                 }
             });
         }
@@ -6847,8 +7366,10 @@ fn wire_shift_tab_to_history(inner: &Rc<Inner>, widget: &impl IsA<gtk::Widget>) 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |_, key, _, state| {
             let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             if key == gtk::gdk::Key::ISO_Left_Tab
@@ -6869,7 +7390,7 @@ fn wire_shift_tab_to_history(inner: &Rc<Inner>, widget: &impl IsA<gtk::Widget>) 
 /// person may message and call again.
 fn wire_unblock(inner: &Rc<Inner>) {
     inner.unblock_button.connect_clicked(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |button| {
             let chat_id = inner.chat_id.get();
@@ -6960,7 +7481,14 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     inner.attach_rights.set(attach);
 
     inner.composer_box.set_visible(rights.text);
+    let had_attach = inner.attach_button.is_visible();
     inner.attach_button.set_visible(attach.any());
+    // The key help names the Attach stop only while there is one. Rewritten
+    // only when that changes: this runs on every chat update, and a
+    // description set again can be spoken again.
+    if had_attach != attach.any() {
+        describe_composer(inner);
+    }
     inner.emoji_button.set_visible(rights.text);
     if !rights.text {
         if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
@@ -7036,7 +7564,7 @@ fn wire_history_keys(inner: &Rc<Inner>) {
     // Enter opens the attached media; on a plain reply it jumps to the
     // quoted original instead.
     inner.list.connect_row_activated(clone!(
-        #[strong]
+        #[weak]
         inner,
         move |_, row| {
             let Some(id) = parse_message_key(&row.widget_name()) else {
@@ -7083,8 +7611,10 @@ fn wire_history_keys(inner: &Rc<Inner>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(clone!(
-        #[strong]
+        #[weak]
         inner,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
         move |controller, key, _, state| {
             use gtk::gdk::Key;
             let focused = controller
@@ -7330,6 +7860,7 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
         let closing = Rc::clone(&inner);
         crate::message_text::present(
             &view_window(&inner),
+            &inner.announcer,
             &text,
             (!copyable).then(|| Box::new(refused) as Box<dyn Fn()>),
             move || {
@@ -7342,43 +7873,52 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
                     Some(row) => {
                         row.grab_focus();
                     }
-                    None => {
-                        focus::focus_list(&closing.list);
-                    }
+                    None => focus_history(&closing),
                 }
             },
         );
     });
 }
 
+/// Moves focus into the history from beside it, onto the first or last
+/// message on screen (`tg_core::history::visible_message_row`). With none on
+/// screen — nothing allocated yet — it goes where any return to the history
+/// goes (`focus_history`), never to the list's first row.
 fn focus_history_edge(inner: &Rc<Inner>, first_visible: bool) {
     let vadj = inner.scroller.vadjustment();
     let (top, bottom) = (vadj.value(), vadj.value() + vadj.page_size());
-    let keys = inner.keys.borrow();
-    let mut target: Option<usize> = None;
-    for index in 0..keys.len() {
-        let Some(row) = inner.list.row_at_index(index as i32) else {
-            continue;
-        };
-        let Some(bounds) = row.compute_bounds(&inner.list) else {
-            continue;
-        };
-        let (y, height) = (f64::from(bounds.y()), f64::from(bounds.height()));
-        if y >= top - 1.0 && y + height <= bottom + 1.0 && keys[index].starts_with("m:") {
-            if first_visible {
-                target = Some(index);
-                break;
+    let extents: Vec<RowExtent> = inner
+        .keys
+        .borrow()
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let bounds = inner
+                .list
+                .row_at_index(index as i32)
+                .and_then(|row| row.compute_bounds(&inner.list));
+            match bounds {
+                Some(bounds) => RowExtent {
+                    top: f64::from(bounds.y()),
+                    height: f64::from(bounds.height()),
+                    is_message: key.starts_with("m:"),
+                },
+                // Not laid out: nowhere on screen, and never chosen.
+                None => RowExtent {
+                    top: 0.0,
+                    height: 0.0,
+                    is_message: false,
+                },
             }
-            target = Some(index);
-        }
-    }
-    drop(keys);
-    if let Some(index) = target {
-        if let Some(row) = inner.list.row_at_index(index as i32) {
+        })
+        .collect();
+    let target = tg_core::history::visible_message_row(&extents, top, bottom, first_visible)
+        .and_then(|index| inner.list.row_at_index(index as i32));
+    match target {
+        Some(row) => {
             row.grab_focus();
         }
-    } else {
-        focus::focus_list(&inner.list);
+        None => focus_history(inner),
     }
 }
 
@@ -7411,6 +7951,10 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
         return;
     }
     let chat_id = inner.chat_id.get();
+    // The row the reader is on says "Message deleted" itself when it goes
+    // (`on_deleted`); any other deletion is confirmed here, or it would be
+    // silent.
+    let reader_on_deleted = focus_is_in_history(inner) && ids.contains(&inner.history_cursor.get());
     glib::spawn_future_local(clone!(
         #[strong]
         inner,
@@ -7466,6 +8010,12 @@ fn delete_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
                 return;
             }
             // Row removal + focus handling happen on updateDeleteMessages.
+            if !reader_on_deleted {
+                inner.announcer.announce(
+                    Class::Info,
+                    &t!("chat-view-deleted-count", count = ids.len()),
+                );
+            }
             if let Some(extras) = extras {
                 run_delete_extras(&inner, chat_id, &ids, extras).await;
             }
@@ -7871,15 +8421,11 @@ fn report_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             resuming
                 .announcer
                 .announce(Class::Urgent, &tg_summary::report_choose_messages());
-            focus::focus_list(&resuming.list);
+            focus_history(&resuming);
         })),
         Rc::new(move || {
             closing.dialog_open.set(false);
-            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
-                row.grab_focus();
-            } else {
-                focus::focus_list(&closing.list);
-            }
+            focus_history(&closing);
         }),
     );
 }
@@ -8016,39 +8562,18 @@ fn forward_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
 // Context menu (Menu key, Shift+F10, right click)
 // ---------------------------------------------------------------------------
 
+/// The history's message menu, from the keyboard or a secondary click, with
+/// the list helper every other list uses: a click on no row — below the last
+/// message, say — opens nothing, where it used to open the menu of whichever
+/// message had focus, or of the first row.
 fn wire_context_menu(inner: &Rc<Inner>) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, key, _, state| {
-            if menu::is_context_menu_key(key, state) {
-                open_context_menu(&inner, None);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
+    // Held weakly: the controllers belong to the list, which `inner` owns.
+    let weak = Rc::downgrade(inner);
+    menu::wire_list_context_menu(&inner.list, move |point| {
+        if let Some(inner) = weak.upgrade() {
+            open_context_menu(&inner, point);
         }
-    ));
-    inner.list.add_controller(keys);
-
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    click.connect_pressed(clone!(
-        #[strong]
-        inner,
-        move |_, _, x, y| {
-            if let Some(row) = row_at_position(&inner, y) {
-                row.grab_focus();
-            }
-            open_context_menu(&inner, Some((x, y)));
-        }
-    ));
-    inner.list.add_controller(click);
-}
-
-fn row_at_position(inner: &Rc<Inner>, y: f64) -> Option<gtk::ListBoxRow> {
-    inner.list.row_at_y(y as i32)
+    });
 }
 
 /// Builds the menu for the current focus, fetching the permissions first so
@@ -8437,11 +8962,7 @@ fn open_poll(inner: &Rc<Inner>, message: &Message) {
         message,
         Rc::new(move || {
             closing.dialog_open.set(false);
-            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
-                row.grab_focus();
-            } else {
-                focus::focus_list(&closing.list);
-            }
+            focus_history(&closing);
         }),
     );
 }
@@ -8740,12 +9261,7 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
             if inner.chat_id.get() != chat_id || inner.scope_generation.get() != generation {
                 return;
             }
-            {
-                let mut loader = inner.loader.borrow_mut();
-                *loader = HistoryLoader::new();
-                loader.window.reset_initial(messages, 0, false, false);
-            }
-            reconcile(&inner, ScrollAnchor::Free);
+            install_slice(&inner, messages);
             let index = inner.loader.borrow().window.index_of(target);
             match index {
                 Some(index) => {
@@ -8765,6 +9281,10 @@ fn jump_to_message(inner: &Rc<Inner>, target: MessageId, origin: Option<MessageI
     ));
 }
 
+/// Replaces the window with the newest page and puts `focus_message` on
+/// screen. Focus goes to it only from the history, whose rows the new page
+/// replaces: after a send from the message box focus stays in the box, or
+/// the next letters typed would run the history's single-key commands.
 fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
     let chat_id = inner.chat_id.get();
     let topic = current_topic(inner);
@@ -8784,6 +9304,9 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
             if inner.chat_id.get() != chat_id || inner.scope_generation.get() != generation {
                 return;
             }
+            // Asked before the rows go: a focused row that is replaced takes
+            // the answer with it.
+            let take_focus = focus_is_in_history(&inner);
             {
                 let mut loader = inner.loader.borrow_mut();
                 *loader = HistoryLoader::new();
@@ -8792,10 +9315,13 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
             reconcile(&inner, ScrollAnchor::Free);
             inner.unseen_below.set(0);
             scroll_to_bottom(&inner);
-            let index = inner.loader.borrow().window.index_of(focus_message);
-            if let Some(index) = index {
-                if let Some(row) = inner.list.row_at_index(index as i32) {
-                    row.grab_focus();
+            if take_focus {
+                let index = inner.loader.borrow().window.index_of(focus_message);
+                match index.and_then(|index| inner.list.row_at_index(index as i32)) {
+                    Some(row) => {
+                        row.grab_focus();
+                    }
+                    None => focus_history(&inner),
                 }
             }
             schedule_read_scan(&inner);
@@ -8829,6 +9355,120 @@ fn current_focus_key(inner: &Rc<Inner>) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Why the history remembers its reader's row itself: GTK clears a
+    /// list's focus child as soon as focus leaves it, and a list with no
+    /// selection then names its first row — the oldest of up to two hundred
+    /// — as where focus belongs.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_list_forgets_its_row_when_focus_leaves_but_the_history_does_not() {
+        crate::process_globals::with_gtk(|| {
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .build();
+            let rows: Vec<gtk::ListBoxRow> = (0..3)
+                .map(|index| {
+                    let row = gtk::ListBoxRow::new();
+                    row.set_child(Some(&gtk::Label::new(Some(&format!("row {index}")))));
+                    list.append(&row);
+                    row
+                })
+                .collect();
+            let remembered = Rc::new(Cell::new(None::<i32>));
+            for row in &rows {
+                let remembered = Rc::clone(&remembered);
+                watch_row_focus(row, move |row| remembered.set(Some(row.index())));
+            }
+            let button = gtk::Button::with_label("elsewhere");
+            column.append(&list);
+            column.append(&button);
+            window.set_child(Some(&column));
+            window.present();
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            assert!(rows[2].grab_focus());
+            while context.iteration(false) {}
+            assert_eq!(list.focus_child().as_ref(), Some(rows[2].upcast_ref()));
+            assert!(button.grab_focus());
+            while context.iteration(false) {}
+
+            assert_eq!(list.focus_child(), None);
+            assert_eq!(
+                focus::list_focus_widget(&list),
+                rows[0].clone().upcast::<gtk::Widget>()
+            );
+            assert_eq!(remembered.get(), Some(2));
+            window.destroy();
+        });
+    }
+
+    /// A surface that is discarded — its account signed out or removed — has
+    /// to take its conversation view with it: the widget tree, the voice
+    /// player, the sound cues and the closed session. Every handler the view
+    /// puts on its own widgets used to hold the view, and the view holds the
+    /// widgets, so nothing of it was ever freed.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_discarded_conversation_view_is_freed() {
+        crate::process_globals::with_gtk(|| {
+            // A session whose database directory cannot be made: the
+            // bootstrap refuses it before TDLib is given any parameters, so
+            // nothing here signs in or reaches the network.
+            tg_core::td_disable_logging();
+            let scratch = tg_core::private_files::Scratch::new("chat-view-teardown");
+            let taken = scratch.join("taken");
+            tg_core::private_files::create_new_file(&taken).expect("a file in the scratch");
+            let session = Session::start(
+                &tg_core::config::ApiCredentials {
+                    api_id: 1,
+                    api_hash: String::new(),
+                },
+                taken.join("database"),
+            );
+
+            // The shell window, which outlives every surface built on it.
+            let window = gtk::Window::new();
+            let announcer = Announcer::new(&window);
+            let prefs = crate::prefs::Prefs::in_memory();
+            let audio = crate::audio::Audio::new(&prefs);
+            let window_controllers = window.observe_controllers().n_items();
+            let view = build(&session, &announcer, &window, &prefs, &audio);
+            window.set_child(Some(&view.root));
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            let inner = Rc::downgrade(&view.inner);
+            let root = view.root.downgrade();
+            // What `Shell::discard_view` does: the surface is shut down, it
+            // leaves the window, and its owner lets go of it.
+            view.shutdown();
+            window.set_child(None::<&gtk::Widget>);
+            drop(view);
+            while context.iteration(false) {}
+            let held = inner.strong_count();
+            let widgets_alive = root.upgrade().is_some();
+            let controllers_left = window.observe_controllers().n_items();
+
+            // Closed before asserting, so a failure does not leave a TDLib
+            // client running into the process's exit.
+            window.destroy();
+            context.block_on(session.close());
+
+            assert_eq!(held, 0, "the discarded conversation view is still held");
+            assert!(
+                !widgets_alive,
+                "the discarded conversation's widgets are still alive"
+            );
+            assert_eq!(
+                controllers_left, window_controllers,
+                "the discarded view left a key watch on the shell window"
+            );
+        });
+    }
+
     #[test]
     fn render_cache_skips_identical_output_and_forgets_removed_rows() {
         let mut cache = RowRenderCache::default();
@@ -8845,11 +9485,42 @@ mod tests {
 
     #[test]
     fn the_message_box_names_its_send_key() {
-        assert!(composer_key_description(true, false).starts_with("Enter sends, Shift Enter"));
-        assert!(composer_key_description(false, true).starts_with("Control Enter sends a comment"));
+        assert!(composer_key_description(true, false, true).starts_with("Enter sends, Shift Enter"));
+        assert!(composer_key_description(false, true, true)
+            .starts_with("Control Enter sends a comment"));
         tg_i18n::with_language("tr", || {
-            assert!(composer_key_description(true, false).starts_with("Enter gönderir"));
-            assert!(composer_key_description(false, true).ends_with("Esc kanal gönderisine döner"));
+            assert!(composer_key_description(true, false, true).starts_with("Enter gönderir"));
+            assert!(composer_key_description(false, true, true)
+                .ends_with("Esc kanal gönderisine döner"));
+        });
+    }
+
+    /// Where the chat allows no attachments the Attach button is hidden, so
+    /// the key help does not send the reader looking for it.
+    #[test]
+    fn the_message_box_names_attach_only_when_it_is_there() {
+        for (send_by_enter, discussion) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let with = composer_key_description(send_by_enter, discussion, true);
+            let without = composer_key_description(send_by_enter, discussion, false);
+            assert!(
+                with.contains("Shift Tab reaches Emoji then Attach, and Page Up"),
+                "{with}"
+            );
+            assert!(
+                without.contains("Shift Tab reaches Emoji, and Page Up"),
+                "{without}"
+            );
+            assert!(!without.contains("Attach"), "{without}");
+        }
+        tg_i18n::with_language("tr", || {
+            let without = composer_key_description(true, false, false);
+            assert!(
+                without.contains("Shift Tab Emoji düğmesine gider, Page Up"),
+                "{without}"
+            );
+            assert!(!without.contains("Ekle"), "{without}");
         });
     }
 

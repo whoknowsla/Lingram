@@ -243,6 +243,15 @@ impl Session {
 
     pub fn open_chat(&self, chat_id: ChatId) {
         self.spawn_send(json!({"@type": "openChat", "chat_id": chat_id}));
+        // Whether the person accepts voice notes is on their full info, which
+        // TDLib loads only when asked; loading it sends `updateUserFullInfo`,
+        // and the reducer takes the recorder away if they refuse them.
+        if let Some(ChatKind::Private { user_id }) = self.store.with_chat(chat_id, |chat| chat.kind)
+        {
+            if user_id != 0 {
+                self.spawn_send(json!({"@type": "getUserFullInfo", "user_id": user_id}));
+            }
+        }
     }
 
     pub fn close_chat(&self, chat_id: ChatId) {

@@ -1059,6 +1059,10 @@ impl Controller {
         // surface may close or move to another forum while it is up, and the
         // write still belongs to the forum it was asked in.
         let chat_id = controller.chat_id.get();
+        // One write at a time. A flag rather than an insensitive Save: the
+        // keyboard is on Save when it is pressed, an insensitive button drops
+        // that focus, and after a refusal it would be nowhere (invariant 65).
+        let busy = Rc::new(Cell::new(false));
         save.connect_clicked({
             let controller = Rc::clone(controller);
             // Weak: the button is inside this window, and a strong reference
@@ -1067,9 +1071,9 @@ impl Controller {
             let name = name.clone();
             let status = status.clone();
             let colors = colors.clone();
-            move |save| {
+            move |_| {
                 let text = name.text().trim().to_owned();
-                if topics::topic_name_problem(&text).is_some() {
+                if busy.get() || topics::topic_name_problem(&text).is_some() {
                     return;
                 }
                 let color = colors
@@ -1080,12 +1084,12 @@ impl Controller {
                             .copied()
                     })
                     .unwrap_or(topics::TOPIC_COLORS[0]);
-                save.set_sensitive(false);
+                busy.set(true);
                 status.set_label(&t!("topics-saving"));
                 let controller = Rc::clone(&controller);
                 let window = window.clone();
                 let status = status.clone();
-                let save = save.clone();
+                let busy = Rc::clone(&busy);
                 let existing = existing.clone();
                 glib::spawn_future_local(async move {
                     let result = match &existing {
@@ -1154,7 +1158,7 @@ impl Controller {
                             let message = t!("topics-save-failed", error = error.to_string());
                             status.set_label(&message);
                             controller.announcer.announce(Class::Urgent, &message);
-                            save.set_sensitive(true);
+                            busy.set(false);
                         }
                     }
                 });
@@ -1174,6 +1178,8 @@ impl Controller {
                 .set(closing.dialogs_open.get().saturating_sub(1));
         });
         crate::focus::wire_escape(&window);
+        // A refusal is said while the dialog stays open (invariant 61).
+        controller.announcer.add_root(&window);
         window.present();
         name.grab_focus();
     }
@@ -1193,6 +1199,19 @@ fn wire_keys(controller: &Rc<Controller>) {
             let Some(controller) = controller.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            // A topic's menu is parented to this list, so its keys pass
+            // through here first: Escape there closes the menu, not the
+            // list, and the Menu key does not stack a second menu
+            // (invariant 62). The list's window is asked, not the shell's,
+            // because split view moves the list into its own window.
+            if controller
+                .list
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|window| focus::focus_is_inside_popover(&window))
+            {
+                return glib::Propagation::Proceed;
+            }
             if menu::is_context_menu_key(key, state) {
                 Controller::open_menu(&controller, None);
                 return glib::Propagation::Stop;
@@ -1258,7 +1277,7 @@ fn set_row_label(row: &gtk::ListBoxRow, narration: &str) {
 /// server's own words for an id that names nothing are `TOPIC_ID_INVALID`
 /// and `TOPIC_DELETED`. Anything else — a timeout, a lost connection, a
 /// flood wait — says nothing about the topic.
-fn topic_is_gone(error: &TdError) -> bool {
+pub(crate) fn topic_is_gone(error: &TdError) -> bool {
     match error {
         TdError::Api { code: 404, .. } => true,
         TdError::Api { message, .. } => {

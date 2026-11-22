@@ -41,6 +41,10 @@ pub(crate) struct WebWindow {
     inner: Rc<Inner>,
 }
 
+/// Decides a link the page would open in the browser: its address, and
+/// whether the user had just clicked in the page.
+pub(crate) type OpenOutside = Rc<dyn Fn(String, bool)>;
+
 struct Inner {
     window: gtk::Window,
     view: WebView,
@@ -57,6 +61,9 @@ struct Inner {
     app_back: RefCell<Option<Rc<dyn Fn()>>>,
     /// Asked before the window closes; answers whether it may.
     close_guard: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    /// Takes the links the page sends to the browser (address, and whether
+    /// the user just clicked); `None` opens one only for a click.
+    open_outside: RefCell<Option<OpenOutside>>,
     on_closed: RefCell<Vec<Box<dyn FnOnce()>>>,
     first_load_done: Cell<bool>,
     /// The load in progress failed or was refused, so its finish is not
@@ -198,6 +205,7 @@ impl WebWindow {
             bottom,
             app_back: RefCell::new(None),
             close_guard: RefCell::new(None),
+            open_outside: RefCell::new(None),
             on_closed: RefCell::new(Vec::new()),
             first_load_done: Cell::new(false),
             load_failed: Cell::new(false),
@@ -388,6 +396,13 @@ impl WebWindow {
         *self.inner.close_guard.borrow_mut() = guard;
     }
 
+    /// Decides the links the page would open in the browser: a mini app
+    /// applies the rule its bridge's links follow (a click, at most one every
+    /// two seconds), so a `target=_blank` link cannot be used to bypass it.
+    pub fn set_open_outside(&self, handler: Option<OpenOutside>) {
+        *self.inner.open_outside.borrow_mut() = handler;
+    }
+
     /// Runs once, when the window is gone.
     pub fn connect_closed(&self, handler: impl FnOnce() + 'static) {
         self.inner.on_closed.borrow_mut().push(Box::new(handler));
@@ -470,14 +485,30 @@ impl Inner {
         }
     }
 
+    /// Sends a link to the browser: through the owner's rule when it set one,
+    /// otherwise only for a click. A `target=_blank` anchor or form reaches
+    /// here as a new-window navigation, which the engine reports whether or
+    /// not anyone clicked.
+    fn open_outside(&self, uri: &str, user_gesture: bool) {
+        let handler = self.open_outside.borrow().clone();
+        match handler {
+            Some(handler) => handler(uri.to_owned(), user_gesture),
+            None if user_gesture => {
+                crate::web_links::open_outside(&self.window, &self.announcer, uri)
+            }
+            None => {}
+        }
+    }
+
     /// Decides a navigation; true lets the view load it.
     fn navigate(&self, request: &NavigationRequest, on_telegram_link: &Rc<dyn Fn(String)>) -> bool {
         match decide_navigation(self.purpose, &request.uri, request.user_gesture) {
             Navigation::Allow if request.new_window => {
                 // No second window, ever. A mini app's link to elsewhere
-                // goes to the browser; a payment's stays in this window.
+                // goes to the browser, by the same rule as any other link it
+                // opens there; a payment's stays in this window.
                 if self.purpose == WebPurpose::MiniApp {
-                    crate::web_links::open_outside(&self.window, &self.announcer, &request.uri);
+                    self.open_outside(&request.uri, request.user_gesture);
                 } else {
                     self.view.load_uri(&request.uri);
                 }
@@ -489,9 +520,7 @@ impl Inner {
                 false
             }
             Navigation::Outside(uri) => {
-                if request.user_gesture {
-                    crate::web_links::open_outside(&self.window, &self.announcer, &uri);
-                }
+                self.open_outside(&uri, request.user_gesture);
                 false
             }
             Navigation::Refuse => {

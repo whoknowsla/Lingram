@@ -291,6 +291,71 @@ pub fn emoji_picker_return(message_box_available: bool) -> PickerReturn {
 }
 
 // ---------------------------------------------------------------------------
+// A conversation's first page
+// ---------------------------------------------------------------------------
+
+/// Where keyboard focus stands when a conversation's first page of history
+/// arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusOnArrival {
+    /// Nothing has focus, or the widget that had it is no longer on screen.
+    Nowhere,
+    /// The history list, which the page has only just filled.
+    InHistory,
+    /// Anywhere else: a chat-list row, a header button, the message box.
+    Elsewhere,
+}
+
+/// Whether a conversation's first page may move focus to its first unread
+/// or newest message, the place opening a chat leads to.
+///
+/// Only while the user has not moved on. The page can take seconds to come,
+/// and a user who meanwhile pressed a key — Tabbed into the message box and
+/// began typing, or arrowed on through the chat list — is somewhere they
+/// chose: taking focus from there sends the rest of what they type to the
+/// history, whose single letters are commands. Focus that is nowhere, or
+/// already in the history, has nothing to lose.
+pub fn first_page_takes_focus(keyed_since_open: bool, focus: FocusOnArrival) -> bool {
+    match focus {
+        FocusOnArrival::Nowhere | FocusOnArrival::InHistory => true,
+        FocusOnArrival::Elsewhere => !keyed_since_open,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A send that failed part-way
+// ---------------------------------------------------------------------------
+
+/// Where the unsent rest of a refused message is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsentPlace {
+    /// Back in the message box it was sent from.
+    MessageBox,
+    /// The draft of the conversation it was written in, which is no longer
+    /// on screen.
+    Draft,
+    /// The clipboard: the box and the draft both hold something else.
+    Clipboard,
+}
+
+/// Decides [`UnsentPlace`]. A long text goes out as several messages one
+/// after another, and the refusal can come after the user has moved on.
+/// The box is the place only while it shows the conversation the text was
+/// sent from and holds nothing new (no text, no reply or edit header);
+/// written into another conversation's box it would be saved and sent
+/// there. A conversation no longer on screen keeps it as its draft unless
+/// it already has one (`draft_taken`), which is not overwritten. Anything
+/// else would replace what the user wrote since, so the text goes to the
+/// clipboard and nothing is lost.
+pub fn unsent_place(on_screen: bool, box_free: bool, draft_taken: bool) -> UnsentPlace {
+    match (on_screen, box_free) {
+        (true, true) => UnsentPlace::MessageBox,
+        (false, _) if !draft_taken => UnsentPlace::Draft,
+        _ => UnsentPlace::Clipboard,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The account's tabs
 // ---------------------------------------------------------------------------
 
@@ -795,5 +860,31 @@ mod tests {
         assert_eq!(emoji_picker_return(true), PickerReturn::MessageBox);
         // A chat with no message box has only the button to go back to.
         assert_eq!(emoji_picker_return(false), PickerReturn::Anchor);
+    }
+
+    /// Typing into the message box while the history loads, then losing the
+    /// rest of the word to the history's single-key commands, was the bug.
+    #[test]
+    fn a_first_page_leaves_focus_where_the_user_moved_it() {
+        use FocusOnArrival::*;
+        assert!(!first_page_takes_focus(true, Elsewhere));
+        // Nobody moved: focus on the chat row the chat was opened from, or
+        // on a header button the window placed it on, goes to the history.
+        assert!(first_page_takes_focus(false, Elsewhere));
+        // Nothing to take it from.
+        assert!(first_page_takes_focus(true, Nowhere));
+        assert!(first_page_takes_focus(true, InHistory));
+    }
+
+    /// The reported case: chat A's unsent remainder landed in chat B's box,
+    /// was saved as B's draft, and the next Enter sent it to B.
+    #[test]
+    fn an_unsent_remainder_never_lands_in_another_conversation() {
+        use UnsentPlace::*;
+        assert_eq!(unsent_place(false, true, false), Draft);
+        assert_eq!(unsent_place(false, true, true), Clipboard);
+        assert_eq!(unsent_place(true, true, false), MessageBox);
+        // Typed into meanwhile: not overwritten.
+        assert_eq!(unsent_place(true, false, false), Clipboard);
     }
 }

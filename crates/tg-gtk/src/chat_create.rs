@@ -250,7 +250,10 @@ pub fn present(
                 .copied()
                 .unwrap_or(0);
             let chosen = members.borrow().clone();
-            button.set_sensitive(false);
+            // Create stays sensitive while the request is out: `creating`
+            // already refuses a second chat, and an insensitive button would
+            // drop the focus that is on it, so a failure would leave the
+            // keyboard nowhere in the form (invariant 65).
             status.set_label(&t!("chat-create-creating"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
@@ -334,8 +337,9 @@ pub fn present(
                         creating.set(false);
                         if !dismissed {
                             status.set_label(&message);
-                            // Create comes back only for a name that is
-                            // still valid; it may have been edited meanwhile.
+                            // Create stays only for a name that is still
+                            // valid; it may have been edited meanwhile, from
+                            // the name field, where the keyboard then is.
                             button.set_sensitive(chat_admin::title_problem(&name.text()).is_none());
                         }
                         announcer.announce(Class::Urgent, &message);
@@ -526,7 +530,9 @@ pub(crate) fn pick_members(
             glib::Propagation::Proceed
         });
         window.present();
-        if !focus::focus_list(&list) {
+        // Nobody to choose: Done, not the empty list, whose arrows would
+        // find no row.
+        if !focus::focus_list_row(&list) {
             save.grab_focus();
         }
     });

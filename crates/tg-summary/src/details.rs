@@ -5,8 +5,14 @@ use tg_core::types::Message;
 use tg_i18n::t;
 
 /// `(label, value)` for every detail the message has, in reading order.
-/// `sender` is the sender's name when it is known.
-pub fn message_details(message: &Message, sender: Option<&str>) -> Vec<(String, String)> {
+/// `sender` is the sender's name when it is known, and `forward_source` the
+/// name of the person or chat a forwarded message came from
+/// (`Store::forward_source_name`).
+pub fn message_details(
+    message: &Message,
+    sender: Option<&str>,
+    forward_source: Option<&str>,
+) -> Vec<(String, String)> {
     let mut lines = Vec::new();
     lines.push((
         t!("details-message-id"),
@@ -27,11 +33,16 @@ pub fn message_details(message: &Message, sender: Option<&str>) -> Vec<(String, 
     } else if let Some(chat_id) = message.sender_chat_id {
         lines.push((t!("details-sender-id"), chat_id.to_string()));
     }
-    if let Some(origin) = message.forward_origin.as_deref().filter(|o| !o.is_empty()) {
-        lines.push((
-            t!("details-forwarded-from"),
-            tg_core::text::sanitize_spoken(origin),
-        ));
+    if let Some(origin) = &message.forward_origin {
+        let source = tg_core::text::sanitize_spoken(forward_source.unwrap_or(""));
+        if !source.trim().is_empty() {
+            lines.push((t!("details-forwarded-from"), source));
+        }
+        // Who signed the post, on a line of its own: never the source.
+        let author = crate::forward_author(origin);
+        if !author.is_empty() {
+            lines.push((t!("details-forward-author"), author));
+        }
     }
     if let Some(info) = &message.reply_info {
         lines.push((t!("details-replies"), info.reply_count.to_string()));

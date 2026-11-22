@@ -33,7 +33,8 @@ The menu shows only what this chat lets you send, in this order:
   channels, in one-to-one chats with a person, or in secret chats.
 - **Contact…** when you may send messages here. It opens **Send a contact**,
   a list of your contacts with a search box above it: press `Enter` on a
-  contact to send them to this chat (see
+  contact to send them to this chat. The list is one `Tab` stop, so `Tab` or
+  `Shift+Tab` from anywhere in it goes back to the search (see
   [Sending a contact to a chat](contacts.md#sending-a-contact-to-a-chat)).
 - **Location…** when you may send messages here. It opens **Send a location**
   with **Latitude** and **Longitude** fields: type the place's coordinates in
@@ -199,7 +200,9 @@ and voice messages opened with `Enter` open in the audio player window. Both
 windows have:
 
 - a play button, named **Play video**, **Pause video**, **Play audio** or
-  **Pause audio** depending on what pressing it does;
+  **Pause audio** depending on what pressing it does, **Loading video** or
+  **Loading audio** while the file is still being opened, and **Finished
+  video** or **Finished audio** once it has played to the end;
 - a position slider, **Video position** or **Audio position**, with the time
   played and the total below it;
 - in the audio player only, a **Playback speed** drop-down;
@@ -222,7 +225,8 @@ or of your screen reader. The volume you leave is the one the next player
 opens with. The audio player starts at the speed set as **Voice message
 speed** in Settings.
 
-When the playback reaches the end, Lingram says "Finished".
+When the playback reaches the end, Lingram says "Finished". Pressing the
+play button or `Space` then plays it again from the start.
 
 ### When a file cannot be played
 
@@ -281,11 +285,16 @@ in the audio player.
 Starting a recording stops any voice message that is playing. If you started
 a reply before recording, the voice message is sent as the reply. In a chat
 where voice messages are not allowed, Lingram says "Voice messages are not
-allowed in this chat".
+allowed in this chat". That includes a chat with someone whose privacy
+settings refuse voice messages from you: Lingram learns this when you open
+the chat, and the **Record voice message** button is then absent.
 
 The recording uses the microphone chosen in Settings > Audio. If recording
 cannot start, Lingram says why, for example "The microphone could not be
-started".
+started". If the microphone stops working during a recording, for example
+because it was unplugged, Lingram says urgently at that moment "Recording
+stopped: the microphone stopped working. Nothing was sent", throws the
+recording away, and the button goes back to **Record voice message**.
 
 ## Saving files
 
@@ -303,7 +312,10 @@ To save a message's photo, video, file or audio to a folder you choose:
    name if you want, and save.
 
 When it is saved, Lingram says "Saved as" followed by the whole path, so you
-know where it went.
+know where it went. If the save dialog itself cannot open, for example
+because the desktop's file chooser failed, Lingram says urgently "Could not
+save the file" and the reason. Closing the dialog without saving says
+nothing.
 
 The suggested name is the file's own name as the sender gave it, for a file
 or a video; for music, its title. Folder separators and other characters

@@ -105,6 +105,17 @@ settings-privacy-choose = Choose…
 settings-privacy-setting-unreadable = Could not read this setting, so the exceptions were left as they are
 settings-privacy-contacts-unreadable = Could not read your contacts, so the exceptions were left as they are
 settings-privacy-exceptions-updated = Exceptions updated
+# Said after saving one exception list took people off the other: someone
+# put on Always allow leaves Never allow, and the other way round. $count is
+# how many left it.
+settings-privacy-exceptions-updated-off-never = { $count ->
+    [one] Exceptions updated. 1 person was taken off Never allow
+   *[other] Exceptions updated. { $count } people were taken off Never allow
+}
+settings-privacy-exceptions-updated-off-always = { $count ->
+    [one] Exceptions updated. 1 person was taken off Always allow
+   *[other] Exceptions updated. { $count } people were taken off Always allow
+}
 settings-privacy-storage = Messages stored on this device
 settings-privacy-checking = Checking…
 settings-privacy-change = Change…
@@ -151,6 +162,21 @@ settings-two-step-email-optional = Recovery email address, optional
 settings-two-step-mismatch = The two new passwords do not match
 settings-two-step-turned-off = Two-step verification turned off
 settings-two-step-updated = Two-step verification updated
+settings-two-step-email-needs-password = A recovery email needs a password. Leave the email empty to turn two-step verification off
+# The step after Save when a recovery email was given: Telegram applies
+# nothing until the code it e-mailed is entered. $pattern is the masked
+# address, such as a***@example.com.
+settings-two-step-code-explain = Telegram sent a code to { $pattern }. Nothing has changed yet: the new settings apply once you enter the code here. If you close this window, the change keeps waiting and you can enter the code later from here.
+settings-two-step-code = Code from the email
+settings-two-step-code-empty = Enter the code from the email
+settings-two-step-code-wrong = That code was not accepted. Check the email, or send the code again
+settings-two-step-confirm = Confirm
+settings-two-step-code-resend = Send the code again
+settings-two-step-code-resent = A new code was sent to { $pattern }
+settings-two-step-discard = Discard the change
+settings-two-step-discarded = Change discarded. The two-step verification you had before is still in force
+settings-two-step-discard-failed = The change is still waiting for its code; discarding it did not take effect
+settings-two-step-not-applied = Nothing was changed: the confirmation expired or was cancelled on another device
 # Which form opens depends on whether a password is set; $error is the
 # reason as TDLib gave it.
 settings-two-step-unreadable = Could not read whether a password is set, so nothing was opened: { $error }

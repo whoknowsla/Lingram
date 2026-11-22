@@ -187,18 +187,23 @@ pub fn member_menu(context: &MemberContext) -> Vec<MenuEntry<MemberAction>> {
         });
     }
 
-    // A member already out of the chat is put back rather than removed again.
-    let out = matches!(
-        context.member_status,
-        ChatMemberStatus::Banned { .. } | ChatMemberStatus::Left
-    );
+    // A removed member is put back rather than removed again. Someone who
+    // left on their own was never removed: there is nothing to lift, and
+    // writing their own status back would announce a change that did not
+    // happen, so they get neither entry.
     let mut removal = Vec::new();
-    if out {
-        if can_remove(context) {
-            removal.push(MemberAction::Reinstate);
+    match context.member_status {
+        ChatMemberStatus::Banned { .. } => {
+            if can_remove(context) {
+                removal.push(MemberAction::Reinstate);
+            }
         }
-    } else if can_remove(context) {
-        removal.push(MemberAction::Remove);
+        ChatMemberStatus::Left => {}
+        _ => {
+            if can_remove(context) {
+                removal.push(MemberAction::Remove);
+            }
+        }
     }
 
     crate::actions::flatten_groups(vec![open, rights, removal])
@@ -328,9 +333,9 @@ pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
     rights.push(AdminRight::PostStories);
     rights.push(AdminRight::EditStories);
     rights.push(AdminRight::DeleteStories);
-    if !is_channel {
-        rights.push(AdminRight::ManageVideoChats);
-    }
+    // A channel's video chats are its live streams, managed with the same
+    // right; TDLib keeps it for channels.
+    rights.push(AdminRight::ManageVideoChats);
     rights.push(AdminRight::PromoteMembers);
     if !is_channel {
         rights.push(AdminRight::IsAnonymous);
@@ -348,12 +353,30 @@ pub fn applicable_rights(kind: &ChatKind, is_forum: bool) -> Vec<AdminRight> {
 /// administrators, which is Telegram's convention: handing out the right to
 /// hand out rights is the one thing a new administrator does not get by
 /// default.
+///
+/// An administrator somebody else appointed (`can_be_edited` false) is not a
+/// draft at all: nothing can be saved, so the editor reports what they hold,
+/// rights this account lacks included.
 pub fn initial_promotion_rights(
     kind: &ChatKind,
     is_forum: bool,
     member_status: ChatMemberStatus,
     actor: ChatAdministratorRights,
 ) -> ChatAdministratorRights {
+    if let ChatMemberStatus::Administrator {
+        can_be_edited: false,
+        rights,
+    } = member_status
+    {
+        let mut shown = rights;
+        let applicable = applicable_rights(kind, is_forum);
+        for right in AdminRight::ALL {
+            if !applicable.contains(&right) {
+                right.set(&mut shown, false);
+            }
+        }
+        return shown;
+    }
     if let ChatMemberStatus::Administrator { rights, .. } = member_status {
         // Intersected with the actor's own, exactly as a fresh promotion is.
         // TDLib accepts only a subset of the caller's privileges and rejects
@@ -448,10 +471,17 @@ pub fn promotion_status(
         };
     }
 
-    // A basic group's administrators hold every right by definition, so there
-    // is nothing to mask and nothing that could come out empty.
+    // A basic group's administrators hold every right by definition, and the
+    // server is told only "administrator or not". But TDLib reads an
+    // administrator whose rights are all false as an ordinary member
+    // (`DialogParticipantStatus::Administrator` with no flags is `Member`),
+    // so the status must carry a right for the promotion to happen at all;
+    // `can_manage_chat` is the one every administrator holds.
     if matches!(kind, ChatKind::BasicGroup) {
-        return ChatMemberStatus::administrator(ChatAdministratorRights::default());
+        return ChatMemberStatus::administrator(ChatAdministratorRights {
+            can_manage_chat: true,
+            ..ChatAdministratorRights::default()
+        });
     }
 
     let mut rights = ChatAdministratorRights::default();
@@ -475,7 +505,12 @@ pub fn promotion_status(
                 ..ChatAdministratorRights::default()
             })
         }
-        _ => ChatMemberStatus::Member,
+        // An administrator left holding nothing is demoted.
+        ChatMemberStatus::Administrator { .. } => ChatMemberStatus::Member,
+        // Anybody else granted nothing keeps the standing they had: writing
+        // Member would lift a restriction or a ban, or add back someone who
+        // is not in the chat, none of which this dialog showed.
+        other => other,
     }
 }
 
@@ -1280,6 +1315,39 @@ mod tests {
         );
     }
 
+    /// An administrator somebody else appointed cannot be edited, so the
+    /// editor only reports what they hold: a right this account lacks is
+    /// still theirs, and drawing it unticked would state something false.
+    #[test]
+    fn a_locked_administrator_is_shown_with_what_they_hold() {
+        let held = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_delete_messages: true,
+            can_manage_video_chats: true,
+            // A channel's right, which a group has no box for.
+            can_post_messages: true,
+            ..ChatAdministratorRights::default()
+        };
+        let actor = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_delete_messages: true,
+            can_promote_members: true,
+            ..ChatAdministratorRights::default()
+        };
+        let locked = ChatMemberStatus::Administrator {
+            can_be_edited: false,
+            rights: held,
+        };
+        let shown = initial_promotion_rights(&GROUP, false, locked, actor);
+        assert!(shown.can_delete_messages);
+        assert!(
+            shown.can_manage_video_chats,
+            "held by them, though not by this account"
+        );
+        assert!(!shown.can_post_messages, "not a right this chat has");
+        assert!(shown.can_manage_chat);
+    }
+
     /// A right this chat does not offer has no check box and is written as
     /// `false`, so editing an administrator who holds one — a supergroup
     /// that was once a channel — starts without it rather than with a draft
@@ -1614,5 +1682,104 @@ mod tests {
             MemberFilter::available(&ChatKind::BasicGroup, true),
             vec![MemberFilter::Recent]
         );
+    }
+
+    #[test]
+    fn a_basic_group_promotion_carries_a_right_so_tdlib_promotes() {
+        // TDLib turns an administrator with no rights at all into a member.
+        let status = promotion_status(
+            &ChatKind::BasicGroup,
+            false,
+            ChatMemberStatus::Member,
+            ChatAdministratorRights::default(),
+            all_rights(),
+        );
+        let ChatMemberStatus::Administrator { rights, .. } = status else {
+            panic!("a basic-group promotion must write an administrator, got {status:?}");
+        };
+        assert!(rights.can_manage_chat);
+    }
+
+    #[test]
+    fn a_channel_administrator_keeps_the_right_to_manage_live_streams() {
+        assert!(applicable_rights(&CHANNEL, false).contains(&AdminRight::ManageVideoChats));
+        let held = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_post_messages: true,
+            can_manage_video_chats: true,
+            ..ChatAdministratorRights::default()
+        };
+        let current = admin(held);
+        let draft = initial_promotion_rights(&CHANNEL, false, current, all_rights());
+        assert!(draft.can_manage_video_chats);
+        let ChatMemberStatus::Administrator { rights, .. } =
+            promotion_status(&CHANNEL, false, current, draft, all_rights())
+        else {
+            panic!("an administrator with rights stays one");
+        };
+        assert!(rights.can_manage_video_chats);
+    }
+
+    #[test]
+    fn granting_nothing_leaves_a_non_administrator_as_they_were() {
+        let restricted = ChatMemberStatus::Restricted {
+            is_member: true,
+            restricted_until_date: 0,
+            permissions: ChatPermissions::NONE,
+        };
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+        for current in [
+            restricted,
+            banned,
+            ChatMemberStatus::Left,
+            ChatMemberStatus::Member,
+        ] {
+            assert_eq!(
+                promotion_status(
+                    &GROUP,
+                    false,
+                    current,
+                    ChatAdministratorRights::default(),
+                    all_rights()
+                ),
+                current
+            );
+        }
+        // An administrator left with nothing is still demoted.
+        let held = ChatAdministratorRights {
+            can_manage_chat: true,
+            can_delete_messages: true,
+            ..ChatAdministratorRights::default()
+        };
+        assert_eq!(
+            promotion_status(
+                &GROUP,
+                false,
+                admin(held),
+                ChatAdministratorRights::default(),
+                all_rights()
+            ),
+            ChatMemberStatus::Member
+        );
+    }
+
+    #[test]
+    fn someone_who_left_is_neither_added_back_nor_removed() {
+        let left = member_menu(&context(
+            GROUP,
+            ChatMemberStatus::OWNER,
+            ChatMemberStatus::Left,
+        ));
+        let actions = MenuEntry::actions(&left);
+        assert!(!actions.contains(&MemberAction::Reinstate));
+        assert!(!actions.contains(&MemberAction::Remove));
+
+        let banned = ChatMemberStatus::Banned {
+            banned_until_date: 0,
+        };
+        let removed = member_menu(&context(GROUP, ChatMemberStatus::OWNER, banned));
+        assert!(MenuEntry::actions(&removed).contains(&MemberAction::Reinstate));
     }
 }

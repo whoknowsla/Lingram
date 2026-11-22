@@ -274,6 +274,9 @@ fn build(
     });
 
     wire_keys(&dialog);
+    // Each new page and each failure is said while the user is in this
+    // window (invariant 61).
+    announcer.add_root(&window);
     window.connect_close_request({
         let dialog = Rc::downgrade(&dialog);
         move |_| {
@@ -491,12 +494,12 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
         .build();
     dialog.ui.body.append(&scroller);
 
+    // In the order the buttons are laid out after the list: Tab reaches Back
+    // first when there is a question to step back to, and Shift+Tab wraps
+    // round to the last button shown, Cancel (a page of options has no
+    // Send).
     focus::make_single_tab_stop(
         &list,
-        {
-            let cancel = dialog.ui.cancel.clone();
-            move || Some(cancel.clone().upcast())
-        },
         {
             let back = dialog.ui.back.clone();
             let cancel = dialog.ui.cancel.clone();
@@ -507,6 +510,10 @@ fn render_options(dialog: &Rc<Dialog>, subtitle: &str, options: &[ReportOption])
                     cancel.clone().upcast()
                 })
             }
+        },
+        {
+            let cancel = dialog.ui.cancel.clone();
+            move || Some(cancel.clone().upcast())
         },
     );
     focus::ignore_horizontal_arrows(&list);
@@ -640,7 +647,9 @@ fn handle_key(
     state: gtk::gdk::ModifierType,
 ) -> glib::Propagation {
     match key {
-        gtk::gdk::Key::Escape => {
+        // The comment box's own context menu is a popover in this window,
+        // and its Escape is its own (invariant 62).
+        gtk::gdk::Key::Escape if !focus::focus_is_inside_popover(&dialog.ui.window) => {
             dialog.ui.window.close();
             glib::Propagation::Stop
         }

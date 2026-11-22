@@ -270,7 +270,7 @@ impl HistoryLoader {
             // The request ran from the newest message down.
             InitialAnchor::Newest { .. } => true,
             InitialAnchor::Unread { last_message_id } => {
-                messages.iter().any(|m| m.id >= last_message_id)
+                slice_reaches_present(messages, Some(last_message_id))
             }
         }
     }
@@ -409,9 +409,34 @@ impl HistoryLoader {
     }
 }
 
+/// Whether a slice fetched around one message — a jump to it, or a
+/// conversation opened at it — reaches the present: it holds the scope's
+/// newest message (`last_message_id`, read when the slice arrives).
+///
+/// It decides `newest_loaded` for a window built from that slice, which also
+/// gates live insertion. Taking it as false for a slice that does reach the
+/// present left a short history, one that fits the pane, waiting for a
+/// scroll that can never happen, and every new message was only counted as
+/// "below". A scope that cannot name its newest message proves nothing here,
+/// and the caller asks for a newer page to settle it.
+pub fn slice_reaches_present(messages: &[Message], last_message_id: Option<MessageId>) -> bool {
+    last_message_id.is_some_and(|last| messages.iter().any(|m| m.id >= last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slice_holding_the_newest_message_is_at_the_present() {
+        let slice = vec![msg(8), msg(9), msg(10)];
+        assert!(slice_reaches_present(&slice, Some(10)));
+        // Newer than the newest TDLib named: the present moved meanwhile.
+        assert!(slice_reaches_present(&slice, Some(9)));
+        assert!(!slice_reaches_present(&slice, Some(11)));
+        assert!(!slice_reaches_present(&slice, None));
+        assert!(!slice_reaches_present(&[], Some(10)));
+    }
 
     fn msg(id: MessageId) -> Message {
         crate::types::test_message(id, 1_700_000_000 + id, 5, false)

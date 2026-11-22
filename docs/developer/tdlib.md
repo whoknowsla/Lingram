@@ -118,7 +118,7 @@ The callers today are in `crates/tg-core/src/session/auth.rs`
 (`checkAuthenticationCode`, `checkAuthenticationEmailCode`,
 `checkAuthenticationPassword`, `checkAuthenticationPasswordRecoveryCode`,
 `recoverAuthenticationPassword`), `session/account_settings.rs`
-(`setPassword`) and `session/moderation.rs` (`transferChatOwnership`). Any
+(`setPassword`, `checkRecoveryEmailAddressCode`) and `session/moderation.rs` (`transferChatOwnership`). Any
 new request carrying a secret must use it too. Card numbers and security
 codes never reach TDLib at all (see [payments](security.md#payments)).
 

@@ -168,6 +168,42 @@ impl Session {
         Ok(PasswordState::parse(&v))
     }
 
+    /// Sends the code e-mailed to a new recovery address, which is what
+    /// applies a `set_password` that named one. TDLib answers a wrong or
+    /// expired code with the state as it is, not an error, so the caller
+    /// reads the outcome from the state (`PasswordState::change_outcome`).
+    pub async fn check_recovery_email_code(
+        &self,
+        code: Zeroizing<String>,
+    ) -> TdResult<PasswordState> {
+        // Moved into `send_secret`, which wipes every string in it.
+        let request = json!({
+            "@type": "checkRecoveryEmailAddressCode",
+            "code": &*code,
+        });
+        let v = self.handle.send_secret(request).await?;
+        Ok(PasswordState::parse(&v))
+    }
+
+    /// Asks Telegram to e-mail the recovery address's confirmation code again.
+    pub async fn resend_recovery_email_code(&self) -> TdResult<PasswordState> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "resendRecoveryEmailAddressCode"}))
+            .await?;
+        Ok(PasswordState::parse(&v))
+    }
+
+    /// Drops a change that is waiting for its e-mailed code; what was in
+    /// force before it stays.
+    pub async fn cancel_recovery_email_verification(&self) -> TdResult<PasswordState> {
+        let v = self
+            .handle
+            .send_raw(json!({"@type": "cancelRecoveryEmailAddressVerification"}))
+            .await?;
+        Ok(PasswordState::parse(&v))
+    }
+
     // -- Proxies ---------------------------------------------------------
 
     pub async fn proxies(&self) -> TdResult<Vec<ProxyEntry>> {
@@ -505,24 +541,9 @@ impl Session {
         Ok(StorageStats::parse(&v))
     }
 
-    /// Clears the media cache. Negative values mean "TDLib's default", which
-    /// is what every Telegram client's "Clear cache" button does.
+    /// Clears the media cache; see [`clear_cache_request`].
     pub async fn clear_cache(&self) -> TdResult<()> {
-        self.handle
-            .send_raw(json!({
-                "@type": "optimizeStorage",
-                "size": -1,
-                "ttl": -1,
-                "count": -1,
-                "immunity_delay": -1,
-                "file_types": [],
-                "chat_ids": [],
-                "exclude_chat_ids": [],
-                "return_deleted_file_statistics": false,
-                "chat_limit": 0,
-            }))
-            .await
-            .map(drop)
+        self.handle.send_raw(clear_cache_request()).await.map(drop)
     }
 
     pub async fn network_statistics(&self) -> TdResult<NetworkStats> {
@@ -618,9 +639,40 @@ fn add_proxy_request(server: &str, port: u16, kind: &ProxyKind, enable: bool) ->
     })
 }
 
+/// `optimizeStorage` for the "Clear cache" button. Every limit is zero: -1
+/// would select TDLib's background collector limits (keep up to 100 MiB,
+/// anything opened in the last 23 hours, anything made in the last hour),
+/// so a fresh download would survive a button that says "Cache cleared".
+/// TDLib still keeps files in use and secret thumbnails.
+fn clear_cache_request() -> Value {
+    json!({
+        "@type": "optimizeStorage",
+        "size": 0,
+        "ttl": 0,
+        "count": 0,
+        "immunity_delay": 0,
+        "file_types": [],
+        "chat_ids": [],
+        "exclude_chat_ids": [],
+        "return_deleted_file_statistics": false,
+        "chat_limit": 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_cache_asks_for_every_file_not_the_periodic_limits() {
+        let request = clear_cache_request();
+        assert_eq!(request["@type"], "optimizeStorage");
+        for limit in ["size", "ttl", "count", "immunity_delay"] {
+            assert_eq!(request[limit], 0, "{limit}");
+        }
+        assert_eq!(request["file_types"], json!([]));
+        assert_eq!(request["chat_ids"], json!([]));
+    }
 
     #[test]
     fn the_default_auto_delete_time_is_read_from_its_own_answer() {

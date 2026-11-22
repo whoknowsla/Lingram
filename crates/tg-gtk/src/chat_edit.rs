@@ -521,7 +521,7 @@ fn build(
     crate::widgets::close_on_click(&cancel, window);
     save.connect_clicked({
         let editor = Rc::clone(&editor);
-        move |button| editor.save(button)
+        move |_| editor.save()
     });
 
     // A subpage says its own name on arrival: focus moves inside it, and
@@ -990,7 +990,7 @@ impl Editor {
     ///
     /// Sequential rather than concurrent on purpose: the upgrade in the
     /// middle changes which chat the rest of the plan is about.
-    fn save(self: &Rc<Self>, button: &gtk::Button) {
+    fn save(self: &Rc<Self>) {
         // Save stays sensitive while a deletion is out, so this is reachable;
         // a press that does nothing must still say why.
         if !self.saving.begin() {
@@ -998,25 +998,25 @@ impl Editor {
             return;
         }
         if !self.stale.get() {
-            self.save_planned(button);
+            self.save_planned();
             return;
         }
         // The chat is read again before anything is planned against it (see
         // `stale`), inside the same write, so nothing can start under it.
-        button.set_sensitive(false);
+        // Save stays sensitive throughout, here and in `save_planned`: the
+        // write guard already answers a second press, and an insensitive
+        // button would drop the focus that is on it, leaving the keyboard
+        // nowhere after a failure (invariant 65).
         self.set_status(&t!("chat-edit-saving"));
         let editor = Rc::clone(self);
-        let button = button.clone();
         glib::spawn_future_local(async move {
             match editor.reload_state().await {
                 Ok(()) => {
                     editor.stale.set(false);
-                    button.set_sensitive(true);
-                    editor.save_planned(&button);
+                    editor.save_planned();
                 }
                 Err(error) => {
                     editor.saving.end();
-                    button.set_sensitive(true);
                     editor.report(&t!("chat-edit-reread-failed", error = error));
                 }
             }
@@ -1025,7 +1025,7 @@ impl Editor {
 
     /// The rest of [`Editor::save`], against a baseline that is current.
     /// Called with the write already begun; every way out ends it.
-    fn save_planned(self: &Rc<Self>, button: &gtk::Button) {
+    fn save_planned(self: &Rc<Self>) {
         // A cleared name is a rejected rename, not an absent one. `plan`
         // simply omits a blank title, so without this the window would close
         // saying "Nothing was changed" — or save the other changes — while
@@ -1058,10 +1058,8 @@ impl Editor {
                 .announce(Class::Info, &tg_summary::chat_edit_saved_announcement(0));
             return;
         }
-        button.set_sensitive(false);
         self.set_status(&t!("chat-edit-saving"));
         let editor = Rc::clone(self);
-        let button = button.clone();
         glib::spawn_future_local(async move {
             let mut applied = 0;
             let mut failure = None;
@@ -1125,7 +1123,6 @@ impl Editor {
                     };
                     editor.report(&message);
                     editor.saving.end();
-                    button.set_sensitive(true);
                 }
             }
         });

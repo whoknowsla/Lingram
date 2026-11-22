@@ -322,7 +322,10 @@ View article Lingram rendered itself.
   that origin, never from a non-HTTPS one, and its answers go only to a
   shown document that could have asked. A link it opens in the browser
   needs a click in the page or on one of its buttons, at most one every two
-  seconds.
+  seconds, whether it asks through the bridge (`web_app_open_link`) or
+  opens a `target=_blank` link or form (`WebWindow::set_open_outside`). A
+  Telegram link it asks the bridge to follow (`web_app_open_tg_link`) needs
+  the same click, as a navigation to one does (invariant 182).
 - **Answers are data, never script, and never a click.** An event goes
   back to the page as one JSON string literal (`receive_event_script`),
   with U+2028 and U+2029 escaped, so no string from anywhere becomes code.
@@ -350,7 +353,10 @@ View article Lingram rendered itself.
 - **A page cannot hold the keyboard.** From a page's second question
   (`alert`, `confirm`, `prompt`) on, the dialog offers **Stop this page's
   questions**, after which the rest are dismissed until the page loads
-  again.
+  again. A mini app's popups (`web_app_open_popup`) are shown one at a time,
+  and from its second popup on the dialog offers **Stop this app's popups**,
+  after which the rest are answered as closed, unseen, until the app is
+  opened again.
 
 ## Native code
 

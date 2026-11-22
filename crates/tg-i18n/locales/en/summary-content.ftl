@@ -364,6 +364,7 @@ content-restricted-secret-closed = This secret chat was cancelled
 content-restricted-topic-closed = This topic is closed
 content-restricted-blocked-person = You blocked this person. Unblock them to send messages
 content-restricted-blocked-bot = You blocked this bot. Unblock it to write here
+content-restricted-deleted-account = This account was deleted, so messages cannot be sent to it
 
 ## Blocking
 

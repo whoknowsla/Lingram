@@ -143,6 +143,8 @@ admin-event-member-invited = { $actor } added { $subject }
 admin-event-member-left = { $actor } left
 admin-event-member-removed = { $actor } removed { $subject }
 admin-event-member-added-back = { $actor } added { $subject } back
+# An unban that leaves the person outside the chat, free to join again.
+admin-event-member-unbanned = { $actor } lifted { $subject }'s ban
 admin-event-member-restricted = { $actor } restricted { $subject }
 admin-event-member-unrestricted = { $actor } lifted the restrictions on { $subject }
 admin-event-member-promoted = { $actor } promoted { $subject } to administrator

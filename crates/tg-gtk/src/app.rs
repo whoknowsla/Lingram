@@ -2,13 +2,17 @@
 //! account (auth stack ↔ main split view, connection status announcements,
 //! online-state mirroring, shutdown draft flush).
 //!
-//! **Why the window holds a swappable child.** Every widget below this level
+//! **Why the window holds a stack of surfaces.** Every widget below this level
 //! is built against one `Arc<Session>`, so an account is a whole UI, not a
-//! parameter. Switching accounts unparents one surface and parents another —
-//! which is also what keeps the accessibility tree honest: an account that is
-//! not on screen has no chat list, history or composer in AT-SPI at all.
-//! Surfaces are built on first visit and then kept, so switching back returns
-//! to the conversation the user left rather than a reloaded chat list.
+//! parameter. Every surface stays parented in one `gtk::Stack` and switching
+//! accounts only changes its visible child. Only that child is mapped, which
+//! is what keeps the accessibility tree honest: an account that is not on
+//! screen exposes no chat list, history or composer in AT-SPI. A surface is
+//! never removed and parented again, because GTK would assign its accessible
+//! roles a second time (`docs/developer/user-interface.md`, "One surface per
+//! account"). Surfaces are built on first visit and
+//! then kept, so switching back returns to the conversation the user left
+//! rather than a reloaded chat list.
 //!
 //! **Why nothing per-account is bound to the window.** Key controllers and
 //! actions belong to the surface (`nav.*` action group, Escape, the tab keys,
@@ -43,7 +47,12 @@ use crate::{
 /// One account's entire user interface.
 struct SessionUi {
     root: gtk::Widget,
+    /// The one strong reference to the conversation: every closure of the
+    /// surface that reaches it holds it weakly (invariant 183).
     chat_view: Rc<chat_view::ChatView>,
+    /// The conversation's inline host, emptied when the surface goes, so
+    /// nothing else of the surface still reaches the conversation's widgets.
+    conversation_page: adw::NavigationPage,
     call_coordinator: Rc<calls::Coordinator>,
     group_call_coordinator: Rc<group_calls::Coordinator>,
     chats_list: gtk::ListBox,
@@ -57,6 +66,10 @@ struct SessionUi {
     /// toplevel: a surface that is discarded or an application that is
     /// stopping has to take it with it, or it outlives its own widgets.
     conversation_window: adw::Window,
+    /// Set when the conversation window is put away with a chat still open
+    /// in it, to be shown again when the user is next on this surface's
+    /// Chats tab.
+    reveal_pending: Rc<Cell<bool>>,
     /// The split-view preference's listener, which moves this surface's
     /// conversation between hosts. Disconnected when the surface is
     /// discarded: the preferences outlive every surface, and a discarded one
@@ -67,10 +80,23 @@ struct SessionUi {
 
 impl SessionUi {
     fn shutdown(&self) {
-        self.chat_view.flush();
+        // The draft written and the open chat released, and the view let go
+        // of by everything that outlives the surface.
+        self.chat_view.shutdown();
         self.call_coordinator.shutdown();
         self.group_call_coordinator.shutdown();
+        // Out of both hosts: the window's content goes when it is destroyed.
+        self.conversation_page.set_child(None::<&gtk::Widget>);
         self.close_conversation_window();
+    }
+
+    /// Hides split view's window along with the shell window, to come back
+    /// with it: the chat in it stays open.
+    fn put_away_conversation_window(&self) {
+        if self.conversation_window.is_visible() {
+            self.conversation_window.set_visible(false);
+            self.reveal_pending.set(true);
+        }
     }
 
     /// Destroys the split-view window. `hide_on_close` keeps an ordinary
@@ -221,8 +247,25 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
         // other closure holds it weakly, so the window is what keeps the shell
         // alive, and the shell dies with the window. Do not weaken this one.
         let shell = Rc::clone(&shell);
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move |window| {
             let views: Vec<Rc<SessionUi>> = shell.views.borrow().values().cloned().collect();
+            // A call window is an application window of its own, so closing
+            // this one during a call does not quit Lingram. Torn down, the
+            // shell would take every account's notifications with it, and
+            // the call window's way back would present a disposed window,
+            // leaving messaging unreachable until the call ended. So while a
+            // call window is open the shell is only hidden: the call goes on
+            // (a call is a window, not a mode), the way back and a second
+            // launch show this window again, and once the last call window
+            // has gone it is closed for real (below).
+            if other_window_open(&shell.app, window.upcast_ref()) {
+                for view in &views {
+                    view.chat_view.flush();
+                    view.put_away_conversation_window();
+                }
+                window.set_visible(false);
+                return glib::Propagation::Stop;
+            }
             // Every account's draft, not only the one on screen: a surface in
             // the background keeps the conversation it was left on, composer
             // text included.
@@ -239,6 +282,25 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
             glib::Propagation::Proceed
         });
     }
+    {
+        // The shell window was hidden behind a call: when the call windows
+        // are gone, the close the user asked for is carried out.
+        let window = window.downgrade();
+        app.connect_window_removed(move |app, _| {
+            let app = app.clone();
+            let window = window.clone();
+            // After the removal has settled, and outside GTK's own handler.
+            glib::idle_add_local_once(move || {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                if !window.is_visible() && !other_window_open(&app, window.upcast_ref()) {
+                    window.close();
+                }
+            });
+        });
+    }
+    SHELL_WINDOW.with(|shell_window| *shell_window.borrow_mut() = window.downgrade());
     {
         let shell = Rc::downgrade(&shell);
         window.connect_is_active_notify(move |_| {
@@ -275,6 +337,34 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     shell.show(accounts.active());
     warn_once_if_storage_is_unprotected(&shell);
     window.present();
+}
+
+thread_local! {
+    /// The shell window, for a second launch to raise: `windows()` puts the
+    /// most recently focused window first, which may be a call window while
+    /// the shell is hidden behind it.
+    static SHELL_WINDOW: RefCell<glib::WeakRef<adw::ApplicationWindow>> =
+        RefCell::new(glib::WeakRef::new());
+}
+
+/// Raises the shell window if it exists, hidden or not; false when there is
+/// none yet.
+pub fn present_shell() -> bool {
+    match SHELL_WINDOW.with(|shell_window| shell_window.borrow().upgrade()) {
+        Some(window) => {
+            window.present();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether an application window other than `shell` is on screen. Every
+/// such window is a call window (`calls.rs`, `group_calls.rs`).
+fn other_window_open(app: &adw::Application, shell: &gtk::Window) -> bool {
+    app.windows()
+        .iter()
+        .any(|window| window != shell && window.is_visible())
 }
 
 /// Says once, at start-up, when the message database could not be encrypted.
@@ -425,8 +515,11 @@ fn install_notification_action(shell: &Rc<Shell>) {
             }
             shell.switch(account_id);
             if let Some(view) = shell.view(account_id) {
-                (view.open_chat)(chat_id);
+                // The main window first: in split view opening the chat
+                // presents the conversation window, and the window presented
+                // last is the one that gets the keyboard.
                 shell.window.present();
+                (view.open_chat)(chat_id);
             }
         }
     });
@@ -972,6 +1065,23 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
     }
 
+    // The Chats tab's list in view: the search results while a search has
+    // replaced the chat list, the chat list otherwise. Opening a result does
+    // not end the search, so whatever returns from a chat opened there has to
+    // ask: the chat list is then a hidden stack child.
+    let focus_chats_tab: Rc<dyn Fn()> = {
+        let sidebar_stack = sidebar_stack.clone();
+        let chats_list = chats.list.clone();
+        let results_list = search.list.clone();
+        Rc::new(move || {
+            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
+                focus::focus_list(&results_list);
+            } else {
+                focus::focus_list(&chats_list);
+            }
+        })
+    };
+
     // NOTE: never give a container the Presentation role — GTK drops the
     // whole subtree from the accessibility tree, not just the node.
     let navigation_menu = gio::Menu::new();
@@ -1064,23 +1174,41 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // shell window never sees a key pressed in another window.
     install_call_keys(shell, &conversation_window);
     let host = Rc::new(Cell::new(ConversationHost::Inline));
+    // A chat that was open when split view moved the conversation into its
+    // own window, waiting to be shown there until the user is next on this
+    // surface's Chats tab (see the preference's listener below).
+    let reveal_pending = Rc::new(Cell::new(false));
 
+    // Every closure below that reaches the conversation holds it, its page
+    // and its widgets weakly. They are kept by the chat list, the search, the
+    // topic list, the tab stops on the conversation's own widgets and the
+    // controllers on its root, so a strong one kept a discarded surface's
+    // conversation alive: the view itself through a cycle, its widgets
+    // through whatever else of the surface was still held (invariant 183).
+    // `SessionUi::chat_view` is the one strong reference.
     let place_conversation: Rc<dyn Fn(ConversationHost)> = Rc::new({
-        let page = conversation_page.clone();
+        let page = conversation_page.downgrade();
         let conversation_window = conversation_window.clone();
-        let root = chat_view.root.clone();
-        let split = split.clone();
-        move |host| match host {
-            ConversationHost::SeparateWindow => {
-                split.set_show_content(false);
-                split.set_content(None::<&adw::NavigationPage>);
-                page.set_child(None::<&gtk::Widget>);
-                conversation_window.set_content(Some(&root));
-            }
-            ConversationHost::Inline => {
-                conversation_window.set_visible(false);
-                conversation_window.set_content(None::<&gtk::Widget>);
-                page.set_child(Some(&root));
+        let root = chat_view.root.downgrade();
+        let split = split.downgrade();
+        move |host| {
+            let (Some(page), Some(root), Some(split)) =
+                (page.upgrade(), root.upgrade(), split.upgrade())
+            else {
+                return;
+            };
+            match host {
+                ConversationHost::SeparateWindow => {
+                    split.set_show_content(false);
+                    split.set_content(None::<&adw::NavigationPage>);
+                    page.set_child(None::<&gtk::Widget>);
+                    conversation_window.set_content(Some(&root));
+                }
+                ConversationHost::Inline => {
+                    conversation_window.set_visible(false);
+                    conversation_window.set_content(None::<&gtk::Widget>);
+                    page.set_child(Some(&root));
+                }
             }
         }
     });
@@ -1094,15 +1222,21 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // `open_conversation` because it must not consult `shows_topics` again —
     // that is what it just came from.
     let open_scoped: OpenScoped = Rc::new({
-        let conversation_page = conversation_page.clone();
+        let conversation_page = conversation_page.downgrade();
         let conversation_window = conversation_window.clone();
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let host = Rc::clone(&host);
         let split_weak = split_weak.clone();
+        let reveal_pending = Rc::clone(&reveal_pending);
         move |chat_id, topic| {
-            let Some(split) = split_weak.upgrade() else {
+            let (Some(split), Some(chat_view), Some(conversation_page)) = (
+                split_weak.upgrade(),
+                chat_view.upgrade(),
+                conversation_page.upgrade(),
+            ) else {
                 return;
             };
+            reveal_pending.set(false);
             let plan = tg_core::interaction::open_conversation(host.get());
             if plan.attach_inline_page {
                 split.set_content(Some(&conversation_page));
@@ -1124,13 +1258,15 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let session = Arc::clone(session);
         let open_scoped = Rc::clone(&open_scoped);
         let split_weak = split_weak.clone();
-        let closing_view = Rc::clone(&chat_view);
+        let closing_view = Rc::downgrade(&chat_view);
         move |chat_id| {
             // A forum shows its topics, whichever host the conversation
             // itself uses: the list is a step *before* the conversation, not
             // a different place to put it.
             if session.shows_topics(chat_id) {
-                let Some(split) = split_weak.upgrade() else {
+                let (Some(split), Some(closing_view)) =
+                    (split_weak.upgrade(), closing_view.upgrade())
+                else {
                     return;
                 };
                 // Close whatever conversation is open first. Swapping the
@@ -1159,7 +1295,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         // Escape at the topic list is the rung above the conversation's: it
         // detaches the page and returns to the chat list, exactly as closing
         // a conversation does.
-        let chats_list = chats.list.clone();
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
         let split_weak = split_weak.clone();
         // Weak: the list keeps this callback, so a strong one is a cycle.
         let topics_for_close = Rc::downgrade(&topics);
@@ -1171,7 +1307,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 split.set_show_content(false);
                 split.set_content(None::<&adw::NavigationPage>);
             }
-            focus::focus_list(&chats_list);
+            focus_chats_tab();
         });
     }
     {
@@ -1434,8 +1570,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
 
     // -- Auth ↔ main routing ----------------------------------------------
     // Only an account that is being added offers a way out of the sign-in
-    // screen; the first account has nowhere to go back to.
-    let cancel = (shell.accounts.count() > 1).then(|| {
+    // screen; the first account has nowhere to go back to. The way out
+    // removes the slot and deletes its directory, so an account anybody has
+    // signed in to never offers it: the sign-in screen also shows while such
+    // an account connects, and one Escape there deleted it
+    // (`tg_core::accounts::sign_in_may_be_abandoned`).
+    let ever_signed_in = shell
+        .accounts
+        .record(id)
+        .is_some_and(|record| record.is_authorized());
+    let cancel = (shell.accounts.count() > 1 && !ever_signed_in).then(|| {
         let fallback = shell
             .accounts
             .ids()
@@ -1454,7 +1598,22 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             run: Rc::new({
                 let shell = Rc::downgrade(shell);
                 move || {
-                    if let Some(shell) = shell.upgrade() {
+                    let Some(shell) = shell.upgrade() else {
+                        return;
+                    };
+                    // Decided again at the moment of the press: the slot may
+                    // have been signed in to since this surface was built.
+                    let ever_signed_in = shell
+                        .accounts
+                        .record(id)
+                        .is_some_and(|record| record.is_authorized());
+                    let state = shell
+                        .accounts
+                        .session(id)
+                        .map(|session| session.auth_state().borrow().clone());
+                    if state.is_some_and(|state| {
+                        tg_core::accounts::sign_in_may_be_abandoned(ever_signed_in, &state)
+                    }) {
                         shell.cancel_account(id, fallback);
                     }
                 }
@@ -1512,21 +1671,6 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 .is_some_and(|outer| outer.visible_child_name().as_deref() == Some("main"))
         }
     };
-    // The Chats tab's list in view: the search results while a search has
-    // replaced the chat list, the chat list otherwise.
-    let focus_chats_tab: Rc<dyn Fn()> = {
-        let sidebar_stack = sidebar_stack.clone();
-        let chats_list = chats.list.clone();
-        let results_list = search.list.clone();
-        Rc::new(move || {
-            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
-                focus::focus_list(&results_list);
-            } else {
-                focus::focus_list(&chats_list);
-            }
-        })
-    };
-
     // Bound on both hosts, like Search below: in split view the conversation
     // is a window of its own, and the tabs it reaches are in the shell window.
     // On the conversation widget rather than that window, so a call key
@@ -1675,18 +1819,21 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         focus::make_single_tab_stop(
             list,
             {
-                let chat_view = Rc::clone(&chat_view);
+                let chat_view = Rc::downgrade(&chat_view);
                 let entry = search.entry.clone();
                 let host = Rc::clone(&host);
                 // Split view keeps the two windows' focus cycles apart: the
                 // conversation is entered by opening a chat, not by tabbing
                 // into another window.
                 move || {
-                    Some(if chat_view.is_open() && !host.get().is_separate_window() {
-                        chat_view.first_header_widget()
-                    } else {
-                        entry.clone().upcast()
-                    })
+                    Some(
+                        match chat_view.upgrade().filter(|chat_view| {
+                            chat_view.is_open() && !host.get().is_separate_window()
+                        }) {
+                            Some(chat_view) => chat_view.first_header_widget(),
+                            None => entry.clone().upcast(),
+                        },
+                    )
                 }
             },
             {
@@ -1696,12 +1843,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         );
     }
 
+    // The conversation's own tab stops. The closures live as long as the
+    // widgets they are attached to, which the view owns, so each holds the
+    // view weakly (invariant 139) and has no neighbour once it is gone.
     focus::make_single_tab_stop(
         &chat_view.history_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             let leave = Rc::clone(&leave_conversation);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 chat_view
                     .reactions_focus_widget()
                     .or_else(|| chat_view.bot_focus_widget())
@@ -1712,8 +1863,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
         },
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 chat_view
                     .action_bar_last_widget()
                     .or_else(|| Some(chat_view.search_button_widget()))
@@ -1724,23 +1876,23 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     focus::make_single_tab_stop(
         &chat_view.voice_call_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.video_call_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.video_call_button_widget())
         },
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.title_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.title_button_widget())
         },
     );
     focus::make_single_tab_stop(
         &chat_view.video_call_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.search_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.search_button_widget())
         },
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.voice_call_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.voice_call_button_widget())
         },
     );
     // A group's video-chat control sits where the one-to-one call buttons sit
@@ -1749,12 +1901,13 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     focus::make_single_tab_stop(
         &chat_view.video_chat_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.search_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.search_button_widget())
         },
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 Some(if chat_view.video_call_button_widget().is_visible() {
                     chat_view.video_call_button_widget()
                 } else {
@@ -1766,8 +1919,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     focus::make_single_tab_stop(
         &chat_view.profile_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.title_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.title_button_widget())
         },
         {
             let leave = Rc::clone(&leave_conversation);
@@ -1777,8 +1930,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     focus::make_single_tab_stop(
         &chat_view.title_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 Some(if chat_view.voice_call_button_widget().is_visible() {
                     chat_view.voice_call_button_widget()
                 } else if chat_view.video_chat_button_widget().is_visible() {
@@ -1789,23 +1943,25 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
         },
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.profile_button_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.profile_button_widget())
         },
     );
     focus::make_single_tab_stop(
         &chat_view.search_button_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 chat_view
                     .action_bar_first_widget()
                     .or_else(|| Some(chat_view.history_focus_widget()))
             }
         },
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 Some(if chat_view.video_chat_button_widget().is_visible() {
                     chat_view.video_chat_button_widget()
                 } else if chat_view.video_call_button_widget().is_visible() {
@@ -1823,9 +1979,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     focus::make_single_tab_stop(
         &chat_view.bot_list_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             let leave = Rc::clone(&leave_conversation);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 chat_view
                     .attach_button_widget()
                     .or_else(|| chat_view.emoji_button_widget())
@@ -1836,17 +1993,18 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         {
             // Not `history_focus_widget`: that answers "where was the
             // cursor", which a bot's edit of its own message invalidates.
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.bot_owner_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.bot_owner_widget())
         },
     );
 
     focus::make_single_tab_stop(
         &chat_view.reactions_list_widget(),
         {
-            let chat_view = Rc::clone(&chat_view);
+            let chat_view = Rc::downgrade(&chat_view);
             let leave = Rc::clone(&leave_conversation);
             move || {
+                let chat_view = chat_view.upgrade()?;
                 chat_view
                     .bot_focus_widget()
                     .or_else(|| chat_view.attach_button_widget())
@@ -1856,8 +2014,8 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             }
         },
         {
-            let chat_view = Rc::clone(&chat_view);
-            move || Some(chat_view.history_focus_widget())
+            let chat_view = Rc::downgrade(&chat_view);
+            move || Some(chat_view.upgrade()?.history_focus_widget())
         },
     );
 
@@ -1921,7 +2079,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         (chat_view.root.clone(), true),
     ] {
         let chats = Rc::clone(&chats);
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let prefs = prefs.clone();
         let start_call = Rc::clone(&start_call);
         let controller = gtk::EventControllerKey::new();
@@ -1939,8 +2097,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             let row = (!in_conversation)
                 .then(|| chats.chat_with_focus())
                 .flatten();
-            let conversation = (chat_view.is_open() && chat_view.root.is_mapped())
-                .then(|| chat_view.current_chat_id());
+            let conversation = chat_view
+                .upgrade()
+                .filter(|chat_view| chat_view.is_open() && chat_view.root.is_mapped())
+                .map(|chat_view| chat_view.current_chat_id());
             start_call(media, row.or(conversation));
             glib::Propagation::Stop
         });
@@ -1959,13 +2119,39 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     {
         let conversation_root = chat_view.root.clone();
         let entry = search.entry.clone();
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let main_window = window.clone();
         let prefs = prefs.clone();
+        let tabs = tabs.clone();
+        let announcer = announcer.clone();
+        let host = Rc::clone(&host);
+        let showing_tabs = showing_tabs.clone();
         let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
+            // Both searches are on the Chats tab, behind the sign-in screen
+            // until it is done; that screen keeps its keys.
+            if !showing_tabs() {
+                return glib::Propagation::Proceed;
+            }
+            let Some(chat_view) = chat_view.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            // From another tab the search is hidden, and `grab_focus` does not
+            // check mapping: focus would move into an entry nobody can see.
+            // The key takes the user to the tab first, said as the tab keys
+            // say it.
+            let show_chats_tab = || {
+                if tabs.visible_child_name().as_deref() != Some(ShellTab::Chats.id()) {
+                    tabs.set_visible_child_name(ShellTab::Chats.id());
+                    announcer.announce(Class::Urgent, &shell_tab_label(ShellTab::Chats));
+                }
+            };
             let keymap = prefs.keymap();
             let in_conversation = keymap.matches(Command::SearchConversation, chord);
             if in_conversation && chat_view.is_open() {
+                // Inline, the conversation is on the Chats tab too.
+                if !host.get().is_separate_window() {
+                    show_chats_tab();
+                }
                 chat_view.open_message_search();
                 return glib::Propagation::Stop;
             }
@@ -1973,6 +2159,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 // The search box lives in the shell window, so reaching it
                 // from the conversation window is a move between windows.
                 main_window.present();
+                show_chats_tab();
                 entry.grab_focus();
                 return glib::Propagation::Stop;
             }
@@ -2010,7 +2197,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // a search in a window the user was not in, or swallowed Escape
     // entirely, instead of cancelling a reply or closing the chat (O200).
     {
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let search = Rc::clone(&search);
         let shell_window: gtk::Window = window.clone().upcast();
         let chats_list = chats.list.clone();
@@ -2049,9 +2236,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 }
                 return glib::Propagation::Stop;
             }
-            // The Settings tab owns Escape while a category page is open: it
-            // means "back to the category list", and must not reach past the
-            // tab to close a conversation waiting on the other one. A
+            // The Settings tab owns Escape: with a category page open it means
+            // "back to the category list", and on the list it goes back to
+            // the Chats tab, as on Contacts. It never reaches past the tab:
+            // the conversation ladder would cancel a reply or close a chat
+            // waiting on the hidden Chats tab, and put focus there. A
             // drop-down's list or a menu on the page answers the key itself
             // (invariant 62): popping the page under it would close both.
             if tab_in_view
@@ -2060,10 +2249,16 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 if focus::focus_is_inside_popover(&shell_window) {
                     return glib::Propagation::Proceed;
                 }
-                if settings_for_escape.go_back() {
-                    return glib::Propagation::Stop;
+                if !settings_for_escape.go_back() {
+                    tabs_for_escape.set_visible_child_name(ShellTab::Chats.id());
+                    focus_chats_tab();
+                    announcer.announce(Class::Urgent, &shell_tab_label(ShellTab::Chats));
                 }
+                return glib::Propagation::Stop;
             }
+            let Some(chat_view) = chat_view.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let mut context = chat_view.escape_context();
             context.focus_in_search = !in_conversation_window
                 && focus::is_within(
@@ -2114,7 +2309,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // window is presented first — a hidden window must never be left holding
     // the keyboard.
     {
-        let chats_list = chats.list.clone();
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
         let split = split.downgrade();
         let conversation_window = conversation_window.clone();
         let main_window = window.clone();
@@ -2124,7 +2319,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let topics_for_return = Rc::downgrade(&topics);
         let topics_page_for_return = topics_page.clone();
         let returning_to_topics = Rc::downgrade(&chat_view);
+        let reveal_pending = Rc::clone(&reveal_pending);
         chat_view.connect_close(move || {
+            reveal_pending.set(false);
             // A conversation opened from a topic list unwinds to that list,
             // not to the chat list: one Escape, one rung.
             let in_topic = returning_to_topics
@@ -2159,8 +2356,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 conversation_window.set_visible(false);
                 main_window.present();
             }
+            // The list on screen: a chat opened from the search results
+            // returns to the results, which still cover the chat list.
             if plan.focus_chat_list {
-                focus::focus_list(&chats_list);
+                focus_chats_tab();
             }
         });
     }
@@ -2169,9 +2368,9 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // thing Escape does: close the conversation. `hide_on_close` keeps the
     // window (and the widgets in it) alive to be shown again.
     {
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         conversation_window.connect_close_request(move |_| {
-            if chat_view.is_open() {
+            if let Some(chat_view) = chat_view.upgrade().filter(|chat_view| chat_view.is_open()) {
                 chat_view.close();
             }
             glib::Propagation::Proceed
@@ -2195,10 +2394,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // is in; the shell window going inactive because they moved into the
     // conversation is not the user going away.
     {
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let shell = Rc::downgrade(shell);
         let sync = Rc::new(move || {
-            chat_view.window_activity_changed();
+            if let Some(chat_view) = chat_view.upgrade() {
+                chat_view.window_activity_changed();
+            }
             // Leaving Lingram from here deactivates no other window, so this
             // is the only signal that the user has gone.
             if let Some(shell) = shell.upgrade() {
@@ -2216,17 +2417,82 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // is what puts the conversation in its window at start-up: the widgets
     // are built inline, so `host` starts there and the first run relocates
     // them if the preference says so.
+    //
+    // The open chat is never opened again to show it in its new host. That
+    // would drop its scope (a channel post's comments became the whole
+    // discussion group, a forum topic gave way to the topic list), and it
+    // presented the window and moved focus for every account, the hidden
+    // ones included, while the user was on the Settings tab where the switch
+    // is. The widget keeps its state through the move, so only the host is
+    // re-attached: inline, the page goes back beside the chat list without
+    // taking focus; in split view, the window is shown when the user is next
+    // on this surface's Chats tab (`reveal`).
+    let reveal: Rc<dyn Fn()> = Rc::new({
+        let pending = Rc::clone(&reveal_pending);
+        let outer = outer.downgrade();
+        let tabs = tabs.downgrade();
+        let chat_view = Rc::downgrade(&chat_view);
+        let conversation_window = conversation_window.downgrade();
+        let host = Rc::clone(&host);
+        move || {
+            let (Some(outer), Some(tabs), Some(chat_view), Some(window)) = (
+                outer.upgrade(),
+                tabs.upgrade(),
+                chat_view.upgrade(),
+                conversation_window.upgrade(),
+            ) else {
+                return;
+            };
+            let on_chats_tab = outer.is_mapped()
+                && outer.visible_child_name().as_deref() == Some("main")
+                && tabs.visible_child_name().as_deref() == Some(ShellTab::Chats.id());
+            if !pending.get() || !on_chats_tab {
+                return;
+            }
+            pending.set(false);
+            if !chat_view.is_open() || !host.get().is_separate_window() {
+                return;
+            }
+            window.present();
+            // Where opening the chat would have put focus: the message box,
+            // or the history when the chat has none.
+            match chat_view.composer_widget() {
+                Some(composer) => composer.grab_focus(),
+                None => chat_view.history_focus_widget().grab_focus(),
+            };
+        }
+    });
+    // After the key or switch that brought the user here has done its own
+    // focusing, so the conversation window is where they end up.
+    let reveal_later = {
+        let reveal = Rc::clone(&reveal);
+        move || {
+            let reveal = Rc::clone(&reveal);
+            glib::idle_add_local_once(move || reveal());
+        }
+    };
+    {
+        let reveal_later = reveal_later.clone();
+        tabs.connect_visible_child_name_notify(move |_| reveal_later());
+    }
+    outer.connect_map(move |_| reveal_later());
     let host_listener = {
         let host = Rc::clone(&host);
         let place = Rc::clone(&place_conversation);
-        let open = Rc::clone(&open_conversation);
-        let chat_view = Rc::clone(&chat_view);
+        let chat_view = Rc::downgrade(&chat_view);
         let announcer = announcer.clone();
+        let split_weak = split_weak.clone();
+        let conversation_page = conversation_page.downgrade();
+        let reveal_pending = Rc::clone(&reveal_pending);
+        let reveal = Rc::clone(&reveal);
         // The first run is the initial placement, not a change the user made.
         let announce_change = Cell::new(false);
         prefs.connect_changed_until(move |settings| {
             let announce = announce_change.replace(true);
             let wanted = ConversationHost::from_preference(settings.split_view);
+            let Some(chat_view) = chat_view.upgrade() else {
+                return;
+            };
             let Some(relocation) = tg_core::interaction::relocate_conversation(
                 host.get(),
                 wanted,
@@ -2234,11 +2500,24 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
             ) else {
                 return;
             };
-            let chat_id = chat_view.current_chat_id();
             host.set(relocation.host);
             place(relocation.host);
+            reveal_pending.set(false);
             if relocation.reopen {
-                open(chat_id);
+                match relocation.host {
+                    ConversationHost::Inline => {
+                        if let (Some(split), Some(conversation_page)) =
+                            (split_weak.upgrade(), conversation_page.upgrade())
+                        {
+                            split.set_content(Some(&conversation_page));
+                            split.set_show_content(true);
+                        }
+                    }
+                    ConversationHost::SeparateWindow => {
+                        reveal_pending.set(true);
+                        reveal();
+                    }
+                }
             }
             if !announce {
                 return;
@@ -2326,6 +2605,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     SessionUi {
         root: outer.upcast(),
         chat_view,
+        conversation_page,
         call_coordinator,
         group_call_coordinator,
         chats_list: chats.list.clone(),
@@ -2341,6 +2621,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         },
         focus_auth: Rc::clone(&auth_view.focus),
         conversation_window,
+        reveal_pending,
         host_listener,
     }
 }
@@ -2528,5 +2809,91 @@ mod tests {
             })
             .collect();
         assert_eq!(targets, vec![0, 3]);
+    }
+
+    /// A surface discarded on sign-out or account removal frees its
+    /// conversation, built and discarded through the real
+    /// `build_session_ui` and `Shell::discard_view`. Every closure of the
+    /// surface that reaches the conversation used to hold it strongly, and
+    /// those on the conversation's own widgets made a cycle, so the view, its
+    /// widget tree, its player and its closed session stayed alive until
+    /// Lingram quit (invariant 183).
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_discarded_surface_frees_its_conversation() {
+        crate::process_globals::with_gtk(|| {
+            // As in the conversation's own teardown test: a database
+            // directory that cannot be made, so TDLib is never given
+            // parameters and nothing signs in or reaches the network.
+            tg_core::td_disable_logging();
+            let scratch = tg_core::private_files::Scratch::new("surface-teardown");
+            let taken = scratch.join("taken");
+            tg_core::private_files::create_new_file(&taken).expect("a file in the scratch");
+            let credentials = tg_core::config::ApiCredentials {
+                api_id: 1,
+                api_hash: String::new(),
+            };
+            let session = Session::start(&credentials, taken.join("database"));
+
+            // The shell `build_window` makes, without its listeners: a
+            // registered application, its window, and the stack the
+            // surfaces are parented in.
+            let app = adw::Application::builder()
+                .application_id("dev.lingram.Lingram.SurfaceTeardownTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>)
+                .expect("the test application registers");
+            let prefs = Prefs::in_memory();
+            let window = adw::ApplicationWindow::new(&app);
+            let content = gtk::Stack::new();
+            window.set_content(Some(&content));
+            let shell = Rc::new(Shell {
+                app: app.clone(),
+                window: window.clone(),
+                announcer: Announcer::new(&window),
+                audio: crate::audio::Audio::new(&prefs),
+                prefs,
+                accounts: AccountManager::new(credentials, scratch.join("accounts")),
+                content,
+                views: Rc::new(RefCell::new(HashMap::new())),
+                showing: Cell::new(None),
+                notification_tasks: RefCell::new(HashMap::new()),
+            });
+            // What `Shell::show` does for an account that has no surface yet.
+            let surface = Rc::new(build_session_ui(&shell, 0, &session));
+            shell.content.add_named(&surface.root, Some("account-0"));
+            shell.views.borrow_mut().insert(0, Rc::clone(&surface));
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            let view = Rc::downgrade(&surface.chat_view);
+            let state = surface.chat_view.downgrade_state();
+            let widgets = surface.chat_view.root.downgrade();
+            drop(surface);
+            shell.discard_view(0);
+            while context.iteration(false) {}
+            let views_held = view.strong_count();
+            let state_held = state.strong_count();
+            let widgets_alive = widgets.upgrade().is_some();
+
+            // Closed before asserting, so a failure does not leave a TDLib
+            // client running into the process's exit.
+            window.destroy();
+            context.block_on(session.close());
+
+            assert_eq!(
+                views_held, 0,
+                "the discarded surface's conversation is still held"
+            );
+            assert_eq!(
+                state_held, 0,
+                "the discarded surface's conversation state is still held"
+            );
+            assert!(
+                !widgets_alive,
+                "the discarded surface's conversation widgets are still alive"
+            );
+        });
     }
 }

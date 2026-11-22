@@ -72,6 +72,10 @@ web-app-phone-failed = Your phone number could not be sent: { $error }
 web-app-consent-failed = That could not be done: { $error }
 # Said once when an app tries to open a web link the user did not ask for.
 web-app-link-refused = The app tried to open a link by itself. Lingram did not open it.
+# Offered from a mini app's second popup on, so an app that keeps opening
+# popups cannot hold the keyboard.
+web-app-popups-stop = Stop this app's popups
+web-app-popups-stopped = This app's further popups are dismissed until it is opened again.
 web-app-close-heading = Close the mini app of { $bot }?
 web-app-close-body = Changes you made in it may not be saved.
 web-app-close-anyway = Close anyway

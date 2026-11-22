@@ -836,8 +836,27 @@ pub(crate) fn save(
             .initial_name(&suggested)
             .modal(true)
             .build();
-        let Ok(destination) = dialog.save_future(Some(&parent)).await else {
-            return; // cancelled
+        let destination = match dialog.save_future(Some(&parent)).await {
+            Ok(destination) => destination,
+            // Dismissing the dialog is the user's answer, and says nothing.
+            Err(error)
+                if error.matches(gtk::DialogError::Dismissed)
+                    || error.matches(gtk::DialogError::Cancelled) =>
+            {
+                return;
+            }
+            // A dialog that could not open, a file-chooser portal that
+            // failed, arrives the same way, after the user pressed Save or
+            // heard "choose where to save it": silence would leave them
+            // waiting for a dialog that never comes.
+            Err(error) => {
+                tracing::warn!(%error, "the save dialog failed");
+                announcer.announce(
+                    Class::Urgent,
+                    &t!("media-save-failed", error = error.message()),
+                );
+                return;
+            }
         };
         let Some(destination) = destination.path() else {
             announcer.announce(Class::Urgent, &t!("media-location-not-writable"));
@@ -917,20 +936,29 @@ fn shell(parent: &gtk::Window, announcer: &Announcer, title: &str) -> (gtk::Wind
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let closable = window.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape {
-            // A popup owns Escape while it is up: this controller captures at
-            // the window, so without the check the first Escape out of the
-            // speed list would close the whole player instead of the list.
-            if crate::focus::focus_is_inside_popover(&closable) {
-                return glib::Propagation::Proceed;
+    // Weakly: the controller belongs to the window, and a window that holds
+    // itself is never disposed (invariant 167), so its `destroy` handlers,
+    // which stop the players' timers, would never run.
+    keys.connect_key_pressed(glib::clone!(
+        #[weak]
+        window,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                // A popup owns Escape while it is up: this controller captures
+                // at the window, so without the check the first Escape out of
+                // the speed list would close the whole player instead of the
+                // list.
+                if crate::focus::focus_is_inside_popover(&window) {
+                    return glib::Propagation::Proceed;
+                }
+                window.close();
+                return glib::Propagation::Stop;
             }
-            closable.close();
-            return glib::Propagation::Stop;
+            glib::Propagation::Proceed
         }
-        glib::Propagation::Proceed
-    });
+    ));
     window.add_controller(keys);
 
     (window, content)
@@ -1070,6 +1098,10 @@ struct VideoPlayer {
 struct PlayerCore {
     generation: Cell<u64>,
     state: Cell<PlayerState>,
+    /// No backend has reported playing or paused yet: the file is still
+    /// being opened. `Idle` alone would name the button "Finished" for a
+    /// file that has not started, while GStreamer's probe takes seconds.
+    loading: Cell<bool>,
     /// Output level, 1.0 being the file's own. Owned here rather than read
     /// back from the backend, so it survives the libmpv-to-GStreamer
     /// fallback and reads the same whichever one is playing.
@@ -1098,6 +1130,7 @@ impl PlayerCore {
         Self {
             generation: Cell::new(0),
             state: Cell::new(PlayerState::Idle),
+            loading: Cell::new(true),
             volume: Cell::new(env.prefs.get().media_volume),
             prefs: env.prefs.clone(),
             listeners: RefCell::new(Vec::new()),
@@ -1108,8 +1141,16 @@ impl PlayerCore {
         }
     }
 
-    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+    fn connect_state(&self, handler: impl Fn(ButtonState) + 'static) {
         self.listeners.borrow_mut().push(Rc::new(handler));
+    }
+
+    fn shown(&self) -> ButtonState {
+        if self.loading.get() {
+            ButtonState::Loading
+        } else {
+            ButtonState::Player(self.state.get())
+        }
     }
 
     /// Invalidates whatever is in flight: a backend answering for an earlier
@@ -1120,8 +1161,28 @@ impl PlayerCore {
         generation
     }
 
+    /// A backend's state. Playing or paused ends the loading; `Idle` does
+    /// not, since a backend being replaced reports it on its way out.
     fn set_state(&self, state: PlayerState) {
-        if self.state.replace(state) == state {
+        self.change(|core| {
+            core.state.set(state);
+            if state != PlayerState::Idle {
+                core.loading.set(false);
+            }
+        });
+    }
+
+    /// A backend is being started, by a fallback or for the first time.
+    fn start_loading(&self) {
+        self.change(|core| core.loading.set(true));
+    }
+
+    /// Runs `edit` and tells the listeners if what the button shows changed.
+    fn change(&self, edit: impl FnOnce(&Self)) {
+        let before = self.shown();
+        edit(self);
+        let after = self.shown();
+        if before == after {
             return;
         }
         // Copied out first: a `for` loop keeps the `borrow()` guard of its
@@ -1130,7 +1191,7 @@ impl PlayerCore {
         // still borrowed.
         let listeners = self.listeners.borrow().clone();
         for listener in listeners {
-            listener(state);
+            listener(after);
         }
     }
 
@@ -1143,7 +1204,10 @@ impl PlayerCore {
     /// Last resort: nothing here can play the file, so hand it to the desktop
     /// once and say so.
     fn final_failure(&self, message: &str) {
-        self.set_state(PlayerState::Idle);
+        self.change(|core| {
+            core.state.set(PlayerState::Idle);
+            core.loading.set(false);
+        });
         self.announcer.announce(Class::Urgent, message);
         if !self.opened_externally.replace(true) {
             open_externally(None, &self.path, &self.announcer);
@@ -1178,12 +1242,12 @@ impl VideoPlayer {
         player
     }
 
-    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+    fn connect_state(&self, handler: impl Fn(ButtonState) + 'static) {
         self.inner.core.connect_state(handler);
     }
 
-    fn state(&self) -> PlayerState {
-        self.inner.core.state.get()
+    fn shown(&self) -> ButtonState {
+        self.inner.core.shown()
     }
 
     fn toggle(&self) -> PlayerState {
@@ -1318,6 +1382,8 @@ impl VideoPlayer {
     }
 
     fn start_gstreamer(&self) {
+        // The probe and the stream listing come first and take seconds.
+        self.inner.core.start_loading();
         let generation = self.next_generation();
         let weak = Rc::downgrade(&self.inner);
         let wanted = {
@@ -1385,7 +1451,12 @@ impl VideoPlayer {
         }
         {
             let weak = Rc::downgrade(&self.inner);
-            media.connect_ended_notify(move |_| {
+            media.connect_ended_notify(move |media| {
+                // Also notified when `ended` goes back to false, as playing
+                // or seeking after the end makes it; that is no ending.
+                if !media.is_ended() {
+                    return;
+                }
                 if let Some(inner) = weak.upgrade().filter(|i| i.core.is_current(generation)) {
                     inner
                         .core
@@ -1420,6 +1491,8 @@ impl VideoPlayer {
             .core
             .announcer
             .announce(Class::Info, &t!("media-mpv-video-failed"));
+        // Before the stop, whose `Idle` would otherwise read as finished.
+        self.inner.core.start_loading();
         // The generation is still this backend's, so the state `stop`
         // reports comes straight back through `set_state`; the borrow is
         // released before that can happen.
@@ -1580,11 +1653,8 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
     content.append(&elapsed);
     content.append(&external_button(&window, announcer, path));
 
-    {
-        let play = play.clone();
-        player.connect_state(move |state| update_play_button(&play, state, PlayerKind::Video));
-    }
-    update_play_button(&play, player.state(), PlayerKind::Video);
+    player.connect_state(play_button_follower(&play, PlayerKind::Video));
+    update_play_button(&play, player.shown(), PlayerKind::Video);
     play.connect_clicked(glib::clone!(
         #[strong]
         player,
@@ -1691,7 +1761,7 @@ fn present_video(parent: &gtk::Window, env: &MediaEnv, title: &str, path: &str) 
     play.grab_focus();
 }
 
-type PlaybackStateHandler = Rc<dyn Fn(PlayerState)>;
+type PlaybackStateHandler = Rc<dyn Fn(ButtonState)>;
 
 #[derive(Clone)]
 struct AudioPlayer {
@@ -1727,12 +1797,12 @@ impl AudioPlayer {
         player
     }
 
-    fn connect_state(&self, handler: impl Fn(PlayerState) + 'static) {
+    fn connect_state(&self, handler: impl Fn(ButtonState) + 'static) {
         self.inner.core.connect_state(handler);
     }
 
-    fn state(&self) -> PlayerState {
-        self.inner.core.state.get()
+    fn shown(&self) -> ButtonState {
+        self.inner.core.shown()
     }
 
     fn rate(&self) -> f64 {
@@ -1742,6 +1812,12 @@ impl AudioPlayer {
     fn toggle(&self) -> PlayerState {
         let state = match self.backend() {
             Some(AudioBackend::Mpv(player)) => player.toggle(),
+            // The voice player lets its stream go at the end, and toggling
+            // nothing did nothing. Play after the end starts the file again.
+            Some(AudioBackend::Gstreamer(player)) if player.token().is_none() => {
+                player.play("window", &self.inner.core.path, self.inner.rate.get());
+                player.state()
+            }
             Some(AudioBackend::Gstreamer(player)) => player.toggle(),
             None => PlayerState::Idle,
         };
@@ -1903,6 +1979,7 @@ impl AudioPlayer {
             .core
             .announcer
             .announce(Class::Info, &t!("media-mpv-audio-failed"));
+        self.inner.core.start_loading();
         // Released before `stop`, whose state comes straight back here.
         let backend = self.inner.backend.borrow_mut().take();
         if let Some(AudioBackend::Mpv(player)) = backend {
@@ -1981,13 +2058,8 @@ fn present_audio(
     // The button follows the stream rather than predicting it: with
     // GStreamer, playback can fail asynchronously, and a label that lies
     // about the state is worse than no label.
-    {
-        let play = play.clone();
-        player.connect_state(move |state| {
-            update_play_button(&play, state, PlayerKind::Audio);
-        });
-    }
-    update_play_button(&play, player.state(), PlayerKind::Audio);
+    player.connect_state(play_button_follower(&play, PlayerKind::Audio));
+    update_play_button(&play, player.shown(), PlayerKind::Audio);
 
     play.connect_clicked(glib::clone!(
         #[strong]
@@ -2216,8 +2288,25 @@ fn elapsed_label(position: f64, duration: f64) -> String {
     )
 }
 
+/// What a play button shows: the player's state, or that the file is still
+/// being opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonState {
+    Loading,
+    Player(PlayerState),
+}
+
 /// The word painted on a play button, and its full accessible name.
-fn play_button_text(state: PlayerState, kind: PlayerKind) -> (String, String) {
+fn play_button_text(shown: ButtonState, kind: PlayerKind) -> (String, String) {
+    let state = match shown {
+        ButtonState::Loading => {
+            return match kind {
+                PlayerKind::Video => (t!("common-loading"), t!("media-loading-video")),
+                PlayerKind::Audio => (t!("common-loading"), t!("media-loading-audio")),
+            };
+        }
+        ButtonState::Player(state) => state,
+    };
     match (state, kind) {
         (PlayerState::Playing, PlayerKind::Video) => (t!("media-pause"), t!("media-pause-video")),
         (PlayerState::Playing, PlayerKind::Audio) => (t!("media-pause"), t!("media-pause-audio")),
@@ -2232,11 +2321,11 @@ fn play_button_text(state: PlayerState, kind: PlayerKind) -> (String, String) {
     }
 }
 
-fn update_play_button(button: &gtk::Button, state: PlayerState, kind: PlayerKind) {
-    let (action, accessible) = play_button_text(state, kind);
-    let icon = match state {
-        PlayerState::Playing => "media-playback-pause-symbolic",
-        PlayerState::Paused | PlayerState::Idle => "media-playback-start-symbolic",
+fn update_play_button(button: &gtk::Button, shown: ButtonState, kind: PlayerKind) {
+    let (action, accessible) = play_button_text(shown, kind);
+    let icon = match shown {
+        ButtonState::Player(PlayerState::Playing) => "media-playback-pause-symbolic",
+        _ => "media-playback-start-symbolic",
     };
     // The visual is a picture and the word beside it; both are paint, and
     // the button's name is set below either way.
@@ -2250,6 +2339,19 @@ fn update_play_button(button: &gtk::Button, state: PlayerState, kind: PlayerKind
         child = widget.next_sibling();
     }
     button.update_property(&[gtk::accessible::Property::Label(&accessible)]);
+}
+
+/// Keeps the play button's name on the player's state. The button is held
+/// weakly: its own clicked handler holds the player, and the player holding
+/// the button back would keep both, and the backend behind them, alive after
+/// the window has gone.
+fn play_button_follower(play: &gtk::Button, kind: PlayerKind) -> impl Fn(ButtonState) + 'static {
+    let play = play.downgrade();
+    move |shown| {
+        if let Some(play) = play.upgrade() {
+            update_play_button(&play, shown, kind);
+        }
+    }
 }
 
 fn player_play_button(kind: PlayerKind) -> gtk::Button {
@@ -2269,7 +2371,7 @@ fn player_play_button(kind: PlayerKind) -> gtk::Button {
         .halign(gtk::Align::Center)
         .css_classes(["pill", "suggested-action"])
         .build();
-    update_play_button(&button, PlayerState::Playing, kind);
+    update_play_button(&button, ButtonState::Player(PlayerState::Playing), kind);
     // Only the audio window has a speed control.
     button.update_property(&[gtk::accessible::Property::Description(
         &tg_summary::player_button_description(kind == PlayerKind::Audio),
@@ -2364,8 +2466,12 @@ fn external_button(window: &gtk::Window, announcer: &Announcer, path: &str) -> g
     button.update_property(&[gtk::accessible::Property::Label(&label)]);
     let path = path.to_owned();
     let announcer = announcer.clone();
-    let window = window.clone();
+    // Weakly, for the reason `shell` gives: the button is inside the window.
+    let window = window.downgrade();
     button.connect_clicked(move |_| {
+        let Some(window) = window.upgrade() else {
+            return;
+        };
         // A risky file is confirmed in a dialog, and that dialog cannot hang
         // off the player that is closing here: it would be refused or
         // dismissed as Cancel before the user heard the question. The window
@@ -2601,25 +2707,37 @@ mod tests {
 
     #[test]
     fn play_button_says_what_it_plays() {
-        use super::{play_button_text, PlayerKind};
+        use super::{play_button_text, ButtonState, PlayerKind};
         use crate::voice::PlayerState;
         // The English names the old "{action}{noun}" produced, word for word.
         assert_eq!(
-            play_button_text(PlayerState::Playing, PlayerKind::Video),
+            play_button_text(ButtonState::Player(PlayerState::Playing), PlayerKind::Video),
             ("Pause".to_owned(), "Pause video".to_owned())
         );
         assert_eq!(
-            play_button_text(PlayerState::Idle, PlayerKind::Audio),
+            play_button_text(ButtonState::Player(PlayerState::Idle), PlayerKind::Audio),
             ("Finished".to_owned(), "Finished audio".to_owned())
+        );
+        // A file still being opened has not finished.
+        assert_eq!(
+            play_button_text(ButtonState::Loading, PlayerKind::Video),
+            ("Loading…".to_owned(), "Loading video".to_owned())
         );
         tg_i18n::with_language("tr", || {
             assert_eq!(
-                play_button_text(PlayerState::Paused, PlayerKind::Video),
+                play_button_text(ButtonState::Player(PlayerState::Paused), PlayerKind::Video),
                 ("Oynat".to_owned(), "Videoyu oynat".to_owned())
             );
             assert_eq!(
-                play_button_text(PlayerState::Idle, PlayerKind::Audio),
+                play_button_text(ButtonState::Player(PlayerState::Idle), PlayerKind::Audio),
                 ("Bitti".to_owned(), "Ses dosyası bitti".to_owned())
+            );
+            assert_eq!(
+                play_button_text(ButtonState::Loading, PlayerKind::Audio),
+                (
+                    "Yükleniyor…".to_owned(),
+                    "Ses dosyası yükleniyor".to_owned()
+                )
             );
         });
     }
@@ -2658,5 +2776,122 @@ mod tests {
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
         let decoded = glib::MainContext::new().block_on(decode_picture_bytes(png));
         assert!(matches!(decoded, DecodedPicture::Refused));
+    }
+
+    type StateListener = Box<dyn Fn(super::ButtonState)>;
+
+    /// Iterates the main loop until `weak` has let go, or two seconds pass.
+    fn let_go<T: glib::object::ObjectType>(weak: &glib::WeakRef<T>) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            while glib::MainContext::default().iteration(false) {}
+            if weak.upgrade().is_none() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A media window that holds itself never reaches dispose, so its
+    /// `destroy` handlers, which stop the players' timers, never run and
+    /// everything it shows stays in memory (invariant 167). Closing it must
+    /// let it go: the shell's Escape handler and the external-player button
+    /// inside it may not hold it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_closed_media_window_is_disposed() {
+        use gtk::prelude::*;
+        crate::process_globals::with_gtk(|| {
+            let parent = gtk::Window::new();
+            let announcer = crate::announcer::Announcer::new(&parent);
+            let (window, content) = super::shell(&parent, &announcer, "Player");
+            content.append(&super::external_button(
+                &window,
+                &announcer,
+                "/nonexistent/lingram-test.ogg",
+            ));
+
+            // The players' shape: the play button's handler holds the player,
+            // and the player holds what follows its state.
+            let play = super::player_play_button(super::PlayerKind::Audio);
+            content.append(&play);
+            let listeners: std::rc::Rc<std::cell::RefCell<Vec<StateListener>>> =
+                std::rc::Rc::default();
+            listeners
+                .borrow_mut()
+                .push(Box::new(super::play_button_follower(
+                    &play,
+                    super::PlayerKind::Audio,
+                )));
+            play.connect_clicked({
+                let listeners = std::rc::Rc::clone(&listeners);
+                move |_| {
+                    for listener in listeners.borrow().iter() {
+                        listener(super::ButtonState::Player(super::PlayerState::Playing));
+                    }
+                }
+            });
+
+            let destroyed = std::rc::Rc::new(std::cell::Cell::new(false));
+            window.connect_destroy({
+                let destroyed = std::rc::Rc::clone(&destroyed);
+                move |_| destroyed.set(true)
+            });
+            window.present();
+            let weak = window.downgrade();
+            let play_weak = play.downgrade();
+            drop((content, play));
+            window.close();
+            drop(window);
+            assert!(let_go(&weak), "the closed window still holds itself");
+            assert!(destroyed.get(), "its destroy handlers never ran");
+            assert!(let_go(&play_weak), "the play button outlived its window");
+            assert_eq!(
+                std::rc::Rc::strong_count(&listeners),
+                1,
+                "the player is still held"
+            );
+            parent.destroy();
+        });
+    }
+
+    /// The photo window end to end: opened from a file, closed, gone, and
+    /// its decoded picture with it.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_closed_photo_window_is_disposed() {
+        use gtk::prelude::*;
+        crate::process_globals::with_gtk(|| {
+            let scratch = tg_core::private_files::Scratch::new("photo-window");
+            let path = scratch.join("photo.png");
+            let pixels = glib::Bytes::from_owned(vec![200u8; 2 * 2 * 4]);
+            let texture =
+                gtk::gdk::MemoryTexture::new(2, 2, gtk::gdk::MemoryFormat::R8g8b8a8, &pixels, 8);
+            texture
+                .save_to_png(&path)
+                .expect("a test picture is written");
+            let path = path.to_string_lossy().into_owned();
+
+            let parent = gtk::Window::new();
+            let announcer = crate::announcer::Announcer::new(&parent);
+            glib::MainContext::default().block_on(super::present_photo(
+                &parent,
+                &announcer,
+                "Holiday photo",
+                &path,
+                "",
+            ));
+            let window = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                .find(|window| window.title().as_deref() == Some("Holiday photo"))
+                .expect("the photo window opened");
+            let weak = window.downgrade();
+            window.close();
+            drop(window);
+            assert!(let_go(&weak), "the closed photo window still holds itself");
+            parent.destroy();
+        });
     }
 }

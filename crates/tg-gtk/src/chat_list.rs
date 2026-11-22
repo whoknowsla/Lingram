@@ -29,8 +29,6 @@ use crate::prefs::Prefs;
 use crate::{calls, focus, menu, style};
 
 const PAGE: usize = 40;
-/// Telegram's service-notifications account, whose chat cannot be archived.
-const SERVICE_NOTIFICATIONS_USER_ID: i64 = 777_000;
 type ChatHandler = Rc<dyn Fn(ChatId)>;
 type ModalHandler = Rc<dyn Fn(bool)>;
 type CallHandler = Rc<dyn Fn(CallMedia, ChatId)>;
@@ -398,10 +396,13 @@ fn open_context_menu(controller: &Rc<Controller>, point: Option<(f64, f64)>) {
         .peer_user_id()
         .and_then(|user_id| controller.session.store.user(user_id))
         .map(|user| user.kind);
+    let my_id = controller.session.store.my_id();
     let context = ChatContext {
         list,
         is_pinned: position.is_some_and(|position| position.is_pinned),
         is_muted: chat.is_muted,
+        is_saved_messages: chat.is_saved_messages(my_id),
+        can_be_archived: chat.can_be_archived(my_id),
         is_unread: chat_is_unread(&chat),
         can_delete: chat.can_be_deleted(),
         can_start_secret_chat: tg_core::secret::can_start_secret_chat(
@@ -1626,10 +1627,7 @@ impl Controller {
                         is_unread: chat_is_unread(&chat),
                         can_be_deleted: chat.can_be_deleted(),
                         is_saved_messages: chat.is_saved_messages(my_id),
-                        // Saved Messages and Telegram's service notifications
-                        // cannot be archived; TDLib refuses both.
-                        can_be_archived: !chat.is_saved_messages(my_id)
-                            && chat.kind.peer_user_id() != Some(SERVICE_NOTIFICATIONS_USER_ID),
+                        can_be_archived: chat.can_be_archived(my_id),
                     },
                 ))
             })

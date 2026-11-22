@@ -136,6 +136,31 @@ pub fn closed_is_sign_out(context: ClientClosed) -> bool {
     after_close(context) == AfterClose::SignedOut
 }
 
+/// Whether the sign-in screen may offer to abandon this slot.
+///
+/// Abandoning removes the slot and deletes its directory, so it is offered
+/// only for an account being added: one nobody has ever signed in to, at a
+/// step where the user is giving TDLib their phone number, a code, a
+/// password, an e-mail address or their name. The sign-in screen also shows
+/// while a signed-in account connects (`WaitTdlibParameters`, the database
+/// page included) and while it closes; offering the way out there deleted a
+/// signed-in account, its database, secret chats and downloads, on a single
+/// Escape.
+pub fn sign_in_may_be_abandoned(ever_signed_in: bool, state: &crate::types::AuthState) -> bool {
+    use crate::types::AuthState;
+    !ever_signed_in
+        && matches!(
+            state,
+            AuthState::WaitPhoneNumber
+                | AuthState::WaitCode(_)
+                | AuthState::WaitOtherDeviceConfirmation { .. }
+                | AuthState::WaitEmailAddress { .. }
+                | AuthState::WaitEmailCode { .. }
+                | AuthState::WaitPassword { .. }
+                | AuthState::WaitRegistration
+        )
+}
+
 /// Whether a slot's pending sign-in restart is over once one of its clients
 /// reports `state`. `log_out_sent_here` is whether this process sent the
 /// restart's `logOut` and has not yet given the slot its fresh client.
@@ -700,6 +725,45 @@ fn resolve_active(accounts: &[AccountRecord], preferred: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_account_being_added_may_be_abandoned_and_only_at_a_sign_in_step() {
+        use crate::types::AuthState;
+        let steps = [
+            AuthState::WaitPhoneNumber,
+            AuthState::WaitCode(crate::types::CodeInfo {
+                length: 5,
+                via: String::new(),
+                phone_number: String::new(),
+            }),
+            AuthState::WaitOtherDeviceConfirmation {
+                link: String::new(),
+            },
+            AuthState::WaitPassword {
+                hint: String::new(),
+                has_recovery_email_address: false,
+                recovery_pattern: String::new(),
+            },
+            AuthState::WaitRegistration,
+        ];
+        for state in &steps {
+            assert!(sign_in_may_be_abandoned(false, state), "{state:?}");
+            assert!(!sign_in_may_be_abandoned(true, state), "{state:?}");
+        }
+        // Connecting (the database page included), signed in, or closing:
+        // never, whoever the account is.
+        for state in [
+            AuthState::WaitTdlibParameters,
+            AuthState::Ready,
+            AuthState::LoggingOut,
+            AuthState::Closing,
+            AuthState::Closed,
+            AuthState::Unknown(String::new()),
+        ] {
+            assert!(!sign_in_may_be_abandoned(false, &state), "{state:?}");
+            assert!(!sign_in_may_be_abandoned(true, &state), "{state:?}");
+        }
+    }
 
     fn record(id: u32, user_id: i64) -> AccountRecord {
         AccountRecord {
