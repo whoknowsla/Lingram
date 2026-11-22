@@ -61,6 +61,10 @@ struct SessionUi {
     /// toplevel: a surface that is discarded or an application that is
     /// stopping has to take it with it, or it outlives its own widgets.
     conversation_window: adw::Window,
+    /// Set when the conversation window is put away with a chat still open
+    /// in it, to be shown again when the user is next on this surface's
+    /// Chats tab.
+    reveal_pending: Rc<Cell<bool>>,
     /// The split-view preference's listener, which moves this surface's
     /// conversation between hosts. Disconnected when the surface is
     /// discarded: the preferences outlive every surface, and a discarded one
@@ -75,6 +79,15 @@ impl SessionUi {
         self.call_coordinator.shutdown();
         self.group_call_coordinator.shutdown();
         self.close_conversation_window();
+    }
+
+    /// Hides split view's window along with the shell window, to come back
+    /// with it: the chat in it stays open.
+    fn put_away_conversation_window(&self) {
+        if self.conversation_window.is_visible() {
+            self.conversation_window.set_visible(false);
+            self.reveal_pending.set(true);
+        }
     }
 
     /// Destroys the split-view window. `hide_on_close` keeps an ordinary
@@ -225,8 +238,25 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
         // other closure holds it weakly, so the window is what keeps the shell
         // alive, and the shell dies with the window. Do not weaken this one.
         let shell = Rc::clone(&shell);
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move |window| {
             let views: Vec<Rc<SessionUi>> = shell.views.borrow().values().cloned().collect();
+            // A call window is an application window of its own, so closing
+            // this one during a call does not quit Lingram. Torn down, the
+            // shell would take every account's notifications with it, and
+            // the call window's way back would present a disposed window,
+            // leaving messaging unreachable until the call ended. So while a
+            // call window is open the shell is only hidden: the call goes on
+            // (a call is a window, not a mode), the way back and a second
+            // launch show this window again, and once the last call window
+            // has gone it is closed for real (below).
+            if other_window_open(&shell.app, window.upcast_ref()) {
+                for view in &views {
+                    view.chat_view.flush();
+                    view.put_away_conversation_window();
+                }
+                window.set_visible(false);
+                return glib::Propagation::Stop;
+            }
             // Every account's draft, not only the one on screen: a surface in
             // the background keeps the conversation it was left on, composer
             // text included.
@@ -243,6 +273,25 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
             glib::Propagation::Proceed
         });
     }
+    {
+        // The shell window was hidden behind a call: when the call windows
+        // are gone, the close the user asked for is carried out.
+        let window = window.downgrade();
+        app.connect_window_removed(move |app, _| {
+            let app = app.clone();
+            let window = window.clone();
+            // After the removal has settled, and outside GTK's own handler.
+            glib::idle_add_local_once(move || {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                if !window.is_visible() && !other_window_open(&app, window.upcast_ref()) {
+                    window.close();
+                }
+            });
+        });
+    }
+    SHELL_WINDOW.with(|shell_window| *shell_window.borrow_mut() = window.downgrade());
     {
         let shell = Rc::downgrade(&shell);
         window.connect_is_active_notify(move |_| {
@@ -279,6 +328,34 @@ pub fn build_window(app: &adw::Application, accounts: &Rc<AccountManager>, prefs
     shell.show(accounts.active());
     warn_once_if_storage_is_unprotected(&shell);
     window.present();
+}
+
+thread_local! {
+    /// The shell window, for a second launch to raise: `windows()` puts the
+    /// most recently focused window first, which may be a call window while
+    /// the shell is hidden behind it.
+    static SHELL_WINDOW: RefCell<glib::WeakRef<adw::ApplicationWindow>> =
+        RefCell::new(glib::WeakRef::new());
+}
+
+/// Raises the shell window if it exists, hidden or not; false when there is
+/// none yet.
+pub fn present_shell() -> bool {
+    match SHELL_WINDOW.with(|shell_window| shell_window.borrow().upgrade()) {
+        Some(window) => {
+            window.present();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether an application window other than `shell` is on screen. Every
+/// such window is a call window (`calls.rs`, `group_calls.rs`).
+fn other_window_open(app: &adw::Application, shell: &gtk::Window) -> bool {
+    app.windows()
+        .iter()
+        .any(|window| window != shell && window.is_visible())
 }
 
 /// Says once, at start-up, when the message database could not be encrypted.
@@ -2485,6 +2562,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         },
         focus_auth: Rc::clone(&auth_view.focus),
         conversation_window,
+        reveal_pending,
         host_listener,
     }
 }

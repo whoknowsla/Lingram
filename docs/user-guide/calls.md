@@ -131,6 +131,13 @@ switch to it with `Alt+Tab` like any other window.
 While you are away from the call window, `Ctrl+Shift+M` still mutes and
 unmutes your microphone.
 
+Closing the main window during a call (`Alt+F4`, for example) does not end
+the call or quit Lingram: the main window is only hidden, and notifications
+keep coming. `Escape` in the call window, or starting Lingram again, brings
+the main window back as you left it. When the last call window closes with
+the main window still hidden, Lingram quits, as closing the main window
+would have done.
+
 When a device menu or a menu inside the call window is open, `Escape` closes
 that menu first.
 

@@ -151,9 +151,14 @@ fn main() -> glib::ExitCode {
         // instance instead of starting its own. Building another window there
         // would give the screen reader two identical, equally live
         // accessibility trees for one account; raise the existing one.
-        // `windows()` rather than `active_window()`: the latter answers with
-        // the most recently *focused* window, and a shell that has never
-        // taken focus is still a shell.
+        // The shell window by identity, not `windows().first()` or
+        // `active_window()`: both answer with the most recently focused
+        // window, which is a call window when the shell has been closed
+        // behind a call, and a shell that has never taken focus is still a
+        // shell.
+        if app::present_shell() {
+            return;
+        }
         if let Some(window) = app.windows().first() {
             window.present();
             return;
