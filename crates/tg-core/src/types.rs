@@ -2467,6 +2467,11 @@ pub struct Poll {
     /// an accessible status rather than leaving a disabled button unexplained.
     pub vote_restriction: String,
     pub kind: PollKind,
+    /// `poll.option_order`: the 0-based positions in `options`, in the order
+    /// they must be shown to this account; empty when the order is the
+    /// options' own. A poll that shuffles its answers sends each voter
+    /// their own order. Read it through [`Poll::display_order`].
+    pub option_order: Vec<usize>,
 }
 
 impl Poll {
@@ -2522,6 +2527,36 @@ impl Poll {
             is_closed: v["is_closed"].as_bool().unwrap_or(false),
             vote_restriction,
             kind,
+            option_order: v["option_order"]
+                .as_array()
+                .map(|order| {
+                    order
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|index| usize::try_from(index).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The positions in `options` in the order they are shown. The order is
+    /// for showing only: `setPollAnswer` still takes positions in
+    /// `options`, which is what this returns. TDLib's order is used only when
+    /// it names every option exactly once; anything else falls back to the
+    /// options' own order rather than hide or repeat one.
+    pub fn display_order(&self) -> Vec<usize> {
+        let count = self.options.len();
+        let mut seen = vec![false; count];
+        let valid = self.option_order.len() == count
+            && self
+                .option_order
+                .iter()
+                .all(|&index| index < count && !std::mem::replace(&mut seen[index], true));
+        if valid {
+            self.option_order.clone()
+        } else {
+            (0..count).collect()
         }
     }
 
@@ -2940,14 +2975,18 @@ fn service_text(v: &Value, is_channel_post: bool) -> String {
         "messageVideoChatStarted" => t!("core-service-video-chat-started"),
         "messageVideoChatEnded" => t!("core-service-video-chat-ended"),
         "messageVideoChatScheduled" => t!("core-service-video-chat-scheduled"),
-        "messageForumTopicCreated" => {
-            if title.is_empty() {
-                t!("core-service-created-topic")
-            } else {
-                t!("core-service-created-topic-named", title = title)
+        // A topic's name is `name` in both constructors, not `title`; an
+        // edit's is empty when only the icon changed.
+        "messageForumTopicCreated" | "messageForumTopicEdited" => {
+            let name = spoken(&v["name"]);
+            let created = v["@type"] == "messageForumTopicCreated";
+            match (created, name.is_empty()) {
+                (true, true) => t!("core-service-created-topic"),
+                (true, false) => t!("core-service-created-topic-named", title = name),
+                (false, true) => t!("core-service-edited-topic"),
+                (false, false) => t!("core-service-renamed-topic", title = name),
             }
         }
-        "messageForumTopicEdited" => t!("core-service-edited-topic"),
         "messageForumTopicIsClosedToggled" => t!("core-service-topic-status"),
         "messageForumTopicIsHiddenToggled" => t!("core-service-topic-visibility"),
         "messageScreenshotTaken" => t!("core-service-screenshot"),
@@ -4282,6 +4321,30 @@ mod tests {
         });
     }
 
+    /// A shuffled poll is shown in the order TDLib gives this account, and a
+    /// broken order falls back to the options' own.
+    #[test]
+    fn a_shuffled_poll_is_shown_in_tdlibs_order() {
+        let poll = |order: Value| {
+            Poll::parse(&json!({
+                "id": "1",
+                "question": {"text": "Capital?"},
+                "options": [
+                    {"text": {"text": "A"}},
+                    {"text": {"text": "B"}},
+                    {"text": {"text": "C"}},
+                ],
+                "option_order": order,
+                "type": {"@type": "pollTypeQuiz", "correct_option_ids": [0]},
+            }))
+        };
+        assert_eq!(poll(json!([2, 0, 1])).display_order(), vec![2, 0, 1]);
+        assert_eq!(poll(json!([])).display_order(), vec![0, 1, 2]);
+        for broken in [json!([2, 0]), json!([0, 0, 1]), json!([0, 1, 3])] {
+            assert_eq!(poll(broken).display_order(), vec![0, 1, 2]);
+        }
+    }
+
     #[test]
     fn polls_are_typed_and_unknown_content_still_falls_back() {
         let poll = serde_json::json!({
@@ -4312,6 +4375,7 @@ mod tests {
         assert_eq!(poll.question, "Tea?");
         assert_eq!(poll.options[0].text, "Yes");
         assert!(poll.options[0].is_chosen);
+        assert_eq!(poll.display_order(), vec![0]);
 
         let unknown = serde_json::json!({"@type": "messageFutureAttachment"});
         assert!(matches!(
@@ -5319,9 +5383,11 @@ fn invite_link_name(v: &Value) -> String {
     spoken(&v["invite_link"])
 }
 
-/// Which kinds of event the log returns. Every field defaults to *false*,
-/// which TDLib reads as "all of them" — so an unfiltered log is the empty
-/// object, and a filtered one names only what was asked for.
+/// Which kinds of event the log returns. TDLib returns only the kinds whose
+/// field is true, so the all-false `Default` selects *nothing*: an
+/// unfiltered log is asked for with no filters object at all
+/// (`getChatEventLog.filters` null, `None` in `Session::chat_event_log`),
+/// never with this default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ChatEventLogFilters {
     pub message_edits: bool,
@@ -5715,6 +5781,51 @@ mod i18n_tests {
             MessageContent::parse_in(&renamed, false),
             MessageContent::Service("changed the name to Ekip".into())
         );
+    }
+
+    /// A topic's name is `name` in the schema, not `title`.
+    #[test]
+    fn a_new_or_renamed_topic_is_named() {
+        let created = serde_json::json!({
+            "@type": "messageForumTopicCreated",
+            "name": "Releases",
+            "is_name_implicit": false,
+            "icon": {},
+        });
+        let renamed = serde_json::json!({
+            "@type": "messageForumTopicEdited",
+            "name": "Builds",
+            "edit_icon_custom_emoji_id": false,
+            "icon_custom_emoji_id": "0",
+        });
+        let icon_only = serde_json::json!({
+            "@type": "messageForumTopicEdited",
+            "name": "",
+            "edit_icon_custom_emoji_id": true,
+            "icon_custom_emoji_id": "5",
+        });
+        assert_eq!(
+            MessageContent::parse(&created),
+            MessageContent::Service("created the topic Releases".into())
+        );
+        assert_eq!(
+            MessageContent::parse(&renamed),
+            MessageContent::Service("renamed the topic to Builds".into())
+        );
+        assert_eq!(
+            MessageContent::parse(&icon_only),
+            MessageContent::Service("edited the topic".into())
+        );
+        tg_i18n::with_language("tr", || {
+            assert_eq!(
+                MessageContent::parse(&created),
+                MessageContent::Service("Releases konusunu oluşturdu".into())
+            );
+            assert_eq!(
+                MessageContent::parse(&renamed),
+                MessageContent::Service("konunun adını Builds olarak değiştirdi".into())
+            );
+        });
     }
 
     /// The delivery channel completes "Enter the code sent via …"; product

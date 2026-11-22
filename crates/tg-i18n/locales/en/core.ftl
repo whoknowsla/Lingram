@@ -417,6 +417,7 @@ core-service-video-chat-scheduled = scheduled a video chat
 core-service-created-topic = created a topic
 core-service-created-topic-named = created the topic { $title }
 core-service-edited-topic = edited the topic
+core-service-renamed-topic = renamed the topic to { $title }
 core-service-topic-status = changed the topic status
 core-service-topic-visibility = changed the topic visibility
 core-service-screenshot = took a screenshot

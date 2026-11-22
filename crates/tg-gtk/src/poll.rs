@@ -82,7 +82,11 @@ pub fn present(
     // Set while `setPollAnswer` is in flight, so a changed selection cannot
     // re-enable the button and send a second, conflicting answer.
     let submitting = Rc::new(Cell::new(false));
-    for (index, _) in poll.options.iter().enumerate() {
+    // Rows follow the order TDLib gives this account (a shuffled poll's
+    // own), while every index below stays a position in `poll.options`,
+    // which is what `setPollAnswer` takes.
+    let order: Rc<[usize]> = poll.display_order().into();
+    for &index in order.iter() {
         let row = if can_vote {
             gtk::ListBoxRow::builder()
                 .accessible_role(if poll.allows_multiple_answers {
@@ -174,7 +178,13 @@ pub fn present(
             if !can_vote {
                 return;
             }
-            let index = row.index();
+            let Some(index) = usize::try_from(row.index())
+                .ok()
+                .and_then(|position| order.get(position))
+                .and_then(|&index| i32::try_from(index).ok())
+            else {
+                return;
+            };
             let now_chosen = {
                 let mut chosen = selected.borrow_mut();
                 if poll.allows_multiple_answers {
@@ -185,7 +195,7 @@ pub fn present(
                     chosen.clear();
                     chosen.insert(index);
                 }
-                refresh_checked_rows(list, &chosen);
+                refresh_checked_rows(list, &order, &chosen);
                 chosen.contains(&index)
             };
             refresh_vote();
@@ -368,11 +378,15 @@ fn set_checked(row: &gtk::ListBoxRow, checked: bool) {
     })]);
 }
 
-fn refresh_checked_rows(list: &gtk::ListBox, selected: &BTreeSet<i32>) {
-    let mut index = 0;
-    while let Some(row) = list.row_at_index(index) {
-        set_checked(&row, selected.contains(&index));
-        index += 1;
+/// `order` is the option shown at each row, as the rows were built.
+fn refresh_checked_rows(list: &gtk::ListBox, order: &[usize], selected: &BTreeSet<i32>) {
+    for (position, &index) in order.iter().enumerate() {
+        let (Ok(position), Ok(index)) = (i32::try_from(position), i32::try_from(index)) else {
+            continue;
+        };
+        if let Some(row) = list.row_at_index(position) {
+            set_checked(&row, selected.contains(&index));
+        }
     }
 }
 
@@ -400,6 +414,7 @@ mod tests {
             is_closed: false,
             vote_restriction: String::new(),
             kind: PollKind::Regular,
+            option_order: Vec::new(),
         }
     }
 

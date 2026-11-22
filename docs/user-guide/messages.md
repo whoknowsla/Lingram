@@ -547,7 +547,8 @@ A poll is read with its question. Press `Enter` on it, or choose
 
 1. The **Poll answers** list holds the answers. In a poll that allows one
    answer they are radio buttons; in one that allows several they are check
-   boxes.
+   boxes. A poll whose creator shuffled its answers lists them in the order
+   Telegram chose for you, as other apps do.
 2. Move with `Up` and `Down`, and press `Enter` or `Space` to choose an
    answer.
 3. Press `Tab` to reach **Vote**, and press it.

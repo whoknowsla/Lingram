@@ -682,12 +682,15 @@ fn history_request(
     }
 }
 
+/// The first active username, or nothing. `editable_username` is no
+/// fallback: with no active name it is a disabled one, which resolves to
+/// nobody, and offering it to copy would hand out a handle that leads
+/// nowhere (or to whoever claims it next).
 fn primary_username(v: &Value) -> String {
     v["usernames"]["active_usernames"]
         .as_array()
         .and_then(|items| items.first())
         .and_then(Value::as_str)
-        .or_else(|| v["usernames"]["editable_username"].as_str())
         .unwrap_or("")
         .to_owned()
 }
@@ -1808,6 +1811,18 @@ mod tests {
                 }
             })),
             "primary"
+        );
+        // With no active name the editable one is a disabled one, which
+        // reaches nobody: there is no username to offer.
+        assert_eq!(
+            primary_username(&json!({
+                "usernames": {
+                    "active_usernames": [],
+                    "disabled_usernames": ["old"],
+                    "editable_username": "old",
+                }
+            })),
+            ""
         );
     }
 

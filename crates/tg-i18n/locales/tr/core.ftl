@@ -308,6 +308,7 @@ core-service-video-chat-scheduled = görüntülü sohbet planladı
 core-service-created-topic = bir konu oluşturdu
 core-service-created-topic-named = { $title } konusunu oluşturdu
 core-service-edited-topic = konuyu düzenledi
+core-service-renamed-topic = konunun adını { $title } olarak değiştirdi
 core-service-topic-status = konunun durumunu değiştirdi
 core-service-topic-visibility = konunun görünürlüğünü değiştirdi
 core-service-screenshot = ekran görüntüsü aldı
