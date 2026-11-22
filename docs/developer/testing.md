@@ -184,13 +184,16 @@ descriptions only.
 - **`.github/workflows/accessibility.yml`**, on pushes to `main` and on pull
   requests, runs `scripts/check-atspi.sh` and the display tests in
   `widgets::` under Xvfb, and fails if no display test ran.
-- **`.github/workflows/release.yml`** runs `cargo fmt --all --check`,
+- **`.github/workflows/checks.yml`**, on pushes to `main` and on pull
+  requests, runs `cargo fmt --all --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings` and
-  `cargo test --locked --workspace` before every release build.
+  `cargo test --locked --workspace`.
+- **`.github/workflows/release.yml`** runs the same three gates again before
+  every release build.
 
-No workflow runs the full headless suite or Clippy on pull requests, so run
-them yourself before pushing. The other ignored tests are never run in CI;
-run the ones related to your change by hand. Details are in
+Pushing a branch other than `main` runs neither workflow, so run the gates
+yourself before pushing. The other ignored tests are never run in CI; run
+the ones related to your change by hand. Details are in
 [CI and releases](ci-and-releases.md).
 
 ## The Telegram test data centre

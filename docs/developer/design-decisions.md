@@ -977,7 +977,7 @@ Some links reach Lingram as an `InternalLinkType` object rather than an address,
 
 ## Verified against a live TDLib
 
-These behaviours have been confirmed against a real TDLib and a real account, not only in unit tests. The release and accessibility workflows pin TDLib to one commit (`TD_COMMIT` in `.github/workflows/release.yml` and `.github/workflows/accessibility.yml`), which is TDLib 1.8.66.
+These behaviours have been confirmed against a real TDLib and a real account, not only in unit tests. The release, accessibility and checks workflows pin TDLib to one commit (`TD_COMMIT` in `.github/workflows/release.yml`, `.github/workflows/accessibility.yml` and `.github/workflows/checks.yml`), which is TDLib 1.8.66.
 
 - A cold start creates the session database, sends `setTdlibParameters`, and reaches `authorizationStateWaitPhoneNumber`.
 - On a signed-in account, a dump of the accessible tree over AT-SPI shows chat rows exposing exactly their narration with no duplicate text children, message rows and date separators as one node each, service messages as readable sentences, the conversation title control and the message box named, and the chat list bounded to its first page.

@@ -13,20 +13,46 @@ it is configured.
   `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`).
   Dependabot reads the version from the comment and updates both together.
 - Checkouts use `persist-credentials: false`.
-- Workflow permissions start at `contents: read` (accessibility and audit)
-  or at nothing (release), and a job is given only what it needs.
+- Workflow permissions start at `contents: read` (checks, accessibility,
+  documentation and audit) or at nothing (release), and a job is given only
+  what it needs.
 - Every job runs on `ubuntu-24.04`, whose GTK and libadwaita are exactly the
   versions Lingram requires (`crates/tg-gtk/Cargo.toml`), and has a
   `timeout-minutes` so a hung step fails instead of running for GitHub's six
   hours.
+- Every step that installs system packages has a limit of its own, 15
+  minutes, and runs apt with `Acquire::Retries=3` and 30-second network
+  timeouts. A package mirror that stops answering would otherwise make apt
+  retry every package until the whole job's limit runs out: on 2026-11-11
+  the accessibility run for a push to `main` spent all 90 minutes failing to
+  resolve the mirror's name.
 - TDLib is built from one pinned commit, `TD_COMMIT`
-  (`022d60202e446ad1287b9fb68e687c8a0760788b`), set in both the
-  accessibility and release workflows.
+  (`022d60202e446ad1287b9fb68e687c8a0760788b`), set in the checks,
+  accessibility and release workflows; change all three together.
+
+## Checks workflow
+
+`.github/workflows/checks.yml` runs on every push to `main`, on every pull
+request, and by hand (`workflow_dispatch`). A newer push to the same pull
+request cancels the run still going; runs on `main` are each kept.
+
+Its one job, `gates` (90-minute limit), installs the GTK, libadwaita,
+GStreamer and TDLib build packages, restores TDLib from the cache the
+accessibility workflow saves (on a miss it builds TDLib for itself and does
+not save it), installs the newest stable Rust with `rustfmt` and `clippy`,
+and runs the three gates the release runs:
+
+1. `cargo fmt --all --check`
+2. `cargo clippy --locked --workspace --all-targets -- -D warnings`
+3. `cargo test --locked --workspace`
+
+A commit that breaks one is therefore caught when it lands on `main`, not
+when a release tag is pushed.
 
 ## Accessibility workflow
 
-`.github/workflows/accessibility.yml` runs on every push to `main` and on
-every pull request. A newer push to the same pull request cancels the run
+`.github/workflows/accessibility.yml` runs on every push to `main`, on
+every pull request, and by hand (`workflow_dispatch`). A newer push to the same pull request cancels the run
 still going; runs on `main` are each kept.
 
 Its one job, `atspi` (90-minute limit), runs these steps:
@@ -55,10 +81,19 @@ Its one job, `atspi` (90-minute limit), runs these steps:
    matches nothing passes in libtest and a renamed module would otherwise go
    quiet.
 
-This is the only workflow that runs on pull requests regardless of what
-changed. It does not run `cargo fmt`, `cargo clippy` or the full
-`cargo test --workspace`; those run as release gates. Run them locally
-before you push.
+This workflow and the checks workflow are the two that run on pull requests
+regardless of what changed. Format, Clippy and the full
+`cargo test --workspace` are the checks workflow's. Pushing any branch other
+than `main` runs neither, so run the gates locally before you push.
+
+## Documentation workflow
+
+`.github/workflows/docs.yml` runs on pushes to `main` and on pull requests
+that change `docs/`, `scripts/check-docs.py` or the workflow itself. Its one
+job, `books` (10-minute limit), downloads a pinned mdBook release and checks
+its SHA-256, runs `python3 -I scripts/check-docs.py`, builds both books, and
+builds them a second time to check that the same sources give the same
+site.
 
 ## Audit workflow
 

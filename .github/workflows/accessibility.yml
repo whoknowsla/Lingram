@@ -7,6 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A newer push to the same pull request supersedes the run still going for
 # the old one; runs on main are each kept.
@@ -18,6 +19,7 @@ permissions:
   contents: read
 
 env:
+  # Keep equal to TD_COMMIT in checks.yml and release.yml.
   TD_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
 
 jobs:
@@ -32,10 +34,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # A mirror that stops answering makes apt retry every package for as
+      # long as the job allows (on 2026-11-11 it used all 90 minutes on DNS
+      # failures); the step limit and apt's own timeouts turn that into a
+      # quick, readable failure.
       - name: Install system dependencies
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_opts='-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30'
+          sudo apt-get $apt_opts update
+          sudo apt-get $apt_opts install -y --no-install-recommends \
             libgtk-4-dev libadwaita-1-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             python3-gi gir1.2-atspi-2.0 at-spi2-core dbus-x11 xvfb \
