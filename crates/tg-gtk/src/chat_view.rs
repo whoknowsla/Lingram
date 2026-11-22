@@ -940,8 +940,14 @@ pub fn build(
     }
 
     {
-        let inner = Rc::clone(&inner);
+        // Held weakly: the preferences outlive every surface, and a listener
+        // holding the view would keep a discarded one, its widgets and its
+        // closed session alive for the rest of the process.
+        let weak = Rc::downgrade(&inner);
         prefs.connect_changed(move |settings| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
             inner.send_by_enter.set(settings.send_by_enter);
             inner.mark_read_on_scroll.set(settings.mark_read_on_scroll);
             inner.default_speed.set(settings.voice_playback_speed);
@@ -5853,12 +5859,14 @@ fn run_read_scan(inner: &Rc<Inner>) {
 fn wire_focus_rescan(inner: &Rc<Inner>) {
     // Re-run the visibility scan when the window regains focus: nothing is
     // sent or queued while it is inactive, so messages left on screen would
-    // otherwise never be marked read.
-    inner.window.connect_is_active_notify(clone!(
-        #[strong]
-        inner,
-        move |_| window_activity_changed(&inner)
-    ));
+    // otherwise never be marked read. Held weakly, because the shell window
+    // outlives every account's surface.
+    let weak = Rc::downgrade(inner);
+    inner.window.connect_is_active_notify(move |_| {
+        if let Some(inner) = weak.upgrade() {
+            window_activity_changed(&inner);
+        }
+    });
 }
 
 /// Applies "is the user looking at this conversation" to presence and read
@@ -5868,7 +5876,16 @@ fn wire_focus_rescan(inner: &Rc<Inner>) {
 /// the chat list in another, and the shell window going inactive because the
 /// user moved into the conversation must not mark the account away or stop
 /// messages being read.
+///
+/// Only for a view on screen. Every account's surface is built against the
+/// one shell window, so without this a hidden account's view set its session
+/// online whenever the window was activated, and so did a discarded one,
+/// through a session already closed, scheduling read scans on it too. The
+/// shell keeps presence for the account on screen itself.
 fn window_activity_changed(inner: &Rc<Inner>) {
+    if !inner.list.is_mapped() {
+        return;
+    }
     let active = focus::user_is_in(&inner.window) || view_window_is_active(inner);
     inner.session.set_online(active);
     if active {
