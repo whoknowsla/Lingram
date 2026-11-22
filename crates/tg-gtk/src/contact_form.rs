@@ -218,7 +218,7 @@ pub fn present_new(
         let form = Rc::downgrade(&form);
         let phone = phone.downgrade();
         let saving = Rc::clone(&saving);
-        move |button| {
+        move |_| {
             let (Some(form), Some(phone)) = (form.upgrade(), phone.upgrade()) else {
                 return;
             };
@@ -234,7 +234,10 @@ pub fn present_new(
                 saving.set(false);
                 return;
             };
-            button.set_sensitive(false);
+            // Add stays sensitive while the request is out: `saving` already
+            // refuses a second import, and an insensitive button would drop
+            // the focus on it, leaving the keyboard nowhere when the form
+            // stays open for a correction (invariant 65).
             form.status.set_label(&t!("contacts-saving"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
@@ -383,7 +386,7 @@ fn build_edit(
         let note = note.downgrade();
         let share = share.as_ref().map(|share| share.downgrade());
         let saving = Rc::clone(&saving);
-        move |button| {
+        move |_| {
             let (Some(form), Some(note)) = (form.upgrade(), note.upgrade()) else {
                 return;
             };
@@ -401,7 +404,8 @@ fn build_edit(
                 .as_ref()
                 .and_then(|share| share.upgrade())
                 .is_some_and(|share| share.is_active());
-            button.set_sensitive(false);
+            // Sensitive throughout, as in the new contact form: `saving`
+            // guards the write, and focus stays on the button pressed.
             form.status.set_label(&t!("contacts-saving"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();

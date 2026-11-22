@@ -3,6 +3,8 @@
 //! Both are opened from the conversation information dialog. Neither is a
 //! chat-list concern, and neither belongs in the composer.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk::prelude::*;
@@ -223,12 +225,19 @@ pub fn present_self_destruct_timer(
     let session = Arc::clone(session);
     let announcer = announcer.clone();
     let chosen = drop_down.clone();
+    // One write at a time. A flag rather than an insensitive Apply: the
+    // keyboard is on Apply when it is pressed, an insensitive button drops
+    // that focus, and after a refusal it would be nowhere (invariant 65).
+    let busy = Rc::new(Cell::new(false));
     apply.connect_clicked(glib::clone!(
         #[weak]
         window,
         #[weak]
         status,
-        move |apply| {
+        move |_| {
+            if busy.get() {
+                return;
+            }
             let Some(seconds) = options.get(chosen.selected() as usize).copied() else {
                 return;
             };
@@ -236,11 +245,11 @@ pub fn present_self_destruct_timer(
                 window.close();
                 return;
             }
-            apply.set_sensitive(false);
+            busy.set(true);
             status.set_label(&t!("secret-setting-timer"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
-            let apply = apply.clone();
+            let busy = Rc::clone(&busy);
             glib::spawn_future_local(async move {
                 // Every write reports its outcome: a silent failure would
                 // leave the drop-down claiming a timer the server never set.
@@ -261,7 +270,7 @@ pub fn present_self_destruct_timer(
                         let message = t!("secret-timer-failed", error = error.to_string());
                         status.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
-                        apply.set_sensitive(true);
+                        busy.set(false);
                     }
                 }
             });

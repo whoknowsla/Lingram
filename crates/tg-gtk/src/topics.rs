@@ -1059,6 +1059,10 @@ impl Controller {
         // surface may close or move to another forum while it is up, and the
         // write still belongs to the forum it was asked in.
         let chat_id = controller.chat_id.get();
+        // One write at a time. A flag rather than an insensitive Save: the
+        // keyboard is on Save when it is pressed, an insensitive button drops
+        // that focus, and after a refusal it would be nowhere (invariant 65).
+        let busy = Rc::new(Cell::new(false));
         save.connect_clicked({
             let controller = Rc::clone(controller);
             // Weak: the button is inside this window, and a strong reference
@@ -1067,9 +1071,9 @@ impl Controller {
             let name = name.clone();
             let status = status.clone();
             let colors = colors.clone();
-            move |save| {
+            move |_| {
                 let text = name.text().trim().to_owned();
-                if topics::topic_name_problem(&text).is_some() {
+                if busy.get() || topics::topic_name_problem(&text).is_some() {
                     return;
                 }
                 let color = colors
@@ -1080,12 +1084,12 @@ impl Controller {
                             .copied()
                     })
                     .unwrap_or(topics::TOPIC_COLORS[0]);
-                save.set_sensitive(false);
+                busy.set(true);
                 status.set_label(&t!("topics-saving"));
                 let controller = Rc::clone(&controller);
                 let window = window.clone();
                 let status = status.clone();
-                let save = save.clone();
+                let busy = Rc::clone(&busy);
                 let existing = existing.clone();
                 glib::spawn_future_local(async move {
                     let result = match &existing {
@@ -1154,7 +1158,7 @@ impl Controller {
                             let message = t!("topics-save-failed", error = error.to_string());
                             status.set_label(&message);
                             controller.announcer.announce(Class::Urgent, &message);
-                            save.set_sensitive(true);
+                            busy.set(false);
                         }
                     }
                 });

@@ -873,6 +873,11 @@ fn build_restriction_editor(
     window.set_child(Some(&scroller));
 
     crate::widgets::close_on_click(&cancel, &window);
+    // One write at a time, held from the press until its outcome. A flag
+    // rather than an insensitive Save, as in the administrator editor: an
+    // insensitive button drops the focus that is on it, and a refusal would
+    // leave the keyboard nowhere in the editor (invariant 65).
+    let busy = Rc::new(Cell::new(false));
     save.connect_clicked({
         let session = Arc::clone(session);
         let announcer = announcer.clone();
@@ -885,7 +890,10 @@ fn build_restriction_editor(
         let durations = durations.clone();
         let facts = facts.clone();
         let member = member.clone();
-        move |save| {
+        move |_| {
+            if busy.replace(true) {
+                return;
+            }
             let chosen = *draft.borrow();
             let picked = picked_duration(&durations, duration.selected());
             let until = picked.until(now_unix(), existing_until);
@@ -898,13 +906,12 @@ fn build_restriction_editor(
                 until,
                 moderation::restriction_is_member(status),
             );
-            save.set_sensitive(false);
             status_label.set_label(&t!("member-edit-saving"));
             let session = Arc::clone(&session);
             let announcer = announcer.clone();
             let window = window.clone();
             let status_label = status_label.clone();
-            let save = save.clone();
+            let busy = Rc::clone(&busy);
             let name = member.name.clone();
             let chat_id = facts.chat_id;
             let member_id = member.member_id;
@@ -932,7 +939,7 @@ fn build_restriction_editor(
                         );
                         status_label.set_label(&message);
                         announcer.announce(Class::Urgent, &message);
-                        save.set_sensitive(true);
+                        busy.set(false);
                     }
                 }
             });

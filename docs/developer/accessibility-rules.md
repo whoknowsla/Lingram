@@ -205,7 +205,10 @@ rules are added or removed.
 25. **A control a dialog will return to stays focusable.** Making the pressed
     button insensitive before a confirmation drops its focus, and the dialog
     then has nowhere to return it. Re-entrancy is guarded with a dialog flag
-    instead (invariant 65).
+    instead (invariant 65). The same holds for a button that starts a write:
+    Save stays sensitive while the request is out, and a flag refuses a
+    second press, so a refusal leaves the keyboard where it was
+    (invariant 182).
 
 ## Keys
 
