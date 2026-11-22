@@ -1,8 +1,9 @@
 name: Checks
 
-# The gates the release runs — format, clippy and the whole test suite — run
-# on every push to main and on every pull request too, so a commit that
-# breaks one is caught when it lands, not weeks later when a tag is pushed.
+# The gates the release runs — the version check, format, clippy and the
+# whole test suite — run on every push to main and on every pull request too,
+# so a commit that breaks one is caught when it lands, not weeks later when a
+# tag is pushed.
 #
 # Every action is pinned to a full commit SHA with its version in a trailing
 # comment; Dependabot (.github/dependabot.yml) keeps the pins current.
@@ -36,6 +37,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Cargo.toml, Cargo.lock and CHANGELOG.md agree on the version, and the
+      # changelog is well formed, so a release tag finds what it needs. First
+      # because it takes a second and needs nothing installed.
+      - name: Version and changelog
+        run: python3 -I scripts/version.py check
 
       # A mirror that stops answering makes apt retry every package for as
       # long as the job allows; the step limit and apt's own timeouts turn

@@ -30,8 +30,11 @@ The tracked files and directories at the root of the repository are:
 - `build-support/`: build-script code shared by several crates.
 - `crates/`: the five workspace crates.
 - `docs/`: this documentation and the user guide, as two mdBook projects.
-- `scripts/`: the NTgCalls installer, the accessibility check and the
-  documentation check.
+- `scripts/`: the NTgCalls installer, the accessibility check, the
+  documentation check and the version tool.
+- `CHANGELOG.md`: every user-visible change, newest first, under
+  `## Unreleased` until a release gives it a dated section (see
+  [versioning](ci-and-releases.md#versioning)).
 - `LICENSE`: the GNU General Public License, version 3. The workspace
   licence is `GPL-3.0-or-later`.
 - `README.md`: the project overview, with links into the documentation.
@@ -296,6 +299,10 @@ Shared widget and accessibility infrastructure:
   check under Xvfb and a private D-Bus session, in English and in Turkish.
 - `scripts/check_atspi.py`: the check itself: it launches the fixture and
   asserts its AT-SPI tree (see [testing](testing.md#the-deterministic-at-spi-fixture)).
+- `scripts/check-docs.py`: the documentation's structure and links.
+- `scripts/version.py`: `check` holds `Cargo.toml`, `Cargo.lock` and
+  `CHANGELOG.md` to one version; `bump` raises it for a release (see
+  [versioning](ci-and-releases.md#versioning)).
 
 ## build-support
 

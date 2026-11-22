@@ -121,6 +121,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # First, before two hours of building: the tarball is named from the
+      # tag, while the binary reports the workspace version in Settings and
+      # to Telegram's list of active sessions, so a tag that does not match
+      # would publish one version under the other's name. The same check
+      # requires the version's CHANGELOG.md section, which becomes the
+      # release notes (scripts/version.py, standard library only).
+      - name: Tag matches the version and the changelog
+        run: |
+          python3 -I scripts/version.py check --tag "$GITHUB_REF_NAME" \
+            --notes "$RUNNER_TEMP/release-notes.md"
+
       # The plugin sets are for the Tests gate: the voice and sound-cue tests
       # build real GStreamer pipelines and fail without them.
       - name: Install system dependencies
@@ -148,20 +159,6 @@ jobs:
           rustup toolchain install stable --profile minimal \
             --component rustfmt,clippy --no-self-update
           rustup default stable
-
-      # Before two hours of building, not after: the tarball is named from
-      # the tag, while the binary reports the crate's version in Settings and
-      # to Telegram's list of active sessions. A tag that does not match
-      # would publish one version under the other's name.
-      - name: Tag matches the crate version
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          crate_version="$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "tg-gtk") | .version')"
-          echo "tag $GITHUB_REF_NAME, tg-gtk $crate_version"
-          test "$version" = "$crate_version" ||
-            { echo "::error::tag $GITHUB_REF_NAME does not match the crate version $crate_version"; exit 1; }
 
       - name: Format check
         run: cargo fmt --all --check
@@ -240,17 +237,20 @@ jobs:
           mkdir -p "$staging"
           cp target/release/lingram "$staging/"
           cp -P third_party/td/tdlib-install/lib/libtdjson.so* "$staging/"
-          cp README.md "$staging/"
+          cp README.md CHANGELOG.md "$staging/"
           # The GPL travels with every copy of the program it covers.
           test -f LICENSE || { echo '::error::no LICENSE file in the repository; refusing to publish without it'; exit 1; }
           cp LICENSE "$staging/"
           tar czf "$staging.tar.gz" "$staging"
+          cp "$RUNNER_TEMP/release-notes.md" release-notes.md
           echo "artifact=$staging.tar.gz" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
-          path: ${{ steps.assemble.outputs.artifact }}
+          path: |
+            ${{ steps.assemble.outputs.artifact }}
+            release-notes.md
           retention-days: 1
           if-no-files-found: error
 
@@ -267,10 +267,20 @@ jobs:
 
       # The runner's own `gh`, not a third-party action: this is the one job
       # holding a write-scoped token, and it runs nothing it does not need.
+      # The notes are the version's CHANGELOG.md section, extracted by the
+      # build job. A version with a pre-release part (`1.1.0-rc.1`) is
+      # published as a pre-release, which GitHub never marks as the latest.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ needs.build.outputs.artifact }}
         run: |
+          set -eu
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in
+            *-*) prerelease=--prerelease ;;
+            *) prerelease= ;;
+          esac
           gh release create "$GITHUB_REF_NAME" "$ARTIFACT" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Lingram $version" --notes-file release-notes.md $prerelease

@@ -2,9 +2,8 @@
 
 This page describes the GitHub Actions workflows in `.github/workflows/`, the
 Dependabot configuration, the dependency audit and its ignore policy, the
-release pipeline step by step, versioning, and how to cut a release. No
-release has been published yet; everything below describes the pipeline as
-it is configured.
+release pipeline step by step, versioning and the changelog, and how to cut
+a release.
 
 ## Rules every workflow follows
 
@@ -42,11 +41,13 @@ sets (the voice and sound-cue tests build real pipelines and fail without
 them), restores TDLib from the cache the
 accessibility workflow saves (on a miss it builds TDLib for itself and does
 not save it), installs the newest stable Rust with `rustfmt` and `clippy`,
-and runs the three gates the release runs:
+and runs the four gates the release runs:
 
-1. `cargo fmt --all --check`
-2. `cargo clippy --locked --workspace --all-targets -- -D warnings`
-3. `cargo test --locked --workspace`
+1. `python3 -I scripts/version.py check`, first, since it needs nothing
+   installed (see [versioning](#versioning))
+2. `cargo fmt --all --check`
+3. `cargo clippy --locked --workspace --all-targets -- -D warnings`
+4. `cargo test --locked --workspace`
 
 A commit that breaks one is therefore caught when it lands on `main`, not
 when a release tag is pushed.
@@ -176,16 +177,20 @@ Calls `audit.yml` with `contents: read`. The build waits for it.
 
 Needs `tdlib` and `audit`; runs with `contents: read` (120-minute limit).
 
-1. Check out the repository and install the GTK, libadwaita and GStreamer
-   development packages, and GStreamer's base and good plugin sets, which
-   the voice and sound-cue tests need.
-2. Download and unpack the `tdlib` artifact into `third_party/td`.
-3. Install the newest stable Rust with `rustfmt` and `clippy`.
-4. **Tag matches the crate version**: the tag without its `v` must equal the
-   version of the `tg-gtk` package from `cargo metadata`, checked before the
-   long build. The archive is named from the tag, while the binary reports
-   the crate version, so a mismatch would publish one version under the
-   other's name.
+1. Check out the repository.
+2. **Tag matches the version and the changelog**:
+   `python3 -I scripts/version.py check --tag "$GITHUB_REF_NAME"`, checked
+   before anything is installed or built. The tag must be `v` followed by
+   exactly the workspace version: the archive is named from the tag, while
+   the binary reports the version, so a mismatch would publish one version
+   under the other's name. The version's `CHANGELOG.md` section must exist
+   and list something; `--notes` writes it to `release-notes.md`, the
+   release notes.
+3. Install the GTK, libadwaita and GStreamer development packages, and
+   GStreamer's base and good plugin sets, which the voice and sound-cue tests
+   need.
+4. Download and unpack the `tdlib` artifact into `third_party/td`, and
+   install the newest stable Rust with `rustfmt` and `clippy`.
 5. **Format check**: `cargo fmt --all --check`.
 6. **Clippy**: `cargo clippy --locked --workspace --all-targets -- -D warnings`.
 7. **Tests**: `cargo test --locked --workspace`.
@@ -207,8 +212,8 @@ Needs `tdlib` and `audit`; runs with `contents: read` (120-minute limit).
 11. **RUNPATH is exactly $ORIGIN**: read with `readelf -d`.
 12. **libtdjson carries no search path beyond $ORIGIN**: every non-link
     `libtdjson.so*` must have no RPATH or RUNPATH, or exactly `$ORIGIN`.
-13. **Assemble artifact** (see below), and upload it as the artifact
-    `release`, kept for one day.
+13. **Assemble artifact** (see below), and upload it with
+    `release-notes.md` as the artifact `release`, kept for one day.
 
 ### Job publish
 
@@ -218,8 +223,13 @@ third-party action:
 
 ```sh
 gh release create "$GITHUB_REF_NAME" "$ARTIFACT" \
-  --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+  --repo "$GITHUB_REPOSITORY" --verify-tag \
+  --title "Lingram $version" --notes-file release-notes.md $prerelease
 ```
+
+The release is titled with the version, and its notes are the version's
+`CHANGELOG.md` section. A version with a pre-release part (`1.1.0-rc.1`)
+adds `--prerelease`, so GitHub never marks it as the latest release.
 
 It compiles nothing, runs none of the project's code and sees no secret.
 
@@ -231,7 +241,7 @@ holding:
 
 - `lingram`, the release binary;
 - `libtdjson.so*`, copied with symbolic links preserved;
-- `README.md`;
+- `README.md` and `CHANGELOG.md`;
 - `LICENSE`. The step refuses to publish if the repository has no
   `LICENSE`, because the GPL travels with every copy of the program.
 
@@ -264,20 +274,75 @@ back.
 
 ## Versioning
 
-The version is the workspace's, `version = "0.1.0"` in `[workspace.package]`
-of `Cargo.toml`, inherited by every crate. It is what the binary reports: the
-Settings About page and Telegram's list of active sessions, through
-`application_version` in `setTdlibParameters`
+Lingram has one version, `version` in `[workspace.package]` of `Cargo.toml`,
+inherited by every crate with `version.workspace = true`. It is what the
+binary reports: the Settings About page and Telegram's list of active
+sessions, through `application_version` in `setTdlibParameters`
 (`crates/tg-core/src/reducer.rs`, `send_parameters`). A release tag is `v`
-followed by exactly that version, for example `v0.1.0`; the release workflow
+followed by exactly that version, for example `v1.0.0`; the release workflow
 triggers on any tag matching `v*` and fails early if the rest does not match.
+
+### What each part of the version means
+
+The version follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html),
+`MAJOR.MINOR.PATCH`. Lingram is an application, not a library, so what it
+promises is the behaviour its users rely on, and above all the keys and
+speech of someone who uses it without sight:
+
+- **Major**: something people rely on stops working the way it did. A
+  feature or command is removed; a default shortcut changes or goes; the
+  order or wording of a whole narration changes in a way that breaks a
+  habit; settings, accounts or downloads need manual action to carry over;
+  or the system requirements rise (a newer GTK, libadwaita, GStreamer or
+  distribution).
+- **Minor**: something is added and everything that worked before still
+  works the same way: a feature, a command and its default key, a setting, a
+  translation.
+- **Patch**: fixes only. Bugs, security and accessibility fixes, and
+  dependency updates, with nothing new to learn.
+
+A pre-release is the coming version with a pre-release part, such as
+`1.1.0-rc.1`, and is published as a GitHub pre-release. Build metadata
+(`+…`) is not used.
+
+### The changelog
+
+`CHANGELOG.md` records every change people using Lingram can notice, newest
+first. The change that makes one adds its line under `## Unreleased`, in the
+same commit, grouped under `### Added`, `### Changed`, `### Removed`,
+`### Fixed` or `### Security`. A release moves those lines into a section of
+its own, `## X.Y.Z - YYYY-MM-DD`, which becomes its release notes. Write
+entries for the people who use Lingram: what they can now do or hear, not
+which module changed. Release notes are shown outside the repository, so an
+entry names a file as a path rather than linking to it.
+
+`main` always carries the newest released version: only a release commit
+changes `version`. `scripts/version.py check`, the first gate of the checks
+workflow and of the release, holds the pieces together:
+
+- the version is SemVer, without build metadata;
+- every member inherits it, and `Cargo.lock` records it for every member;
+- `CHANGELOG.md` starts with `## Unreleased`, its released sections are
+  dated, unique and newest first, the newest one is the version in
+  `Cargo.toml`, and it lists something.
 
 ## Cutting a release
 
 1. Make sure the repository secrets `TELEGRAM_API_ID` and
    `TELEGRAM_API_HASH` are set; the build fails without them.
-2. Raise `version` in `[workspace.package]` of `Cargo.toml` and let Cargo
-   update `Cargo.lock` (any `cargo` command does), then commit both.
+2. Choose the new version from what is under `## Unreleased` in
+   `CHANGELOG.md` (see [what each part means](#what-each-part-of-the-version-means)),
+   and raise it:
+
+   ```sh
+   python3 scripts/version.py bump 1.1.0
+   ```
+
+   This refuses a version that is not newer and an empty `## Unreleased`.
+   It moves the Unreleased entries into a `## 1.1.0 - <today>` section, sets
+   `version` in `Cargo.toml`, lets Cargo update `Cargo.lock` (offline; no
+   dependency changes), and runs the check. Read the new section, then
+   commit the three files as `chore(release): 1.1.0`.
 3. Run the gates locally: `cargo fmt --all --check`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo test --workspace` and `scripts/check-atspi.sh`, plus a manual pass
@@ -286,8 +351,8 @@ triggers on any tag matching `v*` and fails early if the rest does not match.
    tag:
 
    ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag -a v1.1.0 -m 'Lingram 1.1.0'
+   git push origin v1.1.0
    ```
 
 5. Watch the Release workflow. If any gate fails, nothing is published; fix

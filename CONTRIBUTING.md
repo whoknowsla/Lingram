@@ -49,7 +49,8 @@ verify. Update the documentation in the same pull request:
 
 - user-visible behaviour, keys or settings: the
   [User Guide](docs/user-guide/introduction.md), including
-  [Keyboard shortcuts](docs/user-guide/keyboard-shortcuts.md);
+  [Keyboard shortcuts](docs/user-guide/keyboard-shortcuts.md), and a line
+  under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md);
 - a new rule the code must keep: the developer documentation, never a
   separate notes file.
 

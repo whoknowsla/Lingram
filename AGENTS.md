@@ -55,6 +55,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/check-atspi.sh            # interface changes; needs Xvfb
 python3 scripts/check-docs.py     # documentation changes
+python3 scripts/version.py check  # CHANGELOG.md or version changes
 ```
 
 When reporting results, keep three things apart: what you observed, what
@@ -67,6 +68,9 @@ synthetic key events (`xdotool` and similar) into a running session.
   `accessibility-rules.md`, any other invariant in `design-decisions.md`
   under the next free number) in the same change as the code. Do not keep
   rules, status notes or task logs in separate files.
+- Add a line under `## Unreleased` in `CHANGELOG.md` for every user-visible
+  change. Never change the version by hand: a release raises it with
+  `scripts/version.py bump` (invariant 184).
 - Update the user guide for every user-visible change, including
   `docs/user-guide/keyboard-shortcuts.md` for keys and
   `docs/user-guide/limitations.md` for anything unfinished.
