@@ -7626,6 +7626,7 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
         let closing = Rc::clone(&inner);
         crate::message_text::present(
             &view_window(&inner),
+            &inner.announcer,
             &text,
             (!copyable).then(|| Box::new(refused) as Box<dyn Fn()>),
             move || {

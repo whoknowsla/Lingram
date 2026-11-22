@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use tg_i18n::t;
 
+use crate::announcer::Announcer;
 use crate::focus;
 
 /// Presents `text` in a modal text view. The text view receives initial focus
@@ -15,9 +16,12 @@ use crate::focus;
 /// `copy_refused` is `Some` for content the server marked as not savable: the
 /// text stays readable by caret and screen reader — a sighted reader sees it
 /// too — but nothing can be selected, copied or cut, and the callback says
-/// why.
+/// why. The window registers with `announcer`, because that explanation is
+/// spoken while the user is in it, and an announcement from the window
+/// behind is not heard.
 pub fn present(
     parent: &gtk::Window,
+    announcer: &Announcer,
     text: &str,
     copy_refused: Option<Box<dyn Fn()>>,
     on_close: impl Fn() + 'static,
@@ -29,6 +33,7 @@ pub fn present(
         .default_width(640)
         .default_height(480)
         .build();
+    announcer.add_root(&window);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.set_margin_top(12);
