@@ -177,7 +177,13 @@ the history. `Shift+Tab` from the history moves to the last suggested action,
 or to **Search messages** when there are none.
 
 From the message box, `Page Up` jumps to the first message visible in the
-history and `Page Down` to the last one visible.
+history and `Page Down` to the last one visible. When one message is taller
+than the history pane, these keys go to that message.
+
+Coming back to the history from the header, a suggested action, a dialog or a
+menu that closed returns you to the message you were last on. Before you have
+been on one, it goes where opening the chat goes: the first message you have
+not read, or the newest message.
 
 ## Leaving a conversation with Escape
 

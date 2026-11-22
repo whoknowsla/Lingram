@@ -187,7 +187,10 @@ rules are added or removed.
     looked up from `reaction_message_id` or `bot_message_id`
     (`history_focus_widget`, `bot_owner_widget`). The list's own focus child
     is cleared as soon as focus leaves it, and a bot's edit rebuilds the row,
-    so "where the cursor was" would land on a different message.
+    so "where the cursor was" would land on a different message. Every other
+    return to the history goes through `chat_view::focus_history`, never
+    `focus::focus_list`, whose fallback there is the oldest loaded row
+    (invariant 186).
 
 23. **An inactive account is not in the tree, and never speaks or takes
     focus.** Each account is a whole surface kept parented in a `gtk::Stack`;

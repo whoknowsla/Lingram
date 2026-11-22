@@ -22,7 +22,7 @@ use tg_core::actions::{
 use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
-use tg_core::history::{LiveArrival, Row};
+use tg_core::history::{LiveArrival, Row, RowExtent};
 use tg_core::interaction::{EscapeAction, EscapeContext};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
@@ -264,6 +264,10 @@ struct Inner {
     /// conversation on screen was opened: once one has, the first page of
     /// its history no longer moves focus (`first_page_takes_focus`).
     keyed_since_open: Cell<bool>,
+    /// The message the reader was last on in the history, 0 for none: where
+    /// focus goes back to when it re-enters the history from outside
+    /// (`history_return_row`).
+    history_cursor: Cell<MessageId>,
 }
 
 /// Everything a message row needs to know about its chat.
@@ -890,6 +894,7 @@ pub fn build(
         call_in_progress: Cell::new(false),
         attach_rights: Cell::new(AttachRights::default()),
         keyed_since_open: Cell::new(false),
+        history_cursor: Cell::new(0),
     });
 
     {
@@ -1091,18 +1096,17 @@ impl ChatView {
             .flatten()
     }
 
-    /// The history row that last owned focus, used when Shift+Tab returns
-    /// from the reaction list. Falling back to the list is only for an empty
-    /// history, where no concrete row exists.
+    /// The history row focus returns to from outside the history: the
+    /// message the reaction list belongs to when Shift+Tab leaves it, and
+    /// otherwise the reader's own row (`history_return_row`). Falling back
+    /// to the list is only for an empty history, where no concrete row
+    /// exists.
     pub fn history_focus_widget(&self) -> gtk::Widget {
         let reaction_message_id = self.inner.reaction_message_id.get();
         if let Some(row) = row_for_message(&self.inner, reaction_message_id) {
             return row;
         }
-        self.inner
-            .list
-            .focus_child()
-            .unwrap_or_else(|| focus::list_focus_widget(&self.inner.list))
+        history_return_row(&self.inner).unwrap_or_else(|| self.inner.list.clone().upcast())
     }
 
     /// The reaction list itself, for installing the one-tab-stop policy.
@@ -1313,6 +1317,7 @@ fn close_view(inner: &Rc<Inner>) {
     inner.replies_stack.borrow_mut().clear();
     inner.selection.borrow_mut().clear();
     inner.unseen_below.set(0);
+    inner.history_cursor.set(0);
     inner.empty_discussion_label.set_visible(false);
     inner.discussion_source_label.set_visible(false);
     while let Some(child) = inner.list.first_child() {
@@ -1583,13 +1588,10 @@ fn sync_action_bar(inner: &Rc<Inner>, chat: &Chat) {
     }
 }
 
-/// The history row focus belongs on: the one that last had it, or the list's
-/// own choice in an empty history.
+/// The history row focus belongs on (`history_return_row`), or the list
+/// itself in an empty history.
 fn history_focus(inner: &Inner) -> gtk::Widget {
-    inner
-        .list
-        .focus_child()
-        .unwrap_or_else(|| focus::list_focus_widget(&inner.list))
+    history_return_row(inner).unwrap_or_else(|| inner.list.clone().upcast())
 }
 
 /// One of the action bar's buttons. Each reports its own outcome; the bar
@@ -2101,9 +2103,7 @@ fn open_chat_with_message(inner: &Rc<Inner>, chat_id: ChatId, message_id: Option
             None if inner.rights.get().text => {
                 inner.composer_view.grab_focus();
             }
-            None => {
-                focus::focus_list(&inner.list);
-            }
+            None => focus_history(inner),
         }
         return;
     }
@@ -2162,6 +2162,7 @@ fn open_scope(
     // The key that opened this conversation, if one did, has been seen
     // already; only keys from here on are the user moving on.
     inner.keyed_since_open.set(false);
+    inner.history_cursor.set(0);
     inner.empty_discussion_label.set_visible(false);
     if let Some(discussion) = inner.discussion.borrow().as_ref() {
         inner.discussion_source_label.set_label(&t!(
@@ -2507,13 +2508,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
     // reader announces the focused row (jump-focus rule). Not when the user
     // has moved on while the page was out: the page is shown, and focus
     // stays where they put it.
-    let focus_index = {
-        let loader = inner.loader.borrow();
-        loader
-            .window
-            .first_unread_index()
-            .or_else(|| (!loader.window.rows().is_empty()).then(|| loader.window.rows().len() - 1))
-    };
+    let focus_index = inner.loader.borrow().window.initial_focus_index();
     let take_focus = first_page_takes_focus(inner);
     if let Some(index) = focus_index {
         if let Some(row) = inner.list.row_at_index(index as i32) {
@@ -3362,8 +3357,56 @@ fn build_row(inner: &Rc<Inner>, row: &Row, state: &RowRenderState) -> gtk::ListB
         gtk::ListBoxRow::new()
     };
     widget_row.set_widget_name(&row_key(row));
+    if let Some(id) = row.message_id() {
+        let weak = Rc::downgrade(inner);
+        watch_row_focus(&widget_row, move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.history_cursor.set(id);
+            }
+        });
+    }
     populate_row(inner, &widget_row, row, state);
     widget_row
+}
+
+/// Calls `on_focus` whenever `row` takes keyboard focus, however it got
+/// there: arrows, a jump, a click.
+fn watch_row_focus(row: &gtk::ListBoxRow, on_focus: impl Fn(&gtk::ListBoxRow) + 'static) {
+    row.connect_has_focus_notify(move |row| {
+        if row.has_focus() {
+            on_focus(row);
+        }
+    });
+}
+
+/// The history row focus goes to when it comes back into the history from
+/// somewhere else: the row it is on now, if it is still there; otherwise the
+/// message the reader was last on, or where opening the chat put focus
+/// (`HistoryWindow::return_index`). `None` only for an empty history.
+///
+/// Never the list's own choice: GTK clears its focus child as soon as focus
+/// leaves it, and with no selection that choice is the first of up to two
+/// hundred rows.
+fn history_return_row(inner: &Inner) -> Option<gtk::Widget> {
+    if let Some(row) = inner.list.focus_child() {
+        return Some(row);
+    }
+    let remembered = Some(inner.history_cursor.get()).filter(|id| *id != 0);
+    let index = inner.loader.borrow().window.return_index(remembered)?;
+    inner.list.row_at_index(index as i32).map(Cast::upcast)
+}
+
+/// Puts focus back into the history, on [`history_return_row`]; on the list
+/// itself only when it has no row at all.
+fn focus_history(inner: &Inner) {
+    match history_return_row(inner) {
+        Some(row) => {
+            row.grab_focus();
+        }
+        None => {
+            focus::focus_list(&inner.list);
+        }
+    }
 }
 
 /// Rebuilds every row from scratch, preserving the focused row. Used when a
@@ -4136,7 +4179,7 @@ fn mini_app_host(inner: &Rc<Inner>) -> crate::web_app::MiniAppHost {
                 if let Some(row) = inner.bot_list.selected_row() {
                     row.grab_focus();
                 } else {
-                    focus::focus_list(&inner.list);
+                    focus_history(&inner);
                 }
             }
         }),
@@ -4258,7 +4301,7 @@ fn activate_bot_item(inner: &Rc<Inner>, index: usize) {
                         } else if let Some(row) = row_for_message(&restore_inner, message_id) {
                             row.grab_focus();
                         } else {
-                            focus::focus_list(&restore_inner.list);
+                            focus_history(&restore_inner);
                         }
                     }),
                 );
@@ -4369,7 +4412,7 @@ fn open_named_invoice(inner: &Rc<Inner>, name: String) {
         }),
         Rc::new(move || {
             if let Some(inner) = focus_back.upgrade() {
-                focus::focus_list(&inner.list);
+                focus_history(&inner);
             }
         }),
         None,
@@ -4918,14 +4961,21 @@ fn refresh_visible_bot_items(inner: &Rc<Inner>, id: MessageId) {
     let items = bot_items_of(&message);
     if items.is_empty() {
         // The bot took its menu away. Focus cannot stay on a row that is
-        // gone, so it goes back to the message the menu belonged to.
+        // gone, so it goes back to the message the menu belonged to, found
+        // by id before the list forgets it.
         let had_focus = focus_is_in_bot_list(inner);
+        let owner = row_for_message(inner, id);
         clear_bot_list(inner);
         if had_focus {
             inner
                 .announcer
                 .announce(Class::Navigation, &t!("chat-view-bot-menu-closed"));
-            focus::focus_list(&inner.list);
+            match owner {
+                Some(row) => {
+                    row.grab_focus();
+                }
+                None => focus_history(inner),
+            }
         }
         return;
     }
@@ -7464,43 +7514,52 @@ fn present_message_text(inner: &Rc<Inner>, message: &Message) {
                     Some(row) => {
                         row.grab_focus();
                     }
-                    None => {
-                        focus::focus_list(&closing.list);
-                    }
+                    None => focus_history(&closing),
                 }
             },
         );
     });
 }
 
+/// Moves focus into the history from beside it, onto the first or last
+/// message on screen (`tg_core::history::visible_message_row`). With none on
+/// screen — nothing allocated yet — it goes where any return to the history
+/// goes (`focus_history`), never to the list's first row.
 fn focus_history_edge(inner: &Rc<Inner>, first_visible: bool) {
     let vadj = inner.scroller.vadjustment();
     let (top, bottom) = (vadj.value(), vadj.value() + vadj.page_size());
-    let keys = inner.keys.borrow();
-    let mut target: Option<usize> = None;
-    for index in 0..keys.len() {
-        let Some(row) = inner.list.row_at_index(index as i32) else {
-            continue;
-        };
-        let Some(bounds) = row.compute_bounds(&inner.list) else {
-            continue;
-        };
-        let (y, height) = (f64::from(bounds.y()), f64::from(bounds.height()));
-        if y >= top - 1.0 && y + height <= bottom + 1.0 && keys[index].starts_with("m:") {
-            if first_visible {
-                target = Some(index);
-                break;
+    let extents: Vec<RowExtent> = inner
+        .keys
+        .borrow()
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let bounds = inner
+                .list
+                .row_at_index(index as i32)
+                .and_then(|row| row.compute_bounds(&inner.list));
+            match bounds {
+                Some(bounds) => RowExtent {
+                    top: f64::from(bounds.y()),
+                    height: f64::from(bounds.height()),
+                    is_message: key.starts_with("m:"),
+                },
+                // Not laid out: nowhere on screen, and never chosen.
+                None => RowExtent {
+                    top: 0.0,
+                    height: 0.0,
+                    is_message: false,
+                },
             }
-            target = Some(index);
-        }
-    }
-    drop(keys);
-    if let Some(index) = target {
-        if let Some(row) = inner.list.row_at_index(index as i32) {
+        })
+        .collect();
+    let target = tg_core::history::visible_message_row(&extents, top, bottom, first_visible)
+        .and_then(|index| inner.list.row_at_index(index as i32));
+    match target {
+        Some(row) => {
             row.grab_focus();
         }
-    } else {
-        focus::focus_list(&inner.list);
+        None => focus_history(inner),
     }
 }
 
@@ -7993,15 +8052,11 @@ fn report_flow(inner: &Rc<Inner>, ids: Vec<MessageId>) {
             resuming
                 .announcer
                 .announce(Class::Urgent, &tg_summary::report_choose_messages());
-            focus::focus_list(&resuming.list);
+            focus_history(&resuming);
         })),
         Rc::new(move || {
             closing.dialog_open.set(false);
-            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
-                row.grab_focus();
-            } else {
-                focus::focus_list(&closing.list);
-            }
+            focus_history(&closing);
         }),
     );
 }
@@ -8559,11 +8614,7 @@ fn open_poll(inner: &Rc<Inner>, message: &Message) {
         message,
         Rc::new(move || {
             closing.dialog_open.set(false);
-            if let Some(row) = closing.list.focus_child().and_downcast::<gtk::ListBoxRow>() {
-                row.grab_focus();
-            } else {
-                focus::focus_list(&closing.list);
-            }
+            focus_history(&closing);
         }),
     );
 }
@@ -8923,8 +8974,11 @@ fn jump_to_present(inner: &Rc<Inner>, focus_message: MessageId) {
             scroll_to_bottom(&inner);
             if take_focus {
                 let index = inner.loader.borrow().window.index_of(focus_message);
-                if let Some(row) = index.and_then(|index| inner.list.row_at_index(index as i32)) {
-                    row.grab_focus();
+                match index.and_then(|index| inner.list.row_at_index(index as i32)) {
+                    Some(row) => {
+                        row.grab_focus();
+                    }
+                    None => focus_history(&inner),
                 }
             }
             schedule_read_scan(&inner);
@@ -8957,6 +9011,56 @@ fn current_focus_key(inner: &Rc<Inner>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why the history remembers its reader's row itself: GTK clears a
+    /// list's focus child as soon as focus leaves it, and a list with no
+    /// selection then names its first row — the oldest of up to two hundred
+    /// — as where focus belongs.
+    #[test]
+    #[ignore = "requires a display"]
+    fn a_list_forgets_its_row_when_focus_leaves_but_the_history_does_not() {
+        crate::process_globals::with_gtk(|| {
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .build();
+            let rows: Vec<gtk::ListBoxRow> = (0..3)
+                .map(|index| {
+                    let row = gtk::ListBoxRow::new();
+                    row.set_child(Some(&gtk::Label::new(Some(&format!("row {index}")))));
+                    list.append(&row);
+                    row
+                })
+                .collect();
+            let remembered = Rc::new(Cell::new(None::<i32>));
+            for row in &rows {
+                let remembered = Rc::clone(&remembered);
+                watch_row_focus(row, move |row| remembered.set(Some(row.index())));
+            }
+            let button = gtk::Button::with_label("elsewhere");
+            column.append(&list);
+            column.append(&button);
+            window.set_child(Some(&column));
+            window.present();
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+
+            assert!(rows[2].grab_focus());
+            while context.iteration(false) {}
+            assert_eq!(list.focus_child().as_ref(), Some(rows[2].upcast_ref()));
+            assert!(button.grab_focus());
+            while context.iteration(false) {}
+
+            assert_eq!(list.focus_child(), None);
+            assert_eq!(
+                focus::list_focus_widget(&list),
+                rows[0].clone().upcast::<gtk::Widget>()
+            );
+            assert_eq!(remembered.get(), Some(2));
+            window.destroy();
+        });
+    }
 
     #[test]
     fn render_cache_skips_identical_output_and_forgets_removed_rows() {
