@@ -37,7 +37,9 @@ request, and by hand (`workflow_dispatch`). A newer push to the same pull
 request cancels the run still going; runs on `main` are each kept.
 
 Its one job, `gates` (90-minute limit), installs the GTK, libadwaita,
-GStreamer and TDLib build packages, restores TDLib from the cache the
+GStreamer and TDLib build packages and GStreamer's base and good plugin
+sets (the voice and sound-cue tests build real pipelines and fail without
+them), restores TDLib from the cache the
 accessibility workflow saves (on a miss it builds TDLib for itself and does
 not save it), installs the newest stable Rust with `rustfmt` and `clippy`,
 and runs the three gates the release runs:
@@ -175,7 +177,8 @@ Calls `audit.yml` with `contents: read`. The build waits for it.
 Needs `tdlib` and `audit`; runs with `contents: read` (120-minute limit).
 
 1. Check out the repository and install the GTK, libadwaita and GStreamer
-   development packages.
+   development packages, and GStreamer's base and good plugin sets, which
+   the voice and sound-cue tests need.
 2. Download and unpack the `tdlib` artifact into `third_party/td`.
 3. Install the newest stable Rust with `rustfmt` and `clippy`.
 4. **Tag matches the crate version**: the tag without its `v` must equal the

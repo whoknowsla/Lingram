@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -78,6 +80,29 @@ def walk(root):
         seen[identity] = node
         yield node
         pending.extend(children(node))
+
+
+def wait_for_display(timeout: float = 10.0) -> None:
+    """Waits until the X server named by DISPLAY accepts connections.
+
+    On the CI runner the first fixture once failed with "Failed to open
+    display" while the second, a moment later under the same Xvfb, passed:
+    the server was not yet listening when the first client came. Only a
+    local display (`:N`) is waited for; anything else is left to GTK.
+    """
+    match = re.fullmatch(r":(\d+)(?:\.\d+)?", os.environ.get("DISPLAY", ""))
+    if match is None:
+        return
+    path = f"/tmp/.X11-unix/X{match.group(1)}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.connect(path)
+                return
+            except OSError:
+                pass
+        time.sleep(0.1)
 
 
 def find_fixture(fixture: subprocess.Popen, timeout: float = 15.0):
@@ -489,6 +514,7 @@ def main() -> int:
     if not binary.is_file():
         raise FileNotFoundError(binary)
 
+    wait_for_display()
     env = os.environ.copy()
     env["GTK_A11Y"] = "atspi"
     env["LINGRAM_ATSPI_FIXTURE"] = "1"

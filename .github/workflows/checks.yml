@@ -40,6 +40,11 @@ jobs:
       # A mirror that stops answering makes apt retry every package for as
       # long as the job allows; the step limit and apt's own timeouts turn
       # that into a quick, readable failure.
+      #
+      # The GStreamer plugin sets are for the tests, not the build: the voice
+      # and sound-cue tests build real pipelines (playbin, audiotestsrc,
+      # opusenc and oggmux from the base set; level, scaletempo and the MP3
+      # decoder from the good set), and fail without them.
       - name: Install system dependencies
         timeout-minutes: 15
         run: |
@@ -48,6 +53,7 @@ jobs:
           sudo apt-get $apt_opts install -y --no-install-recommends \
             libgtk-4-dev libadwaita-1-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gperf cmake ninja-build zlib1g-dev libssl-dev
 
       # The same key as the accessibility workflow, which is the only one
