@@ -122,6 +122,9 @@ media-finished-video = Finished video
 media-pause-audio = Pause audio
 media-play-audio = Play audio
 media-finished-audio = Finished audio
+# The play button's name while the file is still being opened.
+media-loading-video = Loading video
+media-loading-audio = Loading audio
 # The names of the position sliders.
 media-video-position = Video position
 media-audio-position = Audio position

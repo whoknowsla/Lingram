@@ -117,6 +117,8 @@ media-finished-video = Video bitti
 media-pause-audio = Ses dosyasını duraklat
 media-play-audio = Ses dosyasını oynat
 media-finished-audio = Ses dosyası bitti
+media-loading-video = Video yükleniyor
+media-loading-audio = Ses dosyası yükleniyor
 # Konum kaydırıcılarının adları.
 media-video-position = Videoda konum
 media-audio-position = Ses dosyasında konum

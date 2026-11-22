@@ -315,6 +315,12 @@ struct PlayerInner {
     finished_handlers: RefCell<Vec<EventHandler>>,
     failure_handlers: RefCell<Vec<FailureHandler>>,
     failed: Cell<bool>,
+    /// Whether this player draws video, which it can load only while its
+    /// render context exists.
+    video: bool,
+    /// The file last loaded. libmpv forgets it at the end of the file, and
+    /// playing again needs it.
+    path: RefCell<Option<String>>,
 }
 
 impl Player {
@@ -392,6 +398,8 @@ impl Player {
                 finished_handlers: RefCell::new(Vec::new()),
                 failure_handlers: RefCell::new(Vec::new()),
                 failed: Cell::new(false),
+                video,
+                path: RefCell::new(None),
             }),
         };
         player.start_event_pump();
@@ -503,6 +511,22 @@ impl Player {
     }
 
     pub fn toggle(&self) -> PlayerState {
+        // At the end of a file libmpv unloads it and goes idle (`idle=yes`,
+        // no `keep-open`), where `pause` toggles nothing: the button would
+        // say "Pause" over silence. Play loads the file again, from the
+        // start: `start` may still hold where a re-realized video resumed.
+        if self.flag("idle-active") == Some(true) {
+            let path = self.inner.path.borrow().clone();
+            let renderable = !self.inner.video || self.inner.render.borrow().is_some();
+            if let (Some(path), true) = (path, renderable) {
+                let _ = self.set_property("pause", "no");
+                let _ = self.set_property("start", "0");
+                if let Err(error) = self.load(&path) {
+                    self.fail(error);
+                }
+                return self.state();
+            }
+        }
         let paused = self.flag("pause").unwrap_or(false);
         let next = !paused;
         if self
@@ -561,6 +585,7 @@ impl Player {
 
     fn load(&self, path: &str) -> Result<(), String> {
         self.inner.failed.set(false);
+        *self.inner.path.borrow_mut() = Some(path.to_owned());
         self.command(&["loadfile", path, "replace"])?;
         self.set_state(PlayerState::Playing);
         Ok(())
@@ -1111,6 +1136,71 @@ mod tests {
 
         eprintln!("libmpv {MEDIA_FILES}x open+close cycle: {unload_cycle:?}");
         eprintln!("libmpv {MEDIA_FILES}x shared table:     {shared:?}");
+    }
+
+    /// A short silent mono WAV, so a test plays something without sound.
+    fn silent_wav(path: &std::path::Path, samples: u32) {
+        let data = samples * 2;
+        let mut bytes = Vec::with_capacity(44 + data as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        bytes.resize(44 + data as usize, 0);
+        std::fs::write(path, bytes).expect("a test file is written");
+    }
+
+    /// At the end of a file libmpv unloads it and goes idle, so toggling
+    /// `pause` then played nothing while the button said "Pause". Play after
+    /// the end plays the file again, from the start.
+    #[test]
+    #[ignore = "requires the optional libmpv runtime"]
+    fn installed_libmpv_plays_a_finished_file_again() {
+        let _globals = crate::process_globals::lock();
+        let scratch = tg_core::private_files::Scratch::new("libmpv-replay");
+        let fixture = scratch.join("silence.wav");
+        silent_wav(&fixture, 1600);
+
+        let context = glib::MainContext::new();
+        let _owner = context.acquire().expect("test main context");
+        context
+            .with_thread_default(|| {
+                let player = Player::new(false, None).expect("installed libmpv should initialize");
+                // Nothing reaches the sound server.
+                player.set_property("ao", "null").expect("the null output");
+                let finished = Rc::new(Cell::new(0));
+                player.connect_finished({
+                    let finished = Rc::clone(&finished);
+                    move || finished.set(finished.get() + 1)
+                });
+                let wait_for = |count: u32| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while finished.get() < count && std::time::Instant::now() < deadline {
+                        while context.iteration(false) {}
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    finished.get() >= count
+                };
+                player
+                    .load_audio(fixture.to_str().expect("UTF-8 path"), 1.0)
+                    .expect("loadfile is accepted");
+                assert!(wait_for(1), "the file never finished");
+                assert_eq!(player.state(), PlayerState::Idle);
+
+                assert_eq!(player.toggle(), PlayerState::Playing);
+                assert_eq!(player.flag("idle-active"), Some(false), "nothing is loaded");
+                assert!(wait_for(2), "Play after the end played nothing");
+                player.stop();
+            })
+            .expect("thread-default test context");
     }
 
     #[test]

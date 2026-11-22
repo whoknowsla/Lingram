@@ -199,7 +199,9 @@ and voice messages opened with `Enter` open in the audio player window. Both
 windows have:
 
 - a play button, named **Play video**, **Pause video**, **Play audio** or
-  **Pause audio** depending on what pressing it does;
+  **Pause audio** depending on what pressing it does, **Loading video** or
+  **Loading audio** while the file is still being opened, and **Finished
+  video** or **Finished audio** once it has played to the end;
 - a position slider, **Video position** or **Audio position**, with the time
   played and the total below it;
 - in the audio player only, a **Playback speed** drop-down;
@@ -222,7 +224,8 @@ or of your screen reader. The volume you leave is the one the next player
 opens with. The audio player starts at the speed set as **Voice message
 speed** in Settings.
 
-When the playback reaches the end, Lingram says "Finished".
+When the playback reaches the end, Lingram says "Finished". Pressing the
+play button or `Space` then plays it again from the start.
 
 ### When a file cannot be played
 
