@@ -1,6 +1,6 @@
 //! Devices, websites and proxies — everywhere this account reaches from.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -101,6 +101,10 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
     // and put the old limit back over the one just chosen, and two quick
     // choices could land in either order.
     let ttl_queue = Serial::default();
+    // Set when a refused limit is being put back: if that read fails too,
+    // the chooser still shows the refused limit, and only its caption would
+    // say so, so the failure is announced (invariant 134).
+    let ttl_recovering = Rc::new(Cell::new(false));
     ttl.connect_selected_notify(clone!(
         #[strong]
         ctx,
@@ -112,6 +116,8 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         ttl_edits,
         #[strong]
         ttl_queue,
+        #[strong]
+        ttl_recovering,
         move |combo| {
             if ctx.syncing.get() {
                 return;
@@ -122,6 +128,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
             ttl_edits.advance();
             let ctx = Rc::clone(&ctx);
             let category = category.clone();
+            let ttl_recovering = Rc::clone(&ttl_recovering);
             ttl_queue.push(async move {
                 match ctx.session.set_inactive_session_ttl(days).await {
                     Ok(()) => ctx
@@ -134,6 +141,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                             &t!("common-error-detail", error = error.to_string()),
                         );
                         // Back to the limit the server still holds.
+                        ttl_recovering.set(true);
                         super::reload_category(&category);
                     }
                 }
@@ -277,6 +285,7 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
         let category = category.clone();
         move || {
             let stamp = reloads.advance();
+            let recovering = ttl_recovering.replace(false);
             let ctx = Rc::clone(&ctx);
             let category = category.clone();
             let reloads = reloads.clone();
@@ -365,6 +374,9 @@ pub(super) fn build(ctx: &Rc<Ctx>) -> super::Category {
                         all_row.set_subtitle(&failed);
                         if !chosen_since {
                             ttl_row.set_subtitle(&failed);
+                            if recovering {
+                                super::read_back_failed(&ctx, &error);
+                            }
                         }
                     }
                 }
