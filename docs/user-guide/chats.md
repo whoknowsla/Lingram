@@ -38,9 +38,11 @@ Press the `Menu` key or `Shift+F10` on a chat to open its menu, named
 "Actions for" and the chat's name. It holds only the actions that apply:
 
 - **Archive**, or **Unarchive** in the archive: move the chat to the archive
-  or back.
+  or back. Saved Messages and Telegram's service notifications cannot be
+  archived, so they have no **Archive**.
 - **Pin to top** or **Unpin from top**.
-- **Mute notifications** or **Unmute notifications**.
+- **Mute notifications** or **Unmute notifications**, except in Saved
+  Messages, whose notifications Telegram does not let you change.
 - **Mark as read** or **Mark as unread**.
 - **Call**, a submenu with **Voice call** and **Video call** for a person,
   or the group's or channel's video chat. See [Calls and video chats](calls.md).

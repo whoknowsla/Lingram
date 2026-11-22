@@ -1314,7 +1314,24 @@ impl Chat {
             .peer_user_id()
             .is_some_and(|user_id| user_id != 0 && user_id == my_id)
     }
+
+    /// Whether this is the private chat with Telegram's service-notifications
+    /// account.
+    pub fn is_service_notifications(&self) -> bool {
+        matches!(self.kind, ChatKind::Private { user_id } if user_id == SERVICE_NOTIFICATIONS_USER_ID)
+    }
+
+    /// Whether `addChatToList` may move this chat to the archive: TDLib
+    /// refuses Saved Messages and the service-notifications chat ("Chat
+    /// can't be archived").
+    pub fn can_be_archived(&self, my_id: UserId) -> bool {
+        !self.is_saved_messages(my_id) && !self.is_service_notifications()
+    }
 }
+
+/// Telegram's service-notifications account (login codes, security notices),
+/// whose chat TDLib refuses to archive or to give an auto-delete timer.
+pub const SERVICE_NOTIFICATIONS_USER_ID: UserId = 777_000;
 
 /// Extracts progressive sources from a nullable `chatPhotoInfo`. Kept shared
 /// with the reducer because `updateChatPhoto` carries the same shape as

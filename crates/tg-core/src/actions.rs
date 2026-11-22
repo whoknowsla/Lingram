@@ -479,6 +479,11 @@ pub struct ChatContext {
     pub list: ChatListKey,
     pub is_pinned: bool,
     pub is_muted: bool,
+    /// Saved Messages, whose notification settings TDLib refuses to change.
+    pub is_saved_messages: bool,
+    /// `Chat::can_be_archived`: TDLib refuses to archive Saved Messages and
+    /// Telegram's service notifications.
+    pub can_be_archived: bool,
     pub is_unread: bool,
     pub can_delete: bool,
     /// `secret::can_start_secret_chat` for this row's peer.
@@ -637,43 +642,34 @@ pub fn message_menu(context: &MessageContext) -> Vec<MenuEntry<MessageAction>> {
 
 /// Context menu for a focused chat row. The current list decides whether
 /// the move action says Archive or Unarchive; all remaining state comes from
-/// TDLib's chat snapshot.
+/// TDLib's chat snapshot. Archive and Mute are left out where TDLib would
+/// refuse them, as the chat-selection menu leaves them out.
 pub fn chat_menu(context: &ChatContext) -> Vec<MenuEntry<ChatAction>> {
-    let move_and_pin = match context.list {
-        ChatListKey::Main => vec![
-            ChatAction::Archive,
-            if context.is_pinned {
-                ChatAction::Unpin
-            } else {
-                ChatAction::Pin
-            },
-        ],
-        ChatListKey::Archive => vec![
-            ChatAction::Unarchive,
-            if context.is_pinned {
-                ChatAction::Unpin
-            } else {
-                ChatAction::Pin
-            },
-        ],
-        ChatListKey::Folder(_) => vec![if context.is_pinned {
-            ChatAction::Unpin
-        } else {
-            ChatAction::Pin
-        }],
+    let pin = if context.is_pinned {
+        ChatAction::Unpin
+    } else {
+        ChatAction::Pin
     };
-    let state = vec![
-        if context.is_muted {
+    let move_and_pin = match context.list {
+        ChatListKey::Main if context.can_be_archived => vec![ChatAction::Archive, pin],
+        ChatListKey::Main => vec![pin],
+        ChatListKey::Archive => vec![ChatAction::Unarchive, pin],
+        ChatListKey::Folder(_) => vec![pin],
+    };
+    let mut state = Vec::new();
+    // "Notification settings of the Saved Messages chat can't be changed".
+    if !context.is_saved_messages {
+        state.push(if context.is_muted {
             ChatAction::Unmute
         } else {
             ChatAction::Mute
-        },
-        if context.is_unread {
-            ChatAction::MarkRead
-        } else {
-            ChatAction::MarkUnread
-        },
-    ];
+        });
+    }
+    state.push(if context.is_unread {
+        ChatAction::MarkRead
+    } else {
+        ChatAction::MarkUnread
+    });
     // A submenu of its own, so the top level stays one entry long however
     // many ways the chat can be called.
     let mut calls = Vec::new();
@@ -1162,6 +1158,8 @@ mod tests {
             list: ChatListKey::Main,
             is_pinned: false,
             is_muted: false,
+            is_saved_messages: false,
+            can_be_archived: true,
             is_unread: false,
             can_delete: true,
             can_start_secret_chat: false,
@@ -1185,6 +1183,8 @@ mod tests {
             list: ChatListKey::Archive,
             is_pinned: true,
             is_muted: true,
+            is_saved_messages: false,
+            can_be_archived: true,
             is_unread: false,
             can_delete: true,
             can_start_secret_chat: false,
@@ -1206,6 +1206,41 @@ mod tests {
             ]
         );
         assert!(ChatAction::Delete.is_destructive());
+    }
+
+    /// TDLib refuses to archive Saved Messages or the service chat, and to
+    /// change Saved Messages' notifications, so neither entry is offered.
+    #[test]
+    fn saved_messages_offers_no_archive_and_no_mute() {
+        let mut context = ChatContext {
+            list: ChatListKey::Main,
+            is_pinned: false,
+            is_muted: false,
+            is_saved_messages: true,
+            can_be_archived: false,
+            is_unread: false,
+            can_delete: true,
+            can_start_secret_chat: false,
+            can_block: false,
+            is_blocked: false,
+            peer_is_bot: false,
+            can_report: false,
+            calls: CallChoices::default(),
+        };
+        assert_eq!(
+            items(&chat_menu(&context)),
+            vec![
+                ChatAction::Pin,
+                ChatAction::MarkUnread,
+                ChatAction::Select,
+                ChatAction::Delete,
+            ]
+        );
+        // The service chat: muted like any chat, never archived.
+        context.is_saved_messages = false;
+        let entries = items(&chat_menu(&context));
+        assert!(entries.contains(&ChatAction::Mute));
+        assert!(!entries.contains(&ChatAction::Archive));
     }
 
     #[test]
@@ -1234,6 +1269,8 @@ mod tests {
             list: ChatListKey::Main,
             is_pinned: false,
             is_muted: false,
+            is_saved_messages: false,
+            can_be_archived: true,
             is_unread: false,
             can_delete: true,
             can_start_secret_chat: true,
@@ -1288,6 +1325,8 @@ mod tests {
             list: ChatListKey::Main,
             is_pinned: false,
             is_muted: false,
+            is_saved_messages: false,
+            can_be_archived: true,
             is_unread: false,
             can_delete: true,
             can_start_secret_chat: true,
