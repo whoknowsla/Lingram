@@ -268,6 +268,10 @@ struct Inner {
     /// focus goes back to when it re-enters the history from outside
     /// (`history_return_row`).
     history_cursor: Cell<MessageId>,
+    /// The scope generation a **Join discussion** request is out for: one
+    /// at a time, guarded here rather than by making the focused button
+    /// insensitive, which would drop its focus.
+    join_in_flight: Cell<Option<u64>>,
 }
 
 /// Everything a message row needs to know about its chat.
@@ -895,6 +899,7 @@ pub fn build(
         attach_rights: Cell::new(AttachRights::default()),
         keyed_since_open: Cell::new(false),
         history_cursor: Cell::new(0),
+        join_in_flight: Cell::new(None),
     });
 
     {
@@ -7020,18 +7025,34 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
             if chat_id == 0 || inner.discussion.borrow().is_none() {
                 return;
             }
-            button.set_sensitive(false);
+            // The button stays sensitive: it holds the keyboard, and an
+            // insensitive widget drops focus — after which the message box
+            // the join brings could not be focused either, since that
+            // follows the button's focus (`apply_send_rights`).
+            let generation = inner.scope_generation.get();
+            if inner.join_in_flight.get() == Some(generation) {
+                return;
+            }
+            inner.join_in_flight.set(Some(generation));
             let button = button.clone();
             let inner = Rc::clone(&inner);
             glib::spawn_future_local(async move {
-                match inner.session.join_chat(chat_id).await {
+                let result = inner.session.join_chat(chat_id).await;
+                if inner.join_in_flight.get() == Some(generation) {
+                    inner.join_in_flight.set(None);
+                }
+                match result {
                     Ok(ChatJoin::Joined(_)) => inner
                         .announcer
                         .announce(Class::Info, &t!("chat-view-discussion-joined")),
                     Ok(ChatJoin::RequestSent) => {
-                        let sent = t!("chat-view-discussion-request-button");
-                        button.set_label(&sent);
-                        button.update_property(&[gtk::accessible::Property::Label(&sent)]);
+                        // Still focused and pressable: pressing it again asks
+                        // again, which TDLib answers the same way.
+                        if inner.scope_generation.get() == generation {
+                            let sent = t!("chat-view-discussion-request-button");
+                            button.set_label(&sent);
+                            button.update_property(&[gtk::accessible::Property::Label(&sent)]);
+                        }
                         inner
                             .announcer
                             .announce(Class::Info, &t!("chat-view-discussion-request-sent"));
@@ -7054,11 +7075,10 @@ fn wire_discussion_join(inner: &Rc<Inner>) {
                         ),
                     ),
                 }
-                if inner.chat_id.get() == chat_id && inner.discussion.borrow().is_some() {
+                if inner.scope_generation.get() == generation {
                     if let Some(chat) = inner.session.store.chat(chat_id) {
                         apply_send_rights(&inner, scope_send_rights(&inner, &chat));
                     }
-                    button.set_sensitive(true);
                 }
             });
         }
