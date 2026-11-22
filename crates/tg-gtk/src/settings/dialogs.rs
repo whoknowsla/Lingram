@@ -794,6 +794,8 @@ fn refuse(ctx: &Ctx, status: &gtk::Label, message: &str) {
 /// Adds a proxy.
 pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     let (window, content) = shell(&ctx.window, &t!("settings-proxy-title"));
+    // Its refusals are spoken while the user is in it (invariant 61).
+    ctx.announcer.add_root(&window);
     window.set_default_height(380);
 
     // Named by their visible labels alone (`labelled`), "optional" included,
@@ -936,6 +938,8 @@ pub(super) fn add_proxy(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
 /// that is still there instead of an editor that has to be started again.
 pub(super) fn create_folder(ctx: &Rc<Ctx>, on_done: impl Fn() + 'static) {
     let (window, content) = shell(&ctx.window, &t!("settings-folder-new-title"));
+    // Its refusals are spoken while the user is in it (invariant 61).
+    ctx.announcer.add_root(&window);
     window.set_default_height(220);
 
     let name = gtk::Entry::new();
