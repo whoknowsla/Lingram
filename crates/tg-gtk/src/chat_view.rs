@@ -2140,13 +2140,7 @@ fn open_scope(
     *inner.forum_topic.borrow_mut() = forum_topic;
     inner
         .composer_view
-        .update_property(&[gtk::accessible::Property::Label(
-            &if inner.discussion.borrow().is_some() {
-                t!("chat-view-composer-comment")
-            } else {
-                t!("chat-view-composer")
-            },
-        )]);
+        .update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
     describe_composer(inner);
     let generation = inner.scope_generation.get() + 1;
     inner.scope_generation.set(generation);
@@ -6336,6 +6330,16 @@ fn begin_reply_ui(inner: &Rc<Inner>, message: &Message) {
     inner.announcer.announce(Class::Info, &text);
 }
 
+/// The message box's name with no reply or edit header: **Comment** in a
+/// channel post's comments, **Message** everywhere else.
+fn composer_name(inner: &Inner) -> String {
+    if inner.discussion.borrow().is_some() {
+        t!("chat-view-composer-comment")
+    } else {
+        t!("chat-view-composer")
+    }
+}
+
 fn sync_header_ui(inner: &Rc<Inner>) {
     let composer = inner.composer.borrow();
     match &composer.header {
@@ -6344,7 +6348,7 @@ fn sync_header_ui(inner: &Rc<Inner>) {
             inner.header_label.set_label("");
             inner
                 .composer_view
-                .update_property(&[gtk::accessible::Property::Label(&t!("chat-view-composer"))]);
+                .update_property(&[gtk::accessible::Property::Label(&composer_name(inner))]);
         }
         ComposerHeader::Reply {
             sender, preview, ..
