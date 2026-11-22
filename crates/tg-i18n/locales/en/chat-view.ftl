@@ -130,11 +130,25 @@ chat-view-composer = Message
 # The message box's name inside a channel post's comments.
 chat-view-composer-comment = Comment
 # The key help of the message box, for each choice of the send key, and in
-# a channel post's comments.
-chat-view-composer-keys-enter = Enter sends, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-ctrl-enter = Control Enter sends, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
-chat-view-composer-keys-comment-enter = Enter sends a comment, Shift Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
-chat-view-composer-keys-comment-ctrl-enter = Control Enter sends a comment, Enter inserts a line break, Shift Tab reaches Emoji then Attach, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+# a channel post's comments. $attach is "yes" when the Attach button is
+# there and "no" in a chat that allows no attachments, where Shift Tab
+# goes from Emoji to the messages.
+chat-view-composer-keys-enter = Enter sends, Shift Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-ctrl-enter = Control Enter sends, Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the messages. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape closes the conversation
+chat-view-composer-keys-comment-enter = Enter sends a comment, Shift Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
+chat-view-composer-keys-comment-ctrl-enter = Control Enter sends a comment, Enter inserts a line break, { $attach ->
+    [yes] Shift Tab reaches Emoji then Attach
+   *[no] Shift Tab reaches Emoji
+}, and Page Up reaches the comments. Type slash for bot commands or at sign for mentionable people; Up and Down choose and Tab completes. Escape returns to the channel post
 chat-view-record-button = Record voice message
 # The record button while recording: pressing it sends.
 chat-view-record-button-stop = Stop and send voice message

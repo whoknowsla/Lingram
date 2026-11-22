@@ -94,7 +94,9 @@ The message box is named **Message**. Its description lists its keys.
 - `Up` in an empty message box starts editing your last message.
 - `Page Up` and `Page Down` jump to the first and last message visible in the
   history.
-- `Shift+Tab` moves to the **Emoji picker** button, then **Attach**.
+- `Shift+Tab` moves to the **Emoji picker** button, then **Attach**. A chat
+  that allows no attachments has no Attach button: `Shift+Tab` from Emoji
+  goes to the messages, and the message box's key help says so.
 - `Tab` moves to the **Record voice message** button.
 - `Escape` closes the conversation, or first cancels a reply or edit you have
   started (see

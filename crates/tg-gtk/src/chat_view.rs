@@ -57,13 +57,34 @@ const READ_DEBOUNCE_MS: u64 = 200;
 /// Draft save debounce.
 const DRAFT_DEBOUNCE_MS: u64 = 1000;
 
-fn composer_key_description(send_by_enter: bool, discussion: bool) -> String {
+/// The message box's key help. `attach` is whether the Attach button is
+/// shown: without it Shift Tab goes from Emoji to the messages, and the help
+/// must not promise a stop that is not there.
+fn composer_key_description(send_by_enter: bool, discussion: bool, attach: bool) -> String {
+    let attach = if attach { "yes" } else { "no" };
     match (send_by_enter, discussion) {
-        (true, false) => t!("chat-view-composer-keys-enter"),
-        (false, false) => t!("chat-view-composer-keys-ctrl-enter"),
-        (true, true) => t!("chat-view-composer-keys-comment-enter"),
-        (false, true) => t!("chat-view-composer-keys-comment-ctrl-enter"),
+        (true, false) => t!("chat-view-composer-keys-enter", attach = attach),
+        (false, false) => t!("chat-view-composer-keys-ctrl-enter", attach = attach),
+        (true, true) => t!("chat-view-composer-keys-comment-enter", attach = attach),
+        (false, true) => t!(
+            "chat-view-composer-keys-comment-ctrl-enter",
+            attach = attach
+        ),
     }
+}
+
+/// Rewrites the message box's key help for the current send key, scope and
+/// Attach button.
+fn describe_composer(inner: &Inner) {
+    inner
+        .composer_view
+        .update_property(&[gtk::accessible::Property::Description(
+            &composer_key_description(
+                inner.send_by_enter.get(),
+                inner.discussion.borrow().is_some(),
+                inner.attach_button.is_visible(),
+            ),
+        )]);
 }
 
 type CallHandler = Rc<dyn Fn(tg_core::types::UserId, bool)>;
@@ -638,7 +659,7 @@ pub fn build(
     // key map goes in Description — which is what Orca reads today anyway.
     composer_view.update_property(&[
         gtk::accessible::Property::Label(&t!("chat-view-composer")),
-        gtk::accessible::Property::Description(&composer_key_description(true, false)),
+        gtk::accessible::Property::Description(&composer_key_description(true, false, true)),
         gtk::accessible::Property::MultiLine(true),
     ]);
     let composer_frame = gtk::Frame::builder()
@@ -906,14 +927,7 @@ pub fn build(
             inner.default_speed.set(settings.voice_playback_speed);
             // The composer's description doubles as its instructions, so it
             // has to follow the preference too.
-            inner
-                .composer_view
-                .update_property(&[gtk::accessible::Property::Description(
-                    &composer_key_description(
-                        settings.send_by_enter,
-                        inner.discussion.borrow().is_some(),
-                    ),
-                )]);
+            describe_composer(&inner);
             describe_shortcuts(&inner);
         });
     }
@@ -2118,17 +2132,16 @@ fn open_scope(
     inner.chat_id.set(chat_id);
     *inner.discussion.borrow_mut() = discussion;
     *inner.forum_topic.borrow_mut() = forum_topic;
-    inner.composer_view.update_property(&[
-        gtk::accessible::Property::Label(&if inner.discussion.borrow().is_some() {
-            t!("chat-view-composer-comment")
-        } else {
-            t!("chat-view-composer")
-        }),
-        gtk::accessible::Property::Description(&composer_key_description(
-            inner.send_by_enter.get(),
-            inner.discussion.borrow().is_some(),
-        )),
-    ]);
+    inner
+        .composer_view
+        .update_property(&[gtk::accessible::Property::Label(
+            &if inner.discussion.borrow().is_some() {
+                t!("chat-view-composer-comment")
+            } else {
+                t!("chat-view-composer")
+            },
+        )]);
+    describe_composer(inner);
     let generation = inner.scope_generation.get() + 1;
     inner.scope_generation.set(generation);
     *inner.loader.borrow_mut() = HistoryLoader::new();
@@ -6960,7 +6973,14 @@ fn apply_send_rights(inner: &Rc<Inner>, rights: SendRights) {
     inner.attach_rights.set(attach);
 
     inner.composer_box.set_visible(rights.text);
+    let had_attach = inner.attach_button.is_visible();
     inner.attach_button.set_visible(attach.any());
+    // The key help names the Attach stop only while there is one. Rewritten
+    // only when that changes: this runs on every chat update, and a
+    // description set again can be spoken again.
+    if had_attach != attach.any() {
+        describe_composer(inner);
+    }
     inner.emoji_button.set_visible(rights.text);
     if !rights.text {
         if let Some(picker) = inner.emoji_picker.borrow().as_ref() {
@@ -8845,11 +8865,42 @@ mod tests {
 
     #[test]
     fn the_message_box_names_its_send_key() {
-        assert!(composer_key_description(true, false).starts_with("Enter sends, Shift Enter"));
-        assert!(composer_key_description(false, true).starts_with("Control Enter sends a comment"));
+        assert!(composer_key_description(true, false, true).starts_with("Enter sends, Shift Enter"));
+        assert!(composer_key_description(false, true, true)
+            .starts_with("Control Enter sends a comment"));
         tg_i18n::with_language("tr", || {
-            assert!(composer_key_description(true, false).starts_with("Enter gönderir"));
-            assert!(composer_key_description(false, true).ends_with("Esc kanal gönderisine döner"));
+            assert!(composer_key_description(true, false, true).starts_with("Enter gönderir"));
+            assert!(composer_key_description(false, true, true)
+                .ends_with("Esc kanal gönderisine döner"));
+        });
+    }
+
+    /// Where the chat allows no attachments the Attach button is hidden, so
+    /// the key help does not send the reader looking for it.
+    #[test]
+    fn the_message_box_names_attach_only_when_it_is_there() {
+        for (send_by_enter, discussion) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let with = composer_key_description(send_by_enter, discussion, true);
+            let without = composer_key_description(send_by_enter, discussion, false);
+            assert!(
+                with.contains("Shift Tab reaches Emoji then Attach, and Page Up"),
+                "{with}"
+            );
+            assert!(
+                without.contains("Shift Tab reaches Emoji, and Page Up"),
+                "{without}"
+            );
+            assert!(!without.contains("Attach"), "{without}");
+        }
+        tg_i18n::with_language("tr", || {
+            let without = composer_key_description(true, false, false);
+            assert!(
+                without.contains("Shift Tab Emoji düğmesine gider, Page Up"),
+                "{without}"
+            );
+            assert!(!without.contains("Ekle"), "{without}");
         });
     }
 

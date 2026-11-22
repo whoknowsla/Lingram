@@ -86,10 +86,22 @@ chat-view-original-deleted = Asıl mesaj silinmiş
 
 chat-view-composer = Mesaj
 chat-view-composer-comment = Yorum
-chat-view-composer-keys-enter = Enter gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-ctrl-enter = Kontrol Enter gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
-chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
-chat-view-composer-keys-comment-ctrl-enter = Kontrol Enter yorumu gönderir, Enter yeni satıra geçer, Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-enter = Enter gönderir, Shift Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-ctrl-enter = Kontrol Enter gönderir, Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up mesajlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc sohbeti kapatır
+chat-view-composer-keys-comment-enter = Enter yorumu gönderir, Shift Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
+chat-view-composer-keys-comment-ctrl-enter = Kontrol Enter yorumu gönderir, Enter yeni satıra geçer, { $attach ->
+    [yes] Shift Tab önce Emoji düğmesine, sonra Ekle düğmesine gider
+   *[no] Shift Tab Emoji düğmesine gider
+}, Page Up yorumlara gider. Bot komutları için eğik çizgi, bahsedebileceğiniz kişiler için et işareti yazın; Yukarı ve Aşağı oklar seçer, Tab tamamlar. Esc kanal gönderisine döner
 chat-view-record-button = Sesli mesaj kaydet
 chat-view-record-button-stop = Kaydı durdur ve sesli mesajı gönder
 chat-view-attach-button = Ekle
