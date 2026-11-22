@@ -2505,6 +2505,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
         .loader
         .borrow_mut()
         .begin_initial(last_read, last_message);
+    let mut failure = None;
     while let Some(req) = request.take() {
         let result = inner
             .session
@@ -2520,6 +2521,7 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             Err(e) => {
                 tracing::warn!(error = %e, "initial history load failed");
                 inner.loader.borrow_mut().abort(&req);
+                failure = Some(e);
                 break;
             }
         }
@@ -2555,6 +2557,15 @@ async fn initial_load(inner: &Rc<Inner>, chat: &Chat) {
             // An empty read-only channel has nowhere else to put focus.
             focus::focus_list(&inner.list);
         }
+    }
+    // After focus has settled, so the newly focused widget does not cut it
+    // off: without it a refused load reads as a chat with no messages.
+    // Reopening the chat asks again.
+    if let Some(error) = failure {
+        inner.announcer.announce(
+            Class::Urgent,
+            &t!("chat-view-history-load-failed", error = error.to_string()),
+        );
     }
     schedule_read_scan(inner);
 }

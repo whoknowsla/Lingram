@@ -91,6 +91,7 @@ chat-view-history = Message history
 chat-view-history-named = Message history, { $title }
 chat-view-reactions-region = Reactions to focused message
 chat-view-reactions-region-description = Up and Down move between reactions. Shift Tab returns to the message.
+chat-view-history-load-failed = The messages could not be loaded: { $error }. Open the chat again to retry.
 chat-view-linked-message-failed = The linked message could not be loaded
 chat-view-linked-message-gone = The linked message is no longer available
 chat-view-send-failed = Message not sent

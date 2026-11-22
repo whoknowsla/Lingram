@@ -70,7 +70,9 @@ You pass them with `Up` and `Down` like any other item.
 When you open a chat, focus starts on the first message you have not read,
 or on the newest message when you have read everything. If you press a key
 before the messages arrive, for example to Tab into the message box and start
-typing, focus stays where you moved it.
+typing, focus stays where you moved it. If Telegram refuses to send the
+messages, Lingram says so rather than showing an empty chat; opening the chat
+again tries again.
 
 ### Older and newer messages
 

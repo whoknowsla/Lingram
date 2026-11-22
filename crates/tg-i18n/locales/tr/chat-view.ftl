@@ -64,6 +64,7 @@ chat-view-history = Mesaj geçmişi
 chat-view-history-named = Mesaj geçmişi, { $title }
 chat-view-reactions-region = Odaktaki mesajın tepkileri
 chat-view-reactions-region-description = Yukarı ve Aşağı oklar tepkiler arasında gezinir. Shift Tab mesaja döner.
+chat-view-history-load-failed = Mesajlar yüklenemedi: { $error }. Yeniden denemek için sohbeti tekrar açın.
 chat-view-linked-message-failed = Bağlantıdaki mesaj yüklenemedi
 chat-view-linked-message-gone = Bağlantıdaki mesaj artık yok
 chat-view-send-failed = Mesaj gönderilemedi
