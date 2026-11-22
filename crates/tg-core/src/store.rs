@@ -265,6 +265,10 @@ pub struct Store {
     /// `updateScopeNotificationSettings` of each. A chat on its default mute
     /// setting is muted exactly when its scope is here.
     pub(crate) muted_scopes: RwLock<HashSet<NotificationScope>>,
+    /// People whose `userFullInfo.has_restricted_voice_and_video_note_messages`
+    /// is set: TDLib refuses to send them voice and video notes. Known only
+    /// once their full info has been loaded (`updateUserFullInfo`).
+    pub(crate) voice_note_refusers: RwLock<HashSet<UserId>>,
 }
 
 impl Store {
@@ -533,7 +537,23 @@ impl Store {
                     }
                 }
                 let status = self.member_status_in(chat);
-                crate::permissions::send_rights(&chat.kind, chat.permissions, status)
+                let mut rights =
+                    crate::permissions::send_rights(&chat.kind, chat.permissions, status);
+                // A person may refuse voice notes in their privacy settings,
+                // which a user chat's permissions never show; TDLib then
+                // refuses the note ("User restricted receiving of voice note
+                // messages"). Only in the private chat: TDLib checks it for
+                // user chats, not secret ones.
+                if let ChatKind::Private { user_id } = chat.kind {
+                    if self
+                        .voice_note_refusers
+                        .read_unpoisoned()
+                        .contains(&user_id)
+                    {
+                        rights.voice = false;
+                    }
+                }
+                rights
             }
             None => crate::permissions::SendRights {
                 text: false,
@@ -736,6 +756,17 @@ impl StoreWriter {
 
     pub(crate) fn upsert_user(&self, user: User) {
         self.store.users.write_unpoisoned().insert(user.id, user);
+    }
+
+    /// Records whether a person refuses voice and video notes; returns
+    /// whether that changed.
+    pub(crate) fn set_refuses_voice_notes(&self, user_id: UserId, refuses: bool) -> bool {
+        let mut refusers = self.store.voice_note_refusers.write_unpoisoned();
+        if refuses {
+            refusers.insert(user_id)
+        } else {
+            refusers.remove(&user_id)
+        }
     }
 
     /// Returns whether a *known* group's member status changed. The first
@@ -982,6 +1013,7 @@ impl StoreWriter {
         *self.store.links.write_unpoisoned() = ChatLinks::default();
         self.store.secret_chats.write_unpoisoned().clear();
         self.store.muted_scopes.write_unpoisoned().clear();
+        self.store.voice_note_refusers.write_unpoisoned().clear();
         self.store.users.write_unpoisoned().clear();
         self.store.supergroups.write_unpoisoned().clear();
         self.store.basic_groups.write_unpoisoned().clear();
@@ -1111,6 +1143,30 @@ mod tests {
             rights.restriction,
             Some(crate::permissions::SendRestriction::DeletedAccount)
         );
+    }
+
+    /// A person who refuses voice notes can still be written to, but gets no
+    /// recorder: TDLib refuses the note after it has been recorded.
+    #[test]
+    fn a_person_who_refuses_voice_notes_gets_no_recorder() {
+        let store = std::sync::Arc::new(Store::default());
+        let writer = StoreWriter {
+            store: std::sync::Arc::clone(&store),
+        };
+        writer.upsert_chat(Chat::parse(&serde_json::json!({
+            "id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "title": "Alice",
+            "permissions": {"can_send_basic_messages": true, "can_send_voice_notes": true},
+        })));
+        assert!(store.send_rights(7).voice);
+        assert!(writer.set_refuses_voice_notes(3, true));
+        assert!(!writer.set_refuses_voice_notes(3, true));
+        let rights = store.send_rights(7);
+        assert!(rights.text);
+        assert!(!rights.voice);
+        assert!(writer.set_refuses_voice_notes(3, false));
+        assert!(store.send_rights(7).voice);
     }
 
     #[test]

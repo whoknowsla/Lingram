@@ -164,7 +164,9 @@ lands on something that does nothing.
     **Join discussion** or **Unblock user** button, or, in a chat you cannot
     write in, a sentence saying why (see
     [Chats you cannot write in](chats.md#chats-you-cannot-write-in)).
-12. **Record voice message**: present only where voice messages are allowed.
+12. **Record voice message**: present only where voice messages are allowed,
+    and not in a chat with someone whose privacy settings refuse voice
+    messages from you.
 
 The two regions for the focused message are reached only going forward. From
 either of them, `Shift+Tab` returns to the message they belong to.

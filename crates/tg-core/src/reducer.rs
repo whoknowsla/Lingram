@@ -477,6 +477,19 @@ impl Reducer {
                 // here: TDLib has no update of its own for either.
                 self.hub.publish(SemanticEvent::UserUpdated { user_id });
             }
+            // Only the voice-note refusal is mirrored: it decides whether the
+            // private chat offers a recorder, and nothing else on the full
+            // info is read outside a surface that asks for it.
+            "updateUserFullInfo" => {
+                let user_id = update["user_id"].as_i64().unwrap_or(0);
+                let refuses = update["user_full_info"]
+                    ["has_restricted_voice_and_video_note_messages"]
+                    .as_bool()
+                    .unwrap_or(false);
+                if user_id != 0 && self.writer.set_refuses_voice_notes(user_id, refuses) {
+                    self.publish_user_chat_updated(user_id);
+                }
+            }
             // Groups arrive before the chats that refer to them, and carry the
             // member status "may I post here" is decided from.
             "updateSupergroup" => {

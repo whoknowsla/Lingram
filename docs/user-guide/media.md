@@ -285,7 +285,9 @@ in the audio player.
 Starting a recording stops any voice message that is playing. If you started
 a reply before recording, the voice message is sent as the reply. In a chat
 where voice messages are not allowed, Lingram says "Voice messages are not
-allowed in this chat".
+allowed in this chat". That includes a chat with someone whose privacy
+settings refuse voice messages from you: Lingram learns this when you open
+the chat, and the **Record voice message** button is then absent.
 
 The recording uses the microphone chosen in Settings > Audio. If recording
 cannot start, Lingram says why, for example "The microphone could not be
