@@ -88,6 +88,23 @@ window.Telegram = { WebView: { receiveEvent: function (name, data) {
 } } };
 </script></body></html>"""
 
+BLANK = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Links</title></head><body><p>Links</p><script>
+setTimeout(function () {
+  var a = document.createElement("a");
+  a.href = "https://127.0.0.1:PORT/elsewhere?anchor";
+  a.target = "_blank";
+  document.body.appendChild(a);
+  a.click();
+  var f = document.createElement("form");
+  f.action = "https://127.0.0.1:PORT/elsewhere";
+  f.target = "_blank";
+  f.method = "get";
+  document.body.appendChild(f);
+  f.submit();
+}, 300);
+</script></body></html>"""
+
 DIALOGS = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Questions</title></head><body><p>Asks</p><script>
 function say(name, value) {
@@ -143,6 +160,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply("application/x-lingram-test", b"y" * 1024)
         elif self.path == "/miniapp":
             self.reply("text/html; charset=utf-8", MINIAPP)
+        elif self.path == "/blank":
+            self.reply("text/html; charset=utf-8", BLANK.replace("PORT", port))
         elif self.path == "/dialogs":
             self.reply("text/html; charset=utf-8", DIALOGS)
         else:
@@ -812,6 +831,28 @@ fn web_pages_in_the_real_engine() -> Vec<String> {
         handed,
         format!("navigation handed over {handed}, activation (relay, page) {active:?}"),
     );
+
+    // A `target=_blank` link or form the page uses by itself never reaches
+    // the browser as a click. Measured here: the engine's popup blocking
+    // reports none of them at all; one it did report would go to the
+    // owner's rule (a mini app's: a click, one every two seconds) marked as
+    // no click, never straight to the browser.
+    let outside: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
+    app.set_open_outside(Some(Rc::new({
+        let outside = Rc::clone(&outside);
+        move |uri: String, gesture: bool| outside.borrow_mut().push((uri, gesture))
+    })));
+    app.load_uri(&format!("{base}/blank"));
+    pump_until(Duration::from_secs(5), || outside.borrow().len() >= 2);
+    pump_for(Duration::from_millis(500));
+    let handed = outside.borrow().clone();
+    eprintln!("new-window navigations handed to the owner: {handed:?}");
+    checks.check(
+        "a new-window link the page used by itself reaches the browser as no click",
+        handed.iter().all(|(_, gesture)| !gesture),
+        format!("{handed:?}"),
+    );
+    app.set_open_outside(None);
 
     // The page's own questions: asked as dialogs named by the host, and
     // from the second on with a way to stop them.

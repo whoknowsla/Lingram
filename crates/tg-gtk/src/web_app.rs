@@ -187,6 +187,18 @@ struct App {
     /// again.
     last_outside_open: Cell<Option<std::time::Instant>>,
     link_refusal_said: Cell<bool>,
+    /// A popup is on screen; one at a time.
+    popup_open: Cell<bool>,
+    /// Popups this app has shown, and whether the user stopped it showing
+    /// more: every popup is modal, and an app that opens the next as soon
+    /// as one is dismissed would hold the keyboard.
+    popups_shown: Cell<u32>,
+    popups_stopped: Cell<bool>,
+}
+
+/// Whether `at` is less than `within` seconds before `now`.
+fn recent(now: std::time::Instant, at: Option<std::time::Instant>, within: u64) -> bool {
+    at.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(within))
 }
 
 impl App {
@@ -275,8 +287,21 @@ impl App {
             last_press: Cell::new(None),
             last_outside_open: Cell::new(None),
             link_refusal_said: Cell::new(false),
+            popup_open: Cell::new(false),
+            popups_shown: Cell::new(0),
+            popups_stopped: Cell::new(false),
         });
         *app_cell.borrow_mut() = Some(Rc::downgrade(&app));
+        // A `target=_blank` link of the page goes to the browser by the same
+        // rule as the bridge's openLink.
+        window.set_open_outside(Some(Rc::new({
+            let weak = Rc::downgrade(&app);
+            move |uri: String, user_gesture: bool| {
+                if let Some(app) = weak.upgrade() {
+                    App::open_link(&app, &uri, Some(user_gesture));
+                }
+            }
+        })));
 
         for (button, event, which) in [
             (&main_button, "main_button_pressed", Some(true)),
@@ -409,7 +434,18 @@ impl App {
                 app.send("content_safe_area_changed", &mini_app::safe_area_payload())
             }
             MiniAppRequest::OpenLink(url) => App::open_link(app, &url, relayed.user_activation),
-            MiniAppRequest::OpenTelegramLink(url) => app.follow_telegram_link(url),
+            // The same rule as a web link: a Telegram link closes the app and
+            // opens a chat, a join question or a sticker set, which the
+            // page must not do by itself (a navigation to one without a
+            // click is refused too).
+            MiniAppRequest::OpenTelegramLink(url) => {
+                if app.user_asked(relayed.user_activation) {
+                    app.follow_telegram_link(url);
+                } else {
+                    tracing::debug!("mini app Telegram link not followed");
+                    app.say_link_refused();
+                }
+            }
             MiniAppRequest::OpenInvoice { slug } => App::open_invoice(app, slug),
             MiniAppRequest::OpenPopup(popup) => App::popup(app, popup),
             MiniAppRequest::RequestWriteAccess => App::write_access(app),
@@ -477,21 +513,31 @@ impl App {
     /// seconds, so a page cannot open window after window over Lingram.
     fn open_link(app: &Rc<App>, url: &str, user_activation: Option<bool>) {
         let now = std::time::Instant::now();
-        let recent = |at: Option<std::time::Instant>, within: u64| {
-            at.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(within))
-        };
-        let asked = user_activation != Some(false) || recent(app.last_press.get(), 5);
-        if !asked || recent(app.last_outside_open.get(), 2) {
+        let asked = app.user_asked(user_activation);
+        if !asked || recent(now, app.last_outside_open.get(), 2) {
             tracing::debug!(asked, "mini app link not opened");
-            if !app.link_refusal_said.replace(true) {
-                app.host
-                    .announcer
-                    .announce(Class::Info, &t!("web-app-link-refused"));
-            }
+            app.say_link_refused();
             return;
         }
         app.last_outside_open.set(Some(now));
         crate::web_links::open_outside(&app.window.window(), &app.host.announcer, url);
+    }
+
+    /// Whether a link the app opens is the user's doing: the page was just
+    /// clicked (where the engine can say), or the user pressed one of the
+    /// app's buttons or answered its popup in the last five seconds.
+    fn user_asked(&self, user_activation: Option<bool>) -> bool {
+        user_activation != Some(false)
+            || recent(std::time::Instant::now(), self.last_press.get(), 5)
+    }
+
+    /// Said once per app: a page that keeps trying is not read out each time.
+    fn say_link_refused(&self) {
+        if !self.link_refusal_said.replace(true) {
+            self.host
+                .announcer
+                .announce(Class::Info, &t!("web-app-link-refused"));
+        }
     }
 
     fn sync_bar(&self) {
@@ -563,6 +609,22 @@ impl App {
     }
 
     fn popup(app: &Rc<App>, popup: Popup) {
+        // One at a time: the library itself refuses a second while one is
+        // open, so only a page bypassing it asks, and it gets no answer that
+        // would read as the first popup's. Once the user has stopped the
+        // app's popups, the rest are answered closed unseen.
+        if app.popup_open.get() {
+            tracing::debug!("mini app popup refused: one is open");
+            return;
+        }
+        if app.popups_stopped.get() {
+            app.send("popup_closed", &mini_app::popup_closed_payload(None));
+            return;
+        }
+        let offer_stop = app.popups_shown.get() > 0;
+        app.popups_shown
+            .set(app.popups_shown.get().saturating_add(1));
+        app.popup_open.set(true);
         let heading = if popup.title.is_empty() {
             app.bot_name.clone()
         } else {
@@ -598,9 +660,21 @@ impl App {
             .find(|button| button.kind != PopupButtonKind::Destructive)
             .map(|button| format!("b-{}", button.id));
         dialog.set_default_response(default.as_deref());
+        // From the second popup on, as for a page's own questions: an app
+        // that opens popup after popup cannot hold the keyboard.
+        if offer_stop {
+            dialog.add_response("stop", &t!("web-app-popups-stop"));
+        }
         let app = Rc::clone(app);
         glib::spawn_future_local(async move {
             let answer = dialog.choose_future(Some(&app.window.window())).await;
+            app.popup_open.set(false);
+            if answer == "stop" {
+                app.popups_stopped.set(true);
+                app.host
+                    .announcer
+                    .announce(Class::Info, &t!("web-app-popups-stopped"));
+            }
             let chosen = answer.strip_prefix("b-");
             if chosen.is_some() {
                 app.last_press.set(Some(std::time::Instant::now()));

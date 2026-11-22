@@ -511,9 +511,13 @@ Opening the app, letting it send you messages and sending it your phone
 number are all asked first, and **Cancel** or **Don't allow** is the
 default. Lingram says your number was sent only once it reached the bot's
 chat, or that it is still on its way; a bot you blocked is not sent it, and
-you are told to unblock it first. An app opens a web link in your browser
-only right after you clicked in it or pressed one of its buttons, and not
-again and again; otherwise Lingram says it did not open the link. An app that asks to be
+you are told to unblock it first. An app opens a web link in your browser,
+or follows a Telegram link to a chat, a group or a sticker set, only right
+after you clicked in it or pressed one of its buttons, and not again and
+again; otherwise Lingram says it did not open the link. An app shows one
+popup at a time; from its second popup on, the popup offers
+**Stop this app's popups**, and after that its popups are dismissed unseen
+until you open the app again. An app that asks to be
 confirmed before closing asks **Close anyway** first. Paying from an app
 opens the ordinary checkout. Lingram does not let apps read your clipboard,
 learn your location, use sensors or keep data on this computer; when an app
