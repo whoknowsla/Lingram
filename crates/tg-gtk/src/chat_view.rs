@@ -23,7 +23,7 @@ use tg_core::commands::{self as bot_commands, BotCommand};
 use tg_core::composer::{Composer, ComposerHeader, DroppedHeader};
 use tg_core::events::{EventFilter, HistoryChange, SemanticEvent};
 use tg_core::history::{LiveArrival, Row, RowExtent};
-use tg_core::interaction::{EscapeAction, EscapeContext};
+use tg_core::interaction::{EscapeAction, EscapeContext, UnsentPlace};
 use tg_core::links::{
     self, ChatInvite, ChatJoin, InviteChatKind, LinkAction, MessageLink, TelegramLink,
 };
@@ -6173,31 +6173,67 @@ fn submit_composer(inner: &Rc<Inner>) {
                         .await
                     {
                         let error = failure.error.to_string();
+                        let refusal = if failure.sent_parts == 0 {
+                            t!("chat-view-send-failed-error", error = error)
+                        } else {
+                            t!(
+                                "chat-view-send-failed-partly",
+                                sent = failure.sent_parts,
+                                parts = failure.parts,
+                                error = error
+                            )
+                        };
+                        // Keep what did not go, so nothing is lost and nothing
+                        // already in the chat is sent twice — but never in a
+                        // box that now belongs to another conversation, or
+                        // over what the user has written since.
+                        let unsent = failure.unsent;
+                        let on_screen =
+                            inner.chat_id.get() == chat_id && current_topic(&inner) == topic;
+                        let draft_taken = topic.is_none()
+                            && inner
+                                .session
+                                .store
+                                .chat(chat_id)
+                                .is_some_and(|chat| chat.draft.is_some());
+                        let place = tg_core::interaction::unsent_place(
+                            on_screen,
+                            composer_empty_at_start(&inner),
+                            draft_taken,
+                        );
+                        let kept = match place {
+                            UnsentPlace::MessageBox => {
+                                inner.programmatic_edit.set(true);
+                                let buffer = inner.composer_view.buffer();
+                                buffer.set_text(&unsent.text);
+                                apply_named_mentions_from_formatted(&buffer, &unsent);
+                                inner.programmatic_edit.set(false);
+                                inner
+                                    .composer
+                                    .borrow_mut()
+                                    .set_formatted_text_from_user(unsent);
+                                t!("chat-view-send-unsent-box")
+                            }
+                            UnsentPlace::Draft => {
+                                inner.session.set_draft(
+                                    chat_id,
+                                    topic,
+                                    Some(Draft {
+                                        reply_to_message_id: None,
+                                        text: unsent,
+                                    }),
+                                );
+                                t!("chat-view-send-unsent-draft")
+                            }
+                            UnsentPlace::Clipboard => {
+                                inner.composer_view.clipboard().set_text(&unsent.text);
+                                t!("chat-view-send-unsent-clipboard")
+                            }
+                        };
                         inner.announcer.announce(
                             Class::Urgent,
-                            &if failure.sent_parts == 0 {
-                                t!("chat-view-send-failed-error", error = error)
-                            } else {
-                                t!(
-                                    "chat-view-send-failed-partly",
-                                    sent = failure.sent_parts,
-                                    parts = failure.parts,
-                                    error = error
-                                )
-                            },
+                            &t!("chat-view-send-failed-kept", refusal = refusal, kept = kept),
                         );
-                        // Put back what did not go, so nothing is lost and
-                        // nothing already in the chat is sent twice.
-                        let unsent = failure.unsent;
-                        inner.programmatic_edit.set(true);
-                        let buffer = inner.composer_view.buffer();
-                        buffer.set_text(&unsent.text);
-                        apply_named_mentions_from_formatted(&buffer, &unsent);
-                        inner.programmatic_edit.set(false);
-                        inner
-                            .composer
-                            .borrow_mut()
-                            .set_formatted_text_from_user(unsent);
                     }
                 }
             ));

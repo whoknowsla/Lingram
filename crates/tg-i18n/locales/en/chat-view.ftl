@@ -98,9 +98,18 @@ chat-view-send-failed-error = Message not sent: { $error }
 # A long message goes out in parts; $sent of $parts went before the refusal.
 # $parts is always more than $sent, and $sent at least 1.
 chat-view-send-failed-partly = { $sent ->
-    [one] Only { $sent } of { $parts } parts of the message was sent: { $error }. The rest is back in the message box.
-   *[other] Only { $sent } of { $parts } parts of the message were sent: { $error }. The rest is back in the message box.
+    [one] Only { $sent } of { $parts } parts of the message was sent: { $error }
+   *[other] Only { $sent } of { $parts } parts of the message were sent: { $error }
 }
+# A refused send, then where what was not sent is kept: $refusal is
+# chat-view-send-failed-error or chat-view-send-failed-partly, $kept one of
+# the three chat-view-send-unsent sentences below.
+chat-view-send-failed-kept = { $refusal }. { $kept }.
+chat-view-send-unsent-box = What was not sent is back in the message box
+# The user has left the conversation the text was written in.
+chat-view-send-unsent-draft = What was not sent is saved as that conversation's draft
+# The box and the draft both hold something newer.
+chat-view-send-unsent-clipboard = What was not sent is on the clipboard
 # Said while the user reads older messages and new ones arrive.
 chat-view-new-below = { $count ->
     [one] { $count } new message below

@@ -132,7 +132,7 @@ fn one_part_sent_is_singular() {
             parts = 3,
             error = "FLOOD_WAIT"
         ),
-        "Only 1 of 3 parts of the message was sent: FLOOD_WAIT. The rest is back in the message box."
+        "Only 1 of 3 parts of the message was sent: FLOOD_WAIT"
     );
     assert_eq!(
         t!(
@@ -141,7 +141,7 @@ fn one_part_sent_is_singular() {
             parts = 3,
             error = "FLOOD_WAIT"
         ),
-        "Only 2 of 3 parts of the message were sent: FLOOD_WAIT. The rest is back in the message box."
+        "Only 2 of 3 parts of the message were sent: FLOOD_WAIT"
     );
 }
 

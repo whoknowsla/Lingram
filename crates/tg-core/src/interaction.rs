@@ -323,6 +323,39 @@ pub fn first_page_takes_focus(keyed_since_open: bool, focus: FocusOnArrival) -> 
 }
 
 // ---------------------------------------------------------------------------
+// A send that failed part-way
+// ---------------------------------------------------------------------------
+
+/// Where the unsent rest of a refused message is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsentPlace {
+    /// Back in the message box it was sent from.
+    MessageBox,
+    /// The draft of the conversation it was written in, which is no longer
+    /// on screen.
+    Draft,
+    /// The clipboard: the box and the draft both hold something else.
+    Clipboard,
+}
+
+/// Decides [`UnsentPlace`]. A long text goes out as several messages one
+/// after another, and the refusal can come after the user has moved on.
+/// The box is the place only while it shows the conversation the text was
+/// sent from and holds nothing new (no text, no reply or edit header);
+/// written into another conversation's box it would be saved and sent
+/// there. A conversation no longer on screen keeps it as its draft unless
+/// it already has one (`draft_taken`), which is not overwritten. Anything
+/// else would replace what the user wrote since, so the text goes to the
+/// clipboard and nothing is lost.
+pub fn unsent_place(on_screen: bool, box_free: bool, draft_taken: bool) -> UnsentPlace {
+    match (on_screen, box_free) {
+        (true, true) => UnsentPlace::MessageBox,
+        (false, _) if !draft_taken => UnsentPlace::Draft,
+        _ => UnsentPlace::Clipboard,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The account's tabs
 // ---------------------------------------------------------------------------
 
@@ -841,5 +874,17 @@ mod tests {
         // Nothing to take it from.
         assert!(first_page_takes_focus(true, Nowhere));
         assert!(first_page_takes_focus(true, InHistory));
+    }
+
+    /// The reported case: chat A's unsent remainder landed in chat B's box,
+    /// was saved as B's draft, and the next Enter sent it to B.
+    #[test]
+    fn an_unsent_remainder_never_lands_in_another_conversation() {
+        use UnsentPlace::*;
+        assert_eq!(unsent_place(false, true, false), Draft);
+        assert_eq!(unsent_place(false, true, true), Clipboard);
+        assert_eq!(unsent_place(true, true, false), MessageBox);
+        // Typed into meanwhile: not overwritten.
+        assert_eq!(unsent_place(true, false, false), Clipboard);
     }
 }

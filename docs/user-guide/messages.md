@@ -113,7 +113,11 @@ messages, split so that formatting is not broken and no character is cut
 apart: an accented letter, a vowel sign, a flag or an emoji made of several
 stays whole in one part. If only some of the parts
 could be sent, Lingram says how many were sent and why the rest were not, and
-puts the rest back in the message box.
+puts the rest back in the message box. If by then you have moved to another
+conversation, the rest is saved as the draft of the conversation you wrote it
+in; if the message box or that draft already holds something you wrote since,
+the rest is put on the clipboard instead, so nothing is overwritten. Lingram
+says which it did.
 
 Attachments, voice messages and the **Attach** and **Record voice message**
 buttons are described in [Media and attachments](media.md).
