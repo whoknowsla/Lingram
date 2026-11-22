@@ -105,6 +105,13 @@ struct ActiveCall {
     microphone: DevicePreference,
     speaker: DevicePreference,
     camera: DevicePreference,
+    /// The user chose this call's microphone or speaker in the call window.
+    /// That choice is for this call alone, and it holds against Settings for
+    /// the rest of the call: a device that comes or goes, or a headset that
+    /// changes profile when it is opened, must not move the call back to the
+    /// Settings device while the window still names the one chosen.
+    microphone_chosen_here: bool,
+    speaker_chosen_here: bool,
     /// What the engine was last handed, as opposed to what the user asked
     /// for. A preference is a name; this is the device behind it, and the two
     /// stop agreeing the moment hardware comes or goes mid-call.
@@ -150,6 +157,8 @@ impl ActiveCall {
             microphone: settings.audio_input,
             speaker: settings.audio_output,
             camera: settings.call_camera,
+            microphone_chosen_here: false,
+            speaker_chosen_here: false,
             applied_microphone: None,
             applied_speaker: None,
             engine: None,
@@ -255,11 +264,20 @@ impl Coordinator {
         // from it until it is read again.
         native.refresh_devices();
         let inventory = native.devices();
-        let microphone_preference = audio.preference(crate::audio::Direction::Input);
-        let speaker_preference = audio.preference(crate::audio::Direction::Output);
         let mut active_ref = self.inner.active.borrow_mut();
         let Some(active) = active_ref.as_mut() else {
             return;
+        };
+        // Settings decides unless the user chose in the call window.
+        let microphone_preference = if active.microphone_chosen_here {
+            active.microphone.clone()
+        } else {
+            audio.preference(crate::audio::Direction::Input)
+        };
+        let speaker_preference = if active.speaker_chosen_here {
+            active.speaker.clone()
+        } else {
+            audio.preference(crate::audio::Direction::Output)
         };
         // `next_devices` decides both whether there is anything to move to
         // and whether moving is an improvement; a hardware list that changed
@@ -1383,8 +1401,14 @@ impl Coordinator {
             return;
         };
         match kind {
-            DeviceKind::Microphone => active.microphone = preference,
-            DeviceKind::Speaker => active.speaker = preference,
+            DeviceKind::Microphone => {
+                active.microphone = preference;
+                active.microphone_chosen_here = true;
+            }
+            DeviceKind::Speaker => {
+                active.speaker = preference;
+                active.speaker_chosen_here = true;
+            }
             DeviceKind::Camera => active.camera = preference,
         }
         self.push_devices(active);

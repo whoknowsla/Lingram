@@ -2192,13 +2192,44 @@ impl CallWindow {
         }
     }
 
-    /// Rebuilds the participant list only when it actually changed, and puts
-    /// the cursor back on the same person: rows carry their whole narration,
-    /// so a needless rebuild would re-read the list under the user.
+    /// Updates the participant list, keeping the user's place in it.
+    ///
+    /// A row's narration changes whenever somebody starts or stops speaking,
+    /// so with the same people in the same order the rows are relabelled in
+    /// place: rebuilding them would take the focused row out from under the
+    /// reader every few seconds. When people join, leave or move, the list
+    /// is rebuilt, the same person is selected again, and focus goes back
+    /// into the list if it was there.
     fn set_participants(&self, rows: &[(MessageSender, String)]) {
         if *self.shown.borrow() == rows {
             return;
         }
+        let same_people = {
+            let shown = self.shown.borrow();
+            shown.len() == rows.len() && shown.iter().zip(rows).all(|((was, _), (is, _))| was == is)
+        };
+        if same_people {
+            let previous = self.shown.borrow().clone();
+            for (index, ((_, label), (_, old))) in rows.iter().zip(&previous).enumerate() {
+                if label == old {
+                    continue;
+                }
+                let Some(row) = i32::try_from(index)
+                    .ok()
+                    .and_then(|index| self.participants.row_at_index(index))
+                else {
+                    continue;
+                };
+                if let Some(text) = row.child().and_downcast::<gtk::Label>() {
+                    text.set_label(label);
+                }
+                row.update_property(&[gtk::accessible::Property::Label(label)]);
+            }
+            *self.shown.borrow_mut() = rows.to_vec();
+            return;
+        }
+
+        let had_focus = self.participants.focus_child().is_some();
         let focused = self
             .participants
             .selected_row()
@@ -2233,6 +2264,12 @@ impl CallWindow {
                 }
                 index += 1;
             }
+        }
+        // Removing the focused row left the window with no focus at all;
+        // selecting is not focusing. The same person's row, or the first
+        // row if they left, takes it back.
+        if had_focus {
+            crate::focus::focus_list_row(&self.participants);
         }
     }
 }
