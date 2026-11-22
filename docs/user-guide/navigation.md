@@ -99,8 +99,9 @@ or **Close** closes the window.
 ## Searching for chats
 
 `Ctrl+K` moves focus to the **Search chats** box from anywhere in the main
-window or a conversation window. When no conversation is open, `Ctrl+F` does
-the same. Type a name, an `@username` or a Telegram link, then press `Down` to
+window or a conversation window; from the Contacts or Settings tab it returns
+to the **Chats** tab first, and says so. When no conversation is open,
+`Ctrl+F` does the same. Type a name, an `@username` or a Telegram link, then press `Down` to
 move into the results. `Escape` in the search box clears the search and
 returns focus to the chat list. The results are described in
 [Finding chats and people](chats.md#finding-chats-and-people).
@@ -205,16 +206,18 @@ that applies:
 8. Anywhere else in the conversation, such as the message box or the header,
    it closes the conversation.
 
-When a conversation closes, focus returns to its row in the chat list. Two
-places unwind differently:
+When a conversation closes, focus returns to its row in the chat list, or to
+the search results when you opened it from them and the search is still
+there. Two places unwind differently:
 
 - A forum topic closes back to the group's topic list, and `Escape` there
-  returns to the chat list.
+  returns to the chat list (or to the search results, as above).
 - A channel post's comments close back to the post they belong to (see
   [Channel comments](messages.md#channel-comments)).
 
 On the **Settings** tab, `Escape` in a category's page returns to the list of
-categories, and never reaches a conversation open on the **Chats** tab.
+categories, and on that list returns to the **Chats** tab. It never reaches a
+conversation open on the **Chats** tab.
 
 ## Split view: a conversation in its own window
 

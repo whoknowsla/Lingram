@@ -226,7 +226,9 @@ one stop between the tab switcher and the page.
 and on the conversation window. A popover that has focus, a dialog presented in
 the window, and a hand-built window each own `Escape` first. On the Contacts
 tab the shell asks `Contacts::escape` and otherwise shows the Chats tab. On the
-Settings tab the shell asks `Settings::go_back`. Everything else is decided by
+Settings tab the shell asks `Settings::go_back` and otherwise shows the Chats
+tab too; neither tab ever reaches the conversation ladder below, which would
+act on a conversation hidden on the Chats tab. Everything else is decided by
 `tg_core::interaction::resolve_escape`, innermost first, and the first rung
 that applies is the whole answer:
 

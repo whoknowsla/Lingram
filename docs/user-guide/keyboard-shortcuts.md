@@ -40,10 +40,13 @@ conversation.
 - **Next tab** and **Previous tab** move along the tabs, from the last back
   to the first and the other way round. They say the tab's name and put focus
   in its list.
-- **Search chats** moves focus to the search box above the chat list.
+- **Search chats** moves focus to the search box above the chat list. From
+  the Contacts or Settings tab it first returns to the **Chats** tab and says
+  so.
 - **Search this conversation** opens the search window for the conversation
-  that is open. With no conversation open, it moves to the search box, like
-  **Search chats**.
+  that is open, returning to the **Chats** tab first when the conversation is
+  on it. With no conversation open, it moves to the search box, like
+  **Search chats**. Neither works on the sign-in screen.
 
 ### Conversation shortcuts
 
@@ -426,6 +429,7 @@ This table lists the keys of the Settings tab.
 | `Up`, `Down` | Move between categories. |
 | `Enter` | Open the category as its own page. |
 | `Escape`, `Alt+Left` | Go back to the list of categories, to the row you came from. |
+| `Escape` on the list of categories | Return to the **Chats** tab. A conversation open there is left as it was. |
 | `Tab` | From the category list, move to the tab switcher. In Keyboard shortcuts, move to **Reset all shortcuts**. |
 
 ### Shortcut capture window

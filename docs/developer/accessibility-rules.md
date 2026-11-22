@@ -236,8 +236,10 @@ rules are added or removed.
     capture-phase Escape controller on the account surface and one on the
     conversation host, and both ask `tg_core::interaction::resolve_escape`.
     Per-widget handlers would make the result depend on where focus drifted.
-    The Settings tab is asked first and pops an open category page
-    (`Settings::go_back`); the shell's own state is consulted only for a key
+    The Contacts and Settings tabs are asked first: Settings pops an open
+    category page (`Settings::go_back`), and on its category list, like
+    Contacts with no search, it shows the Chats tab; neither reaches the
+    conversation behind it. The shell's own state is consulted only for a key
     pressed in the shell window (invariant 140). The ladder runs innermost
     first: an open dialog keeps the key, then a recording is cancelled, then
     with focus in the search a query is cleared (an empty search lets the key

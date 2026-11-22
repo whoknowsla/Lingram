@@ -36,7 +36,9 @@ Lingram says "Settings" when you are back. In Keyboard shortcuts, which has
 pages of its own inside it, each of these goes back one page.
 
 While a category page is open, `Escape` only goes back within Settings; it
-does not reach a conversation open in the Chats tab.
+does not reach a conversation open in the Chats tab. On the list of
+categories, `Escape` returns to the **Chats** tab, as it does from
+**Contacts**, and leaves any conversation open there as it was.
 
 ## Values come from Telegram each time
 

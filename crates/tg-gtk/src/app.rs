@@ -976,6 +976,23 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         });
     }
 
+    // The Chats tab's list in view: the search results while a search has
+    // replaced the chat list, the chat list otherwise. Opening a result does
+    // not end the search, so whatever returns from a chat opened there has to
+    // ask: the chat list is then a hidden stack child.
+    let focus_chats_tab: Rc<dyn Fn()> = {
+        let sidebar_stack = sidebar_stack.clone();
+        let chats_list = chats.list.clone();
+        let results_list = search.list.clone();
+        Rc::new(move || {
+            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
+                focus::focus_list(&results_list);
+            } else {
+                focus::focus_list(&chats_list);
+            }
+        })
+    };
+
     // NOTE: never give a container the Presentation role — GTK drops the
     // whole subtree from the accessibility tree, not just the node.
     let navigation_menu = gio::Menu::new();
@@ -1163,7 +1180,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         // Escape at the topic list is the rung above the conversation's: it
         // detaches the page and returns to the chat list, exactly as closing
         // a conversation does.
-        let chats_list = chats.list.clone();
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
         let split_weak = split_weak.clone();
         // Weak: the list keeps this callback, so a strong one is a cycle.
         let topics_for_close = Rc::downgrade(&topics);
@@ -1175,7 +1192,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 split.set_show_content(false);
                 split.set_content(None::<&adw::NavigationPage>);
             }
-            focus::focus_list(&chats_list);
+            focus_chats_tab();
         });
     }
     {
@@ -1539,21 +1556,6 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 .is_some_and(|outer| outer.visible_child_name().as_deref() == Some("main"))
         }
     };
-    // The Chats tab's list in view: the search results while a search has
-    // replaced the chat list, the chat list otherwise.
-    let focus_chats_tab: Rc<dyn Fn()> = {
-        let sidebar_stack = sidebar_stack.clone();
-        let chats_list = chats.list.clone();
-        let results_list = search.list.clone();
-        Rc::new(move || {
-            if sidebar_stack.visible_child_name().as_deref() == Some("results") {
-                focus::focus_list(&results_list);
-            } else {
-                focus::focus_list(&chats_list);
-            }
-        })
-    };
-
     // Bound on both hosts, like Search below: in split view the conversation
     // is a window of its own, and the tabs it reaches are in the shell window.
     // On the conversation widget rather than that window, so a call key
@@ -1989,10 +1991,33 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
         let chat_view = Rc::clone(&chat_view);
         let main_window = window.clone();
         let prefs = prefs.clone();
+        let tabs = tabs.clone();
+        let announcer = announcer.clone();
+        let host = Rc::clone(&host);
+        let showing_tabs = showing_tabs.clone();
         let handle: Rc<dyn Fn(&Chord) -> glib::Propagation> = Rc::new(move |chord| {
+            // Both searches are on the Chats tab, behind the sign-in screen
+            // until it is done; that screen keeps its keys.
+            if !showing_tabs() {
+                return glib::Propagation::Proceed;
+            }
+            // From another tab the search is hidden, and `grab_focus` does not
+            // check mapping: focus would move into an entry nobody can see.
+            // The key takes the user to the tab first, said as the tab keys
+            // say it.
+            let show_chats_tab = || {
+                if tabs.visible_child_name().as_deref() != Some(ShellTab::Chats.id()) {
+                    tabs.set_visible_child_name(ShellTab::Chats.id());
+                    announcer.announce(Class::Urgent, &shell_tab_label(ShellTab::Chats));
+                }
+            };
             let keymap = prefs.keymap();
             let in_conversation = keymap.matches(Command::SearchConversation, chord);
             if in_conversation && chat_view.is_open() {
+                // Inline, the conversation is on the Chats tab too.
+                if !host.get().is_separate_window() {
+                    show_chats_tab();
+                }
                 chat_view.open_message_search();
                 return glib::Propagation::Stop;
             }
@@ -2000,6 +2025,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 // The search box lives in the shell window, so reaching it
                 // from the conversation window is a move between windows.
                 main_window.present();
+                show_chats_tab();
                 entry.grab_focus();
                 return glib::Propagation::Stop;
             }
@@ -2076,9 +2102,11 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 }
                 return glib::Propagation::Stop;
             }
-            // The Settings tab owns Escape while a category page is open: it
-            // means "back to the category list", and must not reach past the
-            // tab to close a conversation waiting on the other one. A
+            // The Settings tab owns Escape: with a category page open it means
+            // "back to the category list", and on the list it goes back to
+            // the Chats tab, as on Contacts. It never reaches past the tab:
+            // the conversation ladder would cancel a reply or close a chat
+            // waiting on the hidden Chats tab, and put focus there. A
             // drop-down's list or a menu on the page answers the key itself
             // (invariant 62): popping the page under it would close both.
             if tab_in_view
@@ -2087,9 +2115,12 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 if focus::focus_is_inside_popover(&shell_window) {
                     return glib::Propagation::Proceed;
                 }
-                if settings_for_escape.go_back() {
-                    return glib::Propagation::Stop;
+                if !settings_for_escape.go_back() {
+                    tabs_for_escape.set_visible_child_name(ShellTab::Chats.id());
+                    focus_chats_tab();
+                    announcer.announce(Class::Urgent, &shell_tab_label(ShellTab::Chats));
                 }
+                return glib::Propagation::Stop;
             }
             let mut context = chat_view.escape_context();
             context.focus_in_search = !in_conversation_window
@@ -2141,7 +2172,7 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
     // window is presented first — a hidden window must never be left holding
     // the keyboard.
     {
-        let chats_list = chats.list.clone();
+        let focus_chats_tab = Rc::clone(&focus_chats_tab);
         let split = split.downgrade();
         let conversation_window = conversation_window.clone();
         let main_window = window.clone();
@@ -2186,8 +2217,10 @@ fn build_session_ui(shell: &Rc<Shell>, id: u32, session: &Arc<Session>) -> Sessi
                 conversation_window.set_visible(false);
                 main_window.present();
             }
+            // The list on screen: a chat opened from the search results
+            // returns to the results, which still cover the chat list.
             if plan.focus_chat_list {
-                focus::focus_list(&chats_list);
+                focus_chats_tab();
             }
         });
     }
