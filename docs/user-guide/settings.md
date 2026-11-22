@@ -117,7 +117,10 @@ A setting's page holds:
    **Nobody**. Below the question is what is in force, exceptions included;
 2. **Exceptions**, a list of two rows: **Always allow** and **Never allow**,
    each saying how many people it holds. **Choose…** on a row opens a list
-   of people to tick. Exceptions hold whatever the answer above is.
+   of people to tick. Exceptions hold whatever the answer above is. A
+   person is on one list at most: saving **Always allow** takes everyone
+   on it off **Never allow**, and the other way round, and Lingram says how
+   many people that took off the other list.
 
 Two pages hold a second setting about the same thing, under its own heading:
 

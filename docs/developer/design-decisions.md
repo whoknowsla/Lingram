@@ -979,6 +979,10 @@ Some links reach Lingram as an `InternalLinkType` object rather than an address,
 
 The sign-in screen's way out ("Cancel and return to …", and `Escape` on that screen) removes the slot and deletes its directory. It is offered only when `tg_core::accounts::sign_in_may_be_abandoned` holds: nobody has ever signed in to the slot (`AccountRecord::is_authorized` is false) and the client is at a sign-in step (phone number, code, QR confirmation, e-mail address or code, password, registration). The decision is made when the surface is built and again at the press, and the button is hidden on the `wait` and `database` pages. The sign-in screen also shows while a signed-in account connects (`WaitTdlibParameters`, which includes the database-refused page) and while it closes; the way out used to be offered there for every account once two existed, and one `Escape` at an ordinary launch deleted a signed-in account with its database, secret chats and downloads.
 
+### 174. Saving a privacy exception list takes its people off the other list
+
+Every person on the always-allow list a user saves leaves the never-allow list, and the other way round (`tg_core::account::PrivacyRules::set_exceptions`, called by the privacy page with the edited list). A person on both is decided by whichever list comes first in the written order, and `PrivacyRules::to_json` writes a list someone has just been added to first (invariant 14). Left on both, the person's answer was set by whichever list was edited last, for any reason: putting Bob on Never allow hid him, and adding Dave to Always allow weeks later let Bob in again with nothing said about him. The list just saved is the user's answer for everyone on it, as Telegram's own clients save it, and the announcement says how many people that took off the other list.
+
 ## Verified against a live TDLib
 
 These behaviours have been confirmed against a real TDLib and a real account, not only in unit tests. The release, accessibility and checks workflows pin TDLib to one commit (`TD_COMMIT` in `.github/workflows/release.yml`, `.github/workflows/accessibility.yml` and `.github/workflows/checks.yml`), which is TDLib 1.8.66.

@@ -105,6 +105,17 @@ settings-privacy-choose = Choose…
 settings-privacy-setting-unreadable = Could not read this setting, so the exceptions were left as they are
 settings-privacy-contacts-unreadable = Could not read your contacts, so the exceptions were left as they are
 settings-privacy-exceptions-updated = Exceptions updated
+# Said after saving one exception list took people off the other: someone
+# put on Always allow leaves Never allow, and the other way round. $count is
+# how many left it.
+settings-privacy-exceptions-updated-off-never = { $count ->
+    [one] Exceptions updated. 1 person was taken off Never allow
+   *[other] Exceptions updated. { $count } people were taken off Never allow
+}
+settings-privacy-exceptions-updated-off-always = { $count ->
+    [one] Exceptions updated. 1 person was taken off Always allow
+   *[other] Exceptions updated. { $count } people were taken off Always allow
+}
 settings-privacy-storage = Messages stored on this device
 settings-privacy-checking = Checking…
 settings-privacy-change = Change…

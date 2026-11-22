@@ -616,6 +616,30 @@ impl PrivacyRules {
         serde_json::json!({ "@type": "userPrivacySettingRules", "rules": list })
     }
 
+    /// Replaces the always-allow (`allow`) or never-allow list with `list`
+    /// and takes everyone on it off the other list, returning how many were
+    /// taken off.
+    ///
+    /// A person on both lists is decided by whichever comes first in the
+    /// written order, and a list someone has just been added to goes first
+    /// ([`to_json`](Self::to_json)). Left on both, the person would be
+    /// decided by whichever list was edited last, for any reason: adding
+    /// Dave to "always" would let in a Bob the user had since put on
+    /// "never". The list just saved is the user's answer for everyone on
+    /// it, which is also how Telegram's own clients save it.
+    pub fn set_exceptions(&mut self, allow: bool, list: Vec<UserId>) -> usize {
+        let named: HashSet<UserId> = list.iter().copied().collect();
+        let (this, other) = if allow {
+            (&mut self.allowed_users, &mut self.restricted_users)
+        } else {
+            (&mut self.restricted_users, &mut self.allowed_users)
+        };
+        let before = other.len();
+        other.retain(|id| !named.contains(id));
+        *this = list;
+        before - other.len()
+    }
+
     /// One line for the row's subtitle: "My contacts, 2 always allowed".
     /// Rules this client has no control for (group members, Premium users,
     /// bots), set in another app, are said too: written back untouched, they
@@ -1834,6 +1858,81 @@ mod tests {
         assert_eq!(partial.enabled, defaults.enabled);
         assert_eq!(partial.max_video_size, defaults.max_video_size);
         assert_eq!(partial.max_other_size, defaults.max_other_size);
+    }
+
+    /// The rule that decides for `user`: the first that names them or
+    /// matches everybody.
+    fn deciding_rule(rules: &Value, user: UserId) -> String {
+        rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| {
+                let kind = rule["@type"].as_str().unwrap_or("");
+                kind.ends_with("AllowAll")
+                    || kind.ends_with("RestrictAll")
+                    || rule["user_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&Value::from(user)))
+            })
+            .map(|rule| rule["@type"].as_str().unwrap_or("").to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Adding someone to one list takes them off the other, so a later edit
+    /// that adds somebody else cannot decide for them again.
+    #[test]
+    fn a_person_added_to_one_exception_list_leaves_the_other() {
+        let bob = 1;
+        let dave = 2;
+        let mut rules = PrivacyRules::parse(&serde_json::json!({"rules": [
+            {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [bob]},
+            {"@type": "userPrivacySettingRuleAllowContacts"},
+        ]}));
+        // Bob goes on Never allow.
+        let mut never = rules.restricted_users.clone();
+        never.push(bob);
+        assert_eq!(rules.set_exceptions(false, never), 1);
+        assert!(rules.allowed_users.is_empty());
+        let written = rules.to_json();
+        assert_eq!(
+            deciding_rule(&written, bob),
+            "userPrivacySettingRuleRestrictUsers"
+        );
+
+        // Weeks later, Dave goes on Always allow; Bob stays hidden.
+        let mut rules = PrivacyRules::parse(&written);
+        assert!(!rules.allowed_users.contains(&bob));
+        let mut always = rules.allowed_users.clone();
+        always.push(dave);
+        assert_eq!(rules.set_exceptions(true, always), 0);
+        let written = rules.to_json();
+        assert_eq!(
+            deciding_rule(&written, bob),
+            "userPrivacySettingRuleRestrictUsers"
+        );
+        assert_eq!(
+            deciding_rule(&written, dave),
+            "userPrivacySettingRuleAllowUsers"
+        );
+        assert_eq!(PrivacyRules::parse(&written).restricted_users, [bob]);
+    }
+
+    /// Someone already on both lists (written by another app, or before this
+    /// rule) is decided by the list the user has just saved with them on it.
+    #[test]
+    fn saving_a_list_settles_anyone_who_was_on_both() {
+        let mut rules = PrivacyRules::parse(&serde_json::json!({"rules": [
+            {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [1, 3]},
+            {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [1, 2]},
+            {"@type": "userPrivacySettingRuleAllowAll"},
+        ]}));
+        assert_eq!(rules.set_exceptions(true, vec![1, 2]), 1);
+        assert_eq!(rules.restricted_users, [3]);
+        assert_eq!(
+            deciding_rule(&rules.to_json(), 1),
+            "userPrivacySettingRuleAllowUsers"
+        );
     }
 
     #[test]
